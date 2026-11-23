@@ -1,11 +1,13 @@
 package cmd
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -222,8 +224,103 @@ func (a *App) memoryCommand() *cobra.Command {
 			return nil
 		},
 	}
-	command.AddCommand(list, add, edit, remove, pause, unpause, history, restore, clear, project)
+	var noWait bool
+	review := &cobra.Command{
+		Use:   "review SESSION",
+		Short: "Save what was said in a session to your note",
+		Long: "A model reads what was said in one of your sessions since its last review and\n" +
+			"keeps your note up to date, as \"Save to memory\" in the Cockpit does. The\n" +
+			"command waits for the review unless --no-wait is given. SESSION is the\n" +
+			"session's id.",
+		Args: exactArgs(1, "the id of a session"),
+		RunE: func(command *cobra.Command, args []string) error {
+			if !isUUID(args[0]) {
+				return exit.Usagef("%q is not a session id", args[0])
+			}
+			return a.memoryReview(command.Context(), strings.ToLower(args[0]), !noWait)
+		},
+	}
+	review.Flags().BoolVar(&noWait, "no-wait", false, "Queue the review and return")
+	command.AddCommand(list, add, edit, remove, pause, unpause, history, restore, clear, project, review)
 	return command
+}
+
+// reviewPolls and reviewPause bound how long `srw memory review` waits.
+const (
+	reviewPolls = 100
+	reviewPause = 3 * time.Second
+)
+
+// memoryReviewAnswer is a review request as the server answers it.
+type memoryReviewAnswer struct {
+	RequestID string `json:"request_id"`
+	State     string `json:"state"`
+	Result    string `json:"result"`
+	Added     int    `json:"added"`
+	Removed   int    `json:"removed"`
+}
+
+// memoryReview queues a review of a session and, when asked, waits for it.
+func (a *App) memoryReview(ctx context.Context, session string, wait bool) error {
+	_, client, err := a.connect(true)
+	if err != nil {
+		return err
+	}
+	queuePath := strings.Replace(routes.MemoryReview.Path, "{thread_id}", session, 1)
+	response, err := client.Send(ctx, api.Request{Method: routes.MemoryReview.Method, Path: queuePath, Body: map[string]any{}, Known: true})
+	if err != nil {
+		return err
+	}
+	var answer memoryReviewAnswer
+	if err := json.Unmarshal(response.Body, &answer); err != nil {
+		return exit.New(exit.Failed, "the server's answer is not a review request: %v", err)
+	}
+	statusPath := strings.NewReplacer("{thread_id}", session, "{request_id}", url.PathEscape(answer.RequestID)).
+		Replace(routes.MemoryReviewStatus.Path)
+	last := response.Body
+	for poll := 0; wait && answer.State == "pending" && poll < reviewPolls; poll++ {
+		if err := a.sleep(ctx, reviewPause); err != nil {
+			return err
+		}
+		response, err = client.Send(ctx, api.Request{Method: routes.MemoryReviewStatus.Method, Path: statusPath, Known: true})
+		if err != nil {
+			return err
+		}
+		last = response.Body
+		if err := json.Unmarshal(last, &answer); err != nil {
+			return exit.New(exit.Failed, "the server's answer is not a review request: %v", err)
+		}
+	}
+	format, err := a.format()
+	if err != nil {
+		return err
+	}
+	if format != output.Default {
+		if err := a.printJSONDocument(last, nil); err != nil {
+			return err
+		}
+		if answer.State == "dead" {
+			return exit.New(exit.Failed, "the review failed")
+		}
+		return nil
+	}
+	switch {
+	case answer.State == "pending" && !wait:
+		fmt.Fprintf(a.Out, "Queued the review of session %s (request %s).\n", session, answer.RequestID)
+	case answer.State == "pending":
+		fmt.Fprintln(a.Out, "The review is still running. Your note updates when it is done.")
+	case answer.State == "dead":
+		return exit.New(exit.Failed, "the review failed; try again later")
+	case answer.Result == "nothing_new":
+		fmt.Fprintln(a.Out, "Nothing new since this session's last review.")
+	case answer.Result != "reviewed":
+		fmt.Fprintln(a.Out, "Personal memory is not available for this session.")
+	case answer.Added == 0 && answer.Removed == 0:
+		fmt.Fprintln(a.Out, "Reviewed: nothing in this session needed to change your note.")
+	default:
+		fmt.Fprintf(a.Out, "Saved to memory: %d line(s) added, %d removed.\n", answer.Added, answer.Removed)
+	}
+	return nil
 }
 
 // memorySection turns a short or full section name into the server's.

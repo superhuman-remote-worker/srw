@@ -212,3 +212,85 @@ func TestMemoryProjectSwitchFindsTheProjectByName(t *testing.T) {
 		t.Errorf("%d %s", code, errOut)
 	}
 }
+
+const reviewSession = "33333333-3333-3333-3333-333333333333"
+
+func reviewServer(h *harness, states ...map[string]any) *int {
+	polls := new(int)
+	reply := func(w http.ResponseWriter, status int, body any) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		json.NewEncoder(w).Encode(body)
+	}
+	base := "/api/persistent/threads/" + reviewSession + "/memory-review"
+	h.routes = map[string]http.HandlerFunc{
+		"POST " + base: func(w http.ResponseWriter, r *http.Request) {
+			reply(w, 200, map[string]any{"request_id": "r1", "state": "pending", "created": true})
+		},
+		"GET " + base + "/r1": func(w http.ResponseWriter, r *http.Request) {
+			state := states[*polls]
+			if *polls < len(states)-1 {
+				*polls++
+			}
+			reply(w, 200, state)
+		},
+	}
+	return polls
+}
+
+func TestMemoryReviewWaitsAndSaysWhatChanged(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	reviewServer(h,
+		map[string]any{"request_id": "r1", "state": "pending"},
+		map[string]any{"request_id": "r1", "state": "done", "result": "reviewed", "added": 2, "removed": 1},
+	)
+	out, errOut, code := h.run("", "memory", "review", reviewSession)
+	if code != exit.OK || out != "Saved to memory: 2 line(s) added, 1 removed.\n" {
+		t.Fatalf("%d %q %s", code, out, errOut)
+	}
+	if len(h.sleeps) != 2 {
+		t.Errorf("polled %d times", len(h.sleeps))
+	}
+}
+
+func TestMemoryReviewNoWaitNothingNewAndFailure(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	reviewServer(h, map[string]any{"request_id": "r1", "state": "done", "result": "nothing_new"})
+	out, _, code := h.run("", "memory", "review", reviewSession, "--no-wait")
+	if code != exit.OK || !strings.HasPrefix(out, "Queued the review of session "+reviewSession) || len(h.sleeps) != 0 {
+		t.Fatalf("no-wait: %d %q %d", code, out, len(h.sleeps))
+	}
+	out, _, _ = h.run("", "memory", "review", reviewSession)
+	if out != "Nothing new since this session's last review.\n" {
+		t.Errorf("nothing new: %q", out)
+	}
+	reviewServer(h, map[string]any{"request_id": "r1", "state": "dead"})
+	_, errOut, code := h.run("", "memory", "review", reviewSession)
+	if code != exit.Failed || !strings.Contains(errOut, "the review failed") {
+		t.Errorf("dead: %d %s", code, errOut)
+	}
+	_, errOut, code = h.run("", "memory", "review", "not-a-session")
+	if code != exit.Usage || !strings.Contains(errOut, "not a session id") {
+		t.Errorf("usage: %d %s", code, errOut)
+	}
+}
+
+func TestMemoryReviewRefusalShowsTheReason(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.routes = map[string]http.HandlerFunc{
+		"POST /api/persistent/threads/" + reviewSession + "/memory-review": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(409)
+			json.NewEncoder(w).Encode(map[string]any{"detail": map[string]any{
+				"code": "paused", "message": "Your memory is paused.",
+			}})
+		},
+	}
+	_, errOut, code := h.run("", "memory", "review", reviewSession)
+	if code == exit.OK || !strings.Contains(errOut, "Your memory is paused.") {
+		t.Fatalf("%d %s", code, errOut)
+	}
+}

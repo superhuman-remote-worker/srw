@@ -111,6 +111,18 @@ def personal_memory_enabled() -> bool:
     )
 
 
+def personal_memory_auto_review_enabled() -> bool:
+    """Whether the leader reviews quiet sessions on its own (helm
+    ``personalMemory.autoReview``, personal_memory.md §4.6). Off by default:
+    the review runs on request until the evals say the automatic one helps.
+    """
+    return os.getenv("PERSONAL_MEMORY_AUTO_REVIEW", "").lower().strip() in (
+        "true",
+        "1",
+        "yes",
+    )
+
+
 def stateless_idle_conversation_rewind_enabled() -> bool:
     """Whether new idle stateless conversation rewinds may be admitted."""
 

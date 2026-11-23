@@ -89,6 +89,26 @@ def test_the_orchestrator_reads_the_switch_from_the_config_map():
     }
     ref = env["PERSONAL_MEMORY_ENABLED"]["valueFrom"]["configMapKeyRef"]
     assert ref["key"] == "PERSONAL_MEMORY_ENABLED"
+    review = env["PERSONAL_MEMORY_AUTO_REVIEW"]["valueFrom"]["configMapKeyRef"]
+    assert review["key"] == "PERSONAL_MEMORY_AUTO_REVIEW"
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
+def test_the_automatic_review_is_off_unless_set():
+    assert 'PERSONAL_MEMORY_AUTO_REVIEW: "false"' in _rendered()
+    assert 'PERSONAL_MEMORY_AUTO_REVIEW: "true"' in _rendered(
+        "--set", "personalMemory.autoReview=true"
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "on"), [("", False), ("false", False), ("true", True)]
+)
+def test_the_automatic_review_gate_reads_its_variable(monkeypatch, value, on):
+    from orchestrator.services import deployment_gates
+
+    monkeypatch.setenv("PERSONAL_MEMORY_AUTO_REVIEW", value)
+    assert deployment_gates.personal_memory_auto_review_enabled() is on
 
 
 @pytest.mark.asyncio

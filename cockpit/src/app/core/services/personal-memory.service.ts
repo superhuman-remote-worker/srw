@@ -56,6 +56,29 @@ export interface MemoryHistoryEntry {
 }
 
 /** The four sections a line goes under, in the note's order. */
+/** A memory review of one session ("Save to memory"), personal_memory.md §4.6. */
+export interface MemoryReviewRequest {
+  request_id: string;
+  session_id: string | null;
+  state: 'pending' | 'done' | 'dead';
+  requested_by?: string | null;
+  /** When done: reviewed, nothing_new, not_available or session_gone. */
+  result?: string | null;
+  added?: number;
+  removed?: number;
+  created?: boolean;
+}
+
+/** Why a review was refused (the 409's detail.code). */
+export const MEMORY_REVIEW_REFUSALS = [
+  'not_yours',
+  'not_a_session',
+  'no_grant',
+  'switched_off',
+  'paused',
+  'not_available',
+] as const;
+
 export const MEMORY_SECTIONS = [
   'About the user',
   'How they want things done',
@@ -122,6 +145,24 @@ export class PersonalMemoryService {
 
   deleteAll(): Promise<PersonalMemoryNote> {
     return firstValueFrom(this.http.delete<PersonalMemoryNote>(`${this.baseUrl}/me/memory`));
+  }
+
+  /** Queue a review of a session for its own user; a pending one is returned. */
+  requestReview(threadId: string): Promise<MemoryReviewRequest> {
+    return firstValueFrom(
+      this.http.post<MemoryReviewRequest>(
+        `${this.baseUrl}/persistent/threads/${encodeURIComponent(threadId)}/memory-review`,
+        {},
+      ),
+    );
+  }
+
+  reviewStatus(threadId: string, requestId: string): Promise<MemoryReviewRequest> {
+    return firstValueFrom(
+      this.http.get<MemoryReviewRequest>(
+        `${this.baseUrl}/persistent/threads/${encodeURIComponent(threadId)}/memory-review/${encodeURIComponent(requestId)}`,
+      ),
+    );
   }
 
   /** The project's switch; a project owner only. */

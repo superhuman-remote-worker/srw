@@ -126,6 +126,7 @@ from orchestrator.database.repositories.past_sessions import (
     PastSessionScope,
     PastSessionsRepository,
 )
+from orchestrator.database.repositories.memory_review import MemoryReviewRepository
 from orchestrator.database.repositories.contacts import (
     CONTACT_OPT_IN_DEFAULT as CONTACT_OPT_IN_DEFAULT,
     _CONTACT_SELECT as _CONTACT_SELECT,
@@ -3643,6 +3644,7 @@ class PostgresDB:
         self._contacts = ContactsRepository(lambda: self.acquire())
         self._personal_memory = PersonalMemoryRepository(lambda: self.acquire())
         self._past_sessions = PastSessionsRepository(lambda: self.acquire())
+        self._memory_review = MemoryReviewRepository(lambda: self.acquire())
         self._queries: Dict[str, str] = {}  # Cache for loaded queries
         self._migrations_dir: Path = migrations_dir or MIGRATIONS_APP_DIR
         # Long lifecycle owners need a dedicated PostgreSQL session because
@@ -61055,6 +61057,43 @@ class PostgresDB:
         self, scope: PastSessionScope, session_id: str, seqs: list[int]
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         return await self._past_sessions.past_session_messages(scope, session_id, seqs)
+
+    # -- Personal memory review (features/personal_memory.md §4.6) --
+
+    async def request_memory_review(self, **request: Any) -> Dict[str, Any]:
+        return await self._memory_review.request_memory_review(**request)
+
+    async def get_memory_review(self, request_id: str) -> Dict[str, Any] | None:
+        return await self._memory_review.get_memory_review(request_id)
+
+    async def memory_reviewed_seq(self, thread_id: str) -> int | None:
+        return await self._memory_review.memory_reviewed_seq(thread_id)
+
+    async def advance_memory_reviewed_seq(self, thread_id: str, seq: int) -> int:
+        return await self._memory_review.advance_memory_reviewed_seq(thread_id, seq)
+
+    async def memory_review_messages(
+        self, thread_id: str, **options: Any
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        return await self._memory_review.memory_review_messages(thread_id, **options)
+
+    async def memory_review_candidates(self, **options: Any) -> list[dict[str, Any]]:
+        return await self._memory_review.memory_review_candidates(**options)
+
+    async def claim_memory_reviews(self, **options: Any) -> list[dict[str, Any]]:
+        return await self._memory_review.claim_memory_reviews(**options)
+
+    async def renew_memory_review(self, **options: Any) -> bool:
+        return await self._memory_review.renew_memory_review(**options)
+
+    async def finish_memory_review(self, **options: Any) -> bool:
+        return await self._memory_review.finish_memory_review(**options)
+
+    async def retry_memory_review(self, **options: Any) -> str | None:
+        return await self._memory_review.retry_memory_review(**options)
+
+    async def prune_memory_reviews(self, **options: Any) -> int:
+        return await self._memory_review.prune_memory_reviews(**options)
 
     async def is_personal_project_owner(self, project_id: str, user_id: str) -> bool:
         """Whether ``user_id`` is the person whose personal project this is."""

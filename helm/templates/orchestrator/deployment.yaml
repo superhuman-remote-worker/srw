@@ -260,6 +260,12 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: PERSONAL_MEMORY_ENABLED
+            # personalMemory.autoReview: the leader's scan of quiet sessions.
+            - name: PERSONAL_MEMORY_AUTO_REVIEW
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: PERSONAL_MEMORY_AUTO_REVIEW
             - name: REQUIRE_PINNED_STATUS_IDENTITY
               valueFrom:
                 configMapKeyRef:

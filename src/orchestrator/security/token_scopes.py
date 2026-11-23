@@ -256,6 +256,9 @@ _RULES: tuple[_Rule, ...] = (
     # -- Chat (persistent threads) -----------------------------------------
     # Includes the protected-cloud review, ``/api/persistent/threads/
     # {thread_id}/cloud-diff…`` (routers/thread_cloud_diff.py).
+    # The memory review of a session (personal_memory.md §4.11) changes the
+    # user's note, so it needs the memory scopes, not the chat ones.
+    _prefix("/api/persistent/threads/{thread_id}/memory-review", _MEMORY),
     _prefix("/api/persistent", _CHAT),
     _prefix("/api/sessions", _CHAT),
     # That review's deprecated alias under the agent prefix (one release):

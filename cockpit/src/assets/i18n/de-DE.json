@@ -609,7 +609,22 @@
       "end": "Sitzung beenden",
       "resume": "Sitzung fortsetzen",
       "endRetryable": "Das Beenden hat begonnen, die Bereinigung ist aber noch nicht abgeschlossen. Wähle gleich noch einmal „Sitzung beenden“, um es erneut zu versuchen.",
-      "deleteRetryable": "Diese Sitzung wird noch heruntergefahren und konnte noch nicht gelöscht werden. Versuche es gleich unter „Alle Sitzungen anzeigen“ erneut."
+      "deleteRetryable": "Diese Sitzung wird noch heruntergefahren und konnte noch nicht gelöscht werden. Versuche es gleich unter „Alle Sitzungen anzeigen“ erneut.",
+      "saveToMemory": "Ins Gedächtnis übernehmen",
+      "memorySaving": "Diese Sitzung wird in dein Gedächtnis übernommen …",
+      "memorySaved": "Ins Gedächtnis übernommen: {{added}} Zeile(n) hinzugefügt, {{removed}} entfernt.",
+      "memoryNoChange": "Geprüft: Aus dieser Sitzung musste nichts in deine Notizen.",
+      "memoryNothingNew": "Seit der letzten Übernahme ist in dieser Sitzung nichts Neues dazugekommen.",
+      "memoryStillRunning": "Die Übernahme läuft noch. Deine Notizen ändern sich, sobald sie fertig ist.",
+      "memoryFailed": "Die Übernahme ins Gedächtnis ist fehlgeschlagen. Versuch es später noch einmal.",
+      "memoryRefused": {
+        "not_yours": "Nur die Person, der die Sitzung gehört, kann sie in ihr Gedächtnis übernehmen.",
+        "not_a_session": "Threads von Officers, Konferenzen und Subagenten werden nicht ins Gedächtnis übernommen.",
+        "no_grant": "Diese Sitzung nutzt kein persönliches Gedächtnis.",
+        "switched_off": "Das persönliche Gedächtnis ist in diesem Projekt ausgeschaltet.",
+        "paused": "Dein Gedächtnis ist pausiert.",
+        "not_available": "Das persönliche Gedächtnis ist gerade nicht verfügbar."
+      }
     }
   },
   "grants": {

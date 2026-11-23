@@ -752,6 +752,25 @@ With COMMIT, that version of the note becomes your note. Without it, the copy
 SRW keeps is written back to your vault, for a memory file that went missing.
 ```
 
+## srw memory review
+
+Save what was said in a session to your note.
+
+```text
+srw memory review SESSION [flags]
+```
+
+```text
+A model reads what was said in one of your sessions since its last review and
+keeps your note up to date, as "Save to memory" in the Cockpit does. The
+command waits for the review unless --no-wait is given. SESSION is the
+session's id.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--no-wait` | Queue the review and return |
+
 ## srw memory rm
 
 Remove the line that contains WORDS.

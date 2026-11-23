@@ -665,8 +665,13 @@ async def edit(
     seq: int | None = None,
     base_blob: str | None = None,
     check_base: bool = False,
+    guard: Callable[[lines.Edit], None] | None = None,
 ) -> Saved:
     """Apply line operations to the note as one commit.
+
+    ``guard`` sees each attempt's result before it is committed and may
+    refuse it by raising :class:`shared.personal_memory.Refused` (the review's
+    removal cap, §4.6), so the check holds against the text actually written.
 
     Raises :class:`shared.personal_memory.Refused` (the edit does not apply),
     :class:`MemoryUnavailable`, :class:`StaleBase` or :class:`NotSaved`.
@@ -679,6 +684,8 @@ async def edit(
 
     def target(content: str) -> tuple[str, lines.Edit]:
         result = lines.apply(content, ops, today=today)
+        if guard is not None:
+            guard(result)
         return result.content, result
 
     note, result, _ = await _write(

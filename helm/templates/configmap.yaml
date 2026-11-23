@@ -513,6 +513,8 @@ data:
   # Personal memory: a note about each user, kept in their personal vault
   # (memory/MEMORY.md). Off by default while it is built.
   PERSONAL_MEMORY_ENABLED: {{ (.Values.personalMemory).enabled | default false | quote }}
+  # The automatic memory review of quiet sessions; on request only when off.
+  PERSONAL_MEMORY_AUTO_REVIEW: {{ (.Values.personalMemory).autoReview | default false | quote }}
   # Exact-owner lifecycle CAS. Migration 0185 uses a drained maintenance
   # cutover, so every post-cutover pinned runtime must carry this identity.
   REQUIRE_PINNED_STATUS_IDENTITY: {{ .Values.agent.requirePinnedStatusIdentity | default "true" | quote }}

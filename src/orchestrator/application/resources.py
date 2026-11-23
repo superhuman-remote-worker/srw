@@ -148,6 +148,9 @@ class ApplicationResources:
     completion_runtime: CompletionRuntime = field(init=False)
     completion_control_boundary: CompletionControlBoundary = field(init=False)
     session_memory_runtime: SessionMemoryRuntime = field(init=False)
+    #: The personal memory review's drain and scan, built on first use by
+    #: ``orchestrator.application.personal_memory.memory_review_runtime``.
+    memory_review_runtime: Any = None
 
     # -- assigned during startup; every factory reads them per call, so a
     # value built later in startup (or never, without the audit tier) is seen

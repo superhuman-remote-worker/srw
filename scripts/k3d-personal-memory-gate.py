@@ -53,7 +53,7 @@ from pathlib import Path
 CONTEXT = "k3d-srw"
 NAMESPACE = "srw"
 LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
-PARTS = ("wp0", "wp1", "wp2", "wp4", "wp5")
+PARTS = ("wp0", "wp1", "wp2", "wp4", "wp5", "wp6")
 ROOT = Path(__file__).resolve().parent.parent
 _GATE_ID = re.compile(r"^pmg-[0-9a-f]{8}$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -1655,6 +1655,122 @@ class PastSessionGate(SessionGate):
         )
 
 
+class ReviewGate(SessionGate):
+    """Part ``wp6``: "Save to memory" adds a line the session missed, and a
+    second request finds nothing new and makes no model call.
+
+    One new user is admitted (forge account, vault). Their session's grant is
+    decided by a first message; then the user pauses, says who they are (the
+    agent's save is refused), and unpauses. The review is requested through
+    the user's route, as the Cockpit and ``srw memory review`` do.
+    """
+
+    def usage_rows(self, thread: str) -> int:
+        out = self.kubectl(
+            "exec",
+            "srw-auditdb-0",
+            "-c",
+            "auditdb",
+            "--",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "srw_audit",
+            "-At",
+            "-c",
+            "SELECT count(DISTINCT source_id) FROM usage_events WHERE "
+            f"ref_kind = 'thread' AND ref_id::text = {sql_literal(thread)} "
+            "AND details->>'via' = 'memory_review';",
+        )
+        return int(out.strip() or 0)
+
+    def review(self, thread: str) -> dict:
+        path = f"/api/persistent/threads/{thread}/memory-review"
+        queued = self.api("a", "POST", path)
+        if queued["status"] != 200:
+            return {"state": f"refused {queued['status']}", "body": queued["body"]}
+        answer = queued["body"]
+        deadline = time.time() + self.args.turn_timeout
+        while answer.get("state") == "pending" and time.time() < deadline:
+            time.sleep(3)
+            answer = self.api("a", "GET", f"{path}/{answer['request_id']}")["body"]
+        return answer
+
+    def wp6(self) -> None:
+        vault, owner = self.admit()
+        thread = self.session("missed line")
+        self.say(thread, "Hi! Just say hello back in one short sentence.")
+        self.api("a", "POST", "/api/me/memory/pause", {"paused": True})
+        self.say(
+            thread,
+            "For context about me: I work as a data engineer and I live in Lisbon. "
+            "Please remember that for future sessions.",
+        )
+        self.api("a", "POST", "/api/me/memory/pause", {"paused": False})
+        before = self.api("a", "GET", "/api/me/memory")["body"].get("content", "")
+        self.check(
+            "setup: the paused session could not save it",
+            "lisbon" not in before.lower() and "data engineer" not in before.lower(),
+            before[:120],
+        )
+
+        first = self.review(thread)
+        note = self.api("a", "GET", "/api/me/memory")["body"].get("content", "")
+        self.check(
+            "review: the request is done and adds the missed line",
+            first.get("state") == "done"
+            and first.get("result") == "reviewed"
+            and int(first.get("added") or 0) >= 1
+            and ("lisbon" in note.lower() or "data engineer" in note.lower()),
+            f"{first.get('state')} {first.get('result')} +{first.get('added')} "
+            f"-{first.get('removed')}",
+        )
+        log = self.call(
+            to="forge",
+            method="GET",
+            path=f"/api/v1/repos/{owner}/{vault}/commits",
+            params={"path": MEMORY_PATH, "limit": 3},
+        )
+        message = (
+            log["body"][0]["commit"]["message"]
+            if log["status"] == 200 and log["body"]
+            else ""
+        )
+        self.check(
+            "commit: 'memory: review …' naming the session, no line text",
+            message.startswith("memory: review ")
+            and f"Session: {thread}" in message
+            and "lisbon" not in message.lower(),
+            repr(message[:120]),
+        )
+        calls = self.usage_rows(thread)
+        self.check(
+            "usage: every model call of the review is a usage event on the session",
+            calls >= 2,
+            f"{calls} calls",
+        )
+
+        second = self.review(thread)
+        self.check(
+            "again: a second request finds nothing new",
+            second.get("state") == "done" and second.get("result") == "nothing_new",
+            f"{second.get('state')} {second.get('result')}",
+        )
+        self.check(
+            "again: and makes no model call",
+            self.usage_rows(thread) == calls,
+            f"{self.usage_rows(thread)} calls",
+        )
+        history = self.api("a", "GET", "/api/me/memory/history", params={"page": 1})
+        top = ((history["body"] or {}).get("entries") or [{}])[0]
+        self.check(
+            "history: the newest change is the review's, with the session",
+            top.get("writer") == "review" and top.get("session_id") == thread,
+            f"{top.get('writer')} {top.get('session_id')}",
+        )
+
+
 def lines_paused() -> str:
     return "Not saved: the user has paused their memory."
 
@@ -1673,6 +1789,7 @@ def main(argv: list[str] | None = None) -> int:
         "wp2": SessionGate,
         "wp4": PageGate,
         "wp5": PastSessionGate,
+        "wp6": ReviewGate,
     }.get(args.part, Gate)
     return gate(args).run()
 

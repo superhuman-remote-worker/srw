@@ -61,6 +61,8 @@ var (
 	MemoryPause           = Route{"POST", "/api/me/memory/pause", "memory:write"}
 	MemoryClear           = Route{"DELETE", "/api/me/memory", "memory:write"}
 	ProjectPersonalMemory = Route{"PUT", "/api/projects/{project_id}/personal-memory", "memory:write"}
+	MemoryReview          = Route{"POST", "/api/persistent/threads/{thread_id}/memory-review", "memory:write"}
+	MemoryReviewStatus    = Route{"GET", "/api/persistent/threads/{thread_id}/memory-review/{request_id}", "memory:read"}
 )
 
 // All is every route above.
@@ -74,5 +76,5 @@ var All = []Route{
 	JobCancel, JobPause, JobResume, JobApprove, JobRepoContents, JobRepoFile,
 	SessionList,
 	MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
-	ProjectPersonalMemory,
+	ProjectPersonalMemory, MemoryReview, MemoryReviewStatus,
 }

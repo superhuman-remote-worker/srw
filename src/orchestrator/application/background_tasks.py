@@ -19,6 +19,7 @@ from orchestrator.application import (
     connectors as connectors_composition,
     controls as controls_composition,
     jobs as jobs_composition,
+    personal_memory as personal_memory_composition,
     projects as projects_composition,
     transport as transport_composition,
     workflows as workflows_composition,
@@ -112,6 +113,8 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "run_queue_reaper",
     "stateless_deletion_cost",
     "session_memory_effect",
+    "memory_review",
+    "memory_review_scan",
     "completion_finalizer",
     "completion_sweep_router",
     "completion_monitor",
@@ -424,6 +427,19 @@ async def start_background_tasks(
         "session_memory_effect",
         resources.session_memory_runtime.drain().run_drain(resources.shutdown_event),
         name="session-memory-effect-drain",
+    )
+    # The personal memory review (personal_memory.md §4.6) has its own
+    # producer kind on the same row-leased drain loop, so every replica runs
+    # it. The automatic scan of quiet sessions is the leader's; it waits while
+    # personalMemory.autoReview is off.
+    memory_review = personal_memory_composition.memory_review_runtime(resources)
+    tasks.start(
+        "memory_review",
+        memory_review.run_drain(resources.shutdown_event),
+        name="memory-review-drain",
+    )
+    tasks.start_leader_gated(
+        "memory_review_scan", memory_review.run_scan, name="memory-review-scan"
     )
     # Gate-3 completion drain uses its own observable River-style lease row;
     # it must never be wrapped in the orchestrator advisory-leader helper.

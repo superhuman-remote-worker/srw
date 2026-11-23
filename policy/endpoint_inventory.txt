@@ -439,6 +439,8 @@ POST   /api/persistent/threads/{thread_id}/ide                                  
 POST   /api/persistent/threads/{thread_id}/input                                        pat=chat:write      gated:require_approved_user
 POST   /api/persistent/threads/{thread_id}/interrupt                                    pat=chat:write      gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/logs                                         pat=chat:read       gated:require_thread_owner
+POST   /api/persistent/threads/{thread_id}/memory-review                                pat=memory:write    gated:require_approved_user
+GET    /api/persistent/threads/{thread_id}/memory-review/{request_id}                   pat=memory:read     gated:require_approved_user
 GET    /api/persistent/threads/{thread_id}/messages                                     pat=chat:read       gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/queue                                        pat=chat:read       gated:require_thread_owner
 POST   /api/persistent/threads/{thread_id}/queue/retry                                  pat=chat:write      gated:require_thread_owner

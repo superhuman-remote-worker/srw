@@ -22,6 +22,7 @@ See knowledge-base/knowledge/features/auxiliary.md for the full design document.
 """
 
 import asyncio
+import inspect
 import logging
 import time
 from abc import ABC, abstractmethod
@@ -1113,8 +1114,15 @@ class AuxiliaryLLM:
         max_context_tokens: Optional[int] = None,
         fallback_llm: Optional[BaseChatModel] = None,
         summarization_llm: Optional[BaseChatModel] = None,
+        usage_hook: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
     ):
         self.llm = llm
+        #: Called after every model call of :meth:`agent` with the serving
+        #: model's name and the response's ``usage_metadata`` (possibly empty),
+        #: so a caller outside the agent process can meter each call (the
+        #: orchestrator's memory review writes a usage event per call,
+        #: personal_memory.md §4.6). A hook that raises is logged and ignored.
+        self._usage_hook = usage_hook
         self.summarization_llm = summarization_llm
         self.structured_output_method = structured_output_method or "json_schema"
         self.fallback_structured_output_method = (
@@ -1591,6 +1599,7 @@ class AuxiliaryLLM:
                 messages=messages,
                 start=start,
             )
+            await self._report_usage(response)
             messages.append(response)
 
             if not response.tool_calls:
@@ -1656,6 +1665,7 @@ class AuxiliaryLLM:
 
         parsed = raw_result["parsed"]
         raw_response = raw_result["raw"]
+        await self._report_usage(raw_response)
 
         self._archive_call(
             task,
@@ -1669,6 +1679,24 @@ class AuxiliaryLLM:
         )
 
         return parsed
+
+    async def _report_usage(self, response: Any) -> None:
+        """Hand one call's usage to the usage hook, if there is one."""
+        if self._usage_hook is None:
+            return
+        usage = getattr(response, "usage_metadata", None) or {}
+        metadata = getattr(response, "response_metadata", None) or {}
+        model = (
+            metadata.get("model_name")
+            or metadata.get("model")
+            or _get_model_name(self.llm)
+        )
+        try:
+            result = self._usage_hook(str(model), dict(usage))
+            if inspect.isawaitable(result):
+                await result
+        except Exception:  # noqa: BLE001 - metering never fails the task
+            logger.warning("AuxiliaryLLM usage hook failed", exc_info=True)
 
     def _archive_call(
         self,

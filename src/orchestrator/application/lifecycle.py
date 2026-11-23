@@ -872,6 +872,7 @@ async def stop_application(
     await resources.postgres_db.disconnect()
     resources.completion_runtime.reset()
     resources.session_memory_runtime.reset()
+    resources.memory_review_runtime = None
     if first_failure is not None:
         raise first_failure
 

@@ -6,6 +6,8 @@ import {Router} from '@angular/router';
 import {TranslocoService} from '@jsverse/transloco';
 import {of, throwError} from 'rxjs';
 import {RailSessionMenuComponent, sessionMenuActions} from './rail-session-menu.component';
+import {CapabilitiesService} from '../../core/services/capabilities.service';
+import {PersonalMemoryService} from '../../core/services/personal-memory.service';
 import {PersistentChatService} from '../../core/services/persistent-chat.service';
 import {SessionListService} from '../../core/services/session-list.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
@@ -22,7 +24,9 @@ function thread(overrides: Partial<Thread> = {}): Thread {
  * the sidebar's own spec. The actions are plain methods over the target
  * thread; none of them needs the rendered menu.
  */
-function create(opts: {url?: string; connectedThreadId?: string | null} = {}) {
+function create(
+  opts: {url?: string; connectedThreadId?: string | null; personalMemory?: boolean} = {},
+) {
   const http = {
     delete: vi.fn((_url: string): unknown => of({status: 'ended'})),
     post: vi.fn((_url: string, _body: unknown): unknown => of({})),
@@ -40,6 +44,7 @@ function create(opts: {url?: string; connectedThreadId?: string | null} = {}) {
   };
   const sessions = {refresh: vi.fn().mockResolvedValue(undefined), removeLocal: vi.fn()};
   const toast = {success: vi.fn(), info: vi.fn(), warning: vi.fn(), danger: vi.fn()};
+  const memory = {requestReview: vi.fn(), reviewStatus: vi.fn()};
   const injector = Injector.create({
     providers: [
       {provide: HttpClient, useValue: http},
@@ -52,10 +57,15 @@ function create(opts: {url?: string; connectedThreadId?: string | null} = {}) {
       {provide: AppToastService, useValue: toast},
       {provide: ErrorMessageService, useValue: {translate: (_e: unknown, key: string) => key}},
       {provide: TranslocoService, useValue: {translate: (key: string) => key}},
+      {
+        provide: CapabilitiesService,
+        useValue: {personalMemoryAvailable: signal(opts.personalMemory ?? false)},
+      },
+      {provide: PersonalMemoryService, useValue: memory},
     ],
   });
   const component = runInInjectionContext(injector, () => new RailSessionMenuComponent());
-  return {component, http, router, chat, sessions, toast};
+  return {component, http, router, chat, sessions, toast, memory};
 }
 
 const busy = (code: string) => throwError(() => ({status: 409, error: {detail: {code}}}));
@@ -259,5 +269,56 @@ describe('RailSessionMenuComponent', () => {
     component.target.set(thread());
     component.openInNewTab();
     expect(open).toHaveBeenCalledWith('/sessions/t1', '_blank', 'noopener');
+  });
+});
+
+
+describe('RailSessionMenuComponent Save to memory', () => {
+  const pending = {request_id: 'r1', session_id: 't1', state: 'pending' as const};
+
+  it('is offered only where the installation keeps personal memory', () => {
+    expect(create().component.memoryAvailable()).toBe(false);
+    expect(create({personalMemory: true}).component.memoryAvailable()).toBe(true);
+  });
+
+  it('queues a review, waits for it and says what changed', async () => {
+    vi.useFakeTimers();
+    try {
+      const {component, memory, toast} = create({personalMemory: true});
+      component.target.set(thread());
+      memory.requestReview.mockResolvedValue(pending);
+      memory.reviewStatus
+        .mockResolvedValueOnce(pending)
+        .mockResolvedValueOnce({...pending, state: 'done', result: 'reviewed', added: 2, removed: 1});
+      const done = component.saveToMemory();
+      await vi.runAllTimersAsync();
+      await done;
+      expect(memory.requestReview).toHaveBeenCalledWith('t1');
+      expect(memory.reviewStatus).toHaveBeenCalledTimes(2);
+      expect(toast.info).toHaveBeenCalledWith('nav.sessionMenu.memorySaving');
+      expect(toast.success).toHaveBeenCalledWith('nav.sessionMenu.memorySaved');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('names the reason of a refusal', async () => {
+    const {component, memory, toast} = create({personalMemory: true});
+    component.target.set(thread());
+    memory.requestReview.mockRejectedValue({status: 409, error: {detail: {code: 'switched_off'}}});
+    await component.saveToMemory();
+    expect(toast.warning).toHaveBeenCalledWith('nav.sessionMenu.memoryRefused.switched_off');
+    expect(memory.reviewStatus).not.toHaveBeenCalled();
+  });
+
+  it('says when there was nothing new, and when it failed', async () => {
+    const {component, memory, toast} = create({personalMemory: true});
+    component.target.set(thread());
+    memory.requestReview.mockResolvedValue({...pending, state: 'done', result: 'nothing_new'});
+    await component.saveToMemory();
+    expect(toast.info).toHaveBeenCalledWith('nav.sessionMenu.memoryNothingNew');
+    memory.requestReview.mockResolvedValue({...pending, state: 'dead'});
+    await component.saveToMemory();
+    expect(toast.danger).toHaveBeenCalledWith('nav.sessionMenu.memoryFailed');
   });
 });

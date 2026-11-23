@@ -520,6 +520,9 @@ DEFAULT_CREATION = [
     ("run_queue_reaper_loop", False, None),
     ("stateless_pod_deletion_cost_loop", False, "stateless-pod-deletion-cost"),
     ("SessionMemoryEffectDrain.run_drain", False, "session-memory-effect-drain"),
+    # The personal memory review reuses that drain loop for its own rows.
+    ("MemoryReviewRuntime.run_drain", False, "memory-review-drain"),
+    ("MemoryReviewRuntime.run_scan", True, "memory-review-scan"),
     ("CompletionMonitor.run", False, "completion-monitor"),
     ("ChatPoolStallWatch.run", False, "chat-pool-stall-watch"),
     ("security_events_prune_sweeper", False, None),
@@ -580,6 +583,8 @@ DEFAULT_SHUTDOWN = [
     "run_queue_reaper_loop",
     "stateless_pod_deletion_cost_loop",
     "SessionMemoryEffectDrain.run_drain",
+    "MemoryReviewRuntime.run_drain",
+    "MemoryReviewRuntime.run_scan",
     "CompletionMonitor.run",
     "ChatPoolStallWatch.run",
     "security_events_prune_sweeper",
