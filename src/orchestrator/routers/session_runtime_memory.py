@@ -16,7 +16,11 @@ off reaches running sessions at once while their tool list stays as it was.
 
 * ``GET /api/session-runtime/personal-memory``: the note, read at turn start;
 * ``POST /api/session-runtime/personal-memory/edits``: line operations as one
-  commit, answered with the result text of Appendix A.3.
+  commit, answered with the result text of Appendix A.3;
+* ``POST /api/session-runtime/past-sessions/search|list|read``: the user's
+  earlier sessions in the session's project (§4.5), answered with the text
+  the model reads. The scope is the credential's user and project; the
+  arguments only narrow it.
 """
 
 from __future__ import annotations
@@ -29,7 +33,9 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
 import shared.personal_memory as lines
+from orchestrator.database.repositories.past_sessions import PastSessionScope
 from orchestrator.security.access import require_internal_service
+from orchestrator.services import past_sessions
 from orchestrator.services import personal_memory as memory
 from orchestrator.services.runtime_actor import authorize_runtime_actor_session
 
@@ -54,6 +60,26 @@ class MemoryToolEdits(BaseModel):
     operations: list[dict[str, Any]] = Field(
         ..., description='Line operations: {"op": "add"|"replace"|"remove", ...}'
     )
+
+
+class PastSessionSearch(BaseModel):
+    pattern: str | None = None
+    literal: bool | None = None
+    after: str | None = None
+    before: str | None = None
+    max_matches: int | None = None
+
+
+class PastSessionList(BaseModel):
+    after: str | None = None
+    before: str | None = None
+
+
+class PastSessionRead(BaseModel):
+    session: str | None = None
+    message_seq: int | None = None
+    messages_before: int | None = None
+    messages_after: int | None = None
 
 
 async def _caller(
@@ -134,4 +160,95 @@ async def edit_personal_memory(
         "changed": bool(saved.edit and saved.edit.changed),
         "text": saved.text,
         **_state(saved.note),
+    }
+
+
+async def _past(
+    request: Request, dependencies: SessionRuntimeMemoryDependencies, action: str
+) -> tuple[memory.SessionCaller, str | None]:
+    caller = await _caller(request, dependencies, action)
+    return caller, await memory.past_sessions_refusal(caller, dependencies.memory)
+
+
+def _scope(caller: memory.SessionCaller) -> PastSessionScope:
+    return PastSessionScope(user_id=caller.user_id, project_id=caller.project_id)
+
+
+@router.post("/past-sessions/search")
+async def search_past_sessions(
+    body: PastSessionSearch,
+    request: Request,
+    *,
+    dependencies: SessionRuntimeMemoryDependencies = Depends(
+        get_session_runtime_memory_dependencies
+    ),
+) -> dict[str, Any]:
+    """``chat_search``: matching lines of the user's earlier sessions in this
+    project, newest first, with the lines around them."""
+    caller, refusal = await _past(request, dependencies, "past_sessions_search")
+    if refusal is not None:
+        return {"text": refusal}
+    return {
+        "text": await past_sessions.search(
+            dependencies.store,
+            _scope(caller),
+            pattern=body.pattern,
+            literal=bool(body.literal),
+            after=body.after,
+            before=body.before,
+            max_matches=body.max_matches,
+            current=caller.thread_id,
+        )
+    }
+
+
+@router.post("/past-sessions/list")
+async def list_past_sessions(
+    body: PastSessionList,
+    request: Request,
+    *,
+    dependencies: SessionRuntimeMemoryDependencies = Depends(
+        get_session_runtime_memory_dependencies
+    ),
+) -> dict[str, Any]:
+    """``chat_list``: the user's earlier sessions in this project, most recent
+    first, with how each starts."""
+    caller, refusal = await _past(request, dependencies, "past_sessions_list")
+    if refusal is not None:
+        return {"text": refusal}
+    return {
+        "text": await past_sessions.list_sessions(
+            dependencies.store,
+            _scope(caller),
+            after=body.after,
+            before=body.before,
+            current=caller.thread_id,
+        )
+    }
+
+
+@router.post("/past-sessions/read")
+async def read_past_session(
+    body: PastSessionRead,
+    request: Request,
+    *,
+    dependencies: SessionRuntimeMemoryDependencies = Depends(
+        get_session_runtime_memory_dependencies
+    ),
+) -> dict[str, Any]:
+    """``chat_read``: messages of one earlier session, around a message or
+    from the start."""
+    caller, refusal = await _past(request, dependencies, "past_sessions_read")
+    if refusal is not None:
+        return {"text": refusal}
+    return {
+        "text": await past_sessions.read_session(
+            dependencies.store,
+            _scope(caller),
+            session=body.session,
+            message_seq=body.message_seq,
+            messages_before=body.messages_before,
+            messages_after=body.messages_after,
+            current=caller.thread_id,
+        )
     }

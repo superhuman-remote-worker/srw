@@ -269,6 +269,21 @@ async def session_refusal(
     return None
 
 
+async def past_sessions_refusal(
+    caller: SessionCaller, deps: PersonalMemoryDependencies
+) -> str | None:
+    """Why a running session may not search its user's earlier sessions now,
+    or None (§4.5, Appendix A.3). The project's memory switch does not stop
+    it: the sessions are the project's own (§4.10)."""
+    stored = await deps.store.get_session_memory_grant(caller.thread_id)
+    if not stored or not stored[1] or not deps.enabled():
+        return lines.PAST_SESSIONS_NOT_AVAILABLE
+    row = await deps.store.get_user_memory(caller.user_id)
+    if row and row.get("paused"):
+        return lines.PAST_SESSIONS_NOT_AVAILABLE
+    return None
+
+
 # -- the mirror ----------------------------------------------------------------
 
 

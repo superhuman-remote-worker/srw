@@ -28,7 +28,7 @@ from langchain_core.messages import BaseMessage
 from agent.core.context import ContextConfig, ContextManager
 from agent.core.summarizer import load_summarizer_prompt
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
-from shared.personal_memory import personal_memory_granted
+from shared.personal_memory import past_sessions_granted, personal_memory_granted
 from shared.runtime.core.loader import (
     AgentConfig,
     FileResolver,
@@ -3198,16 +3198,25 @@ class PersistentSession:
         # Personal memory is a code grant: the four tools are bound exactly when
         # the session's stored grant says so, and removed otherwise, even from
         # a config that names them (personal_memory.md §4.3, F26).
-        from shared.tool_catalog.definitions import PERSONAL_MEMORY_TOOL_NAMES
+        from shared.tool_catalog.definitions import (
+            PAST_SESSIONS_TOOL_NAMES,
+            PERSONAL_MEMORY_TOOL_NAMES,
+        )
 
-        if personal_memory_granted(self.personal_memory_grant):
-            for name in PERSONAL_MEMORY_TOOL_NAMES:
-                if name not in tool_names:
-                    tool_names.append(name)
-        else:
-            tool_names = [
-                name for name in tool_names if name not in PERSONAL_MEMORY_TOOL_NAMES
-            ]
+        for granted, names in (
+            (
+                personal_memory_granted(self.personal_memory_grant),
+                PERSONAL_MEMORY_TOOL_NAMES,
+            ),
+            (
+                past_sessions_granted(self.personal_memory_grant),
+                PAST_SESSIONS_TOOL_NAMES,
+            ),
+        ):
+            if granted:
+                tool_names.extend(name for name in names if name not in tool_names)
+            else:
+                tool_names = [name for name in tool_names if name not in names]
 
         # Fleet Management is the UI-facing group for SRW control-plane tools.
         # Experts & Skills and Automations & Loops are separate groups keyed by

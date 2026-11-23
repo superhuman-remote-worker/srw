@@ -533,6 +533,9 @@ GET    /api/resources/{resource_id}                                             
 POST   /api/resources/{resource_id}/outcome                                             pat=admin           gated:require_approved_user
 POST   /api/runtime-actors/authorize                                                    pat=refused         internal:require_internal
 POST   /api/runtime-actors/refresh                                                      pat=refused         internal:require_internal
+POST   /api/session-runtime/past-sessions/list                                          pat=refused         internal:require_internal_service
+POST   /api/session-runtime/past-sessions/read                                          pat=refused         internal:require_internal_service
+POST   /api/session-runtime/past-sessions/search                                        pat=refused         internal:require_internal_service
 GET    /api/session-runtime/personal-memory                                             pat=refused         internal:require_internal_service
 POST   /api/session-runtime/personal-memory/edits                                       pat=refused         internal:require_internal_service
 GET    /api/sessions/{thread_id}/connection                                             pat=chat:write      gated:require_approved_user

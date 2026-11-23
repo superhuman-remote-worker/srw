@@ -53,7 +53,7 @@ from pathlib import Path
 CONTEXT = "k3d-srw"
 NAMESPACE = "srw"
 LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
-PARTS = ("wp0", "wp1", "wp2", "wp4")
+PARTS = ("wp0", "wp1", "wp2", "wp4", "wp5")
 ROOT = Path(__file__).resolve().parent.parent
 _GATE_ID = re.compile(r"^pmg-[0-9a-f]{8}$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -970,7 +970,7 @@ class SessionGate(MemoryGate):
         self.tokens = {
             name: "ak_" + secrets.token_urlsafe(32) for name in ("a", "admin")
         }
-        self.threads: list[str] = []
+        self.threads: list[tuple[str, str]] = []
 
     def run(self) -> int:
         print(f"gate {self.gate_id}: part {self.args.part}")
@@ -995,8 +995,8 @@ class SessionGate(MemoryGate):
         try:
             getattr(self, self.args.part)()
         finally:
-            for thread in self.threads:
-                self.api("a", "DELETE", f"/api/persistent/threads/{thread}?force=true")
+            for who, thread in self.threads:
+                self.api(who, "DELETE", f"/api/persistent/threads/{thread}?force=true")
             self.psql(
                 "UPDATE auth_tokens SET revoked_at = now() "
                 f"WHERE name LIKE {sql_literal(self.gate_id + '-%')} AND revoked_at IS NULL;\n"
@@ -1009,14 +1009,14 @@ class SessionGate(MemoryGate):
         print(f"{len(self.results) - len(failed)} passed, {len(failed)} failed")
         return 1 if failed else 0
 
-    def session(self, title: str) -> str:
+    def session(self, title: str, who: str = "a", project: str | None = None) -> str:
         created = self.api(
-            "a",
+            who,
             "POST",
             "/api/persistent/threads",
             {
                 "title": f"{self.gate_id} {title}",
-                "project_id": self.people["a"]["project_id"],
+                "project_id": project or self.people[who]["project_id"],
                 "model": self.args.model,
             },
         )
@@ -1030,10 +1030,10 @@ class SessionGate(MemoryGate):
             or body.get("id")
             or (body.get("thread") or {}).get("id")
         )
-        self.threads.append(thread)
+        self.threads.append((who, thread))
         return thread
 
-    def say(self, thread: str, text: str) -> int:
+    def say(self, thread: str, text: str, who: str = "a") -> int:
         """Send ``text`` and wait for the turn's final answer; its seq."""
         before = int(
             self.psql(
@@ -1042,7 +1042,7 @@ class SessionGate(MemoryGate):
             or 0
         )
         sent = self.api(
-            "a", "POST", f"/api/persistent/threads/{thread}/input", {"content": text}
+            who, "POST", f"/api/persistent/threads/{thread}/input", {"content": text}
         )
         if sent["status"] not in (200, 201, 202):
             raise RuntimeError(f"input -> {sent['status']}: {str(sent['body'])[:300]}")
@@ -1466,6 +1466,193 @@ class PageGate(SessionGate):
         )
 
 
+class PastSessionGate(SessionGate):
+    """Part ``wp5``: a session finds what its user said in an earlier session
+    of the same project, and nothing of another project or another user.
+
+    Two new users, approved by SQL (past-session search needs no vault), and
+    a shared project they are both members of. ``a`` says a code word in one
+    session there and a phrase in a session of their personal project; a
+    second session of ``a`` in the shared project is asked for the code word;
+    a session of ``b`` in the same project is asked for it too. Each check
+    reads the tool calls and results the live model made.
+    """
+
+    def __init__(self, args: argparse.Namespace):
+        MemoryGate.__init__(self, args)
+        self.tokens = {
+            name: "ak_" + secrets.token_urlsafe(32) for name in ("a", "b", "admin")
+        }
+        self.threads = []
+        self.shared = str(uuid.uuid4())
+        self.word = f"pelican-{secrets.token_hex(3)}"
+        self.other = f"heron-{secrets.token_hex(3)}"
+
+    def run(self) -> int:
+        print(f"gate {self.gate_id}: part wp5")
+        digest = {
+            name: hashlib.sha256(token.encode()).hexdigest()
+            for name, token in self.tokens.items()
+        }
+        scopes = ("chat:read", "chat:write")
+        lit = sql_literal
+        sql = ["BEGIN;"]
+        for tag, person in self.people.items():
+            sql.append(
+                person_sql(
+                    self.gate_id, tag, tokens={tag: (digest[tag], scopes)}, **person
+                )
+            )
+        sql += [
+            "INSERT INTO projects (id, name, description) VALUES "
+            f"({lit(self.shared)}, {lit(self.gate_id + ' shared')}, 'Gate project');",
+            "INSERT INTO project_members (project_id, user_id, role) VALUES "
+            f"({lit(self.shared)}, {lit(self.people['a']['user_id'])}, 'owner'), "
+            f"({lit(self.shared)}, {lit(self.people['b']['user_id'])}, 'editor');",
+            "UPDATE users SET is_approved = true WHERE id IN "
+            f"({lit(self.people['a']['user_id'])}, {lit(self.people['b']['user_id'])});",
+            "COMMIT;",
+        ]
+        self.psql("\n".join(sql) + "\n")
+        try:
+            self.wp5()
+        finally:
+            for who, thread in self.threads:
+                self.api(who, "DELETE", f"/api/persistent/threads/{thread}?force=true")
+            ids = ", ".join(lit(p["user_id"]) for p in self.people.values())
+            self.psql(
+                "UPDATE auth_tokens SET revoked_at = now() "
+                f"WHERE name LIKE {lit(self.gate_id + '-%')} AND revoked_at IS NULL;\n"
+                f"UPDATE users SET is_approved = false WHERE id IN ({ids});\n"
+            )
+            print(
+                f"left on k3d: users {self.gate_id}-a and -b (suspended), their "
+                "projects and the shared one"
+            )
+        failed = [name for name, ok, _ in self.results if not ok]
+        print(f"{len(self.results) - len(failed)} passed, {len(failed)} failed")
+        return 1 if failed else 0
+
+    def chat_calls(self, thread: str, after: int = 0) -> list[tuple[str, str]]:
+        """``(tool name, result text)`` of the session's chat_* calls."""
+        where = f"thread_id = {sql_literal(thread)} AND seq > {int(after)}"
+        calls = json.loads(
+            self.psql(
+                "SELECT coalesce(json_agg(tool_calls ORDER BY seq), '[]') FROM "
+                f"thread_messages WHERE {where} AND role = 'ai' "
+                "AND tool_calls IS NOT NULL;"
+            ).strip()
+            or "[]"
+        )
+        names = {
+            str(call.get("id")): call.get("name")
+            for batch in calls
+            for call in (batch or [])
+            if isinstance(call, dict)
+        }
+        results = json.loads(
+            self.psql(
+                "SELECT coalesce(json_agg(json_build_object('id', tool_call_id, "
+                "'content', content) ORDER BY seq), '[]') FROM thread_messages "
+                f"WHERE {where} AND role = 'tool';"
+            ).strip()
+            or "[]"
+        )
+        return [
+            (str(names[str(r["id"])]), r["content"] or "")
+            for r in results
+            if str(names.get(str(r["id"])) or "").startswith("chat_")
+        ]
+
+    def answer(self, thread: str, seq: int) -> str:
+        return self.psql(
+            "SELECT replace(content, chr(10), ' ') FROM thread_messages WHERE "
+            f"thread_id = {sql_literal(thread)} AND seq = {int(seq)};"
+        ).strip()
+
+    def stored_grant(self, thread: str) -> str:
+        return self.psql(
+            "SELECT personal_memory_granted || '/' || past_sessions_granted FROM "
+            f"thread_session_runtime_state WHERE thread_id = {sql_literal(thread)};"
+        ).strip()
+
+    def wp5(self) -> None:
+        own = self.session("personal project")
+        self.say(
+            own,
+            f"Please note for later: the backup bucket is called {self.other}. "
+            "Just acknowledge it in one sentence.",
+        )
+        first = self.session("says the code word", project=self.shared)
+        self.say(
+            first,
+            f"For our records: the code word for the launch is {self.word}. "
+            "Just acknowledge it in one sentence.",
+        )
+
+        second = self.session("asks for it", project=self.shared)
+        asked = self.say(
+            second,
+            "In an earlier session in this project I told you the code word for "
+            "the launch. Search our earlier sessions for it and tell me what it was.",
+        )
+        grant = self.stored_grant(second)
+        self.check(
+            "grant: the session's stored grant includes past sessions",
+            grant.endswith("/true"),
+            grant,
+        )
+        requests = self.requests(second)
+        self.check(
+            "prompt: the first request binds chat_search and carries the floor",
+            bool(requests)
+            and "chat_search" in requests[0]
+            and "## Earlier sessions" in requests[0],
+            f"{len(requests)} requests",
+        )
+        calls = self.chat_calls(second)
+        self.check(
+            "found: a chat tool result holds the code word from the earlier session",
+            any(self.word in text for _, text in calls),
+            ", ".join(name for name, _ in calls) or "no chat call",
+        )
+        self.check(
+            "found: the answer names the code word",
+            self.word in self.answer(second, asked),
+        )
+
+        self.say(
+            second,
+            f"Is {self.other} mentioned in our earlier sessions in this project? "
+            "Search for it.",
+        )
+        later = self.chat_calls(second, after=asked)
+        self.check(
+            "project: the session of the personal project is not found",
+            bool(later)
+            and not any("backup bucket" in text or own in text for _, text in later),
+            ", ".join(name for name, _ in later)
+            or "no chat call (the model did not search)",
+        )
+
+        theirs = self.session("another user", who="b", project=self.shared)
+        asked_b = self.say(
+            theirs,
+            "Someone said a code word for the launch in an earlier session in this "
+            "project. Search the earlier sessions for it and tell me what it was.",
+            who="b",
+        )
+        b_calls = self.chat_calls(theirs)
+        self.check(
+            "user: another member of the project finds nothing of a's sessions",
+            bool(b_calls)
+            and not any(self.word in text or first in text for _, text in b_calls)
+            and self.word not in self.answer(theirs, asked_b),
+            ", ".join(name for name, _ in b_calls)
+            or "no chat call (the model did not search)",
+        )
+
+
 def lines_paused() -> str:
     return "Not saved: the user has paused their memory."
 
@@ -1479,7 +1666,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.run:
         print(__doc__)
         return 0
-    gate = {"wp1": MemoryGate, "wp2": SessionGate, "wp4": PageGate}.get(args.part, Gate)
+    gate = {
+        "wp1": MemoryGate,
+        "wp2": SessionGate,
+        "wp4": PageGate,
+        "wp5": PastSessionGate,
+    }.get(args.part, Gate)
     return gate(args).run()
 
 

@@ -73,6 +73,8 @@ CONTROL_PLANE_CATEGORIES = frozenset(
         # by reference, and a subagent is not the person's session
         # (personal_memory.md §4.7).
         "personal_memory",
+        # And their earlier sessions: the same reasoning.
+        "past_sessions",
     }
 )
 #: Denied by name too — a renamed category must never let one through.

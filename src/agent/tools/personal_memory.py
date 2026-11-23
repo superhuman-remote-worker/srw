@@ -37,6 +37,11 @@ from shared.tool_catalog.definitions import (
 )
 
 from agent.tools.context import ToolContext
+from agent.tools.session_runtime_client import (
+    answer_of,
+    orchestrator_url,
+    session_runtime_post,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,51 +105,21 @@ class _FailureCount:
 
 
 def _orchestrator_url() -> str:
-    return os.getenv("ORCHESTRATOR_URL", "http://localhost:8085").rstrip("/")
+    return orchestrator_url()
 
 
 def _post_edits(context: ToolContext, operations: list[dict]) -> dict:
     """One call of the agent route; the orchestrator's answer, or a refusal
     in the same shape when it cannot be reached."""
-    actor = getattr(context, "runtime_actor", None)
-    if not isinstance(actor, RuntimeActorContext) or not actor.access_credential:
-        return {"saved": False, "text": lines.NOT_AVAILABLE}
-    base = _orchestrator_url()
-    headers: dict[str, str] = {}
-    internal_key = os.getenv("MCP_INTERNAL_KEY", "")
-    if internal_key:
-        headers["X-Internal-Key"] = internal_key
     try:
-        with httpx.Client(timeout=REQUEST_TIMEOUT, headers=headers) as client:
-            if actor.access_needs_refresh() and actor.refresh_credential:
-                refreshed = client.post(
-                    f"{base}/api/runtime-actors/refresh",
-                    headers={RUNTIME_ACTOR_REFRESH_HEADER: actor.refresh_credential},
-                )
-                if refreshed.status_code != 200 or not actor.apply_refreshed_payload(
-                    (refreshed.json() or {}).get("runtime_actor")
-                ):
-                    return {"saved": False, "text": lines.NOT_AVAILABLE}
-            response = client.post(
-                f"{base}{EDITS_PATH}",
-                headers={RUNTIME_ACTOR_HEADER: str(actor.access_credential)},
-                json={"operations": operations},
-            )
+        response = session_runtime_post(
+            context, EDITS_PATH, {"operations": operations}, timeout=REQUEST_TIMEOUT
+        )
     except Exception as exc:  # noqa: BLE001 - a lost answer is "not saved"
         logger.warning("personal memory call failed: %s", type(exc).__name__)
         return {"saved": False, "text": lines.VAULT_UNREACHABLE}
-    if response.status_code != 200:
-        logger.warning("personal memory call answered %s", response.status_code)
-        return {"saved": False, "text": lines.NOT_AVAILABLE}
-    try:
-        body = response.json()
-    except ValueError:
-        return {"saved": False, "text": lines.NOT_AVAILABLE}
-    return (
-        body
-        if isinstance(body, dict)
-        else {"saved": False, "text": lines.NOT_AVAILABLE}
-    )
+    body = answer_of(response)
+    return body if body is not None else {"saved": False, "text": lines.NOT_AVAILABLE}
 
 
 READ_PATH = "/api/session-runtime/personal-memory"

@@ -1317,6 +1317,66 @@ PERSONAL_MEMORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
 PERSONAL_MEMORY_TOOL_NAMES: tuple[str, ...] = tuple(PERSONAL_MEMORY_TOOLS_METADATA)
 
 
+# Past sessions (personal_memory.md §4.5): a human session's search over its
+# user's earlier sessions in the same project, word for word. A code grant of
+# its own: it stays when the project's memory switch is off.
+_PAST_SESSIONS_GATE = (
+    "the session's stored grant includes past sessions (personal_memory.md §4.2)"
+)
+PAST_SESSIONS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
+    "chat_search": {
+        "module": "past_sessions",
+        "function": "chat_search",
+        "description": (
+            "Search your earlier sessions with this user in this project, word "
+            "for word. pattern: a regular expression, case-insensitive, matched "
+            "per line (\\b for a word boundary), or a text with literal set to "
+            "true. after, before: ISO dates or times in UTC. max_matches: lines "
+            "to show (default 30, at most 100). Returns the matching lines with "
+            "the lines around them, newest first."
+        ),
+        "category": "past_sessions",
+        "effect": "read",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PAST_SESSIONS_GATE,
+    },
+    "chat_list": {
+        "module": "past_sessions",
+        "function": "chat_list",
+        "description": (
+            "List your earlier sessions with this user in this project, most "
+            "recent first, with how each starts. after, before: ISO dates or "
+            "times in UTC."
+        ),
+        "category": "past_sessions",
+        "effect": "read",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PAST_SESSIONS_GATE,
+    },
+    "chat_read": {
+        "module": "past_sessions",
+        "function": "chat_read",
+        "description": (
+            "Read the messages of one earlier session. session: its id from "
+            "chat_search or chat_list. message_seq: a message number from "
+            "chat_search, to read around it; without it, from the start. "
+            "messages_before, messages_after: how many around it (at most 30 "
+            "in all)."
+        ),
+        "category": "past_sessions",
+        "effect": "read",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PAST_SESSIONS_GATE,
+    },
+}
+
+#: The three tools, in the order they are bound.
+PAST_SESSIONS_TOOL_NAMES: tuple[str, ...] = tuple(PAST_SESSIONS_TOOLS_METADATA)
+
+
 # repo/repo_tools
 REPO_TOOLS_METADATA = {
     "repo_checkout": {

@@ -53,6 +53,7 @@ for _metadata_group in (
     _definitions.PRODUCT_HELP_TOOLS_METADATA,
     _definitions.PRODUCT_CAPABILITY_TOOLS_METADATA,
     _definitions.PERSONAL_MEMORY_TOOLS_METADATA,
+    _definitions.PAST_SESSIONS_TOOLS_METADATA,
     _definitions.LOOP_PLAN_TOOLS_METADATA,
     _definitions.SESSION_TASK_METADATA,
     _definitions.DELEGATE_AGENT_METADATA,
@@ -172,6 +173,8 @@ CODE_GRANTED_CATEGORIES: Dict[str, str] = {
     # No ToolsConfig field: a config cannot list these, and the session
     # removes the names unless its stored grant includes them.
     "personal_memory": "a human session's stored personal memory grant "
+    "(personal_memory.md §4.2)",
+    "past_sessions": "a human session's stored grant includes past sessions "
     "(personal_memory.md §4.2)",
 }
 

@@ -43,6 +43,7 @@ from agent.tools.orchestrator import create_orchestrator_tools
 from agent.tools.orchestrator.catalog import create_catalog_tools
 from agent.tools.orchestrator.workflows import create_workflow_tools
 from agent.tools.product_capabilities import create_product_capability_tools
+from agent.tools.past_sessions import create_past_session_tools
 from agent.tools.personal_memory import create_personal_memory_tools
 from agent.tools.product_help import create_product_help_tools
 from agent.tools.research import create_browser_direct_tools, create_research_tools
@@ -584,6 +585,15 @@ def load_tools(tool_names: List[str], context: ToolContext) -> List[Any]:
             if tool.name in requested:
                 all_tools.append(tool)
                 logger.debug(f"Loaded personal_memory tool: {tool.name}")
+
+    # Past sessions: the user's earlier sessions in this project, from the
+    # same stored grant.
+    if "past_sessions" in tools_by_category:
+        requested = set(tools_by_category["past_sessions"])
+        for tool in create_past_session_tools(context):
+            if tool.name in requested:
+                all_tools.append(tool)
+                logger.debug(f"Loaded past_sessions tool: {tool.name}")
 
     # Direct browser control tools
     if "browser_direct" in tools_by_category:

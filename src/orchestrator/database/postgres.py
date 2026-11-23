@@ -122,6 +122,10 @@ from orchestrator.services.datasource_policy_errors import (
 from orchestrator.database.repositories.personal_memory import (
     PersonalMemoryRepository,
 )
+from orchestrator.database.repositories.past_sessions import (
+    PastSessionScope,
+    PastSessionsRepository,
+)
 from orchestrator.database.repositories.contacts import (
     CONTACT_OPT_IN_DEFAULT as CONTACT_OPT_IN_DEFAULT,
     _CONTACT_SELECT as _CONTACT_SELECT,
@@ -3638,6 +3642,7 @@ class PostgresDB:
         self._pool: Optional[asyncpg.Pool] = None
         self._contacts = ContactsRepository(lambda: self.acquire())
         self._personal_memory = PersonalMemoryRepository(lambda: self.acquire())
+        self._past_sessions = PastSessionsRepository(lambda: self.acquire())
         self._queries: Dict[str, str] = {}  # Cache for loaded queries
         self._migrations_dir: Path = migrations_dir or MIGRATIONS_APP_DIR
         # Long lifecycle owners need a dedicated PostgreSQL session because
@@ -61028,6 +61033,28 @@ class PostgresDB:
         return await self._personal_memory.set_project_personal_memory(
             project_id, enabled
         )
+
+    # -- Past-session search (features/personal_memory.md §4.5) --
+
+    async def search_past_sessions(
+        self, scope: PastSessionScope, regex: str, **options: Any
+    ) -> tuple[list[dict[str, Any]], int, int, list[dict[str, Any]]]:
+        return await self._past_sessions.search_past_sessions(scope, regex, **options)
+
+    async def list_past_sessions(
+        self, scope: PastSessionScope, **options: Any
+    ) -> tuple[list[dict[str, Any]], int]:
+        return await self._past_sessions.list_past_sessions(scope, **options)
+
+    async def past_session_seqs(
+        self, scope: PastSessionScope, session_id: str
+    ) -> list[int]:
+        return await self._past_sessions.past_session_seqs(scope, session_id)
+
+    async def past_session_messages(
+        self, scope: PastSessionScope, session_id: str, seqs: list[int]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        return await self._past_sessions.past_session_messages(scope, session_id, seqs)
 
     async def is_personal_project_owner(self, project_id: str, user_id: str) -> bool:
         """Whether ``user_id`` is the person whose personal project this is."""
