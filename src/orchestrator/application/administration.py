@@ -15,6 +15,7 @@ import os
 
 from orchestrator.application import (
     access as access_composition,
+    account_retirement as account_retirement_composition,
     controls as controls_composition,
     preparation as preparation_composition,
     projects as projects_composition,
@@ -177,6 +178,11 @@ def user_administration_dependencies(
             ),
             datasource_defaults_on_omission=deployment_gates.datasource_defaults_on_omission,
             personal_memory_enabled=deployment_gates.personal_memory_enabled,
+            retire_account=lambda user_id, requested_by: (
+                account_retirement_composition.retire_account(
+                    resources, user_id, requested_by
+                )
+            ),
         ),
         require_admin=functools.partial(access_composition.require_admin, resources),
         require_approved_user=auth.require_approved_user,

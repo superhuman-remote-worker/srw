@@ -116,6 +116,9 @@ class UserAdministrationDependencies:
     datasource_scope_auto_attach_v1_enabled: Callable[[], bool]
     datasource_defaults_on_omission: Callable[[], bool]
     personal_memory_enabled: Callable[[], bool] = lambda: False
+    #: ``(user_id, requested_by) -> status``: account retirement
+    #: (``services.account_retirement``). None keeps the old row delete.
+    retire_account: Callable[[str, str | None], Awaitable[dict[str, Any]]] | None = None
 
 
 def _actor(admin: Mapping[str, Any]) -> str:
@@ -380,14 +383,23 @@ async def update_user(
 
 
 async def delete_user(
-    *, user_id: str, dependencies: UserAdministrationDependencies
-) -> dict[str, str]:
-    """Delete a user.
+    *,
+    user_id: str,
+    dependencies: UserAdministrationDependencies,
+    requested_by: str | None = None,
+) -> dict[str, Any]:
+    """Delete a user: retire the account.
 
-    Self-service deletion isn't exposed yet — it needs Keycloak sync and
-    explicit handling of orphaned jobs/threads/project_members. Add a
-    separate endpoint if/when the cockpit needs it.
+    The retirement (personal_memory.md §4.9) suspends the user, ends and
+    deletes their sessions, cancels their jobs, deletes their forge account,
+    the user row and then their personal project with its vault. It runs as
+    far as it can now; a sweeper finishes the rest. ``status`` is
+    ``retired`` when it is done, else ``retiring`` with the step it waits on.
+    Self-service deletion isn't exposed.
     """
+    retire = getattr(dependencies, "retire_account", None)
+    if retire is not None:
+        return await retire(user_id, requested_by)
     # The user's cloud root goes with the account; its credential is revoked
     # in the cloud once the delete succeeded (main cloud slice 4).
     revoke_cloud_root = await retirement_revoke(

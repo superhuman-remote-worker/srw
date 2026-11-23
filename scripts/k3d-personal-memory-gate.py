@@ -53,7 +53,7 @@ from pathlib import Path
 CONTEXT = "k3d-srw"
 NAMESPACE = "srw"
 LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
-PARTS = ("wp0", "wp1", "wp2", "wp4", "wp5", "wp6", "wp7")
+PARTS = ("wp0", "wp1", "wp2", "wp4", "wp5", "wp6", "wp7", "wp8")
 ROOT = Path(__file__).resolve().parent.parent
 _GATE_ID = re.compile(r"^pmg-[0-9a-f]{8}$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -1847,6 +1847,88 @@ class RecallGate(PastSessionGate):
         )
 
 
+class RetireGate(SessionGate):
+    """Part ``wp8``: an admin retires a throwaway account, and nothing of it
+    is left: no forge account, no vault, no user row, no mirror row, no
+    session, no personal project (§4.9).
+
+    One new user is admitted (forge account, vault), saves a line and starts
+    a session. The admin's ``DELETE /api/users/{id}`` begins the retirement;
+    the gate repeats it (it drives the retirement when due, as the leader's
+    sweeper does) until it answers ``retired``.
+    """
+
+    def wp8(self) -> None:
+        person = self.people["a"]
+        vault, owner = self.admit()
+        login = self.forge_login(person["sub"])
+        self.check("setup: the forge account exists", bool(login), str(login))
+        saved = self.api(
+            "a",
+            "POST",
+            "/api/me/memory/edits",
+            {"operations": [{"op": "add", "text": "Throwaway line"}]},
+        )
+        self.check(
+            "setup: a line is saved", saved["status"] == 200, str(saved["status"])
+        )
+        thread = self.session("to be retired")
+        self.say(thread, "Hello! One short sentence back, please.")
+
+        deadline = time.time() + self.args.turn_timeout * 2
+        answer: dict = {}
+        while time.time() < deadline:
+            answer = self.api("admin", "DELETE", f"/api/users/{person['user_id']}")[
+                "body"
+            ]
+            if isinstance(answer, dict) and answer.get("status") == "retired":
+                break
+            time.sleep(10)
+        self.check(
+            "retire: the admin's delete ends in 'retired'",
+            isinstance(answer, dict) and answer.get("status") == "retired",
+            str(answer)[:200],
+        )
+        self.threads = []  # deleted with the account
+        lit = sql_literal
+        left = self.psql(
+            f"SELECT (SELECT count(*) FROM users WHERE id = {lit(person['user_id'])}) || '/' || "
+            f"(SELECT count(*) FROM user_memories WHERE user_id = {lit(person['user_id'])}) || '/' || "
+            f"(SELECT count(*) FROM threads WHERE id = {lit(thread)}) || '/' || "
+            f"(SELECT count(*) FROM projects WHERE id = {lit(person['project_id'])}) || '/' || "
+            f"(SELECT step FROM user_retirements WHERE user_id = {lit(person['user_id'])});"
+        ).strip()
+        self.check(
+            "database: no user, mirror row, session or personal project; the row is done",
+            left == "0/0/0/0/done",
+            left,
+        )
+        self.check(
+            "forge: the account is gone",
+            not self.forge_login(person["sub"]),
+        )
+        repo = self.call(
+            to="forge", method="GET", path=f"/api/v1/repos/{owner}/{vault}"
+        )
+        self.check(
+            "forge: the vault is gone", repo["status"] == 404, str(repo["status"])
+        )
+
+    def forge_login(self, sub: str):
+        found = self.call(
+            to="forge",
+            method="GET",
+            path="/api/v1/admin/users",
+            params={"login_name": sub},
+        )
+        users = (
+            found["body"]
+            if found["status"] == 200 and isinstance(found["body"], list)
+            else []
+        )
+        return next((u["login"] for u in users if u.get("login_name") == sub), None)
+
+
 def lines_paused() -> str:
     return "Not saved: the user has paused their memory."
 
@@ -1867,6 +1949,7 @@ def main(argv: list[str] | None = None) -> int:
         "wp5": PastSessionGate,
         "wp6": ReviewGate,
         "wp7": RecallGate,
+        "wp8": RetireGate,
     }.get(args.part, Gate)
     return gate(args).run()
 

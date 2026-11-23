@@ -253,15 +253,13 @@ async def delete_user(
         get_user_administration_dependencies
     ),
 ) -> dict[str, str]:
-    """Delete a user. Admin-only.
-
-    Self-service deletion isn't exposed yet — it needs Keycloak sync and
-    explicit handling of orphaned jobs/threads/project_members. Add a
-    separate endpoint if/when the cockpit needs it.
-    """
-    await dependencies.require_admin(request)
+    """Retire a user's account (see ``services.user_administration.delete_user``).
+    Admin-only; an admin cannot retire their own account."""
+    admin = await dependencies.require_admin(request)
     return await user_administration.delete_user(
-        user_id=user_id, dependencies=dependencies.operations
+        user_id=user_id,
+        dependencies=dependencies.operations,
+        requested_by=str(admin.get("id")) if admin and admin.get("id") else None,
     )
 
 

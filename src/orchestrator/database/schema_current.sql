@@ -34744,6 +34744,42 @@ COMMENT ON COLUMN public.user_memories.last_writer IS 'agent, review, user or sy
 
 
 --
+-- Name: user_retirements; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.user_retirements (
+    user_id uuid NOT NULL,
+    keycloak_sub text,
+    forge_login text,
+    personal_project_id uuid,
+    step text DEFAULT 'end_work'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    last_error text,
+    requested_by uuid,
+    requested_at timestamp with time zone DEFAULT now() NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    completed_at timestamp with time zone,
+    CONSTRAINT user_retirements_done_check CHECK (((step = 'done'::text) = (completed_at IS NOT NULL))),
+    CONSTRAINT user_retirements_step_check CHECK ((step = ANY (ARRAY['end_work'::text, 'delete_sessions'::text, 'forge_account'::text, 'user_row'::text, 'personal_project'::text, 'done'::text])))
+);
+
+
+--
+-- Name: TABLE user_retirements; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.user_retirements IS 'Accounts being retired, one row each, kept after the user row is gone (personal_memory.md §4.9).';
+
+
+--
+-- Name: COLUMN user_retirements.step; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.user_retirements.step IS 'The step to do next: end_work, delete_sessions, forge_account, user_row, personal_project, done.';
+
+
+--
 -- Name: user_ssh_keys; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -38185,6 +38221,14 @@ ALTER TABLE ONLY public.user_memories
 
 
 --
+-- Name: user_retirements user_retirements_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_retirements
+    ADD CONSTRAINT user_retirements_pkey PRIMARY KEY (user_id);
+
+
+--
 -- Name: user_ssh_keys user_ssh_keys_fingerprint_sha256_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -41369,6 +41413,13 @@ CREATE INDEX usage_rate_card_versions_v2_select_idx ON public.usage_rate_card_ve
 --
 
 CREATE INDEX usage_rates_v2_lookup_idx ON public.usage_rates_v2 USING btree (cost_domain, measurement_basis, category, resource_class, resource, unit, effective_from DESC);
+
+
+--
+-- Name: user_retirements_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX user_retirements_due_idx ON public.user_retirements USING btree (next_attempt_at) WHERE (completed_at IS NULL);
 
 
 --

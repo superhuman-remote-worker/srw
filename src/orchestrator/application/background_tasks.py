@@ -19,6 +19,7 @@ from orchestrator.application import (
     connectors as connectors_composition,
     controls as controls_composition,
     jobs as jobs_composition,
+    account_retirement as account_retirement_composition,
     personal_memory as personal_memory_composition,
     projects as projects_composition,
     transport as transport_composition,
@@ -28,6 +29,7 @@ from orchestrator.application import (
 from orchestrator.application.resources import ApplicationResources, bound
 from orchestrator.security import auth
 from orchestrator.services import (
+    account_retirement,
     agent_provisioner as agent_provisioner_module,
     audit_partitions,
     audit_usage,
@@ -159,6 +161,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "kb_reindex_sweeper",
     "knowledge_graph_orphan_sweep",
     "project_deletion_sweep",
+    "account_retirement_sweep",
     "pricing_sync",
     "cloud_pricing_sync",
     "workspace_metering",
@@ -993,6 +996,19 @@ async def start_background_tasks(
             project_deletion.project_deletion_sweep_loop,
             dependencies=functools.partial(
                 projects_composition.project_dependencies, resources
+            ),
+        ),
+    )
+    # Finish account retirements (personal_memory.md §4.9): each step is safe
+    # to repeat, and the user row is gone after step 5, so a retirement a
+    # request could not finish is only finished here.
+    tasks.start_leader_gated(
+        "account_retirement_sweep",
+        functools.partial(
+            account_retirement.account_retirement_sweep_loop,
+            dependencies=functools.partial(
+                account_retirement_composition.account_retirement_dependencies,
+                resources,
             ),
         ),
     )

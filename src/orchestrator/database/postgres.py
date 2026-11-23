@@ -127,6 +127,9 @@ from orchestrator.database.repositories.past_sessions import (
     PastSessionsRepository,
 )
 from orchestrator.database.repositories.memory_review import MemoryReviewRepository
+from orchestrator.database.repositories.account_retirement import (
+    AccountRetirementRepository,
+)
 from orchestrator.database.repositories.contacts import (
     CONTACT_OPT_IN_DEFAULT as CONTACT_OPT_IN_DEFAULT,
     _CONTACT_SELECT as _CONTACT_SELECT,
@@ -3645,6 +3648,7 @@ class PostgresDB:
         self._personal_memory = PersonalMemoryRepository(lambda: self.acquire())
         self._past_sessions = PastSessionsRepository(lambda: self.acquire())
         self._memory_review = MemoryReviewRepository(lambda: self.acquire())
+        self._account_retirement = AccountRetirementRepository(lambda: self.acquire())
         self._queries: Dict[str, str] = {}  # Cache for loaded queries
         self._migrations_dir: Path = migrations_dir or MIGRATIONS_APP_DIR
         # Long lifecycle owners need a dedicated PostgreSQL session because
@@ -60277,6 +60281,13 @@ class PostgresDB:
                 await self.delete_grants_for_scope(
                     conn, scope_kind="user", scope_id=user_id
                 )
+                # datasources.created_by references users with no delete
+                # action, so a datasource the user created refused the delete
+                # (found by account retirement, personal_memory.md §4.9).
+                await conn.execute(
+                    "UPDATE datasources SET created_by = NULL WHERE created_by = $1",
+                    uuid_val,
+                )
                 result = await conn.execute(
                     "DELETE FROM users WHERE id = $1",
                     uuid_val,
@@ -60659,6 +60670,7 @@ class PostgresDB:
         *,
         requested_by: Optional[str] = None,
         expected_resource: Optional[tuple[str, int]] = None,
+        account_retirement: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Decide a project delete, deleting nothing (one transaction).
 
@@ -60677,6 +60689,7 @@ class PostgresDB:
                     UUID(project_id),
                     requested_by=requested_by,
                     expected_resource=expected_resource,
+                    account_retirement=account_retirement,
                 )
 
     async def claim_project_deletion(self, project_id: str) -> Optional[Dict[str, Any]]:
@@ -61094,6 +61107,46 @@ class PostgresDB:
 
     async def prune_memory_reviews(self, **options: Any) -> int:
         return await self._memory_review.prune_memory_reviews(**options)
+
+    # -- Account retirement (features/personal_memory.md §4.9) --
+
+    async def begin_user_retirement(
+        self, user_id: str, **fields: Any
+    ) -> Dict[str, Any]:
+        return await self._account_retirement.begin_user_retirement(user_id, **fields)
+
+    async def get_user_retirement(self, user_id: str) -> Dict[str, Any] | None:
+        return await self._account_retirement.get_user_retirement(user_id)
+
+    async def claim_user_retirement(
+        self, user_id: str, *, lease_seconds: float
+    ) -> Dict[str, Any] | None:
+        return await self._account_retirement.claim_user_retirement(
+            user_id, lease_seconds=lease_seconds
+        )
+
+    async def set_user_retirement_step(self, user_id: str, step: str) -> None:
+        return await self._account_retirement.set_user_retirement_step(user_id, step)
+
+    async def fail_user_retirement(
+        self, user_id: str, *, error: str, retry_seconds: float
+    ) -> None:
+        return await self._account_retirement.fail_user_retirement(
+            user_id, error=error, retry_seconds=retry_seconds
+        )
+
+    async def due_user_retirements(self, *, limit: int) -> list[str]:
+        return await self._account_retirement.due_user_retirements(limit=limit)
+
+    async def retiring_user_thread_ids(
+        self, user_id: str, *, live_only: bool
+    ) -> list[str]:
+        return await self._account_retirement.retiring_user_thread_ids(
+            user_id, live_only=live_only
+        )
+
+    async def retiring_user_active_jobs(self, user_id: str) -> list[dict[str, Any]]:
+        return await self._account_retirement.retiring_user_active_jobs(user_id)
 
     async def is_personal_project_owner(self, project_id: str, user_id: str) -> bool:
         """Whether ``user_id`` is the person whose personal project this is."""

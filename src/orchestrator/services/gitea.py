@@ -2446,6 +2446,42 @@ class GiteaClient:
                 return user
         return None
 
+    async def delete_user(self, login: str, *, purge: bool = True) -> bool | str:
+        """Delete a forge account with the admin API; ``purge`` also removes
+        what it owns (repositories such as a fork of a vault, tokens, keys).
+
+        Returns True when the account is gone (also when it was never there),
+        False when the forge did not delete it, and ``"protected"`` for the
+        service account or a forge admin, which are never deleted
+        (account retirement, personal_memory.md §4.9).
+        """
+        if not self._initialized or not login:
+            return False
+        client = self._get_client()
+        url = f"{self._url}/api/v1/users/{quote(login, safe='')}"
+        try:
+            found = await client.get(url)
+            if found.status_code == 404:
+                return True
+            if found.status_code != 200:
+                return False
+            if self._is_protected_account(found.json()):
+                return "protected"
+            resp = await client.delete(
+                f"{self._url}/api/v1/admin/users/{quote(login, safe='')}",
+                params={"purge": "true" if purge else "false"},
+            )
+        except httpx.HTTPError as e:
+            logger.warning(f"Failed to delete Gitea account '{login}': {e}")
+            return False
+        if resp.status_code in (204, 404):
+            logger.info(f"Deleted Gitea account '{login}' (purge={purge})")
+            return True
+        logger.warning(
+            f"Failed to delete Gitea account '{login}' (status {resp.status_code})"
+        )
+        return False
+
     async def find_user_by_subject(self, sub: str) -> Optional[str]:
         """The forge login whose ``login_name`` is this Keycloak subject."""
         if not self._initialized or not sub:

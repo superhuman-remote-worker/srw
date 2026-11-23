@@ -217,3 +217,38 @@ class TestCommitsAndHistory:
             await client.commit_text_file(REPO, "main", "m", "x", message="m")
         ).status == ("unknown")
         assert await client.commit_exists(REPO, "abc") is None
+
+
+class TestDeleteUser:
+    """Account retirement's forge call (personal_memory.md §4.9)."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("lookup", "delete", "expected"),
+        [
+            ((200, {"login": "ann", "is_admin": False}), 204, True),
+            ((404, {}), None, True),
+            ((200, {"login": "boss", "is_admin": True}), None, "protected"),
+            ((200, {"login": "srw-admin", "is_admin": False}), None, "protected"),
+            ((200, {"login": "ann", "is_admin": False}), 500, False),
+            ((503, {}), None, False),
+        ],
+    )
+    async def test_it_deletes_with_purge_and_never_a_protected_account(
+        self, lookup, delete, expected
+    ):
+        seen = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append((request.method, request.url.path, request.url.query.decode()))
+            if request.method == "GET":
+                return httpx.Response(lookup[0], json=lookup[1])
+            return httpx.Response(delete or 500)
+
+        login = lookup[1].get("login") or "ann"
+        assert await _client(handler).delete_user(login, purge=True) == expected
+        deletes = [s for s in seen if s[0] == "DELETE"]
+        if delete is None:
+            assert deletes == [], "nothing deleted"
+        else:
+            assert deletes == [("DELETE", f"/api/v1/admin/users/{login}", "purge=true")]
