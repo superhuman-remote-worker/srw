@@ -50,7 +50,7 @@ import uuid
 CONTEXT = "k3d-srw"
 NAMESPACE = "srw"
 LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
-PARTS = ("wp0", "wp1")
+PARTS = ("wp0", "wp1", "wp2")
 _GATE_ID = re.compile(r"^pmg-[0-9a-f]{8}$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EMAIL = re.compile(r"^[^@\s'\"\\]+@[^@\s'\"\\]+$")
@@ -130,6 +130,12 @@ def parser() -> argparse.ArgumentParser:
         help="the forge login of an SRW user whose account takes the address",
     )
     p.add_argument("--gate-id", default="")
+    p.add_argument(
+        "--model", default="deepseek-flash", help="a cheap enabled chat model"
+    )
+    p.add_argument(
+        "--turn-timeout", type=int, default=300, help="seconds one turn may take"
+    )
     return p
 
 
@@ -939,6 +945,258 @@ class MemoryGate(Gate):
         )
 
 
+class SessionGate(MemoryGate):
+    """Part ``wp2``: a live session's tools, its commits and the switches.
+
+    One new user is admitted (forge account, vault). Their session is asked
+    to remember a preference; the save must be a commit by ``agent`` that
+    names the session. Then the user pauses and the same session's next save
+    is refused with the pause text; then the personal project's switch goes
+    off and a new session there binds no memory tool at all.
+    """
+
+    def __init__(self, args: argparse.Namespace):
+        super().__init__(args)
+        self.people = {"a": self.people["a"]}
+        self.tokens = {
+            name: "ak_" + secrets.token_urlsafe(32) for name in ("a", "admin")
+        }
+        self.threads: list[str] = []
+
+    def run(self) -> int:
+        print(f"gate {self.gate_id}: part wp2")
+        digest = {
+            name: hashlib.sha256(token.encode()).hexdigest()
+            for name, token in self.tokens.items()
+        }
+        person = self.people["a"]
+        scopes = ("chat:read", "chat:write", "memory:read", "memory:write")
+        self.psql(
+            "BEGIN;\n"
+            + person_sql(
+                self.gate_id, "a", tokens={"a": (digest["a"], scopes)}, **person
+            )
+            + "INSERT INTO auth_tokens (user_id, name, token_hash, token_prefix, kind, "
+            "scope, scopes, expires_at) SELECT id, "
+            f"{sql_literal(self.gate_id + '-admin')}, {sql_literal(digest['admin'])}, "
+            "'ak_gate', 'api', 'user', ARRAY['admin']::text[], "
+            f"now() + interval '1 hour' FROM users WHERE email = {sql_literal(self.args.admin)} "
+            "AND is_admin;\nCOMMIT;\n"
+        )
+        try:
+            self.wp2()
+        finally:
+            for thread in self.threads:
+                self.api("a", "DELETE", f"/api/persistent/threads/{thread}?force=true")
+            self.psql(
+                "UPDATE auth_tokens SET revoked_at = now() "
+                f"WHERE name LIKE {sql_literal(self.gate_id + '-%')} AND revoked_at IS NULL;\n"
+                f"UPDATE users SET is_approved = false WHERE id = {sql_literal(person['user_id'])};\n"
+            )
+            print(
+                f"left on k3d: user {self.gate_id}-a (suspended), its project and vault"
+            )
+        failed = [name for name, ok, _ in self.results if not ok]
+        print(f"{len(self.results) - len(failed)} passed, {len(failed)} failed")
+        return 1 if failed else 0
+
+    def session(self, title: str) -> str:
+        created = self.api(
+            "a",
+            "POST",
+            "/api/persistent/threads",
+            {
+                "title": f"{self.gate_id} {title}",
+                "project_id": self.people["a"]["project_id"],
+                "model": self.args.model,
+            },
+        )
+        if created["status"] not in (200, 201):
+            raise RuntimeError(
+                f"session create -> {created['status']}: {str(created['body'])[:300]}"
+            )
+        body = created["body"]
+        thread = str(
+            body.get("thread_id")
+            or body.get("id")
+            or (body.get("thread") or {}).get("id")
+        )
+        self.threads.append(thread)
+        return thread
+
+    def say(self, thread: str, text: str) -> int:
+        """Send ``text`` and wait for the turn's final answer; its seq."""
+        before = int(
+            self.psql(
+                f"SELECT coalesce(max(seq), 0) FROM thread_messages WHERE thread_id = {sql_literal(thread)};"
+            ).strip()
+            or 0
+        )
+        sent = self.api(
+            "a", "POST", f"/api/persistent/threads/{thread}/input", {"content": text}
+        )
+        if sent["status"] not in (200, 201, 202):
+            raise RuntimeError(f"input -> {sent['status']}: {str(sent['body'])[:300]}")
+        deadline = time.time() + self.args.turn_timeout
+        while time.time() < deadline:
+            done = self.psql(
+                "SELECT max(seq) FROM thread_messages m WHERE thread_id = "
+                f"{sql_literal(thread)} AND seq > {before} AND role = 'ai' "
+                "AND coalesce(m.tool_calls::text, '[]') IN ('[]', 'null') "
+                "AND coalesce(m.content, '') <> '';"
+            ).strip()
+            if done:
+                return int(done)
+            time.sleep(5)
+        raise RuntimeError(f"no answer within {self.args.turn_timeout}s")
+
+    def tool_calls(self, thread: str, after: int = 0) -> list[tuple[str, str]]:
+        """``(tool name, result text)`` of the memory calls after ``after``."""
+        rows = self.psql(
+            "SELECT coalesce(m.tool_calls::text, '') FROM thread_messages m WHERE "
+            f"thread_id = {sql_literal(thread)} AND seq > {after} AND role = 'ai';"
+        )
+        names = re.findall(r'"name": ?"(memory_[a-z]+)"', rows)
+        results = (
+            self.psql(
+                "SELECT replace(content, chr(10), ' ') FROM thread_messages WHERE "
+                f"thread_id = {sql_literal(thread)} AND seq > {after} AND role = 'tool' "
+                "AND (content LIKE 'Saved.%' OR content LIKE 'Not saved:%' "
+                "OR content LIKE 'Already in your notes%');"
+            )
+            .strip()
+            .splitlines()
+        )
+        return list(zip(names, results))
+
+    def wp2(self) -> None:
+        person = self.people["a"]
+        admitted = self.api(
+            "admin",
+            "PATCH",
+            f"/api/admin/users/{person['user_id']}",
+            {"is_approved": True},
+        )
+        self.check("setup: the user is admitted", admitted["status"] == 200)
+        for _ in range(40):
+            if self.psql(
+                "SELECT 1 FROM project_repositories WHERE project_id = "
+                f"{sql_literal(person['project_id'])} AND role = 'knowledge' AND is_managed;"
+            ).strip():
+                break
+            time.sleep(3)
+        vault = self.psql(
+            "SELECT name FROM project_repositories WHERE project_id = "
+            f"{sql_literal(person['project_id'])} AND role = 'knowledge';"
+        ).strip()
+        owner = self.call(to="forge", method="GET", path="/api/v1/user")["body"][
+            "login"
+        ]
+
+        thread = self.session("remembers")
+        grant = self.psql(
+            "SELECT personal_memory_granted || '/' || past_sessions_granted FROM "
+            f"thread_session_runtime_state WHERE thread_id = {sql_literal(thread)};"
+        ).strip()
+        answer_seq = self.say(
+            thread,
+            "Please remember this about me for future sessions: I always use pnpm, "
+            "never npm. Save it to your notes about me.",
+        )
+        grant = (
+            grant
+            or self.psql(
+                "SELECT personal_memory_granted || '/' || past_sessions_granted FROM "
+                f"thread_session_runtime_state WHERE thread_id = {sql_literal(thread)};"
+            ).strip()
+        )
+        self.check(
+            "grant: the session's grant is stored as memory and search",
+            grant == "true/true",
+            grant,
+        )
+        calls = self.tool_calls(thread)
+        self.check(
+            "tools: the session saved with a memory tool",
+            any(
+                name in ("memory_add", "memory_edit") and text.startswith("Saved.")
+                for name, text in calls
+            ),
+            str(calls)[:200],
+        )
+        log = self.call(
+            to="forge",
+            method="GET",
+            path=f"/api/v1/repos/{owner}/{vault}/commits",
+            params={"path": MEMORY_PATH, "limit": 5},
+        )
+        message = (
+            log["body"][0]["commit"]["message"]
+            if log["status"] == 200 and log["body"]
+            else ""
+        )
+        self.check(
+            "commit: 'memory: agent add' naming the session and the human message",
+            message.startswith("memory: agent ")
+            and f"Session: {thread}" in message
+            and re.search(r"Seq: \d+", message) is not None
+            and "pnpm" not in message,
+            repr(message[:160]),
+        )
+        note = self.api("a", "GET", "/api/me/memory")["body"].get("content", "")
+        self.check(
+            "note: the page shows the saved line", "pnpm" in note.lower(), note[:120]
+        )
+
+        self.api("a", "POST", "/api/me/memory/pause", {"paused": True})
+        self.say(
+            thread,
+            "One more thing to remember about me: I prefer tabs over spaces. Save it.",
+        )
+        paused_calls = self.tool_calls(thread, after=answer_seq)
+        self.check(
+            "pause: the running session's next save is refused with the pause text",
+            not paused_calls
+            or all(text.startswith(lines_paused()) for _, text in paused_calls),
+            str(paused_calls)[:200] or "no memory call (the model did not try)",
+        )
+        self.api("a", "POST", "/api/me/memory/pause", {"paused": False})
+
+        switched = self.api(
+            "a",
+            "PUT",
+            f"/api/projects/{person['project_id']}/personal-memory",
+            {"enabled": False},
+        )
+        self.check(
+            "switch: the owner turns memory off for the project",
+            switched["body"] == {"enabled": False},
+        )
+        second = self.session("switched off")
+        self.say(
+            second, "Remember that I like green tea. Save it to your notes about me."
+        )
+        grant2 = self.psql(
+            "SELECT personal_memory_granted || '/' || past_sessions_granted FROM "
+            f"thread_session_runtime_state WHERE thread_id = {sql_literal(second)};"
+        ).strip()
+        self.check(
+            "switch: a new session in the project gets search but no memory",
+            grant2 == "false/true" and not self.tool_calls(second),
+            grant2,
+        )
+        self.api(
+            "a",
+            "PUT",
+            f"/api/projects/{person['project_id']}/personal-memory",
+            {"enabled": True},
+        )
+
+
+def lines_paused() -> str:
+    return "Not saved: the user has paused their memory."
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     problem = refusal(args)
@@ -948,7 +1206,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.run:
         print(__doc__)
         return 0
-    return (MemoryGate if args.part == "wp1" else Gate)(args).run()
+    gate = {"wp1": MemoryGate, "wp2": SessionGate}.get(args.part, Gate)
+    return gate(args).run()
 
 
 if __name__ == "__main__":

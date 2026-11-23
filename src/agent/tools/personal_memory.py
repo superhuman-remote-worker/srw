@@ -147,6 +147,58 @@ def _post_edits(context: ToolContext, operations: list[dict]) -> dict:
     )
 
 
+READ_PATH = "/api/session-runtime/personal-memory"
+
+
+async def read_personal_memory(context: Any, *, timeout: float = 5.0) -> Optional[str]:
+    """The note as the orchestrator's mirror holds it, for the turn's context
+    entries; None when the session may not see it now or the read failed.
+
+    Non-fatal and short: no turn waits for the vault (the orchestrator reads
+    its mirror). Called only when ``memory_add`` is bound.
+    """
+    actor = getattr(context, "runtime_actor", None)
+    if not isinstance(actor, RuntimeActorContext) or not actor.access_credential:
+        return None
+    headers: dict[str, str] = {RUNTIME_ACTOR_HEADER: str(actor.access_credential)}
+    internal_key = os.getenv("MCP_INTERNAL_KEY", "")
+    if internal_key:
+        headers["X-Internal-Key"] = internal_key
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            if actor.access_needs_refresh() and actor.refresh_credential:
+                refreshed = await client.post(
+                    f"{_orchestrator_url()}/api/runtime-actors/refresh",
+                    headers={
+                        RUNTIME_ACTOR_REFRESH_HEADER: actor.refresh_credential,
+                        **({"X-Internal-Key": internal_key} if internal_key else {}),
+                    },
+                )
+                if refreshed.status_code != 200 or not actor.apply_refreshed_payload(
+                    (refreshed.json() or {}).get("runtime_actor")
+                ):
+                    return None
+                headers[RUNTIME_ACTOR_HEADER] = str(actor.access_credential)
+            response = await client.get(
+                f"{_orchestrator_url()}{READ_PATH}", headers=headers
+            )
+    except Exception as exc:  # noqa: BLE001 - non-fatal; the next turn reads again
+        logger.warning(
+            "personal memory read failed (non-fatal): %s", type(exc).__name__
+        )
+        return None
+    if response.status_code != 200:
+        return None
+    try:
+        body = response.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("granted") is not True:
+        return None
+    content = body.get("content")
+    return content if isinstance(content, str) else None
+
+
 def create_personal_memory_tools(context: ToolContext) -> List[Any]:
     """The four memory tools, bound to this session's context."""
 

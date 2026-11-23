@@ -2888,6 +2888,20 @@ async def _execute_turn(
             model=getattr(config.llm, "model", None),
         )
 
+    # The session's notes about its user (personal memory §4.4): read from
+    # the orchestrator's mirror at turn start, only with the memory tools
+    # bound. None (not granted now, a switch off, the read failed) adds
+    # nothing to the context this turn.
+    personal_memory_note = None
+    if "memory_add" in tool_map:
+        if _provider_admission_closed():
+            return _closed_result()
+        from agent.tools.personal_memory import read_personal_memory
+
+        personal_memory_note = await read_personal_memory(
+            tool_context, timeout=_RETRIEVAL_TIMEOUT
+        )
+
     # WP2 spec §C: the turn-start payload as the planner's input. Every
     # provider call of the turn plans against it after compaction, so what a
     # compaction evicted is appended again (D4, D21) without a new retrieval
@@ -2895,6 +2909,7 @@ async def _execute_turn(
     # supervisor guidance.
     context_sources = ContextSources(
         charter=charter_block,
+        personal_memory=personal_memory_note,
         memory_summary=memory_summary,
         memory_records=memory_records,
         knowledge_records=knowledge_records,

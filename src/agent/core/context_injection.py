@@ -28,6 +28,12 @@ what the sources hold now. Four modes:
   compaction removed it, never because its body changed: the summary is
   static for the conversation.
 - **once per turn** (turn_boundary): one entry per session turn (D22).
+- **snapshot and diffs** (personal_memory): the session's notes about its
+  user. A snapshot of the whole note while none is in the history; then,
+  when the note changed, the lines added and removed since. A memory tool's
+  own result lists the lines it saved the same way, so a save is not
+  restated. Once the diffs since the snapshot outgrow the note, a fresh
+  snapshot replaces them (features/personal_memory.md §4.4).
 
 Presence is read from the history *after* compaction, so whatever
 compaction evicted is absent and becomes eligible again (D4, D21).
@@ -55,11 +61,17 @@ from typing import (
     Tuple,
 )
 
+from collections import Counter
+
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
+import shared.personal_memory as personal_memory
 from shared.runtime.core.context_entries import (
     INJECTION_KINDS,
     MEMORY_SUMMARY_KIND,
+    PERSONAL_MEMORY_DIFF_SECTION,
+    PERSONAL_MEMORY_KIND,
+    entry_body,
     digest,
     entry_meta,
     is_context_entry,
@@ -68,6 +80,7 @@ from shared.runtime.core.context_entries import (
     memory_handle,
     memory_list_items,
 )
+from shared.tool_catalog.definitions import PERSONAL_MEMORY_TOOL_NAMES
 from shared.tool_catalog.names import MEMORY_SEARCH_TOOL_NAME
 
 logger = logging.getLogger(__name__)
@@ -108,6 +121,25 @@ class Presence:
     items: Dict[Tuple[str, str], str] = field(default_factory=dict)
     sections: Dict[str, str] = field(default_factory=dict)
     memory_handles: Dict[str, str] = field(default_factory=dict)
+    # Personal memory: the note lines the model has seen (the newest snapshot
+    # with the later diffs and memory tool results applied; None while no
+    # snapshot is in the history), and the characters of those diffs.
+    personal_memory_lines: Optional[List[str]] = None
+    personal_memory_diff_chars: int = 0
+
+    def apply_personal_memory_changes(self, text: str) -> None:
+        if self.personal_memory_lines is None:
+            return
+        added, removed = personal_memory.changes_of(text)
+        lines = list(self.personal_memory_lines)
+        for line in removed:
+            if line in lines:
+                lines.remove(line)
+        lines.extend(added)
+        self.personal_memory_lines = lines
+        self.personal_memory_diff_chars += sum(
+            len(line) + 1 for line in added + removed
+        )
 
     def item_hash(self, kind: str, item: "Item") -> Optional[str]:
         """The hash the history holds for ``item``, None when it is absent.
@@ -148,11 +180,21 @@ def scan_presence(messages: Iterable[BaseMessage]) -> Presence:
     """
     presence = Presence()
     search_call_ids: set[str] = set()
+    personal_call_ids: set[str] = set()
     for msg in messages:
         if isinstance(msg, AIMessage):
             for call in getattr(msg, "tool_calls", None) or ():
                 if call.get("name") == MEMORY_SEARCH_TOOL_NAME and call.get("id"):
                     search_call_ids.add(str(call["id"]))
+                if call.get("name") in PERSONAL_MEMORY_TOOL_NAMES and call.get("id"):
+                    personal_call_ids.add(str(call["id"]))
+            continue
+        if isinstance(msg, ToolMessage) and (
+            getattr(msg, "name", None) in PERSONAL_MEMORY_TOOL_NAMES
+            or str(getattr(msg, "tool_call_id", "") or "") in personal_call_ids
+        ):
+            content = msg.content if isinstance(msg.content, str) else str(msg.content)
+            presence.apply_personal_memory_changes(content)
             continue
         if _pulled_memory_result(msg, search_call_ids):
             for handle, item_hash in memory_list_items(msg.content):
@@ -162,6 +204,13 @@ def scan_presence(messages: Iterable[BaseMessage]) -> Presence:
         if meta is None:
             continue
         kind = meta["kind"]
+        if kind == PERSONAL_MEMORY_KIND:
+            body = entry_body(msg)
+            if meta.get("section") == PERSONAL_MEMORY_DIFF_SECTION:
+                presence.apply_personal_memory_changes(body)
+            else:
+                presence.personal_memory_lines = personal_memory.note_lines_of(body)
+                presence.personal_memory_diff_chars = 0
         for item in meta.get("items") or ():
             if not isinstance(item, Mapping):
                 continue
@@ -244,6 +293,9 @@ class ContextSources:
 
     - ``charter``: the rendered charter block ("" when there is none; a
       charter has no cleared rendering).
+    - ``personal_memory``: the session's notes about its user as stored, read
+      at turn start; None when the session may not see them now (no grant,
+      a switch off, the read failed), which adds nothing.
     - ``memory_summary``: the up-front memory summary (D35), loaded once per
       conversation (``agent.core.memory_summary``); "" when there is none
       or the history already holds it.
@@ -266,6 +318,7 @@ class ContextSources:
     """
 
     charter: str = ""
+    personal_memory: Optional[str] = None
     memory_summary: str = ""
     memory_records: Sequence[Any] = ()
     knowledge_records: Sequence[Any] = ()
@@ -477,6 +530,64 @@ def _plan_charter(
     )
 
 
+def _plan_personal_memory(
+    sources: ContextSources, presence: Presence
+) -> Optional[HumanMessage]:
+    """Snapshot while none is in the history; then the lines added and
+    removed since the model last saw the note; a fresh snapshot once the
+    diffs since the last one outgrow the note itself."""
+    note = sources.personal_memory
+    if note is None:
+        return None
+    if presence.personal_memory_lines is None:
+        body = personal_memory.snapshot_body(note)
+        return make_context_entry(
+            PERSONAL_MEMORY_KIND,
+            body,
+            section=PERSONAL_MEMORY_KIND,
+            state_hash=digest(body),
+            turn=sources.turn,
+        )
+    current = [
+        line
+        for line in personal_memory.rendered_lines(note)[0]
+        if personal_memory.heading(line) is None
+    ]
+    seen = Counter(presence.personal_memory_lines)
+    added: List[str] = []
+    for line in current:
+        if seen[line] > 0:
+            seen[line] -= 1
+        else:
+            added.append(line)
+    still = Counter(current)
+    removed: List[str] = []
+    for line in presence.personal_memory_lines:
+        if still[line] > 0:
+            still[line] -= 1
+        else:
+            removed.append(line)
+    if not added and not removed:
+        return None
+    body = personal_memory.diff_body(added, removed)
+    snapshot = personal_memory.snapshot_body(note, refresh=True)
+    if presence.personal_memory_diff_chars + len(body) > len(snapshot):
+        return make_context_entry(
+            PERSONAL_MEMORY_KIND,
+            snapshot,
+            section=PERSONAL_MEMORY_KIND,
+            state_hash=digest(snapshot),
+            turn=sources.turn,
+        )
+    return make_context_entry(
+        PERSONAL_MEMORY_KIND,
+        body,
+        section=PERSONAL_MEMORY_DIFF_SECTION,
+        state_hash=digest(body),
+        turn=sources.turn,
+    )
+
+
 def _plan_memory_summary(
     sources: ContextSources, presence: Presence
 ) -> Optional[HumanMessage]:
@@ -629,6 +740,7 @@ def plan_context_entries(
     planned = Planned()
     planners: Dict[str, Callable[[], Optional[HumanMessage]]] = {
         "charter": lambda: _plan_charter(sources, presence),
+        "personal_memory": lambda: _plan_personal_memory(sources, presence),
         "memory_summary": lambda: _plan_memory_summary(sources, presence),
         "memory": lambda: _plan_memory(
             sources, presence, planned, model=model, max_memories=max_memories

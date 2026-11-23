@@ -261,6 +261,8 @@ def _assert_appended_once(scenario: str, last: Captured) -> None:
     body = last.body
     churn = SCENARIOS[scenario].get("churn", False)
     expected = {
+        # A worker never has personal memory (personal_memory.md §4.7).
+        "personal_memory": 0,
         "memory_summary": 1,
         "memory": 3 if churn else 1,
         "knowledge": 2 if churn else 1,
@@ -299,6 +301,8 @@ def _assert_session_appended_once(last: Captured) -> None:
     expected = {
         "turn_boundary": 2,
         "charter": 1,
+        # The harness session binds no memory tool, so it gets no note.
+        "personal_memory": 0,
         "memory_summary": 1,
         "memory": 1,
         "knowledge": 1,
