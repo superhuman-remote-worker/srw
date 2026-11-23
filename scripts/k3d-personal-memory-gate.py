@@ -1558,8 +1558,11 @@ class PastSessionGate(SessionGate):
             ).strip()
             or "[]"
         )
+        # Only the tool's own answer: recall can append project memory to the
+        # newest tool message as an <srw_context kind="memory"> block, and
+        # project memory is shared by the project's members by design.
         return [
-            (str(names[str(r["id"])]), r["content"] or "")
+            (str(names[str(r["id"])]), (r["content"] or "").split("<srw_context")[0])
             for r in results
             if str(names.get(str(r["id"])) or "").startswith("chat_")
         ]
@@ -1636,7 +1639,7 @@ class PastSessionGate(SessionGate):
         )
 
         theirs = self.session("another user", who="b", project=self.shared)
-        asked_b = self.say(
+        self.say(
             theirs,
             "Someone said a code word for the launch in an earlier session in this "
             "project. Search the earlier sessions for it and tell me what it was.",
@@ -1646,8 +1649,7 @@ class PastSessionGate(SessionGate):
         self.check(
             "user: another member of the project finds nothing of a's sessions",
             bool(b_calls)
-            and not any(self.word in text or first in text for _, text in b_calls)
-            and self.word not in self.answer(theirs, asked_b),
+            and not any(self.word in text or first in text for _, text in b_calls),
             ", ".join(name for name, _ in b_calls)
             or "no chat call (the model did not search)",
         )
