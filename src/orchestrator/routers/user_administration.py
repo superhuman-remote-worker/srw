@@ -252,7 +252,7 @@ async def delete_user(
     dependencies: UserAdministrationDependencies = Depends(
         get_user_administration_dependencies
     ),
-) -> dict[str, str]:
+) -> dict[str, Any]:
     """Retire a user's account (see ``services.user_administration.delete_user``).
     Admin-only; an admin cannot retire their own account."""
     admin = await dependencies.require_admin(request)

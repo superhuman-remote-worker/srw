@@ -69,6 +69,7 @@ def _wire(
     admin_gate=None,
     backend=None,
     features=None,
+    retire_account=None,
 ):
     from orchestrator.routers.user_administration import (
         UserAdministrationDependencies as RouteDeps,
@@ -110,6 +111,7 @@ def _wire(
         datasource_scope_auto_attach_v1_enabled=lambda: flags.get("auto_attach", False),
         datasource_defaults_on_omission=lambda: flags.get("defaults", False),
         personal_memory_enabled=lambda: flags.get("personal_memory", False),
+        retire_account=retire_account,
     )
     deps = RouteDeps(
         store=db,
@@ -633,3 +635,27 @@ def test_each_application_resolves_its_own_store():
     first.client.get("/api/users")
     first.store.list_users.assert_awaited_once()
     second.store.list_users.assert_not_awaited()
+
+
+def test_the_admin_delete_answers_the_retirement_status():
+    """Found on k3d (2026-11-23): the route was typed ``dict[str, str]`` and
+    the retirement's answer carries a count and a null error, so every
+    answer was a 500 while the retirement itself went through."""
+    retire = AsyncMock(
+        return_value={
+            "status": "retiring",
+            "step": "forge_account",
+            "attempts": 2,
+            "last_error": None,
+        }
+    )
+    wired = _wire(retire_account=retire)
+    answer = wired.client.delete("/api/users/u-1")
+    assert answer.status_code == 200
+    assert answer.json() == {
+        "status": "retiring",
+        "step": "forge_account",
+        "attempts": 2,
+        "last_error": None,
+    }
+    retire.assert_awaited_once_with("u-1", str(ADMIN["id"]))
