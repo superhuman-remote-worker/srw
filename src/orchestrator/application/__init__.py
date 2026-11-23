@@ -186,7 +186,9 @@ def build_application_resources(
         audit_db=audit_db,
         audit_store=audit_store,
         audit_reader=audit_store,
-        gitea_client=GiteaClient(),
+        gitea_client=GiteaClient(
+            subject_directory=postgres_db.get_user_by_keycloak_sub
+        ),
         keycloak_groups=KeycloakGroupSync(),
         main_cloud_router=MainCloudRouter(build_backend()),
         session_router=session_router,

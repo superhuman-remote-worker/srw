@@ -805,7 +805,11 @@ async def _regrant_project_repos(db: Any, user: Mapping[str, Any]) -> None:
         from orchestrator.services.workspace_access import regrant_user_project_repos
 
         await regrant_user_project_repos(
-            store=db, forge=gitea_client, user_id=str(user_id), email=email
+            store=db,
+            forge=gitea_client,
+            user_id=str(user_id),
+            email=email,
+            sub=user.get("keycloak_sub"),
         )
     except Exception as e:
         logger.warning(

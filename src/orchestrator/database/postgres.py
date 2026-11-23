@@ -1302,6 +1302,28 @@ class OfficerPostLifecycleConflict(RuntimeError):
 MAX_SSH_KEYS_PER_USER = 10
 
 
+#: What a person reads when a second member is refused on a personal project.
+PERSONAL_PROJECT_NOT_SHAREABLE = (
+    "A personal project can't be shared. Create a project to work with others."
+)
+
+#: What a person reads when the owner of a personal project would be removed
+#: or given another role.
+PERSONAL_PROJECT_OWNER_FIXED = (
+    "The owner of a personal project can't be removed or given another role."
+)
+
+
+class PersonalProjectLocked(Exception):
+    """A change that would open a personal project to someone else.
+
+    A personal project (``projects.is_default``) belongs to one person: their
+    personal memory lives in its vault (personal_memory §4.8), so the store
+    refuses a second member whatever path asks for one. The message is the
+    sentence the API answers with.
+    """
+
+
 class SshKeyAlreadyRegistered(Exception):
     """The fingerprint is already claimed. Globally unique by design — see
     migration 0201."""
@@ -60822,6 +60844,27 @@ class PostgresDB:
         async with self.transaction_scope():
             await self._lock_expert_catalog()
             async with self.acquire() as conn:
+                # A personal project has one member, its owner. The row lock
+                # orders two concurrent adds, so neither can slip in beside
+                # the other. Every path that adds a member to an existing
+                # project comes through here (REST, MCP, manifests,
+                # promotion); the three that create a personal project insert
+                # its owner in the same statement as the project.
+                is_default = await conn.fetchval(
+                    "SELECT is_default FROM projects WHERE id = $1 FOR UPDATE",
+                    project_uuid,
+                )
+                if is_default:
+                    others = await conn.fetchval(
+                        """
+                        SELECT count(*) FROM project_members
+                        WHERE project_id = $1 AND user_id <> $2
+                        """,
+                        project_uuid,
+                        user_uuid,
+                    )
+                    if others:
+                        raise PersonalProjectLocked(PERSONAL_PROJECT_NOT_SHAREABLE)
                 row = await conn.fetchrow(
                     """
                     INSERT INTO project_members (project_id, user_id, role)
@@ -60927,6 +60970,10 @@ class PostgresDB:
             return False
 
         async with self.acquire() as conn:
+            if role != "owner" and await self._is_personal_project_owner(
+                conn, project_uuid, user_uuid
+            ):
+                raise PersonalProjectLocked(PERSONAL_PROJECT_OWNER_FIXED)
             result = await conn.execute(
                 "UPDATE project_members SET role = $1 WHERE project_id = $2 AND user_id = $3",
                 role,
@@ -60935,6 +60982,39 @@ class PostgresDB:
             )
 
         return result == "UPDATE 1"
+
+    async def is_personal_project_owner(self, project_id: str, user_id: str) -> bool:
+        """Whether ``user_id`` is the person whose personal project this is."""
+        try:
+            project_uuid = UUID(project_id)
+            user_uuid = UUID(user_id)
+        except ValueError:
+            return False
+        async with self.acquire() as conn:
+            return await self._is_personal_project_owner(conn, project_uuid, user_uuid)
+
+    @staticmethod
+    async def _is_personal_project_owner(
+        conn: Any, project_uuid: UUID, user_uuid: UUID
+    ) -> bool:
+        """Whether this user is the person whose personal project this is.
+
+        Not "a member with the owner role": a personal project that was
+        shared before the lock (personal_memory §4.8) can hold a co-owner,
+        and that co-owner must not be able to remove the person it belongs
+        to.
+        """
+        return bool(
+            await conn.fetchval(
+                """
+                SELECT 1 FROM projects p
+                JOIN users u ON u.default_project_id = p.id
+                WHERE p.id = $1 AND p.is_default AND u.id = $2
+                """,
+                project_uuid,
+                user_uuid,
+            )
+        )
 
     async def remove_project_member(self, project_id: str, user_id: str) -> bool:
         """Remove a member from a project.
@@ -60953,6 +61033,8 @@ class PostgresDB:
             return False
 
         async with self.acquire() as conn:
+            if await self._is_personal_project_owner(conn, project_uuid, user_uuid):
+                raise PersonalProjectLocked(PERSONAL_PROJECT_OWNER_FIXED)
             result = await conn.execute(
                 "DELETE FROM project_members WHERE project_id = $1 AND user_id = $2",
                 project_uuid,

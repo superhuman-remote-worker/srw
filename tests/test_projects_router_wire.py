@@ -59,6 +59,7 @@ def _store(**over: Any) -> SimpleNamespace:
             return_value=[{"user_id": OWNER_ID, "role": "owner"}]
         ),
         get_user_role_in_project=AsyncMock(return_value="editor"),
+        is_personal_project_owner=AsyncMock(return_value=False),
         remove_project_member=AsyncMock(return_value=True),
         get_user=AsyncMock(return_value=dict(MEMBER)),
         get_project_repositories=AsyncMock(

@@ -203,15 +203,32 @@ def validate_kb_repository_url(connection_url: str | None) -> str:
             status_code=400,
             detail="OKF Knowledge Base connectors require a repository URL",
         )
+    from orchestrator.services.gitea import names_managed_forge_repository
     from orchestrator.services.kb_git_source import validate_git_remote_url
 
     try:
-        return validate_git_remote_url(value, allow_local=False)
+        validated = validate_git_remote_url(value, allow_local=False)
     except ValueError as exc:
         raise HTTPException(
             status_code=400,
             detail=str(exc),
         ) from exc
+    # Covers a kb connector and an external-vault attach alike: both validate
+    # their URL here (personal_memory §4.8).
+    if names_managed_forge_repository(validated):
+        raise HTTPException(
+            status_code=400, detail=MANAGED_REPOSITORY_CONNECTOR_REFUSED
+        )
+    return validated
+
+
+#: What a person reads when a knowledge-base URL names a repository SRW
+#: manages on its own Git server.
+MANAGED_REPOSITORY_CONNECTOR_REFUSED = (
+    "This repository is managed by SRW on its own Git server. Its notes are "
+    "already in its project's knowledge base, so it can't be added as a "
+    "connector."
+)
 
 
 def validate_kb_repository_auth(

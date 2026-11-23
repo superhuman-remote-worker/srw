@@ -2139,7 +2139,8 @@
       "colRole": "Role",
       "colJoined": "Joined",
       "colActions": "Actions",
-      "remove": "Remove"
+      "remove": "Remove",
+      "personalNotShareable": "A personal project can't be shared. Create a project to work with others."
     },
     "settings": {
       "general": "General",

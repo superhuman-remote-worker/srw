@@ -2139,7 +2139,8 @@
       "colRole": "Rolle",
       "colJoined": "Beigetreten",
       "colActions": "Aktionen",
-      "remove": "Entfernen"
+      "remove": "Entfernen",
+      "personalNotShareable": "Ein persönliches Projekt kann nicht geteilt werden. Lege ein Projekt an, um mit anderen zusammenzuarbeiten."
     },
     "settings": {
       "general": "Allgemein",

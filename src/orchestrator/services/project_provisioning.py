@@ -636,7 +636,7 @@ async def provision_project_knowledge_repo(
             creator = await store.get_user(owner_id)
             if creator and creator.get("email"):
                 await dependencies.forge.grant_user_repo_access(
-                    creator["email"], repo_name
+                    creator["email"], repo_name, sub=creator.get("keycloak_sub")
                 )
         except Exception as e:
             logger.warning(

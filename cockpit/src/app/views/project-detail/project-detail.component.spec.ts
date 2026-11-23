@@ -10,6 +10,7 @@ import {
   Job,
   ProjectDatasource,
   ProjectMemberRole,
+  ProjectRepository,
   ProjectWorkspaceDefaults,
 } from '../../core/models/api.model';
 import {ApiService} from '../../core/services/api.service';
@@ -834,6 +835,31 @@ describe('ProjectDetailPageComponent workspace defaults', () => {
 
   it("account_templates: false does not list Account/me, even when the Project is_default", () => {
     expect(personalProject(false)).toEqual(['Catalog/shared', 'Project/project-a']);
+  });
+});
+
+describe('ProjectDetailPageComponent personal project lock', () => {
+  // Mirrors the API (personal_memory §4.8): a personal project's vault holds
+  // its owner's personal memory, and its owner stays its only owner.
+  const repo = (role: ProjectRepository['role'], is_managed: boolean) =>
+    ({id: 'r', project_id: 'project-a', name: 'r', role, is_managed}) as ProjectRepository;
+  const owner = {project_id: 'project-a', user_id: 'user-1', role: 'owner', joined_at: ''} as const;
+
+  it("offers no Remove on a personal project's managed vault", () => {
+    const {component} = createComponent();
+
+    expect(component.canRemoveRepo({is_default: true}, repo('knowledge', true))).toBe(false);
+    expect(component.canRemoveRepo({is_default: false}, repo('knowledge', true))).toBe(true);
+    expect(component.canRemoveRepo({is_default: true}, repo('source', true))).toBe(true);
+    expect(component.canRemoveRepo({is_default: false}, repo('jobs', true))).toBe(false);
+  });
+
+  it('locks the owner row of a personal project only', () => {
+    const {component} = createComponent();
+
+    expect(component.isPersonalOwner({is_default: true}, owner)).toBe(true);
+    expect(component.isPersonalOwner({is_default: true}, {...owner, role: 'viewer'})).toBe(false);
+    expect(component.isPersonalOwner({is_default: false}, owner)).toBe(false);
   });
 });
 

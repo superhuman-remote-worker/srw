@@ -23,8 +23,11 @@ from fastapi import HTTPException
 from dataclasses import dataclass
 
 from orchestrator.database.postgres import (
+    PERSONAL_PROJECT_NOT_SHAREABLE,
+    PERSONAL_PROJECT_OWNER_FIXED,
     DatasourceCatalogCursorError,
     DatasourceProjectAuthorizationError,
+    PersonalProjectLocked,
 )
 from orchestrator.schemas.datasources import ProjectDatasourceSettings
 from orchestrator.schemas.projects import (
@@ -801,6 +804,15 @@ async def add_project_member(
     store = dependencies.store
     logger = dependencies.logger
 
+    # A personal project belongs to one person (personal_memory §4.8). The
+    # store refuses the row whatever path asks; this answers before anything
+    # outside the database is touched. Re-adding its own owner is the
+    # duplicate below.
+    if project.get("is_default") and not await store.is_personal_project_owner(
+        project_id, body.user_id
+    ):
+        raise HTTPException(status_code=409, detail=PERSONAL_PROJECT_NOT_SHAREABLE)
+
     # Resolve the cloud backend BEFORE writing the member row. The cloud group
     # add below is load-bearing (a member without it cannot reach the project's
     # files), so a row we cannot sync is a half-landed member: present in the
@@ -848,6 +860,7 @@ async def add_project_member(
                         forge=dependencies.forge,
                         project_id=project_id,
                         email=user["email"],
+                        sub=user.get("keycloak_sub"),
                     )
             except Exception as e:
                 logger.warning(
@@ -855,6 +868,8 @@ async def add_project_member(
                 )
 
         return result
+    except PersonalProjectLocked as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
     except Exception as e:
         if "duplicate key" in str(e).lower() or "unique" in str(e).lower():
             raise HTTPException(status_code=409, detail="User is already a member")
@@ -869,9 +884,12 @@ async def update_project_member(
     dependencies: ProjectDependencies,
 ) -> dict[str, str]:
     """Update a member's role in a project. Caller must be a project owner or admin."""
-    success = await dependencies.store.update_project_member_role(
-        project_id=project_id, user_id=user_id, role=body.role
-    )
+    try:
+        success = await dependencies.store.update_project_member_role(
+            project_id=project_id, user_id=user_id, role=body.role
+        )
+    except PersonalProjectLocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not success:
         raise HTTPException(status_code=404, detail="Member not found")
     if body.role == "viewer":
@@ -908,6 +926,12 @@ async def remove_project_member(
         if caller_role != "owner":
             raise HTTPException(status_code=403, detail="Project owner role required")
 
+    # The person a personal project belongs to stays in it (personal_memory
+    # §4.8), whoever asks, themselves included. Checked before the last-owner
+    # rule so the answer names the actual reason.
+    if await store.is_personal_project_owner(project_id, user_id):
+        raise HTTPException(status_code=409, detail=PERSONAL_PROJECT_OWNER_FIXED)
+
     # Check if this is the last owner
     role = await store.get_user_role_in_project(project_id, user_id)
     if role == "owner":
@@ -918,7 +942,10 @@ async def remove_project_member(
                 status_code=400, detail="Cannot remove the last owner of a project"
             )
 
-    success = await store.remove_project_member(project_id, user_id)
+    try:
+        success = await store.remove_project_member(project_id, user_id)
+    except PersonalProjectLocked as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     if not success:
         raise HTTPException(status_code=404, detail="Member not found")
 
@@ -949,7 +976,9 @@ async def remove_project_member(
                 for repo in repos:
                     if repo.get("is_managed"):
                         await dependencies.forge.revoke_user_repo_access(
-                            removed_user["email"], repo["name"]
+                            removed_user["email"],
+                            repo["name"],
+                            sub=removed_user.get("keycloak_sub"),
                         )
         except Exception as e:
             logger.warning(f"Failed to revoke Gitea access for member {user_id}: {e}")
@@ -1073,6 +1102,37 @@ async def add_project_repository(
         ) from exc
 
 
+#: What a person reads when the vault of a personal project would be removed
+#: or switched to another branch (personal_memory §4.8).
+PERSONAL_VAULT_LOCKED = (
+    "A personal project's knowledge vault can't be removed or switched to "
+    "another branch: it holds the project's notes and its owner's personal "
+    "memory."
+)
+
+
+async def _is_personal_vault(
+    store: Any, project_id: str, repository: dict[str, Any]
+) -> bool:
+    """The managed knowledge repository of a personal project.
+
+    Deleting it is a silent wipe today: the startup backfill recreates an
+    empty vault under the same name. A branch change points every reader at
+    another history. Both are refused for owner and admin alike.
+    """
+    if not repository.get("is_managed") or repository.get("role") != "knowledge":
+        return False
+    project = await store.get_project(project_id)
+    return bool(project and project.get("is_default"))
+
+
+def _personal_vault_refusal() -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail={"code": "personal_vault_locked", "message": PERSONAL_VAULT_LOCKED},
+    )
+
+
 async def update_project_repository(
     project_id: str,
     repo_id: str,
@@ -1089,6 +1149,12 @@ async def update_project_repository(
     repository = await store.get_project_repository(repo_id)
     if repository is None or str(repository.get("project_id")) != project_id:
         raise HTTPException(status_code=404, detail="Repository not found")
+    if (
+        "branch" in kwargs
+        and str(kwargs["branch"]) != str(repository.get("branch") or "main")
+        and await _is_personal_vault(store, project_id, repository)
+    ):
+        raise _personal_vault_refusal()
     if (
         repository.get("is_managed")
         and "name" in kwargs
@@ -1141,6 +1207,8 @@ async def remove_project_repository(
         raise HTTPException(status_code=404, detail="Repository not found")
     if repo.get("role") == "jobs":
         raise HTTPException(status_code=400, detail="Cannot remove the jobs repository")
+    if await _is_personal_vault(store, project_id, repo):
+        raise _personal_vault_refusal()
 
     # A managed row is the durable retry handle for key revocation. Contain
     # its credential before deleting that row; otherwise a transient Gitea

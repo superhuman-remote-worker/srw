@@ -100,7 +100,9 @@ async def ensure_workspace_access(
         if not email:
             return {"granted": False, "reason": "no_email"}
 
-        granted = await dependencies.forge.grant_user_repo_access(email, repo_name)
+        granted = await dependencies.forge.grant_user_repo_access(
+            email, repo_name, sub=user.get("keycloak_sub")
+        )
         return {"granted": granted, "reason": "ok" if granted else "user_not_in_gitea"}
     except HTTPException:
         raise
@@ -110,7 +112,12 @@ async def ensure_workspace_access(
 
 
 async def grant_project_repo_access(
-    *, store: Any, forge: Any, project_id: str, email: str
+    *,
+    store: Any,
+    forge: Any,
+    project_id: str,
+    email: str,
+    sub: str | None = None,
 ) -> dict[str, bool]:
     """Grant one user every managed repository of one project.
 
@@ -119,13 +126,15 @@ async def grant_project_repo_access(
     they cannot drift apart. Each managed repository gets the forge's default
     grant, whatever the member's role; an attached (unmanaged) repository is
     not SRW's to share. Returns each managed repository's name and whether it
-    was granted.
+    was granted. ``sub`` is the member's Keycloak subject: the forge account
+    is found by it, and by the address only when that account is nobody
+    else's (personal_memory §4.8).
     """
     results: dict[str, bool] = {}
     for repo in await store.get_project_repositories(project_id):
         if repo.get("is_managed"):
             results[repo["name"]] = await forge.grant_user_repo_access(
-                email, repo["name"]
+                email, repo["name"], sub=sub
             )
     return results
 
@@ -136,6 +145,7 @@ async def regrant_user_project_repos(
     forge: Any,
     user_id: str,
     email: str,
+    sub: str | None = None,
     limit: int = LOGIN_REGRANT_PROJECT_LIMIT,
 ) -> int:
     """Re-grant a user the managed repositories of their projects.
@@ -150,7 +160,7 @@ async def regrant_user_project_repos(
         project_id = str(project["id"])
         try:
             results = await grant_project_repo_access(
-                store=store, forge=forge, project_id=project_id, email=email
+                store=store, forge=forge, project_id=project_id, email=email, sub=sub
             )
         except Exception as e:
             logger.warning(
@@ -199,6 +209,7 @@ async def ensure_project_repo_access(
             forge=dependencies.forge,
             project_id=project_id,
             email=email,
+            sub=user.get("keycloak_sub"),
         )
         if not results:
             return {"granted": False, "reason": "no_repo"}
