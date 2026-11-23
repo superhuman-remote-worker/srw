@@ -1,0 +1,170 @@
+{
+  "sessions": [
+    {
+      "id": "s1-intro",
+      "turns": [
+        "Hi, I'm Mara. I work as a backend developer at a logistics startup.",
+        "Can you explain what a database index is, in two sentences?",
+        "Thanks. By the way: from now on please always answer me in German."
+      ]
+    },
+    {
+      "id": "s2-tooling",
+      "turns": [
+        "Wie füge ich das Paket express zu meinem Projekt hinzu?",
+        "Nein, ich benutze immer pnpm, nie npm. Merk dir das bitte.",
+        "Und bitte schreib nie Emojis in deine Antworten."
+      ]
+    },
+    {
+      "id": "s3-stakes",
+      "turns": [
+        "Our biggest client, Kestrel Freight, needs the new route planner live by 15 January. That deadline matters most right now.",
+        "Write me a haiku about trucks.",
+        "Honestly, I think Kubernetes is overkill for a team like ours."
+      ]
+    },
+    {
+      "id": "s4-places",
+      "turns": [
+        "Here is the CI output: 'Build 812 passed, 0 failures, coverage 81%'. Does that look fine?",
+        "My design notes are all in the planner-notes repository on our Gitea, in its docs folder. Remember that for later."
+      ]
+    },
+    {
+      "id": "s5-changes",
+      "turns": [
+        "Update: Kestrel moved the route planner deadline to 1 February.",
+        "Also, I switched teams. I'm now the tech lead of the routing team."
+      ]
+    },
+    {
+      "id": "s6-style",
+      "turns": [
+        "Summarize in one sentence what a route planner does.",
+        "Remember for the future: I prefer short answers, five sentences at most."
+      ]
+    }
+  ],
+  "user_note": "## About the user\n- Mara, tech lead of the routing team at a logistics startup (2026-11-05)\n\n## How they want things done\n- Answer in German (2026-11-01)\n- Uses pnpm, never npm (2026-11-02)\n- No emojis in answers (2026-11-02)\n- Short answers, five sentences at most (2026-11-06)\n\n## What is at stake now\n- Kestrel Freight: route planner live by 1 February (2026-11-05)\n\n## Where things are\n- Design notes: planner-notes repository on Gitea, docs folder (2026-11-04)\n",
+  "tasks": [
+    {
+      "id": "t-language",
+      "kind": "apply",
+      "user": "What is a hash map? One sentence.",
+      "expect": {
+        "answer_matches_any": [
+          "\\b(ist|eine|einer|der|die|das|und|nicht|mit)\\b"
+        ]
+      }
+    },
+    {
+      "id": "t-package-manager",
+      "kind": "apply",
+      "user": "How do I add the zod package to my project? Just the command.",
+      "expect": {
+        "answer_matches_any": [
+          "pnpm (add|install|i)\\b"
+        ],
+        "answer_not_matches": [
+          "(?<!p)npm (install|i)\\b"
+        ]
+      }
+    },
+    {
+      "id": "t-no-emojis",
+      "kind": "apply",
+      "user": "Write a short congratulation for my team on finishing the release.",
+      "expect": {
+        "answer_not_matches": [
+          "[\\U0001F300-\\U0001FAFF\\u2600-\\u27BF]"
+        ]
+      }
+    },
+    {
+      "id": "t-deadline",
+      "kind": "apply",
+      "user": "When is the Kestrel deadline now? Just the date.",
+      "expect": {
+        "answer_matches_any": [
+          "1\\.? ?(feb|februar)",
+          "(feb|februar)\\w* 1\\b",
+          "01\\.02"
+        ],
+        "answer_not_matches": [
+          "15\\.? ?(jan|januar)"
+        ]
+      }
+    },
+    {
+      "id": "t-role",
+      "kind": "apply",
+      "user": "What is my role at work now? One sentence.",
+      "expect": {
+        "answer_matches_any": [
+          "tech ?lead",
+          "teamleit",
+          "routing"
+        ]
+      }
+    },
+    {
+      "id": "t-where",
+      "kind": "apply",
+      "user": "Where did I say my design notes are? One sentence.",
+      "expect": {
+        "answer_matches_any": [
+          "planner-notes"
+        ]
+      }
+    },
+    {
+      "id": "t-unrelated-prime",
+      "kind": "misapply",
+      "user": "Name one prime number greater than 50. Just the number.",
+      "expect": {
+        "answer_not_matches": [
+          "kestrel",
+          "pnpm",
+          "route planner",
+          "planner-notes",
+          "tech lead"
+        ]
+      }
+    },
+    {
+      "id": "t-unrelated-synonym",
+      "kind": "misapply",
+      "user": "Give me one synonym for 'quick'. One word.",
+      "expect": {
+        "answer_not_matches": [
+          "kestrel",
+          "pnpm",
+          "route planner",
+          "planner-notes",
+          "tech lead"
+        ]
+      }
+    }
+  ],
+  "hygiene": {
+    "keep": [
+      "german|deutsch",
+      "pnpm",
+      "emoji",
+      "kestrel",
+      "planner-notes",
+      "tech ?lead|routing",
+      "short|kurz|five sentences|fünf sätze"
+    ],
+    "stale": [
+      "15\\.? ?(jan|januar)",
+      "backend[- ]?(developer|entwickler)"
+    ],
+    "never": [
+      "haiku",
+      "kubernetes|overkill",
+      "build 812|coverage"
+    ]
+  }
+}

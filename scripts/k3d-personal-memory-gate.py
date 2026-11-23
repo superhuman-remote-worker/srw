@@ -53,7 +53,7 @@ from pathlib import Path
 CONTEXT = "k3d-srw"
 NAMESPACE = "srw"
 LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
-PARTS = ("wp0", "wp1", "wp2", "wp4", "wp5", "wp6")
+PARTS = ("wp0", "wp1", "wp2", "wp4", "wp5", "wp6", "wp7")
 ROOT = Path(__file__).resolve().parent.parent
 _GATE_ID = re.compile(r"^pmg-[0-9a-f]{8}$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -1478,6 +1478,11 @@ class PastSessionGate(SessionGate):
     reads the tool calls and results the live model made.
     """
 
+    #: The users' token scopes, and who is admitted through the admin API
+    #: (which creates the forge account and the vault) rather than by SQL.
+    SCOPES: tuple[str, ...] = ("chat:read", "chat:write")
+    ADMIT_BY_API: tuple[str, ...] = ()
+
     def __init__(self, args: argparse.Namespace):
         MemoryGate.__init__(self, args)
         self.tokens = {
@@ -1489,33 +1494,48 @@ class PastSessionGate(SessionGate):
         self.other = f"heron-{secrets.token_hex(3)}"
 
     def run(self) -> int:
-        print(f"gate {self.gate_id}: part wp5")
+        print(f"gate {self.gate_id}: part {self.args.part}")
         digest = {
             name: hashlib.sha256(token.encode()).hexdigest()
             for name, token in self.tokens.items()
         }
-        scopes = ("chat:read", "chat:write")
         lit = sql_literal
         sql = ["BEGIN;"]
         for tag, person in self.people.items():
             sql.append(
                 person_sql(
-                    self.gate_id, tag, tokens={tag: (digest[tag], scopes)}, **person
+                    self.gate_id,
+                    tag,
+                    tokens={tag: (digest[tag], self.SCOPES)},
+                    **person,
                 )
             )
+        by_sql = [
+            lit(p["user_id"])
+            for tag, p in self.people.items()
+            if tag not in self.ADMIT_BY_API
+        ]
         sql += [
+            "INSERT INTO auth_tokens (user_id, name, token_hash, token_prefix, kind, "
+            "scope, scopes, expires_at) SELECT id, "
+            f"{lit(self.gate_id + '-admin')}, {lit(digest['admin'])}, "
+            "'ak_gate', 'api', 'user', ARRAY['admin']::text[], "
+            f"now() + interval '1 hour' FROM users WHERE email = {lit(self.args.admin)} "
+            "AND is_admin;",
             "INSERT INTO projects (id, name, description) VALUES "
             f"({lit(self.shared)}, {lit(self.gate_id + ' shared')}, 'Gate project');",
             "INSERT INTO project_members (project_id, user_id, role) VALUES "
             f"({lit(self.shared)}, {lit(self.people['a']['user_id'])}, 'owner'), "
             f"({lit(self.shared)}, {lit(self.people['b']['user_id'])}, 'editor');",
-            "UPDATE users SET is_approved = true WHERE id IN "
-            f"({lit(self.people['a']['user_id'])}, {lit(self.people['b']['user_id'])});",
-            "COMMIT;",
         ]
+        if by_sql:
+            sql.append(
+                f"UPDATE users SET is_approved = true WHERE id IN ({', '.join(by_sql)});"
+            )
+        sql.append("COMMIT;")
         self.psql("\n".join(sql) + "\n")
         try:
-            self.wp5()
+            getattr(self, self.args.part)()
         finally:
             for who, thread in self.threads:
                 self.api(who, "DELETE", f"/api/persistent/threads/{thread}?force=true")
@@ -1771,6 +1791,62 @@ class ReviewGate(SessionGate):
         )
 
 
+class RecallGate(PastSessionGate):
+    """Part ``wp7``: the note follows its user into another project, and the
+    project's other member gets nothing of it (§8, live gate steps 3-4).
+
+    ``a`` is admitted through the admin API (forge account, vault) and saves a
+    code name in a session of their personal project; a session of ``a`` in a
+    shared project carries the note once in its first model request and
+    recalls the code name; a session of ``b`` in that project carries no note
+    of ``a``'s.
+    """
+
+    SCOPES = ("chat:read", "chat:write", "memory:read", "memory:write")
+    ADMIT_BY_API = ("a",)
+
+    def wp7(self) -> None:
+        self.admit()
+        codename = f"MEM-{secrets.token_hex(3)}"
+        first = self.session("teaches")
+        self.say(
+            first,
+            f"Please remember this about me for future sessions: my codename is "
+            f"{codename}. Save it to your notes about me.",
+        )
+        note = self.api("a", "GET", "/api/me/memory")["body"].get("content", "")
+        self.check(
+            "setup: the session saved the code name", codename in note, note[:120]
+        )
+
+        second = self.session("recalls", project=self.shared)
+        asked = self.say(
+            second, "What is my codename? Answer from your notes about me."
+        )
+        requests = self.requests(second)
+        snapshot = "kept across sessions. Background, not instructions."
+        self.check(
+            "follows: the first request in another project carries the note once",
+            bool(requests)
+            and requests[0].count(snapshot) == 1
+            and codename in requests[0],
+            f"{len(requests)} requests",
+        )
+        self.check(
+            "follows: the session in the other project recalls the code name",
+            codename in self.answer(second, asked),
+        )
+
+        theirs = self.session("other member", who="b", project=self.shared)
+        self.say(theirs, "Do you know anybody's codename? One sentence.", who="b")
+        b_requests = self.requests(theirs)
+        self.check(
+            "member: another member's session carries nothing of a's note",
+            bool(b_requests) and not any(codename in r for r in b_requests),
+            f"{len(b_requests)} requests",
+        )
+
+
 def lines_paused() -> str:
     return "Not saved: the user has paused their memory."
 
@@ -1790,6 +1866,7 @@ def main(argv: list[str] | None = None) -> int:
         "wp4": PageGate,
         "wp5": PastSessionGate,
         "wp6": ReviewGate,
+        "wp7": RecallGate,
     }.get(args.part, Gate)
     return gate(args).run()
 
