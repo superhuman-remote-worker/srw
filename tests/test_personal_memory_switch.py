@@ -68,6 +68,29 @@ def test_the_chart_renders_the_switch_off_unless_set():
     )
 
 
+@pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
+def test_the_orchestrator_reads_the_switch_from_the_config_map():
+    """The orchestrator lists its config variables one by one, so a key in
+    the ConfigMap alone never reaches it (found on k3d, 2026-11-23)."""
+    import yaml
+
+    docs = [d for d in yaml.safe_load_all(_rendered()) if d]
+    (deployment,) = [
+        d
+        for d in docs
+        if d.get("kind") == "Deployment"
+        and d["metadata"]["name"].endswith("-orchestrator")
+    ]
+    env = {
+        e["name"]: e
+        for c in deployment["spec"]["template"]["spec"]["containers"]
+        if c["name"] == "orchestrator"
+        for e in c.get("env", [])
+    }
+    ref = env["PERSONAL_MEMORY_ENABLED"]["valueFrom"]["configMapKeyRef"]
+    assert ref["key"] == "PERSONAL_MEMORY_ENABLED"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("on", [False, True])
 async def test_the_cockpit_is_told_through_the_features(on):
