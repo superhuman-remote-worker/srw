@@ -177,7 +177,9 @@ func (a *App) memoryCommand() *cobra.Command {
 		Short: "Turn personal memory on or off for the sessions of a project",
 		Long: "Turn personal memory on or off for the sessions of a project you own. Off: new\n" +
 			"sessions there neither see nor change anyone's personal notes, and running ones\n" +
-			"have their saves refused. The notes themselves are kept.",
+			"have their saves refused. The notes themselves are kept.\n\n" +
+			"Naming the project by its id needs only memory:write; naming it by name also\n" +
+			"needs jobs:read, to look the name up.",
 		Args: exactArgs(2, "a project and on or off"),
 		RunE: func(command *cobra.Command, args []string) error {
 			var enabled bool
@@ -193,11 +195,11 @@ func (a *App) memoryCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			found, err := a.resolveProject(command.Context(), client, args[0])
+			projectID, err := a.projectID(command.Context(), client, args[0])
 			if err != nil {
 				return err
 			}
-			path := strings.Replace(routes.ProjectPersonalMemory.Path, "{project_id}", found.ID, 1)
+			path := strings.Replace(routes.ProjectPersonalMemory.Path, "{project_id}", projectID, 1)
 			response, err := client.Send(command.Context(), api.Request{
 				Method: routes.ProjectPersonalMemory.Method, Path: path,
 				Body: map[string]any{"enabled": enabled}, Known: true,

@@ -60,6 +60,16 @@ export function lineText(line: string): string {
  * the server answers 409 and the page reloads the note, keeping what the
  * user typed.
  */
+/** The server's action names; the history shows each in the page's language. */
+const KNOWN_ACTIONS = new Set(['add', 'replace', 'remove', 'edit', 'clear', 'restore']);
+
+interface SavedSummary {
+  used: number;
+  max: number;
+  added: string[];
+  removed: string[];
+}
+
 @Component({
   selector: 'app-memory-page',
   standalone: true,
@@ -139,7 +149,25 @@ export function lineText(line: string): string {
               <p class="warning" role="alert" data-testid="memory-conflict">{{ 'settings.memory.conflict' | transloco }}</p>
             }
             @if (result(); as r) {
-              <p class="result" role="status">{{ r }}</p>
+              <div class="result" role="status">
+                <p>{{ 'settings.memory.saved' | transloco: {used: r.used, max: r.max} }}</p>
+                @if (r.added.length) {
+                  <p>{{ 'settings.memory.added' | transloco }}</p>
+                  <ul>
+                    @for (line of r.added; track $index) {
+                      <li>{{ line }}</li>
+                    }
+                  </ul>
+                }
+                @if (r.removed.length) {
+                  <p>{{ 'settings.memory.removed' | transloco }}</p>
+                  <ul>
+                    @for (line of r.removed; track $index) {
+                      <li>{{ line }}</li>
+                    }
+                  </ul>
+                }
+              </div>
             }
 
             @if (sections().length === 0) {
@@ -156,8 +184,7 @@ export function lineText(line: string): string {
                       @if (editing() === line) {
                         <app-input
                           size="sm"
-                          [value]="editText()"
-                          (changed)="editText.set($event)"
+                          [(value)]="editText"
                           [ariaLabel]="'settings.memory.editLabel' | transloco"
                         />
                         <app-button size="sm" variant="primary" [disabled]="busy()" (clicked)="saveEdit(line)">
@@ -187,8 +214,7 @@ export function lineText(line: string): string {
               <div class="add-row">
                 <app-input
                   size="sm"
-                  [value]="newText()"
-                  (changed)="newText.set($event)"
+                  [(value)]="newText"
                   [placeholder]="'settings.memory.addPlaceholder' | transloco"
                   [ariaLabel]="'settings.memory.addPlaceholder' | transloco"
                 />
@@ -223,7 +249,7 @@ export function lineText(line: string): string {
                     <span class="history-at">{{ formatDate(entry.at) }}</span>
                     <span class="history-who">{{ writerKey(entry) | transloco }}</span>
                     @if (entry.action) {
-                      <span class="history-action">{{ entry.action }}</span>
+                      <span class="history-action">{{ actionKey(entry.action) | transloco }}</span>
                     }
                     @if (entry.session_id) {
                       <a [routerLink]="['/sessions', entry.session_id]">{{ 'settings.memory.session' | transloco }}</a>
@@ -427,9 +453,16 @@ export function lineText(line: string): string {
 
     .result {
       color: var(--text-secondary);
-      white-space: pre-wrap;
       margin: 4px 0;
       font-size: 0.85rem;
+      p {
+        margin: 2px 0;
+      }
+      ul {
+        margin: 0 0 4px;
+        padding-left: 18px;
+        overflow-wrap: anywhere;
+      }
     }
 
     .error-banner,
@@ -458,7 +491,8 @@ export class MemoryPageComponent implements OnInit {
   readonly busy = signal(false);
   readonly error = signal<string | null>(null);
   readonly conflict = signal(false);
-  readonly result = signal<string | null>(null);
+  /** What the last save changed, shown in the page's language. */
+  readonly result = signal<SavedSummary | null>(null);
 
   readonly newText = signal('');
   readonly newSection = signal<string>(MEMORY_SECTIONS[1]);
@@ -532,7 +566,12 @@ export class MemoryPageComponent implements OnInit {
     try {
       const saved = await this.memory.edit(operations, this.note()?.blob ?? null);
       this.note.set(saved);
-      this.result.set(saved.result);
+      this.result.set({
+        used: saved.used.lines,
+        max: saved.limits.lines,
+        added: saved.added ?? [],
+        removed: saved.removed ?? [],
+      });
       this.error.set(null);
       if (this.history() !== null) void this.loadHistory(this.historyPage());
       return true;
@@ -613,6 +652,10 @@ export class MemoryPageComponent implements OnInit {
   }
 
   /** Who made a change, in the page's words. */
+  actionKey(action: string): string {
+    return KNOWN_ACTIONS.has(action) ? `settings.memory.action.${action}` : 'settings.memory.action.edit';
+  }
+
   writerKey(entry: MemoryHistoryEntry): string {
     if (entry.outside) return 'settings.memory.writerOutside';
     return `settings.memory.writer.${entry.writer ?? 'system'}`;

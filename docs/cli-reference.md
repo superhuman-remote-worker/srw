@@ -734,6 +734,9 @@ srw memory project PROJECT on|off
 Turn personal memory on or off for the sessions of a project you own. Off: new
 sessions there neither see nor change anyone's personal notes, and running ones
 have their saves refused. The notes themselves are kept.
+
+Naming the project by its id needs only memory:write; naming it by name also
+needs jobs:read, to look the name up.
 ```
 
 ## srw memory restore

@@ -128,6 +128,25 @@ describe('MemoryPageComponent', () => {
     expect(page.newText()).toBe('');
   });
 
+  it('says what a save changed in the page language, not the server text', async () => {
+    memory.edit.mockResolvedValue({
+      ...note({used: {lines: 3, characters: 90}}),
+      result: 'Saved. Earlier versions stay in the history of the user\'s vault.',
+      added: ['- Answers in German (2026-11-23)'],
+      removed: ['- Uses pnpm (2026-11-01)'],
+    });
+    const fixture = await render();
+    fixture.componentInstance.newText.set('Answers in German');
+    await fixture.componentInstance.add();
+    fixture.detectChanges();
+    const text = fixture.nativeElement.textContent as string;
+    expect(text).toContain('Saved. Your notes have 3 of 200 lines.');
+    expect(text).toContain('Added:');
+    expect(text).toContain('- Answers in German (2026-11-23)');
+    expect(text).toContain('Removed:');
+    expect(text).not.toContain("the user's vault");
+  });
+
   it('replaces and removes a line by its full text', async () => {
     memory.edit.mockResolvedValue({...note(), result: 'Saved.', added: [], removed: []});
     const page = (await render()).componentInstance;
@@ -194,6 +213,9 @@ describe('MemoryPageComponent', () => {
     expect(text).toContain('Changed outside SRW');
     expect(text).toContain('A session');
     expect(text).toContain('You');
+    expect(text).toContain('added a line');
+    expect(text).not.toContain('settings.memory.action');
+    expect(fixture.componentInstance.actionKey('review_merge')).toBe('settings.memory.action.edit');
   });
 
   it('deletes all only after the confirmation', async () => {
@@ -215,6 +237,9 @@ describe('the memory strings', () => {
         ? Object.entries(value).flatMap(([k, v]) => keys(v, `${prefix}${k}.`))
         : [prefix];
     expect(keys((de as any).settings.memory)).toEqual(keys((en as any).settings.memory));
+    for (const action of ['add', 'replace', 'remove', 'edit', 'clear', 'restore']) {
+      expect((en as any).settings.memory.action[action]).toBeTruthy();
+    }
     expect((de as any).chat.personalMemoryOff).toBeTruthy();
     expect((de as any).projectDetail.settings.personalMemory).toBeTruthy();
   });

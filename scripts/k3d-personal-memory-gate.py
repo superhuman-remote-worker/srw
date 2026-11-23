@@ -40,17 +40,21 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+from pathlib import Path
 
 CONTEXT = "k3d-srw"
 NAMESPACE = "srw"
 LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
-PARTS = ("wp0", "wp1", "wp2")
+PARTS = ("wp0", "wp1", "wp2", "wp4")
+ROOT = Path(__file__).resolve().parent.parent
 _GATE_ID = re.compile(r"^pmg-[0-9a-f]{8}$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EMAIL = re.compile(r"^[^@\s'\"\\]+@[^@\s'\"\\]+$")
@@ -135,6 +139,11 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--turn-timeout", type=int, default=300, help="seconds one turn may take"
+    )
+    p.add_argument(
+        "--server",
+        default="https://api.localhost",
+        help="the API address the built srw calls (part wp4)",
     )
     return p
 
@@ -964,7 +973,7 @@ class SessionGate(MemoryGate):
         self.threads: list[str] = []
 
     def run(self) -> int:
-        print(f"gate {self.gate_id}: part wp2")
+        print(f"gate {self.gate_id}: part {self.args.part}")
         digest = {
             name: hashlib.sha256(token.encode()).hexdigest()
             for name, token in self.tokens.items()
@@ -984,7 +993,7 @@ class SessionGate(MemoryGate):
             "AND is_admin;\nCOMMIT;\n"
         )
         try:
-            self.wp2()
+            getattr(self, self.args.part)()
         finally:
             for thread in self.threads:
                 self.api("a", "DELETE", f"/api/persistent/threads/{thread}?force=true")
@@ -1091,7 +1100,8 @@ class SessionGate(MemoryGate):
         )
         return list(zip(names, results))
 
-    def wp2(self) -> None:
+    def admit(self) -> tuple[str, str]:
+        """Admit the user; their vault's name and the forge owner's login."""
         person = self.people["a"]
         admitted = self.api(
             "admin",
@@ -1114,6 +1124,11 @@ class SessionGate(MemoryGate):
         owner = self.call(to="forge", method="GET", path="/api/v1/user")["body"][
             "login"
         ]
+        return vault, owner
+
+    def wp2(self) -> None:
+        person = self.people["a"]
+        vault, owner = self.admit()
 
         thread = self.session("remembers")
         grant = self.psql(
@@ -1239,6 +1254,218 @@ class SessionGate(MemoryGate):
         )
 
 
+class PageGate(SessionGate):
+    """Part ``wp4``: what the Memory page and ``srw memory`` change reaches
+    a session.
+
+    The page's own calls (an edit sent with the version the page shows) are
+    replayed beside a live session: a session's save in between makes the
+    page's stale save answer 409 with the current note and loses neither
+    text; a line added and then changed on the page is in the next session's
+    first model request; a restored version becomes the note. Then the
+    ``srw`` built from ``cli/`` runs the memory commands with the user's
+    token. Clicking through the page itself is recorded in the vault's test
+    note.
+    """
+
+    def note(self) -> dict:
+        return self.api("a", "GET", "/api/me/memory")["body"]
+
+    def edits(self, operations: list[dict], base: str | None) -> dict:
+        return self.api(
+            "a",
+            "POST",
+            "/api/me/memory/edits",
+            {"operations": operations, "base_blob": base},
+        )
+
+    def newest(self) -> dict:
+        page = self.api("a", "GET", "/api/me/memory/history", params={"page": 1})
+        return ((page["body"] or {}).get("entries") or [{}])[0]
+
+    def wp4(self) -> None:
+        self.admit()
+        added = self.edits(
+            [
+                {
+                    "op": "add",
+                    "text": "Writes commit messages in German",
+                    "section": "How they want things done",
+                }
+            ],
+            self.note().get("blob"),
+        )
+        self.check(
+            "page: a line added on the shown version is saved",
+            added["status"] == 200
+            and "commit messages in German" in added["body"].get("content", ""),
+            str(added["status"]),
+        )
+        shown_blob = added["body"].get("blob")
+        page_commit = self.newest().get("commit")
+
+        thread = self.session("saves meanwhile")
+        self.say(
+            thread,
+            "Please remember this about me for future sessions: I use dark mode "
+            "everywhere. Save it to your notes about me.",
+        )
+        self.check(
+            "setup: the session saved a line meanwhile",
+            any(
+                name in ("memory_add", "memory_edit") and text.startswith("Saved.")
+                for name, text in self.tool_calls(thread)
+            ),
+        )
+        stale = self.edits(
+            [{"op": "add", "text": "Typed on the open page"}], shown_blob
+        )
+        detail = (stale["body"] or {}).get("detail") or {}
+        current = (detail.get("note") or {}).get("content", "")
+        self.check(
+            "conflict: the stale save answers 409 with the current note",
+            stale["status"] == 409
+            and detail.get("code") == "stale"
+            and "dark mode" in current.lower(),
+            f"{stale['status']} {detail.get('code')}",
+        )
+        after = self.note()
+        content = after.get("content", "")
+        self.check(
+            "conflict: the session's line stays and the stale text is not written",
+            "dark mode" in content.lower()
+            and "commit messages in German" in content
+            and "Typed on the open page" not in content,
+            content[:160].replace("\n", " | "),
+        )
+        changed = self.edits(
+            [
+                {
+                    "op": "replace",
+                    "line": "commit messages in German",
+                    "text": "Writes commit messages in English",
+                }
+            ],
+            after.get("blob"),
+        )
+        self.check(
+            "page: saving again on the current version works",
+            changed["status"] == 200,
+            str(changed["status"]),
+        )
+
+        second = self.session("sees the edit")
+        self.say(
+            second,
+            "Hello. In one sentence: which language do I write commit messages in?",
+        )
+        requests = self.requests(second)
+        first = requests[0] if requests else ""
+        self.check(
+            "next session: its first request carries the page's edit",
+            "commit messages in English" in first
+            and "commit messages in German" not in first
+            and "dark mode" in first.lower(),
+            f"{len(requests)} requests",
+        )
+
+        version = self.api("a", "GET", f"/api/me/memory/history/{page_commit}")
+        restored = self.api(
+            "a", "POST", "/api/me/memory/restore", {"commit": page_commit}
+        )
+        now = self.note().get("content")
+        top = self.newest()
+        self.check(
+            "restore: the version becomes the note, and the history says so",
+            restored["status"] == 200
+            and version["status"] == 200
+            and now == version["body"].get("content")
+            and "dark mode" not in (now or "").lower()
+            and top.get("action") == "restore"
+            and top.get("writer") == "user",
+            f"{restored['status']} {top.get('writer')} {top.get('action')}",
+        )
+        self.cli()
+
+    def cli(self) -> None:
+        work = Path(tempfile.mkdtemp(prefix=f"{self.gate_id}-"))
+        binary = work / "srw"
+        subprocess.run(
+            ["go", "build", "-o", str(binary), "."],
+            cwd=ROOT / "cli",
+            check=True,
+            env={**os.environ, "CGO_ENABLED": "0"},
+        )
+
+        def srw(*argv: str) -> tuple[int, str]:
+            done = subprocess.run(
+                [str(binary), *argv],
+                capture_output=True,
+                text=True,
+                timeout=120,
+                env={
+                    "HOME": str(work / "home"),
+                    "PATH": os.environ.get("PATH", ""),
+                    "SRW_API_URL": self.args.server,
+                    "SRW_TOKEN": self.tokens["a"],
+                },
+            )
+            return done.returncode, done.stdout + done.stderr
+
+        code, out = srw("memory", "list")
+        self.check(
+            "cli: srw memory list prints the note and its size",
+            code == 0 and "commit messages in German" in out and "of 200 lines" in out,
+            f"exit {code}",
+        )
+        code, out = srw(
+            "memory",
+            "add",
+            "Reviews pull requests in the morning",
+            "--section",
+            "where",
+        )
+        self.check(
+            "cli: srw memory add saves under the heading asked for",
+            code == 0
+            and out.startswith("Saved.")
+            and "## Where things are\n- Reviews pull requests in the morning"
+            in self.note().get("content", ""),
+            f"exit {code}",
+        )
+        code, out = srw("memory", "rm", "pull requests in the morning")
+        self.check(
+            "cli: srw memory rm removes it",
+            code == 0 and "pull requests" not in self.note().get("content", ""),
+            f"exit {code}",
+        )
+        code, out = srw("memory", "history", "-o", "json")
+        entries = json.loads(out).get("entries", []) if code == 0 else []
+        self.check(
+            "cli: srw memory history lists the commits, newest first",
+            [e.get("action") for e in entries[:2]] == ["remove", "add"],
+            f"exit {code}",
+        )
+        project = self.people["a"]["project_id"]
+        code, out = srw("memory", "project", project, "off")
+        state = self.psql(
+            "SELECT personal_memory_enabled FROM projects WHERE id = "
+            f"{sql_literal(project)};"
+        ).strip()
+        self.check(
+            "cli: srw memory project ID off, with a memory-only token",
+            code == 0 and state == "f",
+            f"exit {code}, {out.strip()[:120]}",
+        )
+        srw("memory", "project", project, "on")
+        code, out = srw("memory", "clear")
+        self.check(
+            "cli: srw memory clear asks for --yes and deletes nothing",
+            code == 2 and "--yes" in out and self.note().get("content"),
+            f"exit {code}",
+        )
+
+
 def lines_paused() -> str:
     return "Not saved: the user has paused their memory."
 
@@ -1252,7 +1479,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.run:
         print(__doc__)
         return 0
-    gate = {"wp1": MemoryGate, "wp2": SessionGate}.get(args.part, Gate)
+    gate = {"wp1": MemoryGate, "wp2": SessionGate, "wp4": PageGate}.get(args.part, Gate)
     return gate(args).run()
 
 

@@ -1720,7 +1720,10 @@
       "noteTitle": "Your note",
       "usage": "{{used}} of {{max}} lines",
       "overLimits": "The note is longer than its limit. Sessions see only the first part; new lines are refused until it is shorter.",
-      "conflict": "Your notes changed while you were editing. Reload to see the current version; your text is kept below.",
+      "conflict": "Your notes changed while you were editing. The current version is shown now; your text is kept below, so you can save it again.",
+      "saved": "Saved. Your notes have {{used}} of {{max}} lines.",
+      "added": "Added:",
+      "removed": "Removed:",
       "empty": "Nothing is in your notes yet. Your sessions add lines as you work, and you can add your own.",
       "editLabel": "Change this line",
       "addPlaceholder": "Something your sessions should know about you",
@@ -1740,6 +1743,14 @@
         "system": "SRW"
       },
       "writerOutside": "Changed outside SRW",
+      "action": {
+        "add": "added a line",
+        "replace": "changed a line",
+        "remove": "removed a line",
+        "edit": "changed lines",
+        "clear": "deleted the note",
+        "restore": "restored a version"
+      },
       "deleteAllTitle": "Delete all",
       "deleteAllDesc": "Removes the note. Your sessions start without it; earlier versions stay in your vault's history.",
       "deleteAll": "Delete all",

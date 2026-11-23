@@ -1720,7 +1720,10 @@
       "noteTitle": "Deine Notiz",
       "usage": "{{used}} von {{max}} Zeilen",
       "overLimits": "Die Notiz ist länger als erlaubt. Sitzungen sehen nur den ersten Teil; neue Zeilen werden abgelehnt, bis sie kürzer ist.",
-      "conflict": "Deine Notizen haben sich geändert, während du sie bearbeitet hast. Lade neu, um die aktuelle Fassung zu sehen; dein Text bleibt unten stehen.",
+      "conflict": "Deine Notizen haben sich geändert, während du sie bearbeitet hast. Jetzt steht hier die aktuelle Fassung; dein Text bleibt unten stehen, damit du ihn noch einmal speichern kannst.",
+      "saved": "Gespeichert. Deine Notizen haben {{used}} von {{max}} Zeilen.",
+      "added": "Hinzugefügt:",
+      "removed": "Entfernt:",
       "empty": "Deine Notizen sind noch leer. Deine Sitzungen ergänzen Zeilen, während du arbeitest, und du kannst eigene hinzufügen.",
       "editLabel": "Diese Zeile ändern",
       "addPlaceholder": "Etwas, das deine Sitzungen über dich wissen sollen",
@@ -1740,6 +1743,14 @@
         "system": "SRW"
       },
       "writerOutside": "Außerhalb von SRW geändert",
+      "action": {
+        "add": "hat eine Zeile hinzugefügt",
+        "replace": "hat eine Zeile geändert",
+        "remove": "hat eine Zeile entfernt",
+        "edit": "hat Zeilen geändert",
+        "clear": "hat die Notiz gelöscht",
+        "restore": "hat eine Fassung wiederhergestellt"
+      },
       "deleteAllTitle": "Alles löschen",
       "deleteAllDesc": "Entfernt die Notiz. Deine Sitzungen beginnen ohne sie; frühere Fassungen bleiben im Verlauf deines Vaults.",
       "deleteAll": "Alles löschen",

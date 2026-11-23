@@ -197,6 +197,16 @@ func TestMemoryProjectSwitchFindsTheProjectByName(t *testing.T) {
 	if (*sent)[0]["enabled"] != false {
 		t.Errorf("sent %v", *sent)
 	}
+	// An id is used as it is: a token without jobs:read can still name it.
+	before := len(h.requests)
+	if _, errOut, code := h.run("", "memory", "project", "22222222-2222-2222-2222-222222222222", "on"); code != exit.OK {
+		t.Fatalf("by id: %d %s", code, errOut)
+	}
+	for _, request := range h.requests[before:] {
+		if strings.HasPrefix(request, "GET /api/projects") {
+			t.Errorf("an id was looked up: %v", h.requests[before:])
+		}
+	}
 	_, errOut, code = h.run("", "memory", "project", "thesis", "maybe")
 	if code != exit.Usage || !strings.Contains(errOut, "on or off") {
 		t.Errorf("%d %s", code, errOut)
