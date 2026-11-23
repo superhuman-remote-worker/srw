@@ -9,6 +9,7 @@ import {effectiveJobStatus} from '../../core/util/job-status';
 import {jobDisplayName} from '../../core/util/job-name';
 import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
+import {PersonalMemoryService} from '../../core/services/personal-memory.service';
 import {ConnectorDriversService} from '../../core/services/connector-drivers.service';
 import {
   ConnectorAccessLevel,
@@ -1215,6 +1216,20 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                 <p class="text-muted setting-desc">
                   {{ 'projectDetail.settings.shareMemoriesDesc' | transloco }}
                 </p>
+                <!-- Personal memory (the note a session keeps about its user):
+                     a project owner can turn it off for sessions here. -->
+                @if (personalMemoryAvailable()) {
+                  <app-checkbox
+                    [checked]="proj.personal_memory_enabled !== false"
+                    [disabled]="isArchived() || !canSetPersonalMemory()"
+                    (changed)="togglePersonalMemory($event)"
+                  >
+                    {{ 'projectDetail.settings.personalMemory' | transloco }}
+                  </app-checkbox>
+                  <p class="text-muted setting-desc">
+                    {{ 'projectDetail.settings.personalMemoryDesc' | transloco }}
+                  </p>
+                }
               </div>
 
               <!-- Workspace Network (admin-only) -->
@@ -2636,6 +2651,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   private readonly router = inject(Router);
   private readonly api = inject(ApiService);
   private readonly capabilities = inject(CapabilitiesService);
+  private readonly personalMemory = inject(PersonalMemoryService);
   private readonly userService = inject(UserService);
   private readonly transloco = inject(TranslocoService);
   private readonly errors = inject(ErrorMessageService);
@@ -3656,6 +3672,22 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
         this.renameError.set(this.errors.translate(err, 'errors.projects.renameFailed'));
       },
     });
+  }
+
+  /** The installation keeps personal memory (fails closed while loading). */
+  readonly personalMemoryAvailable = computed(() => this.capabilities.personalMemoryAvailable());
+  /** Mirrors the server: the project's owners set the switch; admins pass. */
+  readonly canSetPersonalMemory = computed(
+    () => this.isAdmin() || this.myProjectRole() === 'owner',
+  );
+
+  togglePersonalMemory(checked: boolean): void {
+    if (this.isArchived() || !this.canSetPersonalMemory()) return;
+    this.editError.set(null);
+    this.personalMemory
+      .setProjectSwitch(this.projectId, checked)
+      .then(() => this.api.getProject(this.projectId).subscribe((proj) => this.project.set(proj)))
+      .catch((err: unknown) => this.reportEditFailure(err));
   }
 
   toggleProjectMemory(checked: boolean): void {

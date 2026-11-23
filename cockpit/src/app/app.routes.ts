@@ -166,6 +166,16 @@ export const routes: Routes = [
       ),
     canActivate: [authGuard],
   },
+  // The user's personal memory note (personal_memory.md §4.11), loaded on
+  // demand like the other account pages.
+  {
+    path: 'settings/memory',
+    loadComponent: () =>
+      import('./views/settings/memory/memory-page.component').then(
+        (m) => m.MemoryPageComponent,
+      ),
+    canActivate: [authGuard],
+  },
   // The connector driver capability matrix (connector_drivers.md, D2): read
   // by any signed-in user, linked from the Connectors page too.
   {

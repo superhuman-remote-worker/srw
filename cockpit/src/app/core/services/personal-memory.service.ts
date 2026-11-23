@@ -1,0 +1,136 @@
+import {Injectable, inject} from '@angular/core';
+import {HttpClient} from '@angular/common/http';
+import {firstValueFrom} from 'rxjs';
+import {environment} from '../environment';
+
+/** Why a user has no memory now (the orchestrator's reason codes). */
+export type MemoryUnavailableReason =
+  | 'switched_off'
+  | 'no_personal_project'
+  | 'other_members'
+  | 'shared_default_project'
+  | 'no_vault'
+  | 'legacy_vault'
+  | 'foreign_vault'
+  | 'file_missing'
+  | 'file_unreadable';
+
+/** `GET /api/me/memory`: the caller's note, its size and limits. */
+export interface PersonalMemoryNote {
+  available: boolean;
+  reason: MemoryUnavailableReason | null;
+  reason_text: string | null;
+  paused: boolean;
+  content: string;
+  blob: string | null;
+  used: {lines: number; characters: number};
+  limits: {lines: number; characters: number; line_characters: number};
+  over_limits: boolean;
+  updated_at: string | null;
+  last_writer: string | null;
+  vault_url: string | null;
+}
+
+/** The answer to an edit: the note, plus the result text and its lines. */
+export interface PersonalMemoryEditResult extends PersonalMemoryNote {
+  result: string;
+  added: string[];
+  removed: string[];
+}
+
+/** One line change, as the agent's memory tools send it. */
+export type MemoryOperation =
+  | {op: 'add'; text: string; section?: string}
+  | {op: 'replace'; line: string; text: string}
+  | {op: 'remove'; line: string};
+
+/** One commit of the note's file. `outside` is a commit SRW did not write. */
+export interface MemoryHistoryEntry {
+  commit: string;
+  at: string | null;
+  writer: 'agent' | 'review' | 'user' | 'system' | null;
+  action: string | null;
+  session_id: string | null;
+  seq: number | null;
+  outside: boolean;
+}
+
+/** The four sections a line goes under, in the note's order. */
+export const MEMORY_SECTIONS = [
+  'About the user',
+  'How they want things done',
+  'What is at stake now',
+  'Where things are',
+] as const;
+
+/**
+ * Thin HTTP wrapper over `/api/me/memory*` (personal memory, the user's own
+ * note) and the project switch. Holds no state: the Memory page owns what it
+ * shows. Every method is Promise-returning; errors propagate so a failed read
+ * never renders as an empty note.
+ */
+@Injectable({providedIn: 'root'})
+export class PersonalMemoryService {
+  private readonly http = inject(HttpClient);
+  private readonly baseUrl = environment.apiUrl;
+
+  get(): Promise<PersonalMemoryNote> {
+    return firstValueFrom(this.http.get<PersonalMemoryNote>(`${this.baseUrl}/me/memory`));
+  }
+
+  /** Line operations as one commit. `baseBlob` is the version the page shows:
+   *  the server answers 409 with the current note when it moved. */
+  edit(operations: MemoryOperation[], baseBlob: string | null): Promise<PersonalMemoryEditResult> {
+    return firstValueFrom(
+      this.http.post<PersonalMemoryEditResult>(`${this.baseUrl}/me/memory/edits`, {
+        operations,
+        base_blob: baseBlob,
+      }),
+    );
+  }
+
+  history(page = 1): Promise<{page: number; entries: MemoryHistoryEntry[]}> {
+    return firstValueFrom(
+      this.http.get<{page: number; entries: MemoryHistoryEntry[]}>(
+        `${this.baseUrl}/me/memory/history`,
+        {params: {page}},
+      ),
+    );
+  }
+
+  version(commit: string): Promise<{commit: string; content: string}> {
+    return firstValueFrom(
+      this.http.get<{commit: string; content: string}>(
+        `${this.baseUrl}/me/memory/history/${encodeURIComponent(commit)}`,
+      ),
+    );
+  }
+
+  /** With a commit, that version becomes the note; without, the copy SRW
+   *  keeps is written back to the vault. */
+  restore(commit: string | null): Promise<PersonalMemoryNote> {
+    return firstValueFrom(
+      this.http.post<PersonalMemoryNote>(`${this.baseUrl}/me/memory/restore`, {commit}),
+    );
+  }
+
+  pause(paused: boolean): Promise<{paused: boolean}> {
+    return firstValueFrom(
+      this.http.post<{paused: boolean}>(`${this.baseUrl}/me/memory/pause`, {paused}),
+    );
+  }
+
+  deleteAll(): Promise<PersonalMemoryNote> {
+    return firstValueFrom(this.http.delete<PersonalMemoryNote>(`${this.baseUrl}/me/memory`));
+  }
+
+  /** The project's switch; a project owner only. */
+  setProjectSwitch(projectId: string, enabled: boolean): Promise<{enabled: boolean}> {
+    return firstValueFrom(
+      this.http.put<{enabled: boolean}>(
+        `${this.baseUrl}/projects/${encodeURIComponent(projectId)}/personal-memory`,
+        {enabled},
+      ),
+    );
+  }
+}

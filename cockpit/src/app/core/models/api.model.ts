@@ -1528,6 +1528,9 @@ export interface Project {
    *  create (`already_exists`, `permission_denied`, …), or null. */
   main_cloud_folder_error?: string | null;
   network_tier?: ProjectNetworkTier;
+  /** Whether sessions here keep their user's personal memory note (on by
+   *  default; a project owner turns it off). */
+  personal_memory_enabled?: boolean;
   created_at: string;
   updated_at: string;
   job_count?: number;

@@ -142,6 +142,12 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
             (retryDatasources)="retryDatasourceLoad()"
             (tierChangeRequested)="onTierPicked($event)"
           />
+          @if (personalMemoryOff()) {
+            <!-- So "remember this" does not fail without a reason the user can see. -->
+            <p class="text-muted personal-memory-off" data-testid="personal-memory-off">
+              {{ 'chat.personalMemoryOff' | transloco }}
+            </p>
+          }
         </div>
       </div>
 
@@ -303,6 +309,11 @@ export class SettingsPaneComponent {
      *  locked settings show the values the session really runs with. */
     readonly expertLabel = signal('');
     readonly projectLabel = signal('');
+    /** The session's project has personal memory turned off (§4.10). */
+    readonly projectPersonalMemoryOff = signal(false);
+    readonly personalMemoryOff = computed(
+        () => this.projectPersonalMemoryOff() && this.capabilities.personalMemoryAvailable(),
+    );
     readonly lockedConfig = signal<Record<string, unknown> | null>(null);
     private labelRequestSerial = 0;
     /** Thread id the pane last prefilled for (re-prefill on session switch). */
@@ -500,6 +511,7 @@ export class SettingsPaneComponent {
         this.eligibleAnswer.set(null);
         this.expertLabel.set('');
         this.projectLabel.set('');
+        this.projectPersonalMemoryOff.set(false);
         this.lockedConfig.set(null);
         // Honest "unknown" while loading: the tools surface degrades to its
         // static list until the server answers, so nothing is shown as
@@ -587,7 +599,10 @@ export class SettingsPaneComponent {
         const projectId = projectIds[0] ?? (thread?.['project_id'] as string | undefined) ?? null;
         if (projectId) {
             this.api.getProject(projectId).subscribe((project) => {
-                if (current() && project) this.projectLabel.set(project.name);
+                if (current() && project) {
+                    this.projectLabel.set(project.name);
+                    this.projectPersonalMemoryOff.set(project.personal_memory_enabled === false);
+                }
             });
         }
         this.api.getThreadResolvedConfig(threadId).subscribe((config) => {

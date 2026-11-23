@@ -12,6 +12,7 @@ import {SessionListService} from '../../core/services/session-list.service';
 import {ActionCenterService} from '../../core/services/action-center.service';
 import {RailTakeoverService} from '../../core/services/rail-takeover.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
+import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {AppToastService} from '../../ui/toast';
 import {environment} from '../../core/environment';
 import type {Thread} from '../../core/models/api.model';
@@ -38,6 +39,8 @@ function create(opts: {
   byCategory?: Record<string, {pending: number; unseen: number}>;
   /** ViewportService.isMobile's initial value. Defaults to false (desktop). */
   mobile?: boolean;
+  /** Whether the installation keeps personal memory (features.personal_memory). */
+  personalMemory?: boolean;
 }) {
   const threads = signal((opts.threads ?? []) as Thread[]);
   const router = {
@@ -81,6 +84,10 @@ function create(opts: {
       {provide: ActionCenterService, useValue: {counts}},
       {provide: AppToastService, useValue: toast},
       {provide: ErrorMessageService, useValue: {translate: (_e: unknown, key: string) => key}},
+      {
+        provide: CapabilitiesService,
+        useValue: {personalMemoryAvailable: signal(opts.personalMemory ?? false)},
+      },
     ],
   });
   const component = runInInjectionContext(injector, () => new SidebarComponent());
@@ -198,6 +205,13 @@ describe('SidebarComponent settings rail', () => {
       path: '/settings/connector-drivers',
       labelKey: 'settings.nav.connectorDrivers',
     });
+  });
+
+  it('lists Memory only where the installation keeps personal memory', () => {
+    expect(paths(create({url: '/settings/general'}).component)).not.toContain('/settings/memory');
+    const {component} = create({url: '/settings/general', personalMemory: true});
+    const settings = component.settingsGroups().find((g) => g.labelKey === 'settings.nav.groupSettings');
+    expect(settings?.items.map((i) => i.path)).toContain('/settings/memory');
   });
 
   it('shows a non-admin no Administration entry', () => {

@@ -52,6 +52,15 @@ var (
 	JobRepoFile     = Route{"GET", "/api/jobs/{job_id}/repo/file", "jobs:read"}
 
 	SessionList = Route{"GET", "/api/persistent/threads", "chat:read"}
+
+	MemoryGet             = Route{"GET", "/api/me/memory", "memory:read"}
+	MemoryEdits           = Route{"POST", "/api/me/memory/edits", "memory:write"}
+	MemoryHistory         = Route{"GET", "/api/me/memory/history", "memory:read"}
+	MemoryVersion         = Route{"GET", "/api/me/memory/history/{commit}", "memory:read"}
+	MemoryRestore         = Route{"POST", "/api/me/memory/restore", "memory:write"}
+	MemoryPause           = Route{"POST", "/api/me/memory/pause", "memory:write"}
+	MemoryClear           = Route{"DELETE", "/api/me/memory", "memory:write"}
+	ProjectPersonalMemory = Route{"PUT", "/api/projects/{project_id}/personal-memory", "memory:write"}
 )
 
 // All is every route above.
@@ -64,4 +73,6 @@ var All = []Route{
 	JobList, JobCreate, JobGet, JobDelete, JobProgress, JobTodos, JobFrozen, JobReport, JobAudit,
 	JobCancel, JobPause, JobResume, JobApprove, JobRepoContents, JobRepoFile,
 	SessionList,
+	MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
+	ProjectPersonalMemory,
 }

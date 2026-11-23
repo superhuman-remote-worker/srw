@@ -1527,6 +1527,7 @@
       "apiKeys": "API-Schlüssel",
       "mcp": "MCP-Tokens",
       "sshKeys": "SSH-Schlüssel",
+      "memory": "Gedächtnis",
       "subscriptions": "KI-Abos",
       "cloud": "Main Cloud"
     },
@@ -1692,6 +1693,57 @@
       "signaturePlaceholder": "Signatur einfügen (beginnt mit -----BEGIN SSH SIGNATURE-----)",
       "submit": "Schlüssel registrieren",
       "submitting": "Wird registriert…"
+    },
+    "memory": {
+      "title": "Gedächtnis",
+      "loading": "Deine Notizen werden geladen…",
+      "whereLives": "Diese Notiz liegt in deinem persönlichen Vault, in memory/MEMORY.md.",
+      "openVault": "Vault öffnen",
+      "whoReads": "Wer sie sonst lesen kann: die Leute, die diese Installation betreiben, und Administratoren, wenn sie eine deiner Sitzungen öffnen.",
+      "removing": "Eine entfernte Zeile fehlt in künftigen Sitzungen. Frühere Fassungen bleiben im Verlauf deines Vaults.",
+      "unavailable": "Das Gedächtnis ist nicht verfügbar: {{reason}}.",
+      "reasons": {
+        "switched_off": "das persönliche Gedächtnis ist für diese Installation ausgeschaltet",
+        "no_personal_project": "du hast kein persönliches Projekt",
+        "other_members": "dein persönliches Projekt hat weitere Mitglieder",
+        "shared_default_project": "ein anderes Konto teilt dein persönliches Projekt",
+        "no_vault": "dein persönlicher Vault wird noch angelegt",
+        "legacy_vault": "dein Vault liegt in einem älteren Repository",
+        "foreign_vault": "dein Vault liegt auf einem anderen Git-Server",
+        "file_missing": "die Gedächtnisdatei fehlt in deinem Vault",
+        "file_unreadable": "die Gedächtnisdatei in deinem Vault ist nicht lesbar"
+      },
+      "writeBack": "Gespeicherte Kopie in den Vault zurückschreiben",
+      "writeBackConfirm": "Die Kopie, die SRW aufbewahrt, als memory/MEMORY.md in deinen Vault zurückschreiben?",
+      "pauseLabel": "Gedächtnis in meinen Sitzungen nutzen",
+      "paused": "Das Gedächtnis ist pausiert. Deine Sitzungen sehen und ändern diese Notiz nicht, bis du es wieder einschaltest.",
+      "noteTitle": "Deine Notiz",
+      "usage": "{{used}} von {{max}} Zeilen",
+      "overLimits": "Die Notiz ist länger als erlaubt. Sitzungen sehen nur den ersten Teil; neue Zeilen werden abgelehnt, bis sie kürzer ist.",
+      "conflict": "Deine Notizen haben sich geändert, während du sie bearbeitet hast. Lade neu, um die aktuelle Fassung zu sehen; dein Text bleibt unten stehen.",
+      "empty": "Deine Notizen sind noch leer. Deine Sitzungen ergänzen Zeilen, während du arbeitest, und du kannst eigene hinzufügen.",
+      "editLabel": "Diese Zeile ändern",
+      "addPlaceholder": "Etwas, das deine Sitzungen über dich wissen sollen",
+      "add": "Hinzufügen",
+      "historyTitle": "Verlauf",
+      "showHistory": "Verlauf anzeigen",
+      "noHistory": "Noch keine Änderungen.",
+      "older": "Ältere Änderungen",
+      "view": "Ansehen",
+      "restore": "Wiederherstellen",
+      "restoreConfirm": "Diese Fassung zu deiner Notiz machen? Die aktuelle Fassung bleibt im Verlauf.",
+      "session": "Sitzung",
+      "writer": {
+        "agent": "Eine Sitzung",
+        "review": "Die Gedächtnis-Prüfung",
+        "user": "Du",
+        "system": "SRW"
+      },
+      "writerOutside": "Außerhalb von SRW geändert",
+      "deleteAllTitle": "Alles löschen",
+      "deleteAllDesc": "Entfernt die Notiz. Deine Sitzungen beginnen ohne sie; frühere Fassungen bleiben im Verlauf deines Vaults.",
+      "deleteAll": "Alles löschen",
+      "deleteAllConfirm": "Deine ganze Notiz löschen? Frühere Fassungen bleiben im Verlauf deines Vaults."
     },
     "preferences": {
       "title": "Voreinstellungen",
@@ -2157,6 +2209,8 @@
       "memory": "Gedächtnis",
       "shareMemories": "Erinnerungen zwischen Aufträgen teilen",
       "shareMemoriesDesc": "Wenn aktiviert, sind automatische Erinnerungen aus beliebigen Aufträgen dieses Projekts für alle anderen Aufträge sichtbar.",
+      "personalMemory": "Persönliches Gedächtnis in diesem Projekt",
+      "personalMemoryDesc": "Ist dies aus, sehen und ändern neue Sitzungen in diesem Projekt keine persönlichen Notizen. Eine laufende Sitzung behält, was ihr gezeigt wurde. Die Notizen selbst bleiben erhalten.",
       "cloudStorage": "Cloud-Speicher",
       "folder": "Ordner",
       "cloudAccessHint": "Agenten erhalten diesen Ordner über seinen Konnektor, mit der Stufe aus Konnektoren → Von SRW verwaltet (oder der für eine Session gewählten).",
@@ -2231,6 +2285,7 @@
     }
   },
   "chat": {
+    "personalMemoryOff": "Das persönliche Gedächtnis ist in diesem Projekt ausgeschaltet.",
     "defaultTitle": "Persistenter Agent",
     "attachment": {
       "openPreview": "{{name}} öffnen"
