@@ -50,7 +50,7 @@ import uuid
 CONTEXT = "k3d-srw"
 NAMESPACE = "srw"
 LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
-PARTS = ("wp0",)
+PARTS = ("wp0", "wp1")
 _GATE_ID = re.compile(r"^pmg-[0-9a-f]{8}$")
 _LOGIN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _EMAIL = re.compile(r"^[^@\s'\"\\]+@[^@\s'\"\\]+$")
@@ -70,34 +70,48 @@ CONNECTOR_REFUSED_START = "This repository is managed by SRW on its own Git serv
 #: orchestrator with a bearer token; ``"forge"`` calls go to Gitea as the
 #: service account, optionally ``Sudo``-ing as another login.
 POD_CLIENT = r"""
-import json, os, sys
+import json, os, sys, time
+from concurrent.futures import ThreadPoolExecutor
 import httpx
 calls = json.load(sys.stdin)
 forge = os.environ.get("GITEA_INTERNAL_URL") or os.environ["GITEA_URL"]
 auth = (os.environ["GITEA_ADMIN_USER"], os.environ["GITEA_ADMIN_PASSWORD"])
+
+def one(client, call):
+    headers = {}
+    if call["to"] == "api":
+        url = "http://localhost:8085" + call["path"]
+        headers["Authorization"] = "Bearer " + call["token"]
+        kwargs = {"params": call.get("params")}
+    elif call["to"] == "internal":
+        # A service call, as the agent runtime makes it (the KB write path).
+        url = "http://localhost:8085" + call["path"]
+        headers["X-Internal-Key"] = os.environ["MCP_INTERNAL_KEY"]
+        kwargs = {"params": call.get("params")}
+    else:
+        url = forge.rstrip("/") + call["path"]
+        kwargs = {"auth": auth, "params": call.get("params")}
+        if call.get("sudo"):
+            headers["Sudo"] = call["sudo"]
+    started = time.monotonic()
+    response = client.request(
+        call["method"], url, json=call.get("json"), headers=headers, **kwargs
+    )
+    ms = round((time.monotonic() - started) * 1000, 1)
+    try:
+        body = response.json()
+    except ValueError:
+        body = response.text[:500]
+    return {"status": response.status_code, "body": body, "ms": ms}
+
 out = []
 with httpx.Client(timeout=60) as client:
     for call in calls:
-        headers = {}
-        if call["to"] == "api":
-            url = "http://localhost:8085" + call["path"]
-            headers["Authorization"] = "Bearer " + call["token"]
-            kwargs = {}
+        if "parallel" in call:
+            with ThreadPoolExecutor(len(call["parallel"])) as pool:
+                out.append(list(pool.map(lambda c: one(client, c), call["parallel"])))
         else:
-            url = forge.rstrip("/") + call["path"]
-            kwargs = {"auth": auth}
-            if call.get("sudo"):
-                headers["Sudo"] = call["sudo"]
-        if call.get("path", "").startswith("/api/v1/") and call["to"] == "forge":
-            kwargs["params"] = call.get("params")
-        response = client.request(
-            call["method"], url, json=call.get("json"), headers=headers, **kwargs
-        )
-        try:
-            body = response.json()
-        except ValueError:
-            body = response.text[:500]
-        out.append({"status": response.status_code, "body": body})
+            out.append(one(client, call))
 print(json.dumps(out))
 """
 
@@ -246,13 +260,16 @@ class Gate:
             stdin=sql,
         )
 
-    def calls(self, *requests: dict) -> list[dict]:
-        payload = []
-        for request in requests:
-            request = dict(request)
-            if request["to"] == "api":
-                request["token"] = self.tokens[request.pop("as")]
-            payload.append(request)
+    def _with_token(self, request: dict) -> dict:
+        request = dict(request)
+        if "parallel" in request:
+            request["parallel"] = [self._with_token(r) for r in request["parallel"]]
+        elif request["to"] == "api":
+            request["token"] = self.tokens[request.pop("as")]
+        return request
+
+    def calls(self, *requests: dict) -> list:
+        payload = [self._with_token(request) for request in requests]
         out = self.kubectl(
             "exec",
             "-i",
@@ -537,6 +554,391 @@ class Gate:
         )
 
 
+def person_sql(
+    gate_id: str,
+    tag: str,
+    *,
+    user_id: str,
+    project_id: str,
+    sub: str,
+    email: str,
+    tokens: dict[str, tuple[str, tuple[str, ...]]],
+) -> str:
+    """A new, unapproved user with a personal project, and their tokens
+    (``name -> (digest, scopes)``)."""
+    lit = sql_literal
+    out = [
+        "INSERT INTO projects (id, name, description, is_default) VALUES "
+        f"({lit(project_id)}, {lit(f'{gate_id} {tag}')}, 'Default project', true);",
+        "INSERT INTO users (id, display_name, email, preferred_username, "
+        "keycloak_sub, is_approved, default_project_id) VALUES "
+        f"({lit(user_id)}, {lit(f'{gate_id}-{tag}')}, {lit(email)}, "
+        f"{lit(f'{gate_id}-{tag}')}, {lit(sub)}, false, {lit(project_id)});",
+        "INSERT INTO project_members (project_id, user_id, role) VALUES "
+        f"({lit(project_id)}, {lit(user_id)}, 'owner');",
+    ]
+    for name, (digest, scopes) in tokens.items():
+        scope_list = "ARRAY[" + ",".join(lit(s) for s in scopes) + "]::text[]"
+        out.append(
+            "INSERT INTO auth_tokens (user_id, name, token_hash, token_prefix, kind, "
+            f"scope, scopes, expires_at) VALUES ({lit(user_id)}, "
+            f"{lit(gate_id + '-' + name)}, {lit(digest)}, 'ak_gate', 'api', 'user', "
+            f"{scope_list}, now() + interval '1 hour');"
+        )
+    return "\n".join(out) + "\n"
+
+
+MEMORY_PATH = "memory/MEMORY.md"
+USER_SCOPES = ("memory:read", "memory:write", "knowledge:read", "knowledge:write")
+
+
+def percentile(values: list[float], share: float) -> float:
+    ordered = sorted(values)
+    index = min(len(ordered) - 1, max(0, round(share * (len(ordered) - 1))))
+    return ordered[index]
+
+
+class MemoryGate(Gate):
+    """Part ``wp1``: the store, the user routes and the reach of the note.
+
+    Two new users (``a``, ``b``) are admitted by the admin, which creates their
+    forge accounts and vaults; the admin reads their own note too.
+    """
+
+    def __init__(self, args: argparse.Namespace):
+        super().__init__(args)
+        self.people = {
+            tag: {
+                "user_id": str(uuid.uuid4()),
+                "project_id": str(uuid.uuid4()),
+                "sub": str(uuid.uuid4()),
+                "email": f"{self.gate_id}-{tag}@example.invalid",
+            }
+            for tag in ("a", "b")
+        }
+        self.tokens = {
+            name: "ak_" + secrets.token_urlsafe(32)
+            for name in ("a", "b", "a_jobs", "admin")
+        }
+        self.phrase = f"marigold-{secrets.token_hex(4)}"
+
+    def run(self) -> int:
+        print(f"gate {self.gate_id}: part wp1")
+        digest = {
+            name: hashlib.sha256(token.encode()).hexdigest()
+            for name, token in self.tokens.items()
+        }
+        sql = ["BEGIN;"]
+        for tag, person in self.people.items():
+            tokens = {tag: (digest[tag], USER_SCOPES)}
+            if tag == "a":
+                tokens["a_jobs"] = (digest["a_jobs"], ("jobs:read",))
+            sql.append(person_sql(self.gate_id, tag, tokens=tokens, **person))
+        sql.append(
+            "INSERT INTO auth_tokens (user_id, name, token_hash, token_prefix, kind, "
+            "scope, scopes, expires_at) SELECT id, "
+            f"{sql_literal(self.gate_id + '-admin')}, {sql_literal(digest['admin'])}, "
+            "'ak_gate', 'api', 'user', ARRAY['admin','memory:read']::text[], "
+            f"now() + interval '1 hour' FROM users WHERE email = {sql_literal(self.args.admin)} "
+            "AND is_admin;"
+        )
+        sql.append("COMMIT;")
+        self.psql("\n".join(sql) + "\n")
+        try:
+            self.wp1()
+        finally:
+            self.psql(
+                "UPDATE auth_tokens SET revoked_at = now() "
+                f"WHERE name LIKE {sql_literal(self.gate_id + '-%')} AND revoked_at IS NULL;\n"
+                + "".join(
+                    f"UPDATE users SET is_approved = false WHERE id = {sql_literal(p['user_id'])};\n"
+                    for p in self.people.values()
+                )
+            )
+            print(
+                f"left on k3d: users {self.gate_id}-a and {self.gate_id}-b (suspended) "
+                "with their personal projects and vaults, until account retirement (WP8)"
+            )
+        failed = [name for name, ok, _ in self.results if not ok]
+        print(f"{len(self.results) - len(failed)} passed, {len(failed)} failed")
+        return 1 if failed else 0
+
+    def api(self, who: str, method: str, path: str, body=None, params=None) -> dict:
+        call = {"to": "api", "as": who, "method": method, "path": path}
+        if body is not None:
+            call["json"] = body
+        if params is not None:
+            call["params"] = params
+        return self.calls(call)[0]
+
+    def wp1(self) -> None:
+        for tag, person in self.people.items():
+            admitted = self.api(
+                "admin",
+                "PATCH",
+                f"/api/admin/users/{person['user_id']}",
+                {"is_approved": True},
+            )
+            self.check(f"setup: user {tag} admitted", admitted["status"] == 200)
+        vaults = {}
+        for tag, person in self.people.items():
+            vault = ""
+            for _ in range(40):
+                vault = self.psql(
+                    "SELECT name FROM project_repositories WHERE project_id = "
+                    f"{sql_literal(person['project_id'])} AND role = 'knowledge' AND is_managed;"
+                ).strip()
+                if vault:
+                    break
+                time.sleep(3)
+            vaults[tag] = vault
+            self.check(f"setup: user {tag}'s vault exists", bool(vault))
+        if not all(vaults.values()):
+            return
+        owner = self.call(to="forge", method="GET", path="/api/v1/user")["body"][
+            "login"
+        ]
+
+        line = f"Prefers {self.phrase} for the gate"
+        saved = self.api(
+            "a",
+            "POST",
+            "/api/me/memory/edits",
+            {"operations": [{"op": "add", "text": line}]},
+        )
+        self.check(
+            "write: user a saves a line through the API",
+            saved["status"] == 200
+            and str(saved["body"].get("result", "")).startswith("Saved."),
+            f"status {saved['status']}: {str(saved['body'])[:160]}",
+        )
+        read = self.api("a", "GET", "/api/me/memory")
+        self.check(
+            "read: user a reads it back, with its date",
+            read["status"] == 200 and self.phrase in read["body"].get("content", ""),
+        )
+        file = self.call(
+            to="forge",
+            method="GET",
+            path=f"/api/v1/repos/{owner}/{vaults['a']}/contents/{MEMORY_PATH}",
+        )
+        self.check(
+            "vault: memory/MEMORY.md is in user a's personal vault",
+            file["status"] == 200 and file["body"].get("path") == MEMORY_PATH,
+        )
+        commits = self.call(
+            to="forge",
+            method="GET",
+            path=f"/api/v1/repos/{owner}/{vaults['a']}/commits",
+            params={"path": MEMORY_PATH, "limit": 5},
+        )
+        first = (
+            commits["body"][0]["commit"]["message"]
+            if commits["status"] == 200 and commits["body"]
+            else ""
+        )
+        self.check(
+            "vault: the commit message is 'memory: user add' and carries no text",
+            first.strip() == "memory: user add" and self.phrase not in first,
+            repr(first[:80]),
+        )
+
+        other = self.api("b", "GET", "/api/me/memory")
+        self.check(
+            "own note only: user b reads an empty note of their own",
+            other["status"] == 200
+            and other["body"].get("content") == ""
+            and self.phrase not in json.dumps(other["body"]),
+        )
+        self.api(
+            "b",
+            "POST",
+            "/api/me/memory/edits",
+            {"operations": [{"op": "add", "text": "Bee line"}]},
+        )
+        mine = self.api("a", "GET", "/api/me/memory")
+        self.check(
+            "own note only: b's save does not reach a's note",
+            "Bee line" not in mine["body"].get("content", ""),
+        )
+        admin = self.api("admin", "GET", "/api/me/memory")
+        self.check(
+            "own note only: the admin reads their own note, not a's",
+            admin["status"] == 200 and self.phrase not in json.dumps(admin["body"]),
+            f"status {admin['status']}",
+        )
+        scoped = self.api("a_jobs", "GET", "/api/me/memory")
+        self.check(
+            "scopes: a token without memory:read is refused",
+            scoped["status"] == 403,
+            f"status {scoped['status']}",
+        )
+
+        project = self.people["a"]["project_id"]
+        self.api("a", "POST", f"/api/projects/{project}/knowledge/reindex")
+        time.sleep(5)
+        search = self.api(
+            "a",
+            "POST",
+            f"/api/projects/{project}/knowledge/search",
+            {"query": self.phrase},
+        )
+        self.check(
+            "reach: knowledge search in the personal project does not find the note",
+            search["status"] == 200
+            and self.phrase not in json.dumps(search["body"].get("notes", [])),
+            f"status {search['status']}",
+        )
+        listing = self.api(
+            "a", "GET", f"/api/projects/{project}/knowledge", params={"limit": 200}
+        )
+        self.check(
+            "reach: the project's note list has nothing from memory/",
+            listing["status"] == 200 and "memory/" not in json.dumps(listing["body"]),
+        )
+        rows = self.kubectl(
+            "exec",
+            "srw-pgvector-0",
+            "-c",
+            "pgvector",
+            "--",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "srw_vector",
+            "-Atc",
+            "SELECT count(*) FROM knowledge_index WHERE path LIKE 'memory/%' "
+            f"OR content ILIKE '%{self.phrase}%';",
+        ).strip()
+        self.check(
+            "reach: knowledge_index holds no row of the note",
+            rows == "0",
+            f"rows {rows}",
+        )
+        clone = subprocess.run(
+            [
+                "kubectl",
+                f"--context={CONTEXT}",
+                "-n",
+                NAMESPACE,
+                "exec",
+                "deploy/srw-agent-stateless",
+                "--",
+                "env",
+                "GIT_TERMINAL_PROMPT=0",
+                "git",
+                "ls-remote",
+                f"http://srw-gitea:3000/{owner}/{vaults['a']}.git",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.check(
+            "reach: an agent pod cannot read the vault without credentials",
+            clone.returncode != 0 and self.phrase not in clone.stdout,
+            (clone.stderr.strip().splitlines() or [""])[-1][:120],
+        )
+
+        latencies = []
+        for n in range(20):
+            timed = self.api(
+                "a",
+                "POST",
+                "/api/me/memory/edits",
+                {
+                    "operations": [
+                        {
+                            "op": "add",
+                            "text": f"Timing line {n} {self.phrase}",
+                            "section": "Where things are",
+                        }
+                    ]
+                },
+            )
+            if timed["status"] == 200:
+                latencies.append(timed["ms"])
+        self.check(
+            "speed: 20 saves landed",
+            len(latencies) == 20,
+            f"p50 {percentile(latencies, 0.5):.0f} ms, p95 {percentile(latencies, 0.95):.0f} ms"
+            if latencies
+            else "none",
+        )
+        landed = 0
+        kb_statuses: list[str] = []
+        memory_ms = []
+        for round_ in range(5):
+            group = [
+                {
+                    "to": "api",
+                    "as": "a",
+                    "method": "POST",
+                    "path": "/api/me/memory/edits",
+                    "json": {
+                        "operations": [
+                            {"op": "add", "text": f"Collision {round_} {self.phrase}"}
+                        ]
+                    },
+                }
+            ] + [
+                {
+                    "to": "internal",
+                    "method": "POST",
+                    "path": f"/api/projects/{project}/knowledge/materialize",
+                    "json": {
+                        "slug": f"{self.gate_id}-r{round_}-n{k}",
+                        "content": f"---\nid: {self.gate_id}-r{round_}-n{k}\ntitle: Collision {k}\ntype: learning\n---\nKB write {k}.\n",
+                    },
+                }
+                for k in range(3)
+            ]
+            results = self.calls({"parallel": group})[0]
+            if results[0]["status"] == 200:
+                landed += 1
+                memory_ms.append(results[0]["ms"])
+            kb_statuses += [
+                str(
+                    r["body"].get("status")
+                    if isinstance(r["body"], dict)
+                    else r["status"]
+                )
+                for r in results[1:]
+            ]
+        self.check(
+            "collisions: a save sent with three knowledge-base writes lands, 5 rounds",
+            landed == 5,
+            f"{landed}/5 landed, slowest {max(memory_ms) if memory_ms else 0:.0f} ms; knowledge-base writes: "
+            + ", ".join(
+                f"{k} x{kb_statuses.count(k)}" for k in sorted(set(kb_statuses))
+            ),
+        )
+        # The knowledge-base writes met the saves in the same repository. One
+        # commit per moment lands (the forge answers the rest 500); a write
+        # that loses goes to its own retry ledger, so none may be lost.
+        states = self.psql(
+            "SELECT canonical_state || '/' || retry_state FROM "
+            "knowledge_materialization_intents WHERE note_id LIKE "
+            f"{sql_literal(self.gate_id + '-r%')};"
+        ).split()
+        kept = [
+            state
+            for state in states
+            if state.startswith("canonical/") or state.endswith("/retryable")
+        ]
+        self.check(
+            "collisions: every knowledge-base write committed or waits in its retry ledger",
+            len(states) == 15 and len(kept) == 15,
+            ", ".join(f"{k} x{states.count(k)}" for k in sorted(set(states))),
+        )
+        final = self.api("a", "GET", "/api/me/memory")["body"].get("content", "")
+        self.check(
+            "collisions: every collision line is in the note once",
+            all(final.count(f"Collision {r} {self.phrase}") == 1 for r in range(5)),
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     problem = refusal(args)
@@ -546,7 +948,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.run:
         print(__doc__)
         return 0
-    return Gate(args).run()
+    return (MemoryGate if args.part == "wp1" else Gate)(args).run()
 
 
 if __name__ == "__main__":

@@ -119,6 +119,9 @@ from orchestrator.services.datasource_policy_errors import (
     DatasourceMaterializationAuthorizationError as DatasourceMaterializationAuthorizationError,
 )
 
+from orchestrator.database.repositories.personal_memory import (
+    PersonalMemoryRepository,
+)
 from orchestrator.database.repositories.contacts import (
     CONTACT_OPT_IN_DEFAULT as CONTACT_OPT_IN_DEFAULT,
     _CONTACT_SELECT as _CONTACT_SELECT,
@@ -3634,6 +3637,7 @@ class PostgresDB:
 
         self._pool: Optional[asyncpg.Pool] = None
         self._contacts = ContactsRepository(lambda: self.acquire())
+        self._personal_memory = PersonalMemoryRepository(lambda: self.acquire())
         self._queries: Dict[str, str] = {}  # Cache for loaded queries
         self._migrations_dir: Path = migrations_dir or MIGRATIONS_APP_DIR
         # Long lifecycle owners need a dedicated PostgreSQL session because
@@ -60982,6 +60986,20 @@ class PostgresDB:
             )
 
         return result == "UPDATE 1"
+
+    # -- Personal memory (features/personal_memory.md §4.1) --
+
+    async def personal_memory_eligibility(self, user_id: str) -> Dict[str, Any] | None:
+        return await self._personal_memory.personal_memory_eligibility(user_id)
+
+    async def get_user_memory(self, user_id: str) -> Dict[str, Any] | None:
+        return await self._personal_memory.get_user_memory(user_id)
+
+    async def write_user_memory(self, user_id: str, **fields: Any) -> bool:
+        return await self._personal_memory.write_user_memory(user_id, **fields)
+
+    async def set_user_memory_paused(self, user_id: str, paused: bool) -> bool:
+        return await self._personal_memory.set_user_memory_paused(user_id, paused)
 
     async def is_personal_project_owner(self, project_id: str, user_id: str) -> bool:
         """Whether ``user_id`` is the person whose personal project this is."""

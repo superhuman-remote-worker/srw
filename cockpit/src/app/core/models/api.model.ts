@@ -3331,6 +3331,8 @@ export interface UserCapabilityFeatures {
   datasource_scope_auto_attach_v1?: boolean;
   /** Root REST omission has crossed the compatibility gate to mean defaults. */
   datasource_defaults_on_omission?: boolean;
+  /** Sessions keep a personal memory note about their user. */
+  personal_memory?: boolean;
 }
 
 /** GET /api/users/me/capabilities */

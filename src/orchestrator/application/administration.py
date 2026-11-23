@@ -176,6 +176,7 @@ def user_administration_dependencies(
                 deployment_gates.datasource_scope_auto_attach_v1_enabled
             ),
             datasource_defaults_on_omission=deployment_gates.datasource_defaults_on_omission,
+            personal_memory_enabled=deployment_gates.personal_memory_enabled,
         ),
         require_admin=functools.partial(access_composition.require_admin, resources),
         require_approved_user=auth.require_approved_user,

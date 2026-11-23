@@ -9,6 +9,8 @@ defaults and the system continues without workspace delivery.
 """
 
 import asyncio
+import base64
+import binascii
 import logging
 import os
 import re
@@ -17,6 +19,7 @@ import shlex
 import tempfile
 from pathlib import Path
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
 from uuid import UUID
@@ -219,6 +222,39 @@ def repo_web_url(repo_name: Optional[str]) -> Optional[str]:
     except GiteaPathError:
         return None
     return f"{base}/{owner}/{repo}"
+
+
+@dataclass(frozen=True)
+class FileRead:
+    """One file read from a repository, with what the forge said about it.
+
+    ``status`` is ``found``, ``missing`` (the forge answered 404),
+    ``unreadable`` (not a file, or not UTF-8 text) or ``unavailable`` (no
+    answer, a timeout, any other status). The existing read helpers return
+    None for all four; personal memory must tell them apart, because a
+    missing file with a non-empty mirror is "unavailable", never "empty".
+    """
+
+    status: str
+    text: str = ""
+    blob_sha: Optional[str] = None
+    last_commit_sha: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class FileCommit:
+    """The outcome of one commit of one file.
+
+    ``committed`` (with the forge's commit id and the file's new blob id),
+    ``refused`` (422/409: the blob id is stale, or a create met an existing
+    path; nothing landed) or ``unknown`` (a 5xx, a timeout or no answer: the
+    commit may or may not have landed, so the caller reads again).
+    """
+
+    status: str
+    commit_sha: Optional[str] = None
+    blob_sha: Optional[str] = None
+    detail: str = ""
 
 
 class GiteaClient:
@@ -1278,6 +1314,144 @@ class GiteaClient:
             logger.warning(f"Failed to list {path or '/'} in {repo_name}: {e}")
             return None
 
+    # -- One text file with a verdict (personal memory, §4.1) ----------------
+
+    async def read_text_file(
+        self,
+        repo_name: str,
+        path: str,
+        *,
+        ref: str | None = None,
+        timeout: float = 10.0,
+    ) -> FileRead:
+        """Read one UTF-8 text file with its blob id and last commit id."""
+        if not self._initialized:
+            return FileRead("unavailable")
+        client = self._get_client()
+        url = self._repo_api_url(repo_name, "contents", encode_repo_path(path))
+        try:
+            resp = await client.get(
+                url,
+                params={"ref": ref} if ref else None,
+                timeout=httpx.Timeout(timeout),
+            )
+        except httpx.HTTPError as e:
+            logger.warning(f"read_text_file failed for {repo_name}:{path}: {e}")
+            return FileRead("unavailable")
+        if resp.status_code == 404:
+            return FileRead("missing")
+        if resp.status_code != 200:
+            logger.warning(
+                f"read_text_file for {repo_name}:{path} answered {resp.status_code}"
+            )
+            return FileRead("unavailable")
+        try:
+            body = resp.json()
+        except ValueError:
+            return FileRead("unavailable")
+        if not isinstance(body, dict) or body.get("type") != "file":
+            return FileRead("unreadable")
+        blob_sha = str(body.get("sha") or "") or None
+        last_commit = str(body.get("last_commit_sha") or "") or None
+        encoded = body.get("content")
+        if body.get("encoding") != "base64" or not isinstance(encoded, str):
+            return FileRead(
+                "unreadable", blob_sha=blob_sha, last_commit_sha=last_commit
+            )
+        try:
+            text = base64.b64decode(encoded).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            return FileRead(
+                "unreadable", blob_sha=blob_sha, last_commit_sha=last_commit
+            )
+        return FileRead(
+            "found", text=text, blob_sha=blob_sha, last_commit_sha=last_commit
+        )
+
+    async def commit_text_file(
+        self,
+        repo_name: str,
+        branch: str,
+        path: str,
+        text: str | None,
+        *,
+        message: str,
+        blob_sha: str | None = None,
+        timeout: float = 10.0,
+    ) -> FileCommit:
+        """Commit one file with compare-and-swap on its blob id.
+
+        ``blob_sha`` None creates the file (the forge refuses a create over an
+        existing path with 422); a blob id updates it, or deletes it when
+        ``text`` is None, and the forge refuses with 422 when the file has
+        moved. The caller chooses create or update from its own read: an
+        update of a missing path is answered 500, which is never read as
+        "missing". Unlike :meth:`change_files` the forge's answer is kept.
+        """
+        if not self._initialized:
+            return FileCommit("unknown", detail="forge not initialised")
+        if text is None and not blob_sha:
+            raise ValueError("a delete needs the blob id it removes")
+        entry: dict[str, Any] = {
+            "operation": "delete"
+            if text is None
+            else ("update" if blob_sha else "create"),
+            "path": path,
+        }
+        if text is not None:
+            entry["content"] = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        if blob_sha:
+            entry["sha"] = blob_sha
+        client = self._get_client()
+        url = self._repo_api_url(repo_name, "contents")
+        try:
+            resp = await client.post(
+                url,
+                json={"branch": branch, "message": message, "files": [entry]},
+                timeout=httpx.Timeout(timeout),
+            )
+        except httpx.HTTPError as e:
+            return FileCommit("unknown", detail=type(e).__name__)
+        if resp.status_code in (200, 201):
+            try:
+                body = resp.json()
+            except ValueError:
+                body = {}
+            files = body.get("files") or [] if isinstance(body, dict) else []
+            first = files[0] if files and isinstance(files[0], dict) else {}
+            commit = body.get("commit") or {} if isinstance(body, dict) else {}
+            return FileCommit(
+                "committed",
+                commit_sha=str(commit.get("sha") or "") or None,
+                blob_sha=str(first.get("sha") or "") or None,
+            )
+        if resp.status_code in (409, 422):
+            return FileCommit("refused", detail=resp.text[:200])
+        return FileCommit("unknown", detail=f"status {resp.status_code}")
+
+    async def commit_exists(
+        self, repo_name: str, sha: str, *, timeout: float = 10.0
+    ) -> bool | None:
+        """Whether a commit is in the repository; None when the forge does not
+        answer. A repository that lost history answers 404 for it."""
+        if not self._initialized:
+            return None
+        client = self._get_client()
+        url = self._repo_api_url(repo_name, "git", "commits", encode_repo_ref(sha))
+        try:
+            resp = await client.get(
+                url,
+                params={"stat": "false", "verification": "false", "files": "false"},
+                timeout=httpx.Timeout(timeout),
+            )
+        except httpx.HTTPError:
+            return None
+        if resp.status_code == 200:
+            return True
+        if resp.status_code in (404, 422):
+            return False
+        return None
+
     async def get_file_content(
         self, repo_name: str, file_path: str, ref: str | None = None
     ) -> str | None:
@@ -1384,6 +1558,7 @@ class GiteaClient:
         sha: str = "main",
         page: int = 1,
         limit: int = 20,
+        path: str | None = None,
     ) -> list[dict] | None:
         """List commits from a branch, tag, or SHA.
 
@@ -1392,6 +1567,7 @@ class GiteaClient:
             sha: Branch, tag, or commit SHA to list from
             page: Page number (1-indexed)
             limit: Max commits per page
+            path: Only the commits that changed this file
 
         Returns:
             List of commit dicts with sha, message, author, date, or None on failure.
@@ -1416,6 +1592,7 @@ class GiteaClient:
                     "stat": "false",
                     "verification": "false",
                     "files": "false",
+                    **({"path": path} if path else {}),
                 },
             )
             if resp.status_code == 404:

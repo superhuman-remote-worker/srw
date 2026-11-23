@@ -109,6 +109,7 @@ def _wire(
         is_protected_cloud_mode_enabled=lambda: flags.get("protected_cloud", False),
         datasource_scope_auto_attach_v1_enabled=lambda: flags.get("auto_attach", False),
         datasource_defaults_on_omission=lambda: flags.get("defaults", False),
+        personal_memory_enabled=lambda: flags.get("personal_memory", False),
     )
     deps = RouteDeps(
         store=db,
@@ -293,13 +294,19 @@ def test_admins_are_unrestricted_and_no_grants_are_resolved():
 def test_features_are_reported_for_admins_too():
     wire = _wire(
         user={"id": USER_ID, "is_admin": True},
-        features={"protected_cloud": True, "auto_attach": True, "defaults": True},
+        features={
+            "protected_cloud": True,
+            "auto_attach": True,
+            "defaults": True,
+            "personal_memory": True,
+        },
     )
     body = wire.client.get("/api/users/me/capabilities").json()
     assert body["features"] == {
         "protected_cloud": True,
         "datasource_scope_auto_attach_v1": True,
         "datasource_defaults_on_omission": True,
+        "personal_memory": True,
     }
 
 

@@ -1,0 +1,454 @@
+"""The line logic of personal memory: one place for the note's format.
+
+A user's personal memory is ``memory/MEMORY.md`` in their personal vault
+(knowledge-base/knowledge/features/personal_memory.md §4.1). This module is
+what every writer shares: the orchestrator's memory service for the agent's
+and the user's edits, the review's in-process tools, and the eval. It knows
+the format, the caps, the operations and the texts a result reads as. It does
+no I/O and imports nothing from the agent or the orchestrator.
+
+The format is ``- <fact> (YYYY-MM-DD)`` lines under four ``## `` headings.
+The date is added here, in UTC as every system prompt's date line is; a writer
+gives only the fact. A line is found by a few words that occur in exactly one
+line, case-insensitively, as in Advanced-LLM-Chat whose memory this ports.
+"""
+
+from __future__ import annotations
+
+import difflib
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date
+from typing import Any
+
+#: Caps, in code (§4.1). The line count and the two ratios are Claude Code's
+#: MEMORY.md limits; the characters and the line length are ALC's. They are
+#: product size limits, not limits on work.
+MAX_LINES = 200
+MAX_CHARS = 20_000
+LINE_CHARS = 500
+WARN_SHARE = 0.8
+TARGET_SHARE = 0.7
+#: More operations than this in one edit are refused.
+MAX_OPERATIONS = 50
+#: After this many failed memory calls in a turn, the result says to stop.
+FAILURE_LIMIT = 3
+
+SECTIONS = (
+    "About the user",
+    "How they want things done",
+    "What is at stake now",
+    "Where things are",
+)
+DEFAULT_SECTION = "How they want things done"
+
+#: Texts of results the memory service writes itself (Appendix A.3).
+VAULT_UNREACHABLE = (
+    "Not saved: the user's vault could not be reached. Tell the user it was not "
+    "saved, and don't try again in this turn."
+)
+PROJECT_SWITCHED_OFF = "Not saved: personal memory is turned off for this project."
+USER_PAUSED = "Not saved: the user has paused their memory."
+NOT_AVAILABLE = "Not saved: personal memory is not available right now."
+STOP_TRYING = "Stop trying to save and answer the user."
+PAST_SESSIONS_NOT_AVAILABLE = "Past-session search is not available right now."
+NOTHING_CHANGED = "Already in your notes. Nothing changed."
+HISTORY_KEEPS = "Earlier versions stay in the history of the user's vault."
+
+_HEADING_RE = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
+_DATE_RE = re.compile(r"\s*\(\d{4}-\d{2}-\d{2}\)\s*$")
+_BULLET_RE = re.compile(r"^\s*[-*+]\s+")
+_SECTION_KEYS = {section.lower(): section for section in SECTIONS}
+
+
+class Refused(Exception):
+    """An edit that is not applied. ``text`` is what the writer reads.
+
+    ``case`` names it for callers and tests: ``empty``, ``too_long``,
+    ``unknown_section``, ``invalid``, ``no_words``, ``no_match``,
+    ``ambiguous``, ``full`` or ``operation``.
+    """
+
+    def __init__(self, case: str, text: str):
+        super().__init__(text)
+        self.case = case
+        self.text = text
+
+
+@dataclass(frozen=True)
+class Operation:
+    """One change: ``add`` (text, section), ``replace`` (line, text) or
+    ``remove`` (line). ``line`` is a few words of the line it changes."""
+
+    op: str
+    line: str | None = None
+    text: str | None = None
+    section: str | None = None
+
+    @classmethod
+    def from_mapping(cls, value: Any) -> Operation:
+        if not isinstance(value, Mapping):
+            raise Refused("invalid", "Not saved: each operation is an object.")
+        unknown = set(value) - {"op", "line", "text", "section"}
+        if unknown:
+            raise Refused(
+                "invalid",
+                f"Not saved: an operation has no field {sorted(unknown)[0]!r}.",
+            )
+        op = value.get("op")
+        fields = {}
+        for name in ("line", "text", "section"):
+            field = value.get(name)
+            if field is not None and not isinstance(field, str):
+                raise Refused("invalid", f"Not saved: {name} must be text.")
+            fields[name] = field
+        if op == "add" and fields["text"] is not None:
+            return cls("add", text=fields["text"], section=fields["section"])
+        if (
+            op == "replace"
+            and fields["line"] is not None
+            and fields["text"] is not None
+        ):
+            return cls("replace", line=fields["line"], text=fields["text"])
+        if op == "remove" and fields["line"] is not None:
+            return cls("remove", line=fields["line"])
+        raise Refused(
+            "invalid",
+            'Not saved: an operation is {"op": "add", "text"}, {"op": "replace", '
+            '"line", "text"} or {"op": "remove", "line"}.',
+        )
+
+
+@dataclass(frozen=True)
+class Edit:
+    """The note after an edit, and the lines it added and removed as stored."""
+
+    before: str
+    content: str
+    added: tuple[str, ...] = ()
+    removed: tuple[str, ...] = ()
+
+    @property
+    def changed(self) -> bool:
+        return self.content != self.before
+
+
+# -- reading ------------------------------------------------------------------
+
+
+def heading(line: str) -> str | None:
+    """The text of a Markdown heading line, else None."""
+    match = _HEADING_RE.match(line.strip())
+    return match.group(1) if match else None
+
+
+def note_lines(content: str) -> list[str]:
+    """The note's lines of text: neither blank nor a heading."""
+    return [
+        line for line in content.splitlines() if line.strip() and heading(line) is None
+    ]
+
+
+def usage(content: str) -> tuple[int, int]:
+    """``(lines of text, characters)`` of a note."""
+    return len(note_lines(content)), len(content)
+
+
+def share(content: str) -> float:
+    """How full the note is, as the larger of its two shares."""
+    lines, chars = usage(content)
+    return max(lines / MAX_LINES, chars / MAX_CHARS)
+
+
+def over_caps(content: str) -> bool:
+    lines, chars = usage(content)
+    return lines > MAX_LINES or chars > MAX_CHARS
+
+
+def _key(line: str) -> str:
+    """A line without bullet and date, on one line and lowercased."""
+    text = _BULLET_RE.sub("", " ".join(line.split()))
+    return _DATE_RE.sub("", text).strip().lower()
+
+
+def _as_stored(line: str) -> str:
+    text = " ".join(line.split())
+    return text if _BULLET_RE.match(text) else f"- {text}"
+
+
+# -- writing ------------------------------------------------------------------
+
+
+def _fact(text: str | None) -> str:
+    """The fact a writer gives: on one line, without a bullet or date of its own."""
+    fact = _BULLET_RE.sub("", " ".join((text or "").split()))
+    fact = _DATE_RE.sub("", fact).strip()
+    if not fact:
+        raise Refused("empty", "Not saved: the text is empty.")
+    if len(fact) > LINE_CHARS:
+        raise Refused(
+            "too_long",
+            f"Not saved: a line can have at most {LINE_CHARS} characters. Shorten it.",
+        )
+    return fact
+
+
+def _section(section: str | None) -> str:
+    name = " ".join((section or "").split()).lstrip("#").strip()
+    if not name:
+        return DEFAULT_SECTION
+    found = _SECTION_KEYS.get(name.lower())
+    if found is None:
+        raise Refused(
+            "unknown_section",
+            f'Not saved: "{name}" is not a section. Use one of: {", ".join(SECTIONS)}.',
+        )
+    return found
+
+
+def _find(lines: list[str], words: str | None) -> int:
+    """The index of the one line of text that contains ``words``."""
+    needle = " ".join((words or "").split()).lower()
+    if not needle:
+        raise Refused("no_words", "Not saved: give a few words of the line.")
+    found = [
+        index
+        for index, line in enumerate(lines)
+        if line.strip()
+        and heading(line) is None
+        and needle in " ".join(line.split()).lower()
+    ]
+    shown = " ".join((words or "").split())
+    if not found:
+        candidates = [line for line in lines if line.strip() and heading(line) is None]
+        if not candidates:
+            raise Refused(
+                "no_match",
+                f'Not saved: no line contains "{shown}". Your notes are empty.',
+            )
+        closest = sorted(
+            candidates,
+            key=lambda line: difflib.SequenceMatcher(None, needle, _key(line)).ratio(),
+            reverse=True,
+        )[:3]
+        raise Refused(
+            "no_match",
+            f'Not saved: no line contains "{shown}". Closest lines:\n'
+            + "\n".join(_as_stored(line) for line in closest),
+        )
+    if len(found) > 1:
+        raise Refused(
+            "ambiguous",
+            f'Not saved: {len(found)} lines contain "{shown}". Give more words. Lines:\n'
+            + "\n".join(_as_stored(lines[index]) for index in found),
+        )
+    return found[0]
+
+
+def _insert(lines: list[str], line: str, section: str) -> list[str]:
+    """``line`` at the end of ``section``; a missing section is made in the
+    order of :data:`SECTIONS`, before the first known section after it."""
+    start = next(
+        (
+            i
+            for i, other in enumerate(lines)
+            if (heading(other) or "").lower() == section.lower()
+        ),
+        None,
+    )
+    if start is None:
+        rank = SECTIONS.index(section)
+        before = next(
+            (
+                i
+                for i, other in enumerate(lines)
+                if (heading(other) or "").lower() in _SECTION_KEYS
+                and SECTIONS.index(_SECTION_KEYS[heading(other).lower()]) > rank
+            ),
+            None,
+        )
+        block = [f"## {section}", line, ""]
+        if before is None:
+            return [*lines, "", *block]
+        return [*lines[:before], *block, *lines[before:]]
+    end = next(
+        (i for i in range(start + 1, len(lines)) if heading(lines[i]) is not None),
+        len(lines),
+    )
+    while end > start + 1 and not lines[end - 1].strip():
+        end -= 1
+    return [*lines[:end], line, *lines[end:]]
+
+
+def _tidy(lines: list[str]) -> str:
+    """The lines as a file: no heading without text under it, one blank line
+    before each heading, no runs of blank lines, one newline at the end."""
+    kept: list[str] = []
+    for index, line in enumerate(lines):
+        if heading(line) is not None:
+            following = next(
+                (other for other in lines[index + 1 :] if other.strip()), None
+            )
+            if following is None or heading(following) is not None:
+                continue
+            if kept and kept[-1].strip():
+                kept.append("")
+        elif not line.strip() and (not kept or not kept[-1].strip()):
+            continue
+        kept.append(line.rstrip())
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept) + "\n" if kept else ""
+
+
+def _apply_one(
+    lines: list[str],
+    operation: Operation,
+    stamp: str,
+    added: list[str],
+    removed: list[str],
+) -> list[str]:
+    keys = {_key(line) for line in lines if line.strip() and heading(line) is None}
+    if operation.op == "add":
+        fact = _fact(operation.text)
+        section = _section(operation.section)
+        if fact.lower() in keys:
+            return lines
+        line = f"- {fact} ({stamp})"
+        added.append(line)
+        return _insert(lines, line, section)
+    index = _find(lines, operation.line)
+    old = lines[index]
+    if operation.op == "remove":
+        removed.append(_as_stored(old))
+        return [*lines[:index], *lines[index + 1 :]]
+    fact = _fact(operation.text)
+    if fact.lower() == _key(old):
+        return lines
+    removed.append(_as_stored(old))
+    if fact.lower() in keys:
+        # The new text is another line already: the old one merges into it.
+        return [*lines[:index], *lines[index + 1 :]]
+    line = f"- {fact} ({stamp})"
+    added.append(line)
+    return [*lines[:index], line, *lines[index + 1 :]]
+
+
+def _reason(refusal: Refused) -> str:
+    first = refusal.text.split("\n", 1)[0]
+    if first.startswith("Not saved: "):
+        first = first[len("Not saved: ") :]
+    return first.rstrip(".:")
+
+
+def apply(content: str, operations: Sequence[Operation], *, today: date) -> Edit:
+    """Apply ``operations`` to the note, together or not at all.
+
+    The caps are checked against the final size. A note that is over them
+    (it can only come from outside SRW) takes a replace or a remove that
+    does not make it larger; an add is refused, and nothing here shortens
+    the note by itself.
+    """
+    if not operations:
+        raise Refused("invalid", "Not saved: there is nothing to change.")
+    if len(operations) > MAX_OPERATIONS:
+        raise Refused(
+            "invalid", f"Not saved: at most {MAX_OPERATIONS} changes at once."
+        )
+    stamp = today.isoformat()
+    lines = content.splitlines()
+    added: list[str] = []
+    removed: list[str] = []
+    for number, operation in enumerate(operations, start=1):
+        try:
+            lines = _apply_one(lines, operation, stamp, added, removed)
+        except Refused as refusal:
+            if len(operations) == 1:
+                raise
+            raise Refused(
+                "operation",
+                f"Not saved: operation {number} failed ({_reason(refusal)}). "
+                "Nothing was changed.",
+            ) from refusal
+    if not added and not removed:
+        return Edit(before=content, content=content)
+    result = _tidy(lines)
+    # Over the caps after the edit: refused when the edit put the note there,
+    # or when it adds a line. A note already over them (from outside SRW)
+    # still takes a replace or a remove.
+    adds = any(operation.op == "add" for operation in operations)
+    if over_caps(result) and (adds or not over_caps(content)):
+        raise Refused(
+            "full",
+            "Not saved: your notes are full. Replace or remove a line first. "
+            "Current lines:\n"
+            + "\n".join(_as_stored(line) for line in note_lines(content)),
+        )
+    return Edit(
+        before=content, content=result, added=tuple(added), removed=tuple(removed)
+    )
+
+
+def saved_text(edit: Edit) -> str:
+    """What a writer reads after an edit that was committed (Appendix A.3).
+
+    It lists the lines as stored, in the form of a diff entry, so the next
+    turn knows what this session already saw.
+    """
+    if not edit.changed:
+        return NOTHING_CHANGED
+    lines, _chars = usage(edit.content)
+    out = [f"Saved. Your notes have {lines} of {MAX_LINES} lines."]
+    if edit.added:
+        out += ["Added:", *edit.added]
+    if edit.removed:
+        out += ["Removed:", *edit.removed]
+    if edit.removed and not edit.added:
+        out.append(HISTORY_KEEPS)
+    full = share(edit.content)
+    if full >= WARN_SHARE:
+        out.append(
+            f"Your notes are at {round(full * 100)} % of their size. Merge or remove "
+            f"lines until they are under {round(TARGET_SHARE * 100)} %."
+        )
+    return "\n".join(out)
+
+
+def operations_from(values: Any) -> list[Operation]:
+    """Operations from a request body's list; refuses anything else."""
+    if not isinstance(values, list):
+        raise Refused("invalid", "Not saved: operations is a list.")
+    return [Operation.from_mapping(value) for value in values]
+
+
+__all__ = [
+    "DEFAULT_SECTION",
+    "Edit",
+    "FAILURE_LIMIT",
+    "HISTORY_KEEPS",
+    "LINE_CHARS",
+    "MAX_CHARS",
+    "MAX_LINES",
+    "MAX_OPERATIONS",
+    "NOTHING_CHANGED",
+    "NOT_AVAILABLE",
+    "Operation",
+    "PAST_SESSIONS_NOT_AVAILABLE",
+    "PROJECT_SWITCHED_OFF",
+    "Refused",
+    "SECTIONS",
+    "STOP_TRYING",
+    "TARGET_SHARE",
+    "USER_PAUSED",
+    "VAULT_UNREACHABLE",
+    "WARN_SHARE",
+    "apply",
+    "heading",
+    "note_lines",
+    "operations_from",
+    "over_caps",
+    "saved_text",
+    "share",
+    "usage",
+]

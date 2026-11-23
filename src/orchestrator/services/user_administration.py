@@ -115,6 +115,7 @@ class UserAdministrationDependencies:
     is_protected_cloud_mode_enabled: Callable[[], bool]
     datasource_scope_auto_attach_v1_enabled: Callable[[], bool]
     datasource_defaults_on_omission: Callable[[], bool]
+    personal_memory_enabled: Callable[[], bool] = lambda: False
 
 
 def _actor(admin: Mapping[str, Any]) -> str:
@@ -264,6 +265,7 @@ async def my_capabilities(
         "datasource_defaults_on_omission": (
             dependencies.datasource_defaults_on_omission()
         ),
+        "personal_memory": dependencies.personal_memory_enabled(),
     }
     if user.get("is_admin"):
         return {

@@ -1650,6 +1650,8 @@
         "knowledgeWrite": "Wissensnotizen und Zitate erstellen, ändern, löschen.",
         "resourcesWrite": "Manifeste anwenden und löschen: die Konfiguration deines Kontos und der Projekte ändern, die du bearbeiten darfst. Das ändert, was spätere Jobs ausführen.",
         "projectsWrite": "Zusammen mit dem Scope darüber: deine Projekte über Manifeste erstellen, ändern und löschen, einschließlich dessen, was der Officer eines Projekts ausgeben darf.",
+        "memoryRead": "Deine persönliche Gedächtnisnotiz und ihren Verlauf lesen.",
+        "memoryWrite": "Deine persönliche Gedächtnisnotiz ändern, wiederherstellen, pausieren und löschen.",
         "admin": "Sudo-Freigaben, Benutzer-/Projekt-Verwaltung, Konnektor-Verwaltung."
       },
       "expiryLabel": "Ablaufdatum",

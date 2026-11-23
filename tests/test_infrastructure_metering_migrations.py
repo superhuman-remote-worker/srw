@@ -376,8 +376,7 @@ APP_INPUT_DELIVERY_CONSTRAINTS_NOT_VALID = (
     / "src/orchestrator/database/migrations/app/0213_input_delivery_constraints_not_valid.sql"
 )
 APP_CURRENT_MIGRATION_HEAD = (
-    ROOT
-    / "src/orchestrator/database/migrations/app/0575_vm_thread_end_after_idle_wake.sql"
+    ROOT / "src/orchestrator/database/migrations/app/0576_user_memory.sql"
 )
 AUDIT_EXPANSION = (
     ROOT

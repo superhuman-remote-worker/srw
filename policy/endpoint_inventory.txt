@@ -382,6 +382,13 @@ DELETE /api/me/cloud-root                                                       
 GET    /api/me/cloud-root                                                               pat=admin           gated:require_approved_user
 DELETE /api/me/cloud-root/connect                                                       pat=admin           gated:require_approved_user
 POST   /api/me/cloud-root/connect                                                       pat=admin           gated:require_approved_user
+DELETE /api/me/memory                                                                   pat=memory:write    gated:require_approved_user
+GET    /api/me/memory                                                                   pat=memory:read     gated:require_approved_user
+POST   /api/me/memory/edits                                                             pat=memory:write    gated:require_approved_user
+GET    /api/me/memory/history                                                           pat=memory:read     gated:require_approved_user
+GET    /api/me/memory/history/{commit}                                                  pat=memory:read     gated:require_approved_user
+POST   /api/me/memory/pause                                                             pat=memory:write    gated:require_approved_user
+POST   /api/me/memory/restore                                                           pat=memory:write    gated:require_approved_user
 POST   /api/media/remote-image                                                          pat=admin           gated:require_approved_user
 GET    /api/models                                                                      pat=jobs:read       gated:require_approved_user
 POST   /api/models/reload                                                               pat=admin           admin:_require_admin

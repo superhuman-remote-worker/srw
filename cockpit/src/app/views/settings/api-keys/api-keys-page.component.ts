@@ -49,6 +49,8 @@ const ALL_SCOPES: ScopeOption[] = [
   {value: 'knowledge:write', i18nKey: 'knowledgeWrite'},
   {value: 'resources:write', i18nKey: 'resourcesWrite'},
   {value: 'projects:write', i18nKey: 'projectsWrite'},
+  {value: 'memory:read', i18nKey: 'memoryRead'},
+  {value: 'memory:write', i18nKey: 'memoryWrite'},
   {value: 'admin', i18nKey: 'admin', adminOnly: true},
 ];
 

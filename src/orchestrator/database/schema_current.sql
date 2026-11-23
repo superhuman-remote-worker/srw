@@ -34660,6 +34660,58 @@ COMMENT ON TABLE public.user_expert_defaults IS 'Optional user-owned default exp
 
 
 --
+-- Name: user_memories; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.user_memories (
+    user_id uuid NOT NULL,
+    content text DEFAULT ''::text NOT NULL,
+    blob_sha text,
+    commit_sha text,
+    repository_id uuid,
+    branch text,
+    paused boolean DEFAULT false NOT NULL,
+    last_writer text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE user_memories; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.user_memories IS 'Mirror of memory/MEMORY.md in each user''s personal vault (git is the source of truth), plus the user''s pause switch. See features/personal_memory.md §4.1.';
+
+
+--
+-- Name: COLUMN user_memories.blob_sha; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.user_memories.blob_sha IS 'Git blob id of the file this content came from; every mirror write is conditional on it.';
+
+
+--
+-- Name: COLUMN user_memories.commit_sha; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.user_memories.commit_sha IS 'Commit that last changed the file, as of this content. Recovery asks the forge whether it still exists.';
+
+
+--
+-- Name: COLUMN user_memories.repository_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.user_memories.repository_id IS 'project_repositories.id of the vault the content was written to or read from.';
+
+
+--
+-- Name: COLUMN user_memories.last_writer; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.user_memories.last_writer IS 'agent, review, user or system: who caused the last change.';
+
+
+--
 -- Name: user_ssh_keys; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -38090,6 +38142,14 @@ ALTER TABLE ONLY public.user_api_keys
 
 ALTER TABLE ONLY public.user_expert_defaults
     ADD CONSTRAINT user_expert_defaults_pkey PRIMARY KEY (user_id, expert_type);
+
+
+--
+-- Name: user_memories user_memories_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_memories
+    ADD CONSTRAINT user_memories_pkey PRIMARY KEY (user_id);
 
 
 --
@@ -45881,6 +45941,14 @@ ALTER TABLE ONLY public.user_expert_defaults
 
 ALTER TABLE ONLY public.user_expert_defaults
     ADD CONSTRAINT user_expert_defaults_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
+
+
+--
+-- Name: user_memories user_memories_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_memories
+    ADD CONSTRAINT user_memories_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --

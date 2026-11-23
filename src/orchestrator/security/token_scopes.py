@@ -75,6 +75,7 @@ class _Family:
 _JOBS = _Family("jobs:read", "jobs:write")
 _CHAT = _Family("chat:read", "chat:write")
 _KNOWLEDGE = _Family("knowledge:read", "knowledge:write")
+_MEMORY = _Family("memory:read", "memory:write")
 # POST-shaped reads: a search or bulk export changes nothing.
 _KNOWLEDGE_READ = _Family("knowledge:read", "knowledge:read")
 # What a job is created against (projects, experts, skills, models,
@@ -235,6 +236,8 @@ _RULES: tuple[_Rule, ...] = (
     # (or adopts a connector) and reconfigures the project's repositories —
     # admin, like POST /api/datasources and .../repositories beside it.
     _exact(f"{_PROJECT}/knowledge/repository", _ADMIN),
+    # -- Personal memory (features/personal_memory.md §4.11) ----------------
+    _prefix("/api/me/memory", _MEMORY),
     # -- Knowledge ----------------------------------------------------------
     _exact(f"{_PROJECT}/knowledge/search", _KNOWLEDGE_READ),
     _exact(f"{_PROJECT}/knowledge/export", _KNOWLEDGE_READ),

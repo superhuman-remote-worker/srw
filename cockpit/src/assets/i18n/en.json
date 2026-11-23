@@ -1650,6 +1650,8 @@
         "knowledgeWrite": "Create, update, delete knowledge notes and citations.",
         "resourcesWrite": "Apply and delete manifests: change the configuration of your account and of projects you can edit. This changes what later jobs run.",
         "projectsWrite": "With the scope above: create, change and delete your projects through manifests, including what a project's officer may spend.",
+        "memoryRead": "Read your personal memory note and its history.",
+        "memoryWrite": "Change, restore, pause and delete your personal memory note.",
         "admin": "Sudo approvals, user/project admin, connector admin."
       },
       "expiryLabel": "Expiry",

@@ -1,0 +1,83 @@
+"""The installation's switch for personal memory (WP1).
+
+``personalMemory.enabled`` in the chart becomes ``PERSONAL_MEMORY_ENABLED``
+for the orchestrator, off by default while the feature is built; the
+orchestrator enforces it (eligibility rule 1) and tells the Cockpit through
+``features.personal_memory`` of ``GET /api/users/me/capabilities``.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from orchestrator.services import deployment_gates, user_administration
+
+CHART = Path(__file__).resolve().parents[1] / "helm"
+BASE = [
+    "--set",
+    "global.domain=example.test",
+    "--set",
+    "license.acceptTerms=true",
+    "--set",
+    "sessionRouter.jwtSecret=chart-test-not-a-real-key",
+]
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, False),
+        ("", False),
+        ("false", False),
+        ("on", False),
+        ("true", True),
+        (" YES ", True),
+        ("1", True),
+    ],
+)
+def test_the_gate_reads_the_environment_and_is_off_by_default(
+    monkeypatch, value, expected
+):
+    if value is None:
+        monkeypatch.delenv("PERSONAL_MEMORY_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("PERSONAL_MEMORY_ENABLED", value)
+    assert deployment_gates.personal_memory_enabled() is expected
+
+
+def _rendered(*extra: str) -> str:
+    done = subprocess.run(
+        ["helm", "template", "srw", str(CHART), *BASE, *extra],
+        capture_output=True,
+        text=True,
+    )
+    assert done.returncode == 0, done.stderr[-500:]
+    return done.stdout
+
+
+@pytest.mark.skipif(shutil.which("helm") is None, reason="helm is not installed")
+def test_the_chart_renders_the_switch_off_unless_set():
+    assert 'PERSONAL_MEMORY_ENABLED: "false"' in _rendered()
+    assert 'PERSONAL_MEMORY_ENABLED: "true"' in _rendered(
+        "--set", "personalMemory.enabled=true"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("on", [False, True])
+async def test_the_cockpit_is_told_through_the_features(on):
+    dependencies = SimpleNamespace(
+        is_protected_cloud_mode_enabled=lambda: False,
+        datasource_scope_auto_attach_v1_enabled=lambda: False,
+        datasource_defaults_on_omission=lambda: False,
+        personal_memory_enabled=lambda: on,
+    )
+    result = await user_administration.my_capabilities(
+        user={"id": "u", "is_admin": True}, dependencies=dependencies
+    )
+    assert result["features"]["personal_memory"] is on

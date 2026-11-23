@@ -25,6 +25,7 @@ from orchestrator.application import (
     connectors as connectors_composition,
     controls as controls_composition,
     jobs as jobs_composition,
+    personal_memory as personal_memory_composition,
     preparation as preparation_composition,
     projects as projects_composition,
     sessions as sessions_composition,
@@ -52,6 +53,7 @@ from orchestrator.routers import (
     citations as citations_routes,
     cloud_remote_token as cloud_remote_token_routes,
     cloud_user_root as cloud_user_root_routes,
+    me_memory as me_memory_routes,
     config_catalog as config_catalog_routes,
     connector_drivers as connector_drivers_routes,
     datasources as datasources_routes,
@@ -384,6 +386,12 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
             flows=resources.cloud_root_connect_flows,
         )
     )
+    app.state.me_memory_dependencies_factory = lambda: (
+        me_memory_routes.MeMemoryDependencies(
+            store=resources.postgres_db,
+            memory=personal_memory_composition.personal_memory_dependencies(resources),
+        )
+    )
     app.state.bench_dependencies_factory = lambda: jobs_composition.bench_dependencies(
         resources
     )
@@ -489,6 +497,7 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(thread_cloud_diff_routes.router)
     app.include_router(main_cloud_settings_routes.router)
     app.include_router(cloud_user_root_routes.router)
+    app.include_router(me_memory_routes.router)
     app.include_router(agent_thread_workspace_routes.router)
     app.include_router(agent_git_swap_routes.router)
     app.include_router(job_assignment_routes.router)

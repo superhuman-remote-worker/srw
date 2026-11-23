@@ -4498,6 +4498,19 @@ llm:
 # `config_override` at dispatch (default set in Admin → Models).
 
 # =============================================================================
+# Personal memory
+# =============================================================================
+# A note the session agent keeps about its user, stored as memory/MEMORY.md
+# at the root of the user's personal vault (git is its source of truth; the
+# orchestrator mirrors it for reading). Off while the feature is built; a
+# project's switch and each user's pause turn it off further.
+personalMemory:
+  enabled: false
+  # The memory review after a quiet session runs on request only; the
+  # automatic run stays off until the evals say it helps.
+  autoReview: false
+
+# =============================================================================
 # Email / Notifications
 # =============================================================================
 email:

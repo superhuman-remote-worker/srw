@@ -109,6 +109,15 @@ class KbRepoRef:
     repo: str
     branch: str
     credential_ref: Optional[str] = None
+    # What the project_repositories row says about the vault. Personal memory
+    # (features/personal_memory.md §4.1) is kept only in a managed
+    # ``knowledge``-role repository, and recovery compares the repository id
+    # with the mirror's. Not part of equality: two refs to the same location
+    # are the same vault.
+    role: str = field(default="knowledge", compare=False)
+    is_managed: bool = field(default=False, compare=False)
+    repository_id: Optional[str] = field(default=None, compare=False)
+    name: str = field(default="", compare=False)
 
 
 def _forge_from_repo_url(repo_url: str, override: Optional[str]) -> str:
@@ -1453,6 +1462,10 @@ async def resolve_kb_repo(postgres_db: Any, project_id: str) -> Optional[KbRepoR
                     if datasource_ref and datasource_ref.get("id")
                     else None
                 ),
+                role=role,
+                is_managed=bool(first.get("is_managed")),
+                repository_id=str(first["id"]) if first.get("id") else None,
+                name=repo_name,
             )
     return None
 
