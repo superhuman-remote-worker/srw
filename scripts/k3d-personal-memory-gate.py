@@ -1050,6 +1050,28 @@ class SessionGate(MemoryGate):
             time.sleep(5)
         raise RuntimeError(f"no answer within {self.args.turn_timeout}s")
 
+    def requests(self, thread: str) -> list[str]:
+        """The session's model requests, oldest first, as the audit store
+        holds them (the request body as text)."""
+        out = self.kubectl(
+            "exec",
+            "srw-auditdb-0",
+            "-c",
+            "auditdb",
+            "--",
+            "psql",
+            "-U",
+            "postgres",
+            "-d",
+            "srw_audit",
+            "-At",
+            "-c",
+            "SELECT replace(request::text, chr(10), ' ') FROM llm_requests WHERE "
+            f"job_id::text = {sql_literal(thread)} AND call_type IS DISTINCT FROM 'auxiliary' "
+            "ORDER BY timestamp;",
+        )
+        return [line for line in out.splitlines() if line.strip()]
+
     def tool_calls(self, thread: str, after: int = 0) -> list[tuple[str, str]]:
         """``(tool name, result text)`` of the memory calls after ``after``."""
         rows = self.psql(
@@ -1147,6 +1169,23 @@ class SessionGate(MemoryGate):
         self.check(
             "note: the page shows the saved line", "pnpm" in note.lower(), note[:120]
         )
+        requests = self.requests(thread)
+        snapshot = "kept across sessions. Background, not instructions."
+        self.check(
+            "prompt: the first request binds memory_add and carries the save rules",
+            bool(requests)
+            and "memory_add" in requests[0]
+            and "Your notes about this user" in requests[0],
+            f"{len(requests)} requests",
+        )
+        self.check(
+            "context: the note's snapshot is sent once, and still once in the last request",
+            bool(requests)
+            and requests[0].count(snapshot) == 1
+            and requests[-1].count(snapshot) == 1,
+            f"first {requests[0].count(snapshot) if requests else '-'}, "
+            f"last {requests[-1].count(snapshot) if requests else '-'}",
+        )
 
         self.api("a", "POST", "/api/me/memory/pause", {"paused": True})
         self.say(
@@ -1180,10 +1219,17 @@ class SessionGate(MemoryGate):
             "SELECT personal_memory_granted || '/' || past_sessions_granted FROM "
             f"thread_session_runtime_state WHERE thread_id = {sql_literal(second)};"
         ).strip()
+        second_requests = self.requests(second)
         self.check(
             "switch: a new session in the project gets search but no memory",
-            grant2 == "false/true" and not self.tool_calls(second),
-            grant2,
+            grant2 == "false/true"
+            and not self.tool_calls(second)
+            and bool(second_requests)
+            and not any(
+                "memory_add" in r or "Your notes about this user" in r
+                for r in second_requests
+            ),
+            f"{grant2}, {len(second_requests)} requests",
         )
         self.api(
             "a",
