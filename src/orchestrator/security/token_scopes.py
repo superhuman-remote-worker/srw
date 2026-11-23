@@ -183,6 +183,8 @@ _RULES: tuple[_Rule, ...] = (
     *(_prefix(path, _REFUSED) for path in _INTERNAL_ROUTES),
     _prefix("/api/internal", _REFUSED),
     _prefix("/api/runtime-actors", _REFUSED),
+    # A session's agent, with its runtime-actor credential (personal memory).
+    _prefix("/api/session-runtime", _REFUSED),
     # A live connector's public webhook: the provider signs it; no token.
     _prefix("/api/live", _REFUSED),
     # -- Reads that write -----------------------------------------------------
@@ -238,6 +240,7 @@ _RULES: tuple[_Rule, ...] = (
     _exact(f"{_PROJECT}/knowledge/repository", _ADMIN),
     # -- Personal memory (features/personal_memory.md §4.11) ----------------
     _prefix("/api/me/memory", _MEMORY),
+    _exact(f"{_PROJECT}/personal-memory", _MEMORY),
     # -- Knowledge ----------------------------------------------------------
     _exact(f"{_PROJECT}/knowledge/search", _KNOWLEDGE_READ),
     _exact(f"{_PROJECT}/knowledge/export", _KNOWLEDGE_READ),

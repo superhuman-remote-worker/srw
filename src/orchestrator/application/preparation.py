@@ -345,6 +345,26 @@ def session_attach_payload_dependencies(
             thread_mount_rows.thread_project_ids, thread_mount_dependencies, resources
         ),
         capture_session_config=functools.partial(capture_session_delivery, resources),
+        personal_memory_grant=functools.partial(_personal_memory_grant, resources),
+    )
+
+
+async def _personal_memory_grant(
+    resources: ApplicationResources,
+    thread: dict,
+    caller_kind: str | None,
+    project_ids: list[str],
+) -> dict[str, bool]:
+    from orchestrator.application.personal_memory import (
+        personal_memory_dependencies,
+    )
+    from orchestrator.services import personal_memory
+
+    return await personal_memory.session_grant(
+        thread,
+        caller_kind=caller_kind,
+        project_ids=project_ids or [],
+        deps=personal_memory_dependencies(resources),
     )
 
 

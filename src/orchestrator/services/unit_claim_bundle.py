@@ -73,6 +73,7 @@ from orchestrator.services.stateless_workspace_upgrade import (
 from orchestrator.services.vm_provisioner import vm_provisioner
 from orchestrator.services.workspace_tier_policy import LiteWorkspaceConfigError
 from shared.runtime.core.loader import canonical_config_name
+from shared.personal_memory import GRANT_KEY as PERSONAL_MEMORY_GRANT_KEY
 from shared.session_pending_memory import (
     SESSION_PENDING_MEMORY_KEY,
     pending_memory_from_metadata,
@@ -1325,6 +1326,12 @@ async def _assemble_claim_bundle(
         ),
         "attach": attach,
     }
+    # The personal memory grant rides beside ``attach`` too: inside it, an
+    # agent image that predates the key would fail every claim. The agent
+    # folds it back into its attach keywords (claim_bundle_attach).
+    memory_grant = attach.pop(PERSONAL_MEMORY_GRANT_KEY, None)
+    if memory_grant is not None:
+        bundle[PERSONAL_MEMORY_GRANT_KEY] = memory_grant
     if pending_memory is not None:
         # The thread's pending memory set (append-only context injection
         # WP4, D32/B9): the idle-time prefetch an earlier turn saved, for the

@@ -491,6 +491,7 @@ class TestMachineOwnedCategories:
         "email",
         "product_help",
         "session_task",
+        "personal_memory",
     )
 
     @pytest.mark.parametrize("category", _MACHINE_OWNED)

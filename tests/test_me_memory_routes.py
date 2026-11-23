@@ -287,6 +287,9 @@ class TestTokenScopes:
             ("POST", "/api/me/memory/restore", "memory:write"),
             ("POST", "/api/me/memory/pause", "memory:write"),
             ("DELETE", "/api/me/memory", "memory:write"),
+            ("PUT", "/api/projects/{project_id}/personal-memory", "memory:write"),
+            ("GET", "/api/session-runtime/personal-memory", "refused"),
+            ("POST", "/api/session-runtime/personal-memory/edits", "refused"),
         ],
     )
     def test_each_route_needs_its_memory_scope(self, method, path, scope):

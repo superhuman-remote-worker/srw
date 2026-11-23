@@ -1243,6 +1243,80 @@ PRODUCT_HELP_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
 }
 
 
+# Personal memory (knowledge-base/knowledge/features/personal_memory.md §4.3):
+# the note a session keeps about its user, in the user's personal vault. A
+# code grant: bound only in a human session whose stored grant includes it,
+# and removed from any config that lists the names without it.
+_PERSONAL_MEMORY_GATE = (
+    "the session's stored personal memory grant (personal_memory.md §4.2)"
+)
+_PERSONAL_MEMORY_SECTIONS = (
+    '"About the user", "How they want things done" (the default), '
+    '"What is at stake now" or "Where things are"'
+)
+PERSONAL_MEMORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
+    "memory_add": {
+        "module": "personal_memory",
+        "function": "memory_add",
+        "description": (
+            "Add one line to your notes about this user. These notes are about "
+            "the person; they are not the project's memory. text: one fact, "
+            "about 150 characters, without a date. section: "
+            + _PERSONAL_MEMORY_SECTIONS
+            + "."
+        ),
+        "category": "personal_memory",
+        "effect": "bookkeeping",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PERSONAL_MEMORY_GATE,
+    },
+    "memory_replace": {
+        "module": "personal_memory",
+        "function": "memory_replace",
+        "description": (
+            "Replace one line of your notes about this user. line: a few words "
+            "that occur in exactly one line. text: the new fact."
+        ),
+        "category": "personal_memory",
+        "effect": "bookkeeping",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PERSONAL_MEMORY_GATE,
+    },
+    "memory_remove": {
+        "module": "personal_memory",
+        "function": "memory_remove",
+        "description": (
+            "Remove one line of your notes about this user. line: a few words "
+            "that occur in exactly one line."
+        ),
+        "category": "personal_memory",
+        "effect": "bookkeeping",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PERSONAL_MEMORY_GATE,
+    },
+    "memory_edit": {
+        "module": "personal_memory",
+        "function": "memory_edit",
+        "description": (
+            "Make several changes to your notes about this user at once. "
+            'operations: a list of {op: "add" | "replace" | "remove", line?, '
+            "text?, section?}. They are applied together or not at all."
+        ),
+        "category": "personal_memory",
+        "effect": "bookkeeping",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PERSONAL_MEMORY_GATE,
+    },
+}
+
+#: The four tools, in the order they are bound.
+PERSONAL_MEMORY_TOOL_NAMES: tuple[str, ...] = tuple(PERSONAL_MEMORY_TOOLS_METADATA)
+
+
 # repo/repo_tools
 REPO_TOOLS_METADATA = {
     "repo_checkout": {

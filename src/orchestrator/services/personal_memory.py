@@ -184,6 +184,91 @@ async def eligibility(user_id: str, deps: PersonalMemoryDependencies) -> Eligibi
     )
 
 
+# -- a session's grant (§4.2) -------------------------------------------------
+
+
+async def projects_allow(
+    project_ids: Sequence[str], deps: PersonalMemoryDependencies
+) -> bool:
+    """The switch of every project the session has (§4.10). A session without
+    a project has no switch to ask; a legacy session with several projects
+    has memory only when all of them have it on."""
+    ids = [str(p) for p in project_ids if p]
+    if not ids:
+        return True
+    switches = await deps.store.project_personal_memory_switches(ids)
+    return all(switches.get(project_id, False) for project_id in ids)
+
+
+async def _decide(
+    thread: dict, caller_kind: str | None, project_ids: Sequence[str], deps
+) -> tuple[bool, bool]:
+    """``(memory, past_sessions)`` for a session that has none stored yet,
+    from the database alone. Never asks the forge."""
+    if str(thread.get("kind") or "session") != "session" or caller_kind != "human":
+        return False, False
+    if not deps.enabled():
+        return False, False
+    user_id = str(thread.get("user_id") or "")
+    if not user_id:
+        return False, False
+    row = await deps.store.get_user_memory(user_id)
+    if row and row.get("paused"):
+        return False, False
+    found = await eligibility(user_id, deps)
+    memory = found.ok and await projects_allow(project_ids, deps)
+    return memory, True
+
+
+async def session_grant(
+    thread: dict,
+    *,
+    caller_kind: str | None,
+    project_ids: Sequence[str],
+    deps: PersonalMemoryDependencies,
+) -> dict[str, bool]:
+    """The session's grant: decided at its first attach and stored, read at
+    every later one, so its tool list and floor never change (§4.2)."""
+    thread_id = str(thread["id"])
+    stored = await deps.store.get_session_memory_grant(thread_id)
+    if stored is None:
+        memory, past = await _decide(thread, caller_kind, project_ids, deps)
+        stored = await deps.store.store_session_memory_grant(thread_id, memory, past)
+    return {"memory": stored[0], "past_sessions": stored[1]}
+
+
+@dataclass(frozen=True)
+class SessionCaller:
+    """Who an agent route acts for, from the runtime-actor credential."""
+
+    user_id: str
+    thread_id: str
+    project_id: str | None
+
+
+async def session_refusal(
+    caller: SessionCaller, deps: PersonalMemoryDependencies
+) -> str | None:
+    """Why a running session may not read or change the note now, as the
+    result text it reads (Appendix A.3), or None. Checked on every read and
+    every save: a switch turned off reaches running sessions at once, while
+    their tool list stays as it was (§4.2, §4.10)."""
+    stored = await deps.store.get_session_memory_grant(caller.thread_id)
+    if not stored or not stored[0]:
+        return lines.NOT_AVAILABLE
+    if not deps.enabled():
+        return lines.NOT_AVAILABLE
+    row = await deps.store.get_user_memory(caller.user_id)
+    if row and row.get("paused"):
+        return lines.USER_PAUSED
+    if caller.project_id and not await projects_allow([caller.project_id], deps):
+        return lines.PROJECT_SWITCHED_OFF
+    found = await eligibility(caller.user_id, deps)
+    if not found.ok:
+        return lines.NOT_AVAILABLE
+    return None
+
+
 # -- the mirror ----------------------------------------------------------------
 
 

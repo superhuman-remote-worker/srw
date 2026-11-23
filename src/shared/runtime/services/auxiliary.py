@@ -2058,15 +2058,35 @@ def _format_messages_for_extraction(messages: List[BaseMessage]) -> str:
 
     Filters out injected context (typed entries and the legacy tail) and the
     compaction summary to focus on actual conversation content.
+
+    The results of the personal memory tools are left out too: they hold the
+    lines of the user's own note, which must not become project memory that
+    colleagues' sessions see (features/personal_memory.md §4.3, F1). What the
+    user said and the agent's own words stay, as for every turn.
     """
     from shared.runtime.core.context_entries import is_context_injection
     from shared.runtime.core.message_markers import (
         is_compaction_summary,
         is_protected_message,
     )
+    from shared.tool_catalog.definitions import PERSONAL_MEMORY_TOOL_NAMES
+
+    personal = set(PERSONAL_MEMORY_TOOL_NAMES)
+    personal_call_ids = {
+        str(call.get("id"))
+        for msg in messages
+        if isinstance(msg, AIMessage)
+        for call in (getattr(msg, "tool_calls", None) or [])
+        if call.get("name") in personal and call.get("id")
+    }
 
     lines = []
     for msg in messages:
+        if isinstance(msg, ToolMessage) and (
+            getattr(msg, "name", None) in personal
+            or str(getattr(msg, "tool_call_id", "") or "") in personal_call_ids
+        ):
+            continue
         if is_context_injection(msg):
             continue
         if is_compaction_summary(msg):

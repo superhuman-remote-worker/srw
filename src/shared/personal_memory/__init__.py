@@ -43,6 +43,25 @@ SECTIONS = (
 )
 DEFAULT_SECTION = "How they want things done"
 
+#: The key a session's grant travels under, from the orchestrator's attach
+#: payload to the agent: ``{"memory": bool, "past_sessions": bool}``,
+#: decided once per session and stored (personal_memory.md §4.2). On the
+#: stateless lane it rides beside ``attach`` in the claim bundle, never inside
+#: it, so an agent image that predates it still accepts every claim.
+GRANT_KEY = "personal_memory_grant"
+
+
+def personal_memory_granted(grant: Any) -> bool:
+    """Whether a session's grant includes the note. Strict: only a mapping
+    whose ``memory`` is literally True (a mock or a string is no grant)."""
+    return isinstance(grant, Mapping) and grant.get("memory") is True
+
+
+def past_sessions_granted(grant: Any) -> bool:
+    """Whether a session's grant includes past-session search."""
+    return isinstance(grant, Mapping) and grant.get("past_sessions") is True
+
+
 #: Texts of results the memory service writes itself (Appendix A.3).
 VAULT_UNREACHABLE = (
     "Not saved: the user's vault could not be reached. Tell the user it was not "
@@ -426,6 +445,7 @@ __all__ = [
     "DEFAULT_SECTION",
     "Edit",
     "FAILURE_LIMIT",
+    "GRANT_KEY",
     "HISTORY_KEEPS",
     "LINE_CHARS",
     "MAX_CHARS",
@@ -447,6 +467,8 @@ __all__ = [
     "heading",
     "note_lines",
     "operations_from",
+    "past_sessions_granted",
+    "personal_memory_granted",
     "over_caps",
     "saved_text",
     "share",

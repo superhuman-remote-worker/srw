@@ -919,6 +919,37 @@ async def authorize_runtime_actor_request(
         raise _http_denial(error, action=action) from error
 
 
+async def authorize_runtime_actor_session(
+    db: Any,
+    request: Any,
+    *,
+    action: str,
+) -> RuntimeActorContext:
+    """Authorize a call that acts for the session's own user, not a project.
+
+    Personal memory belongs to the user, and a session can have no project, so
+    :func:`authorize_runtime_actor_request` (which refuses a request without
+    a project) does not fit (features/personal_memory.md §4.2). This verifies
+    the same hidden credential, requires a human session that is still
+    current, and takes the user and the thread from the credential. No
+    request field names a user or a thread.
+    """
+
+    try:
+        token = _required_request_token(request, RUNTIME_ACTOR_HEADER, "sra")
+        actor = await _actor_for_access(db, token)
+        if actor.caller_kind != "human" or not actor.thread_id or not actor.user_id:
+            raise RuntimeActorCredentialError(
+                "human_session_required",
+                "Only a person's own session may use their personal memory.",
+                actor=actor,
+            )
+        return await _current_actor(db, actor)
+    except RuntimeActorCredentialError as error:
+        await _audit_denial(db, request, error, action=action, project_id=None)
+        raise _http_denial(error, action=action) from error
+
+
 def _json_object(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         return dict(value)

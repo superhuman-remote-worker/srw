@@ -1132,6 +1132,7 @@ def test_the_router_carries_exactly_the_expected_route_identities():
         ("GET", "/api/projects"),
         ("GET", "/api/projects/{project_id}"),
         ("PATCH", "/api/projects/{project_id}"),
+        ("PUT", "/api/projects/{project_id}/personal-memory"),
         ("GET", "/api/projects/{project_id}/workspace-defaults"),
         ("PUT", "/api/projects/{project_id}/workspace-defaults"),
         ("GET", "/api/projects/{project_id}/connector-defaults"),

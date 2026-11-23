@@ -137,6 +137,7 @@ from shared.session_pending_memory import (
     SESSION_PENDING_MEMORY_KEY,
     valid_pending_memory,
 )
+from shared.personal_memory import GRANT_KEY as PERSONAL_MEMORY_GRANT_KEY
 from shared.session_subagent_batch import (
     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY,
     SESSION_SUBAGENT_FANOUT_KEY,
@@ -726,7 +727,15 @@ def fingerprint_diff_paths(
 #: a fresh attach and re-applied in place to a warm session at every claim,
 #: so they stay out of the attach fingerprint.
 CLAIM_ADVERTISEMENT_KEYS: frozenset[str] = frozenset(
-    {SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY, SESSION_SUBAGENT_FANOUT_KEY}
+    {
+        SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY,
+        SESSION_SUBAGENT_FANOUT_KEY,
+        # The session's personal memory grant (personal_memory.md §4.2). It is
+        # decided once and stored, so a warm session keeps the one it was
+        # attached with; it rides here only so an agent image that predates
+        # it still accepts every claim.
+        PERSONAL_MEMORY_GRANT_KEY,
+    }
 )
 
 

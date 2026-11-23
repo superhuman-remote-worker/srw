@@ -60385,6 +60385,7 @@ class PostgresDB:
                        main_cloud_backend, main_cloud_backend_instance_id,
                        main_cloud_folder_handle, main_cloud_folder_error,
                        network_tier, deletion_requested_at,
+                       personal_memory_enabled,
                        (SELECT COUNT(*) FROM jobs j WHERE j.project_id = projects.id) AS job_count,
                        created_at, updated_at
                 FROM projects
@@ -61000,6 +61001,33 @@ class PostgresDB:
 
     async def set_user_memory_paused(self, user_id: str, paused: bool) -> bool:
         return await self._personal_memory.set_user_memory_paused(user_id, paused)
+
+    async def get_session_memory_grant(
+        self, thread_id: str
+    ) -> tuple[bool, bool] | None:
+        return await self._personal_memory.get_session_memory_grant(thread_id)
+
+    async def store_session_memory_grant(
+        self, thread_id: str, memory: bool, past_sessions: bool
+    ) -> tuple[bool, bool]:
+        return await self._personal_memory.store_session_memory_grant(
+            thread_id, memory, past_sessions
+        )
+
+    async def newest_human_message_seq(self, thread_id: str) -> int | None:
+        return await self._personal_memory.newest_human_message_seq(thread_id)
+
+    async def project_personal_memory_switches(
+        self, project_ids: List[str]
+    ) -> Dict[str, bool]:
+        return await self._personal_memory.project_personal_memory_switches(project_ids)
+
+    async def set_project_personal_memory(
+        self, project_id: str, enabled: bool
+    ) -> bool | None:
+        return await self._personal_memory.set_project_personal_memory(
+            project_id, enabled
+        )
 
     async def is_personal_project_owner(self, project_id: str, user_id: str) -> bool:
         """Whether ``user_id`` is the person whose personal project this is."""

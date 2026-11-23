@@ -229,14 +229,16 @@ class TestCodeGrants:
                 assert TOOL_REGISTRY[name].get("grant") == "code", name
 
     def test_code_granted_count_is_pinned(self):
-        """40 = the reviewed repo_pr_status read + the repo_checkout write.
+        """44 = 40 (the reviewed repo_pr_status read + the repo_checkout
+        write) + the four personal memory tools, bound only from a session's
+        stored grant (personal memory §4.3).
 
         Both joined by construction: a tool registered in a datasource
         category is code-granted whether or not anyone remembers this pin.
         Bump the number only after checking the new arrival really belongs to
         a connector — the derived test above is what proves membership.
         """
-        assert len(_classified("code")) == 40
+        assert len(_classified("code")) == 44
 
     def test_no_shipped_config_names_a_code_granted_tool(self):
         """A config naming one is either dead text or a misunderstanding.

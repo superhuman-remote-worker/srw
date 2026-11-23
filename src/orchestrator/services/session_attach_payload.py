@@ -35,6 +35,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from shared.permission_modes import DEFAULT_PERMISSION_MODE, normalize_permission_mode
+from shared.personal_memory import GRANT_KEY
 from orchestrator.services.config_overrides import deep_merge_dicts as _deep_merge_dicts
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
@@ -90,6 +91,10 @@ class SessionAttachPayloadDependencies:
     thread_project_ids: Any
     store: Any
     capture_session_config: Any = None
+    #: ``(thread, caller_kind, project_ids) -> {"memory", "past_sessions"}``:
+    #: the session's personal memory grant, decided once and stored
+    #: (features/personal_memory.md §4.2). None: no grant key in the payload.
+    personal_memory_grant: Any = None
 
 
 def _with_declared_lite_backend(config_override: Any, thread: Any) -> Any:
@@ -353,6 +358,24 @@ async def assemble_session_attach_payload(
         )
         return None
 
+    # The session's personal memory grant: decided from the database at the
+    # first attach and stored, read at every later one, so the tool list and
+    # the save-rule floor never change within a session. It must be settled
+    # before the final lifecycle read below, after which nothing may await.
+    memory_grant: dict[str, bool] | None = None
+    if dependencies.personal_memory_grant is not None:
+        try:
+            memory_grant = await dependencies.personal_memory_grant(
+                _thread, runtime_actor.caller_kind, project_ids
+            )
+        except Exception:
+            logger.exception(
+                "Session attach: personal memory grant for thread %s failed; "
+                "attaching without it",
+                thread_id,
+            )
+            memory_grant = None
+
     # Complete every protected reader/selection await before the final
     # lifecycle read.  Callers hold ``thread_datasource_lock`` across this
     # helper, so the selected thread_mount row cannot change between this
@@ -566,6 +589,7 @@ async def assemble_session_attach_payload(
         "datasources": datasources,
         "config_name": config_name,
         "runtime_actor": runtime_actor.to_payload(),
+        **({GRANT_KEY: memory_grant} if memory_grant is not None else {}),
     }
 
 

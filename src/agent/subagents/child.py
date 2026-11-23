@@ -69,6 +69,10 @@ CONTROL_PLANE_CATEGORIES = frozenset(
         "catalog_authoring",
         "agent_catalog",
         "product_help",
+        # The parent session's notes about its user: a child shares bindings
+        # by reference, and a subagent is not the person's session
+        # (personal_memory.md §4.7).
+        "personal_memory",
     }
 )
 #: Denied by name too — a renamed category must never let one through.

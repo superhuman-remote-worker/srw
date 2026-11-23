@@ -286,3 +286,131 @@ class TestTheMirror:
     async def test_a_malformed_user_id_reads_nothing(self, store):
         assert await store.get_user_memory("not-a-uuid") is None
         assert await store.personal_memory_eligibility(str(uuid.uuid4())) is None
+
+
+class TestTheSessionGrantAndTheSwitch:
+    @pytest.mark.asyncio
+    async def test_the_first_stored_grant_wins(self, store):
+        ann = await _person(store, "ann")
+        thread = await _thread(store, ann)
+        assert await store.get_session_memory_grant(thread) is None
+        assert await store.store_session_memory_grant(thread, True, True) == (
+            True,
+            True,
+        )
+        assert await store.store_session_memory_grant(thread, False, False) == (
+            True,
+            True,
+        )
+        assert await store.get_session_memory_grant(thread) == (True, True)
+
+    @pytest.mark.asyncio
+    async def test_a_cursor_row_without_a_grant_takes_one(self, store):
+        ann = await _person(store, "ann")
+        thread = await _thread(store, ann)
+        async with store.acquire() as conn:
+            await conn.execute(
+                "INSERT INTO thread_session_runtime_state (thread_id, memory_extraction_turn) "
+                "VALUES ($1::uuid, 3)",
+                thread,
+            )
+        assert await store.get_session_memory_grant(thread) is None
+        assert await store.store_session_memory_grant(thread, False, True) == (
+            False,
+            True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_newest_human_message_names_the_seq(self, store):
+        ann = await _person(store, "ann")
+        thread = await _thread(store, ann)
+        assert await store.newest_human_message_seq(thread) is None
+        async with store.acquire() as conn:
+            for seq, role in ((1, "human"), (2, "ai"), (3, "human"), (4, "tool")):
+                await conn.execute(
+                    "INSERT INTO thread_messages (thread_id, role, content, seq) "
+                    "VALUES ($1::uuid, $2, 'x', $3)",
+                    thread,
+                    role,
+                    seq,
+                )
+        assert await store.newest_human_message_seq(thread) == 3
+
+    @pytest.mark.asyncio
+    async def test_the_project_switch_is_on_by_default_and_set_by_its_owner(
+        self, store
+    ):
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        from fastapi import HTTPException
+
+        from orchestrator.routers import projects as project_routes
+
+        ann = await _person(store, "ann")
+        bob = await _person(store, "bob")
+        async with store.acquire() as conn:
+            team = str(
+                await conn.fetchval(
+                    "INSERT INTO projects (name, is_default) VALUES ('team', false) RETURNING id"
+                )
+            )
+            await conn.execute(
+                "INSERT INTO project_members (project_id, user_id, role) VALUES "
+                "($1::uuid, $2::uuid, 'owner'), ($1::uuid, $3::uuid, 'editor')",
+                team,
+                ann["user"],
+                bob["user"],
+            )
+        assert (await store.get_project(team))["personal_memory_enabled"] is True
+
+        deps = project_routes.ProjectsDependencies(
+            store=store, operations=MagicMock(), require_admin=AsyncMock()
+        )
+
+        def caller(person):
+            return {
+                "id": person["user"],
+                "is_admin": False,
+                "real_is_admin": False,
+                "is_approved": True,
+                "auth_method": "cookie",
+                "scopes": [],
+            }
+
+        body = project_routes.ProjectPersonalMemory(enabled=False)
+        with (
+            patch(
+                "orchestrator.security.access.require_approved_user",
+                AsyncMock(return_value=caller(bob)),
+            ),
+            pytest.raises(HTTPException) as refused,
+        ):
+            await project_routes.set_project_personal_memory(
+                team, body, MagicMock(), dependencies=deps
+            )
+        assert refused.value.status_code == 403
+        assert (await store.get_project(team))["personal_memory_enabled"] is True
+
+        with patch(
+            "orchestrator.security.access.require_approved_user",
+            AsyncMock(return_value=caller(ann)),
+        ):
+            result = await project_routes.set_project_personal_memory(
+                team, body, MagicMock(), dependencies=deps
+            )
+        assert result == {"enabled": False}
+        assert (await store.get_project(team))["personal_memory_enabled"] is False
+        assert await store.project_personal_memory_switches([team, ann["project"]]) == {
+            team: False,
+            ann["project"]: True,
+        }
+
+
+async def _thread(db: PostgresDB, person: dict) -> str:
+    async with db.acquire() as conn:
+        return str(
+            await conn.fetchval(
+                "INSERT INTO threads (user_id, title) VALUES ($1::uuid, 'memory') RETURNING id",
+                person["user"],
+            )
+        )

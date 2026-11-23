@@ -28,6 +28,7 @@ from langchain_core.messages import BaseMessage
 from agent.core.context import ContextConfig, ContextManager
 from agent.core.summarizer import load_summarizer_prompt
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
+from shared.personal_memory import personal_memory_granted
 from shared.runtime.core.loader import (
     AgentConfig,
     FileResolver,
@@ -510,6 +511,11 @@ class PersistentSession:
     knowledge_bindings: List[Any] = field(default_factory=list)
     # Hidden server-derived identity used by job-surface and knowledge PEPs.
     runtime_actor: Optional[Any] = None
+    # The session's personal memory grant, ``{"memory": bool, "past_sessions":
+    # bool}``, decided once by the orchestrator and stored there, so the tool
+    # list and the save-rule floor never change within the session
+    # (features/personal_memory.md §4.2). None: nothing granted.
+    personal_memory_grant: Optional[Dict[str, Any]] = None
     # Parent clients for cleanup (e.g. MongoClient)
     _datasource_clients: Dict[str, Any] = field(default_factory=dict)
     # Raw datasource payloads (orchestrator-shaped dicts) currently attached —
@@ -3187,6 +3193,20 @@ class PersistentSession:
         else:
             tool_names = [
                 name for name in tool_names if name != PRODUCT_CAPABILITIES_TOOL_NAME
+            ]
+
+        # Personal memory is a code grant: the four tools are bound exactly when
+        # the session's stored grant says so, and removed otherwise, even from
+        # a config that names them (personal_memory.md §4.3, F26).
+        from shared.tool_catalog.definitions import PERSONAL_MEMORY_TOOL_NAMES
+
+        if personal_memory_granted(self.personal_memory_grant):
+            for name in PERSONAL_MEMORY_TOOL_NAMES:
+                if name not in tool_names:
+                    tool_names.append(name)
+        else:
+            tool_names = [
+                name for name in tool_names if name not in PERSONAL_MEMORY_TOOL_NAMES
             ]
 
         # Fleet Management is the UI-facing group for SRW control-plane tools.

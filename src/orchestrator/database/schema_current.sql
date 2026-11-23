@@ -31408,6 +31408,7 @@ CREATE TABLE public.projects (
     manifest_resource_id uuid,
     main_cloud_folder_error text,
     deletion_requested_at timestamp with time zone,
+    personal_memory_enabled boolean DEFAULT true NOT NULL,
     CONSTRAINT projects_network_tier_check CHECK ((network_tier = ANY (ARRAY['internet-only'::text, 'home-allowed'::text]))),
     CONSTRAINT valid_project_status CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'archived'::character varying])::text[])))
 );
@@ -31439,6 +31440,13 @@ COMMENT ON COLUMN public.projects.main_cloud_folder_error IS 'Why the project''s
 --
 
 COMMENT ON COLUMN public.projects.deletion_requested_at IS 'Set by the transaction that decides a project delete (owner or admin, refusal checks passed). Never cleared: the request or the project deletion sweeper finishes the delete, from project_deletions. While set, nothing that would refuse the row delete can land in the project (project_deletion_in_progress).';
+
+
+--
+-- Name: COLUMN projects.personal_memory_enabled; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.projects.personal_memory_enabled IS 'Whether sessions in this project keep their user''s personal memory note (personal_memory.md §4.10). Set by a project owner.';
 
 
 --
@@ -34150,6 +34158,9 @@ CREATE TABLE public.thread_session_runtime_state (
     thread_id uuid NOT NULL,
     memory_extraction_turn integer DEFAULT 0 NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    personal_memory_granted boolean,
+    past_sessions_granted boolean,
+    memory_reviewed_seq bigint,
     CONSTRAINT thread_session_memory_cursor_nonnegative CHECK ((memory_extraction_turn >= 0))
 );
 
@@ -34159,6 +34170,27 @@ CREATE TABLE public.thread_session_runtime_state (
 --
 
 COMMENT ON TABLE public.thread_session_runtime_state IS 'Small durable cursors for persistent-session work that is otherwise process-local. memory_extraction_turn prevents a successor claim from repeating interval extraction already claimed by its predecessor.';
+
+
+--
+-- Name: COLUMN thread_session_runtime_state.personal_memory_granted; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.thread_session_runtime_state.personal_memory_granted IS 'Whether this session sees and changes its user''s personal memory note; decided at its first attach, never changed (personal_memory.md §4.2). NULL: not decided yet.';
+
+
+--
+-- Name: COLUMN thread_session_runtime_state.past_sessions_granted; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.thread_session_runtime_state.past_sessions_granted IS 'Whether this session may search its user''s earlier sessions; decided with personal_memory_granted.';
+
+
+--
+-- Name: COLUMN thread_session_runtime_state.memory_reviewed_seq; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.thread_session_runtime_state.memory_reviewed_seq IS 'The last thread message seq the memory review has read (personal_memory.md §4.6).';
 
 
 --

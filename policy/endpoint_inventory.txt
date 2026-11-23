@@ -518,6 +518,7 @@ POST   /api/projects/{project_id}/officer/hold                                  
 POST   /api/projects/{project_id}/officer/note                                          pat=admin           gated:require_project_owner
 POST   /api/projects/{project_id}/officer/recycle                                       pat=admin           gated:require_project_owner
 POST   /api/projects/{project_id}/officer/release                                       pat=admin           gated:require_project_owner
+PUT    /api/projects/{project_id}/personal-memory                                       pat=memory:write    gated:require_project_owner
 GET    /api/projects/{project_id}/repositories                                          pat=jobs:read       gated:require_project_member
 POST   /api/projects/{project_id}/repositories                                          pat=admin           gated:require_project_owner
 DELETE /api/projects/{project_id}/repositories/{repo_id}                                pat=admin           gated:require_project_owner
@@ -532,6 +533,8 @@ GET    /api/resources/{resource_id}                                             
 POST   /api/resources/{resource_id}/outcome                                             pat=admin           gated:require_approved_user
 POST   /api/runtime-actors/authorize                                                    pat=refused         internal:require_internal
 POST   /api/runtime-actors/refresh                                                      pat=refused         internal:require_internal
+GET    /api/session-runtime/personal-memory                                             pat=refused         internal:require_internal_service
+POST   /api/session-runtime/personal-memory/edits                                       pat=refused         internal:require_internal_service
 GET    /api/sessions/{thread_id}/connection                                             pat=chat:write      gated:require_approved_user
 POST   /api/sessions/{thread_id}/prepare                                                pat=chat:write      gated:require_approved_user
 GET    /api/settings/api-keys                                                           pat=admin           gated:require_approved_user
