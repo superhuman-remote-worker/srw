@@ -34,7 +34,11 @@ describe('a stored phase label is shown only for a job that plans in phases', ()
     const line = activity.indexOf('<span class="detail-label">Phase:</span>');
     expect(line).toBeGreaterThan(-1);
     const guard = activity.lastIndexOf('@if (', line);
-    expect(activity.slice(guard, line)).toContain('@if (showPhase() && detail.phase) {');
+    // `phaseLabel` gives the label only when the row's phase is one: a
+    // phase_complete row carries an object there (agent-activity spec).
+    expect(activity.slice(guard, line)).toContain(
+      '@if (showPhase() && phaseLabel(detail); as phase) {',
+    );
   });
 
   it('Agent Activity: the phase tint of a row', () => {

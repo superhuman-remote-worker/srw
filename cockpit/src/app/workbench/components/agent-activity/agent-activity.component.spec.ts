@@ -2,7 +2,7 @@ import {describe, expect, it, beforeAll, beforeEach, vi} from 'vitest';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {ɵresolveComponentResources} from '@angular/core';
 import {AgentActivityComponent} from './agent-activity.component';
-import {AuditRowKind} from '../../../core/models/audit.model';
+import {AuditEntry, AuditRowKind} from '../../../core/models/audit.model';
 import {AuditTraceService} from '../../../core/services/audit-trace.service';
 import {DataService} from '../../../core/services/data.service';
 import {JobContextService} from '../../../core/services/job-context.service';
@@ -126,6 +126,94 @@ describe('AgentActivityComponent colors', () => {
     selectedJob = 'direct';
     expect(TestBed.createComponent(AgentActivityComponent).componentInstance.showPhase()).toBe(false);
     expect(jobContext.plansInPhases).toHaveBeenLastCalledWith('direct');
+  });
+
+  describe('rows', () => {
+    const entry = (over: Partial<AuditEntry>): AuditEntry =>
+      ({
+        _id: '7',
+        job_id: 'job-1',
+        step_number: 7,
+        step_type: 'tool',
+        node_name: 'tools',
+        timestamp: '2026-11-27T10:00:00Z',
+        iteration: 3,
+        ...over,
+      }) as AuditEntry;
+
+    it('calls a tool call by its tool, and any other row by its node', () => {
+      // Every tool call's node is "tools"; the tool's name tells them apart.
+      expect(c.rowName(entry({tool: {name: 'edit_file'}}))).toBe('edit_file');
+      expect(c.rowName(entry({step_type: 'llm', node_name: 'execute'}))).toBe('execute');
+      expect(c.rowName(entry({}))).toBe('tools');
+    });
+
+    it('marks a tool call that failed, and a memory step that reports a failure', () => {
+      expect(c.hasFailed(entry({tool: {name: 'edit_file', success: false}}), null)).toBe(true);
+      expect(c.hasFailed(entry({tool: {name: 'edit_file', success: true}}), null)).toBe(false);
+      expect(c.hasFailed(entry({tool: {name: 'edit_file', success: null}}), null)).toBe(false);
+      const prefetch = entry({step_type: 'memory_prefetch', ...{errors: ['no model'], status: 'empty'}});
+      expect(c.hasFailed(prefetch, c.memoryView(prefetch))).toBe(true);
+    });
+
+    it('labels memory and knowledge rows by what they are, and unknown steps in plain words', () => {
+      expect(c.getStepBadge('memory_retrieve')).toBe('MEMORY');
+      expect(c.getStepBadge('memory_prefetch')).toBe('MEMORY');
+      expect(c.getStepBadge('knowledge_inject')).toBe('KNOWLEDGE');
+      expect(c.getStepBadge('phase_transition')).toBe('PHASE TRANSITION');
+      expect(c.getStepBadge('llm')).toBe('LLM');
+      expect(c.getStepBadge('tool', entry({tool: {name: 'read_file'}}))).toBe('FILE');
+    });
+
+    it('says what a memory row did, and nothing for any other row', () => {
+      const store = entry({step_type: 'memory_store', ...{type: 'factual', tokens: 66, importance: 0.9}});
+      expect(c.memoryView(store)?.summary).toBe('factual · 66 tokens · importance 0.9');
+      expect(c.memoryView(store)).toBe(c.memoryView(store)); // worked out once per row
+      expect(c.memoryView(entry({}))).toBeNull();
+    });
+
+    it('shows a phase only when it is a label', () => {
+      expect(c.phaseLabel(entry({phase: 'tactical', phase_number: 1}))).toBe('tactical (1)');
+      expect(c.phaseLabel(entry({phase: 'strategic'}))).toBe('strategic');
+      expect(c.phaseLabel(entry({}))).toBeNull();
+      // phase_complete: the payload's `phase` object replaced the row's
+      // phase, and the row said "Phase: [object Object]".
+      const archived = entry({
+        step_type: 'phase_complete',
+        phase_number: 2,
+        ...({phase: {completed: null, archive_path: 'archive/todos_phase_0.md'}} as object),
+      });
+      expect(c.phaseLabel(archived)).toBeNull();
+      expect(c.getRoutingData(archived)).toEqual({
+        phase: {completed: null, archive_path: 'archive/todos_phase_0.md'},
+      });
+      expect(c.showsStepData(archived)).toBe(true);
+      expect(c.stepDataLabel(archived)).toBe('Data');
+    });
+
+    it('shows the data of the bookkeeping steps, not of the rows that have their own details', () => {
+      expect(c.showsStepData(entry({step_type: 'check'}))).toBe(true);
+      expect(c.stepDataLabel(entry({step_type: 'check'}))).toBe('Decision');
+      expect(c.showsStepData(entry({step_type: 'phase_transition'}))).toBe(true);
+      for (const stepType of ['llm', 'tool', 'error', 'initialize', 'memory_inject', 'knowledge_inject']) {
+        expect(c.showsStepData(entry({step_type: stepType}))).toBe(false);
+      }
+    });
+
+    it('a memory group stays open while it grows, at either end', () => {
+      const rows = [entry({_id: '11', step_type: 'memory_retrieve'}), entry({_id: '12', step_type: 'memory_inject'})];
+      expect(c.isGroupOpen(rows)).toBe(false);
+      c.toggleGroup(rows);
+      expect(c.isGroupOpen(rows)).toBe(true);
+      // The job wrote another memory row, and an older page was loaded.
+      const grown = [entry({_id: '10', step_type: 'memory_store'}), ...rows, entry({_id: '13', step_type: 'memory_verdict'})];
+      expect(c.isGroupOpen(grown)).toBe(true);
+      // Another group is not opened by it.
+      expect(c.isGroupOpen([entry({_id: '20', step_type: 'memory_retrieve'}), entry({_id: '21', step_type: 'memory_inject'})])).toBe(false);
+      c.toggleGroup(grown);
+      expect(c.isGroupOpen(grown)).toBe(false);
+      expect(c.isGroupOpen(rows)).toBe(false);
+    });
   });
 
   it('maps nominal step types to ramp tokens', () => {
