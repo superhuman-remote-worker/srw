@@ -30,6 +30,9 @@ up (German CSVs, Excel dates, months, weekdays).
    and types, the first rows, missing values per column, the date range,
    obvious units and currencies, duplicate rows. Note anything odd (a month
    with half the rows, negative quantities, a total row inside the data).
+   Data in a connected SQL database comes into a file first: for more than
+   about 100 rows, one `sql_export` call (`work/sales.csv`), then analyse
+   that file in the shell. Never retype query results into `write_file`.
 3. **Clean on purpose and write it down.** Parse dates, fix decimal commas,
    drop exact duplicates, exclude test or cancelled rows if the data marks
    them. Keep a short list of every decision; it goes into the method note.
