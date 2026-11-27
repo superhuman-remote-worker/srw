@@ -1,16 +1,5 @@
-import {
-  Injectable,
-  inject,
-  signal,
-  effect,
-  Injector,
-  runInInjectionContext,
-  untracked,
-} from '@angular/core';
-import { ApiService } from './api.service';
-import { IndexedDbService } from './indexed-db.service';
+import { Injectable, inject, signal } from '@angular/core';
 import { JobContextService } from './job-context.service';
-import { JobSummary } from '../models/audit.model';
 
 /**
  * Job-selection state for the workbench dashboard.
@@ -25,12 +14,15 @@ import { JobSummary } from '../models/audit.model';
  * What AUTO drives (the job-list refresh and the panels' live tail) lives in
  * LiveTailService.
  *
- * Note for whoever touches the constructor: Angular fills both optional
- * parameters, so the "test mode" branch is also the one that runs in the app.
- * `jobContext` is undefined here at runtime, the effect that would mirror
- * `JobContextService.activeJobId` is never set up, and `setCurrentJob` does
- * not reach `JobContextService.selectJob`. The workbench's selection is this
- * service's `currentJobId` alone.
+ * There is one selection: `currentJobId` is `JobContextService.activeJobId`.
+ * Every panel reads it, the workbench's job picker, the Jobs list's "Open in
+ * Workbench" and the review queue set it, and the workbench page keeps it in
+ * its URL (`/workbench?job=<id>`).
+ *
+ * This service used to take two optional constructor parameters as a "test
+ * mode" that skipped JobContextService. Angular fills such parameters, so the
+ * test mode was what ran in the app: the selection lived here alone and never
+ * reached JobContextService, which the job picker read.
  */
 
 /** Where the AUTO switch is remembered, per browser. */
@@ -47,33 +39,16 @@ function storedAutoRefresh(): boolean {
 
 @Injectable({ providedIn: 'root' })
 export class DataService {
-  private readonly jobContext!: JobContextService;
-  private injector: Injector | null = null;
-
-  /**
-   * Optional args put the service in test mode (skips Angular DI + effects).
-   * Production construction takes no args and resolves deps via `inject()`.
-   */
-  constructor(api?: ApiService, db?: IndexedDbService) {
-    if (api && db) {
-      this.jobs = signal<JobSummary[]>([]);
-    } else {
-      this.injector = inject(Injector);
-      this.jobContext = inject(JobContextService);
-      this.jobs = this.jobContext.jobs;
-      this.setupEffects();
-    }
-  }
+  private readonly jobContext = inject(JobContextService);
 
   /** Currently selected job ID — the signal every workbench panel reacts to. */
-  private readonly _currentJobId = signal<string | null>(null);
-  readonly currentJobId = this._currentJobId.asReadonly();
+  readonly currentJobId = this.jobContext.activeJobId.asReadonly();
 
   readonly isLoading = signal<boolean>(false);
   readonly error = signal<string | null>(null);
 
-  /** List of jobs — delegates to JobContextService (fallback signal for test mode). */
-  readonly jobs: ReturnType<typeof signal<JobSummary[]>>;
+  /** List of jobs — JobContextService's. */
+  readonly jobs = this.jobContext.jobs;
 
   // ===== The AUTO switch =====
   /**
@@ -87,43 +62,16 @@ export class DataService {
   private readonly _refreshRequests = signal(0);
   readonly refreshRequests = this._refreshRequests.asReadonly();
 
-  private setupEffects(): void {
-    if (!this.injector) return;
-    runInInjectionContext(this.injector, () => {
-      // Sync job selection from JobContextService.
-      effect(() => {
-        const jobId = this.jobContext.activeJobId();
-        untracked(() => {
-          if (jobId) {
-            this.loadJob(jobId);
-          } else {
-            this.clearInternal();
-          }
-        });
-      });
-    });
-  }
-
-  /**
-   * Set the current job. In production mode, delegates to JobContextService
-   * (the effect handles calling loadJob). In test mode, calls loadJob directly.
-   */
+  /** Select a job, or none with null. */
   setCurrentJob(jobId: string | null): void {
-    if (this.jobContext) {
-      this.jobContext.selectJob(jobId);
-    }
-    if (jobId) {
-      this.loadJob(jobId);
-    } else {
-      this.clearInternal();
-    }
+    if (jobId === this.jobContext.activeJobId()) return;
+    this.jobContext.selectJob(jobId);
+    this.error.set(null);
   }
 
   /** Load list of jobs — delegates to JobContextService. */
-  async loadJobs(): Promise<void> {
-    if (this.jobContext) {
-      return this.jobContext.loadJobs();
-    }
+  loadJobs(): Promise<void> {
+    return this.jobContext.loadJobs();
   }
 
   /**
@@ -132,11 +80,7 @@ export class DataService {
    * is eagerly downloaded here anymore — that bulk path OOM'd large jobs.
    */
   async loadJob(jobId: string): Promise<void> {
-    if (jobId === this._currentJobId()) {
-      return; // Already selected
-    }
-    this._currentJobId.set(jobId);
-    this.error.set(null);
+    this.setCurrentJob(jobId);
   }
 
   /**
@@ -147,22 +91,13 @@ export class DataService {
    * panels can see replaces it.
    */
   refresh(): void {
-    if (!this._currentJobId()) return;
+    if (!this.currentJobId()) return;
     this._refreshRequests.update((n) => n + 1);
   }
 
   /** Deselect the current job. */
   clear(): void {
-    if (this.jobContext) {
-      this.jobContext.selectJob(null);
-    } else {
-      this.clearInternal();
-    }
-  }
-
-  private clearInternal(): void {
-    this._currentJobId.set(null);
-    this.error.set(null);
+    this.setCurrentJob(null);
   }
 
   // ===== The AUTO switch =====

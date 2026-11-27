@@ -73,31 +73,48 @@ export class AuditTraceService implements LiveTailSource {
   /** Heavy per-step detail, fetched lazily on expand, keyed by string id. */
   private readonly _details = signal<Record<string, AuditEntry>>({});
 
-  /** Select the job to trace. No-op if unchanged; resets filter to "all". */
-  async setJob(jobId: string | null): Promise<void> {
-    if (jobId === this._jobId()) return;
-    this._jobId.set(jobId);
-    this._filter.set('all');
-    await this.reload();
+  /**
+   * What the list shows: the job, the order and the filter, which the panel
+   * takes from the selection and the reader's view (TraceViewService). The
+   * three are applied together and read once; nothing is read when nothing
+   * changed, so two panels on one trace do not load it twice.
+   */
+  async show(next: {
+    jobId: string | null;
+    order: TraceOrder;
+    filter: AuditFilterCategory;
+  }): Promise<void> {
+    if (
+      next.jobId === this._jobId() &&
+      next.order === this.list.order() &&
+      next.filter === this._filter()
+    ) {
+      return;
+    }
+    this._jobId.set(next.jobId);
+    this._filter.set(next.filter);
+    this._details.set({});
+    if (!next.jobId) {
+      this.list.clear();
+      await this.list.setOrder(next.order);
+      return;
+    }
+    await this.list.reload(next.order);
+  }
+
+  /** Select the job to trace, in the order and with the filter that are set. */
+  setJob(jobId: string | null): Promise<void> {
+    return this.show({ jobId, order: this.list.order(), filter: this._filter() });
   }
 
   /** Change the server-side filter and reload from the top. */
-  async setFilter(filter: AuditFilterCategory): Promise<void> {
-    if (filter === this._filter()) return;
-    this._filter.set(filter);
-    await this.reload();
+  setFilter(filter: AuditFilterCategory): Promise<void> {
+    return this.show({ jobId: this._jobId(), order: this.list.order(), filter });
   }
 
   /** Change the sort order (server-side) and reload from the top. */
-  async setOrder(order: TraceOrder): Promise<void> {
-    if (order === this.list.order()) return;
-    this._details.set({});
-    await this.list.setOrder(order);
-  }
-
-  /** Flip oldest-first ⇄ newest-first. */
-  toggleOrder(): Promise<void> {
-    return this.setOrder(this.list.order() === 'asc' ? 'desc' : 'asc');
+  setOrder(order: TraceOrder): Promise<void> {
+    return this.show({ jobId: this._jobId(), order, filter: this._filter() });
   }
 
   /** Re-fetch from scratch (job change, filter change). */

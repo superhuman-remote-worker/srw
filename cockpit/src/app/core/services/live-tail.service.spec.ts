@@ -1,5 +1,5 @@
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
-import {signal} from '@angular/core';
+import {Signal, computed, signal} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {
   JOB_LIST_INTERVAL_MS,
@@ -34,6 +34,9 @@ describe('LiveTailService', () => {
   };
   let jobs: {
     jobs: ReturnType<typeof signal<JobSummary[]>>;
+    /** A job the list does not hold, read on its own (a job opened by link). */
+    unlisted: ReturnType<typeof signal<JobSummary | null>>;
+    activeJob: Signal<JobSummary | null>;
     refreshJobs: ReturnType<typeof vi.fn>;
   };
   let live: LiveTailService;
@@ -54,7 +57,18 @@ describe('LiveTailService', () => {
       autoRefreshEnabled: signal(true),
       refreshRequests: signal(0),
     };
-    jobs = {jobs: signal<JobSummary[]>([]), refreshJobs: vi.fn(async () => undefined)};
+    const list = signal<JobSummary[]>([]);
+    const unlisted = signal<JobSummary | null>(null);
+    jobs = {
+      jobs: list,
+      unlisted,
+      // As JobContextService: the selected job's row from the list, else its own read.
+      activeJob: computed(() => {
+        const id = data.currentJobId();
+        return list().find((j) => j.id === id) ?? (unlisted()?.id === id ? unlisted() : null);
+      }),
+      refreshJobs: vi.fn(async () => undefined),
+    };
     TestBed.configureTestingModule({
       providers: [
         LiveTailService,
@@ -107,6 +121,27 @@ describe('LiveTailService', () => {
     vi.advanceTimersByTime(TAIL_INTERVAL_MS * 10);
     expect(live.following()).toBe(false);
     expect(activity.tails).toBe(0);
+  });
+
+  it('follows a running job the list does not hold (a job opened by link)', () => {
+    // The picker lists the newest jobs only. The selected job's status then
+    // comes from its own row, which JobContextService reads for it.
+    const activity = new FakeSource();
+    live.attach(activity);
+    jobs.jobs.set([job('newer', 'completed')]);
+    data.currentJobId.set('old');
+    settle();
+    expect(live.following()).toBe(false);
+
+    jobs.unlisted.set(job('old', 'processing'));
+    settle();
+    expect(live.following()).toBe(true);
+    expect(activity.tails).toBe(1);
+
+    jobs.unlisted.set(job('old', 'completed'));
+    settle();
+    expect(live.following()).toBe(false);
+    expect(activity.tails).toBe(2); // the read after the end
   });
 
   it('reads once more when the job ends, then stops', () => {

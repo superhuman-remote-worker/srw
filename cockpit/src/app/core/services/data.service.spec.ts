@@ -1,11 +1,11 @@
-import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
-import { of } from 'rxjs';
+import { describe, it, expect, beforeEach } from 'vitest';
+import { TestBed } from '@angular/core/testing';
 import { DataService } from './data.service';
 import { ApiService } from './api.service';
-import { IndexedDbService } from './indexed-db.service';
+import { JobContextService } from './job-context.service';
 
 /**
- * DataService is now a thin job-selection holder: the workbench panels load the
+ * DataService is a thin job-selection holder: the workbench panels load the
  * audit + chat streams lazily via their own paged trace services
  * (AuditTraceService / ChatTraceService) and graph via GraphService, all driven
  * by `currentJobId`. Nothing is eagerly downloaded here anymore — that bulk path
@@ -14,29 +14,18 @@ import { IndexedDbService } from './indexed-db.service';
  */
 describe('DataService', () => {
   let service: DataService;
-  let mockApiService: Partial<ApiService>;
-  let mockDbService: Partial<IndexedDbService>;
+  let jobContext: JobContextService;
+
+  /** A second instance, as after a reload: what is remembered comes from storage. */
+  const build = () => TestBed.runInInjectionContext(() => new DataService());
 
   beforeEach(() => {
     localStorage.removeItem('workbench-auto-refresh');
-    mockApiService = {
-      getJobs: vi.fn().mockReturnValue(of([])),
-      getJobVersion: vi.fn().mockReturnValue(of(null)),
-    };
-
-    mockDbService = {
-      clearJob: vi.fn().mockResolvedValue(undefined),
-    };
-
-    // Test-mode constructor: provides deps + skips effect setup.
-    service = new DataService(
-      mockApiService as ApiService,
-      mockDbService as IndexedDbService,
-    );
-  });
-
-  afterEach(() => {
-    vi.clearAllMocks();
+    TestBed.configureTestingModule({
+      providers: [DataService, JobContextService, { provide: ApiService, useValue: {} }],
+    });
+    service = TestBed.inject(DataService);
+    jobContext = TestBed.inject(JobContextService);
   });
 
   describe('initialization', () => {
@@ -48,12 +37,27 @@ describe('DataService', () => {
   });
 
   describe('job selection', () => {
-    it('loadJob sets the current job without eagerly fetching any stream', async () => {
-      await service.loadJob('test-job-1');
+    it('is the one selection: JobContextService holds it', () => {
+      // The job picker reads JobContextService. The selection used to live
+      // here alone and never reached it, so the picker showed "Select a job"
+      // over panels that showed one.
+      service.setCurrentJob('test-job-1');
+      expect(jobContext.activeJobId()).toBe('test-job-1');
 
+      jobContext.selectJob('test-job-2');
+      expect(service.currentJobId()).toBe('test-job-2');
+
+      service.clear();
+      expect(jobContext.activeJobId()).toBeNull();
+    });
+
+    it('shares the job list with JobContextService', () => {
+      expect(service.jobs).toBe(jobContext.jobs);
+    });
+
+    it('loadJob sets the current job', async () => {
+      await service.loadJob('test-job-1');
       expect(service.currentJobId()).toBe('test-job-1');
-      // No eager fetching anymore — the trace services load audit/chat lazily.
-      expect(mockApiService.getJobVersion).not.toHaveBeenCalled();
     });
 
     it('loadJob is a no-op when the same job is already selected', async () => {
@@ -97,9 +101,6 @@ describe('DataService', () => {
   });
 
   describe('the AUTO switch', () => {
-    const build = () =>
-      new DataService(mockApiService as ApiService, mockDbService as IndexedDbService);
-
     it('is on until the reader switches it off', () => {
       expect(service.autoRefreshEnabled()).toBe(true);
     });

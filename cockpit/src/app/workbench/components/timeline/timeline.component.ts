@@ -2,11 +2,14 @@ import { Component, inject, OnInit, OnDestroy } from '@angular/core';
 import { DataService } from '../../../core/services/data.service';
 import { JobContextService } from '../../../core/services/job-context.service';
 import { LiveTailService } from '../../../core/services/live-tail.service';
-import { jobDisplayName } from '../../../core/util/job-name';
+import { JobPickerComponent } from '../job-picker/job-picker.component';
 
 /**
  * The workbench's top bar: the job picker, its refresh button and the AUTO
  * switch. Fixed 60px height.
+ *
+ * The picker shows and sets the one selection every panel reads
+ * (`DataService.currentJobId`); the workbench page keeps it in the URL.
  *
  * AUTO (on by default) refreshes the job list every 15 s and lets the open
  * panels follow a running job (LiveTailService). The refresh button reloads
@@ -14,24 +17,18 @@ import { jobDisplayName } from '../../../core/util/job-name';
  */
 @Component({
   selector: 'app-timeline',
-  imports: [],
+  imports: [JobPickerComponent],
   template: `
     <div class="timeline">
-      <select
-        class="job-selector"
-        [value]="jobContext.activeJobId() || ''"
-        (change)="onJobSelect($event)"
-      >
-        <option value="">Select a job...</option>
-        @for (job of jobContext.jobs(); track job.id) {
-          <option [value]="job.id" [title]="job.id">
-            {{ jobName(job) ? truncate(jobName(job), 28) : job.id }} · {{ job.status }}
-            @if (job.audit_count !== null) {
-              ({{ job.audit_count }} steps)
-            }
-          </option>
-        }
-      </select>
+      <app-job-picker
+        class="job-picker"
+        [jobs]="jobContext.listedJobs()"
+        [selectedId]="data.currentJobId()"
+        [selectedJob]="jobContext.activeJob()"
+        [unknown]="jobContext.activeJobUnknown()"
+        (picked)="data.setCurrentJob($event)"
+        (cleared)="data.setCurrentJob(null)"
+      />
       <button
         class="refresh-btn"
         (click)="onRefresh()"
@@ -190,30 +187,11 @@ import { jobDisplayName } from '../../../core/util/job-name';
         background: var(--border-color);
       }
 
-      .job-selector {
-        padding: 6px 12px;
-        border: 1px solid var(--border-color);
-        border-radius: var(--radius-control);
-        background: var(--panel-bg);
-        color: var(--text-primary);
-        font-size: 12px;
-        font-family: 'JetBrains Mono', monospace;
-        cursor: pointer;
-        min-width: 200px;
-        /* An option holds only text, so an unnamed job shows its whole ID and
-           the closed selector shortens it to the room the bar has. */
-        max-width: 100%;
-        overflow: hidden;
-        text-overflow: ellipsis;
-      }
-
-      .job-selector:hover {
-        border-color: var(--text-muted);
-      }
-
-      .job-selector:focus {
-        outline: none;
-        border-color: var(--accent-color);
+      /* The picker takes the room the bar has, up to a width a name fits in,
+         and gives it back first when the bar is narrow. */
+      .job-picker {
+        flex: 0 1 560px;
+        min-width: 96px;
       }
 
       .refresh-btn {
@@ -303,7 +281,6 @@ import { jobDisplayName } from '../../../core/util/job-name';
   ],
 })
 export class TimelineComponent implements OnInit, OnDestroy {
-  readonly jobName = jobDisplayName;
   readonly data = inject(DataService);
   readonly jobContext = inject(JobContextService);
   private readonly liveTail = inject(LiveTailService);
@@ -319,11 +296,6 @@ export class TimelineComponent implements OnInit, OnDestroy {
     this.unwatchJobList?.();
   }
 
-  onJobSelect(event: Event): void {
-    const value = (event.target as HTMLSelectElement).value;
-    this.data.setCurrentJob(value || null);
-  }
-
   /** The job list and every open panel, whatever AUTO says. */
   onRefresh(): void {
     void this.jobContext.refreshJobs();
@@ -332,9 +304,5 @@ export class TimelineComponent implements OnInit, OnDestroy {
 
   toggleAutoRefresh(): void {
     this.data.toggleAutoRefresh();
-  }
-
-  truncate(text: string, maxLength: number): string {
-    return text.length <= maxLength ? text : text.slice(0, maxLength) + '…';
   }
 }

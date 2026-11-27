@@ -7,11 +7,25 @@ import {DataService} from '../../../core/services/data.service';
 import {JobContextService} from '../../../core/services/job-context.service';
 import {LiveTailService} from '../../../core/services/live-tail.service';
 import {RequestService} from '../../services/request.service';
+import {TraceViewService} from '../../../core/services/trace-view.service';
 
 describe('AgentActivityComponent colors', () => {
   let c: AgentActivityComponent;
   let fixture: ComponentFixture<AgentActivityComponent>;
-  const trace = {setJob: () => Promise.resolve()};
+  // What the template reads of an empty trace, and the one call that fills it.
+  const trace = {
+    show: vi.fn(() => Promise.resolve()),
+    rows: () => [],
+    total: () => 0,
+    jobId: () => null,
+    loading: () => false,
+    loadingMore: () => false,
+    refreshing: () => false,
+    error: () => null,
+    hasMore: () => false,
+    newCount: () => 0,
+  };
+  const view = {order: () => 'desc' as const, filter: () => 'tools' as const};
   const detach = vi.fn();
   const liveTail = {attach: vi.fn(() => detach)};
   let selectedJob: string | null = null;
@@ -38,6 +52,7 @@ describe('AgentActivityComponent colors', () => {
         // getStepColor/getToolColor never touch any of them, so light
         // stand-ins are enough to satisfy DI.
         {provide: AuditTraceService, useValue: trace},
+        {provide: TraceViewService, useValue: view},
         {provide: DataService, useValue: {currentJobId: () => selectedJob}},
         {provide: JobContextService, useValue: jobContext},
         {provide: LiveTailService, useValue: liveTail},
@@ -46,6 +61,7 @@ describe('AgentActivityComponent colors', () => {
     });
     liveTail.attach.mockClear();
     detach.mockClear();
+    trace.show.mockClear();
     selectedJob = null;
     fixture = TestBed.createComponent(AgentActivityComponent);
     c = fixture.componentInstance;
@@ -58,6 +74,15 @@ describe('AgentActivityComponent colors', () => {
     expect(detach).not.toHaveBeenCalled();
     fixture.destroy();
     expect(detach).toHaveBeenCalledOnce();
+  });
+
+  it('shows the selected job in the order and with the filter the reader set', () => {
+    // The job comes from the selection, the order and the filter from the
+    // reader's remembered view of that job; one call, so one read.
+    selectedJob = 'job-1';
+    const other = TestBed.createComponent(AgentActivityComponent);
+    other.detectChanges();
+    expect(trace.show).toHaveBeenLastCalledWith({jobId: 'job-1', order: 'desc', filter: 'tools'});
   });
 
   it('shows the phase of a job with phases and not of a job without', () => {

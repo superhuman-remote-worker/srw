@@ -416,6 +416,14 @@ interface Body {
         flex: 1;
       }
 
+      /* The message is often a request URL, which has no place to break:
+         it wraps anywhere instead of running out of a narrow panel. */
+      .error-state span {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+        text-align: center;
+      }
+
       /* Empty State */
       .empty-state {
         display: flex;

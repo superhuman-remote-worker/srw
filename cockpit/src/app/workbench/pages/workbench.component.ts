@@ -1,4 +1,6 @@
-import { Component, inject, signal } from '@angular/core';
+import { Component, DestroyRef, effect, inject, signal, untracked } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { ActivatedRoute, Router } from '@angular/router';
 import { TimelineComponent } from '../components/timeline/timeline.component';
 import { SplitPanelComponent } from '../layout/split-panel/split-panel.component';
 import { LayoutPickerComponent } from '../components/layout-picker/layout-picker.component';
@@ -6,6 +8,8 @@ import { SidebarToggleComponent } from '../../shell/sidebar-toggle/sidebar-toggl
 import { AppIconButtonComponent } from '../../ui/icon-button';
 import { AppIconComponent } from '../../ui/icon';
 import { LayoutService } from '../services/layout.service';
+import { DataService } from '../../core/services/data.service';
+import { JOB_PARAM, rememberJob } from '../workbench-job';
 
 /** The layout picker's own width (layout-picker.component.ts). */
 const PICKER_WIDTH = 320;
@@ -115,8 +119,75 @@ const PICKER_WIDTH = 320;
     `,
   ],
 })
+/**
+ * The workbench page: the top bar and the panels.
+ *
+ * It keeps the selected job in the URL, `/workbench?job=<id>`, so a reload,
+ * the browser's back and forward buttons and a pasted link all show the job
+ * they name. The selection itself is `DataService.currentJobId`, which every
+ * panel reads; this page copies it both ways while it is on screen:
+ *
+ * - The URL says which job is selected, or that none is. A page opened
+ *   without a job in its URL was sent to one by `workbenchJobGuard` if there
+ *   was one to show (the selected job, else the one shown last).
+ * - The selection changes here (the picker, a Jobs panel): the URL follows
+ *   with a new history entry, so Back returns to the job before.
+ * - The picker's × clears the selection, the URL and the remembered job.
+ */
 export class WorkbenchPageComponent {
   readonly layoutService = inject(LayoutService);
+  private readonly data = inject(DataService);
+  private readonly route = inject(ActivatedRoute);
+  private readonly router = inject(Router);
+
+  /**
+   * The job the URL names, or will name once the navigation this page
+   * started has ended. Null: none.
+   */
+  private urlJob: string | null = null;
+
+  /** This page's own path, to tell a navigation that leaves it from one that stays. */
+  private readonly ownPath = this.route.snapshot.pathFromRoot
+    .flatMap((part) => part.url.map((segment) => segment.path))
+    .join('/');
+
+  constructor() {
+    // A link, a reload, Back or Forward: the URL says which job, or none.
+    this.route.queryParamMap.pipe(takeUntilDestroyed(inject(DestroyRef))).subscribe((params) => {
+      this.urlJob = params.get(JOB_PARAM) || null;
+      this.data.setCurrentJob(this.urlJob);
+    });
+
+    effect(() => {
+      const job = this.data.currentJobId();
+      untracked(() => this.onSelection(job));
+    });
+  }
+
+  /** The selection changed, or was read for the first time. */
+  private onSelection(job: string | null): void {
+    // On the way to another page the selection is that page's business: the
+    // review queue clears it before it opens, and this page must neither
+    // forget its job for that nor pull the reader back with a URL of its own.
+    if (this.leaving()) return;
+    rememberJob(job);
+    if (job === this.urlJob) return;
+    this.urlJob = job;
+    void this.router.navigate([], {
+      relativeTo: this.route,
+      queryParams: { [JOB_PARAM]: job },
+      queryParamsHandling: 'merge',
+    });
+  }
+
+  /** A navigation to another page is under way. */
+  private leaving(): boolean {
+    const target = this.router.currentNavigation()?.extractedUrl;
+    if (!target) return false;
+    const path =
+      target.root.children['primary']?.segments.map((segment) => segment.path).join('/') ?? '';
+    return path !== this.ownPath;
+  }
 
   readonly pickerOpen = signal(false);
   readonly pickerTop = signal(0);

@@ -1,6 +1,6 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {TestBed} from '@angular/core/testing';
-import {of} from 'rxjs';
+import {Observable, of} from 'rxjs';
 import {JobContextService} from './job-context.service';
 import {ApiService} from './api.service';
 import {EMPTY_JOB_LIST_PAGE, JobListPage, JobSummary} from '../models/audit.model';
@@ -46,6 +46,117 @@ describe('JobContextService', () => {
       expect(svc.plansInPhases('old')).toBe(true);
       expect(svc.plansInPhases('not-in-the-list')).toBe(true);
       expect(svc.plansInPhases(null)).toBe(true);
+    });
+  });
+
+  describe('the selected job', () => {
+    /** Let the service's effect see the signals that were just set, and its read answer. */
+    const settle = async () => {
+      TestBed.tick();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+
+    beforeEach(() => {
+      api.getJobs.mockReturnValue(of([job('listed', true, 'processing')]));
+      api.getJobsPage.mockReturnValue(of(page([])));
+    });
+
+    it('is the list row when the list holds it, and nothing is read for it', async () => {
+      await svc.loadJobs();
+      svc.selectJob('listed');
+      await settle();
+      expect(svc.activeJob()?.status).toBe('processing');
+      expect(svc.listedJobs().map((j) => j.id)).toEqual(['listed']);
+      expect(api.getJobsPage).not.toHaveBeenCalled();
+    });
+
+    it('is read on its own when the list does not hold it, and listed first', async () => {
+      // A job opened by link that is older than the list reaches. Its row
+      // gives the picker its name, the live tail its status and the panels
+      // its phase setting.
+      api.getJobsPage.mockReturnValue(of(page([job('old', false, 'processing')])));
+      await svc.loadJobs();
+      svc.selectJob('old');
+      await settle();
+      expect(api.getJobsPage).toHaveBeenCalledWith({search: 'old', limit: 5});
+      expect(svc.activeJob()?.status).toBe('processing');
+      expect(svc.listedJobs().map((j) => j.id)).toEqual(['old', 'listed']);
+      expect(svc.plansInPhases('old')).toBe(false);
+      expect(svc.activeJobUnknown()).toBe(false);
+    });
+
+    it('waits for the list before it reads a job on its own', async () => {
+      // A job from the URL is selected before the list has answered; most
+      // such jobs are in the list.
+      svc.selectJob('listed');
+      await settle();
+      expect(api.getJobsPage).not.toHaveBeenCalled();
+      await svc.loadJobs();
+      await settle();
+      expect(api.getJobsPage).not.toHaveBeenCalled();
+      expect(svc.activeJob()?.id).toBe('listed');
+    });
+
+    it('reads the unlisted job again with every list refresh', async () => {
+      api.getJobsPage.mockImplementation((query: {search?: string}) =>
+        of(page(query.search ? [job('old', false, 'processing')] : [job('listed', true)])),
+      );
+      await svc.loadJobs();
+      svc.selectJob('old');
+      await settle();
+      expect(svc.activeJob()?.status).toBe('processing');
+
+      api.getJobsPage.mockImplementation((query: {search?: string}) =>
+        of(page(query.search ? [job('old', false, 'completed')] : [job('listed', true)])),
+      );
+      await svc.refreshJobs();
+      await settle();
+      expect(svc.activeJob()?.status).toBe('completed');
+    });
+
+    it('only takes the row with that id: the search also matches task texts', async () => {
+      api.getJobsPage.mockReturnValue(of(page([job('another-job-that-mentions-old', true)])));
+      await svc.loadJobs();
+      svc.selectJob('old');
+      await settle();
+      expect(svc.activeJob()).toBeNull();
+      expect(svc.activeJobUnknown()).toBe(true);
+    });
+
+    it('a failed read says nothing about the job', async () => {
+      api.getJobsPage.mockReturnValue(of(EMPTY_JOB_LIST_PAGE));
+      await svc.loadJobs();
+      svc.selectJob('old');
+      await settle();
+      expect(svc.activeJob()).toBeNull();
+      expect(svc.activeJobUnknown()).toBe(false);
+    });
+
+    it('drops the row when another job is selected, and ignores a late answer', async () => {
+      let answer!: (value: JobListPage) => void;
+      api.getJobsPage.mockReturnValue(
+        new Observable<JobListPage>((subscriber) => {
+          answer = (value) => {
+            subscriber.next(value);
+            subscriber.complete();
+          };
+        }),
+      );
+      await svc.loadJobs();
+      svc.selectJob('old');
+      await settle();
+      svc.selectJob('listed');
+      await settle();
+      answer(page([job('old', false, 'processing')]));
+      await settle();
+      expect(svc.activeJob()?.id).toBe('listed');
+      expect(svc.listedJobs().map((j) => j.id)).toEqual(['listed']);
+    });
+
+    it('is nothing when no job is selected', () => {
+      expect(svc.activeJob()).toBeNull();
+      expect(svc.activeJobUnknown()).toBe(false);
     });
   });
 

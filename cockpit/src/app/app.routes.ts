@@ -3,6 +3,7 @@ import {ChatPageComponent} from './views/chat/chat-page.component';
 import {authGuard} from './core/guards/auth.guard';
 import {adminGuard} from './core/guards/admin.guard';
 import {projectAccessGuard} from './core/guards/project-access.guard';
+import {workbenchJobGuard} from './workbench/workbench-job';
 
 const loadSettings = () =>
   import('./views/settings/settings.component').then((m) => m.SettingsComponent);
@@ -260,7 +261,9 @@ export const routes: Routes = [
     path: 'workbench',
     loadComponent: () =>
       import('./workbench/pages/workbench.component').then(m => m.WorkbenchPageComponent),
-    canActivate: [authGuard],
+    // The job is in the URL (`?job=<id>`); opened without one, the guard
+    // sends the page to the job it should show.
+    canActivate: [authGuard, workbenchJobGuard],
   },
 
   // Redirects for old bookmarks. Jobs absorbed the standalone Create + Review

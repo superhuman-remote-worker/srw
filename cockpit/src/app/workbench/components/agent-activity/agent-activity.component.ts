@@ -3,6 +3,7 @@ import { AuditTraceService, isOpenAuditEntry } from '../../../core/services/audi
 import { DataService } from '../../../core/services/data.service';
 import { JobContextService } from '../../../core/services/job-context.service';
 import { LiveTailService } from '../../../core/services/live-tail.service';
+import { TraceViewService } from '../../../core/services/trace-view.service';
 import { RequestService } from '../../services/request.service';
 import { AuditEntry, AuditFilterCategory, AuditStepType } from '../../../core/models/audit.model';
 import { AppSpinnerComponent } from '../../../ui/spinner';
@@ -43,18 +44,18 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
         @for (filter of filters; track filter.value) {
           <button
             class="filter-btn"
-            [class.active]="trace.filter() === filter.value"
-            (click)="trace.setFilter(filter.value)"
+            [class.active]="view.filter() === filter.value"
+            (click)="view.setFilter(filter.value)"
           >
             {{ filter.label }}
           </button>
         }
         <button
           class="sort-btn"
-          (click)="trace.toggleOrder()"
-          [title]="trace.order() === 'asc' ? 'Oldest first — click to show newest first' : 'Newest first — click to show oldest first'"
+          (click)="view.toggleOrder()"
+          [title]="view.order() === 'asc' ? 'Oldest first — click to show newest first' : 'Newest first — click to show oldest first'"
         >
-          {{ trace.order() === 'asc' ? '↑ Oldest' : '↓ Newest' }}
+          {{ view.order() === 'asc' ? '↑ Oldest' : '↓ Newest' }}
         </button>
         <span class="entry-count">{{ trace.rows().length }}/{{ trace.total() }}</span>
         @if (trace.jobId()) {
@@ -450,6 +451,14 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
         flex: 1;
       }
 
+      /* The message is often a request URL, which has no place to break:
+         it wraps anywhere instead of running out of a narrow panel. */
+      .error-state span {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+        text-align: center;
+      }
+
       .error-state button {
         padding: 8px 16px;
         border: 1px solid var(--danger);
@@ -713,6 +722,8 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
 })
 export class AgentActivityComponent {
   readonly trace = inject(AuditTraceService);
+  /** The reader's sort order and filter, remembered per job (TraceViewService). */
+  readonly view = inject(TraceViewService);
   private readonly data = inject(DataService);
   private readonly jobContext = inject(JobContextService);
   private readonly requestService = inject(RequestService);
@@ -728,12 +739,14 @@ export class AgentActivityComponent {
   private readonly detailLoadedIds = signal<Set<string>>(new Set());
 
   constructor() {
-    // Drive the trace off the loaded job. DataService.currentJobId is the signal
-    // the workbench actually sets on selection (the timeline's dropdown ->
-    // data.setCurrentJob -> loadJob); jobContext.activeJobId is not populated here.
+    // Drive the trace off the selected job and the reader's view of it. The
+    // view is derived from the job, so the two change in one turn and the
+    // list is read once.
     effect(() => {
       const jobId = this.data.currentJobId();
-      untracked(() => this.trace.setJob(jobId));
+      const order = this.view.order();
+      const filter = this.view.filter();
+      untracked(() => void this.trace.show({ jobId, order, filter }));
     });
     // While this panel is on screen its trace follows a running job (AUTO)
     // and answers the picker's refresh.

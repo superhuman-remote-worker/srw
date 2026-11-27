@@ -53,7 +53,7 @@ describe('AuditTraceService', () => {
       .mockReturnValueOnce(of(page([step(9), step(8)], 9, true)))
       .mockReturnValueOnce(of(page([step(7), step(6)], 11, true)));
     await svc.setJob('job-1');
-    await svc.toggleOrder();
+    await svc.setOrder('desc');
     expect(api.getAuditPage).toHaveBeenLastCalledWith(
       'job-1',
       {order: 'desc', afterId: 0, limit: 100},
@@ -84,6 +84,42 @@ describe('AuditTraceService', () => {
     );
     expect(svc.rows().map((r) => r._id)).toEqual(['1', '4']);
     expect(svc.total()).toBe(2);
+  });
+
+  it('show() applies the job, the order and the filter in one read', async () => {
+    // The panel takes all three from the selection and the reader's view,
+    // which change together when another job is selected.
+    api.getAuditPage.mockReturnValue(of(page([step(9), step(8)], 9, true)));
+    await svc.show({jobId: 'job-1', order: 'desc', filter: 'tools'});
+    expect(api.getAuditPage).toHaveBeenCalledExactlyOnceWith(
+      'job-1',
+      {order: 'desc', afterId: 0, limit: 100},
+      'tools',
+    );
+    expect(svc.order()).toBe('desc');
+    expect(svc.filter()).toBe('tools');
+    expect(svc.rows().map((r) => r.step_number)).toEqual([9, 8]);
+  });
+
+  it('show() reads nothing when nothing changed', async () => {
+    // Two Agent Activity panels share this trace; both ask for the same.
+    api.getAuditPage.mockReturnValue(of(page([step(1)], 1)));
+    await svc.show({jobId: 'job-1', order: 'asc', filter: 'all'});
+    await svc.show({jobId: 'job-1', order: 'asc', filter: 'all'});
+    expect(api.getAuditPage).toHaveBeenCalledTimes(1);
+  });
+
+  it('show() without a job keeps the order for the next one and reads nothing', async () => {
+    await svc.show({jobId: null, order: 'desc', filter: 'errors'});
+    expect(api.getAuditPage).not.toHaveBeenCalled();
+    expect(svc.order()).toBe('desc');
+    api.getAuditPage.mockReturnValue(of(page([step(3)], 3, true)));
+    await svc.setJob('job-1');
+    expect(api.getAuditPage).toHaveBeenCalledExactlyOnceWith(
+      'job-1',
+      {order: 'desc', afterId: 0, limit: 100},
+      'errors',
+    );
   });
 
   it('the tail reads a step that waits for its result again, and then its detail', async () => {

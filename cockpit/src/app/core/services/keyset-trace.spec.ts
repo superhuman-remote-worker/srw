@@ -108,6 +108,18 @@ describe('KeysetTrace paging', () => {
     expect(new Set(ids(t)).size).toBe(ids(t).length);
   });
 
+  it('a reload can change the order with it: one read, not two', async () => {
+    // Another job is selected whose remembered view is newest first.
+    const job = new FakeJob();
+    job.write(1, 2, 3, 4, 5);
+    const list = trace(job);
+    await list.reload('desc');
+    expect(job.queries).toEqual([{order: 'desc', afterId: 0, limit: 3}]);
+    expect(list.order()).toBe('desc');
+    expect(list.rows().map((r) => r.id)).toEqual([5, 4, 3]);
+    expect(list.liveEdge()).toBe('top');
+  });
+
   it('a failed page keeps the rows and the chance to try again', async () => {
     const job = new FakeJob();
     job.write(1, 2, 3, 4, 5);

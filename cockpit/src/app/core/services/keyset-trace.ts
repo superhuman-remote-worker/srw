@@ -180,12 +180,17 @@ export class KeysetTrace<T> {
     this.reset();
   }
 
-  /** Read the first page again from scratch (job, filter or order changed). */
-  async reload(): Promise<void> {
+  /**
+   * Read the first page again from scratch (job, filter or order changed),
+   * in `order` when one is given: a job and an order that change together
+   * are one read.
+   */
+  async reload(order?: TraceOrder): Promise<void> {
     const token = ++this.epoch;
     this.active = true;
     this.supersede();
     this.reset();
+    if (order && order !== this._order()) this._order.set(order);
     this.loading.set(true);
     try {
       const page = await this.read({

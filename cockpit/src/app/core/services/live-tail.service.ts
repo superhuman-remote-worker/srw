@@ -53,7 +53,8 @@ const WRITING_STATUSES: ReadonlySet<string> = new Set([
  *
  * **The job list stays current.** While a view that shows the list is on
  * screen ({@link watchJobList}, the workbench's picker) and AUTO is on, the
- * list is read again every {@link JOB_LIST_INTERVAL_MS}. That is where the
+ * list is read again every {@link JOB_LIST_INTERVAL_MS}, and with it the
+ * selected job's own row when the list does not hold it. That is where the
  * selected job's status comes from, so the tail stops at most that long after
  * the job does.
  *
@@ -78,12 +79,14 @@ export class LiveTailService {
   private readonly jobListWatchers = signal(0);
   private jobListTimer: ReturnType<typeof setInterval> | null = null;
 
-  /** The selected job is in a status in which it writes rows. */
+  /**
+   * The selected job is in a status in which it writes rows. Its row comes
+   * from the job list, or from its own read when the list does not hold it
+   * (`JobContextService.activeJob`), so a job opened by link is followed too.
+   */
   readonly jobIsRunning = computed(() => {
-    const jobId = this.data.currentJobId();
-    if (!jobId) return false;
-    const job = this.jobContext.jobs().find((j) => j.id === jobId);
-    return !!job && WRITING_STATUSES.has(job.status);
+    const job = this.jobContext.activeJob();
+    return !!job && job.id === this.data.currentJobId() && WRITING_STATUSES.has(job.status);
   });
 
   /** The open panels are following the selected job right now. */
