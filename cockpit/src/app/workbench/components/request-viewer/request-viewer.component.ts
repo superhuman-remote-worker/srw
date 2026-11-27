@@ -271,7 +271,7 @@ import { AppIdComponent } from '../../../ui/id';
         padding: 8px 12px;
         background: color-mix(in srgb, var(--danger) 15%, transparent);
         border-bottom: 1px solid var(--danger);
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
         font-size: 12px;
       }
 
@@ -282,7 +282,7 @@ import { AppIdComponent } from '../../../ui/id';
         left: 0;
         right: 0;
         bottom: 0;
-        background: rgba(17, 17, 27, 0.8);
+        background: color-mix(in srgb, var(--panel-bg) 80%, transparent);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -310,7 +310,6 @@ import { AppIdComponent } from '../../../ui/id';
       .empty-hint {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        opacity: 0.6;
         margin-top: 8px;
       }
 
@@ -341,7 +340,7 @@ import { AppIdComponent } from '../../../ui/id';
       }
 
       .meta-label {
-        color: var(--text-muted);
+        color: var(--text-secondary);
         min-width: 60px;
         flex-shrink: 0;
       }
@@ -355,7 +354,7 @@ import { AppIdComponent } from '../../../ui/id';
       }
 
       .estimated-badge {
-        color: var(--text-muted);
+        color: var(--text-secondary);
         font-size: 10px;
         margin-left: 4px;
       }
@@ -418,23 +417,31 @@ import { AppIdComponent } from '../../../ui/id';
         max-width: 95%;
       }
 
+      /* A bubble is the raised theme surface. Its role is the colour of the
+         left rule and of the role label, not a tinted fill: a 20% lapis or
+         violet fill turns grey on the light theme. */
+      .bubble-human,
+      .bubble-user,
+      .bubble-assistant,
+      .bubble-tool {
+        --role: var(--text-muted);
+        background: var(--surface-0);
+        border: 1px solid var(--border-hairline);
+        border-left: 3px solid var(--role);
+        color: var(--text-primary);
+      }
+
       .bubble-human,
       .bubble-user {
-        background: color-mix(in srgb, var(--success) 20%, transparent);
-        border: 1px solid color-mix(in srgb, var(--success) 30%, transparent);
-        color: var(--text-primary);
+        --role: var(--success);
       }
 
       .bubble-assistant {
-        background: color-mix(in srgb, var(--cat-6) 20%, transparent);
-        border: 1px solid color-mix(in srgb, var(--cat-6) 30%, transparent);
-        color: var(--text-primary);
+        --role: var(--cat-6);
       }
 
       .bubble-tool {
-        background: color-mix(in srgb, var(--cat-7) 20%, transparent);
-        border: 1px solid color-mix(in srgb, var(--cat-7) 30%, transparent);
-        color: var(--text-primary);
+        --role: var(--cat-7);
         font-family: 'JetBrains Mono', monospace;
         font-size: 12px;
       }
@@ -445,7 +452,16 @@ import { AppIdComponent } from '../../../ui/id';
         text-transform: uppercase;
         letter-spacing: 0.06em;
         margin-bottom: 4px;
-        opacity: 0.7;
+        color: var(--text-secondary);
+      }
+
+      /* The role colour as text, mixed toward the text colour so it passes
+         4.5:1 on the surface in both themes. */
+      .bubble-human .message-role,
+      .bubble-user .message-role,
+      .bubble-assistant .message-role,
+      .bubble-tool .message-role {
+        color: color-mix(in srgb, var(--role) 60%, var(--text-primary));
       }
 
       .message-content {
@@ -457,7 +473,7 @@ import { AppIdComponent } from '../../../ui/id';
       .tool-calls-section {
         margin-top: 10px;
         padding-top: 10px;
-        border-top: 1px solid rgba(255, 255, 255, 0.1);
+        border-top: 1px solid var(--border-color);
       }
 
       .tool-calls-header {
@@ -465,7 +481,7 @@ import { AppIdComponent } from '../../../ui/id';
         font-weight: 600;
         text-transform: uppercase;
         letter-spacing: 0.06em;
-        color: var(--cat-2);
+        color: var(--text-secondary);
         margin-bottom: 8px;
       }
 
@@ -484,18 +500,19 @@ import { AppIdComponent } from '../../../ui/id';
         border-radius: var(--radius-tag);
         font-family: 'JetBrains Mono', monospace;
         font-size: 11px;
-        color: var(--cat-2);
+        color: var(--text-primary);
         margin-bottom: 4px;
       }
 
       .tool-args {
         margin: 4px 0 0 0;
         padding: 8px;
-        background: rgba(0, 0, 0, 0.3);
+        background: var(--surface-sunken);
+        border: 1px solid var(--border-hairline);
         border-radius: var(--radius-tag);
         font-family: 'JetBrains Mono', monospace;
         font-size: 11px;
-        color: var(--success);
+        color: var(--text-primary);
         overflow-x: auto;
         white-space: pre-wrap;
         word-break: break-all;
@@ -509,12 +526,12 @@ import { AppIdComponent } from '../../../ui/id';
       }
 
       .tool-label {
-        color: var(--text-muted);
+        color: var(--text-secondary);
       }
 
       .tool-value {
         font-family: 'JetBrains Mono', monospace;
-        color: var(--cat-7);
+        color: var(--text-primary);
       }
 
       /* Tool Definitions Section */
@@ -534,7 +551,7 @@ import { AppIdComponent } from '../../../ui/id';
       }
 
       .section-header.clickable:hover {
-        background: rgba(255, 255, 255, 0.05);
+        background: var(--hover);
       }
 
       .tools-list {
@@ -557,7 +574,7 @@ import { AppIdComponent } from '../../../ui/id';
       }
 
       .tool-desc {
-        color: var(--text-muted);
+        color: var(--text-secondary);
         font-size: 11px;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -582,7 +599,7 @@ import { AppIdComponent } from '../../../ui/id';
       }
 
       .reasoning-header:hover {
-        background: rgba(255, 255, 255, 0.05);
+        background: var(--hover);
       }
 
       .reasoning-content {

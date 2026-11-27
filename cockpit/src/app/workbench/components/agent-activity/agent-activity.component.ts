@@ -386,7 +386,7 @@ import { AppIdComponent } from '../../../ui/id';
         left: 0;
         right: 0;
         bottom: 0;
-        background: rgba(17, 17, 27, 0.8);
+        background: color-mix(in srgb, var(--panel-bg) 80%, transparent);
         display: flex;
         flex-direction: column;
         align-items: center;
@@ -403,7 +403,7 @@ import { AppIdComponent } from '../../../ui/id';
         justify-content: center;
         gap: 12px;
         padding: 40px;
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
         flex: 1;
       }
 
@@ -412,7 +412,7 @@ import { AppIdComponent } from '../../../ui/id';
         border: 1px solid var(--danger);
         border-radius: var(--radius-control);
         background: transparent;
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
         cursor: pointer;
       }
 
@@ -440,7 +440,6 @@ import { AppIdComponent } from '../../../ui/id';
       .empty-hint {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        opacity: 0.6;
         margin-top: 8px;
       }
 
@@ -501,7 +500,9 @@ import { AppIdComponent } from '../../../ui/id';
         border-radius: var(--radius-tag);
         font-size: 11px;
         font-weight: 600;
-        color: var(--timeline-bg);
+        /* The label on a solid ramp fill: white on Travertine's dark fills,
+           dark on Senate's light ones (the ramp shares --info's lightness). */
+        color: var(--on-info);
         text-transform: uppercase;
       }
 
@@ -530,11 +531,11 @@ import { AppIdComponent } from '../../../ui/id';
         text-align: center;
       }
 
-      /* Entry Details */
+      /* Entry Details: a theme surface; the boxes inside it are wells. */
       .entry-details {
         padding: 8px 10px 12px 52px;
         border-top: 1px solid var(--border-color);
-        background: rgba(0, 0, 0, 0.15);
+        background: var(--surface-0);
       }
 
       .detail-section {
@@ -549,7 +550,7 @@ import { AppIdComponent } from '../../../ui/id';
       }
 
       .detail-label {
-        color: var(--text-muted);
+        color: var(--text-secondary);
         min-width: 70px;
         flex-shrink: 0;
       }
@@ -569,7 +570,7 @@ import { AppIdComponent } from '../../../ui/id';
 
       .detail-value.failure,
       .detail-value.error {
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
       }
 
       .detail-value.response-preview,
@@ -580,7 +581,8 @@ import { AppIdComponent } from '../../../ui/id';
         overflow-y: auto;
         display: block;
         padding: 6px 8px;
-        background: rgba(0, 0, 0, 0.2);
+        background: var(--surface-sunken);
+        border: 1px solid var(--border-hairline);
         border-radius: var(--radius-tag);
         font-size: 11px;
         line-height: 1.4;
@@ -589,11 +591,12 @@ import { AppIdComponent } from '../../../ui/id';
       .detail-json {
         margin: 0;
         padding: 6px 8px;
-        background: rgba(0, 0, 0, 0.2);
+        background: var(--surface-sunken);
+        border: 1px solid var(--border-hairline);
         border-radius: var(--radius-tag);
         font-family: 'JetBrains Mono', monospace;
         font-size: 11px;
-        color: var(--success);
+        color: var(--text-primary);
         overflow-x: auto;
         max-height: 150px;
         white-space: pre-wrap;
@@ -610,7 +613,7 @@ import { AppIdComponent } from '../../../ui/id';
         padding: 2px 8px;
         border-radius: var(--radius-tag);
         background: var(--accent-color);
-        color: var(--on-accent, var(--timeline-bg));
+        color: var(--on-info);
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
       }
@@ -648,7 +651,7 @@ import { AppIdComponent } from '../../../ui/id';
 
       .pending-indicator {
         font-size: 10px;
-        color: var(--warning);
+        color: color-mix(in srgb, var(--warning) 60%, var(--text-primary));
         font-style: italic;
         animation: pulse 1.5s ease-in-out infinite;
       }
@@ -659,7 +662,7 @@ import { AppIdComponent } from '../../../ui/id';
       }
 
       .detail-value.pending {
-        color: var(--warning);
+        color: color-mix(in srgb, var(--warning) 60%, var(--text-primary));
         font-style: italic;
       }
     `,

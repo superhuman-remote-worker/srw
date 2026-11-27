@@ -363,7 +363,7 @@ interface Body {
         left: 0;
         right: 0;
         bottom: 0;
-        background: rgba(17, 17, 27, 0.8);
+        background: color-mix(in srgb, var(--panel-bg) 80%, transparent);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -378,7 +378,7 @@ interface Body {
         justify-content: center;
         gap: 12px;
         padding: 40px;
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
         flex: 1;
       }
 
@@ -402,7 +402,6 @@ interface Body {
       .empty-hint {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        opacity: 0.6;
         margin-top: 8px;
       }
 
@@ -461,14 +460,17 @@ interface Body {
         overflow: hidden;
       }
 
+      /* Every bubble is the raised theme surface; its role is the colour of
+         the left rule and of the label. A semantic tint as the fill turns
+         grey on the light theme (lapis over cream). */
       .input-message {
-        background: var(--info-tint);
+        background: var(--surface-0);
         border-left: 3px solid var(--info);
         margin-right: 40px;
       }
 
       .response-message {
-        background: var(--success-tint);
+        background: var(--surface-0);
         border-left: 3px solid var(--success);
         margin-left: 40px;
       }
@@ -479,7 +481,7 @@ interface Body {
         justify-content: space-between;
         gap: 8px;
         padding: 6px 10px;
-        background: rgba(0, 0, 0, 0.15);
+        border-bottom: 1px solid var(--border-hairline);
         font-size: 11px;
       }
 
@@ -490,16 +492,18 @@ interface Body {
         white-space: nowrap;
       }
 
+      /* Role colours as text are mixed toward the text colour: on their own
+         tint the plain semantic colour falls below 4.5:1. */
       .message-type.human {
-        color: var(--info);
+        color: color-mix(in srgb, var(--info) 60%, var(--text-primary));
       }
 
       .message-type.tool {
-        color: var(--accent-color);
+        color: color-mix(in srgb, var(--accent-color) 60%, var(--text-primary));
       }
 
       .message-type.assistant {
-        color: var(--success);
+        color: color-mix(in srgb, var(--success) 60%, var(--text-primary));
       }
 
       .message-content {
@@ -523,8 +527,8 @@ interface Body {
         width: 100%;
         padding: 4px 10px;
         border: none;
-        background: rgba(0, 0, 0, 0.12);
-        color: var(--text-muted, var(--text-muted));
+        background: var(--hover);
+        color: var(--text-secondary);
         font-size: 10px;
         font-family: 'JetBrains Mono', monospace;
         text-align: left;
@@ -532,7 +536,7 @@ interface Body {
       }
 
       .expand-btn:hover {
-        background: rgba(0, 0, 0, 0.25);
+        background: var(--active);
         color: var(--text-primary, var(--text-primary));
       }
 
@@ -543,7 +547,6 @@ interface Body {
         border-left: 3px solid var(--text-muted, var(--text-muted));
         border-radius: var(--radius-surface);
         overflow: hidden;
-        opacity: 0.85;
       }
 
       .context-header {
@@ -553,14 +556,13 @@ interface Body {
         padding: 5px 10px;
         font-size: 10px;
         font-weight: 600;
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
         cursor: pointer;
         user-select: none;
-        background: rgba(0, 0, 0, 0.1);
       }
 
       .context-header:hover {
-        background: rgba(0, 0, 0, 0.2);
+        background: var(--hover);
       }
 
       .context-icon {
@@ -595,7 +597,7 @@ interface Body {
       }
 
       .context-item + .context-item {
-        border-top: 1px solid rgba(255, 255, 255, 0.05);
+        border-top: 1px solid var(--border-hairline);
       }
 
       .context-item-header {
@@ -604,7 +606,7 @@ interface Body {
         gap: 8px;
         padding: 6px 10px 0;
         font-size: 10px;
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
       }
 
       .context-item-kind {
@@ -614,7 +616,6 @@ interface Body {
 
       .context-item-meta {
         font-family: 'JetBrains Mono', monospace;
-        opacity: 0.7;
       }
 
       .context-item-content {
@@ -623,7 +624,7 @@ interface Body {
         font-size: 11px;
         line-height: 1.5;
         font-family: inherit;
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
         white-space: pre-wrap;
         word-break: break-word;
         max-height: 200px;
@@ -637,17 +638,16 @@ interface Body {
 
       /* Tool Calls Section */
       .tool-calls-section {
-        border-top: 1px solid rgba(255, 255, 255, 0.05);
+        border-top: 1px solid var(--border-hairline);
       }
 
       .tool-call-item {
-        background: color-mix(in srgb, var(--accent-color) 20%, transparent);
         border-left: 3px solid var(--accent-color);
         margin: 0;
       }
 
       .tool-call-item + .tool-call-item {
-        border-top: 1px solid rgba(255, 255, 255, 0.05);
+        border-top: 1px solid var(--border-hairline);
       }
 
       .tool-call-header {
@@ -656,14 +656,13 @@ interface Body {
         gap: 8px;
         padding: 8px 10px;
         font-size: 11px;
-        color: var(--accent-color);
+        color: var(--text-primary);
         cursor: pointer;
         user-select: none;
-        background: rgba(0, 0, 0, 0.1);
       }
 
       .tool-call-header:hover {
-        background: rgba(0, 0, 0, 0.2);
+        background: var(--hover);
       }
 
       .tool-icon {
@@ -678,7 +677,7 @@ interface Body {
       }
 
       .tool-args-preview {
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
         font-family: 'JetBrains Mono', monospace;
         font-size: 10px;
         overflow: hidden;
@@ -689,8 +688,8 @@ interface Body {
       }
 
       .tool-call-args {
-        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-        background: rgba(0, 0, 0, 0.12);
+        border-top: 1px solid var(--border-hairline);
+        background: var(--surface-sunken);
       }
 
       .tool-args-content {
@@ -699,7 +698,7 @@ interface Body {
         font-size: 11px;
         line-height: 1.5;
         font-family: 'JetBrains Mono', monospace;
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
         white-space: pre-wrap;
         word-break: break-word;
         max-height: 200px;
@@ -720,7 +719,8 @@ interface Body {
         word-break: break-word;
         max-height: 300px;
         overflow-y: auto;
-        background: rgba(0, 0, 0, 0.05);
+        border-top: 1px solid var(--border-hairline);
+        background: var(--surface-sunken);
       }
 
       .tool-call-result.expanded {
@@ -728,7 +728,7 @@ interface Body {
       }
 
       .no-result {
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
         font-style: italic;
         display: inline-flex;
         align-items: center;
@@ -746,7 +746,7 @@ interface Body {
       /* Reasoning */
       .reasoning-section {
         margin: 8px 40px 8px 0;
-        background: var(--warning-tint);
+        background: var(--surface-0);
         border-left: 3px solid var(--warning);
         border-radius: var(--radius-surface);
         overflow: hidden;
@@ -759,14 +759,13 @@ interface Body {
         padding: 8px 10px;
         font-size: 11px;
         font-weight: 600;
-        color: var(--warning);
+        color: color-mix(in srgb, var(--warning) 60%, var(--text-primary));
         cursor: pointer;
         user-select: none;
-        background: rgba(0, 0, 0, 0.1);
       }
 
       .reasoning-header:hover {
-        background: rgba(0, 0, 0, 0.2);
+        background: var(--hover);
       }
 
       .reasoning-icon {

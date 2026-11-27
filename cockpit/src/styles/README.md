@@ -127,7 +127,7 @@ A new theme must also appear under every accent in `$accents` (each accent lists
 
 The current token set:
 
-**Surfaces**: `--app-bg`, `--panel-bg`, `--panel-header-bg`, `--timeline-bg`, `--surface-0`, `--surface-1`, `--surface-2`
+**Surfaces**: `--app-bg`, `--panel-bg`, `--panel-header-bg`, `--timeline-bg`, `--surface-0`, `--surface-1`, `--surface-2`, `--surface-sunken` (derived: the panel colour as a well inside a raised surface — code, JSON, quoted output; give it a `--border-hairline` edge)
 
 **Borders**: `--border-color` (controls), `--border-hairline` (derived: 55% border over panel — cards, dividers, panel edges)
 
@@ -283,6 +283,8 @@ The theme service spec covers preference resolution, legacy migration, system-mo
 `var(--*)`, `0`, `50%`, and shorthand asymmetric values like `0 var(--radius-control) var(--radius-control) 0` are all allowed. Raw `Npx` values are blocked. If you genuinely need a one-off px value — don't; consume `--radius-control` or declare a component-local override (`--btn-radius: var(--radius-control)` then override that). The rule is the safety net that protects the token consistency built over Phases 1-4.
 
 **Scope:** the lint script only runs on `*.scss` files, not on Angular inline `styles:` arrays in `.ts` files. Inline styles ship through Angular's SCSS preprocessor but stylelint has no Angular-aware processor to extract them. Inline-TS radii are not lint-enforced; a periodic grep (`grep -rnE "border-radius: *[0-9]+px" src/`) is the manual backstop.
+
+**Workbench colours:** the workbench panels and Chat History keep their styles inline, so stylelint never sees them. `src/app/workbench/theme-tokens.spec.ts` (part of `npm test`) reads them as text and fails when a `background`, `color`, `border*` or `outline*` declaration under `src/app/workbench/` or `src/app/views/chat-history/` is a raw colour (`rgba(...)`, hex, `white`, `black`) instead of a token. Those panels were written for a dark-only UI; their translucent-black boxes turned into grey slabs on Travertine. Use `--surface-0` for a box, `--surface-sunken` with a `--border-hairline` edge for code and quoted output, `--hover` / `--active` for hover fills, `color-mix(in srgb, var(--panel-bg) 80%, transparent)` for a loading overlay, and `color-mix(in srgb, var(--<role>) 60%, var(--text-primary))` when a semantic colour is used as text (the plain colour does not reach 4.5:1 on every surface in both themes). The only exception listed in the spec is the graph's Okabe-Ito change palette, which is the same in both themes on purpose.
 
 A few standard-scss rules are disabled — see `.stylelintrc.json` comments-in-spirit:
 - `value-keyword-case` (would lowercase `BlinkMacSystemFont` and break font convention)

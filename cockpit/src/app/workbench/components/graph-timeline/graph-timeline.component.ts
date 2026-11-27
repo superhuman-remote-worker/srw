@@ -352,7 +352,7 @@ let cytoscape: any;
 
     .query-text {
       font-family: 'JetBrains Mono', monospace;
-      color: var(--success);
+      color: var(--text-primary);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -417,7 +417,7 @@ let cytoscape: any;
       left: 0;
       right: 0;
       bottom: 0;
-      background: rgba(17, 17, 27, 0.9);
+      background: color-mix(in srgb, var(--panel-bg) 90%, transparent);
       display: flex;
       flex-direction: column;
       align-items: center;
@@ -435,7 +435,7 @@ let cytoscape: any;
       justify-content: center;
       gap: 12px;
       padding: 40px;
-      color: var(--danger);
+      color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
       flex: 1;
     }
 
@@ -463,7 +463,6 @@ let cytoscape: any;
     .empty-hint {
       font-size: 11px;
       font-family: 'JetBrains Mono', monospace;
-      opacity: 0.6;
     }
   `],
 })

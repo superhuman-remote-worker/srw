@@ -106,7 +106,7 @@ import { ComponentMetadata, ComponentType } from '../../layout.model';
       }
 
       .title-button:hover {
-        background: rgba(255, 255, 255, 0.08);
+        background: var(--active);
       }
 
       .panel-title {
@@ -134,7 +134,7 @@ import { ComponentMetadata, ComponentType } from '../../layout.model';
         background: var(--surface-0);
         border: 1px solid var(--border-color);
         border-radius: var(--radius-surface);
-        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+        box-shadow: var(--shadow-md);
         z-index: 100;
         padding: 4px 0;
         margin-top: 2px;
@@ -154,7 +154,7 @@ import { ComponentMetadata, ComponentType } from '../../layout.model';
       }
 
       .dropdown-item:hover {
-        background: rgba(255, 255, 255, 0.08);
+        background: var(--active);
       }
 
       .dropdown-item.active {
@@ -189,7 +189,7 @@ import { ComponentMetadata, ComponentType } from '../../layout.model';
       }
 
       .action-btn:hover {
-        background: rgba(255, 255, 255, 0.1);
+        background: var(--active);
         color: var(--text-primary);
       }
 

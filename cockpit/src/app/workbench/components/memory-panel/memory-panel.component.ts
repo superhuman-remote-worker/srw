@@ -138,7 +138,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         @if (activeTab() === 'browser') {
           <div class="filter-bar">
             <button
-              class="filter-btn"
+              class="filter-btn filter-all"
               [class.active]="activeType() === null"
               (click)="setTypeFilter(null)"
             >
@@ -356,7 +356,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         left: 0;
         right: 0;
         bottom: 0;
-        background: rgba(17, 17, 27, 0.8);
+        background: color-mix(in srgb, var(--panel-bg) 80%, transparent);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -370,7 +370,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         justify-content: center;
         gap: 12px;
         padding: 40px;
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
         flex: 1;
       }
 
@@ -379,7 +379,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         border: 1px solid var(--danger);
         border-radius: var(--radius-control);
         background: transparent;
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
         cursor: pointer;
       }
 
@@ -406,7 +406,6 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
       .empty-hint {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        opacity: 0.6;
         margin-top: 8px;
       }
 
@@ -489,9 +488,17 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         color: var(--text-primary);
       }
 
+      /* An active type filter is filled with its ramp colour (inline), so its
+         label is the on-fill colour. "All" has no type: it takes the accent. */
       .filter-btn.active {
-        color: var(--timeline-bg);
+        color: var(--on-info);
         border-color: transparent;
+      }
+
+      .filter-btn.filter-all.active {
+        background: var(--accent-color);
+        border-color: var(--accent-color);
+        color: var(--on-accent);
       }
 
       .inline-select {
@@ -600,7 +607,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
       .memory-details {
         padding: 8px 10px 12px 52px;
         border-top: 1px solid var(--border-color);
-        background: rgba(17, 17, 27, 0.3);
+        background: var(--surface-0);
       }
 
       .detail-section {
@@ -612,7 +619,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         font-weight: 600;
         text-transform: uppercase;
         letter-spacing: 0.06em;
-        color: var(--text-muted);
+        color: var(--text-secondary);
         margin-bottom: 4px;
       }
 
@@ -622,7 +629,8 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         white-space: pre-wrap;
         word-break: break-word;
         font-family: 'JetBrains Mono', monospace;
-        background: var(--panel-bg);
+        background: var(--surface-sunken);
+        border: 1px solid var(--border-hairline);
         padding: 8px;
         border-radius: var(--radius-tag);
         max-height: 200px;
@@ -639,7 +647,8 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
       .keyword-chip {
         padding: 2px 8px;
         border-radius: var(--radius-pill);
-        background: var(--surface-0);
+        background: var(--surface-sunken);
+        border: 1px solid var(--border-hairline);
         color: var(--text-secondary);
         font-size: 10px;
         font-family: 'JetBrains Mono', monospace;
@@ -655,7 +664,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
       .detail-item {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        color: var(--text-muted);
+        color: var(--text-secondary);
       }
 
       /* Pagination */

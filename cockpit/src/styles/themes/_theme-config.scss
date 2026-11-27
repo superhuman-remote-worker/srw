@@ -43,6 +43,7 @@ $travertine-theme: (
   // Derived (2026-09-10 refresh) — mixes of existing tokens, never new hex.
   'border-hairline': 'color-mix(in srgb, var(--border-color) 55%, var(--panel-bg))', // cards, dividers, panel edges
   'ring':            'color-mix(in srgb, var(--accent-color) 28%, transparent)',    // focus halo
+  'surface-sunken':  'var(--panel-bg)', // a well inside a raised surface: code, JSON and quoted output; pair with a --border-hairline edge
 
   // Text
   'text-primary':   #2a1d12,
@@ -117,6 +118,7 @@ $senate-theme: (
   // Derived (2026-09-10 refresh) — mixes of existing tokens, never new hex.
   'border-hairline': 'color-mix(in srgb, var(--border-color) 55%, var(--panel-bg))', // cards, dividers, panel edges
   'ring':            'color-mix(in srgb, var(--accent-color) 28%, transparent)',    // focus halo
+  'surface-sunken':  'var(--panel-bg)', // a well inside a raised surface: code, JSON and quoted output; pair with a --border-hairline edge
 
   // Text — body lifted to F4 for ~13:1 contrast, muted lifted to ~5.5:1
   'text-primary':   #f4f2ee,

@@ -185,11 +185,12 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         font-size: 10px;
         padding: 2px 6px;
         border-radius: var(--radius-pill);
-        background: rgba(0, 0, 0, 0.2);
+        background: var(--active);
       }
 
       .table-tab.active .row-count {
-        background: rgba(0, 0, 0, 0.3);
+        background: transparent;
+        box-shadow: inset 0 0 0 1px color-mix(in srgb, currentcolor 45%, transparent);
       }
 
       .refresh-btn {
@@ -221,7 +222,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         left: 0;
         right: 0;
         bottom: 0;
-        background: rgba(17, 17, 27, 0.8);
+        background: color-mix(in srgb, var(--panel-bg) 80%, transparent);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -236,7 +237,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         justify-content: center;
         gap: 12px;
         padding: 40px;
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
         flex: 1;
       }
 
@@ -245,7 +246,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
         border: 1px solid var(--danger);
         border-radius: var(--radius-control);
         background: transparent;
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
         cursor: pointer;
       }
 
@@ -273,7 +274,6 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
       .empty-hint {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        opacity: 0.6;
         margin-top: 8px;
       }
 
