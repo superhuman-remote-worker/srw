@@ -3095,6 +3095,7 @@ class ContainerProvisioner:
         prepared = await self._prepare_workspace_reserved(owner, **kwargs)
         if not isinstance(prepared, _PreparedWorkspaceCreation):
             return prepared
+        observation_started = asyncio.get_running_loop().time()
         try:
             pod_ip = await self._observe_prepared_workspace(prepared)
         except SessionWorkspaceObservationYielded:
@@ -3103,7 +3104,11 @@ class ContainerProvisioner:
             return await self._complete_prepared_workspace(
                 prepared, readiness_error=exc
             )
-        return await self._complete_prepared_workspace(prepared, pod_ip=pod_ip)
+        return await self._complete_prepared_workspace(
+            prepared,
+            pod_ip=pod_ip,
+            observed_for=asyncio.get_running_loop().time() - observation_started,
+        )
 
     async def _create_job_workspace_reserved(
         self,
@@ -3123,6 +3128,7 @@ class ContainerProvisioner:
             return prepared
         pod_ip = None
         readiness_error = None
+        observation_started = asyncio.get_running_loop().time()
         try:
             pod_ip = await self._observe_prepared_workspace(
                 prepared, fail_on_exited_container=fail_on_exited_container
@@ -3131,6 +3137,7 @@ class ContainerProvisioner:
             return False
         except Exception as exc:
             readiness_error = exc
+        observed_for = asyncio.get_running_loop().time() - observation_started
         async with self._workspace_mutation_guard(
             owner, scope="workspace_container"
         ) as owned:
@@ -3139,7 +3146,10 @@ class ContainerProvisioner:
             ):
                 return False
             return await self._complete_prepared_workspace(
-                prepared, pod_ip=pod_ip, readiness_error=readiness_error
+                prepared,
+                pod_ip=pod_ip,
+                readiness_error=readiness_error,
+                observed_for=observed_for,
             )
 
     async def continue_job_workspace_creation(
@@ -3307,9 +3317,11 @@ class ContainerProvisioner:
                 namespace=self._namespace,
                 pull_image=pull_image,
             )
+        observation_started = asyncio.get_running_loop().time()
         pod_ip = await self._observe_prepared_workspace(
             prepared, observation_check=observation_check
         )
+        observed_for = asyncio.get_running_loop().time() - observation_started
         async with self._workspace_mutation_guard(
             owner, scope="workspace_container", wait=False
         ) as owned:
@@ -3317,7 +3329,9 @@ class ContainerProvisioner:
                 prepared, observed_pod_ip=pod_ip
             ):
                 return False
-            return await self._complete_prepared_workspace(prepared, pod_ip=pod_ip)
+            return await self._complete_prepared_workspace(
+                prepared, pod_ip=pod_ip, observed_for=observed_for
+            )
 
     async def _prepare_workspace_reserved(
         self,
@@ -4042,6 +4056,10 @@ class ContainerProvisioner:
             )
             return False
 
+    def _prepared_ready_timeout(self, prepared: _PreparedWorkspaceCreation) -> int:
+        """How long a prepared creation's readiness wait may take."""
+        return self._reattach_ready_timeout if prepared.pvc_reattach else 120
+
     async def _observe_prepared_workspace(
         self,
         prepared: _PreparedWorkspaceCreation,
@@ -4082,7 +4100,7 @@ class ContainerProvisioner:
         # Wait for pod IP. A reattach gets the longer window so a transient
         # node reboot recovers without discarding data; a fresh create keeps
         # the standard 120s.
-        ready_timeout = self._reattach_ready_timeout if pvc_reattach else 120
+        ready_timeout = self._prepared_ready_timeout(prepared)
         return await self._wait_for_ready(
             pod_name,
             timeout=ready_timeout,
@@ -4121,7 +4139,15 @@ class ContainerProvisioner:
         *,
         pod_ip: str | None = None,
         readiness_error: Exception | None = None,
+        observed_for: float | None = None,
     ) -> bool:
+        """Publish what the readiness observation found.
+
+        ``observed_for`` is how long that observation took, in seconds. With
+        startup tracking it is one look at the Pod right after its create, so
+        "not Ready" there is the normal answer and the start is followed in
+        the background; only a wait that used its whole budget is late.
+        """
         owner = prepared.owner
         _creation_reservation = prepared._creation_reservation
         strict_stateless = prepared.strict_stateless
@@ -4439,12 +4465,28 @@ class ContainerProvisioner:
                 )
                 return False
             else:
-                logger.warning(
-                    "Workspace container created but not ready within timeout: %s (%s %s)",
-                    pod_name,
-                    owner.kind,
-                    owner.id,
-                )
+                if (
+                    observed_for is not None
+                    and observed_for < self._prepared_ready_timeout(prepared)
+                ):
+                    # One look at a Pod that was just created: its start is
+                    # followed in the background, and a start that is late is
+                    # reported by the tracked startup stage.
+                    logger.info(
+                        "Workspace container created, not Ready yet; its start "
+                        "is followed in the background: %s (%s %s)",
+                        pod_name,
+                        owner.kind,
+                        owner.id,
+                    )
+                else:
+                    logger.warning(
+                        "Workspace container created but not ready within "
+                        "timeout: %s (%s %s)",
+                        pod_name,
+                        owner.kind,
+                        owner.id,
+                    )
                 if not strict_stateless:
                     if not await self._workspace_creation_reservation_is_current(
                         owner,
