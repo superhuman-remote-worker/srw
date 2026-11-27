@@ -2601,6 +2601,73 @@ __SRW_WORKSPACE_UID_ZERO_PY__
                     except (AttributeError, OSError):
                         pass
 
+    def extract_tar(
+        self, write_archive: Callable[[Any], None], *, timeout: int = 300
+    ) -> None:
+        """Unpack one tar stream into the workspace root over one SSH channel.
+
+        ``write_archive(sink)`` writes the archive to ``sink``, a writable
+        binary file. SFTP spends several round trips a file; this carries
+        every file of the archive on one channel, which is what a workspace
+        upgrade's copy of many small files needs. The archive names regular
+        files only, by paths relative to the workspace root. Modes pass
+        through the remote umask and ownership is the SSH user's, as for a
+        file written over SFTP.
+
+        Raises ``RuntimeError`` when the remote ``tar`` is missing or fails
+        (the caller can then write file by file), ``RemoteCommandTimeoutError``
+        on a stalled channel and ``WorkspaceUnavailableError`` when the
+        transport is gone.
+        """
+        self._ensure_connected()
+        command = (
+            f"tar -x -f - -C {shlex.quote(self._remote_root)} "
+            "--no-same-owner --no-same-permissions"
+        )
+        returncode: Optional[int] = None
+        stdout = None
+        with self._channel_slots:
+            ssh = self._ssh
+            if ssh is None or self._retired:
+                raise WorkspaceUnavailableError(
+                    "Remote workspace transport retired before archive transfer"
+                )
+            try:
+                stdin, stdout, _stderr = ssh.exec_command(command, timeout=timeout)
+                channel = stdout.channel
+                try:
+                    write_archive(stdin)
+                    stdin.flush()
+                    channel.shutdown_write()
+                except socket.timeout as exc:
+                    raise RemoteCommandTimeoutError(
+                        f"Workspace archive transfer timed out on {self._host}"
+                    ) from exc
+                except (paramiko.SSHException, EOFError, OSError) as exc:
+                    # A tar that exited early (not installed, cannot write)
+                    # closes the channel under the writer: that is the
+                    # command failing, not the workspace going away.
+                    if not channel.exit_status_ready():
+                        raise
+                    logger.debug("Remote tar closed its input early: %s", exc)
+                _output, returncode = self._drain_exec_channel(
+                    channel, command, timeout
+                )
+            except RemoteCommandTimeoutError:
+                raise
+            except (paramiko.SSHException, socket.error, EOFError, OSError) as exc:
+                raise WorkspaceUnavailableError(
+                    f"Workspace archive transfer failed on {self._host}: {exc}"
+                ) from exc
+            finally:
+                if stdout is not None:
+                    try:
+                        stdout.channel.close()
+                    except (AttributeError, OSError):
+                        pass
+        if returncode != 0:
+            raise RuntimeError(f"remote tar exited with status {returncode}")
+
     def append_file(self, path: str, content: str) -> None:
         self._ensure_connected()
         remote_path = self._resolve(path)

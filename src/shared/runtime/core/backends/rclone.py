@@ -35,8 +35,9 @@ import re
 import selectors
 import shutil
 import subprocess
+import tempfile
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence
 
 from shared.runtime.core.backends.object_store import (
     ObjectInfo,
@@ -51,6 +52,9 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TRANSFER_TIMEOUT = 300  # get/put — may move large objects
 _DEFAULT_META_TIMEOUT = 60  # head/list/delete/copy — metadata ops
 _MAX_STAT_OUTPUT_BYTES = 64 * 1024
+# Parallel transfers of one batch download (rclone's default is 4; the batch
+# is small files, where the round trip, not the bandwidth, is the cost).
+_DOWNLOAD_TRANSFERS = 16
 
 # rclone signals "the thing isn't there" with various wordings across backends;
 # we only need to tell a missing object apart from a real transport error.
@@ -652,6 +656,52 @@ class RcloneObjectStore(ObjectStore):
                 f"rclone purge failed for {prefix}: {self._stderr(proc)}"
             )
         return count
+
+    def download_files(self, prefix: str, names: Sequence[str], dest_dir: str) -> None:
+        """Every ``prefix + name`` to ``dest_dir/name`` in ONE ``rclone copy``.
+
+        Reading a file through :meth:`head` and :meth:`get` is three process
+        spawns; here the whole batch is one, with rclone's own parallel
+        transfers. The names go in a ``--files-from-raw`` list beside the
+        destination (never in argv, and read without comment or whitespace
+        handling). A file rclone could not fetch is simply not there
+        afterwards, and a failed run keeps what it did transfer: the caller
+        checks what arrived.
+        """
+        if not names:
+            return
+        fd, listing = tempfile.mkstemp(
+            prefix="srw-files-", dir=os.path.dirname(os.path.abspath(dest_dir))
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("\n".join(names) + "\n")
+            proc = self._run(
+                [
+                    "copy",
+                    self._remote_path(prefix.rstrip("/")),
+                    dest_dir,
+                    "--files-from-raw",
+                    listing,
+                    "--transfers",
+                    str(_DOWNLOAD_TRANSFERS),
+                    "--checkers",
+                    str(_DOWNLOAD_TRANSFERS),
+                ],
+                timeout=self._transfer_timeout,
+            )
+        finally:
+            try:
+                os.unlink(listing)
+            except OSError:
+                pass
+        if proc.returncode != 0:
+            logger.warning(
+                "rclone copy of %d file(s) from %s ended with status %d",
+                len(names),
+                prefix,
+                proc.returncode,
+            )
 
     # =========================================================================
     # Lifecycle

@@ -63,7 +63,7 @@ import fnmatch
 import logging
 import posixpath
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Sequence
 
 from shared.runtime.core.workspace_backend import WorkspaceBackend, search_excludes
 from shared.runtime.core.backends.object_store import (
@@ -1273,6 +1273,33 @@ class VirtualWorkspaceBackend(WorkspaceBackend):
     # =========================================================================
     # Lifecycle
     # =========================================================================
+
+    def file_sizes(self) -> dict[str, int]:
+        """The size of every workspace file by its root-relative path, from
+        the scoped index when it is open, else one store listing. The cloud
+        folders are not the workspace's files and are not included."""
+        return {
+            self._strip_prefix(key): size
+            for key, size in self._list_keys(self._prefix)
+            if posixpath.basename(key) != _DIR_MARKER
+        }
+
+    def export_files(self, paths: Sequence[str], dest_dir: str) -> None:
+        """Copy workspace files to ``dest_dir`` on local disk in one store
+        batch, each at its root-relative path (a workspace upgrade's copy).
+
+        One batch is one process spawn where reading the files one by one is
+        three a file. Workspace files only: a path under ``cloud/`` is
+        refused. A file the store could not fetch is left out; the caller
+        compares what arrived.
+        """
+        names: list[str] = []
+        for path in paths:
+            target, rest = self._route(path)
+            if target is not None or rest == "":
+                raise ValueError(f"Not a workspace file: {path}")
+            names.append(rest)
+        self._store.download_files(self._prefix, names, dest_dir)
 
     def with_max_read_bytes(self, max_read_bytes: int) -> "VirtualWorkspaceBackend":
         """A reader over the same store and prefix with another read ceiling.

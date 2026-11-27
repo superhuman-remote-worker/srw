@@ -33,11 +33,16 @@ Three more optional operations exist for remotes with real directories:
 empty folder (a no-op on a flat key space, where folders are emergent), and
 :meth:`ObjectStore.delete_tree` removes everything under a prefix (the default
 lists and deletes object by object; rclone purges server-side).
+
+:meth:`ObjectStore.download_files` copies many objects to local disk in one
+batch (a workspace upgrade's copy): the default reads them one by one, rclone
+transfers them all in one process.
 """
 
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Sequence
 
 
 @dataclass(frozen=True)
@@ -252,6 +257,28 @@ class ObjectStore(ABC):
                 deleted += 1
         self.rmdir(prefix)
         return deleted
+
+    def download_files(self, prefix: str, names: Sequence[str], dest_dir: str) -> None:
+        """Copy the objects ``prefix + name`` to ``dest_dir/name`` on local
+        disk, for every ``name``, as one batch.
+
+        ``names`` are relative paths with ``/`` separators, no ``.`` or ``..``
+        segment and no control character (the caller checks: a transport may
+        hand them over as a line-separated list). An object that is missing or
+        cannot be fetched is left out, never an error: the caller compares
+        what arrived with what it asked for. The default reads object by
+        object; a transport with a bulk transfer (``rclone copy``) overrides,
+        which is the point of the call.
+        """
+        for name in names:
+            try:
+                data = self.get(prefix + name)
+            except FileNotFoundError:
+                continue
+            path = os.path.join(dest_dir, *name.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as handle:
+                handle.write(data)
 
     # --- lifecycle (default no-op) ---
 
