@@ -348,6 +348,9 @@
     "image": {
       "zoomIn": "Zoom in",
       "zoomOut": "Zoom out",
+      "fit": "Fit to pane",
+      "fitValue": "Fit ({{percent}}%)",
+      "fitPending": "Fit",
       "missingAlt": "Image with no description provided"
     },
     "html": {

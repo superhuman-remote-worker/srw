@@ -11,8 +11,10 @@ import {
   INTERACTIVE_HTML_CSP,
   STATIC_HTML_CSP,
   buildCanvasFrameWrapper,
+  canvasImageFitScale,
   canvasSourceKey,
   declaredCanvasRenderer,
+  nextCanvasImageZoom,
   renderCanvasInteractiveHtml,
   renderCanvasMarkdown,
   renderCanvasStaticHtml,
@@ -121,6 +123,49 @@ describe('Dynamic Canvas rendering trust boundary', () => {
       .toBe(false);
     expect(shouldResetCanvasImageZoom('workspace_file:chart.png', 'workspace_file:other.png'))
       .toBe(true);
+  });
+
+  it('fits an image by the tighter side of the stage and never scales it up', () => {
+    const chart = {width: 2000, height: 1100};
+    // A narrow pane: the width decides.
+    expect(canvasImageFitScale(chart, {width: 500, height: 800})).toBe(0.25);
+    // A wide, short window (the pop-out tab): the height decides.
+    expect(canvasImageFitScale(chart, {width: 2500, height: 550})).toBe(0.5);
+    // Room to spare, and a small image, stay at the natural size.
+    expect(canvasImageFitScale(chart, {width: 2500, height: 1400})).toBe(1);
+    expect(canvasImageFitScale({width: 300, height: 200}, {width: 545, height: 750})).toBe(1);
+  });
+
+  it('has no fitted scale while the image or the stage is unmeasured', () => {
+    expect(canvasImageFitScale({width: 0, height: 0}, {width: 500, height: 500})).toBeNull();
+    expect(canvasImageFitScale({width: 2000, height: 1100}, {width: 0, height: 0})).toBeNull();
+    expect(canvasImageFitScale({width: 2000, height: 1100}, {width: 500, height: Number.NaN}))
+      .toBeNull();
+  });
+
+  it('steps the zoom to the next 25 % stop of the natural size, from any scale', () => {
+    expect(nextCanvasImageZoom(1, 1)).toBe(1.25);
+    expect(nextCanvasImageZoom(1, -1)).toBe(0.75);
+    // From a fitted scale the first press lands on a stop, so 100 % is reachable.
+    expect(nextCanvasImageZoom(0.43, 1)).toBe(0.5);
+    expect(nextCanvasImageZoom(0.43, -1)).toBe(0.25);
+    expect(nextCanvasImageZoom(0.14, 1)).toBe(0.25);
+  });
+
+  it('skips a stop that would leave the zoom readout unchanged', () => {
+    // 49.6 % reads "50 %" already; pressing zoom in must not answer "50 %".
+    expect(nextCanvasImageZoom(0.496, 1)).toBe(0.75);
+    expect(nextCanvasImageZoom(0.494, 1)).toBe(0.5);
+    expect(nextCanvasImageZoom(0.504, -1)).toBe(0.25);
+    expect(nextCanvasImageZoom(0.506, -1)).toBe(0.5);
+  });
+
+  it('has no zoom stop beyond 25 % and 400 %', () => {
+    expect(nextCanvasImageZoom(0.25, -1)).toBeNull();
+    expect(nextCanvasImageZoom(0.14, -1)).toBeNull();
+    expect(nextCanvasImageZoom(4, 1)).toBeNull();
+    expect(nextCanvasImageZoom(3.75, 1)).toBe(4);
+    expect(nextCanvasImageZoom(0, 1)).toBeNull();
   });
 
   it('keeps preserved edit chrome attached to the original source after replacement', () => {

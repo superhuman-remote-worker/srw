@@ -262,13 +262,14 @@ app-canvas-markdown-renderer {
   padding: clamp(18px, 4vw, 48px);
 }
 
+// The image renderer is not in this list: it lays itself out as a toolbar
+// above a stage, and a display set here would outrank its own host rule.
 app-canvas-html-renderer,
 app-canvas-interactive-html-renderer,
 app-canvas-live-app-renderer,
 app-canvas-office-renderer,
 app-canvas-browser-renderer,
-app-canvas-text-renderer,
-app-canvas-image-renderer {
+app-canvas-text-renderer {
   display: block;
   min-height: 100%;
 }

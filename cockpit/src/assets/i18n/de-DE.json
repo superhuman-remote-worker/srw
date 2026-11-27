@@ -348,6 +348,9 @@
     "image": {
       "zoomIn": "Vergrößern",
       "zoomOut": "Verkleinern",
+      "fit": "An Bereich anpassen",
+      "fitValue": "Angepasst ({{percent}}%)",
+      "fitPending": "Angepasst",
       "missingAlt": "Bild ohne bereitgestellte Beschreibung"
     },
     "html": {

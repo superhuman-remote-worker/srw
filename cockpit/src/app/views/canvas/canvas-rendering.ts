@@ -340,6 +340,50 @@ export function shouldResetCanvasImageZoom(
   return previousSourceKey !== null && previousSourceKey !== currentSourceKey;
 }
 
+/** Fitted to the pane, or a fraction of the image's natural size (1 is actual size). */
+export type CanvasImageZoom = 'fit' | number;
+
+export interface CanvasImageSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+export const CANVAS_IMAGE_ZOOM_STEP = 0.25;
+export const CANVAS_IMAGE_ZOOM_MIN = 0.25;
+export const CANVAS_IMAGE_ZOOM_MAX = 4;
+
+/**
+ * The scale at which an image fits a stage: the tighter of width and height
+ * decides, and it never exceeds 1, so a small image keeps its natural size.
+ * Null while either size is unknown (image not loaded, pane hidden).
+ */
+export function canvasImageFitScale(
+  natural: CanvasImageSize,
+  stage: CanvasImageSize,
+): number | null {
+  if (!(natural.width > 0) || !(natural.height > 0)) return null;
+  if (!(stage.width > 0) || !(stage.height > 0)) return null;
+  return Math.min(1, stage.width / natural.width, stage.height / natural.height);
+}
+
+/**
+ * The next zoom stop above or below a scale, null when there is none. Stops are
+ * multiples of the step, so stepping from a fitted scale such as 0.43 lands on
+ * 0.5 or 0.25 and 100 % stays reachable. A stop that shows the same whole
+ * percent as the scale counts as already reached: every press changes the
+ * readout.
+ */
+export function nextCanvasImageZoom(scale: number, direction: 1 | -1): number | null {
+  if (!Number.isFinite(scale) || scale <= 0) return null;
+  const sameReadout = 0.005 / CANVAS_IMAGE_ZOOM_STEP;
+  const steps = scale / CANVAS_IMAGE_ZOOM_STEP;
+  const stop = direction > 0
+    ? Math.floor(steps + sameReadout) + 1
+    : Math.ceil(steps - sameReadout) - 1;
+  const zoom = stop * CANVAS_IMAGE_ZOOM_STEP;
+  return zoom < CANVAS_IMAGE_ZOOM_MIN || zoom > CANVAS_IMAGE_ZOOM_MAX ? null : zoom;
+}
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
