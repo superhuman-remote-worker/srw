@@ -808,6 +808,47 @@ async def test_audit_kinds_filter_combines_and_keeps_total_and_cursor(seeded):
         await s.disconnect()
 
 
+async def test_a_stored_memory_does_not_replace_the_row_id(seeded):
+    """Job 7998eae8: ``memory_store`` writes the stored memory's id as ``id``
+    in its payload, and the payload is merged over the row. The row's id is
+    what the id cursor is asked with: the workbench sent ``after_id=NaN`` after
+    such a row and its list stopped at the first page."""
+    now = datetime.now(timezone.utc)
+    job = str(uuid4())
+    memory = str(uuid4())
+    w = SyncAuditWriter(seeded["dsn"])
+    w.insert_audit_pre(_pre_row(job, "llm", now))
+    stored = w.insert_audit_pre(
+        {
+            **_pre_row(job, "memory_store", now),
+            "payload": {"id": memory, "type": "factual", "tokens": 66},
+        }
+    )
+    w.insert_audit_pre(_pre_row(job, "tool", now))
+    w.close()
+
+    s = await _store(seeded["dsn"])
+    try:
+        for lean in (False, True):
+            page = await s.get_job_audit(job, after_id=0, limit=2, lean=lean)
+            row = page["entries"][1]
+            assert row["id"] == stored and isinstance(row["id"], int)
+            assert row["memory_id"] == memory
+            assert row["type"] == "factual" and row["tokens"] == 66
+            # The page after that row is asked for by its id.
+            rest = await s.get_job_audit(job, after_id=row["id"], limit=2, lean=lean)
+            assert [e["step_number"] for e in rest["entries"]] == [3]
+
+        step = await s.get_audit_step(job, stored)
+        assert step["id"] == stored and step["memory_id"] == memory
+        offset_paged = await s.get_job_audit(job)
+        assert [e["id"] for e in offset_paged["entries"]] == sorted(
+            e["id"] for e in offset_paged["entries"]
+        )
+    finally:
+        await s.disconnect()
+
+
 async def test_chat_keyset_pages_and_turn_numbers(seeded):
     now = datetime.now(timezone.utc)
     job = str(uuid4())

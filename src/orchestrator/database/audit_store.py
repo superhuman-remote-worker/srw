@@ -257,6 +257,12 @@ def _audit_row_to_doc(r: asyncpg.Record) -> Dict[str, Any]:
     including the documented ``phase_complete`` quirk where ``payload.phase``
     (an object) shadows the ``phase`` column.
     ``event_phase`` / ``pre_id`` / the hard ``request_id`` are never on the wire.
+
+    One key the payload may not replace: ``id``. It is the row's id, an
+    integer, which the id cursor (``after_id`` / ``before_id``) and
+    ``get_audit_step`` are asked with. A ``memory_store`` step writes the
+    stored memory's id under that name; such a row keeps its own id and
+    carries the memory's as ``memory_id``.
     """
     doc: Dict[str, Any] = {
         "id": r["id"],
@@ -279,6 +285,9 @@ def _audit_row_to_doc(r: asyncpg.Record) -> Dict[str, Any]:
     payload = r["payload"]
     if isinstance(payload, dict):
         doc.update(payload)
+        if "id" in payload:
+            doc["id"] = r["id"]
+            doc.setdefault("memory_id", payload["id"])
     # Keep payload-shadow precedence, then redact the final metadata projection.
     if "metadata" in doc:
         doc["metadata"] = audit_metadata_payload(doc["metadata"])
