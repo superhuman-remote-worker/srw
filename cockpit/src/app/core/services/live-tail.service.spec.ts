@@ -38,8 +38,14 @@ describe('LiveTailService', () => {
   };
   let live: LiveTailService;
 
-  /** Let the service's effects see the signals that were just set. */
-  const settle = () => TestBed.tick();
+  /**
+   * Let the service's effects see the signals that were just set, and let
+   * the catch-up read it defers to the end of the turn run.
+   */
+  const settle = () => {
+    TestBed.tick();
+    vi.advanceTimersByTime(0);
+  };
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -77,6 +83,19 @@ describe('LiveTailService', () => {
     vi.advanceTimersByTime(TAIL_INTERVAL_MS * 3);
     expect(activity.tails).toBe(4);
     expect(chat.tails).toBe(4);
+  });
+
+  it('the catch-up read waits until the panels took the newly selected job', () => {
+    // Asked in the same turn, a panel would still read for the job it
+    // showed before: its own effect has not handed it the new one yet.
+    const activity = new FakeSource();
+    live.attach(activity);
+    jobs.jobs.set([job('a', 'processing')]);
+    data.currentJobId.set('a');
+    TestBed.tick();
+    expect(activity.tails).toBe(0);
+    vi.advanceTimersByTime(0);
+    expect(activity.tails).toBe(1);
   });
 
   it('never polls a job that is already finished when it is selected', () => {

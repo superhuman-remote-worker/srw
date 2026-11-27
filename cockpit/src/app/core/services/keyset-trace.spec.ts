@@ -1,5 +1,13 @@
 import {describe, expect, it} from 'vitest';
-import {KeysetPage, KeysetQuery, KeysetTrace, OPEN_LOOKBACK} from './keyset-trace';
+import {NEVER, Subject, defer, of, throwError} from 'rxjs';
+import {
+  FAR_OPEN_PER_TAIL,
+  KeysetPage,
+  KeysetQuery,
+  KeysetTrace,
+  OPEN_LOOKBACK,
+  readPage,
+} from './keyset-trace';
 
 interface Row {
   id: number;
@@ -18,13 +26,16 @@ class FakeJob {
   failing = false;
   /** When set, reads wait here until released. */
   gate: Promise<void> | null = null;
+  /** The cancel signal each read was given. */
+  signals: AbortSignal[] = [];
 
   write(...ids: number[]): void {
     for (const id of ids) this.rows.push({id});
   }
 
-  fetch = async (query: KeysetQuery): Promise<KeysetPage<Row>> => {
+  fetch = async (query: KeysetQuery, signal: AbortSignal): Promise<KeysetPage<Row>> => {
     this.queries.push(query);
+    this.signals.push(signal);
     if (this.gate) await this.gate;
     if (this.failing) return {entries: [], total: 0, hasMore: false, error: 'down'};
     let inside = this.rows.filter(
@@ -266,14 +277,55 @@ describe('KeysetTrace live tail', () => {
     expect(job.queries.at(-1)).toEqual({order: 'asc', afterId: 4, limit: 10});
   });
 
-  it('does not chase an open row that fell far behind', async () => {
+  it('reads an open row that fell far behind on its own, not everything after it', async () => {
+    // A delegated task: its tool row stays open while the child writes
+    // hundreds of rows under the same job.
     const job = new FakeJob();
     job.rows = [{id: 1, open: true}];
     for (let id = 2; id <= OPEN_LOOKBACK + 5; id++) job.rows.push({id});
+    const newest = OPEN_LOOKBACK + 5;
     const t = trace(job, 200);
     await t.reload();
+
+    const reads = job.queries.length;
     await t.tail();
-    expect(job.queries.at(-1)?.afterId).toBe(OPEN_LOOKBACK + 5);
+    expect(job.queries.slice(reads)).toEqual([
+      {order: 'asc', afterId: newest, limit: 200}, // the rows written since
+      {order: 'asc', afterId: 0, beforeId: 2, limit: 1}, // row 1 alone
+    ]);
+    expect(t.rows()[0]).toEqual({id: 1, open: true});
+
+    job.rows[0] = {id: 1, open: false, text: 'the child reported'};
+    await t.tail();
+    expect(t.rows()[0]).toEqual({id: 1, open: false, text: 'the child reported'});
+    expect(t.rows().length).toBe(newest);
+
+    const after = job.queries.length;
+    await t.tail(); // nothing is open any more: one read
+    expect(job.queries.length).toBe(after + 1);
+  });
+
+  it('takes far open rows in turns when there are many', async () => {
+    // Steps whose process died stay open for good; they must not keep the
+    // tail from ever looking at the others.
+    const job = new FakeJob();
+    const stuck = FAR_OPEN_PER_TAIL + 3;
+    for (let id = 1; id <= stuck; id++) job.rows.push({id, open: true});
+    for (let id = stuck + 1; id <= stuck + OPEN_LOOKBACK; id++) job.rows.push({id});
+    const t = trace(job, 200);
+    await t.reload();
+
+    const looked = new Set<number>();
+    for (let call = 0; call < 3; call++) {
+      const reads = job.queries.length;
+      await t.tail();
+      const single = job.queries.slice(reads).filter((q) => q.limit === 1);
+      expect(single.length).toBe(FAR_OPEN_PER_TAIL);
+      for (const q of single) looked.add(q.beforeId! - 1);
+    }
+    expect([...looked].sort((a, b) => a - b)).toEqual(
+      Array.from({length: stuck}, (_, i) => i + 1),
+    );
   });
 
   it('keeps one request in flight when the server is slow', async () => {
@@ -322,7 +374,7 @@ describe('KeysetTrace live tail', () => {
     let fail = false;
     const t = new KeysetTrace<Row>({
       pageSize: 3,
-      fetch: (q) => (fail ? Promise.reject(new Error('timeout')) : job.fetch(q)),
+      fetch: (q, signal) => (fail ? Promise.reject(new Error('timeout')) : job.fetch(q, signal)),
       idOf: (r) => r.id,
     });
     await t.reload();
@@ -332,6 +384,48 @@ describe('KeysetTrace live tail', () => {
     job.write(2);
     await t.tail();
     expect(ids(t)).toEqual([1, 2]);
+  });
+
+  it('a page and the tail never read at the same time', async () => {
+    const job = new FakeJob();
+    job.write(1, 2, 3, 4, 5, 6, 7);
+    const t = trace(job);
+    await t.reload(); // 1..3, more to load: the tail only reads the count
+    let release!: () => void;
+    job.gate = new Promise<void>((r) => (release = r));
+    const reads = job.queries.length;
+    const tail = t.tail();
+    const more = t.loadMore(); // the reader scrolls on while the tail is out
+    expect(t.loadingMore()).toBe(true);
+    await t.tail(); // a tick during the page load does nothing
+    expect(job.queries.length).toBe(reads + 1);
+    job.gate = null;
+    release();
+    await tail;
+    await more;
+    expect(job.queries.slice(reads)).toEqual([
+      {order: 'asc', afterId: 3, limit: 1},
+      {order: 'asc', afterId: 3, limit: 3},
+    ]);
+    expect(ids(t)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(t.loadingMore()).toBe(false);
+  });
+
+  it('a reload cancels the reads that are under way', async () => {
+    const job = new FakeJob();
+    job.write(1, 2);
+    const t = trace(job);
+    await t.reload();
+    job.gate = new Promise<void>(() => undefined); // never answers
+    void t.tail();
+    const tailSignal = job.signals.at(-1)!;
+    expect(tailSignal.aborted).toBe(false);
+    job.gate = null;
+    await t.reload(); // the reader picked another job, filter or order
+    expect(tailSignal.aborted).toBe(true);
+    expect(job.signals.at(-1)!.aborted).toBe(false);
+    t.clear();
+    expect(job.signals.at(-1)!.aborted).toBe(true);
   });
 
   it('the answer for a job the reader left is dropped', async () => {
@@ -400,5 +494,43 @@ describe('KeysetTrace refresh', () => {
     await t.reload();
     t.replaceRow(2, {id: 2, text: 'full'});
     expect(t.rows()).toEqual([{id: 1}, {id: 2, text: 'full'}]);
+  });
+});
+
+describe('readPage', () => {
+  const page: KeysetPage<Row> = {entries: [{id: 1}], total: 1, hasMore: false};
+
+  it('answers with the first value of the read', async () => {
+    await expect(readPage(of(page), new AbortController().signal)).resolves.toBe(page);
+  });
+
+  it('cancels the request when the list is superseded, and answers a page the list ignores', async () => {
+    const request = new Subject<KeysetPage<Row>>();
+    const reads = new AbortController();
+    const answer = readPage(request, reads.signal);
+    expect(request.observed).toBe(true);
+    reads.abort();
+    expect(request.observed).toBe(false); // unsubscribed: HttpClient aborts the XHR
+    await expect(answer).resolves.toMatchObject({entries: [], error: 'superseded'});
+  });
+
+  it('does not start a request for a list that is already gone', async () => {
+    const reads = new AbortController();
+    reads.abort();
+    let subscribed = false;
+    const request = defer(() => {
+      subscribed = true;
+      return NEVER;
+    });
+    await expect(readPage<Row>(request, reads.signal)).resolves.toMatchObject({
+      error: 'superseded',
+    });
+    expect(subscribed).toBe(false);
+  });
+
+  it('rejects when the read fails', async () => {
+    await expect(
+      readPage(throwError(() => new Error('boom')), new AbortController().signal),
+    ).rejects.toThrow('boom');
   });
 });

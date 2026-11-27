@@ -1,12 +1,9 @@
 import { Injectable, inject, signal } from '@angular/core';
-import { firstValueFrom, timeout } from 'rxjs';
+import { firstValueFrom } from 'rxjs';
 import { ApiService } from './api.service';
 import { ChatEntry } from '../models/chat.model';
-import { KeysetTrace, LiveEndProbe, TraceOrder } from './keyset-trace';
+import { KeysetTrace, LiveEndProbe, TraceOrder, readPage } from './keyset-trace';
 import type { LiveTailSource } from './live-tail.service';
-
-/** A read that has not answered after this long is given up, so the next one can run. */
-const READ_TIMEOUT_MS = 30_000;
 
 /**
  * Paged, lazy chat-history data source for the workbench Chat panel.
@@ -42,12 +39,10 @@ export class ChatTraceService implements LiveTailSource {
   private readonly list = new KeysetTrace<ChatEntry>({
     pageSize: this.PAGE_SIZE,
     idOf: (entry) => Number(entry._id),
-    fetch: (query) => {
+    fetch: (query, signal) => {
       const jobId = this._jobId();
       if (!jobId) return Promise.resolve({ entries: [], total: 0, hasMore: false });
-      return firstValueFrom(
-        this.api.getChatPage(jobId, query).pipe(timeout({ first: READ_TIMEOUT_MS })),
-      );
+      return readPage(this.api.getChatPage(jobId, query), signal);
     },
   });
 

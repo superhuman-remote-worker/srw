@@ -70,6 +70,7 @@ export class LiveTailService {
   private readonly sourceCount = signal(0);
 
   private timer: ReturnType<typeof setInterval> | null = null;
+  private catchUp: ReturnType<typeof setTimeout> | null = null;
   /** The job the running timer follows. */
   private followedJobId: string | null = null;
 
@@ -202,14 +203,21 @@ export class LiveTailService {
 
   private start(jobId: string): void {
     this.followedJobId = jobId;
-    // Catch up at once: AUTO may have been off, or the tab asleep.
-    void this.tailAll();
+    // Catch up at once: AUTO may have been off, or the tab asleep. "At once"
+    // is after this turn, when the panels have taken the job that was just
+    // selected; asked now, a panel would read for the job it showed before.
+    this.catchUp = setTimeout(() => {
+      this.catchUp = null;
+      void this.tailAll();
+    }, 0);
     this.timer = setInterval(() => void this.tailAll(), TAIL_INTERVAL_MS);
   }
 
   private stop(): void {
     if (this.timer) clearInterval(this.timer);
+    if (this.catchUp) clearTimeout(this.catchUp);
     this.timer = null;
+    this.catchUp = null;
     this.followedJobId = null;
   }
 }

@@ -1,12 +1,9 @@
 import { Injectable, inject, signal } from '@angular/core';
-import { firstValueFrom, timeout } from 'rxjs';
+import { firstValueFrom } from 'rxjs';
 import { ApiService } from './api.service';
 import { AuditEntry, AuditFilterCategory } from '../models/audit.model';
-import { KeysetTrace, LiveEndProbe, TraceOrder } from './keyset-trace';
+import { KeysetTrace, LiveEndProbe, TraceOrder, readPage } from './keyset-trace';
 import type { LiveTailSource } from './live-tail.service';
-
-/** A read that has not answered after this long is given up, so the next one can run. */
-const READ_TIMEOUT_MS = 30_000;
 
 /**
  * True while a step waits for its result: a tool or model call is written
@@ -48,14 +45,10 @@ export class AuditTraceService implements LiveTailSource {
     pageSize: this.PAGE_SIZE,
     idOf: (entry) => Number(entry._id),
     isOpen: isOpenAuditEntry,
-    fetch: (query) => {
+    fetch: (query, signal) => {
       const jobId = this._jobId();
       if (!jobId) return Promise.resolve({ entries: [], total: 0, hasMore: false });
-      return firstValueFrom(
-        this.api
-          .getAuditPage(jobId, query, this._filter())
-          .pipe(timeout({ first: READ_TIMEOUT_MS })),
-      );
+      return readPage(this.api.getAuditPage(jobId, query, this._filter()), signal);
     },
     onChanged: (rows) => this.refreshDetails(rows),
   });
