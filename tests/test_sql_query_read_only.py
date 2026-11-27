@@ -6,6 +6,8 @@ to end that transaction and write through it, because a parameterless query
 went over the simple protocol, which runs every statement it is given.
 """
 
+import threading
+import time
 from types import SimpleNamespace
 
 import psycopg
@@ -104,3 +106,52 @@ class TestSqlQueryStillReads:
         out = sql_query.invoke({"query": "SELECT generate_series(1, 150) AS g"})
 
         assert out.endswith("... showing 100 of 150 rows")
+
+
+class _SlowRollback:
+    """The connection, with a pause before each rollback: the moment in which
+    a parallel call's statement used to land in this call's transaction."""
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def rollback(self):
+        time.sleep(0.3)
+        self._conn.rollback()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+class TestOneCallAtATimeOnTheConnection:
+    def test_a_write_beside_a_query_is_its_own_transaction(self, pg_url, table):
+        """The tools of one batch run in parallel threads on one connection.
+        The write used to run inside the query's read-only transaction and be
+        refused."""
+        conn = psycopg.connect(pg_url, autocommit=False)
+        slow = _SlowRollback(conn)
+        tools = {
+            t.name: t
+            for t in create_postgresql_tools(
+                SimpleNamespace(connection_for=lambda _: slow)
+            )
+        }
+        results = {}
+
+        def query():
+            results["query"] = tools["sql_query"].invoke({"query": "SELECT 1 AS x"})
+
+        thread = threading.Thread(target=query)
+        thread.start()
+        time.sleep(0.1)
+        try:
+            out = tools["sql_execute"].invoke(
+                {"statement": "INSERT INTO t VALUES (99)"}
+            )
+        finally:
+            thread.join()
+            conn.close()
+
+        assert results["query"] == 'Columns: x\n\nRow 1: {"x": 1}'
+        assert out == "Statement executed successfully. Rows affected: 1"
+        assert _ids(pg_url) == [*_ROWS, 99]

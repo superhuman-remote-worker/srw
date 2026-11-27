@@ -9,9 +9,12 @@ These tools are injected automatically when a PostgreSQL connector is
 attached to a job. See knowledge-base/knowledge/datasources.md.
 """
 
+import functools
 import json
 import logging
-from typing import Any, List
+import threading
+import weakref
+from typing import Any, Callable, List
 
 from langchain_core.tools import tool
 
@@ -26,6 +29,31 @@ logger = logging.getLogger(__name__)
 
 # Tool metadata for registry
 # Phase availability: domain tools are tactical-only
+
+_CONNECTION_LOCKS: "weakref.WeakKeyDictionary[Any, threading.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+_CONNECTION_LOCKS_GUARD = threading.Lock()
+_SHARED_LOCK = threading.Lock()
+
+
+def _connection_lock(conn: Any) -> threading.Lock:
+    """The lock that makes one tool call's statements a unit on ``conn``.
+
+    The tools of one batch run in parallel threads, and children share their
+    parent's connection. Without it one call's statements land in another
+    call's transaction: a write is refused because that transaction is
+    read-only, or is undone by the other call's rollback.
+    """
+    with _CONNECTION_LOCKS_GUARD:
+        try:
+            lock = _CONNECTION_LOCKS.get(conn)
+            if lock is None:
+                lock = _CONNECTION_LOCKS[conn] = threading.Lock()
+        except TypeError:
+            # A connection object that cannot be weakly referenced.
+            lock = _SHARED_LOCK
+        return lock
 
 
 def create_postgresql_tools(context: ToolContext) -> List[Any]:
@@ -44,7 +72,16 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
     if not conn:
         raise ValueError("PostgreSQL connector not available in context")
 
+    def one_at_a_time(run: Callable[..., str]) -> Callable[..., str]:
+        @functools.wraps(run)
+        def wrapper(*args: Any, **kwargs: Any) -> str:
+            with _connection_lock(conn):
+                return run(*args, **kwargs)
+
+        return wrapper
+
     @tool
+    @one_at_a_time
     def sql_query(query: str) -> str:
         """Execute a read-only SQL query against the PostgreSQL connector.
 
@@ -108,6 +145,7 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
             return f"Error executing query: {str(e)}"
 
     @tool
+    @one_at_a_time
     def sql_schema(table_name: str = "") -> str:
         """Inspect the PostgreSQL datasource schema.
 
@@ -245,6 +283,7 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
             return f"Error inspecting schema: {str(e)}"
 
     @tool
+    @one_at_a_time
     def sql_execute(statement: str) -> str:
         """Execute a write SQL statement against the PostgreSQL datasource.
 
