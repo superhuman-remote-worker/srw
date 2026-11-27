@@ -1,8 +1,11 @@
-import { Component, inject, computed, effect, signal, untracked } from '@angular/core';
+import { Component, DestroyRef, inject, computed, effect, signal, untracked } from '@angular/core';
 import { TranslocoPipe, TranslocoService } from '@jsverse/transloco';
 import { DataService } from '../../core/services/data.service';
 import { ChatTraceService } from '../../core/services/chat-trace.service';
+import { LiveTailService } from '../../core/services/live-tail.service';
 import { RequestService } from '../../workbench/services/request.service';
+import { LiveEndDirective } from '../../workbench/components/live-end/live-end.directive';
+import { NewRowsPillComponent } from '../../workbench/components/new-rows-pill/new-rows-pill.component';
 import { ChatEntry, ChatInput, ChatToolCall } from '../../core/models/chat.model';
 import { AppButtonComponent } from '../../ui/button';
 import { AppIconButtonComponent } from '../../ui/icon-button';
@@ -58,6 +61,11 @@ interface Body {
  * truncated message, tool result, or context block hydrates the owning turn
  * via `/chat/entry/{id}` and swaps it into the list in place.
  *
+ * While the job runs and AUTO is on, the list follows it: the panel hands its
+ * trace to LiveTailService, `appLiveEnd` keeps a reader who is at the live end
+ * there, and a reader who scrolled away keeps their place and gets the
+ * "N new" pill.
+ *
  * The transient injection frame (todos, memory, knowledge, instruction files —
  * re-injected on every request for prompt-cache reasons) is collapsed into a
  * single context strip per turn instead of rendering as conversation, for both
@@ -73,6 +81,8 @@ interface Body {
     AppBadgeComponent,
     AppSpinnerComponent,
     AppIdComponent,
+    LiveEndDirective,
+    NewRowsPillComponent,
   ],
   template: `
     <div class="chat-container">
@@ -86,6 +96,7 @@ interface Body {
             size="sm"
             [ariaLabel]="'chatHistory.refresh' | transloco"
             [tooltip]="'chatHistory.refresh' | transloco"
+            [loading]="chat.refreshing()"
             (clicked)="chat.refresh()"
           >
             ↻
@@ -130,12 +141,12 @@ interface Body {
 
       <!-- Chat Messages -->
       @if (turns().length > 0) {
-        <div class="chat-list" (scroll)="onScroll($event)">
+        <div class="chat-list" [appLiveEnd]="chat" #live="liveEnd" (scroll)="onScroll($event)">
           @for (t of turns(); track t.entry._id; let idx = $index) {
             <div class="chat-turn">
               <!-- Turn Header -->
               <div class="turn-header">
-                <span class="turn-number">#{{ idx + 1 }}</span>
+                <span class="turn-number">#{{ t.entry.turn_number ?? idx + 1 }}</span>
                 <app-badge [tone]="phaseTone(t.entry.phase)" size="xs" [uppercase]="true">
                   {{ t.entry.phase || ('chatHistory.phaseUnknown' | transloco) }}
                 </app-badge>
@@ -264,6 +275,11 @@ interface Body {
                           <div class="tool-call-result" [class.expanded]="isExpanded('res:' + tc.id)">
                             @if (toolResultIndex().get(tc.id); as res) {
                               {{ bodyText(res.input, 'res:' + tc.id) }}
+                            } @else if (toolResultState(t.entry._id) === 'pending') {
+                              <span class="no-result">
+                                <app-spinner size="sm" tone="accent" />
+                                {{ 'chatHistory.resultPending' | transloco }}
+                              </span>
                             } @else if (toolResultState(t.entry._id) === 'unloaded') {
                               @if (chat.loadingMore()) {
                                 <span class="no-result">
@@ -273,7 +289,7 @@ interface Body {
                               } @else {
                                 <span class="no-result">
                                   {{ 'chatHistory.resultInLaterTurn' | transloco }}
-                                  <button class="expand-btn" (click)="chat.loadMore()">
+                                  <button class="expand-btn" (click)="loadNewerTurns()">
                                     {{ 'chatHistory.resultLoadNext' | transloco }}
                                   </button>
                                 </span>
@@ -298,6 +314,15 @@ interface Body {
             </div>
           }
         </div>
+
+        <!-- Turns that arrived while the reader was away from the live end -->
+        @if (chat.newCount() > 0) {
+          <app-new-rows-pill
+            [edge]="chat.liveEdge()"
+            [label]="'chatHistory.newTurns' | transloco: {n: chat.newCount()}"
+            (clicked)="live.jump()"
+          />
+        }
       }
 
       <!-- Position indicator + load more -->
@@ -354,6 +379,12 @@ interface Body {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
         color: var(--text-muted, var(--text-muted));
+      }
+
+      /* The pill sits just under the header or just above the position bar. */
+      app-new-rows-pill {
+        --new-rows-pill-top: 52px;
+        --new-rows-pill-bottom: 56px;
       }
 
       /* Loading Overlay */
@@ -809,6 +840,7 @@ export class ChatHistoryComponent {
   readonly chat = inject(ChatTraceService);
   private readonly requestService = inject(RequestService);
   private readonly transloco = inject(TranslocoService);
+  private readonly liveTail = inject(LiveTailService);
 
   /** Expanded body keys (entry-scoped, see key helpers in the template). */
   private readonly expanded = signal<Set<string>>(new Set());
@@ -827,17 +859,24 @@ export class ChatHistoryComponent {
   readonly toolResultIndex = computed(() => buildToolResultIndex(this.chat.rows()));
 
   /**
-   * Entry id of the last loaded turn — the only turn whose unresolved tool
-   * calls may still be waiting on data. See {@link toolResultState}.
+   * Entry id of the newest loaded turn — the only turn whose unresolved tool
+   * calls may still be waiting on data. See {@link toolResultState}. It is
+   * the last row oldest-first and the first row newest-first.
    */
-  private readonly lastLoadedEntryId = computed(() => {
+  private readonly newestLoadedEntryId = computed(() => {
     const rows = this.chat.rows();
-    return rows.length > 0 ? rows[rows.length - 1]._id : null;
+    if (rows.length === 0) return null;
+    return this.chat.order() === 'asc' ? rows[rows.length - 1]._id : rows[0]._id;
   });
 
-  // Entry count display
+  /** Turns newer than the newest loaded one exist and were not fetched. */
+  private readonly newerTurnsUnloaded = computed(() =>
+    this.chat.order() === 'asc' ? this.chat.hasMore() : this.chat.newCount() > 0,
+  );
+
+  // The job's turn count; it rises while the job runs.
   readonly entryCount = computed(() => {
-    return this.transloco.translate('chatHistory.turnsCount', {n: this.turns().length});
+    return this.transloco.translate('chatHistory.turnsCount', {n: this.chat.total()});
   });
 
   constructor() {
@@ -848,6 +887,9 @@ export class ChatHistoryComponent {
       const jobId = this.data.currentJobId();
       untracked(() => this.chat.setJob(jobId));
     });
+    // While this panel is on screen its trace follows a running job (AUTO)
+    // and answers the picker's refresh.
+    inject(DestroyRef).onDestroy(this.liveTail.attach(this.chat));
   }
 
   /**
@@ -858,8 +900,10 @@ export class ChatHistoryComponent {
    * unresolved call means one of two very different things, and only one of
    * them is a loading state:
    *
-   * - `unloaded` — this is the last loaded turn and the job has more, so the
+   * - `unloaded` — this is the newest loaded turn and the job has more, so the
    *   result lives in a turn we simply haven't fetched. Resolvable.
+   * - `pending` — this is the job's newest turn and the job still runs: the
+   *   tool is at work, and its result comes with the next turn.
    * - `missing` — the following turn IS loaded (or there is no following turn),
    *   so the result was never recorded. Nothing to wait for. Jobs that ran
    *   before the archiver delta fix lost every tool result this way; see
@@ -870,7 +914,18 @@ export class ChatHistoryComponent {
    * "arrives in a later turn".
    */
   toolResultState(entryId: string): ToolResultState {
-    return resolveToolResultState(entryId, this.lastLoadedEntryId(), this.chat.hasMore());
+    return resolveToolResultState(
+      entryId,
+      this.newestLoadedEntryId(),
+      this.newerTurnsUnloaded(),
+      this.liveTail.jobIsRunning(),
+    );
+  }
+
+  /** Fetch the turn after the newest loaded one (it holds a tool result). */
+  loadNewerTurns(): void {
+    if (this.chat.order() === 'asc') void this.chat.loadMore();
+    else this.chat.showNew();
   }
 
   /** Near the bottom → fetch the next page (infinite scroll). */
@@ -1089,22 +1144,26 @@ export function splitTurn(entry: ChatEntry): TurnVM {
  * peeking at entry idx+1) survives empty-delta turns and page boundaries.
  */
 /** Why a tool call has no result — see {@link resolveToolResultState}. */
-export type ToolResultState = 'unloaded' | 'missing';
+export type ToolResultState = 'unloaded' | 'pending' | 'missing';
 
 /**
  * Classify an unresolved tool call: waiting on data, or never recorded.
  *
- * Only the last loaded turn can still be waiting, because results are stored
+ * Only the newest loaded turn can still be waiting, because results are stored
  * as the *following* turn's inputs. If the following turn is already loaded
- * (i.e. this isn't the last row) or the job has no further turns, the result
- * was never written and no amount of paging will produce it.
+ * (i.e. this isn't the newest row) or the job has no further turns, the result
+ * was never written and no amount of paging will produce it. While the job
+ * still runs, its newest turn's result has simply not been written yet.
  */
 export function resolveToolResultState(
   entryId: string,
-  lastLoadedEntryId: string | null,
+  newestLoadedEntryId: string | null,
   hasMore: boolean,
+  jobIsRunning = false,
 ): ToolResultState {
-  return entryId === lastLoadedEntryId && hasMore ? 'unloaded' : 'missing';
+  if (entryId !== newestLoadedEntryId) return 'missing';
+  if (hasMore) return 'unloaded';
+  return jobIsRunning ? 'pending' : 'missing';
 }
 
 export function buildToolResultIndex(

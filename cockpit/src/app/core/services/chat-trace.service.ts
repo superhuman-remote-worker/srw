@@ -1,16 +1,20 @@
-import { Injectable, computed, inject, signal } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { Injectable, inject, signal } from '@angular/core';
+import { firstValueFrom, timeout } from 'rxjs';
 import { ApiService } from './api.service';
 import { ChatEntry } from '../models/chat.model';
+import { KeysetTrace, LiveEndProbe, TraceOrder } from './keyset-trace';
+import type { LiveTailSource } from './live-tail.service';
+
+/** A read that has not answered after this long is given up, so the next one can run. */
+const READ_TIMEOUT_MS = 30_000;
 
 /**
  * Paged, lazy chat-history data source for the workbench Chat panel.
  *
- * Replaces the old eager "download the whole job into IndexedDB + slider window"
- * path (DataService) for the chat stream: fetches conversation turns from
- * `/api/jobs/{id}/chat` a page at a time (infinite scroll), driven directly by
- * the selected job. Nothing is downloaded up front, so it scales to large jobs
- * that previously 504'd the bulk endpoint.
+ * Fetches conversation turns from `/api/jobs/{id}/chat` a page at a time
+ * (infinite scroll), driven directly by the selected job. Nothing is
+ * downloaded up front, so it scales to large jobs that previously 504'd the
+ * bulk endpoint.
  *
  * Pages are fetched with `lean=true` (previews + truncated markers only, no
  * full message bodies); when the user expands a truncated message or tool
@@ -18,37 +22,51 @@ import { ChatEntry } from '../models/chat.model';
  * `/api/jobs/{id}/chat/entry/{id}` and swaps it into `rows` in place — same
  * lean-list + detail-fetch split as the audit trace.
  *
+ * Paging and the live tail are the shared {@link KeysetTrace}, as in
+ * AuditTraceService: pages are bounded by turn id and {@link tail} reads the
+ * turns written since. A turn is complete when it is written, so the tail
+ * never reads one twice.
+ *
  * See knowledge-base/knowledge/features/debug_audit_view_refactor.md (Phase 2c / P3).
  */
 @Injectable({ providedIn: 'root' })
-export class ChatTraceService {
+export class ChatTraceService implements LiveTailSource {
   private readonly api = inject(ApiService);
 
-  /** Turns fetched per page. The chat endpoint caps pageSize at 200. */
+  /** Turns fetched per page. The chat endpoint caps `limit` at 200. */
   private readonly PAGE_SIZE = 100;
 
   private readonly _jobId = signal<string | null>(null);
   readonly jobId = this._jobId.asReadonly();
 
-  /** Turns loaded so far, in order (oldest first). */
-  private readonly _rows = signal<ChatEntry[]>([]);
-  readonly rows = this._rows.asReadonly();
+  private readonly list = new KeysetTrace<ChatEntry>({
+    pageSize: this.PAGE_SIZE,
+    idOf: (entry) => Number(entry._id),
+    fetch: (query) => {
+      const jobId = this._jobId();
+      if (!jobId) return Promise.resolve({ entries: [], total: 0, hasMore: false });
+      return firstValueFrom(
+        this.api.getChatPage(jobId, query).pipe(timeout({ first: READ_TIMEOUT_MS })),
+      );
+    },
+  });
 
-  /** Total turns for the active job (drives the count + hasMore). */
-  private readonly _total = signal<number>(0);
-  readonly total = this._total.asReadonly();
-
-  readonly loading = signal<boolean>(false); // first page
-  readonly loadingMore = signal<boolean>(false); // subsequent pages
-  readonly error = signal<string | null>(null);
-
-  readonly hasMore = computed(() => this._rows().length < this._total());
-
-  /** Last loaded page (1-indexed); 0 = none yet. */
-  private _page = 0;
-
-  /** Monotonic token so a stale in-flight load can't clobber a newer job. */
-  private epoch = 0;
+  /** Turn order: 'asc' = oldest first (the default), 'desc' = newest first. */
+  readonly order = this.list.order;
+  /** Turns on screen, in the list's order. */
+  readonly rows = this.list.rows;
+  /** Total turns for the active job. */
+  readonly total = this.list.total;
+  readonly loading = this.list.loading; // first page
+  readonly loadingMore = this.list.loadingMore; // subsequent pages
+  readonly refreshing = this.list.refreshing; // a refresh the reader asked for
+  readonly error = this.list.error;
+  /** More turns to page to (newer ones oldest-first, older ones newest-first). */
+  readonly hasMore = this.list.hasMore;
+  /** Turns that arrived while the reader was away from the live end. */
+  readonly newCount = this.list.newCount;
+  /** The edge new turns arrive at: bottom oldest-first, top newest-first. */
+  readonly liveEdge = this.list.liveEdge;
 
   /** In-flight per-entry hydrations (dedupe concurrent expands). */
   private hydrations = new Map<string, Promise<boolean>>();
@@ -60,61 +78,50 @@ export class ChatTraceService {
     await this.reload();
   }
 
-  /** Re-fetch from the first page (job change, manual refresh). */
-  async reload(): Promise<void> {
-    const token = ++this.epoch;
-    this._rows.set([]);
-    this._total.set(0);
-    this._page = 0;
-    this.error.set(null);
+  /** Change the order and reload from the top. */
+  async setOrder(order: TraceOrder): Promise<void> {
+    if (order === this.list.order()) return;
     this.hydrations.clear();
+    await this.list.setOrder(order);
+  }
 
-    const jobId = this._jobId();
-    if (!jobId) return;
+  /** Flip oldest-first ⇄ newest-first. */
+  toggleOrder(): Promise<void> {
+    return this.setOrder(this.list.order() === 'asc' ? 'desc' : 'asc');
+  }
 
-    this.loading.set(true);
-    try {
-      const resp = await firstValueFrom(
-        this.api.getChatHistory(jobId, 1, this.PAGE_SIZE, true),
-      );
-      if (token !== this.epoch) return; // superseded by a newer job
-      if (resp.error) this.error.set(resp.error);
-      this._total.set(resp.total);
-      this._rows.set(resp.entries);
-      this._page = 1;
-    } catch (e) {
-      if (token === this.epoch) {
-        this.error.set(e instanceof Error ? e.message : 'Failed to load chat');
-      }
-    } finally {
-      if (token === this.epoch) this.loading.set(false);
+  /** Re-fetch from the first page (job change). */
+  async reload(): Promise<void> {
+    this.hydrations.clear();
+    if (!this._jobId()) {
+      this.list.clear();
+      return;
     }
+    await this.list.reload();
   }
 
   /** Fetch the next page and append. Guards against in-flight / end-of-data. */
-  async loadMore(): Promise<void> {
-    if (this.loading() || this.loadingMore() || !this.hasMore()) return;
-    const jobId = this._jobId();
-    if (!jobId) return;
-    const token = this.epoch;
-    const nextPage = this._page + 1;
+  loadMore(): Promise<void> {
+    return this.list.loadMore();
+  }
 
-    this.loadingMore.set(true);
-    try {
-      const resp = await firstValueFrom(
-        this.api.getChatHistory(jobId, nextPage, this.PAGE_SIZE, true),
-      );
-      if (token !== this.epoch) return; // job changed mid-flight
-      if (resp.entries.length > 0) {
-        this._rows.update((rows) => [...rows, ...resp.entries]);
-        this._page = nextPage;
-      }
-      if (resp.total) this._total.set(resp.total);
-    } catch {
-      // Transient; leave rows as-is — scrolling again retries.
-    } finally {
-      if (token === this.epoch) this.loadingMore.set(false);
-    }
+  /** Read the turns written since the last read. */
+  tail(): Promise<void> {
+    return this.list.tail();
+  }
+
+  /** Bring the list up to date in place (the panel's and the picker's refresh). */
+  refresh(): Promise<void> {
+    return this.list.refresh();
+  }
+
+  /** The reader is back at the live end: show what was held back. */
+  showNew(): void {
+    this.list.showNew();
+  }
+
+  setLiveEndProbe(probe: LiveEndProbe | null): void {
+    this.list.setLiveEndProbe(probe);
   }
 
   /**
@@ -130,14 +137,17 @@ export class ChatTraceService {
     const inflight = this.hydrations.get(entryId);
     if (inflight) return inflight;
 
-    const token = this.epoch;
     const promise = (async () => {
       try {
         const full = await firstValueFrom(this.api.getChatEntry(jobId, entryId));
-        if (!full || token !== this.epoch) return false;
-        this._rows.update((rows) =>
-          rows.map((r) => (r._id === entryId ? full : r)),
-        );
+        if (!full || jobId !== this._jobId()) return false;
+        // The detail read does not number the turn; keep the list's number.
+        const lean = this.list.rows().find((row) => row._id === entryId);
+        if (!lean) return false;
+        this.list.replaceRow(Number(entryId), {
+          ...full,
+          turn_number: full.turn_number ?? lean.turn_number,
+        });
         return true;
       } catch {
         return false; // transient; the preview stays usable
@@ -147,10 +157,5 @@ export class ChatTraceService {
     })();
     this.hydrations.set(entryId, promise);
     return promise;
-  }
-
-  /** Manual refresh (re-fetch the current job from the top). */
-  async refresh(): Promise<void> {
-    await this.reload();
   }
 }

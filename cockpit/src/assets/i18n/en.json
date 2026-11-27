@@ -4524,9 +4524,11 @@
     "resultInLaterTurn": "Result is stored in the next turn, which isn't loaded yet.",
     "resultLoadNext": "Load it",
     "resultLoading": "Loading the next turn…",
+    "resultPending": "Waiting for the result…",
     "viewRequest": "View full request",
     "showingTurns": "Showing {{n}} chat turns",
-    "turnsCount": "{{n}} turns"
+    "turnsCount": "{{n}} turns",
+    "newTurns": "{{n}} new"
   },
   "configEditor": {
     "loading": "Loading schema...",

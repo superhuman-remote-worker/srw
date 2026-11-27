@@ -1,14 +1,16 @@
 import { Component, inject, OnInit, OnDestroy } from '@angular/core';
 import { DataService } from '../../../core/services/data.service';
 import { JobContextService } from '../../../core/services/job-context.service';
+import { LiveTailService } from '../../../core/services/live-tail.service';
 import { jobDisplayName } from '../../../core/util/job-name';
 
 /**
- * Timeline scrubber component for playback control.
- * Fixed 60px height bar at the top of the app.
+ * The workbench's top bar: the job picker, its refresh button and the AUTO
+ * switch. Fixed 60px height.
  *
- * Uses index-based navigation via DataService for instant seeking
- * without backend round-trips.
+ * AUTO (on by default) refreshes the job list every 15 s and lets the open
+ * panels follow a running job (LiveTailService). The refresh button reloads
+ * the list and brings every open panel up to date, whatever AUTO says.
  */
 @Component({
   selector: 'app-timeline',
@@ -34,7 +36,7 @@ import { jobDisplayName } from '../../../core/util/job-name';
         class="refresh-btn"
         (click)="onRefresh()"
         [disabled]="data.isLoading()"
-        title="Refresh jobs"
+        title="Refresh the job list and the open panels"
       >
         &#x21bb;
       </button>
@@ -42,7 +44,9 @@ import { jobDisplayName } from '../../../core/util/job-name';
         class="auto-refresh-btn"
         [class.active]="data.autoRefreshEnabled()"
         (click)="toggleAutoRefresh()"
-        [title]="data.autoRefreshEnabled() ? 'Disable auto-refresh (15s)' : 'Enable auto-refresh (15s)'"
+        [title]="data.autoRefreshEnabled()
+          ? 'The panels follow a running job and the job list refreshes every 15 s. Click to stop.'
+          : 'Off: the panels and the job list stay as loaded. Click to follow a running job.'"
       >
         @if (data.autoRefreshEnabled()) {
           <span class="auto-indicator"></span>
@@ -301,13 +305,17 @@ export class TimelineComponent implements OnInit, OnDestroy {
   readonly jobName = jobDisplayName;
   readonly data = inject(DataService);
   readonly jobContext = inject(JobContextService);
+  private readonly liveTail = inject(LiveTailService);
+  private unwatchJobList: (() => void) | null = null;
 
   ngOnInit(): void {
     this.jobContext.loadJobs();
+    // The job list refreshes while the workbench is on screen and AUTO is on.
+    this.unwatchJobList = this.liveTail.watchJobList();
   }
 
   ngOnDestroy(): void {
-    this.data.stopAutoRefresh();
+    this.unwatchJobList?.();
   }
 
   onJobSelect(event: Event): void {
@@ -315,11 +323,10 @@ export class TimelineComponent implements OnInit, OnDestroy {
     this.data.setCurrentJob(value || null);
   }
 
+  /** The job list and every open panel, whatever AUTO says. */
   onRefresh(): void {
-    this.jobContext.loadJobs();
-    if (this.data.currentJobId()) {
-      this.data.refresh();
-    }
+    void this.jobContext.refreshJobs();
+    this.data.refresh();
   }
 
   toggleAutoRefresh(): void {

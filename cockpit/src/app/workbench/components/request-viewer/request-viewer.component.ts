@@ -1,6 +1,7 @@
-import { Component, inject } from '@angular/core';
+import { Component, DestroyRef, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RequestService } from '../../services/request.service';
+import { LiveTailService } from '../../../core/services/live-tail.service';
 import { LLMMessage } from '../../request.model';
 import { AppSpinnerComponent } from '../../../ui/spinner';
 import { AppButtonComponent } from '../../../ui/button';
@@ -618,6 +619,12 @@ import { AppIdComponent } from '../../../ui/id';
 export class RequestViewerComponent {
   readonly requestService = inject(RequestService);
   docIdInput = '';
+
+  constructor() {
+    // The picker's refresh reads the shown request again. There is no live
+    // tail here: a request is stored once, complete (RequestService.tail).
+    inject(DestroyRef).onDestroy(inject(LiveTailService).attach(this.requestService));
+  }
 
   onLoad(): void {
     this.requestService.loadRequest(this.docIdInput.trim());

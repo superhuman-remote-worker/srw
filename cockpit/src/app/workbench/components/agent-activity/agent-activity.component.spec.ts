@@ -1,13 +1,18 @@
-import {describe, expect, it, beforeAll, beforeEach} from 'vitest';
-import {TestBed} from '@angular/core/testing';
+import {describe, expect, it, beforeAll, beforeEach, vi} from 'vitest';
+import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {ɵresolveComponentResources} from '@angular/core';
 import {AgentActivityComponent} from './agent-activity.component';
 import {AuditTraceService} from '../../../core/services/audit-trace.service';
 import {DataService} from '../../../core/services/data.service';
+import {LiveTailService} from '../../../core/services/live-tail.service';
 import {RequestService} from '../../services/request.service';
 
 describe('AgentActivityComponent colors', () => {
   let c: AgentActivityComponent;
+  let fixture: ComponentFixture<AgentActivityComponent>;
+  const trace = {setJob: () => Promise.resolve()};
+  const detach = vi.fn();
+  const liveTail = {attach: vi.fn(() => detach)};
 
   // The template renders <app-spinner>, whose @Component uses an external
   // `styleUrl`. The Angular CLI normally inlines styleUrl content at build
@@ -29,12 +34,25 @@ describe('AgentActivityComponent colors', () => {
         // HttpClient, none of which are wired up in this unit test, and
         // getStepColor/getToolColor never touch any of them, so light
         // stand-ins are enough to satisfy DI.
-        {provide: AuditTraceService, useValue: {setJob: () => Promise.resolve()}},
+        {provide: AuditTraceService, useValue: trace},
         {provide: DataService, useValue: {currentJobId: () => null}},
+        {provide: LiveTailService, useValue: liveTail},
         {provide: RequestService, useValue: {}},
       ],
     });
-    c = TestBed.createComponent(AgentActivityComponent).componentInstance;
+    liveTail.attach.mockClear();
+    detach.mockClear();
+    fixture = TestBed.createComponent(AgentActivityComponent);
+    c = fixture.componentInstance;
+  });
+
+  it('hands its trace to the live tail while it is on screen', () => {
+    // An open panel follows a running job (AUTO) and answers the picker's
+    // refresh; a closed one must stop being asked.
+    expect(liveTail.attach).toHaveBeenCalledExactlyOnceWith(trace);
+    expect(detach).not.toHaveBeenCalled();
+    fixture.destroy();
+    expect(detach).toHaveBeenCalledOnce();
   });
 
   it('maps nominal step types to ramp tokens', () => {

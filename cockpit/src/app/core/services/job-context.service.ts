@@ -1,7 +1,7 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { firstValueFrom } from 'rxjs';
 import { ApiService } from './api.service';
-import { JobSummary } from '../models/audit.model';
+import { EMPTY_JOB_LIST_PAGE, JobSummary } from '../models/audit.model';
 
 /**
  * Single source of truth for "which job is selected" and "what jobs are available."
@@ -31,6 +31,24 @@ export class JobContextService {
     try {
       const jobs = await firstValueFrom(this.api.getJobs());
       this.jobs.set(jobs);
+    } finally {
+      this.isLoadingJobs.set(false);
+    }
+  }
+
+  /**
+   * Read the list again, and keep the one on screen when the read fails or
+   * another read is under way. For a refresh that repeats: `loadJobs()` turns
+   * a failed read into an empty list, which would empty a job picker every
+   * time the server restarts.
+   */
+  async refreshJobs(): Promise<void> {
+    if (this.isLoadingJobs()) return;
+    this.isLoadingJobs.set(true);
+    try {
+      const page = await firstValueFrom(this.api.getJobsPage({ limit: 100 }));
+      // `getJobsPage` answers a failed read with this one shared object.
+      if (page !== EMPTY_JOB_LIST_PAGE) this.jobs.set(page.jobs);
     } finally {
       this.isLoadingJobs.set(false);
     }

@@ -4524,9 +4524,11 @@
     "resultInLaterTurn": "Das Ergebnis steht in der nächsten Runde, die noch nicht geladen ist.",
     "resultLoadNext": "Laden",
     "resultLoading": "Nächste Runde wird geladen…",
+    "resultPending": "Das Ergebnis steht noch aus…",
     "viewRequest": "Vollständige Anfrage anzeigen",
     "showingTurns": "{{n}} Chat-Runden angezeigt",
-    "turnsCount": "{{n}} Runden"
+    "turnsCount": "{{n}} Runden",
+    "newTurns": "{{n}} neu"
   },
   "configEditor": {
     "loading": "Schema wird geladen …",

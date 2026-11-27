@@ -21,8 +21,30 @@ import { JobSummary } from '../models/audit.model';
  * knowledge-base/knowledge/features/debug_audit_view_refactor.md). The streams now load lazily via
  * their own paged services (AuditTraceService / ChatTraceService) and graph via
  * GraphService, all keyed off `currentJobId`. What remains here is the thin
- * selection state + the job-list auto-refresh that the panels react to.
+ * selection state, the AUTO switch and the refresh request the panels react to.
+ * What AUTO drives (the job-list refresh and the panels' live tail) lives in
+ * LiveTailService.
+ *
+ * Note for whoever touches the constructor: Angular fills both optional
+ * parameters, so the "test mode" branch is also the one that runs in the app.
+ * `jobContext` is undefined here at runtime, the effect that would mirror
+ * `JobContextService.activeJobId` is never set up, and `setCurrentJob` does
+ * not reach `JobContextService.selectJob`. The workbench's selection is this
+ * service's `currentJobId` alone.
  */
+
+/** Where the AUTO switch is remembered, per browser. */
+const AUTO_REFRESH_STORAGE_KEY = 'workbench-auto-refresh';
+
+/** AUTO is on until the reader switches it off. */
+function storedAutoRefresh(): boolean {
+  try {
+    return localStorage.getItem(AUTO_REFRESH_STORAGE_KEY) !== 'off';
+  } catch {
+    return true;
+  }
+}
+
 @Injectable({ providedIn: 'root' })
 export class DataService {
   private readonly jobContext!: JobContextService;
@@ -53,10 +75,17 @@ export class DataService {
   /** List of jobs — delegates to JobContextService (fallback signal for test mode). */
   readonly jobs: ReturnType<typeof signal<JobSummary[]>>;
 
-  // ===== Auto-Refresh State =====
-  private readonly AUTO_REFRESH_INTERVAL = 15000; // 15 seconds
-  private autoRefreshTimer: ReturnType<typeof setInterval> | null = null;
-  readonly autoRefreshEnabled = signal<boolean>(false);
+  // ===== The AUTO switch =====
+  /**
+   * While it is on, LiveTailService refreshes the job list every 15 s and
+   * lets the open panels follow a running job. On by default, remembered per
+   * browser. Off: the list and the panels stay as loaded until refreshed.
+   */
+  readonly autoRefreshEnabled = signal<boolean>(storedAutoRefresh());
+
+  /** Bumped by {@link refresh}; LiveTailService refreshes every open panel. */
+  private readonly _refreshRequests = signal(0);
+  readonly refreshRequests = this._refreshRequests.asReadonly();
 
   private setupEffects(): void {
     if (!this.injector) return;
@@ -110,12 +139,16 @@ export class DataService {
     this.error.set(null);
   }
 
-  /** Re-select the current job (panels expose their own content refresh). */
-  async refresh(): Promise<void> {
-    const jobId = this._currentJobId();
-    if (!jobId) return;
-    this._currentJobId.set(null);
-    await this.loadJob(jobId);
+  /**
+   * Bring the open panels up to date for the current job.
+   *
+   * This used to set the job to null and back in one turn; the panels' effects
+   * run after the turn, saw the same id and reloaded nothing. A request the
+   * panels can see replaces it.
+   */
+  refresh(): void {
+    if (!this._currentJobId()) return;
+    this._refreshRequests.update((n) => n + 1);
   }
 
   /** Deselect the current job. */
@@ -130,46 +163,28 @@ export class DataService {
   private clearInternal(): void {
     this._currentJobId.set(null);
     this.error.set(null);
-    this.stopAutoRefresh();
   }
 
-  // ===== Auto-Refresh (job list only) =====
+  // ===== The AUTO switch =====
 
   startAutoRefresh(): void {
-    if (this.autoRefreshTimer) return;
-    this.autoRefreshEnabled.set(true);
-    this.autoRefreshTimer = setInterval(() => {
-      void this.autoRefreshTick();
-    }, this.AUTO_REFRESH_INTERVAL);
+    this.setAutoRefresh(true);
   }
 
   stopAutoRefresh(): void {
-    if (this.autoRefreshTimer) {
-      clearInterval(this.autoRefreshTimer);
-      this.autoRefreshTimer = null;
-    }
-    this.autoRefreshEnabled.set(false);
+    this.setAutoRefresh(false);
   }
 
   toggleAutoRefresh(): void {
-    if (this.autoRefreshEnabled()) {
-      this.stopAutoRefresh();
-    } else {
-      this.startAutoRefresh();
-    }
+    this.setAutoRefresh(!this.autoRefreshEnabled());
   }
 
-  /**
-   * Refresh the job list. The panels' own paged services pick up new content on
-   * the next interaction; per-stream live-tail is future work (P3).
-   */
-  private async autoRefreshTick(): Promise<void> {
-    if (this.jobContext) {
-      try {
-        await this.jobContext.loadJobs();
-      } catch (err) {
-        console.warn('Auto-refresh error:', err);
-      }
+  private setAutoRefresh(enabled: boolean): void {
+    this.autoRefreshEnabled.set(enabled);
+    try {
+      localStorage.setItem(AUTO_REFRESH_STORAGE_KEY, enabled ? 'on' : 'off');
+    } catch {
+      // Storage is unavailable: the switch holds for this visit.
     }
   }
 }

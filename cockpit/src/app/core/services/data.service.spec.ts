@@ -18,6 +18,7 @@ describe('DataService', () => {
   let mockDbService: Partial<IndexedDbService>;
 
   beforeEach(() => {
+    localStorage.removeItem('workbench-auto-refresh');
     mockApiService = {
       getJobs: vi.fn().mockReturnValue(of([])),
       getJobVersion: vi.fn().mockReturnValue(of(null)),
@@ -73,6 +74,51 @@ describe('DataService', () => {
       service.error.set('boom');
       await service.loadJob('test-job-2');
       expect(service.error()).toBeNull();
+    });
+  });
+
+  describe('refresh', () => {
+    // refresh() used to set the job to null and back in one turn. The
+    // panels' effects run after the turn, saw the same id, and reloaded
+    // nothing. It now raises a request LiveTailService hands to the panels.
+    it('raises a request the panels can see, and keeps the selection', async () => {
+      await service.loadJob('test-job-1');
+      const before = service.refreshRequests();
+      service.refresh();
+      expect(service.refreshRequests()).toBe(before + 1);
+      expect(service.currentJobId()).toBe('test-job-1');
+    });
+
+    it('does nothing without a selected job', () => {
+      const before = service.refreshRequests();
+      service.refresh();
+      expect(service.refreshRequests()).toBe(before);
+    });
+  });
+
+  describe('the AUTO switch', () => {
+    const build = () =>
+      new DataService(mockApiService as ApiService, mockDbService as IndexedDbService);
+
+    it('is on until the reader switches it off', () => {
+      expect(service.autoRefreshEnabled()).toBe(true);
+    });
+
+    it('is remembered per browser', () => {
+      service.toggleAutoRefresh();
+      expect(service.autoRefreshEnabled()).toBe(false);
+      expect(build().autoRefreshEnabled()).toBe(false);
+
+      service.startAutoRefresh();
+      expect(build().autoRefreshEnabled()).toBe(true);
+      service.stopAutoRefresh();
+      expect(build().autoRefreshEnabled()).toBe(false);
+    });
+
+    it('deselecting the job leaves the switch alone', () => {
+      service.setCurrentJob('test-job-1');
+      service.setCurrentJob(null);
+      expect(service.autoRefreshEnabled()).toBe(true);
     });
   });
 });

@@ -1,10 +1,14 @@
-import { Component, effect, inject, signal, untracked } from '@angular/core';
-import { AuditTraceService } from '../../../core/services/audit-trace.service';
+import { Component, DestroyRef, effect, inject, signal, untracked } from '@angular/core';
+import { AuditTraceService, isOpenAuditEntry } from '../../../core/services/audit-trace.service';
 import { DataService } from '../../../core/services/data.service';
+import { LiveTailService } from '../../../core/services/live-tail.service';
 import { RequestService } from '../../services/request.service';
 import { AuditEntry, AuditFilterCategory, AuditStepType } from '../../../core/models/audit.model';
 import { AppSpinnerComponent } from '../../../ui/spinner';
 import { AppIdComponent } from '../../../ui/id';
+import { AppIconButtonComponent } from '../../../ui/icon-button';
+import { LiveEndDirective } from '../live-end/live-end.directive';
+import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
 
 /**
  * Agent Activity component — the agent execution trace.
@@ -15,11 +19,22 @@ import { AppIdComponent } from '../../../ui/id';
  * traceback, in-state message count) is lazy-loaded only on expand. No eager
  * download, no IndexedDB, no slider — see
  * knowledge-base/knowledge/features/debug_audit_view_refactor.md (Phase 2).
+ *
+ * While the job runs and AUTO is on, the list follows it: the panel hands its
+ * trace to {@link LiveTailService}, `appLiveEnd` keeps a reader who is at the
+ * live end there, and a reader who scrolled away keeps their place and gets
+ * the "N new" pill.
  */
 @Component({
   selector: 'app-agent-activity',
   standalone: true,
-  imports: [AppSpinnerComponent, AppIdComponent],
+  imports: [
+    AppSpinnerComponent,
+    AppIdComponent,
+    AppIconButtonComponent,
+    LiveEndDirective,
+    NewRowsPillComponent,
+  ],
   template: `
     <div class="activity-container">
       <!-- Filter Bar -->
@@ -41,6 +56,18 @@ import { AppIdComponent } from '../../../ui/id';
           {{ trace.order() === 'asc' ? '↑ Oldest' : '↓ Newest' }}
         </button>
         <span class="entry-count">{{ trace.rows().length }}/{{ trace.total() }}</span>
+        @if (trace.jobId()) {
+          <app-icon-button
+            variant="ghost"
+            size="sm"
+            ariaLabel="Refresh"
+            tooltip="Refresh"
+            [loading]="trace.refreshing()"
+            (clicked)="trace.refresh()"
+          >
+            ↻
+          </app-icon-button>
+        }
       </div>
 
       <!-- Loading State (first page) -->
@@ -78,7 +105,7 @@ import { AppIdComponent } from '../../../ui/id';
 
       <!-- Entry List (infinite scroll) -->
       @if (trace.rows().length > 0) {
-        <div class="entry-list" (scroll)="onScroll($event)">
+        <div class="entry-list" [appLiveEnd]="trace" #live="liveEnd" (scroll)="onScroll($event)">
           @for (entry of trace.rows(); track entry._id) {
             <div
               class="entry-item"
@@ -297,10 +324,19 @@ import { AppIdComponent } from '../../../ui/id';
             </div>
           } @else if (trace.hasMore()) {
             <button class="load-more-btn" (click)="trace.loadMore()">
-              Load more ({{ trace.total() - trace.rows().length }} remaining)
+              Load more ({{ trace.total() - trace.rows().length - trace.newCount() }} remaining)
             </button>
           }
         </div>
+
+        <!-- Rows that arrived while the reader was away from the live end -->
+        @if (trace.newCount() > 0) {
+          <app-new-rows-pill
+            [edge]="trace.liveEdge()"
+            [label]="trace.newCount() + ' new'"
+            (clicked)="live.jump()"
+          />
+        }
       }
     </div>
   `,
@@ -377,6 +413,12 @@ import { AppIdComponent } from '../../../ui/id';
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
         color: var(--text-muted);
+      }
+
+      /* The pill sits just under the filter bar or just above the bottom. */
+      app-new-rows-pill {
+        --new-rows-pill-top: 52px;
+        --new-rows-pill-bottom: 12px;
       }
 
       /* Loading Overlay */
@@ -685,6 +727,9 @@ export class AgentActivityComponent {
       const jobId = this.data.currentJobId();
       untracked(() => this.trace.setJob(jobId));
     });
+    // While this panel is on screen its trace follows a running job (AUTO)
+    // and answers the picker's refresh.
+    inject(DestroyRef).onDestroy(inject(LiveTailService).attach(this.trace));
   }
 
   readonly filters: { label: string; value: AuditFilterCategory }[] = [
@@ -950,13 +995,11 @@ export class AgentActivityComponent {
   }
 
   /**
-   * Check if an entry is still pending (completed_at is explicitly null).
-   * Only applies to entries that have the started_at field (new combined format).
+   * A step that waits for its result (`completed_at` is null). Only steps
+   * written in two parts carry `started_at`; the live tail reads an open step
+   * again until its result is there.
    */
   isPending(entry: AuditEntry): boolean {
-    // Only consider as pending if it has started_at (new format) and completed_at is null
-    const hasStartedAt = this.asAny(entry)['started_at'] !== undefined;
-    const completedAtIsNull = this.asAny(entry)['completed_at'] === null;
-    return hasStartedAt && completedAtIsNull;
+    return isOpenAuditEntry(entry);
   }
 }

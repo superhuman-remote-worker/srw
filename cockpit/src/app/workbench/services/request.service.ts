@@ -1,5 +1,7 @@
 import { Injectable, inject, signal, computed } from '@angular/core';
+import { firstValueFrom } from 'rxjs';
 import { ApiService } from '../../core/services/api.service';
+import type { LiveTailSource } from '../../core/services/live-tail.service';
 import { LLMRequest } from '../request.model';
 
 /**
@@ -7,7 +9,7 @@ import { LLMRequest } from '../request.model';
  * Uses Angular signals for reactive state management.
  */
 @Injectable({ providedIn: 'root' })
-export class RequestService {
+export class RequestService implements LiveTailSource {
   private readonly api = inject(ApiService);
 
   // State signals
@@ -86,6 +88,26 @@ export class RequestService {
         this.error.set(err.message || 'Failed to load request');
       },
     });
+  }
+
+  /**
+   * Nothing to follow while a job runs: the agent stores a request once, when
+   * its response is there, and never writes to it again (the audit store is
+   * insert-only). A request that is on screen is already final.
+   */
+  tail(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  /**
+   * Read the shown request again without clearing it (the picker's refresh
+   * button). A failed read leaves what is on screen.
+   */
+  async refresh(): Promise<void> {
+    const id = this.currentDocId();
+    if (!id || !this.request()) return;
+    const request = await firstValueFrom(this.api.getRequest(id));
+    if (request && this.currentDocId() === id) this.request.set(request);
   }
 
   /**
