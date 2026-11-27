@@ -27,6 +27,7 @@ import {AppFormFieldComponent} from '../../../ui/form-field';
 import {AppBadgeComponent} from '../../../ui/badge';
 import {HelmManagedBadgeComponent} from '../../../ui/helm-managed-badge/helm-managed-badge.component';
 import {AppDialogComponent} from '../../../ui/dialog';
+import {AppPresetChipsComponent, PresetOption} from '../../../ui/preset-chips';
 import {formatTokens, parseTokens} from '../../../core/util/format-tokens';
 
 interface ProviderOption {
@@ -304,6 +305,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
     AppFormFieldComponent,
     AppBadgeComponent,
     AppDialogComponent,
+    AppPresetChipsComponent,
   ],
   template: `
     <div class="admin-models">
@@ -670,7 +672,6 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                     <span class="subs-cap-label">Cap context window at</span>
                     <app-input
                       type="text"
-                      list="subs-cap-presets"
                       size="sm"
                       [value]="importCapText()"
                       placeholder="Model maximum"
@@ -679,11 +680,15 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                       [disabled]="importing()"
                       (valueChange)="importCapText.set($event)"
                     />
-                    <datalist id="subs-cap-presets">
-                      @for (p of contextWindowPresets; track p.tokens) {
-                        <option [value]="p.label" [label]="p.tokens"></option>
-                      }
-                    </datalist>
+                    <app-preset-chips
+                      data-testid="import-cap-presets"
+                      [options]="tokenPresetOptions"
+                      [value]="importCapValue()"
+                      [emptyLabel]="'admin.catalog.presets.modelMaximum' | transloco"
+                      [disabled]="importing()"
+                      [ariaLabel]="'admin.catalog.presets.contextCap' | transloco"
+                      (picked)="pickImportCap($event)"
+                    />
                     <span class="muted">
                       @if (importCapInvalid()) {
                         Enter a token count such as 200k or 200000.
@@ -873,20 +878,27 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                     }
                   </app-select>
                 </app-form-field>
-                <app-form-field label="Context window (optional)">
+                <app-form-field label="Context window (optional)" forId="catalog-context-window">
                   <app-input
+                    #contextWindowInput
                     type="text"
-                    list="ctx-window-presets"
+                    inputId="catalog-context-window"
                     [value]="formContextWindowText()"
                     [placeholder]="contextWindowPlaceholder()"
                     [disabled]="creating()"
                     (changed)="onContextWindowChange($event)"
                   />
-                  <datalist id="ctx-window-presets">
-                    @for (p of contextWindowPresets; track p.tokens) {
-                      <option [value]="p.label" [label]="p.tokens"></option>
-                    }
-                  </datalist>
+                  <app-preset-chips
+                    class="field-presets"
+                    data-testid="context-window-presets"
+                    [options]="tokenPresetOptions"
+                    [value]="formContextWindowText()"
+                    [emptyLabel]="'admin.catalog.presets.familyDefault' | transloco"
+                    [emptyHint]="familyDefaultHint()"
+                    [disabled]="creating()"
+                    [ariaLabel]="'admin.catalog.presets.contextWindow' | transloco"
+                    (picked)="pickContextWindow($event)"
+                  />
                   @if (contextWindowWarning(); as warn) {
                     <small
                       class="field-hint field-hint--warn"
@@ -1397,6 +1409,10 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
       width: 140px;
       flex: none;
     }
+    /* Preset chips under a field, at the distance a field hint keeps. */
+    .field-presets {
+      margin-top: 6px;
+    }
     .form-row {
       border-radius: var(--radius-control);
       transition:
@@ -1547,6 +1563,7 @@ export class AdminCatalogComponent implements OnInit {
 
   private readonly discoverPaneRef = viewChild<ElementRef<HTMLElement>>('discoverPane');
   private readonly modelFormRef = viewChild<ElementRef<HTMLElement>>('modelForm');
+  private readonly contextWindowInput = viewChild<AppInputComponent>('contextWindowInput');
 
   readonly capabilities: CatalogCapability[] = CATALOG_CAPABILITIES;
   /** Shared compact token formatter for the "Context" column. */
@@ -1572,11 +1589,9 @@ export class AdminCatalogComponent implements OnInit {
   readonly searchAdapterOptions = SEARCH_ADAPTER_OPTIONS;
   readonly researchOperations = RESEARCH_OPERATIONS;
   /**
-   * Preset context-window options for the combobox datalist, ascending. Values
-   * are ×1024 (binary) — how context windows are actually sized (128k =
-   * 131072) — and the hybrid formatTokens() renders them back to these exact
-   * labels. Each option shows the label (e.g. "128k") prominently with the raw
-   * token count beneath; the field still accepts any custom value typed in.
+   * Preset context windows, ascending. Values are ×1024 (binary) — how context
+   * windows are actually sized (128k = 131072) — and the hybrid formatTokens()
+   * renders them back to these exact labels.
    */
   readonly contextWindowPresets: {label: string; tokens: number}[] = [
     {label: '64k', tokens: 65_536},
@@ -1586,6 +1601,16 @@ export class AdminCatalogComponent implements OnInit {
     {label: '512k', tokens: 524_288},
     {label: '1M', tokens: 1_048_576},
   ];
+  /**
+   * The presets as chips under the context-window field and next to the bulk
+   * cap: the chip reads "128k", its value is the token count, and the tooltip
+   * gives that count in full. Both fields still take any value typed in.
+   */
+  readonly tokenPresetOptions: readonly PresetOption[] = this.contextWindowPresets.map((p) => ({
+    value: String(p.tokens),
+    label: p.label,
+    hint: p.tokens.toLocaleString(),
+  }));
   // Optional TTS voice (e.g. Kokoro af_heart, OpenAI alloy) — persisted into
   // the catalog row's params_json and read by the TTS service. Only sent when
   // the tts capability is selected.
@@ -1648,6 +1673,12 @@ export class AdminCatalogComponent implements OnInit {
   readonly contextWindowPlaceholder = computed(() => {
     const def = this.models.familyDefaults()[this.formFamily()];
     return def ? `Family default: ${formatTokens(def)}` : 'e.g. 128k or 131072';
+  });
+
+  /** The selected family's default window in full, as the "Family default" chip's hint. */
+  readonly familyDefaultHint = computed(() => {
+    const def = this.models.familyDefaults()[this.formFamily()];
+    return def ? def.toLocaleString() : '';
   });
 
   // Low-window reasoning-starve warning — logic in the pure reasoningStarveWarning()
@@ -1716,6 +1747,11 @@ export class AdminCatalogComponent implements OnInit {
     if (!this.importCapText().trim()) return false;
     const cap = this.importCap();
     return cap == null || cap <= 0;
+  });
+  /** The cap as a token count, the form the preset chips compare with ("256k" and "262144" are the same preset). */
+  readonly importCapValue = computed(() => {
+    const cap = this.importCap();
+    return cap == null ? this.importCapText().trim() : String(cap);
   });
   /** Briefly highlights the form after "Fill form" so the jump is visible. */
   readonly formFlash = signal(false);
@@ -1992,8 +2028,23 @@ export class AdminCatalogComponent implements OnInit {
   }
 
   onContextWindowChange(text: string): void {
-    // Accepts preset labels ("128k"/"1M", ×1024) and raw custom numbers.
+    // Accepts compact forms ("128k"/"1M", ×1024) and raw custom numbers.
     this.formContextWindow.set(parseTokens(text));
+  }
+
+  /** A preset chip: `value` is a token count, or empty for the family default. */
+  pickContextWindow(value: string): void {
+    this.onContextWindowChange(value);
+    // The field keeps text it could not parse while the stored value stays
+    // empty, so a pick that leaves the stored value as it was must still
+    // replace what the field shows.
+    this.contextWindowInput()?.value.set(this.formContextWindowText());
+  }
+
+  /** A preset chip on the bulk cap. The field shows the short form ("256k"), which parses back to the same count. */
+  pickImportCap(value: string): void {
+    const preset = this.contextWindowPresets.find((p) => String(p.tokens) === value);
+    this.importCapText.set(preset ? preset.label : value);
   }
 
   /** Voice dropdown change: a real voice sets formVoice directly; the

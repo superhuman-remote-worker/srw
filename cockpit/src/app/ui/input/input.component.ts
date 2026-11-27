@@ -41,7 +41,6 @@ export type InputSize = 'sm' | 'md' | 'lg';
       [attr.aria-invalid]="invalid() || null"
       [attr.autocomplete]="autocomplete() || null"
       [attr.inputmode]="inputmode() || null"
-      [attr.list]="list() || null"
       [attr.min]="min() ?? null"
       [attr.max]="max() ?? null"
       [attr.step]="step() ?? null"
@@ -76,8 +75,6 @@ export class AppInputComponent {
   inputId = input<string>('');
   autocomplete = input<string>('');
   inputmode = input<string>('');
-  /** Optional <datalist> id for combobox-style preset suggestions (free entry still allowed). */
-  list = input<string>('');
   /** Native bounds, unset by default: `min`/`max`/`step` for number and
    *  date types, `minlength`/`maxlength` for text. */
   min = input<number | string | null>(null);

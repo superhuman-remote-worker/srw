@@ -1522,6 +1522,12 @@
         "adapter": "Bild-Adapter",
         "hint": "Der Agent bekommt das Tool generate_image erst, wenn dieses Modell unter Standards festgelegt ist (oder von einem Benutzer). Jeder Aufruf kostet Geld oder Abo-Kontingent.",
         "onlyCapability": "Bildgenerierung muss die einzige Capability sein."
+      },
+      "presets": {
+        "contextWindow": "Vorgaben für das Kontextfenster",
+        "contextCap": "Vorgaben für die Kontextobergrenze",
+        "familyDefault": "Standard der Familie",
+        "modelMaximum": "Maximum des Modells"
       }
     }
   },
@@ -3373,6 +3379,7 @@
       "tier": "Stufe",
       "image": "Image",
       "imageHint": "Verwenden Sie ein SRW-Image oder ein eigenes Image, das FROM einem SRW-Basis-Image gebaut ist.",
+      "imagePresets": "SRW-Images",
       "cpu": "CPU",
       "memory": "Arbeitsspeicher",
       "storage": "Speicherplatz",

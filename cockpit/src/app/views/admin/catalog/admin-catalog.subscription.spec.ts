@@ -393,6 +393,41 @@ describe('AdminCatalogComponent — subscription proxy source', () => {
       );
     });
 
+    it('sends the token count of a cap preset chip and shows its short form in the field', () => {
+      const providers = makeProviders([SUBSCRIPTION_ENDPOINT]);
+      providers.discoverSystemEndpointModels = vi.fn(() =>
+        of(discovery([candidate({id: 'a'})])),
+      ) as never;
+      const component = setup(providers).componentInstance;
+
+      component.formProviderKey.set('endpoint:ep-subs');
+      component.discoverFromEndpoint('ep-subs');
+      // Nothing typed: the "Model maximum" chip (value '') is the current one.
+      expect(component.importCapValue()).toBe('');
+
+      component.pickImportCap('1048576');
+      expect(component.importCapText()).toBe('1M');
+      expect(component.importCapValue()).toBe('1048576');
+      component.addAllSupportedModels();
+      expect(providers.importSubscriptionModels).toHaveBeenLastCalledWith(
+        'ep-subs',
+        undefined,
+        false,
+        1048576,
+      );
+
+      // A typed count that equals a preset marks the same chip.
+      component.importCapText.set('262144');
+      expect(component.importCapValue()).toBe('262144');
+      // A typed value that is no token count matches no chip.
+      component.importCapText.set('lots');
+      expect(component.importCapValue()).toBe('lots');
+
+      component.pickImportCap('');
+      expect(component.importCapText()).toBe('');
+      expect(component.importCapInvalid()).toBe(false);
+    });
+
     it('refuses to import while the cap is not a token count', () => {
       const providers = makeProviders([SUBSCRIPTION_ENDPOINT]);
       providers.discoverSystemEndpointModels = vi.fn(() =>
@@ -456,6 +491,46 @@ describe('AdminCatalogComponent — subscription proxy source', () => {
       const added = component.subscriptionModels().find((m) => m.id === 'gpt-5.6-sol');
       expect(added?.registered).toBe(true);
       expect(Array.from(component.subscriptionSelection())).toEqual(['other']);
+    });
+
+    it('offers the context presets as chips: short label, token count as value, full count as hint', () => {
+      const component = setup(makeProviders([SUBSCRIPTION_ENDPOINT])).componentInstance;
+
+      expect(component.tokenPresetOptions.map((o) => o.label)).toEqual([
+        '64k', '128k', '256k', '384k', '512k', '1M',
+      ]);
+      expect(component.tokenPresetOptions.at(-1)).toEqual({
+        value: '1048576',
+        label: '1M',
+        hint: (1_048_576).toLocaleString(),
+      });
+    });
+
+    it('stores 1048576 tokens when the 1M chip is chosen, and the family default when that chip is', () => {
+      const providers = makeProviders([SUBSCRIPTION_ENDPOINT]);
+      const component = setup(providers).componentInstance;
+      models.familyDefaults.set({codex: 372000});
+
+      component.formProviderKey.set('endpoint:ep-subs');
+      component.applySubscriptionModel(candidate({context_window: null}));
+      expect(component.familyDefaultHint()).toBe((372000).toLocaleString());
+
+      component.pickContextWindow('1048576');
+      expect(component.formContextWindowText()).toBe('1048576');
+      component.submit();
+      expect(models.createModel).toHaveBeenLastCalledWith(
+        expect.objectContaining({model_id: 'gpt-5.6-sol', context_window: 1048576}),
+      );
+
+      component.applySubscriptionModel(candidate({context_window: null}));
+      component.pickContextWindow('1048576');
+      component.pickContextWindow('');
+      expect(component.formContextWindowText()).toBe('');
+      component.submit();
+      expect(models.createModel).toHaveBeenLastCalledWith(
+        expect.objectContaining({model_id: 'gpt-5.6-sol', context_window: null}),
+      );
+      models.familyDefaults.set({});
     });
 
     it('stores a needs-review model on the neutral protocol, flagged', () => {

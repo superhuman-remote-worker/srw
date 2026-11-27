@@ -1,4 +1,4 @@
-import {CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources} from '@angular/core';
+import {CUSTOM_ELEMENTS_SCHEMA, Pipe, signal, ɵresolveComponentResources} from '@angular/core';
 import {TestBed} from '@angular/core/testing';
 import {TranslocoService} from '@jsverse/transloco';
 import {beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
@@ -51,6 +51,14 @@ const SEARXNG_ROW = row('ep-searx', {
   params_json: {provider: 'searxng', ops: ['search']},
 });
 
+/** The add form translates its preset chips in the template; the key is enough here. */
+@Pipe({name: 'transloco', standalone: true})
+class TestTranslocoPipe {
+  transform(key: string): string {
+    return key;
+  }
+}
+
 function setup(rows: CatalogModel[]) {
   const coordinator = {discoverEndpoint$: new Subject<string>()};
   const providers = {
@@ -84,7 +92,7 @@ function setup(rows: CatalogModel[]) {
     ],
   });
   TestBed.overrideComponent(AdminCatalogComponent, {
-    set: {imports: [], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
+    set: {imports: [TestTranslocoPipe], schemas: [CUSTOM_ELEMENTS_SCHEMA]},
   });
   const fixture = TestBed.createComponent(AdminCatalogComponent);
   fixture.detectChanges();
