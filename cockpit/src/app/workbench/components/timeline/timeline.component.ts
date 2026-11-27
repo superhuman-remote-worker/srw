@@ -65,7 +65,8 @@ import { jobDisplayName } from '../../../core/util/job-name';
         align-items: center;
         gap: 16px;
         height: 60px;
-        padding: 0 20px;
+        /* The header this bar sits in owns the left inset and the gaps. */
+        padding: 0 8px 0 0;
       }
 
       .play-button {

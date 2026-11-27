@@ -68,17 +68,20 @@ const PICKER_WIDTH = 320;
       }
 
       /* The bar's surface belongs to the header, not the timeline inside it,
-         so the sidebar toggle and the layout controls sit on it too. */
+         so the sidebar toggle and the layout controls sit on it too.
+
+         The left inset and the gap are the other pages' header bar (12px, 8px
+         on a phone). They are on the header and not on the toggle: the
+         toggle's host is display: contents, where a padding does nothing, and
+         its button used to sit against the window's edge. */
       .workbench-header {
         display: flex;
         align-items: center;
+        gap: 12px;
         flex-shrink: 0;
+        padding-left: 12px;
         background: var(--timeline-bg);
         border-bottom: 1px solid var(--border-color);
-      }
-
-      .workbench-header app-sidebar-toggle {
-        padding-left: 12px;
       }
 
       .workbench-header app-timeline {
@@ -92,6 +95,17 @@ const PICKER_WIDTH = 320;
         gap: 4px;
         padding-right: 16px;
         flex-shrink: 0;
+      }
+
+      @media (max-width: 768px) {
+        .workbench-header {
+          gap: 8px;
+          padding-left: 8px;
+        }
+
+        .workbench-actions {
+          padding-right: 8px;
+        }
       }
 
       .workbench-main {
