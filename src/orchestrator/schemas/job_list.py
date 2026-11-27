@@ -81,8 +81,12 @@ class PublicJobListItem(BaseModel):
     )
     expert_display_name: str | None = Field(
         description=(
-            "That Expert's display name. Its jobs store config_name "
-            "'worker_base', so label the expert from this when it is set."
+            "The display name of the Expert the job runs as: the stored "
+            "Expert, the Expert an inline copy started from, or the bundled "
+            "Expert named by config_name. Such jobs often store config_name "
+            "'worker_base', so label the expert from this when it is set. "
+            "Null for an inline Expert that only names itself; GET "
+            "/api/jobs/{id} names that one too."
         )
     )
     assigned_agent_id: UUID | None

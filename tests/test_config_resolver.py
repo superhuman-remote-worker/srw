@@ -11,6 +11,8 @@ without an expert changes nothing.
 import asyncio
 import copy
 
+import pytest
+
 from orchestrator.security.access import redact_config_override
 from orchestrator.services.config_resolver import (
     inject_blob_credentials,
@@ -100,6 +102,145 @@ def test_base_defaults_replace_placeholder_below_expert():
         expert_row=_expert_row(model="expert-model"),
     )
     assert blob2["agent"]["llm"]["model"] == "expert-model"  # expert > floor
+
+
+@pytest.mark.parametrize(
+    ("layers", "expected"),
+    [
+        pytest.param({}, "base", id="nothing above the base states a model"),
+        pytest.param(
+            {"base_defaults": {"llm": {"reasoning_level": "low"}}},
+            "base",
+            id="a default that sets other llm keys states no model",
+        ),
+        pytest.param(
+            {"base_defaults": {"llm": {"model": "default-model"}}},
+            "defaults",
+            id="the account or installation default",
+        ),
+        pytest.param(
+            {
+                "base_defaults": {"llm": {"model": "default-model"}},
+                "expert_row": {"expert_type": "worker", "config": {}, "prompts": {}},
+            },
+            "defaults",
+            id="an Expert that names no model leaves the default in force",
+        ),
+        pytest.param(
+            {
+                "base_defaults": {"llm": {"model": "default-model"}},
+                "expert_row": {
+                    "expert_type": "worker",
+                    "config": {"llm": {"model": "expert-model"}},
+                    "prompts": {},
+                },
+            },
+            "expert",
+            id="the Expert's own model",
+        ),
+        pytest.param(
+            {
+                "expert_row": {
+                    "expert_type": "worker",
+                    "config": {},
+                    "prompts": {},
+                    "harness_config_layers": [{"llm": {"model": "layer-model"}}],
+                },
+            },
+            "expert",
+            id="an Expert's private layer",
+        ),
+        pytest.param(
+            {
+                "expert_row": {
+                    "expert_type": "worker",
+                    "config": {"llm": {"model": "expert-model"}},
+                    "prompts": {},
+                },
+                "project_overrides": {"llm": {"model": "project-model"}},
+            },
+            "project",
+            id="a project's settings for the Expert",
+        ),
+        pytest.param(
+            {
+                "project_overrides": {"llm": {"model": "project-model"}},
+                "user_settings": {"llm": {"model": "user-model"}},
+            },
+            "user",
+            id="the user's session settings",
+        ),
+        pytest.param(
+            {
+                "base_defaults": {"llm": {"model": "default-model"}},
+                "expert_row": {
+                    "expert_type": "worker",
+                    "config": {"llm": {"model": "expert-model"}},
+                    "prompts": {},
+                },
+                "request_override": {"llm": {"model": "default-model"}},
+            },
+            "request",
+            id="the request names it, even with the value a lower layer has",
+        ),
+        pytest.param(
+            {
+                "base_defaults": {"llm": {"model": "default-model"}},
+                "request_override": {"llm": {"temperature": 0.1}},
+            },
+            "defaults",
+            id="a request that sets other llm keys states no model",
+        ),
+    ],
+)
+def test_capture_names_the_layer_whose_model_the_result_runs(layers, expected):
+    cap: dict = {}
+    blob = resolve_config(
+        base_config_name="worker_base", expert_type="worker", capture=cap, **layers
+    )
+    assert cap["model_layer"] == expected
+    stated = [
+        layer["llm"]["model"]
+        for layer in (
+            layers.get("base_defaults"),
+            (layers.get("expert_row") or {}).get("config"),
+            *((layers.get("expert_row") or {}).get("harness_config_layers") or []),
+            layers.get("project_overrides"),
+            layers.get("user_settings"),
+            layers.get("request_override"),
+        )
+        if layer and (layer.get("llm") or {}).get("model")
+    ]
+    if stated:
+        assert blob["agent"]["llm"]["model"] == stated[-1]
+    # Reported beside the policy view; the blob itself is unchanged by it.
+    assert "model_layer" not in blob and "model_layer" not in blob["agent"]
+
+
+def test_a_bundled_experts_own_model_is_the_experts(tmp_path, monkeypatch):
+    """A bundled Expert is an overlay on its role base, so a model its own
+    file names is the Expert's, above the account default."""
+    import shared.runtime.core.loader as loader
+
+    real = loader.resolve_bundled_config_path
+    leaf = tmp_path / "pinned.yaml"
+    leaf.write_text("$extends: worker_base\nllm:\n  model: pinned-model\n")
+
+    def fake(name):
+        return (str(leaf), None) if name == "pinned" else real(name)
+
+    monkeypatch.setattr(
+        "orchestrator.services.config_resolver.resolve_bundled_config_path", fake
+    )
+    cap: dict = {}
+    blob = resolve_config(
+        base_config_name="pinned",
+        base_defaults={"llm": {"model": "default-model"}},
+        expert_type="worker",
+        capture=cap,
+    )
+    assert blob["agent"]["llm"]["model"] == "pinned-model"
+    assert cap["model_layer"] == "expert"
 
 
 def test_account_fallback_sits_below_bundled_expert_leaf():

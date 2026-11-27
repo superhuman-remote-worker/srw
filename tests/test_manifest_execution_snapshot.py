@@ -437,6 +437,119 @@ async def test_rendered_reference_snapshot_validates_and_preserves_effective_set
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "account", "system", "expert_config", "override", "model", "source"),
+    [
+        pytest.param(
+            "Job",
+            "mine",
+            "theirs",
+            {},
+            {},
+            "mine",
+            "account_default",
+            id="the owner's default model",
+        ),
+        pytest.param(
+            "Job",
+            None,
+            "theirs",
+            {},
+            {},
+            "theirs",
+            "system_default",
+            id="the installation's default model",
+        ),
+        pytest.param(
+            "Job",
+            "mine",
+            "theirs",
+            {"llm": {"model": "experts"}},
+            {},
+            "experts",
+            "expert",
+            id="the Expert's model",
+        ),
+        pytest.param(
+            "Job",
+            "mine",
+            "theirs",
+            {"llm": {"model": "experts"}},
+            {"llm": {"model": "asked-for"}},
+            "asked-for",
+            "job",
+            id="set on the job",
+        ),
+        pytest.param(
+            "Job",
+            "mine",
+            "theirs",
+            {},
+            {"llm": {"model": "mine"}},
+            "mine",
+            "job",
+            id="set on the job to the model the default also names",
+        ),
+        pytest.param(
+            "Session",
+            "mine",
+            "theirs",
+            {},
+            {},
+            "mine",
+            None,
+            id="a session's model can change, so it gets no record",
+        ),
+    ],
+)
+async def test_a_job_snapshot_records_where_its_model_came_from(
+    monkeypatch, kind, account, system, expert_config, override, model, source
+):
+    """The record is the answer to "why this model" for the job's readers:
+    written once at admission, in the frozen ``agent`` block."""
+    from orchestrator.services import session_config_resolution
+
+    async def can_run(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(
+        session_config_resolution, "stale_account_model_reason", can_run
+    )
+    db = SimpleNamespace(
+        get_user_settings=AsyncMock(
+            return_value={"default_model": account} if account else {}
+        ),
+        resolve_default_for_capability=AsyncMock(return_value=system),
+        get_system_setting=AsyncMock(return_value={"value": {"enabled": True}}),
+        get_user=AsyncMock(return_value={"id": USER, "is_admin": True}),
+    )
+    result = await snapshots.prepare_srw_snapshot(
+        db,
+        work_kind=kind,
+        work_id=WORK,
+        owner_id=USER,
+        project_ids=[],
+        config_name="worker_base" if kind == "Job" else "session_base",
+        expert_id=None,
+        description="Run a check",
+        config_override={"workspace": {"backend": "virtual"}, **override},
+        datasource_ids=[],
+        policy_revisions={},
+        expert_row={
+            "name": "native-inline",
+            "expert_type": "worker" if kind == "Job" else "session",
+            "config": expert_config,
+            "prompts": {},
+        },
+    )
+    blob, policy = snapshots.srw_snapshot_config(result)
+    assert blob["agent"]["llm"]["model"] == model
+    assert blob["agent"].get(snapshots.MODEL_SOURCE_KEY) == source
+    # For readers only: the policy the dispatch check evaluates is untouched.
+    assert snapshots.MODEL_SOURCE_KEY not in policy
+
+
+@pytest.mark.asyncio
 async def test_generic_expert_cannot_fall_through_empty_compatibility_config():
     db = SimpleNamespace(
         get_expert_by_id=AsyncMock(return_value={"harness_adapter": None, "config": {}})

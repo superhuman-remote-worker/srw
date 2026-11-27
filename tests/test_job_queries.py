@@ -214,6 +214,39 @@ async def test_available_audit_still_receives_empty_page(deps, user):
 
 
 @pytest.mark.asyncio
+async def test_a_row_the_query_left_unnamed_is_named_before_projection(deps, user):
+    """A stored Expert's name comes with the row; any other row asks the
+    composition's ``expert_name`` (a bundled Expert, by its slug). A row
+    nothing names keeps its shape."""
+    named = {
+        "id": UUID(JOB),
+        "config_name": "worker_base",
+        "expert_display_name": "Saved",
+    }
+    bundled = {"id": UUID(OTHER), "config_name": "scholar", "expert_display_name": None}
+    unnamed = {"id": UUID(PROJECT), "config_name": "worker_base"}
+    deps.query_jobs.return_value.jobs = [named, bundled, unnamed]
+    expert_name = Mock(
+        side_effect=lambda job: "Scholar" if job["config_name"] == "scholar" else None
+    )
+    deps = replace(deps, expert_name=expert_name)
+
+    result = await list_jobs(user=user, dependencies=deps)
+
+    assert [job.get("expert_display_name") for job in result["jobs"]] == [
+        "Saved",
+        "Scholar",
+        None,
+    ]
+    assert "expert_display_name" not in result["jobs"][2]
+    assert [call.args[0]["id"] for call in expert_name.call_args_list] == [
+        UUID(OTHER),
+        UUID(PROJECT),
+    ]
+    assert all(job["projected"] for job in result["jobs"])
+
+
+@pytest.mark.asyncio
 async def test_read_enrichment_and_projection_order_is_preserved(deps, user):
     events = Mock()
     for name in (

@@ -24,6 +24,9 @@ from shared.manifests.resolution import content_revision
 
 SRW_ADAPTER = "srw/v1"
 SNAPSHOT_FORMAT = "srw/resolved-config-v1"
+# Loader-owned key of a job's frozen ``agent`` block: where its model came
+# from (see :func:`job_model_source`). No authored layer can write it.
+MODEL_SOURCE_KEY = "_model_source"
 
 
 class ExecutionGrantDenied(HTTPException):
@@ -405,6 +408,15 @@ async def prepare_srw_snapshot(
         raise HTTPException(422, str(exc)) from exc
     filter_bound_skills(blob)
     policy = capture["merged_fragment"]
+    if work_kind == "Job":
+        # A job's configuration never changes after admission, so where its
+        # model came from is recorded once, for the job's readers. A session's
+        # model can change with its settings; it gets no such record.
+        model_source = await job_model_source(
+            db, capture.get("model_layer"), defaults, owner_id
+        )
+        if model_source:
+            blob["agent"][MODEL_SOURCE_KEY] = model_source
     if await user_experts_enabled(dependencies=deps):
         grants = await resolve_runner_grants(
             runner_user_id=owner_id,
@@ -463,6 +475,32 @@ async def prepare_srw_snapshot(
                 prepared["dependencies"].append(deepcopy(dependency))
         prepared["revision"] = content_revision(prepared["resolved"]["spec"])
     return prepared
+
+
+async def job_model_source(
+    db: Any, model_layer: str | None, defaults: dict, owner_id: str | None
+) -> str | None:
+    """Where a job's model came from, from the layer the resolver names.
+
+    ``job``: the job's own settings (a project's defaults for its jobs are
+    merged into those at admission); ``expert``: its Expert;
+    ``account_default``: the model its owner chose as their default;
+    ``system_default``: the installation's default model. ``None`` when no
+    layer a job is resolved from states a model.
+    """
+    if model_layer == "request":
+        return "job"
+    if model_layer == "expert":
+        return "expert"
+    if model_layer != "defaults":
+        return None
+    chosen = (defaults.get("llm") or {}).get("model")
+    pinned = None
+    if owner_id:
+        pinned = (await db.get_user_settings(str(owner_id)) or {}).get("default_model")
+    # A default the owner chose that can no longer run gives way to the
+    # installation's (resolve_default_models), so compare, do not assume.
+    return "account_default" if pinned and pinned == chosen else "system_default"
 
 
 def rendered_srw_snapshot(

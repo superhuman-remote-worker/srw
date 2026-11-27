@@ -57,6 +57,12 @@ _OVERLAY_PROMPT_KEYS = (
 )
 
 
+def _names_model(layer: object) -> bool:
+    """True when an authored layer states ``llm.model`` itself."""
+    llm = layer.get("llm") if isinstance(layer, dict) else None
+    return isinstance(llm, dict) and bool(llm.get("model"))
+
+
 def _raw_leaf_llm_keys(config_path: str) -> set:
     """llm keys explicitly set in the base config's own leaf file.
 
@@ -128,6 +134,13 @@ def resolve_config(
     and the blob the agent hydrates always agree. Applying it only to
     ``capture`` would silence the dispatch check while still delivering the
     stripped capability.
+
+    ``capture["model_layer"]`` names the layer whose ``llm.model`` the result
+    runs: ``request``, ``user``, ``db``, ``project``, ``expert`` (the expert
+    fragment, its private layers or a bundled expert's own file),
+    ``defaults`` (``base_defaults``) or ``base`` (the base config's
+    placeholder). Layers merge most-specific last, so it is the last one that
+    states a model.
     """
     if (
         expert_row
@@ -216,9 +229,13 @@ def resolve_config(
             explicit_llm_keys |= set(base_defaults["llm"].keys())
         data = deep_merge(data, base_defaults)
 
+    model_layer = "defaults" if _names_model(base_defaults) else "base"
+
     if bundled_leaf:
         if bundled_leaf.get("llm"):
             explicit_llm_keys |= set(bundled_leaf["llm"].keys())
+        if _names_model(bundled_leaf):
+            model_layer = "expert"
         data = deep_merge(data, bundled_leaf)
 
     # Expert fragment is the BASE overlay (below project/db/user/request layers,
@@ -244,9 +261,13 @@ def resolve_config(
             expert_cfg, source=expert_layer_source(expert_row)
         )
         explicit_llm_keys |= set((expert_cfg.get("llm") or {}).keys())
+        if _names_model(expert_cfg):
+            model_layer = "expert"
         for index, layer in enumerate(expert_row.get("harness_config_layers", [])):
             layer = normalize_llm_tiers(layer, source=f"expert-private-layer:{index}")
             explicit_llm_keys |= set((layer.get("llm") or {}).keys())
+            if _names_model(layer):
+                model_layer = "expert"
         data, prompts_override = build_expert_config(data, expert_row)
 
     # Every remaining authored layer, normalised at birth. Layer-local
@@ -279,6 +300,8 @@ def resolve_config(
             )
             if layer.get("llm"):
                 explicit_llm_keys |= set(layer["llm"].keys())
+            if _names_model(layer):
+                model_layer = _source.split("-", 1)[0]
             data = deep_merge(data, layer)
 
     # Infrastructure is selected independently of the Expert's private layers.
@@ -378,6 +401,7 @@ def resolve_config(
         # PEP (single PDP). The base's shell/delegation are present here; deny-by-
         # default is reconciled by grandfathering existing users (migration 0030).
         capture["merged_fragment"] = copy.deepcopy(data)
+        capture["model_layer"] = model_layer
 
     config = load_agent_config_from_dict(data, deployment_dir=deployment_dir)
     blob = serialize_resolved_config(config, model=config.llm.model)

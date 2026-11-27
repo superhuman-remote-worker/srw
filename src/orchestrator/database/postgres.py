@@ -4329,6 +4329,11 @@ class PostgresDB:
             )
         """
 
+        # The text form of a UUID, as a pattern literal for the query below.
+        expert_id_pattern = (
+            "'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'"
+        )
+
         async with self.acquire() as conn:
             fetched = await conn.fetch(
                 f"""
@@ -4380,7 +4385,11 @@ class PostgresDB:
                        -- A DB expert's job stores config_name='worker_base'
                        -- (the framework root) and names the expert only by
                        -- id, so the list carries the display name to label it.
-                       j.expert_id, ex.display_name AS expert_display_name,
+                       -- A job whose Expert was sent inline has no id either:
+                       -- it is named by the Expert the copy started from.
+                       j.expert_id,
+                       COALESCE(ex.display_name, template.display_name)
+                           AS expert_display_name,
                        j.assigned_agent_id, j.user_id,
                        j.project_id, j.parent_job_id, j.priority,
                        j.repo_name, j.branch_name, j.merge_status,
@@ -4437,6 +4446,13 @@ class PostgresDB:
                       AND j.id IN (SELECT id FROM matched))
                 LEFT JOIN projects p ON p.id = j.project_id
                 LEFT JOIN experts ex ON ex.id = j.expert_id
+                -- context.expert_based_on is a stored Expert's id or a
+                -- bundled Expert's slug; only an id can be cast and joined.
+                LEFT JOIN experts template
+                  ON j.expert_id IS NULL
+                 AND template.id = CASE
+                         WHEN j.context->>'expert_based_on' ~* {expert_id_pattern}
+                         THEN (j.context->>'expert_based_on')::uuid END
                 LEFT JOIN subtree_counts sc ON sc.root_id = j.id
                 LEFT JOIN LATERAL (
                     SELECT s.id FROM sudo_approval_requests s
