@@ -1062,7 +1062,7 @@ describe('JobListComponent — server-resolved tree', () => {
     expect(component.displayRows().map((row) => row.job.id)).toEqual(['a']);
   });
 
-  it('formats the safe requested, assigned, effective and mismatch projection', async () => {
+  it('names the workspace kind in the line and keeps requested, assigned and in use for the hover', async () => {
     const workspaceJob = job('vm-job', {
       workspace_contract: {
         requested_backend: 'vm',
@@ -1078,13 +1078,57 @@ describe('JobListComponent — server-resolved tree', () => {
     await fixture.whenStable();
     fixture.detectChanges();
 
-    expect(component.workspaceContractSummary(workspaceJob)).toContain(
-      'requested vm · assigned vm · effective unavailable',
+    expect(component.workspaceContractSummary(workspaceJob)).toBe(
+      'Workspace: VM · a different one is running',
     );
-    expect(component.workspaceContractTitle(workspaceJob)).toContain(
-      'mismatch · detail: sandbox_ready_for_vm_assignment',
+    expect(component.workspaceContractTitle(workspaceJob)).toBe(
+      'Requested: VM · assigned: VM · in use: none\n' +
+        'Workspace state: mismatch · detail: sandbox_ready_for_vm_assignment',
     );
     expect(component.workspaceContractSummary(workspaceJob)).not.toContain('ssh');
+  });
+
+  it('says the product name of every workspace kind, never the backend id', () => {
+    const {fixture, component} = mountLogic();
+    fixture.detectChanges();
+    const line = (backend: 'sandbox' | 'vm' | 'virtual' | 'none') =>
+      component.workspaceContractSummary(job(backend, {
+        status: 'processing',
+        workspace_contract: {
+          requested_backend: null, assigned_backend: backend,
+          effective_backend: backend, state: 'ready',
+        },
+      }) as JobSummary);
+
+    expect(line('sandbox')).toBe('Workspace: Container');
+    expect(line('vm')).toBe('Workspace: VM');
+    expect(line('virtual')).toBe('Workspace: Virtual');
+    expect(line('none')).toBe('Workspace: No workspace');
+    // The demo row: nothing requested, a Container assigned and running.
+    const running = job('running', {
+      status: 'processing',
+      workspace_contract: {
+        requested_backend: null, assigned_backend: 'sandbox',
+        effective_backend: 'sandbox', state: 'ready',
+      },
+    }) as JobSummary;
+    expect(component.workspaceContractWarns(running)).toBe(false);
+    expect(component.workspaceContractTitle(running)).toBe(
+      'Requested: default · assigned: Container · in use: Container\n' +
+        'Workspace state: ready · detail: none',
+    );
+    // A job that never dispatched has only what it asked for.
+    expect(component.workspaceContractSummary(job('asked', {
+      status: 'created',
+      workspace_contract: {requested_backend: 'vm', state: 'waiting'},
+    }) as JobSummary)).toBe('Workspace: VM · not ready');
+    // A backend id the Cockpit does not know is shown as it is.
+    expect(component.workspaceContractSummary(job('new-kind', {
+      status: 'processing',
+      workspace_contract: {
+        assigned_backend: 'pod' as never, effective_backend: 'pod' as never, state: 'ready',
+      },
+    }) as JobSummary)).toBe('Workspace: pod');
   });
 
   it('describes a terminal VM without a runtime without claiming cleanup finished', () => {
@@ -1110,31 +1154,28 @@ describe('JobListComponent — server-resolved tree', () => {
       },
     }) as JobSummary;
 
-    expect(component.workspaceContractTitle(disposed)).toBe('VM workspace unavailable');
+    const contract = 'Requested: VM · assigned: VM · in use: none\n';
+    expect(component.workspaceContractTitle(disposed)).toBe(contract + 'VM workspace unavailable');
     for (const status of ['completed', 'failed']) {
       expect(component.workspaceContractTitle(job(status, {
         status, workspace_contract: missingRuntime,
-      }) as JobSummary)).toBe('VM workspace unavailable');
+      }) as JobSummary)).toBe(contract + 'VM workspace unavailable');
     }
     expect(component.workspaceContractTitle(job('blocked', {
       status: 'cancelled', completion_outcome_kind: 'blocked_undelivered',
       workspace_contract: missingRuntime,
-    }) as JobSummary)).toBe('VM workspace unavailable');
+    }) as JobSummary)).toBe(contract + 'VM workspace unavailable');
     expect(component.workspaceContractTitle(cleanupHeld)).toBe(
-      'VM workspace unavailable · Waiting for VM creation cancellation to be reconciled.',
+      contract + 'VM workspace unavailable · Waiting for VM creation cancellation to be reconciled.',
     );
-    expect(component.workspaceContractSummary(disposed)).toBe(
-      'Workspace: requested vm · assigned vm',
-    );
+    expect(component.workspaceContractSummary(disposed)).toBe('Workspace: VM');
     expect(component.workspaceContractWarns(disposed)).toBe(false);
-    // A creation record still pending keeps the full line and the warning.
-    expect(component.workspaceContractSummary(cleanupHeld)).toBe(
-      'Workspace: requested vm · assigned vm · effective unavailable',
-    );
+    // A creation record still pending keeps the note and the warning.
+    expect(component.workspaceContractSummary(cleanupHeld)).toBe('Workspace: VM · not ready');
     expect(component.workspaceContractWarns(cleanupHeld)).toBe(true);
   });
 
-  it('leaves the effective backend out once a stopped job released its sandbox', () => {
+  it('says nothing but the kind once a stopped job released its sandbox', () => {
     const {fixture, component} = mountLogic();
     fixture.detectChanges();
     const released = {
@@ -1147,16 +1188,17 @@ describe('JobListComponent — server-resolved tree', () => {
 
     for (const status of ['completed', 'pending_review', 'failed', 'cancelled']) {
       const stopped = job(status, {status, workspace_contract: released}) as JobSummary;
-      expect(component.workspaceContractSummary(stopped)).toBe(
-        'Workspace: requested default · assigned sandbox',
-      );
+      expect(component.workspaceContractSummary(stopped)).toBe('Workspace: Container');
       expect(component.workspaceContractWarns(stopped)).toBe(false);
+      // The hover still says nothing is in use and what the runtime reports.
+      expect(component.workspaceContractTitle(stopped)).toBe(
+        'Requested: default · assigned: Container · in use: none\n' +
+          'Workspace state: waiting · detail: sandbox_runtime_not_ready',
+      );
     }
     for (const status of ['processing', 'paused', 'created']) {
       const live = job(status, {status, workspace_contract: released}) as JobSummary;
-      expect(component.workspaceContractSummary(live)).toBe(
-        'Workspace: requested default · assigned sandbox · effective unavailable',
-      );
+      expect(component.workspaceContractSummary(live)).toBe('Workspace: Container · not ready');
       expect(component.workspaceContractWarns(live)).toBe(true);
     }
     const recovering = job('recovering', {
@@ -1170,13 +1212,13 @@ describe('JobListComponent — server-resolved tree', () => {
         next_check_at: null, retryable: false, cleanup_pending: true,
       },
     }) as JobSummary;
-    expect(component.workspaceContractSummary(recovering)).toContain('effective unavailable');
+    expect(component.workspaceContractSummary(recovering)).toBe('Workspace: Container · not ready');
     expect(component.workspaceContractWarns(recovering)).toBe(true);
     const failedProvisioning = job('failed-provisioning', {
       status: 'failed',
       workspace_contract: {...released, state: 'failed', failure: 'sandbox_provisioning_failed'},
     }) as JobSummary;
-    expect(component.workspaceContractSummary(failedProvisioning)).toContain('effective unavailable');
+    expect(component.workspaceContractSummary(failedProvisioning)).toBe('Workspace: Container · failed');
     expect(component.workspaceContractWarns(failedProvisioning)).toBe(true);
   });
 
@@ -1191,10 +1233,11 @@ describe('JobListComponent — server-resolved tree', () => {
       failure: 'vm_runtime_not_ready',
     };
 
+    const vmContract = 'Requested: VM · assigned: VM · in use: none\n';
     for (const status of ['processing', 'paused', 'pending_review']) {
       expect(component.workspaceContractTitle(job(status, {
         status, workspace_contract: waiting,
-      }) as JobSummary)).toBe('Workspace state: waiting · detail: vm_runtime_not_ready');
+      }) as JobSummary)).toBe(vmContract + 'Workspace state: waiting · detail: vm_runtime_not_ready');
     }
     expect(component.workspaceContractTitle(job('capacity', {
       status: 'paused', workspace_contract: waiting,
@@ -1203,11 +1246,13 @@ describe('JobListComponent — server-resolved tree', () => {
         stage: 'creation', state: 'reconciling', reason_code: 'capacity_wait',
         message: 'Waiting for VM capacity.', resumable: false,
       },
-    }) as JobSummary)).toBe('Workspace state: waiting · detail: vm_runtime_not_ready');
+    }) as JobSummary)).toBe(vmContract + 'Workspace state: waiting · detail: vm_runtime_not_ready');
     expect(component.workspaceContractTitle(job('retained', {
       status: 'completed',
       workspace_contract: {...waiting, state: 'ready', failure: null, effective_backend: 'vm'},
-    }) as JobSummary)).toBe('Workspace state: ready · detail: none');
+    }) as JobSummary)).toBe(
+      'Requested: VM · assigned: VM · in use: VM\nWorkspace state: ready · detail: none',
+    );
     expect(component.workspaceContractTitle(job('recovering', {
       status: 'cancelled', workspace_contract: waiting,
       workspace_recovery: {
@@ -1218,11 +1263,14 @@ describe('JobListComponent — server-resolved tree', () => {
         deadline_at: '2026-09-16T08:15:00Z',
         next_check_at: null, retryable: false, cleanup_pending: true,
       },
-    }) as JobSummary)).toBe('Workspace state: waiting · detail: vm_runtime_not_ready');
+    }) as JobSummary)).toBe(vmContract + 'Workspace state: waiting · detail: vm_runtime_not_ready');
     expect(component.workspaceContractTitle(job('sandbox', {
       status: 'cancelled',
       workspace_contract: {...waiting, assigned_backend: 'sandbox', failure: 'sandbox_runtime_not_ready'},
-    }) as JobSummary)).toBe('Workspace state: waiting · detail: sandbox_runtime_not_ready');
+    }) as JobSummary)).toBe(
+      'Requested: VM · assigned: Container · in use: none\n' +
+        'Workspace state: waiting · detail: sandbox_runtime_not_ready',
+    );
   });
 });
 

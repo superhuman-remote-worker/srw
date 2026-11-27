@@ -4,6 +4,7 @@ import {
   ElementRef,
   computed,
   effect,
+  inject,
   input,
   output,
   signal,
@@ -11,9 +12,10 @@ import {
 } from '@angular/core';
 import {DatePipe} from '@angular/common';
 import {RouterLink} from '@angular/router';
-import {TranslocoModule} from '@jsverse/transloco';
+import {TranslocoModule, TranslocoService} from '@jsverse/transloco';
 import {
   Job,
+  JobModelSource,
   JobProgress,
   JobSubagent,
   JobSubagentStatus,
@@ -31,6 +33,11 @@ import {subagentStatusTone} from '../../core/util/subagent-status';
 import {jobPhases, phasesValueKey} from '../../core/util/phases';
 import {jobDisplayName} from '../../core/util/job-name';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
+import {
+  workspaceContractTitle,
+  workspaceTier,
+  workspaceTierKey,
+} from '../../core/util/workspace-contract-presentation';
 import {LiveSession} from '../../core/models/live-session.model';
 import {JobLiveSessionPanelComponent} from './job-live-session-panel.component';
 
@@ -79,16 +86,18 @@ export interface JobDetailState {
 }
 
 /**
- * The model a job actually ran on, or null when the client cannot know it.
+ * The model a job runs on, or null when nothing names it.
  *
- * `config_override.llm.model` is the only reliable source: `resolved_config`
- * comes back empty for ordinary jobs (checked against a real job on k3d), and
- * the list payload carries neither. When no override is set the model is
- * whatever the expert's config resolves to server-side, which the client cannot
- * see — so this returns null and the panel says "expert default" rather than
- * inventing a name.
+ * The single-job read answers `model` from the job's frozen configuration:
+ * admission resolves and freezes it, so it is known before the first dispatch
+ * and stays what the job runs on. The list row carries no model. A read
+ * without the field (an older server) leaves only the model the job's own
+ * override names; with neither, the panel says the model is unknown rather
+ * than inventing a name.
  */
 export function jobModelLabel(detail: Job | null): string | null {
+  const named = typeof detail?.model === 'string' ? detail.model.trim() : '';
+  if (named) return named;
   const raw = detail?.config_override;
   const override = typeof raw === 'string' ? safeParse(raw) : raw;
   const llm = (override as Record<string, unknown> | null)?.['llm'];
@@ -96,19 +105,53 @@ export function jobModelLabel(detail: Job | null): string | null {
   return typeof model === 'string' && model.trim() ? model.trim() : null;
 }
 
+/** Sources the panel words. A model set on the job itself needs no note. */
+const NOTED_MODEL_SOURCES: ReadonlySet<JobModelSource> = new Set<JobModelSource>([
+  'expert',
+  'account_default',
+  'system_default',
+]);
+
+/**
+ * Where the job's model came from when it was not set on the job: its Expert,
+ * the owner's default or the installation's. Null for a model set on the job,
+ * and for a job admitted before the source was recorded: nothing is guessed
+ * from an Expert or a default as they are today.
+ */
+export function jobModelSource(detail: Job | null): JobModelSource | null {
+  const source = detail?.model_source;
+  return source && NOTED_MODEL_SOURCES.has(source) && jobModelLabel(detail) ? source : null;
+}
+
+/** Framework roots a job stores as `config_name` when its Expert is not a bundled one. */
+const STRUCTURAL_CONFIG_NAMES: ReadonlySet<string> = new Set([
+  'worker_base',
+  'session_base',
+  'subagent_base',
+  'expert_base',
+  'default',
+  'defaults',
+]);
+
 /**
  * What the panel names a job's expert by.
  *
- * A DB (account/global) expert's job stores `config_name: 'worker_base'` — the
- * framework root, which tells a reader nothing — and identifies the expert
- * only by id, so the list carries its display name. A bundled expert has no
- * display name there and keeps its config name; older rows carry neither.
+ * A job whose Expert is a stored one, or was sent inline by the create form,
+ * stores `config_name: 'worker_base'` — the framework root, which tells a
+ * reader nothing. The server names the Expert instead: the list row where a
+ * join or the bundled catalogue can, the single-job read always (it has the
+ * job's frozen configuration, so an inline Expert that only names itself is
+ * named there). The loaded detail therefore wins over the row. A config name
+ * is the last resort, and never a framework root.
  */
 export function jobExpertLabel(
   job: Pick<JobSummary, 'config_name' | 'expert_display_name'>,
+  detail: Pick<Job, 'expert_display_name'> | null = null,
 ): string | null {
-  const name = job.expert_display_name?.trim();
-  return name || job.config_name || null;
+  const name = detail?.expert_display_name?.trim() || job.expert_display_name?.trim();
+  if (name) return name;
+  const config = job.config_name?.trim();
+  return config && !STRUCTURAL_CONFIG_NAMES.has(config) ? config : null;
 }
 
 /**
@@ -187,15 +230,13 @@ export function costDisplay(usage: JobUsage | null): CostDisplay {
 /**
  * Which workspace backend the job actually got, from the safe projection the
  * list row already carries. Falls back down the chain because a job that never
- * dispatched has only a requested backend.
+ * dispatched has only a requested backend. The panel shows it by its product
+ * name ("Container" for `sandbox`).
  */
 export function workspaceBackendLabel(
   contract: WorkspaceContractProjection | null | undefined,
 ): string | null {
-  if (!contract) return null;
-  const backend =
-    contract.effective_backend || contract.assigned_backend || contract.requested_backend;
-  return backend ? String(backend) : null;
+  return workspaceTier(contract);
 }
 
 /** Small costs need more than 2 decimals to avoid rendering as $0.00. */
@@ -351,9 +392,9 @@ export function failureReason(
             <app-badge tone="neutral" size="xs">{{ job().origin || 'user' }}</app-badge>
           </span>
         </div>
-        <div class="fact">
+        <div class="fact" data-testid="job-expert-fact">
           <span class="fact-label">{{ 'jobs.detail.expert' | transloco }}</span>
-          <span class="fact-value">{{ expertLabel() || '—' }}</span>
+          <span class="fact-value" [class.muted]="!expertLabel()">{{ expertLabel() || '—' }}</span>
         </div>
         @if (phasesKey(); as key) {
           <div class="fact" data-testid="job-phases-fact">
@@ -361,16 +402,37 @@ export function failureReason(
             <span class="fact-value">{{ key | transloco }}</span>
           </div>
         }
-        <div class="fact">
+        <div class="fact" data-testid="job-model-fact">
           <span class="fact-label">{{ 'jobs.detail.model' | transloco }}</span>
-          <span class="fact-value" [class.muted]="!modelLabel()">
-            {{ modelLabel() || ('jobs.detail.modelDefault' | transloco) }}
-          </span>
+          @if (modelLabel(); as model) {
+            <span class="fact-value">{{ model }}</span>
+            @if (modelSource(); as source) {
+              <span
+                class="fact-note"
+                data-testid="job-model-source"
+                [title]="('jobs.detail.modelSourceHint.' + source) | transloco"
+              >{{ ('jobs.detail.modelSource.' + source) | transloco }}</span>
+            }
+          } @else {
+            <!-- The model comes with the lazy load: a dash until it answered,
+                 "Unknown" only once it did and named none. -->
+            <span class="fact-value muted">
+              {{ detailPending() ? '—' : ('jobs.detail.unknown' | transloco) }}
+            </span>
+          }
         </div>
-        <div class="fact">
+        <div class="fact" data-testid="job-workspace-fact">
           <span class="fact-label">{{ 'jobs.detail.workspace' | transloco }}</span>
-          <span class="fact-value" [class.muted]="!workspaceLabel()">
-            {{ workspaceLabel() || ('jobs.detail.unknown' | transloco) }}
+          <span
+            class="fact-value"
+            [class.muted]="!workspaceLabel()"
+            [attr.title]="workspaceTitle() || null"
+          >
+            @if (workspaceNameKey(); as key) {
+              {{ key | transloco }}
+            } @else {
+              {{ workspaceLabel() || ('jobs.detail.unknown' | transloco) }}
+            }
           </span>
         </div>
         <div class="fact">
@@ -748,6 +810,14 @@ export function failureReason(
       .muted {
         color: var(--text-muted);
       }
+      /* Where a value came from, on its own line under the value: the facts
+         sit in narrow columns, where a suffix would wrap mid-phrase. */
+      .fact-note {
+        align-self: flex-start;
+        color: var(--text-muted);
+        font-size: 11px;
+        cursor: help;
+      }
       .detail-loading {
         display: flex;
         align-items: center;
@@ -1004,6 +1074,7 @@ export function failureReason(
   ],
 })
 export class JobDetailPanelComponent {
+  private readonly transloco = inject(TranslocoService);
   readonly lifecycleReasonKey = workspaceLifecycleReasonKey;
   readonly jobName = jobDisplayName;
   readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
@@ -1154,7 +1225,13 @@ export class JobDetailPanelComponent {
    */
   readonly subtreeJobCount = computed(() => this.data()?.usageSubtree?.job_count ?? 0);
   readonly modelLabel = computed(() => jobModelLabel(this.data()?.detail ?? null));
-  readonly expertLabel = computed(() => jobExpertLabel(this.job()));
+  readonly modelSource = computed(() => jobModelSource(this.data()?.detail ?? null));
+  /** True until the single-job read answered (or failed) for the first time. */
+  readonly detailPending = computed(() => {
+    const data = this.data();
+    return data === null || data.loading;
+  });
+  readonly expertLabel = computed(() => jobExpertLabel(this.job(), this.data()?.detail ?? null));
   readonly phasesKey = computed(() => jobPhasesFactKey(this.job(), this.data()?.detail ?? null));
 
   readonly durationLabel = computed(() =>
@@ -1169,6 +1246,17 @@ export class JobDetailPanelComponent {
   readonly workspaceLabel = computed(() =>
     workspaceBackendLabel(this.job().workspace_contract),
   );
+  /** The product name's i18n key; null for a backend id the Cockpit does not know. */
+  readonly workspaceNameKey = computed(() => workspaceTierKey(this.workspaceLabel()));
+
+  /**
+   * What was requested, assigned and is in use, as the fact's hover text.
+   * A method, not a computed: a translation is not a signal, so a computed
+   * would keep the first language's text.
+   */
+  workspaceTitle(): string {
+    return workspaceContractTitle(this.job(), this.transloco);
+  }
 
   /** Token totals per model, biggest first — the per-resource split, folded. */
   readonly perModel = computed(() => {

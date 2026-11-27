@@ -993,8 +993,15 @@
     "projectUnknown": "Unbekanntes Projekt",
     "failureReason": "Grund",
     "workspace": {
-      "summary": "Arbeitsbereich: angefordert {{requested}} · zugewiesen {{assigned}} · wirksam {{effective}}",
-      "summaryStopped": "Arbeitsbereich: angefordert {{requested}} · zugewiesen {{assigned}}",
+      "summary": "Workspace: {{tier}}",
+      "summaryNotReady": "Workspace: {{tier}} · {{note}}",
+      "notReady": {
+        "waiting": "nicht bereit",
+        "failed": "fehlgeschlagen",
+        "mismatch": "ein anderer läuft",
+        "invalid": "ungültig"
+      },
+      "detail": "Angefordert: {{requested}} · zugewiesen: {{assigned}} · in Verwendung: {{effective}}",
       "state": "Arbeitsbereichsstatus: {{state}} · Detail: {{failure}}",
       "terminalUnavailable": "VM-Arbeitsbereich nicht verfügbar",
       "terminalUnavailableWithPending": "VM-Arbeitsbereich nicht verfügbar · {{message}}",
@@ -1202,7 +1209,16 @@
       "pausedReason": "Warum er pausiert ist",
       "loading": "Details werden geladen…",
       "model": "Modell",
-      "modelDefault": "Experten-Standard",
+      "modelSource": {
+        "expert": "vom Experten",
+        "account_default": "Konto-Standard",
+        "system_default": "System-Standard"
+      },
+      "modelSourceHint": {
+        "expert": "Am Job wurde kein Modell gesetzt. Sein Experte gibt dieses vor.",
+        "account_default": "Weder am Job noch an seinem Experten wurde ein Modell gesetzt. Dies ist das Standardmodell des Kontos, das den Job gestartet hat.",
+        "system_default": "Weder am Job, an seinem Experten noch am Konto, das ihn gestartet hat, wurde ein Modell gesetzt. Dies ist das Standardmodell der Installation."
+      },
       "origin": "Herkunft",
       "scopeCovers": "Summiert über {{count}} Jobs — diesen Job und alle darunter liegenden Teil-Jobs, unabhängig vom aktuellen Filter.",
       "scopeJob": "Dieser Job",

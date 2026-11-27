@@ -2625,6 +2625,12 @@ export interface WorkspaceLifecycleView {
   next_retry_at?: string | null;
 }
 
+/**
+ * Where a job's model came from: its own settings, its Expert, the default
+ * model of the account that started it, or the installation's default model.
+ */
+export type JobModelSource = 'job' | 'expert' | 'account_default' | 'system_default';
+
 export interface Job {
   id: string;
   /** The task text the job was created from. */
@@ -2633,6 +2639,15 @@ export interface Job {
   title?: string | null;
   document_path?: string | null;
   config_name: string | null;
+  /** The name of the Expert the job runs as; null when nothing names it.
+   *  Absent from older responses. */
+  expert_display_name?: string | null;
+  /** The model the job runs on, from its frozen configuration; null when
+   *  unknown. Absent from older responses. */
+  model?: string | null;
+  /** Null for a job admitted before the source was recorded, unless its own
+   *  settings name the model. Absent from older responses. */
+  model_source?: JobModelSource | null;
   /** JSONB can arrive as JSON text; normalize before reading its fields. */
   config_override?: Record<string, unknown> | string | null;
   assigned_agent_id?: string | null;

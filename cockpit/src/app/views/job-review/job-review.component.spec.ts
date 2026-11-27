@@ -384,9 +384,11 @@ describe('JobReviewComponent delivery section', () => {
     });
     const text = (root.textContent ?? '').replace(/\s+/g, ' ').trim();
 
-    expect(text).toContain('Workspace: requested vm · assigned vm · effective vm');
+    // The product name in the line; requested, assigned and in use on hover.
+    expect(text).toContain('Workspace: VM');
+    expect(text).not.toContain('requested');
     expect(root.querySelector('.workspace-contract')?.getAttribute('title')).toBe(
-      'Workspace state: ready · detail: none',
+      'Requested: VM · assigned: VM · in use: VM\nWorkspace state: ready · detail: none',
     );
     expect(text).not.toContain('ssh_host');
     expect(text).not.toContain('private.svc');

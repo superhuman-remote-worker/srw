@@ -993,8 +993,15 @@
     "projectUnknown": "Unknown project",
     "failureReason": "Reason",
     "workspace": {
-      "summary": "Workspace: requested {{requested}} · assigned {{assigned}} · effective {{effective}}",
-      "summaryStopped": "Workspace: requested {{requested}} · assigned {{assigned}}",
+      "summary": "Workspace: {{tier}}",
+      "summaryNotReady": "Workspace: {{tier}} · {{note}}",
+      "notReady": {
+        "waiting": "not ready",
+        "failed": "failed",
+        "mismatch": "a different one is running",
+        "invalid": "invalid"
+      },
+      "detail": "Requested: {{requested}} · assigned: {{assigned}} · in use: {{effective}}",
       "state": "Workspace state: {{state}} · detail: {{failure}}",
       "terminalUnavailable": "VM workspace unavailable",
       "terminalUnavailableWithPending": "VM workspace unavailable · {{message}}",
@@ -1202,7 +1209,16 @@
       "pausedReason": "Why it is paused",
       "loading": "Loading details…",
       "model": "Model",
-      "modelDefault": "Expert default",
+      "modelSource": {
+        "expert": "from the Expert",
+        "account_default": "account default",
+        "system_default": "system default"
+      },
+      "modelSourceHint": {
+        "expert": "No model was set on the job. Its Expert names this one.",
+        "account_default": "No model was set on the job or its Expert. This is the default model of the account that started the job.",
+        "system_default": "No model was set on the job, its Expert or the account that started it. This is the installation's default model."
+      },
       "origin": "Origin",
       "scopeCovers": "Summed across {{count}} jobs — this job and every sub-job beneath it, whether or not the current filter shows them.",
       "scopeJob": "This job",

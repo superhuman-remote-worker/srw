@@ -115,8 +115,11 @@ export interface JobSummary {
   /** The account/global Expert the job ran; null for a bundled expert. */
   expert_id?: string | null;
   /**
-   * That Expert's display name. A DB expert's job stores `config_name`
-   * `worker_base` (the framework root), so this is what names the expert.
+   * The display name of the Expert the job runs as, where the list can name
+   * it: a stored Expert, the Expert an inline copy started from, or a bundled
+   * one. Such a job often stores `config_name` `worker_base` (the framework
+   * root), so this is what names the expert. Null for an inline Expert that
+   * only names itself: the single-job read names that one.
    */
   expert_display_name?: string | null;
   user_id?: string | null;
