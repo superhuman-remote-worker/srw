@@ -43,7 +43,7 @@ class TestDatasourceToolCategories:
 
     def test_read_only_managed_connector_gets_read_tools(self):
         cats = datasource_tool_categories([_ds("postgresql", read_only=True)])
-        assert cats["sql"] == ["sql_query", "sql_schema"]
+        assert cats["sql"] == ["sql_query", "sql_export", "sql_schema"]
         # Other categories stripped, not omitted — stale tools from a
         # previously attached datasource must not survive.
         assert cats["graph"] == []
@@ -87,7 +87,7 @@ class TestDatasourceToolCategories:
                 _ds("postgresql", read_only=True, name="b"),
             ]
         )
-        assert cats["sql"] == ["sql_query", "sql_schema"]
+        assert cats["sql"] == ["sql_query", "sql_export", "sql_schema"]
 
     def test_unmapped_types_are_ignored(self):
         # "repository" is deliberately excluded here — it is now mapped (to

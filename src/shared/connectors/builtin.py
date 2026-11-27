@@ -471,11 +471,11 @@ POSTGRESQL_SPEC = _managed(
     "postgresql",
     "PostgreSQL",
     "sql",
-    ("sql_query", "sql_schema"),
-    ("sql_query", "sql_schema", "sql_execute"),
+    ("sql_query", "sql_export", "sql_schema"),
+    ("sql_query", "sql_export", "sql_schema", "sql_execute"),
     read_only_enforced_by=(
-        "Only the read tools are bound, and sql_query runs in a READ ONLY "
-        "transaction; the login in the URL is the connector's own."
+        "Only the read tools are bound, and sql_query and sql_export run in a "
+        "READ ONLY transaction; the login in the URL is the connector's own."
     ),
 )
 NEO4J_SPEC = _managed(

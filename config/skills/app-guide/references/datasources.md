@@ -48,7 +48,8 @@ When a job or session starts with a connector attached, the agent
 automatically gets the matching access:
 
 - An MCP server contributes its discovered, namespaced tools.
-- A PostgreSQL connector gives it SQL query and schema-inspection tools.
+- A PostgreSQL connector gives it SQL query and schema-inspection tools, and
+  a tool that writes a query's rows into a workspace file for analysis.
 - A MongoDB connector gives it query, aggregation, and schema tools.
 - A Neo4j connector gives it graph (Cypher) query and schema tools.
 - A WebDAV connector gives it cloud file tools.

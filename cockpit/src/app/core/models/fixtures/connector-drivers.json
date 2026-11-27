@@ -744,9 +744,10 @@
           "rank": 0,
           "tools": [
             "sql_query",
+            "sql_export",
             "sql_schema"
           ],
-          "enforced_by": "Only the read tools are bound, and sql_query runs in a READ ONLY transaction; the login in the URL is the connector's own.",
+          "enforced_by": "Only the read tools are bound, and sql_query and sql_export run in a READ ONLY transaction; the login in the URL is the connector's own.",
           "advisory": false
         },
         {
@@ -754,6 +755,7 @@
           "rank": 1,
           "tools": [
             "sql_query",
+            "sql_export",
             "sql_schema",
             "sql_execute"
           ],

@@ -1839,6 +1839,7 @@
           "examples": [
             [
               "sql_query",
+              "sql_export",
               "sql_schema",
               "sql_execute"
             ]

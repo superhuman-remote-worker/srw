@@ -2,6 +2,7 @@
 
 Provides PostgreSQL operations:
 - SQL query execution (read-only SELECT)
+- Export of a query's rows into a workspace file (read-only SELECT)
 - Schema inspection (tables, columns, types, constraints)
 - SQL statement execution (INSERT, UPDATE, DELETE, DDL)
 
@@ -14,11 +15,14 @@ import json
 import logging
 import threading
 import weakref
-from typing import Any, Callable, List
+from itertools import chain
+from typing import Any, Callable, List, Literal
 
 from langchain_core.tools import tool
+from shared.runtime.core.workspace_backend import WorkspaceUnavailableError
 
 from agent.tools.context import ToolContext
+from agent.tools.sql.export import ExportRefused, export_refusal, export_rows
 
 from shared.tool_catalog.definitions import (
     SQL_TOOLS_METADATA as SQL_TOOLS_METADATA,
@@ -56,6 +60,17 @@ def _connection_lock(conn: Any) -> threading.Lock:
         return lock
 
 
+def _begin_read_only(cur: Any) -> None:
+    """Make the transaction that the next statement runs in read-only.
+
+    The model's text must follow over the extended protocol
+    (``execute(prepare=True)`` or ``stream()``), which accepts one statement
+    only. The simple protocol would run "COMMIT; DELETE ..." and write after
+    the read-only transaction.
+    """
+    cur.execute("SET TRANSACTION READ ONLY")
+
+
 def create_postgresql_tools(context: ToolContext) -> List[Any]:
     """Create PostgreSQL tools with injected context.
 
@@ -80,6 +95,9 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
 
         return wrapper
 
+    def export_bound() -> bool:
+        return "sql_export" in (getattr(context, "_resolved_tool_names", None) or ())
+
     @tool
     @one_at_a_time
     def sql_query(query: str) -> str:
@@ -99,11 +117,7 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
 
         try:
             with conn.cursor() as cur:
-                # Use a read-only transaction
-                cur.execute("SET TRANSACTION READ ONLY")
-                # prepare=True sends the query over the extended protocol, which
-                # accepts one statement only. The simple protocol would run
-                # "COMMIT; DELETE ..." and write after the read-only transaction.
+                _begin_read_only(cur)
                 cur.execute(query, prepare=True)
 
                 if cur.description is None:
@@ -133,6 +147,10 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
 
                 if total_available > 100:
                     result_str += f"\n\n... showing 100 of {total_available} rows"
+                    if export_bound():
+                        result_str += (
+                            ". sql_export writes all of them to a workspace file."
+                        )
 
                 return result_str
 
@@ -143,6 +161,89 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
             except Exception:
                 pass
             return f"Error executing query: {str(e)}"
+
+    @tool
+    @one_at_a_time
+    def sql_export(
+        query: str,
+        path: str,
+        format: Literal["csv", "jsonl"] = "csv",
+        overwrite: bool = False,
+    ) -> str:
+        """Run a read-only SQL query and write all of its rows to a workspace file.
+
+        Use this instead of sql_query when you need the rows themselves and
+        there are more than about 100 of them, for example to analyse them with
+        pandas in the shell. The rows go straight from the database into the
+        file; they do not pass through your context, so never copy query
+        results into write_file by hand.
+
+        Args:
+            query: A valid SQL SELECT query. Only SELECT queries are allowed.
+            path: Path for the file, relative to the workspace root
+                (e.g., "work/daily_sales.csv"). Parent directories are created.
+            format: "csv" (header row, NULL as an empty field) or "jsonl" (one
+                JSON object per row, keeps NULL and nested JSON values).
+            overwrite: Replace the file if it already exists. Without it an
+                existing file is left alone and the call fails.
+
+        Returns:
+            The row and column count, the absolute path and the first lines of
+            the file. The rows themselves are not returned.
+
+        One file holds at most 1,000,000 rows and 100 MB. Past either limit
+        nothing is written; export a part at a time then (a WHERE range, or
+        ORDER BY with LIMIT and OFFSET) or aggregate in SQL. A query without
+        rows writes no file.
+        """
+        if not conn:
+            return "Error: No PostgreSQL connection available"
+
+        refusal = export_refusal(context, path, overwrite=overwrite)
+        if refusal:
+            return refusal
+
+        try:
+            with conn.cursor() as cur:
+                _begin_read_only(cur)
+                # stream() fetches row by row instead of loading the result,
+                # and sends the query over the extended protocol as
+                # execute(prepare=True) does.
+                rows = cur.stream(query)
+                try:
+                    first = next(rows, None)
+                    if first is None:
+                        return "Query returned 0 rows; no file was written."
+                    columns = [desc[0] for desc in cur.description]
+                    return export_rows(
+                        context, path, columns, chain([first], rows), fmt=format
+                    )
+                finally:
+                    # Before the rollback: an unfinished stream holds the
+                    # connection, and closing it cancels the query.
+                    rows.close()
+        except ExportRefused as e:
+            return str(e)
+        except WorkspaceUnavailableError:
+            raise
+        except Exception as e:
+            # The driver's own complaint (no SQLSTATE) about a statement that
+            # ran but has no rows to stream, such as a lone COMMIT.
+            if (
+                type(e).__name__ == "ProgrammingError"
+                and getattr(e, "sqlstate", "") is None
+            ):
+                return (
+                    "Query executed but returned no result set. sql_export "
+                    "needs a SELECT query."
+                )
+            return f"Error executing query: {str(e)}"
+        finally:
+            # End the read-only transaction; never leave a broken one.
+            try:
+                conn.rollback()
+            except Exception:
+                pass
 
     @tool
     @one_at_a_time
@@ -319,6 +420,7 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
 
     return [
         sql_query,
+        sql_export,
         sql_schema,
         sql_execute,
     ]

@@ -96,6 +96,7 @@ WRITE_TOOLS = frozenset(
         "kb_delete",
         "generate_image",
         "compose_images",
+        "sql_export",
     }
 )
 #: Argument names that carry a workspace path on the write tools.

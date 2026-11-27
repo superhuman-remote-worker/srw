@@ -2604,7 +2604,11 @@ class TestJobStartBundle:
         (entry,) = bundle.datasources
         assert entry["project_read_only"] is True
         assert entry["credentials"] == {}  # a read-only Postgres entry's rule
-        assert bundle.config_override["tools"]["sql"] == ["sql_query", "sql_schema"]
+        assert bundle.config_override["tools"]["sql"] == [
+            "sql_query",
+            "sql_export",
+            "sql_schema",
+        ]
 
     @pytest.mark.asyncio
     async def test_a_lite_config_error_fails_the_job(self, bundle_env, monkeypatch):

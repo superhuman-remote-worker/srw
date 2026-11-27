@@ -675,7 +675,7 @@ tools:
 | `loop` | Loop-campaign planning; set per job by a planner loop, not in bundled configs | `loop_plan` |
 | `product_help` | Product guide and capability readers for sessions | `read_product_guide`, `get_product_capabilities` |
 | `graph` | Neo4j datasource | `cypher_query`, `cypher_execute`, `get_database_schema` |
-| `sql` | PostgreSQL datasource | `sql_query`, `sql_schema`, `sql_execute` |
+| `sql` | PostgreSQL datasource | `sql_query`, `sql_export`, `sql_schema`, `sql_execute` |
 | `mongodb` | MongoDB datasource | `mongo_query`, `mongo_aggregate`, `mongo_schema`, `mongo_insert`, `mongo_update` |
 | `webdav` | WebDAV / cloud-storage datasource | `webdav_list`, `webdav_read`, `webdav_info`, `webdav_write`, `webdav_delete` |
 | `repo` | Write to an attached repository datasource | `repo_checkout`, `repo_commit`, `repo_push`, `repo_pull`, `repo_open_pr`, `repo_pr_status` |

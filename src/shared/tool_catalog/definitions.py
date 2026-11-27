@@ -1712,6 +1712,25 @@ SQL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "short_description": "Execute a read-only SQL query against PostgreSQL.",
         "phases": ["tactical"],
     },
+    "sql_export": {
+        "module": "sql.postgresql",
+        "function": "sql_export",
+        "description": (
+            "Run a read-only SQL query and write all of its rows to a workspace "
+            "file (CSV or JSONL)"
+        ),
+        "category": "sql",
+        # Reads the database; what it changes is a workspace file.
+        "effect": "write",
+        "defer_to_workspace": True,
+        "short_description": (
+            "Run a read-only SQL query and write all of its rows to a workspace "
+            "file (CSV or JSONL), to analyse there. Use it instead of sql_query "
+            "for more than about 100 rows; it returns the row count and the "
+            "first lines, not the rows."
+        ),
+        "phases": ["tactical"],
+    },
     "sql_schema": {
         "module": "sql.postgresql",
         "function": "sql_schema",

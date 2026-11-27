@@ -23,6 +23,7 @@ from shared.connectors.contract import DriverSpec, bound_read_only
 #: What each managed-connection tool does, by tool name.
 TOOL_HELP: dict[str, str] = {
     "sql_query": "execute SELECT queries",
+    "sql_export": "write the rows of a SELECT query to a workspace file",
     "sql_schema": "inspect tables, columns, types, constraints",
     "sql_execute": "execute write statements (INSERT, UPDATE, DELETE, DDL)",
     "cypher_query": "execute read-only Cypher queries",

@@ -2007,6 +2007,7 @@ class TestSendSessionAttachPayload:
         assert entry["project_read_only"] is True
         assert payload["config_override"]["tools"]["sql"] == [
             "sql_query",
+            "sql_export",
             "sql_schema",
         ]
 
