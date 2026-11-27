@@ -103,13 +103,17 @@ logger = logging.getLogger(__name__)
 # open until the container is Ready, instead of being refused at once: the
 # claimant would release, back off (5 s, 10 s, 20 s, ...) and learn about Ready
 # only when that backoff ran out. The wait stays under the executor's 30 s
-# request timeout; each second it runs the Session's single-flight workspace
+# request timeout; twice a second it runs the Session's single-flight workspace
 # reconcile, which observes the Pod and publishes Ready (what the agent's
 # workspace poll does for a Session that starts on a Container). A create that
 # takes longer answers 425 with ``Retry-After``, and the next claim waits
 # again.
+#
+# The poll is half a second because the pass that finds the Pod Ready still
+# has to authenticate over SSH and read its identity (about 0.7 s on k3d): at
+# one second the bundle answered up to 2.1 s after the Pod's Ready condition.
 WORKSPACE_UPGRADE_CLAIM_WAIT_SECONDS = 20.0
-WORKSPACE_UPGRADE_CLAIM_POLL_SECONDS = 1.0
+WORKSPACE_UPGRADE_CLAIM_POLL_SECONDS = 0.5
 WORKSPACE_UPGRADE_RETRY_AFTER_SECONDS = 1
 
 
