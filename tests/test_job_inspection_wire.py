@@ -402,6 +402,55 @@ async def test_id_bounds_reach_the_readers_and_only_when_sent(inspection_wire):
 
 
 @pytest.mark.asyncio
+async def test_row_kinds_reach_the_audit_reader_and_only_when_sent(inspection_wire):
+    """`kinds`, `tool` and `tool_except` are optional and repeatable: a caller
+    that sends none reaches the reader with the arguments it always had
+    (pinned above), so the MCP tools' one-category `filter` is untouched."""
+    inspection_wire.audit.is_available = True
+    response = await get(
+        inspection_wire,
+        f"{JOB_PATH}/audit",
+        params=[
+            ("kinds", "llm"),
+            ("kinds", "tool"),
+            ("kinds", "error"),
+            ("tool_except", "read_file"),
+            ("tool_except", "write_file"),
+            ("after_id", "0"),
+            ("lean", "true"),
+        ],
+    )
+    assert response.status_code == 200
+    inspection_wire.audit.get_job_audit.assert_awaited_once_with(
+        job_id=JOB,
+        page=1,
+        page_size=50,
+        offset=None,
+        limit=None,
+        order="asc",
+        filter_category="all",
+        lean=True,
+        after_id=0,
+        kinds=["llm", "tool", "error"],
+        tool_names_except=["read_file", "write_file"],
+    )
+
+    inspection_wire.audit.get_job_audit.reset_mock()
+    response = await get(
+        inspection_wire, f"{JOB_PATH}/audit", params=[("tool", "cite_web")]
+    )
+    assert response.status_code == 200
+    assert inspection_wire.audit.get_job_audit.await_args.kwargs["tool_names"] == [
+        "cite_web"
+    ]
+    assert "kinds" not in inspection_wire.audit.get_job_audit.await_args.kwargs
+
+    for bad in ([("kinds", "everything")], [("kinds", "")]):
+        response = await get(inspection_wire, f"{JOB_PATH}/audit", params=bad)
+        assert response.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_request_outage_is_reported_before_any_authorization(inspection_wire):
     inspection_wire.denied = True
     response = await get(inspection_wire, "/api/requests/opaque")

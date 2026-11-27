@@ -636,6 +636,178 @@ async def test_audit_keyset_keeps_the_filter_the_stitch_and_the_lean_shape(seede
         await s.disconnect()
 
 
+def _tool_rows(writer, job, now, name, *, success=None):
+    """One tool call: its pre row, and its post row when ``success`` is given."""
+    pre = writer.insert_audit_pre(
+        {
+            **_pre_row(job, "tool", now),
+            "payload": {"tool": {"name": name, "arguments": {"path": "x"}}},
+        }
+    )
+    if success is not None:
+        writer.insert_audit_post(
+            pre,
+            {"tool": {"success": success, "error": None if success else "no"}},
+            5,
+            None,
+        )
+    return pre
+
+
+async def test_audit_kinds_filter_combines_and_keeps_total_and_cursor(seeded):
+    """The workbench hides and shows row types that combine ("everything
+    except memory"). The set is applied to the count, the pages and the id
+    cursor alike, and ``step_number`` stays the row's number in the job."""
+    now = datetime.now(timezone.utc)
+    job = str(uuid4())
+    w = SyncAuditWriter(seeded["dsn"])
+    # step: 1 initialize, 2 memory_retrieve, 3 knowledge_inject, 4 llm,
+    # 5 read_file ok, 6 edit_file FAILED, 7 shell_execute (still running),
+    # 8 memory_inject, 9 llm, 10 cite_web ok, 11 warning, 12 error,
+    # 13 phase_complete, 14 audit_receipt
+    w.insert_audit_pre(_pre_row(job, "initialize", now))
+    w.insert_audit_pre(_pre_row(job, "memory_retrieve", now))
+    w.insert_audit_pre(_pre_row(job, "knowledge_inject", now))
+    w.insert_audit_pre(_pre_row(job, "llm", now))
+    _tool_rows(w, job, now, "read_file", success=True)
+    _tool_rows(w, job, now, "edit_file", success=False)
+    _tool_rows(w, job, now, "shell_execute")
+    w.insert_audit_pre(_pre_row(job, "memory_inject", now))
+    w.insert_audit_pre(_pre_row(job, "llm", now))
+    _tool_rows(w, job, now, "cite_web", success=True)
+    w.insert_audit_pre(_pre_row(job, "warning", now))
+    w.insert_audit_pre(_pre_row(job, "error", now))
+    w.insert_audit_pre(_pre_row(job, "phase_complete", now))
+    w.insert_audit_pre(_pre_row(job, "audit_receipt", now))
+    w.close()
+
+    s = await _store(seeded["dsn"])
+
+    async def steps(**filters):
+        page = await s.get_job_audit(job, limit=200, **filters)
+        numbers = [e["step_number"] for e in page["entries"]]
+        assert page["total"] == len(numbers)
+        return numbers
+
+    try:
+        everything = list(range(1, 15))
+        assert await steps() == everything
+        every_kind = ["llm", "tool", "memory", "system", "error"]
+        assert await steps(kinds=every_kind) == everything
+
+        # One kind each. Every row has exactly one kind by its step type.
+        assert await steps(kinds=["llm"]) == [4, 9]
+        assert await steps(kinds=["tool"]) == [5, 6, 7, 10]
+        assert await steps(kinds=["memory"]) == [2, 3, 8]
+        assert await steps(kinds=["system"]) == [1, 13, 14]
+        # Errors: the error and warning steps, and the tool call that failed
+        # (job 0b025e01: its one failed edit_file was not listed).
+        assert await steps(kinds=["error"]) == [6, 11, 12]
+        assert await steps(filter_category="errors") == [6, 11, 12]
+        assert await steps(filter_category="messages") == [4, 9]
+        assert await steps(filter_category="tools") == [5, 6, 7, 10]
+
+        # They combine: everything except memory is one request.
+        assert await steps(kinds=["llm", "tool", "system", "error"]) == [
+            1,
+            4,
+            5,
+            6,
+            7,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+        ]
+        assert await steps(kinds=["llm", "tool"]) == [4, 5, 6, 7, 9, 10]
+        assert await steps(kinds=[]) == []
+        # kinds wins over the one-category filter.
+        assert await steps(kinds=["llm"], filter_category="tools") == [4, 9]
+
+        # Tool calls narrowed by name: only these, or every one but these.
+        files = ["read_file", "edit_file", "write_file"]
+        assert await steps(kinds=["tool"], tool_names=files) == [5, 6]
+        assert await steps(kinds=["tool"], tool_names_except=files) == [7, 10]
+        assert await steps(kinds=["tool"], tool_names_except=files + ["cite_web"]) == [
+            7
+        ]
+        assert await steps(kinds=["tool"], tool_names=[]) == []
+        # Without kinds the names narrow the tool calls among all rows; the
+        # failed edit_file stays, as an error.
+        assert await steps(tool_names=["cite_web"]) == [
+            1,
+            2,
+            3,
+            4,
+            6,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+        ]
+        # A failed call is an error whatever its tool: file calls are hidden,
+        # errors are shown, so the failed edit_file is there.
+        assert await steps(kinds=["tool", "error"], tool_names=["cite_web"]) == [
+            6,
+            10,
+            11,
+            12,
+        ]
+        assert await steps(kinds=["llm", "error"]) == [4, 6, 9, 11, 12]
+
+        # The id cursor pages the filtered list: no repeat, no gap, hasMore
+        # and total of the filtered list, both directions.
+        wanted = ["llm", "tool", "system", "error"]
+        first = await s.get_job_audit(
+            job, kinds=wanted, order="desc", limit=4, after_id=0
+        )
+        assert [e["step_number"] for e in first["entries"]] == [14, 13, 12, 11]
+        assert first["total"] == 11 and first["hasMore"] is True
+        second = await s.get_job_audit(
+            job,
+            kinds=wanted,
+            order="desc",
+            limit=4,
+            before_id=first["entries"][-1]["id"],
+        )
+        assert [e["step_number"] for e in second["entries"]] == [10, 9, 7, 6]
+        third = await s.get_job_audit(
+            job,
+            kinds=wanted,
+            order="desc",
+            limit=4,
+            before_id=second["entries"][-1]["id"],
+        )
+        assert [e["step_number"] for e in third["entries"]] == [5, 4, 1]
+        assert third["hasMore"] is False
+        since = await s.get_job_audit(
+            job,
+            kinds=["memory"],
+            order="asc",
+            limit=1,
+            after_id=first["entries"][-1]["id"],
+        )
+        assert since["entries"] == [] and since["total"] == 3
+
+        # The stitch and the lean shape are the same under a filter.
+        failed = await s.get_job_audit(job, kinds=["error"], after_id=0, lean=True)
+        row = failed["entries"][0]
+        assert row["tool"]["name"] == "edit_file"
+        assert row["tool"]["success"] is False
+        assert "arguments" not in row["tool"]
+        # Offset paging takes the same filter.
+        paged = await s.get_job_audit(job, kinds=wanted, offset=2, limit=3)
+        assert [e["step_number"] for e in paged["entries"]] == [5, 6, 7]
+        assert paged["total"] == 11 and paged["hasMore"] is True
+    finally:
+        await s.disconnect()
+
+
 async def test_chat_keyset_pages_and_turn_numbers(seeded):
     now = datetime.now(timezone.utc)
     job = str(uuid4())

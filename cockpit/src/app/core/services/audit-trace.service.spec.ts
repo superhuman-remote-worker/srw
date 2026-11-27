@@ -40,7 +40,7 @@ describe('AuditTraceService', () => {
     expect(api.getAuditPage).toHaveBeenCalledWith(
       'job-1',
       {order: 'asc', afterId: 0, limit: 100},
-      'all',
+      null,
     );
     expect(svc.rows().map((r) => r._id)).toEqual(['1', '2']);
     expect(svc.total()).toBe(9);
@@ -57,60 +57,87 @@ describe('AuditTraceService', () => {
     expect(api.getAuditPage).toHaveBeenLastCalledWith(
       'job-1',
       {order: 'desc', afterId: 0, limit: 100},
-      'all',
+      null,
     );
     await svc.loadMore();
     expect(api.getAuditPage).toHaveBeenLastCalledWith(
       'job-1',
       {order: 'desc', beforeId: 8, limit: 100},
-      'all',
+      null,
     );
     expect(svc.rows().map((r) => r.step_number)).toEqual([9, 8, 7, 6]);
     expect(svc.liveEdge()).toBe('top');
   });
 
-  it('a filter change reloads with it and the tail keeps it', async () => {
+  it('hiding row types reloads with the filter and the tail keeps it', async () => {
     api.getAuditPage
       .mockReturnValueOnce(of(page([step(1)], 1)))
       .mockReturnValueOnce(of(page([step(1)], 1)))
       .mockReturnValueOnce(of(page([step(4)], 2)));
     await svc.setJob('job-1');
-    await svc.setFilter('tools');
+    await svc.setHidden(new Set(['memory', 'system']));
+    const filter = {kinds: ['llm', 'tool', 'error']};
+    expect(api.getAuditPage).toHaveBeenLastCalledWith(
+      'job-1',
+      {order: 'asc', afterId: 0, limit: 100},
+      filter,
+    );
     await svc.tail();
     expect(api.getAuditPage).toHaveBeenLastCalledWith(
       'job-1',
       {order: 'asc', afterId: 1, limit: 100},
-      'tools',
+      filter,
     );
     expect(svc.rows().map((r) => r._id)).toEqual(['1', '4']);
     expect(svc.total()).toBe(2);
   });
 
-  it('show() applies the job, the order and the filter in one read', async () => {
+  it('with every row type hidden nothing is asked for', async () => {
+    api.getAuditPage.mockReturnValue(of(page([step(1)], 1)));
+    await svc.show({
+      jobId: 'job-1',
+      order: 'asc',
+      hidden: new Set(['llm', 'file', 'tool', 'cite', 'memory', 'system', 'error']),
+    });
+    expect(api.getAuditPage).not.toHaveBeenCalled();
+    expect(svc.rows()).toEqual([]);
+    expect(svc.total()).toBe(0);
+    await svc.tail();
+    expect(api.getAuditPage).not.toHaveBeenCalled();
+
+    // Showing everything again is the plain read.
+    await svc.setHidden(new Set());
+    expect(api.getAuditPage).toHaveBeenCalledExactlyOnceWith(
+      'job-1',
+      {order: 'asc', afterId: 0, limit: 100},
+      null,
+    );
+  });
+
+  it('show() applies the job, the order and the hidden types in one read', async () => {
     // The panel takes all three from the selection and the reader's view,
     // which change together when another job is selected.
     api.getAuditPage.mockReturnValue(of(page([step(9), step(8)], 9, true)));
-    await svc.show({jobId: 'job-1', order: 'desc', filter: 'tools'});
+    await svc.show({jobId: 'job-1', order: 'desc', hidden: new Set(['memory'])});
     expect(api.getAuditPage).toHaveBeenCalledExactlyOnceWith(
       'job-1',
       {order: 'desc', afterId: 0, limit: 100},
-      'tools',
+      {kinds: ['llm', 'tool', 'system', 'error']},
     );
     expect(svc.order()).toBe('desc');
-    expect(svc.filter()).toBe('tools');
     expect(svc.rows().map((r) => r.step_number)).toEqual([9, 8]);
   });
 
   it('show() reads nothing when nothing changed', async () => {
     // Two Agent Activity panels share this trace; both ask for the same.
     api.getAuditPage.mockReturnValue(of(page([step(1)], 1)));
-    await svc.show({jobId: 'job-1', order: 'asc', filter: 'all'});
-    await svc.show({jobId: 'job-1', order: 'asc', filter: 'all'});
+    await svc.show({jobId: 'job-1', order: 'asc', hidden: new Set(['file'])});
+    await svc.show({jobId: 'job-1', order: 'asc', hidden: new Set(['file'])});
     expect(api.getAuditPage).toHaveBeenCalledTimes(1);
   });
 
-  it('show() without a job keeps the order for the next one and reads nothing', async () => {
-    await svc.show({jobId: null, order: 'desc', filter: 'errors'});
+  it('show() without a job keeps the order and the filter for the next one', async () => {
+    await svc.show({jobId: null, order: 'desc', hidden: new Set(['llm', 'file', 'tool', 'cite', 'memory', 'system'])});
     expect(api.getAuditPage).not.toHaveBeenCalled();
     expect(svc.order()).toBe('desc');
     api.getAuditPage.mockReturnValue(of(page([step(3)], 3, true)));
@@ -118,7 +145,7 @@ describe('AuditTraceService', () => {
     expect(api.getAuditPage).toHaveBeenCalledExactlyOnceWith(
       'job-1',
       {order: 'desc', afterId: 0, limit: 100},
-      'errors',
+      {kinds: ['error']},
     );
   });
 
@@ -147,7 +174,7 @@ describe('AuditTraceService', () => {
     expect(api.getAuditPage).toHaveBeenLastCalledWith(
       'job-1',
       {order: 'asc', afterId: 1, limit: 100},
-      'all',
+      null,
     );
     expect(svc.rows().map((r) => [r._id, r.latency_ms])).toEqual([
       ['1', undefined],

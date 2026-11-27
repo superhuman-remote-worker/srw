@@ -2,6 +2,7 @@ import {describe, expect, it, beforeAll, beforeEach, vi} from 'vitest';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {ɵresolveComponentResources} from '@angular/core';
 import {AgentActivityComponent} from './agent-activity.component';
+import {AuditRowKind} from '../../../core/models/audit.model';
 import {AuditTraceService} from '../../../core/services/audit-trace.service';
 import {DataService} from '../../../core/services/data.service';
 import {JobContextService} from '../../../core/services/job-context.service';
@@ -25,7 +26,8 @@ describe('AgentActivityComponent colors', () => {
     hasMore: () => false,
     newCount: () => 0,
   };
-  const view = {order: () => 'desc' as const, filter: () => 'tools' as const};
+  const hidden = new Set<AuditRowKind>(['memory']);
+  const view = {order: () => 'desc' as const, hidden: () => hidden};
   const detach = vi.fn();
   const liveTail = {attach: vi.fn(() => detach)};
   let selectedJob: string | null = null;
@@ -76,13 +78,44 @@ describe('AgentActivityComponent colors', () => {
     expect(detach).toHaveBeenCalledOnce();
   });
 
-  it('shows the selected job in the order and with the filter the reader set', () => {
-    // The job comes from the selection, the order and the filter from the
-    // reader's remembered view of that job; one call, so one read.
+  it('shows the selected job in the order and without the row types the reader set', () => {
+    // The job comes from the selection, the order and the hidden types from
+    // the reader's remembered view of that job; one call, so one read.
     selectedJob = 'job-1';
     const other = TestBed.createComponent(AgentActivityComponent);
     other.detectChanges();
-    expect(trace.show).toHaveBeenLastCalledWith({jobId: 'job-1', order: 'desc', filter: 'tools'});
+    expect(trace.show).toHaveBeenLastCalledWith({jobId: 'job-1', order: 'desc', hidden});
+  });
+
+  it('has one chip per row type, hidden ones marked as not pressed', () => {
+    selectedJob = 'job-1';
+    const other = TestBed.createComponent(AgentActivityComponent);
+    other.detectChanges();
+    const chips = [...(other.nativeElement as HTMLElement).querySelectorAll('.kind-chip')];
+    expect(chips.map((chip) => chip.getAttribute('data-kind'))).toEqual([
+      'llm', 'file', 'tool', 'cite', 'memory', 'system', 'error',
+    ]);
+    expect(chips.map((chip) => chip.getAttribute('aria-pressed'))).toEqual([
+      'true', 'true', 'true', 'true', 'false', 'true', 'true',
+    ]);
+  });
+
+  it('a click hides or shows a type, Shift or Alt shows it alone', () => {
+    const toggleKind = vi.fn();
+    const showOnly = vi.fn();
+    Object.assign(view, {toggleKind, showOnly});
+    c.onChip('memory', new MouseEvent('click'));
+    expect(toggleKind).toHaveBeenCalledExactlyOnceWith('memory');
+    c.onChip('error', new MouseEvent('click', {shiftKey: true}));
+    c.onChip('llm', new MouseEvent('click', {altKey: true}));
+    expect(showOnly.mock.calls).toEqual([['error'], ['llm']]);
+    expect(toggleKind).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives memory rows the colour of the Memory chip', () => {
+    const memory = c.chips.find((chip) => chip.kind === 'memory')!.color;
+    expect(c.getStepColor('memory_retrieve')).toBe(memory);
+    expect(c.getStepColor('knowledge_inject')).toBe(memory);
   });
 
   it('shows the phase of a job with phases and not of a job without', () => {

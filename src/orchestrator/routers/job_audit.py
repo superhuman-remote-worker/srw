@@ -6,7 +6,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from orchestrator.database.audit_store import FilterCategory
+from orchestrator.database.audit_store import AuditKind, FilterCategory
 from orchestrator.security.access import require_job_access
 from orchestrator.security.auth import require_approved_user
 from orchestrator.services import job_audit
@@ -40,6 +40,9 @@ async def get_job_audit(
     lean: bool = Query(default=False),
     after_id: Optional[int] = Query(default=None, ge=0),
     before_id: Optional[int] = Query(default=None, ge=1),
+    kinds: Optional[list[AuditKind]] = Query(default=None),
+    tool: Optional[list[str]] = Query(default=None, max_length=200),
+    tool_except: Optional[list[str]] = Query(default=None, max_length=200),
     *,
     dependencies: JobAuditDependencies = Depends(get_job_audit_dependencies),
 ) -> dict[str, Any]:
@@ -60,13 +63,30 @@ async def get_job_audit(
         - the page of older rows: ?order=desc&before_id=<oldest id shown>
         - rows written since:     ?order=asc&after_id=<newest id shown>
 
+    Which entries are read is a set of kinds, each repeatable:
+        - ``kinds``: llm (model calls), tool (tool calls), memory (memory and
+          knowledge steps), error (error and warning steps, and tool calls
+          that failed), system (every other step: start, phase changes,
+          checks, receipts). An entry is read when it is of one of them:
+          ``?kinds=llm&kinds=tool`` is everything except memory, system steps
+          and errors.
+        - ``tool`` / ``tool_except`` narrow the tool calls among them to the
+          named tools, or to every tool but the named ones. A failed call
+          still counts as an error whatever its tool.
+    ``total``, the pages and ``hasMore`` are of the filtered list;
+    ``step_number`` stays the entry's number in the whole job. Without
+    ``kinds``, ``filter`` (one category) applies as before.
+
     Query params:
         offset: Entries to skip (overrides page if set)
         limit: Max entries to return, max 200 (overrides pageSize if set)
         page: 1-indexed page number; -1 = last page
         pageSize: Entries per page, max 200
         order: asc (oldest first, default) or desc (newest first)
-        filter: all, messages, tools, or errors
+        filter: all, messages (llm), tools (tool), or errors (error)
+        kinds: llm, tool, memory, error, system (repeatable; overrides filter)
+        tool: With the tool kind, only calls of these tools (repeatable)
+        tool_except: With the tool kind, no calls of these tools (repeatable)
         after_id: Only entries with a larger id (0 = from the start)
         before_id: Only entries with a smaller id
     """
@@ -82,6 +102,9 @@ async def get_job_audit(
         lean=lean,
         after_id=after_id,
         before_id=before_id,
+        kinds=kinds,
+        tool=tool,
+        tool_except=tool_except,
         audit_reader=dependencies.audit_reader,
     )
 

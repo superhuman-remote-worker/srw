@@ -1,10 +1,12 @@
 import { Injectable, computed, inject, signal } from '@angular/core';
-import { AuditFilterCategory } from '../models/audit.model';
+import { AuditRowKind } from '../models/audit.model';
+import { AUDIT_ROW_KINDS } from './audit-kinds';
 import { JobContextService } from './job-context.service';
 import type { TraceOrder } from './keyset-trace';
 
 /**
- * How the workbench shows a job's rows: the sort order and the filter.
+ * How the workbench shows a job's rows: the sort order, and the row types
+ * Agent Activity hides.
  *
  * The view is remembered in this browser (`localStorage`), so it is the same
  * after leaving the workbench, after a reload and for the next visit:
@@ -25,11 +27,14 @@ import type { TraceOrder } from './keyset-trace';
 export interface TraceView {
   /** 'asc' = oldest first, 'desc' = newest first. */
   order: TraceOrder;
-  /** Which of a job's audit rows Agent Activity shows. */
-  filter: AuditFilterCategory;
+  /**
+   * The row types Agent Activity hides, in the chips' order. The hidden ones
+   * are stored, not the shown ones: a type added later is shown.
+   */
+  hidden: AuditRowKind[];
 }
 
-export const DEFAULT_TRACE_VIEW: TraceView = { order: 'asc', filter: 'all' };
+export const DEFAULT_TRACE_VIEW: TraceView = { order: 'asc', hidden: [] };
 
 /** Where the views are remembered, per browser. */
 export const TRACE_VIEW_STORAGE_KEY = 'workbench-view';
@@ -48,16 +53,18 @@ interface StoredViews {
   jobs: Record<string, StoredJobView>;
 }
 
-const FILTERS: readonly AuditFilterCategory[] = ['all', 'messages', 'tools', 'errors'];
+/** The given kinds without repeats and without unknown ones, in the chips' order. */
+function kindsInOrder(kinds: Iterable<unknown>): AuditRowKind[] {
+  const given = new Set(kinds);
+  return AUDIT_ROW_KINDS.filter((kind) => given.has(kind));
+}
 
 /** A stored view, with anything this version does not know replaced by the default. */
 function toView(raw: unknown): TraceView {
   const value = (raw ?? {}) as Partial<TraceView>;
   return {
     order: value.order === 'desc' ? 'desc' : 'asc',
-    filter: FILTERS.includes(value.filter as AuditFilterCategory)
-      ? (value.filter as AuditFilterCategory)
-      : DEFAULT_TRACE_VIEW.filter,
+    hidden: Array.isArray(value.hidden) ? kindsInOrder(value.hidden) : [],
   };
 }
 
@@ -90,14 +97,16 @@ export class TraceViewService {
     const jobId = this.jobContext.activeJobId();
     const stored = this.stored();
     const own = jobId ? stored.jobs[jobId] : undefined;
-    return own ? { order: own.order, filter: own.filter } : stored.last;
+    return own ? { order: own.order, hidden: own.hidden } : stored.last;
   });
 
   /** Row order of the workbench's lists: 'asc' = oldest first, 'desc' = newest first. */
   readonly order = computed(() => this.view().order);
 
-  /** Which of the job's audit rows Agent Activity shows. */
-  readonly filter = computed(() => this.view().filter);
+  /** The row types Agent Activity hides. Empty: every row is shown. */
+  readonly hidden = computed<ReadonlySet<AuditRowKind>>(() => new Set(this.view().hidden), {
+    equal: (a, b) => a.size === b.size && [...a].every((kind) => b.has(kind)),
+  });
 
   setOrder(order: TraceOrder): void {
     this.change({ order });
@@ -108,15 +117,28 @@ export class TraceViewService {
     this.setOrder(this.order() === 'asc' ? 'desc' : 'asc');
   }
 
-  setFilter(filter: AuditFilterCategory): void {
-    this.change({ filter });
+  /** Hide a row type, or show it again. */
+  toggleKind(kind: AuditRowKind): void {
+    const hidden = new Set(this.view().hidden);
+    if (!hidden.delete(kind)) hidden.add(kind);
+    this.change({ hidden: kindsInOrder(hidden) });
+  }
+
+  /** Show this row type and no other. */
+  showOnly(kind: AuditRowKind): void {
+    this.change({ hidden: AUDIT_ROW_KINDS.filter((other) => other !== kind) });
+  }
+
+  /** Show every row type. */
+  showAll(): void {
+    this.change({ hidden: [] });
   }
 
   /** The reader changed the view: it is the selected job's, and the one to start other jobs with. */
   private change(patch: Partial<TraceView>): void {
     const current = this.view();
     const next: TraceView = { ...current, ...patch };
-    if (next.order === current.order && next.filter === current.filter) return;
+    if (next.order === current.order && next.hidden.join() === current.hidden.join()) return;
     const jobId = this.jobContext.activeJobId();
     this.stored.update((stored) => {
       const jobs = { ...stored.jobs };

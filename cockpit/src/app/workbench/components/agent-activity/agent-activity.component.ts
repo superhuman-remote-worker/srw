@@ -5,12 +5,16 @@ import { JobContextService } from '../../../core/services/job-context.service';
 import { LiveTailService } from '../../../core/services/live-tail.service';
 import { TraceViewService } from '../../../core/services/trace-view.service';
 import { RequestService } from '../../services/request.service';
-import { AuditEntry, AuditFilterCategory, AuditStepType } from '../../../core/models/audit.model';
+import { AuditEntry, AuditRowKind, AuditStepType } from '../../../core/models/audit.model';
+import { TOOL_CATEGORIES, isMemoryStep } from '../../../core/services/audit-kinds';
 import { AppSpinnerComponent } from '../../../ui/spinner';
 import { AppIdComponent } from '../../../ui/id';
 import { AppIconButtonComponent } from '../../../ui/icon-button';
 import { LiveEndDirective } from '../live-end/live-end.directive';
 import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
+
+/** The badge colour of memory rows, and of their filter chip. */
+const MEMORY_COLOR = 'var(--cat-8)';
 
 /**
  * Agent Activity component — the agent execution trace.
@@ -41,13 +45,28 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
     <div class="activity-container">
       <!-- Filter Bar -->
       <div class="filter-bar">
-        @for (filter of filters; track filter.value) {
+        <!-- One chip per row type. They combine: a row is listed when its
+             type is shown. The server filters, so the count is of what is
+             listed. -->
+        <button
+          class="filter-btn"
+          [class.active]="view.hidden().size === 0"
+          [attr.aria-pressed]="view.hidden().size === 0"
+          title="Show every row type"
+          (click)="view.showAll()"
+        >
+          All
+        </button>
+        @for (chip of chips; track chip.kind) {
           <button
-            class="filter-btn"
-            [class.active]="view.filter() === filter.value"
-            (click)="view.setFilter(filter.value)"
+            class="filter-btn kind-chip"
+            [class.active]="!view.hidden().has(chip.kind)"
+            [attr.aria-pressed]="!view.hidden().has(chip.kind)"
+            [attr.data-kind]="chip.kind"
+            [title]="chip.title + '. Click: hide or show. Shift+click: only these.'"
+            (click)="onChip(chip.kind, $event)"
           >
-            {{ filter.label }}
+            <span class="kind-swatch" [style.background]="chip.color"></span>{{ chip.label }}
           </button>
         }
         <button
@@ -91,8 +110,15 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
       @if (!trace.loading() && !trace.error() && trace.rows().length === 0 && trace.jobId()) {
         <div class="empty-state">
           <span class="empty-icon">&#x1F4C4;</span>
-          <span>No audit entries for this job</span>
-          <span class="empty-hint">Try a different filter</span>
+          @if (view.hidden().size === chips.length) {
+            <span>Every row type is hidden</span>
+            <span class="empty-hint">Switch a type on, or press All</span>
+          } @else if (view.hidden().size > 0) {
+            <span>This job has no rows of the types shown</span>
+            <span class="empty-hint">Switch another type on, or press All</span>
+          } @else {
+            <span>No audit entries for this job</span>
+          }
         </div>
       }
 
@@ -359,8 +385,11 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
       }
 
       /* Filter Bar */
+      /* The chips wrap in a narrow panel; the count and the refresh button
+         stay at the end of the last line. */
       .filter-bar {
         display: flex;
+        flex-wrap: wrap;
         gap: 4px;
         padding: 8px;
         background: var(--panel-header-bg);
@@ -390,6 +419,51 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
         background: var(--accent-color);
         color: var(--on-accent, var(--timeline-bg));
         border-color: var(--accent-color);
+      }
+
+      /* A row type's chip. Shown: a raised chip with the colour of that
+         type's badge. Hidden: an outline, the name struck through and the
+         dot hollow, so the state does not rest on colour alone. Only "All"
+         takes the accent fill: seven filled chips in a row would shout. */
+      .kind-chip,
+      .kind-chip.active {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 10px;
+        background: var(--surface-0);
+        color: var(--text-primary);
+        border-color: var(--border-color);
+        white-space: nowrap;
+      }
+
+      .kind-chip:hover {
+        border-color: var(--text-secondary);
+      }
+
+      .kind-chip:not(.active) {
+        background: transparent;
+        color: var(--text-secondary);
+        text-decoration: line-through;
+      }
+
+      .kind-swatch {
+        box-sizing: border-box;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex-shrink: 0;
+      }
+
+      .kind-chip:not(.active) .kind-swatch {
+        background: transparent !important;
+        border: 1px solid var(--text-secondary);
+      }
+
+      .filter-btn:focus-visible,
+      .sort-btn:focus-visible {
+        outline: 2px solid var(--accent-color);
+        outline-offset: 1px;
       }
 
       .sort-btn {
@@ -745,20 +819,58 @@ export class AgentActivityComponent {
     effect(() => {
       const jobId = this.data.currentJobId();
       const order = this.view.order();
-      const filter = this.view.filter();
-      untracked(() => void this.trace.show({ jobId, order, filter }));
+      const hidden = this.view.hidden();
+      untracked(() => void this.trace.show({ jobId, order, hidden }));
     });
     // While this panel is on screen its trace follows a running job (AUTO)
     // and answers the picker's refresh.
     inject(DestroyRef).onDestroy(inject(LiveTailService).attach(this.trace));
   }
 
-  readonly filters: { label: string; value: AuditFilterCategory }[] = [
-    { label: 'All', value: 'all' },
-    { label: 'Messages', value: 'messages' },
-    { label: 'Tools', value: 'tools' },
-    { label: 'Errors', value: 'errors' },
+  /**
+   * The filter chips, one per row type (core/services/audit-kinds.ts). Each
+   * carries the colour of its rows' badge.
+   */
+  readonly chips: { kind: AuditRowKind; label: string; title: string; color: string }[] = [
+    { kind: 'llm', label: 'LLM', title: 'Model calls', color: 'var(--cat-4)' },
+    {
+      kind: 'file',
+      label: 'File',
+      title: 'File tool calls (read_file, write_file, edit_file and the like)',
+      color: 'var(--cat-6)',
+    },
+    {
+      kind: 'tool',
+      label: 'Tool',
+      title: 'Tool calls other than file and citation tools',
+      color: 'var(--cat-7)',
+    },
+    { kind: 'cite', label: 'Cite', title: 'Citation tool calls', color: 'var(--cat-3)' },
+    {
+      kind: 'memory',
+      label: 'Memory',
+      title: 'What memory and the knowledge base did around a model call',
+      color: MEMORY_COLOR,
+    },
+    {
+      kind: 'system',
+      label: 'System',
+      title: 'Start, phase changes, checks and receipts',
+      color: 'var(--text-muted)',
+    },
+    {
+      kind: 'error',
+      label: 'Errors',
+      title: 'Errors, warnings and tool calls that failed',
+      color: 'var(--danger)',
+    },
   ];
+
+  /** A click hides or shows the type; with Shift or Alt it shows that type alone. */
+  onChip(kind: AuditRowKind, event: MouseEvent): void {
+    if (event.shiftKey || event.altKey) this.view.showOnly(kind);
+    else this.view.toggleKind(kind);
+  }
 
   /** Near the bottom → fetch the next page (infinite scroll). */
   onScroll(event: Event): void {
@@ -790,59 +902,8 @@ export class AgentActivityComponent {
     delegation: 'var(--cat-2)',     // copper (was peach)
   };
 
-  // Map tool names to their categories
-  private readonly toolCategories: Record<string, string> = {
-    // Workspace tools
-    read_file: 'workspace',
-    write_file: 'workspace',
-    edit_file: 'workspace',
-    list_files: 'workspace',
-    delete_file: 'workspace',
-    search_files: 'workspace',
-    file_exists: 'workspace',
-    move_file: 'workspace',
-    rename_file: 'workspace',
-    copy_file: 'workspace',
-    get_document_info: 'workspace',
-    // Core tools
-    next_phase_todos: 'core',
-    todo_complete: 'core',
-    todo_list: 'core',
-    todo_rewind: 'core',
-    mark_complete: 'core',
-    job_complete: 'core',
-    // Research tools
-    web_search: 'research',
-    // Citation tools
-    cite_document: 'citation',
-    cite_web: 'citation',
-    list_sources: 'citation',
-    get_citation: 'citation',
-    list_citations: 'citation',
-    edit_citation: 'citation',
-    // Graph tools (Neo4j datasource)
-    cypher_query: 'graph',
-    cypher_execute: 'graph',
-    get_database_schema: 'graph',
-    // SQL tools (PostgreSQL datasource)
-    sql_query: 'sql',
-    sql_schema: 'sql',
-    sql_execute: 'sql',
-    // MongoDB tools (MongoDB datasource)
-    mongo_query: 'mongodb',
-    mongo_aggregate: 'mongodb',
-    mongo_schema: 'mongodb',
-    mongo_insert: 'mongodb',
-    mongo_update: 'mongodb',
-    // Communication tools
-    send_message: 'communication',
-    // Delegation tools
-    delegate_agent: 'delegation',
-    wait_agent: 'delegation',
-    message_agent: 'delegation',
-    stop_agent: 'delegation',
-    list_agents: 'delegation',
-  };
+  // Tool name -> category: shared with the filter (core/services/audit-kinds.ts).
+  private readonly toolCategories = TOOL_CATEGORIES;
 
   // Step type badge labels
   private readonly stepBadges: Record<AuditStepType, string> = {
@@ -889,6 +950,7 @@ export class AgentActivityComponent {
         return this.toolCategoryColors[category];
       }
     }
+    if (isMemoryStep(String(stepType))) return MEMORY_COLOR;
     return this.stepColors[stepType] || 'var(--text-muted)';
   }
 

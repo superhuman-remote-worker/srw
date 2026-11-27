@@ -602,6 +602,39 @@ describe('ApiService audit id normalization (Mongo _id / Postgres id)', () => {
     expect(res.entries[0].request_id).toBe('88');
   });
 
+  it('asks the audit page for a set of row kinds, and for nothing extra without one', async () => {
+    // Agent Activity's chips: the kinds repeat, and tool calls are narrowed
+    // by name. The plain read sends none of the three parameters.
+    const query = {order: 'desc' as const, beforeId: 41, limit: 100};
+    const filtered = firstValueFrom(
+      api.getAuditPage('job-1', query, {
+        kinds: ['llm', 'tool', 'error'],
+        toolExcept: ['read_file', 'write_file'],
+      }),
+    );
+    const req = httpMock.expectOne((r) => r.url.endsWith('/jobs/job-1/audit'));
+    expect(req.request.params.getAll('kinds')).toEqual(['llm', 'tool', 'error']);
+    expect(req.request.params.getAll('tool_except')).toEqual(['read_file', 'write_file']);
+    expect(req.request.params.has('tool')).toBe(false);
+    expect(req.request.params.has('filter')).toBe(false);
+    expect(req.request.params.get('before_id')).toBe('41');
+    expect(req.request.params.get('lean')).toBe('true');
+    req.flush({entries: [{id: 40}], total: 7, page: 1, pageSize: 100, hasMore: true});
+    expect((await filtered).total).toBe(7);
+
+    const only = firstValueFrom(api.getAuditPage('job-1', query, {kinds: ['tool'], tool: ['cite_web']}));
+    const onlyReq = httpMock.expectOne((r) => r.url.endsWith('/jobs/job-1/audit'));
+    expect(onlyReq.request.params.getAll('tool')).toEqual(['cite_web']);
+    onlyReq.flush({entries: [], total: 0, page: 1, pageSize: 100, hasMore: false});
+    await only;
+
+    const plain = firstValueFrom(api.getAuditPage('job-1', query));
+    const plainReq = httpMock.expectOne((r) => r.url.endsWith('/jobs/job-1/audit'));
+    expect(plainReq.request.params.keys().sort()).toEqual(['before_id', 'lean', 'limit', 'order']);
+    plainReq.flush({entries: [], total: 0, page: 1, pageSize: 100, hasMore: false});
+    await plain;
+  });
+
   it('coerces a single LLM request id to string', async () => {
     const pending = firstValueFrom(api.getRequest('7'));
     const req = httpMock.expectOne((r) => r.url.endsWith('/requests/7'));

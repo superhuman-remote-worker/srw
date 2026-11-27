@@ -25,6 +25,22 @@ def _keyset_arguments(after_id: int | None, before_id: int | None) -> dict[str, 
     return bounds
 
 
+def _filter_arguments(
+    kinds: list[str] | None,
+    tool: list[str] | None,
+    tool_except: list[str] | None,
+) -> dict[str, list[str]]:
+    """The kinds and tool names a caller sent, and nothing for one that sent none."""
+    sent: dict[str, list[str]] = {}
+    if kinds is not None:
+        sent["kinds"] = kinds
+    if tool is not None:
+        sent["tool_names"] = tool
+    if tool_except is not None:
+        sent["tool_names_except"] = tool_except
+    return sent
+
+
 class JobAuditReader(Protocol):
     @property
     def is_available(self) -> bool: ...
@@ -40,6 +56,9 @@ class JobAuditReader(Protocol):
         lean: bool = False,
         after_id: int | None = None,
         before_id: int | None = None,
+        kinds: list[str] | None = None,
+        tool_names: list[str] | None = None,
+        tool_names_except: list[str] | None = None,
     ) -> dict[str, Any]: ...
     async def get_audit_step(
         self, job_id: str, step_id: int
@@ -77,6 +96,9 @@ async def get_job_audit(
     audit_reader: JobAuditReader,
     after_id: int | None = None,
     before_id: int | None = None,
+    kinds: list[str] | None = None,
+    tool: list[str] | None = None,
+    tool_except: list[str] | None = None,
 ) -> dict[str, Any]:
     """Preserve the reader's existing result and outage contract."""
     effective_size = limit if limit is not None else page_size
@@ -103,6 +125,7 @@ async def get_job_audit(
             order=order,
             lean=lean,
             **_keyset_arguments(after_id, before_id),
+            **_filter_arguments(kinds, tool, tool_except),
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e

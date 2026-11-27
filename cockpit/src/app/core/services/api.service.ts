@@ -139,6 +139,7 @@ import {LLMRequest} from '../../workbench/request.model';
 import {GraphChangeResponse} from '../../workbench/graph.model';
 import {ChatEntry, ChatHistoryResponse} from '../models/chat.model';
 import type {KeysetQuery} from './keyset-trace';
+import type {AuditKindQuery} from './audit-kinds';
 import {ThreadDetail} from '../models/action.model';
 import {
   TtsVoicesResponse,
@@ -525,13 +526,22 @@ export class ApiService {
    * writes while it is read never repeats or skips a row. Heavy detail is
    * fetched on demand via {@link getAuditStep}. `limit` is capped server-side
    * at 200. A failed read comes back as an empty page with `error` set.
+   *
+   * `filter` narrows the read to a set of row kinds (`?kinds=`, with `tool` /
+   * `tool_except` for the tool calls among them); the page, `total` and
+   * `hasMore` are then of the filtered list.
    */
   getAuditPage(
     jobId: string,
     query: KeysetQuery,
-    filter: AuditFilterCategory = 'all',
+    filter: AuditKindQuery | null = null,
   ): Observable<AuditResponse> {
-    const params = keysetParams(query).set('filter', filter);
+    // The row kinds to read, and for the tool calls among them the only
+    // tools to read or the tools to leave out. No filter: every row.
+    let params = keysetParams(query);
+    for (const kind of filter?.kinds ?? []) params = params.append('kinds', kind);
+    for (const name of filter?.tool ?? []) params = params.append('tool', name);
+    for (const name of filter?.toolExcept ?? []) params = params.append('tool_except', name);
 
     return this.http
       .get<AuditResponse>(`${this.baseUrl}/jobs/${jobId}/audit`, { params })

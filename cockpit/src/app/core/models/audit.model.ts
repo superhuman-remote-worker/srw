@@ -10,12 +10,26 @@ export type AuditStepType =
   | 'check'
   | 'routing'
   | 'phase_complete'
-  | 'error';
+  | 'error'
+  // The agent writes more step types than these, and adds new ones without
+  // the Cockpit knowing: memory_retrieve, memory_inject, memory_verdict,
+  // memory_store, memory_dedup, memory_prefetch, knowledge_inject,
+  // phase_transition, claim_timing, audit_receipt, warning, feedback_resume.
+  | (string & {});
 
 /**
- * Filter categories for audit entries.
+ * Filter categories for audit entries: the one-category filter of the
+ * offset-paged audit read (`?filter=`).
  */
 export type AuditFilterCategory = 'all' | 'messages' | 'tools' | 'errors';
+
+/**
+ * The row types Agent Activity shows or hides, one filter chip each: model
+ * calls, the tool calls by badge (file tools, citation tools, the rest),
+ * memory steps, the steps that keep the job's books, and errors. Which row
+ * is which: core/services/audit-kinds.ts.
+ */
+export type AuditRowKind = 'llm' | 'file' | 'tool' | 'cite' | 'memory' | 'system' | 'error';
 
 /**
  * Tool execution details within an audit entry.

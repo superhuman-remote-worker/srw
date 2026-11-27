@@ -1,7 +1,8 @@
 import { Injectable, inject, signal } from '@angular/core';
 import { firstValueFrom } from 'rxjs';
 import { ApiService } from './api.service';
-import { AuditEntry, AuditFilterCategory } from '../models/audit.model';
+import { AuditEntry, AuditRowKind } from '../models/audit.model';
+import { AuditKindQuery, auditKindQuery, auditKindQueryKey } from './audit-kinds';
 import { KeysetTrace, LiveEndProbe, TraceOrder, readPage } from './keyset-trace';
 import type { LiveTailSource } from './live-tail.service';
 
@@ -38,7 +39,8 @@ export class AuditTraceService implements LiveTailSource {
   private readonly _jobId = signal<string | null>(null);
   readonly jobId = this._jobId.asReadonly();
 
-  private readonly _filter = signal<AuditFilterCategory>('all');
+  /** What the server is asked to read; null: every row. */
+  private readonly _filter = signal<AuditKindQuery | null>(null);
   readonly filter = this._filter.asReadonly();
 
   private readonly list = new KeysetTrace<AuditEntry>({
@@ -47,8 +49,12 @@ export class AuditTraceService implements LiveTailSource {
     isOpen: isOpenAuditEntry,
     fetch: (query, signal) => {
       const jobId = this._jobId();
-      if (!jobId) return Promise.resolve({ entries: [], total: 0, hasMore: false });
-      return readPage(this.api.getAuditPage(jobId, query, this._filter()), signal);
+      const filter = this._filter();
+      // No job, or every row type hidden: there is nothing to ask for.
+      if (!jobId || filter?.kinds.length === 0) {
+        return Promise.resolve({ entries: [], total: 0, hasMore: false });
+      }
+      return readPage(this.api.getAuditPage(jobId, query, filter), signal);
     },
     onChanged: (rows) => this.refreshDetails(rows),
   });
@@ -74,25 +80,28 @@ export class AuditTraceService implements LiveTailSource {
   private readonly _details = signal<Record<string, AuditEntry>>({});
 
   /**
-   * What the list shows: the job, the order and the filter, which the panel
-   * takes from the selection and the reader's view (TraceViewService). The
-   * three are applied together and read once; nothing is read when nothing
-   * changed, so two panels on one trace do not load it twice.
+   * What the list shows: the job, the order and the hidden row types, which
+   * the panel takes from the selection and the reader's view
+   * (TraceViewService). The three are applied together and read once; nothing
+   * is read when nothing changed, so two panels on one trace do not load it
+   * twice. The server filters, so the count and the pages are of the rows
+   * that are shown.
    */
   async show(next: {
     jobId: string | null;
     order: TraceOrder;
-    filter: AuditFilterCategory;
+    hidden?: ReadonlySet<AuditRowKind>;
   }): Promise<void> {
+    const filter = next.hidden ? auditKindQuery(next.hidden) : this._filter();
     if (
       next.jobId === this._jobId() &&
       next.order === this.list.order() &&
-      next.filter === this._filter()
+      auditKindQueryKey(filter) === auditKindQueryKey(this._filter())
     ) {
       return;
     }
     this._jobId.set(next.jobId);
-    this._filter.set(next.filter);
+    this._filter.set(filter);
     this._details.set({});
     if (!next.jobId) {
       this.list.clear();
@@ -104,17 +113,17 @@ export class AuditTraceService implements LiveTailSource {
 
   /** Select the job to trace, in the order and with the filter that are set. */
   setJob(jobId: string | null): Promise<void> {
-    return this.show({ jobId, order: this.list.order(), filter: this._filter() });
+    return this.show({ jobId, order: this.list.order() });
   }
 
-  /** Change the server-side filter and reload from the top. */
-  setFilter(filter: AuditFilterCategory): Promise<void> {
-    return this.show({ jobId: this._jobId(), order: this.list.order(), filter });
+  /** Hide these row types (server-side) and reload from the top. */
+  setHidden(hidden: ReadonlySet<AuditRowKind>): Promise<void> {
+    return this.show({ jobId: this._jobId(), order: this.list.order(), hidden });
   }
 
   /** Change the sort order (server-side) and reload from the top. */
   setOrder(order: TraceOrder): Promise<void> {
-    return this.show({ jobId: this._jobId(), order, filter: this._filter() });
+    return this.show({ jobId: this._jobId(), order });
   }
 
   /** Re-fetch from scratch (job change, filter change). */
