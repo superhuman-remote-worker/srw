@@ -106,7 +106,7 @@ const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
               [attr.data-job-id]="job.id"
               [attr.title]="titleOf(job)"
               (mouseenter)="activeIndex.set(i)"
-              (mousedown)="$event.preventDefault()"
+              (mousedown)="onOptionPress($event, job.id)"
               (click)="choose(job)"
             >
               <span class="job-name" [class.job-id]="!hasName(job)">{{ nameOf(job) }}</span>
@@ -126,7 +126,7 @@ const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
                 aria-selected="false"
                 [attr.id]="optionId(0)"
                 [attr.data-job-id]="id"
-                (mousedown)="$event.preventDefault()"
+                (mousedown)="onOptionPress($event, id)"
                 (click)="pickId(id)"
               >
                 <span class="job-name">Open job <span class="job-id">{{ id }}</span></span>
@@ -463,6 +463,18 @@ export class JobPickerComponent {
   pickId(jobId: string): void {
     this.close();
     if (jobId !== this.selectedId()) this.picked.emit(jobId);
+  }
+
+  /**
+   * A row is picked when it is pressed, not when the press is released. The
+   * list is refreshed while it is open (every 15 s, and when a typed id turns
+   * out to be a listed job); a row that is drawn again between the press and
+   * the release gets no click, and the pick was lost. `click` stays for a row
+   * activated without a pointer.
+   */
+  onOptionPress(event: MouseEvent, jobId: string): void {
+    event.preventDefault(); // the focus stays in the filter
+    if (event.button === 0) this.pickId(jobId);
   }
 
   clear(): void {

@@ -144,6 +144,28 @@ describe('JobPickerComponent', () => {
     expect(el.querySelector('.picker-popover')).toBeNull();
   });
 
+  it('a press picks: a row redrawn before the release would get no click', () => {
+    // The list refreshes while it is open. Chromium and Firefox both fire no
+    // click on a row that was replaced between mousedown and mouseup.
+    mount();
+    open();
+    const press = new MouseEvent('mousedown', {bubbles: true, cancelable: true, button: 0});
+    options()[2].dispatchEvent(press);
+    fixture.detectChanges();
+    expect(picked).toEqual([jobs[2].id]);
+    expect(press.defaultPrevented).toBe(true); // the focus stays in the filter
+    expect(el.querySelector('.picker-popover')).toBeNull();
+  });
+
+  it('a press with another button does not pick', () => {
+    mount();
+    open();
+    options()[1].dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true, button: 2}));
+    fixture.detectChanges();
+    expect(picked).toEqual([]);
+    expect(el.querySelector('.picker-popover')).not.toBeNull();
+  });
+
   it('picking the job that is already selected changes nothing', () => {
     mount({selectedId: jobs[0].id, selectedJob: jobs[0]});
     open();
