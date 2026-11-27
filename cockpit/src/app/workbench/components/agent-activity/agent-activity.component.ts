@@ -4,6 +4,7 @@ import { DataService } from '../../../core/services/data.service';
 import { RequestService } from '../../services/request.service';
 import { AuditEntry, AuditFilterCategory, AuditStepType } from '../../../core/models/audit.model';
 import { AppSpinnerComponent } from '../../../ui/spinner';
+import { AppIdComponent } from '../../../ui/id';
 
 /**
  * Agent Activity component — the agent execution trace.
@@ -18,7 +19,7 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
 @Component({
   selector: 'app-agent-activity',
   standalone: true,
-  imports: [AppSpinnerComponent],
+  imports: [AppSpinnerComponent, AppIdComponent],
   template: `
     <div class="activity-container">
       <!-- Filter Bar -->
@@ -156,13 +157,12 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
                     @if (getRequestId(detail)) {
                       <div class="detail-section">
                         <span class="detail-label">Request:</span>
-                        <span
-                          class="detail-value mono request-link"
-                          (click)="onRequestIdClick(getRequestId(detail)!); $event.stopPropagation()"
-                          title="Click to view full request"
-                        >
-                          {{ getRequestId(detail)!.slice(0, 12) }}...
-                        </span>
+                        <app-id
+                          [value]="getRequestId(detail)!"
+                          [link]="true"
+                          hint="Click to view full request"
+                          (opened)="onRequestIdClick($event)"
+                        />
                       </div>
                     }
                     @if (detail.llm.response_content_preview) {
@@ -644,19 +644,6 @@ import { AppSpinnerComponent } from '../../../ui/spinner';
       .load-more-btn:hover {
         background: var(--surface-0);
         color: var(--text-primary);
-      }
-
-      .request-link {
-        color: var(--cat-6);
-        cursor: pointer;
-        text-decoration: underline;
-        text-decoration-style: dotted;
-        text-underline-offset: 2px;
-      }
-
-      .request-link:hover {
-        color: color-mix(in srgb, var(--cat-6) 78%, var(--text-primary));
-        text-decoration-style: solid;
       }
 
       .pending-indicator {

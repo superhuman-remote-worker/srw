@@ -4,6 +4,7 @@ import { RequestService } from '../../services/request.service';
 import { LLMMessage } from '../../request.model';
 import { AppSpinnerComponent } from '../../../ui/spinner';
 import { AppButtonComponent } from '../../../ui/button';
+import { AppIdComponent } from '../../../ui/id';
 
 /**
  * Request Viewer component that displays LLM request/response conversations.
@@ -12,7 +13,7 @@ import { AppButtonComponent } from '../../../ui/button';
 @Component({
   selector: 'app-request-viewer',
   standalone: true,
-  imports: [FormsModule, AppSpinnerComponent, AppButtonComponent],
+  imports: [FormsModule, AppSpinnerComponent, AppButtonComponent, AppIdComponent],
   template: `
     <div class="viewer-container">
       <!-- Search Bar -->
@@ -65,12 +66,14 @@ import { AppButtonComponent } from '../../../ui/button';
           <div class="metadata-card">
             <div class="metadata-row">
               <span class="meta-label">ID:</span>
-              <span class="meta-value mono">{{ requestService.request()?._id }}</span>
+              <app-id class="meta-value" [value]="requestService.request()!._id" [copyable]="true" />
             </div>
-            <div class="metadata-row">
-              <span class="meta-label">Job:</span>
-              <span class="meta-value mono">{{ requestService.request()?.job_id?.slice(0, 8) }}...</span>
-            </div>
+            @if (requestService.request()?.job_id; as jobId) {
+              <div class="metadata-row">
+                <span class="meta-label">Job:</span>
+                <app-id class="meta-value" [value]="jobId" [copyable]="true" />
+              </div>
+            }
             <div class="metadata-row">
               <span class="meta-label">Model:</span>
               <span class="meta-value mono">{{ requestService.request()?.model }}</span>
@@ -340,6 +343,7 @@ import { AppButtonComponent } from '../../../ui/button';
       .meta-label {
         color: var(--text-muted);
         min-width: 60px;
+        flex-shrink: 0;
       }
 
       .meta-value {

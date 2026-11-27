@@ -8,6 +8,7 @@ import { AppButtonComponent } from '../../ui/button';
 import { AppIconButtonComponent } from '../../ui/icon-button';
 import { AppBadgeComponent, type BadgeTone } from '../../ui/badge';
 import { AppSpinnerComponent } from '../../ui/spinner';
+import { AppIdComponent } from '../../ui/id';
 
 /** Transient-injection tool_call_id prefixes
  * (src/shared/runtime/core/injection_markers.py). Legacy chat rows stored the
@@ -71,6 +72,7 @@ interface Body {
     AppIconButtonComponent,
     AppBadgeComponent,
     AppSpinnerComponent,
+    AppIdComponent,
   ],
   template: `
     <div class="chat-container">
@@ -224,13 +226,12 @@ interface Body {
                   <div class="message-header">
                     <span class="message-type assistant">&#x1F916; {{ 'chatHistory.assistant' | transloco }}</span>
                     @if (t.entry.request_id) {
-                      <span
-                        class="request-link"
-                        (click)="onRequestIdClick(t.entry.request_id)"
-                        [title]="'chatHistory.viewRequest' | transloco"
-                      >
-                        {{ t.entry.request_id.slice(0, 8) }}...
-                      </span>
+                      <app-id
+                        [value]="t.entry.request_id"
+                        [link]="true"
+                        [hint]="'chatHistory.viewRequest' | transloco"
+                        (opened)="onRequestIdClick($event)"
+                      />
                     }
                   </div>
                   @if (t.entry.response.content_preview || t.entry.response.content) {
@@ -476,13 +477,17 @@ interface Body {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 8px;
         padding: 6px 10px;
         background: rgba(0, 0, 0, 0.15);
         font-size: 11px;
       }
 
+      /* The label keeps its width; a long request ID beside it gives way. */
       .message-type {
         font-weight: 600;
+        flex-shrink: 0;
+        white-space: nowrap;
       }
 
       .message-type.human {
@@ -781,21 +786,6 @@ interface Body {
 
       .reasoning-content.expanded {
         max-height: none;
-      }
-
-      /* Request Link */
-      .request-link {
-        color: var(--info);
-        font-family: 'JetBrains Mono', monospace;
-        cursor: pointer;
-        text-decoration: underline;
-        text-decoration-style: dotted;
-        text-underline-offset: 2px;
-      }
-
-      .request-link:hover {
-        color: var(--accent-hover);
-        text-decoration-style: solid;
       }
 
       /* Position Bar */

@@ -22,8 +22,8 @@ import { jobDisplayName } from '../../../core/util/job-name';
       >
         <option value="">Select a job...</option>
         @for (job of jobContext.jobs(); track job.id) {
-          <option [value]="job.id">
-            {{ jobName(job) ? truncate(jobName(job), 28) : job.id.slice(0, 8) }} · {{ job.status }}
+          <option [value]="job.id" [title]="job.id">
+            {{ jobName(job) ? truncate(jobName(job), 28) : job.id }} · {{ job.status }}
             @if (job.audit_count !== null) {
               ({{ job.audit_count }} steps)
             }
@@ -195,6 +195,11 @@ import { jobDisplayName } from '../../../core/util/job-name';
         font-family: 'JetBrains Mono', monospace;
         cursor: pointer;
         min-width: 200px;
+        /* An option holds only text, so an unnamed job shows its whole ID and
+           the closed selector shortens it to the room the bar has. */
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
 
       .job-selector:hover {
