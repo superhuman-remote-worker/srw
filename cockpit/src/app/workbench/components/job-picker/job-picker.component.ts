@@ -313,9 +313,14 @@ const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
         background: var(--surface-0);
       }
 
+      /* The selected job: bold, with an accent bar. Not accent-coloured
+         text, which is below 4.5:1 on the dark theme's panel. */
+      .picker-option.selected {
+        box-shadow: inset 3px 0 0 var(--accent-color);
+      }
+
       .picker-option.selected .job-name {
         font-weight: 600;
-        color: var(--accent-color);
       }
 
       .job-id {
