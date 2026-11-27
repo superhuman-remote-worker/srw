@@ -4509,7 +4509,6 @@
       "noJob": "Wählen Sie einen Job, um den Chatverlauf anzuzeigen",
       "noJobHint": "Nutzen Sie das Job-Auswahlmenü oben, um einen Job auszuwählen"
     },
-    "phaseUnknown": "unbekannt",
     "iter": "Iter. {{n}}",
     "human": "Benutzer",
     "assistant": "Assistent",

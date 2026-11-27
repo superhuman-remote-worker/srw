@@ -1,6 +1,7 @@
-import { Component, DestroyRef, effect, inject, signal, untracked } from '@angular/core';
+import { Component, DestroyRef, computed, effect, inject, signal, untracked } from '@angular/core';
 import { AuditTraceService, isOpenAuditEntry } from '../../../core/services/audit-trace.service';
 import { DataService } from '../../../core/services/data.service';
+import { JobContextService } from '../../../core/services/job-context.service';
 import { LiveTailService } from '../../../core/services/live-tail.service';
 import { RequestService } from '../../services/request.service';
 import { AuditEntry, AuditFilterCategory, AuditStepType } from '../../../core/models/audit.model';
@@ -110,8 +111,8 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
             <div
               class="entry-item"
               [class.expanded]="isExpanded(entry._id)"
-              [class.phase-strategic]="entry.phase === 'strategic'"
-              [class.phase-tactical]="entry.phase === 'tactical'"
+              [class.phase-strategic]="showPhase() && entry.phase === 'strategic'"
+              [class.phase-tactical]="showPhase() && entry.phase === 'tactical'"
               [style.border-left-color]="getStepColor(entry.step_type, entry)"
             >
               <div class="entry-header" (click)="toggleExpanded(entry)">
@@ -298,8 +299,8 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
                     }
                   }
 
-                  <!-- Phase Info -->
-                  @if (detail.phase) {
+                  <!-- Phase Info (not for a job without phases) -->
+                  @if (showPhase() && detail.phase) {
                     <div class="detail-section">
                       <span class="detail-label">Phase:</span>
                       <span class="detail-value">{{ detail.phase }}@if (detail.phase_number !== undefined) { ({{ detail.phase_number }})}</span>
@@ -713,7 +714,14 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
 export class AgentActivityComponent {
   readonly trace = inject(AuditTraceService);
   private readonly data = inject(DataService);
+  private readonly jobContext = inject(JobContextService);
   private readonly requestService = inject(RequestService);
+
+  /**
+   * False for a job without phases: its rows carry no phase tint and no
+   * "Phase:" line, whatever label an older agent stored on them.
+   */
+  readonly showPhase = computed(() => this.jobContext.plansInPhases(this.data.currentJobId()));
 
   // Local expanded state (which rows are open) + which have had detail fetched.
   private readonly expandedIds = signal<Set<string>>(new Set());

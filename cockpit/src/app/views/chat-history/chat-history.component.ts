@@ -2,6 +2,7 @@ import { Component, DestroyRef, inject, computed, effect, signal, untracked } fr
 import { TranslocoPipe, TranslocoService } from '@jsverse/transloco';
 import { DataService } from '../../core/services/data.service';
 import { ChatTraceService } from '../../core/services/chat-trace.service';
+import { JobContextService } from '../../core/services/job-context.service';
 import { LiveTailService } from '../../core/services/live-tail.service';
 import { RequestService } from '../../workbench/services/request.service';
 import { LiveEndDirective } from '../../workbench/components/live-end/live-end.directive';
@@ -147,9 +148,11 @@ interface Body {
               <!-- Turn Header -->
               <div class="turn-header">
                 <span class="turn-number">#{{ t.entry.turn_number ?? idx + 1 }}</span>
-                <app-badge [tone]="phaseTone(t.entry.phase)" size="xs" [uppercase]="true">
-                  {{ t.entry.phase || ('chatHistory.phaseUnknown' | transloco) }}
-                </app-badge>
+                @if (showPhase() && t.entry.phase) {
+                  <app-badge [tone]="phaseTone(t.entry.phase)" size="xs" [uppercase]="true">
+                    {{ t.entry.phase }}
+                  </app-badge>
+                }
                 <span class="iteration">{{ 'chatHistory.iter' | transloco: {n: t.entry.iteration} }}</span>
                 @if (t.entry.latency_ms) {
                   <span class="latency">{{ formatLatency(t.entry.latency_ms) }}</span>
@@ -841,6 +844,14 @@ export class ChatHistoryComponent {
   private readonly requestService = inject(RequestService);
   private readonly transloco = inject(TranslocoService);
   private readonly liveTail = inject(LiveTailService);
+  private readonly jobContext = inject(JobContextService);
+
+  /**
+   * False for a job without phases: its turns carry no phase badge, whatever
+   * label an older agent stored on them. A turn without a stored phase has
+   * no badge either.
+   */
+  readonly showPhase = computed(() => this.jobContext.plansInPhases(this.data.currentJobId()));
 
   /** Expanded body keys (entry-scoped, see key helpers in the template). */
   private readonly expanded = signal<Set<string>>(new Set());

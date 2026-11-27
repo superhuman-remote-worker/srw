@@ -4509,7 +4509,6 @@
       "noJob": "Select a job to view chat history",
       "noJobHint": "Use the job dropdown at the top to select a job"
     },
-    "phaseUnknown": "unknown",
     "iter": "iter {{n}}",
     "human": "Human",
     "assistant": "Assistant",

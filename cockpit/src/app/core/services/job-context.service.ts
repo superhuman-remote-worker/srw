@@ -37,6 +37,20 @@ export class JobContextService {
   }
 
   /**
+   * Whether a job's rows should show their phase (strategic / tactical).
+   *
+   * False only for a job the list knows to run without phases. Such a job
+   * never leaves its first phase, and rows it wrote before the agent stopped
+   * labelling them all say "strategic". A job with phases, one whose setting
+   * is unknown (jobs from before the setting were all phased) and one that is
+   * not in the list keep their labels.
+   */
+  plansInPhases(jobId: string | null): boolean {
+    if (!jobId) return true;
+    return this.jobs().find((job) => job.id === jobId)?.phases !== false;
+  }
+
+  /**
    * Read the list again, and keep the one on screen when the read fails or
    * another read is under way. For a refresh that repeats: `loadJobs()` turns
    * a failed read into an empty list, which would empty a job picker every

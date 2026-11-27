@@ -4,6 +4,7 @@ import {ɵresolveComponentResources} from '@angular/core';
 import {AgentActivityComponent} from './agent-activity.component';
 import {AuditTraceService} from '../../../core/services/audit-trace.service';
 import {DataService} from '../../../core/services/data.service';
+import {JobContextService} from '../../../core/services/job-context.service';
 import {LiveTailService} from '../../../core/services/live-tail.service';
 import {RequestService} from '../../services/request.service';
 
@@ -13,6 +14,8 @@ describe('AgentActivityComponent colors', () => {
   const trace = {setJob: () => Promise.resolve()};
   const detach = vi.fn();
   const liveTail = {attach: vi.fn(() => detach)};
+  let selectedJob: string | null = null;
+  const jobContext = {plansInPhases: vi.fn((id: string | null) => id !== 'direct')};
 
   // The template renders <app-spinner>, whose @Component uses an external
   // `styleUrl`. The Angular CLI normally inlines styleUrl content at build
@@ -35,13 +38,15 @@ describe('AgentActivityComponent colors', () => {
         // getStepColor/getToolColor never touch any of them, so light
         // stand-ins are enough to satisfy DI.
         {provide: AuditTraceService, useValue: trace},
-        {provide: DataService, useValue: {currentJobId: () => null}},
+        {provide: DataService, useValue: {currentJobId: () => selectedJob}},
+        {provide: JobContextService, useValue: jobContext},
         {provide: LiveTailService, useValue: liveTail},
         {provide: RequestService, useValue: {}},
       ],
     });
     liveTail.attach.mockClear();
     detach.mockClear();
+    selectedJob = null;
     fixture = TestBed.createComponent(AgentActivityComponent);
     c = fixture.componentInstance;
   });
@@ -53,6 +58,16 @@ describe('AgentActivityComponent colors', () => {
     expect(detach).not.toHaveBeenCalled();
     fixture.destroy();
     expect(detach).toHaveBeenCalledOnce();
+  });
+
+  it('shows the phase of a job with phases and not of a job without', () => {
+    // A job without phases never leaves its first phase: rows an older agent
+    // wrote for it all say "strategic", which is no information.
+    selectedJob = 'phased';
+    expect(TestBed.createComponent(AgentActivityComponent).componentInstance.showPhase()).toBe(true);
+    selectedJob = 'direct';
+    expect(TestBed.createComponent(AgentActivityComponent).componentInstance.showPhase()).toBe(false);
+    expect(jobContext.plansInPhases).toHaveBeenLastCalledWith('direct');
   });
 
   it('maps nominal step types to ramp tokens', () => {

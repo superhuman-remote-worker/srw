@@ -4877,6 +4877,13 @@ class UniversalAgent:
 
             self._todo_manager.todo_tool_bound = binds_todo_tool(loaded_tool_names)
 
+        # A job that was not given next_phase_todos has no phases: its audit
+        # and chat rows are written without a phase label (the graph would
+        # put "strategic" on every one of them).
+        from agent.core.archiver import declare_job_phases
+
+        declare_job_phases(self._current_job_id, loaded_tool_names)
+
         # Built-in subagents (U3): the parent host + per-job runtime behind
         # delegate_agent. Installed after load_tools so the runtime sees the
         # resolved tool names; the tool reads it lazily at call time.
