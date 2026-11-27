@@ -151,6 +151,15 @@ apache-mpm-prefork.conf: |
   <IfModule mpm_prefork_module>
       MaxRequestWorkers {{ int .Values.nextcloud.apache.maxRequestWorkers }}
   </IfModule>
+  # A prefork worker serves one connection and, with keep-alive, stays bound
+  # to it for KeepAliveTimeout (5 s) after every response. The gateway opens
+  # one connection per concurrent request, so one page load (about 170
+  # requests, dozens at once) took every worker; each then sat on its idle
+  # kept-alive connection while the requests still queued waited those 5 s
+  # out. Without keep-alive a worker takes the next queued connection as soon
+  # as it has answered. A new connection per request costs nothing
+  # measurable inside the cluster.
+  KeepAlive Off
 {{- if include "srw.singleOrigin" . }}
 apache-cloud-alias.conf: |
   # Single-origin: Nextcloud runs with OVERWRITEWEBROOT=/cloud, so it writes
@@ -204,8 +213,10 @@ restarts Nextcloud instead of leaving the running settings as they were.
 # What this does:
 #   0. Background jobs: pins trash/version retention and internal share
 #      expiry off, and sets the background-job mode; S3 primary storage
-#      skips its per-connection bucket check
-#   1. OIDC: Registers Keycloak as OpenID Connect provider
+#      skips its per-connection bucket check; new accounts get no sample
+#      files
+#   1. OIDC: Registers Keycloak as OpenID Connect provider, and sends
+#      browsers past Nextcloud's own login page (nextcloud.skipLoginPage)
 #   2. OIDC: Keeps group provisioning off (SRW writes project groups)
 #   3. Group Folders: Installs, updates and enables the groupfolders app
 #   4. Service account: Creates srw-agents group and agent-service user
@@ -326,6 +337,18 @@ if occ config:system:get memcache.locking 2>/dev/null | grep -q 'Redis' \
 fi
 {{- end }}
 
+# =========================================================================
+# 0e. New accounts start with an empty home. Nextcloud otherwise copies
+#     its sample files (37 MB: manuals, a video, pictures, office
+#     templates) into every new home when the account first signs in or
+#     is created for a project member. That copy is most of a first
+#     login's time, and the files then sit next to the user's project
+#     folders. An empty string is Nextcloud's documented "copy nothing"
+#     for both keys. Homes that already hold the files keep them.
+# =========================================================================
+occ config:system:set skeletondirectory --value='' 2>&1 || true
+occ config:system:set templatedirectory --value='' 2>&1 || true
+
 # Allow OIDC login over plain HTTP (local dev without TLS reverse proxy).
 # Only effective when OVERWRITEPROTOCOL != https (i.e. dev environments).
 if [ "$(occ config:system:get overwriteprotocol 2>/dev/null)" != "https" ]; then
@@ -363,6 +386,18 @@ else
     {{- if include "srw.singleOrigin" . }}
     occ config:app:set user_oidc allow_insecure_http --value=0 2>&1 || true
     {{- end }}
+
+    # nextcloud.skipLoginPage: a browser without a Nextcloud session goes
+    # straight to Keycloak and, already signed in there, on to the page it
+    # asked for. Otherwise it stops at Nextcloud's own login page until
+    # someone clicks "Login with Keycloak". user_oidc redirects /login only
+    # while exactly one provider is registered, and never /login?direct=1,
+    # which keeps Nextcloud's form for a local account (admin). Basic auth
+    # and app passwords (WebDAV, OCS) never pass the login page. Set on
+    # every start, so the value follows the chart in both directions. No
+    # --lazy: a new key is stored plain, which user_oidc reads before and
+    # after its settings became lazy, and an existing key stays as stored.
+    occ config:app:set --type=string --value={{ ternary "0" "1" .Values.nextcloud.skipLoginPage }} user_oidc allow_multiple_user_backends 2>&1 || true
 
     # SRW alone writes project-group membership: it puts each project member
     # into project-<id>, creating their account first if they have never

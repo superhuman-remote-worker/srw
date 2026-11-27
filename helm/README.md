@@ -937,10 +937,36 @@ The chart also mounts two server settings into the Nextcloud containers: an
 APCu cache of 128M (`apc.shm_size`, in Apache, cron and the protected-effect
 PHP-FPM pool) and an Apache prefork cap of
 `nextcloud.apache.maxRequestWorkers` workers (default 32, sized for the 2-core
-CPU limit; the image allows 150). A change to either rolls the Pod. With S3
-primary storage the setup hook sets the objectstore's `verify_bucket_exists`
-to `false` once Nextcloud is installed, which drops a bucket check from every
-request; install still creates a missing bucket.
+CPU limit; the image allows 150). The same file turns HTTP keep-alive off. A
+prefork worker stays bound to a kept-alive connection for 5 s after its
+response, and a gateway opens one connection per concurrent request, so a
+single page load (about 170 requests) took every worker while the requests
+still queued waited those 5 s out, and Apache logged `server reached
+MaxRequestWorkers`. Without keep-alive a worker takes the next queued
+connection as soon as it has answered. A change to either setting rolls the
+Pod. With S3 primary storage the setup hook sets the objectstore's
+`verify_bucket_exists` to `false` once Nextcloud is installed, which drops a
+bucket check from every request; install still creates a missing bucket.
+
+### Bundled Nextcloud sign-in and new accounts
+
+A browser that opens the bundled Nextcloud without a Nextcloud session goes
+straight to Keycloak, and on to the page it asked for when Keycloak already
+knows the user: someone signed in to the Cockpit who follows a link to a cloud
+folder sees the folder, not a login page. The setup hook sets `user_oidc`'s
+`allow_multiple_user_backends` to `0` on every start for this. A local
+Nextcloud account, such as `admin`, signs in at `/login?direct=1`, which still
+shows Nextcloud's own form. Basic auth and app passwords (WebDAV, OCS) do not
+pass the login page and are not affected. `nextcloud.skipLoginPage=false`
+brings back Nextcloud's login page with its **Login with Keycloak** button;
+an `occ` change alone does not last, because the hook sets the value again.
+
+New accounts start with an empty home. Nextcloud otherwise copies its sample
+files (37 MB of manuals, pictures, a video and office templates) into every
+new home when the account first signs in, or when SRW creates it for a project
+member; that copy was most of a first login's time. The hook sets
+`skeletondirectory` and `templatedirectory` to an empty string on every start.
+Homes that already hold the sample files keep them.
 
 ### Nextcloud share-create rate limit
 

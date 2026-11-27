@@ -918,6 +918,9 @@
             }
           }
         },
+        "skipLoginPage": {
+          "type": "boolean"
+        },
         "apache": {
           "type": "object",
           "properties": {
