@@ -527,3 +527,149 @@ async def test_get_request_and_non_uuid(seeded):
         assert bad["total"] == 0 and bad["entries"] == []
     finally:
         await s.disconnect()
+
+
+def _chat_row(job_id: str, n: int, timestamp: datetime) -> dict:
+    return {
+        "job_id": job_id,
+        "agent_type": "worker",
+        "iteration": n,
+        "model": "m",
+        "timestamp": timestamp,
+        "latency_ms": 1,
+        "phase": None,
+        "phase_number": None,
+        "request_id": None,
+        "inputs": [{"type": "human", "content": f"q{n}", "content_preview": f"q{n}"}],
+        "response": {
+            "content": f"a{n}",
+            "content_preview": f"a{n}",
+            "has_tool_calls": False,
+        },
+        "reasoning": None,
+    }
+
+
+async def test_audit_keyset_pages_never_repeat_or_skip_while_the_job_writes(seeded):
+    """Newest-first with a second page loaded while the job still writes.
+
+    Under an offset the second page starts further back than the reader's
+    place by the number of rows written in between (the workbench showed
+    #234...#229 followed by #295...#288). An id bound is a place in the list
+    itself, so the pages stay one descending run.
+    """
+    now = datetime.now(timezone.utc)
+    job = str(uuid4())
+    w = SyncAuditWriter(seeded["dsn"])
+    for _ in range(7):
+        w.insert_audit_pre(_pre_row(job, "tool", now))
+    s = await _store(seeded["dsn"])
+    try:
+        first = await s.get_job_audit(job, order="desc", limit=3, after_id=0)
+        assert [e["step_number"] for e in first["entries"]] == [7, 6, 5]
+        assert first["hasMore"] is True
+        assert first["total"] == 7
+
+        # The job writes three more rows before the reader asks for page two.
+        for _ in range(3):
+            w.insert_audit_pre(_pre_row(job, "tool", now))
+
+        by_offset = await s.get_job_audit(job, order="desc", limit=3, offset=3)
+        assert [e["step_number"] for e in by_offset["entries"]] == [7, 6, 5]
+
+        oldest_shown = first["entries"][-1]["id"]
+        second = await s.get_job_audit(
+            job, order="desc", limit=3, before_id=oldest_shown
+        )
+        assert [e["step_number"] for e in second["entries"]] == [4, 3, 2]
+        assert second["hasMore"] is True
+        assert second["total"] == 10
+        last = await s.get_job_audit(
+            job, order="desc", limit=3, before_id=second["entries"][-1]["id"]
+        )
+        assert [e["step_number"] for e in last["entries"]] == [1]
+        assert last["hasMore"] is False
+
+        # The rows written since: everything after the newest row shown.
+        newest_shown = first["entries"][0]["id"]
+        since = await s.get_job_audit(job, order="asc", limit=2, after_id=newest_shown)
+        assert [e["step_number"] for e in since["entries"]] == [8, 9]
+        assert since["hasMore"] is True
+        rest = await s.get_job_audit(
+            job, order="asc", limit=2, after_id=since["entries"][-1]["id"]
+        )
+        assert [e["step_number"] for e in rest["entries"]] == [10]
+        assert rest["hasMore"] is False
+    finally:
+        w.close()
+        await s.disconnect()
+
+
+async def test_audit_keyset_keeps_the_filter_the_stitch_and_the_lean_shape(seeded):
+    s = await _store(seeded["dsn"])
+    try:
+        # The seeded job: tool (with its post row), llm, error.
+        tools = await s.get_job_audit(
+            seeded["job"], filter_category="tools", after_id=0, lean=True
+        )
+        assert tools["total"] == 1
+        assert [e["step_number"] for e in tools["entries"]] == [1]
+        tool = tools["entries"][0]
+        assert tool["tool"]["success"] is True  # the post row is merged in
+        assert "arguments" not in tool["tool"]  # lean
+        assert tools["hasMore"] is False
+
+        # A row that completes after it was read is read again from just
+        # before it: the bound is exclusive.
+        again = await s.get_job_audit(seeded["job"], after_id=tool["id"] - 1, limit=1)
+        assert again["entries"][0]["id"] == tool["id"]
+        assert again["hasMore"] is True
+
+        # Both bounds together are a window.
+        every = await s.get_job_audit(seeded["job"], after_id=0)
+        ids = [e["id"] for e in every["entries"]]
+        middle = await s.get_job_audit(
+            seeded["job"], after_id=ids[0], before_id=ids[-1]
+        )
+        assert [e["id"] for e in middle["entries"]] == ids[1:-1]
+    finally:
+        await s.disconnect()
+
+
+async def test_chat_keyset_pages_and_turn_numbers(seeded):
+    now = datetime.now(timezone.utc)
+    job = str(uuid4())
+    w = SyncAuditWriter(seeded["dsn"])
+    for n in range(1, 6):
+        w.insert_chat_entry(_chat_row(job, n, now + timedelta(seconds=n)))
+    s = await _store(seeded["dsn"])
+    try:
+        newest = await s.get_chat_history(job, order="desc", limit=2, after_id=0)
+        assert [e["turn_number"] for e in newest["entries"]] == [5, 4]
+        assert newest["hasMore"] is True
+        assert newest["total"] == 5
+
+        w.insert_chat_entry(_chat_row(job, 6, now + timedelta(seconds=6)))
+
+        older = await s.get_chat_history(
+            job, order="desc", limit=2, before_id=newest["entries"][-1]["id"]
+        )
+        assert [e["turn_number"] for e in older["entries"]] == [3, 2]
+        since = await s.get_chat_history(
+            job, order="asc", limit=5, after_id=newest["entries"][0]["id"], lean=True
+        )
+        assert [e["turn_number"] for e in since["entries"]] == [6]
+        assert since["hasMore"] is False
+        assert since["total"] == 6
+        assert since["entries"][0]["response"]["content_preview"] == "a6"
+
+        # A read without bounds is the page it always was, oldest first by
+        # default and newest first on request.
+        plain = await s.get_chat_history(job, limit=2)
+        assert [e["iteration"] for e in plain["entries"]] == [1, 2]
+        assert "turn_number" not in plain["entries"][0]
+        reverse = await s.get_chat_history(job, limit=2, order="desc")
+        assert [e["iteration"] for e in reverse["entries"]] == [6, 5]
+    finally:
+        w.close()
+        await s.disconnect()

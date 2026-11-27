@@ -113,3 +113,25 @@ class TestChatPaginationContract:
         assert result["pageSize"] == 50
         assert result["offset"] == 0
         assert result["limit"] == 50
+
+
+class TestKeysetPaginationContract:
+    """Both lists accept the id bounds a live view pages with."""
+
+    @pytest.mark.asyncio
+    async def test_audit_accepts_id_bounds(self, stub_audit_store):
+        result = await stub_audit_store.get_job_audit(
+            "job-abc", order="desc", limit=25, after_id=0, before_id=900
+        )
+        assert result["entries"] == []
+        assert result["limit"] == 25
+        assert result["hasMore"] is False
+
+    @pytest.mark.asyncio
+    async def test_chat_accepts_id_bounds_and_order(self, stub_audit_store):
+        result = await stub_audit_store.get_chat_history(
+            "job-abc", order="desc", limit=25, after_id=0, before_id=900
+        )
+        assert result["entries"] == []
+        assert result["limit"] == 25
+        assert result["hasMore"] is False

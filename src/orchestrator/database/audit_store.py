@@ -259,6 +259,23 @@ def _lean_chat_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
     return doc
 
 
+def _keyset_bounds(
+    column: str,
+    args: List[Any],
+    after_id: Optional[int],
+    before_id: Optional[int],
+) -> List[str]:
+    """WHERE terms for the exclusive id bounds; appends their values to ``args``."""
+    terms: List[str] = []
+    if after_id is not None:
+        args.append(int(after_id))
+        terms.append(f"{column} > ${len(args)}")
+    if before_id is not None:
+        args.append(int(before_id))
+        terms.append(f"{column} < ${len(args)}")
+    return terms
+
+
 class AuditStore:
     """Async reader over the audit Postgres read pool."""
 
@@ -326,7 +343,21 @@ class AuditStore:
         limit: Optional[int] = None,
         order: Literal["asc", "desc"] = "asc",
         lean: bool = False,
+        after_id: Optional[int] = None,
+        before_id: Optional[int] = None,
     ) -> Dict[str, Any]:
+        """One page of a job's logical audit rows.
+
+        ``after_id`` / ``before_id`` are exclusive bounds on the row id and
+        switch the read to keyset paging: the page is the next ``limit`` rows
+        inside the bounds in ``order``, and ``offset`` / ``page`` are ignored.
+        A list that grows while it is read (a running job) cannot shift under
+        a keyset page the way it shifts under an offset, so pages never repeat
+        or skip a row. ``after_id=0`` reads from the start; with
+        ``order="desc"`` that is the newest page. ``hasMore`` then says
+        whether rows remain inside the bounds past this page, and ``total``
+        is still the job's count for the filter.
+        """
         effective_size = limit if limit is not None else page_size
         empty = {
             "entries": [],
@@ -339,6 +370,7 @@ class AuditStore:
         }
         if not self._available or self._pool is None:
             return empty
+        keyset = after_id is not None or before_id is not None
         try:
             step_types = FILTER_MAPPINGS.get(filter_category, [])
             async with self._pool.acquire() as conn:
@@ -356,6 +388,36 @@ class AuditStore:
                         job_id,
                     )
                 total = total or 0
+
+                if keyset:
+                    order_sql = "ASC" if order == "asc" else "DESC"
+                    core = _STITCH_LEAN if lean else _STITCH_CORE
+                    args: List[Any] = [job_id]
+                    where: List[str] = []
+                    if step_types:
+                        args.append(step_types)
+                        where.append(f"f.step_type = ANY(${len(args)})")
+                    where.extend(_keyset_bounds("f.id", args, after_id, before_id))
+                    # One row past the page answers hasMore without a count.
+                    args.append(effective_size + 1)
+                    rows = await conn.fetch(
+                        core
+                        + " WHERE "
+                        + " AND ".join(where)
+                        + f" ORDER BY f.id {order_sql} LIMIT ${len(args)}",
+                        *args,
+                    )
+                    return {
+                        "entries": [
+                            _audit_row_to_doc(r) for r in rows[:effective_size]
+                        ],
+                        "total": total,
+                        "page": 1,
+                        "pageSize": effective_size,
+                        "offset": 0,
+                        "limit": effective_size,
+                        "hasMore": len(rows) > effective_size,
+                    }
 
                 if offset is not None:
                     effective_skip = offset
@@ -562,12 +624,22 @@ class AuditStore:
         offset: Optional[int] = None,
         limit: Optional[int] = None,
         lean: bool = False,
+        order: Literal["asc", "desc"] = "asc",
+        after_id: Optional[int] = None,
+        before_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Paginated chat turns.
 
         Supports offset/limit (REST-style) or page/pageSize (legacy); offset/limit
         wins when both are provided. Mirrors ``get_job_audit`` so a single endpoint
         can serve both styles and the response echoes both.
+
+        ``after_id`` / ``before_id`` switch to keyset paging exactly as in
+        :meth:`get_job_audit` (exclusive id bounds, ``after_id=0`` reads from
+        the start, ``hasMore`` is about the bounds). Keyset pages are in id
+        order, the order turns were written in, and each turn carries its
+        ``turn_number`` in the job (1 = first), which a newest-first or a
+        partly loaded list cannot work out from its own position.
 
         ``lean=True`` strips full message bodies from each entry (keeping the
         previews plus ``truncated``/``chars`` markers) so the debug chat panel
@@ -593,6 +665,45 @@ class AuditStore:
                     "SELECT count(*) FROM chat_history WHERE job_id=$1::uuid", job_id
                 )
                 total = total or 0
+                order_sql = "ASC" if order == "asc" else "DESC"
+                if after_id is not None or before_id is not None:
+                    args: List[Any] = [job_id]
+                    where = ["job_id=$1::uuid"]
+                    where.extend(_keyset_bounds("id", args, after_id, before_id))
+                    args.append(effective_size + 1)
+                    rows = await conn.fetch(
+                        "SELECT * FROM chat_history WHERE "
+                        + " AND ".join(where)
+                        + f" ORDER BY id {order_sql} LIMIT ${len(args)}",
+                        *args,
+                    )
+                    has_more = len(rows) > effective_size
+                    rows = rows[:effective_size]
+                    entries = [self._chat_row_to_doc(r) for r in rows]
+                    if entries:
+                        # A page is a run of consecutive turns, so the number
+                        # of its oldest turn numbers them all.
+                        oldest = min(r["id"] for r in rows)
+                        first_number = await conn.fetchval(
+                            "SELECT count(*) FROM chat_history "
+                            "WHERE job_id=$1::uuid AND id <= $2",
+                            job_id,
+                            oldest,
+                        )
+                        by_age = sorted(entries, key=lambda d: d["id"])
+                        for position, doc in enumerate(by_age):
+                            doc["turn_number"] = (first_number or 1) + position
+                    if lean:
+                        entries = [_lean_chat_doc(d) for d in entries]
+                    return {
+                        "entries": entries,
+                        "total": total,
+                        "page": 1,
+                        "pageSize": effective_size,
+                        "offset": 0,
+                        "limit": effective_size,
+                        "hasMore": has_more,
+                    }
                 if offset is not None:
                     effective_skip = offset
                 else:
@@ -605,7 +716,8 @@ class AuditStore:
                     effective_skip = (page - 1) * effective_size
                 rows = await conn.fetch(
                     "SELECT * FROM chat_history WHERE job_id=$1::uuid "
-                    "ORDER BY timestamp, id OFFSET $2 LIMIT $3",
+                    f"ORDER BY timestamp {order_sql}, id {order_sql} "
+                    "OFFSET $2 LIMIT $3",
                     job_id,
                     effective_skip,
                     effective_size,
