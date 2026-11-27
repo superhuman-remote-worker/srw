@@ -119,6 +119,7 @@
       "cypher_execute": "Write to graph",
       "get_database_schema": "Inspect graph schema",
       "sql_query": "Query database",
+      "sql_export": "Export query to file",
       "sql_schema": "Inspect database schema",
       "sql_execute": "Write to database",
       "mongo_query": "Query collection",
