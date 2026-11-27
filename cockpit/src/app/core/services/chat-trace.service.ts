@@ -66,23 +66,31 @@ export class ChatTraceService implements LiveTailSource {
   /** In-flight per-entry hydrations (dedupe concurrent expands). */
   private hydrations = new Map<string, Promise<boolean>>();
 
-  /** Select the job to show chat for. No-op if unchanged. */
-  async setJob(jobId: string | null): Promise<void> {
-    if (jobId === this._jobId()) return;
-    this._jobId.set(jobId);
-    await this.reload();
+  /**
+   * What the list shows: the job and the order, which the panel takes from
+   * the selection and the reader's view (TraceViewService). The two are
+   * applied together and read once; nothing is read when nothing changed.
+   */
+  async show(next: { jobId: string | null; order: TraceOrder }): Promise<void> {
+    if (next.jobId === this._jobId() && next.order === this.list.order()) return;
+    this._jobId.set(next.jobId);
+    this.hydrations.clear();
+    if (!next.jobId) {
+      this.list.clear();
+      await this.list.setOrder(next.order);
+      return;
+    }
+    await this.list.reload(next.order);
+  }
+
+  /** Select the job to show chat for, in the order that is set. No-op if unchanged. */
+  setJob(jobId: string | null): Promise<void> {
+    return this.show({ jobId, order: this.list.order() });
   }
 
   /** Change the order and reload from the top. */
-  async setOrder(order: TraceOrder): Promise<void> {
-    if (order === this.list.order()) return;
-    this.hydrations.clear();
-    await this.list.setOrder(order);
-  }
-
-  /** Flip oldest-first ⇄ newest-first. */
-  toggleOrder(): Promise<void> {
-    return this.setOrder(this.list.order() === 'asc' ? 'desc' : 'asc');
+  setOrder(order: TraceOrder): Promise<void> {
+    return this.show({ jobId: this._jobId(), order });
   }
 
   /** Re-fetch from the first page (job change). */

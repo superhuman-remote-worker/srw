@@ -4527,7 +4527,11 @@
     "viewRequest": "Vollständige Anfrage anzeigen",
     "showingTurns": "{{n}} Chat-Runden angezeigt",
     "turnsCount": "{{n}} Runden",
-    "newTurns": "{{n}} neu"
+    "newTurns": "{{n}} neu",
+    "sortOldest": "↑ Älteste",
+    "sortNewest": "↓ Neueste",
+    "sortOldestHint": "Älteste zuerst. Klicken, um die neuesten zuerst zu zeigen",
+    "sortNewestHint": "Neueste zuerst. Klicken, um die ältesten zuerst zu zeigen"
   },
   "configEditor": {
     "loading": "Schema wird geladen …",

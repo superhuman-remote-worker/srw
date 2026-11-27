@@ -414,7 +414,7 @@ import { NewRowsPillComponent } from '../new-rows-pill/new-rows-pill.component';
         margin-left: auto;
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        color: var(--text-muted);
+        color: var(--text-secondary);
       }
 
       /* The pill sits just under the filter bar or just above the bottom. */

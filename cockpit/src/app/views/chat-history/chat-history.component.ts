@@ -4,6 +4,7 @@ import { DataService } from '../../core/services/data.service';
 import { ChatTraceService } from '../../core/services/chat-trace.service';
 import { JobContextService } from '../../core/services/job-context.service';
 import { LiveTailService } from '../../core/services/live-tail.service';
+import { TraceViewService } from '../../core/services/trace-view.service';
 import { RequestService } from '../../workbench/services/request.service';
 import { LiveEndDirective } from '../../workbench/components/live-end/live-end.directive';
 import { NewRowsPillComponent } from '../../workbench/components/new-rows-pill/new-rows-pill.component';
@@ -90,6 +91,16 @@ interface Body {
       <!-- Header -->
       <div class="chat-header">
         <span class="header-title">{{ 'chatHistory.title' | transloco }}</span>
+        <!-- One order for the workbench's lists: this button and Agent
+             Activity's set the same one (TraceViewService). -->
+        <button
+          type="button"
+          class="sort-btn"
+          (click)="view.toggleOrder()"
+          [title]="(view.order() === 'asc' ? 'chatHistory.sortOldestHint' : 'chatHistory.sortNewestHint') | transloco"
+        >
+          {{ (view.order() === 'asc' ? 'chatHistory.sortOldest' : 'chatHistory.sortNewest') | transloco }}
+        </button>
         @if (data.currentJobId()) {
           <span class="entry-count">{{ entryCount() }}</span>
           <app-icon-button
@@ -377,11 +388,30 @@ interface Body {
         color: var(--text-primary, var(--text-primary));
       }
 
-      .entry-count {
+      /* The same button as Agent Activity's. */
+      .sort-btn {
         margin-left: auto;
+        padding: 5px 10px;
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-control);
+        background: transparent;
+        color: var(--text-secondary);
+        font-size: 11px;
+        font-family: inherit;
+        cursor: pointer;
+        transition: all 0.15s ease;
+        white-space: nowrap;
+      }
+
+      .sort-btn:hover {
+        background: var(--surface-0);
+        color: var(--text-primary);
+      }
+
+      .entry-count {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
       }
 
       /* The pill sits just under the header or just above the position bar. */
@@ -849,6 +879,8 @@ interface Body {
 export class ChatHistoryComponent {
   readonly data = inject(DataService);
   readonly chat = inject(ChatTraceService);
+  /** The reader's sort order, shared with Agent Activity and remembered per job. */
+  readonly view = inject(TraceViewService);
   private readonly requestService = inject(RequestService);
   private readonly transloco = inject(TranslocoService);
   private readonly liveTail = inject(LiveTailService);
@@ -902,9 +934,12 @@ export class ChatHistoryComponent {
     // Drive the chat panel off the loaded job — the same signal the workbench
     // dashboard sets on selection (DataService.currentJobId). See
     // knowledge-base/knowledge/features/debug_audit_view_refactor.md (Phase 2c / P3).
+    // The order is the reader's view of that job; the view is derived from
+    // the job, so the two change in one turn and the list is read once.
     effect(() => {
       const jobId = this.data.currentJobId();
-      untracked(() => this.chat.setJob(jobId));
+      const order = this.view.order();
+      untracked(() => void this.chat.show({ jobId, order }));
     });
     // While this panel is on screen its trace follows a running job (AUTO)
     // and answers the picker's refresh.

@@ -55,6 +55,57 @@ describe('ChatTraceService', () => {
     expect(svc.hasMore()).toBe(true);
   });
 
+  it('show() takes the job and the order in one read', async () => {
+    // The panel takes both from the selection and the reader's view, which
+    // change together when another job is selected.
+    api.getChatPage.mockReturnValue(of(page([entry('9'), entry('8')], 9, true)));
+    await svc.show({jobId: 'job-1', order: 'desc'});
+    expect(api.getChatPage).toHaveBeenCalledExactlyOnceWith('job-1', {
+      order: 'desc',
+      afterId: 0,
+      limit: 100,
+    });
+    expect(svc.order()).toBe('desc');
+    expect(svc.rows().map((r) => r._id)).toEqual(['9', '8']);
+    expect(svc.liveEdge()).toBe('top');
+
+    await svc.show({jobId: 'job-1', order: 'desc'});
+    expect(api.getChatPage).toHaveBeenCalledTimes(1);
+  });
+
+  it('newest first: the next page is the older turns, and the tail still reads the newer ones', async () => {
+    api.getChatPage
+      .mockReturnValueOnce(of(page([entry('9'), entry('8')], 9, true)))
+      .mockReturnValueOnce(of(page([entry('7'), entry('6')], 9, true)))
+      .mockReturnValueOnce(of(page([entry('10')], 10)));
+    await svc.show({jobId: 'job-1', order: 'desc'});
+    await svc.loadMore();
+    expect(api.getChatPage).toHaveBeenLastCalledWith('job-1', {
+      order: 'desc',
+      beforeId: 8,
+      limit: 100,
+    });
+    await svc.tail();
+    expect(api.getChatPage).toHaveBeenLastCalledWith('job-1', {
+      order: 'asc',
+      afterId: 9,
+      limit: 100,
+    });
+    expect(svc.rows().map((r) => r._id)).toEqual(['10', '9', '8', '7', '6']);
+  });
+
+  it('show() without a job keeps the order for the next one', async () => {
+    await svc.show({jobId: null, order: 'desc'});
+    expect(api.getChatPage).not.toHaveBeenCalled();
+    api.getChatPage.mockReturnValue(of(page([entry('3')], 3, true)));
+    await svc.setJob('job-1');
+    expect(api.getChatPage).toHaveBeenCalledExactlyOnceWith('job-1', {
+      order: 'desc',
+      afterId: 0,
+      limit: 100,
+    });
+  });
+
   it('appends the next page after the newest turn shown on loadMore', async () => {
     api.getChatPage
       .mockReturnValueOnce(of(page([entry('1')], 2, true)))

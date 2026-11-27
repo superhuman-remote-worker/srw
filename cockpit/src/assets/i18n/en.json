@@ -4527,7 +4527,11 @@
     "viewRequest": "View full request",
     "showingTurns": "Showing {{n}} chat turns",
     "turnsCount": "{{n}} turns",
-    "newTurns": "{{n}} new"
+    "newTurns": "{{n}} new",
+    "sortOldest": "↑ Oldest",
+    "sortNewest": "↓ Newest",
+    "sortOldestHint": "Oldest first. Click to show newest first",
+    "sortNewestHint": "Newest first. Click to show oldest first"
   },
   "configEditor": {
     "loading": "Loading schema...",
