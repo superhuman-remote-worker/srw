@@ -5,6 +5,7 @@ Handles agent registration, heartbeats, and job management with the orchestrator
 
 import asyncio
 import logging
+import math
 import os
 import socket
 from dataclasses import dataclass
@@ -226,6 +227,7 @@ class ClaimBundleError(Exception):
         code: WorkspaceRecoveryCode | None = None,
         recovery: WorkspaceRecoveryDisposition | None = None,
         model_unavailable_message: str | None = None,
+        retry_after: float | None = None,
     ) -> None:
         self.status_code = status_code
         self.detail = detail
@@ -234,7 +236,31 @@ class ClaimBundleError(Exception):
         # The orchestrator refused the turn because a configured model cannot
         # run; the user-facing text (unavailable_model_handling.md §5).
         self.model_unavailable_message = model_unavailable_message
+        # Seconds the orchestrator asked to wait before the next claim, on a
+        # 425 only (a workspace upgrade still creating its container).
+        self.retry_after = retry_after
         super().__init__(f"claim-bundle {status_code}: {detail[:200]}")
+
+
+def _too_early_retry_after(response: httpx.Response) -> float | None:
+    """The ``Retry-After`` seconds of a 425, else ``None``.
+
+    Only the delay form, and only on 425: the orchestrator sets it when the
+    refusal is "not yet" (it is healthy and says when to come back). Every
+    other status keeps the executor's own backoff.
+    """
+    if response.status_code != 425:
+        return None
+    raw = response.headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        seconds = float(raw.strip())
+    except ValueError:
+        return None
+    if not math.isfinite(seconds) or seconds < 0:
+        return None
+    return seconds
 
 
 MODEL_UNAVAILABLE_CODE = "model.unavailable"
@@ -2173,6 +2199,7 @@ class OrchestratorClient:
                 if response.status_code == 409 and recovery is None
                 else None
             ),
+            retry_after=_too_early_retry_after(response),
         )
 
     async def report_cloud_mount_status(

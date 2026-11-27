@@ -2163,13 +2163,15 @@ async def test_an_upgrade_whose_container_is_not_ready_is_a_transient_425_before
     """F1: until Ready writes ``_workspace_binding`` the attach assembly
     refuses the claim with a 409, which the executor counts toward the park
     budget. A pending upgrade answers 425 instead (a transient release that
-    never parks) before any credential, assembly, lock or stamp."""
+    never parks) before any credential, assembly, lock or stamp. The 425
+    comes once the wait for the container is over, and names when to retry."""
     from orchestrator import main as orch_main
 
     monkeypatch.setattr(
         "orchestrator.services.virtual_workspace.virtual_workspace_rclone_spec",
         lambda: S3_STORE,
     )
+    monkeypatch.setattr(unit_claim_bundle, "WORKSPACE_UPGRADE_CLAIM_WAIT_SECONDS", 0.0)
     db = FakeDB(
         run_queue_row=dict(LEASED_ROW),
         thread=_seed_pending_thread(status=status),
@@ -2190,12 +2192,225 @@ async def test_an_upgrade_whose_container_is_not_ready_is_a_transient_425_before
 
     assert refused.value.status_code == 425
     assert refused.value.detail == "Workspace upgrade is still creating the container"
+    assert refused.value.headers == {"Retry-After": "1"}
     inject.assert_not_awaited()
     assembly.assert_not_awaited()
     thread_mount_rows_module.thread_project_ids.assert_not_awaited()
     assert db.datasource_lock_calls == []
     db.conn.fetchval.assert_not_awaited()
     db.conn.execute.assert_not_awaited()
+
+
+def _upgrade_wait_dependencies(monkeypatch, orch_main, schedule, *, wait, poll=0.01):
+    """The claim-bundle dependencies with ``schedule`` as the Session's
+    workspace reconcile, and the wait for an upgrade's container shortened."""
+    monkeypatch.setattr(
+        "orchestrator.services.virtual_workspace.virtual_workspace_rclone_spec",
+        lambda: S3_STORE,
+    )
+    monkeypatch.setattr(unit_claim_bundle, "WORKSPACE_UPGRADE_CLAIM_WAIT_SECONDS", wait)
+    monkeypatch.setattr(unit_claim_bundle, "WORKSPACE_UPGRADE_CLAIM_POLL_SECONDS", poll)
+    return dataclasses.replace(
+        sessions_composition.unit_claim_bundle_dependencies(
+            orch_main.app.state.resources
+        ),
+        schedule_stateless_workspace_ensure=schedule,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_claim_waits_for_the_upgrades_container_and_is_served_at_ready(
+    monkeypatch,
+):
+    """The claim is held open while the container is created: the Session's
+    reconcile runs, and the pass that publishes Ready is followed at once by
+    the bundle, with nothing assembled before it."""
+    from orchestrator import main as orch_main
+
+    db = FakeDB(
+        run_queue_row=dict(LEASED_ROW),
+        thread=_seed_pending_thread(status="creating"),
+    )
+    inject, assembly = _patch(monkeypatch, orch_main, db)
+    passes = []
+
+    def schedule(thread_id):
+        async def reconcile():
+            passes.append(thread_id)
+            assembly.assert_not_awaited()
+            if len(passes) == 3:
+                db._thread = _seed_pending_thread()  # Ready is published
+
+        return asyncio.ensure_future(reconcile())
+
+    dependencies = _upgrade_wait_dependencies(
+        monkeypatch, orch_main, schedule, wait=5.0
+    )
+    started = asyncio.get_running_loop().time()
+
+    out = await unit_claim_bundle.claim_bundle_for_unit(
+        UNIT_ID,
+        lease_token=7,
+        pod_name=POD_NAME,
+        pod_uid=POD_UID,
+        claimant_capabilities=SEED_CAPABLE,
+        dependencies=dependencies,
+    )
+
+    assert out["workspace_upgrade_seed"]["seed_from"] == SEED_FROM
+    assert passes == [UNIT_ID] * 3
+    assembly.assert_awaited_once()
+    # Three passes, one poll apart: far from the wait's end.
+    assert asyncio.get_running_loop().time() - started < 2.0
+
+
+@pytest.mark.asyncio
+async def test_a_container_slower_than_the_wait_answers_425_with_retry_after(
+    monkeypatch,
+):
+    from orchestrator import main as orch_main
+
+    db = FakeDB(
+        run_queue_row=dict(LEASED_ROW),
+        thread=_seed_pending_thread(status="creating"),
+    )
+    inject, assembly = _patch(monkeypatch, orch_main, db)
+    passes = []
+
+    def schedule(thread_id):
+        passes.append(thread_id)
+        return asyncio.ensure_future(asyncio.sleep(0))
+
+    dependencies = _upgrade_wait_dependencies(
+        monkeypatch, orch_main, schedule, wait=0.08
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=7,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            claimant_capabilities=SEED_CAPABLE,
+            dependencies=dependencies,
+        )
+
+    assert refused.value.status_code == 425
+    assert refused.value.headers == {"Retry-After": "1"}
+    assert len(passes) >= 2
+    inject.assert_not_awaited()
+    assembly.assert_not_awaited()
+    db.conn.fetchval.assert_not_awaited()
+    db.conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_lease_lost_while_waiting_for_the_container_answers_403(monkeypatch):
+    """Every read during the wait proves the lease again, so End or a steal
+    ends the wait at once and no bundle is assembled for the old token."""
+    from orchestrator import main as orch_main
+
+    db = FakeDB(
+        run_queue_row=dict(LEASED_ROW),
+        thread=_seed_pending_thread(status="creating"),
+    )
+    inject, assembly = _patch(monkeypatch, orch_main, db)
+
+    def schedule(_thread_id):
+        async def steal():
+            db._row = {**LEASED_ROW, "lease_token": 8}
+            db._thread = _seed_pending_thread()
+
+        return asyncio.ensure_future(steal())
+
+    dependencies = _upgrade_wait_dependencies(
+        monkeypatch, orch_main, schedule, wait=5.0
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=7,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            claimant_capabilities=SEED_CAPABLE,
+            dependencies=dependencies,
+        )
+
+    assert refused.value.status_code == 403
+    inject.assert_not_awaited()
+    assembly.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_reconcile_pass_that_outlives_its_slot_is_joined_not_restarted(
+    monkeypatch,
+):
+    """One pass at a time, and a pass still running costs one read a slot:
+    the wait never spins on the thread row."""
+    from orchestrator import main as orch_main
+
+    db = FakeDB(
+        run_queue_row=dict(LEASED_ROW),
+        thread=_seed_pending_thread(status="creating"),
+    )
+    _patch(monkeypatch, orch_main, db)
+    never = asyncio.get_running_loop().create_future()
+    scheduled = []
+
+    def schedule(thread_id):
+        scheduled.append(thread_id)
+        return never
+
+    dependencies = _upgrade_wait_dependencies(
+        monkeypatch, orch_main, schedule, wait=0.2, poll=0.05
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=7,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            claimant_capabilities=SEED_CAPABLE,
+            dependencies=dependencies,
+        )
+    never.cancel()
+
+    assert refused.value.status_code == 425
+    assert scheduled == [UNIT_ID]
+    assert db.conn.fetchrow.await_count <= 8
+
+
+@pytest.mark.asyncio
+async def test_a_wait_without_a_reconcile_still_sees_ready(monkeypatch):
+    """A composition that wires no reconcile leaves the observation to the
+    background continuation; the wait only reads the thread again."""
+    from orchestrator import main as orch_main
+
+    db = FakeDB(
+        run_queue_row=dict(LEASED_ROW),
+        thread=_seed_pending_thread(status="creating"),
+    )
+    _patch(monkeypatch, orch_main, db)
+    dependencies = _upgrade_wait_dependencies(monkeypatch, orch_main, None, wait=5.0)
+
+    async def publish_ready():
+        await asyncio.sleep(0.03)
+        db._thread = _seed_pending_thread()
+
+    publisher = asyncio.ensure_future(publish_ready())
+    out = await unit_claim_bundle.claim_bundle_for_unit(
+        UNIT_ID,
+        lease_token=7,
+        pod_name=POD_NAME,
+        pod_uid=POD_UID,
+        claimant_capabilities=SEED_CAPABLE,
+        dependencies=dependencies,
+    )
+    await publisher
+
+    assert out["workspace_upgrade_seed"]["seed_from"] == SEED_FROM
 
 
 @pytest.mark.asyncio

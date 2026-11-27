@@ -211,6 +211,42 @@ async def test_client_claim_bundle_parses_only_known_exact_recovery(known):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status,header,expected",
+    [
+        (425, "1", 1.0),
+        (425, "2.5", 2.5),
+        (425, None, None),
+        (425, "soon", None),
+        (425, "-3", None),
+        (425, "Wed, 21 Oct 2026 07:28:00 GMT", None),
+        # Only "not yet" names a wait the executor honours: a rate limit or an
+        # unwell orchestrator keeps the executor's own backoff.
+        (429, "1", None),
+        (503, "1", None),
+    ],
+)
+async def test_client_claim_bundle_reads_retry_after_only_from_a_425(
+    status, header, expected
+):
+    import httpx
+    from agent.api.orchestrator_client import OrchestratorClient
+
+    headers = {} if header is None else {"Retry-After": header}
+    client = OrchestratorClient("http://test", "127.0.0.1", 8000, "worker", "default")
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(status, json={"detail": "x"}, headers=headers)
+        )
+    ) as transport:
+        client._client = transport
+        with pytest.raises(ClaimBundleError) as caught:
+            await client.get_claim_bundle("bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb", 7)
+    assert caught.value.status_code == status
+    assert caught.value.retry_after == expected
+
+
+@pytest.mark.asyncio
 async def test_client_recovery_methods_preserve_identity_and_bounded_timeout(
     monkeypatch,
 ):
@@ -1731,6 +1767,34 @@ class TestBundleFailures:
         assert pa._loop_task is None
         assert harness.disposition_order[-2:] == ["terminate", "release"]
         assert harness.calls["terminate"][-1]["reason"] == "release_bundle_error"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error,expected_backoff",
+        [
+            # A workspace upgrade still creating its container: come back when
+            # the orchestrator said, not on the outage schedule.
+            (ClaimBundleError(425, "still creating", retry_after=1.0), 1.0),
+            (ClaimBundleError(425, "claimant cannot seed"), 5.0),
+            (ClaimBundleError(503, "unavailable"), 5.0),
+            (ClaimBundleError(429, "slow down"), 5.0),
+        ],
+    )
+    async def test_a_too_early_bundle_is_retried_when_the_orchestrator_said(
+        self, harness, error, expected_backoff
+    ):
+        harness.bundle_error = error
+        claim = make_claim()
+
+        await harness.executor._serve_claim(claim)
+        await _finish(harness)
+
+        assert len(harness.calls["release"]) == 1
+        release = harness.calls["release"][0]
+        assert release["error"] is True
+        assert release["backoff_seconds"] == expected_backoff
+        assert harness.release_budget == [{}]  # transient: never budgeted
+        assert not harness.calls["attach"]
 
 
 # ---------------------------------------------------------------------------

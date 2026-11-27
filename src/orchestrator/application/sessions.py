@@ -721,6 +721,13 @@ def unit_claim_bundle_dependencies(
         session_subagent_fanout=lambda lane: (
             resources.settings.session_subagent_fanout(lane)
         ),
+        # A claim that waits for an upgrade's container observes the Pod
+        # through the Session's own single-flight reconcile.
+        schedule_stateless_workspace_ensure=bound(
+            stateless_workspace_scheduler.schedule_stateless_workspace_ensure,
+            preparation_composition.stateless_workspace_schedule_dependencies,
+            resources,
+        ),
         # A refused worker start fails the job through the completion-command
         # path, fenced by the claimant's lease (decision 34).
         refuse_job_start=bound(

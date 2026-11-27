@@ -26,6 +26,7 @@ router's, not this module's.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -98,6 +99,24 @@ from shared.workspace_upgrade import (
 
 logger = logging.getLogger(__name__)
 
+# A claim for a Session whose upgrade is still creating its container is held
+# open until the container is Ready, instead of being refused at once: the
+# claimant would release, back off (5 s, 10 s, 20 s, ...) and learn about Ready
+# only when that backoff ran out. The wait stays under the executor's 30 s
+# request timeout; each second it runs the Session's single-flight workspace
+# reconcile, which observes the Pod and publishes Ready (what the agent's
+# workspace poll does for a Session that starts on a Container). A create that
+# takes longer answers 425 with ``Retry-After``, and the next claim waits
+# again.
+WORKSPACE_UPGRADE_CLAIM_WAIT_SECONDS = 20.0
+WORKSPACE_UPGRADE_CLAIM_POLL_SECONDS = 1.0
+WORKSPACE_UPGRADE_RETRY_AFTER_SECONDS = 1
+
+
+class _UpgradeContainerPending(Exception):
+    """The claim is valid, its upgrade's container is not Ready yet, and the
+    caller's wait has time left. Raised before any credential or effect."""
+
 
 @dataclass(frozen=True)
 class UnitClaimBundleDependencies:
@@ -142,6 +161,10 @@ class UnitClaimBundleDependencies:
     #: (``DeploymentSettings.session_subagent_fanout``), read at every claim.
     #: The default keeps fan-out off for a composition that does not wire it.
     session_subagent_fanout: Callable[[str], bool] = lambda _lane: False
+    #: The single-flight workspace reconcile of a stateless Session; a claim
+    #: that waits for an upgrade's container runs it to observe the Pod.
+    #: ``None`` leaves the observation to the background continuation.
+    schedule_stateless_workspace_ensure: Callable[[str], Any] | None = None
 
 
 class _WorkspaceRecoveryRefusal(HTTPException):
@@ -470,7 +493,7 @@ async def claim_bundle_for_unit(
     claimant_capabilities: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     try:
-        return await _assemble_claim_bundle(
+        return await _assemble_when_upgrade_container_ready(
             unit_id,
             lease_token=lease_token,
             pod_name=pod_name,
@@ -496,6 +519,94 @@ async def claim_bundle_for_unit(
         raise HTTPException(409, receipt.as_error_detail()) from None
 
 
+def _schedule_upgrade_container_ensure(
+    unit_id: str, dependencies: UnitClaimBundleDependencies
+) -> "asyncio.Future[Any] | None":
+    """Start (or join) the Session's workspace reconcile; never raises."""
+    schedule = getattr(dependencies, "schedule_stateless_workspace_ensure", None)
+    if schedule is None:
+        return None
+    try:
+        scheduled = schedule(unit_id)
+    except Exception:
+        logger.warning(
+            "claim-bundle: workspace reconcile could not be scheduled for %s",
+            unit_id,
+            exc_info=True,
+        )
+        return None
+    return scheduled if isinstance(scheduled, asyncio.Future) else None
+
+
+async def _assemble_when_upgrade_container_ready(
+    unit_id: str,
+    *,
+    lease_token: int,
+    pod_name: str,
+    pod_uid: str,
+    dependencies: UnitClaimBundleDependencies,
+    claimant_capabilities: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """The claim bundle, held open while an upgrade creates its container.
+
+    Every read runs the whole assembly from its first statement, so the lease,
+    the lane and the claimant are proven again each time: a lease lost during
+    the wait answers 403 on the next read, and nothing is assembled or stamped
+    before Ready. The reconcile is the Session's own single-flight task; this
+    request only starts it and reads the thread again when a pass ends.
+    """
+    started = time.monotonic()
+    deadline = started + WORKSPACE_UPGRADE_CLAIM_WAIT_SECONDS
+    poll = WORKSPACE_UPGRADE_CLAIM_POLL_SECONDS
+    ensure: "asyncio.Future[Any] | None" = None
+    next_ensure = started
+    waited = False
+    while True:
+        try:
+            bundle = await _assemble_claim_bundle(
+                unit_id,
+                lease_token=lease_token,
+                pod_name=pod_name,
+                pod_uid=pod_uid,
+                dependencies=dependencies,
+                claimant_capabilities=claimant_capabilities,
+                upgrade_wait_deadline=deadline,
+            )
+        except _UpgradeContainerPending:
+            waited = True
+        except HTTPException as exc:
+            if waited:
+                logger.info(
+                    "claim-bundle: unit=%s waited %.1fs for its upgrade's "
+                    "container, then answered %d",
+                    unit_id,
+                    time.monotonic() - started,
+                    exc.status_code,
+                )
+            raise
+        else:
+            if waited:
+                logger.info(
+                    "claim-bundle: unit=%s waited %.1fs for its upgrade's container",
+                    unit_id,
+                    time.monotonic() - started,
+                )
+            return bundle
+        now = time.monotonic()
+        if now >= next_ensure and (ensure is None or ensure.done()):
+            ensure = _schedule_upgrade_container_ensure(unit_id, dependencies)
+            next_ensure = now + poll
+        # Read again when this pass ends (it may have published Ready), and at
+        # the latest when the next pass is due. A pass that outlives its slot
+        # gets another full slot, never a spin.
+        slot_end = next_ensure if next_ensure > now else now + poll
+        pause = max(0.0, min(slot_end, deadline) - now)
+        if ensure is not None and not ensure.done():
+            await asyncio.wait({ensure}, timeout=pause)
+        else:
+            await asyncio.sleep(pause)
+
+
 async def _assemble_claim_bundle(
     unit_id: str,
     *,
@@ -504,6 +615,7 @@ async def _assemble_claim_bundle(
     pod_uid: str,
     dependencies: UnitClaimBundleDependencies,
     claimant_capabilities: frozenset[str] = frozenset(),
+    upgrade_wait_deadline: float | None = None,
 ) -> dict[str, Any]:
     """Claim bundle for a leased stateless unit — internal (agent executor).
 
@@ -527,7 +639,9 @@ async def _assemble_claim_bundle(
     on the stateless lane, or attach assembly refused (generic reason); 425 a
     Session that still owes its workspace-upgrade copy, to a claimant that
     didn't declare ``workspace_upgrade_seed.v1`` or before the upgrade's
-    container is Ready.
+    container is Ready. The second kind carries ``Retry-After`` and is
+    answered only once ``upgrade_wait_deadline`` has passed; until then it
+    raises ``_UpgradeContainerPending`` for the caller's wait.
     """
     from shared.run_queue import (
         LANE_STATELESS,
@@ -1087,7 +1201,8 @@ async def _assemble_claim_bundle(
     # served. 425 is a transient release (turn_executor.
     # _TRANSIENT_BUNDLE_STATUSES): it re-queues with a capped backoff and
     # never spends the park budget. Rolling deploy: only an executor that can
-    # make the copy gets the row.
+    # make the copy gets the row. A container that is still being created is
+    # waited for first (``_assemble_when_upgrade_container_ready``).
     upgrade_seed_from = workspace_upgrade_seed_from(thread.get("metadata"))
     upgrade_seed: dict[str, Any] | None = None
     if upgrade_seed_from is not None:
@@ -1100,9 +1215,17 @@ async def _assemble_claim_bundle(
         # before Ready writes the binding; the attach assembly would refuse
         # each such claim with a 409, which counts toward the park budget.
         if not workspace_upgrade_container_ready(thread.get("metadata")):
+            if (
+                upgrade_wait_deadline is not None
+                and time.monotonic() < upgrade_wait_deadline
+            ):
+                raise _UpgradeContainerPending()
+            # The create outlived the wait: the claimant releases and comes
+            # back at once instead of on its outage backoff.
             raise HTTPException(
                 status_code=425,
                 detail="Workspace upgrade is still creating the container",
+                headers={"Retry-After": str(WORKSPACE_UPGRADE_RETRY_AFTER_SECONDS)},
             )
         # Built from this pre-lock row, before any credential is assembled or
         # the claim is stamped, so a refusal leaves no effect behind; the
