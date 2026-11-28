@@ -379,6 +379,16 @@ def test_new_accounts_get_no_sample_files() -> None:
     assert hook.index("skeletondirectory") > hook.index('"installed":true')
 
 
+def test_the_first_run_wizard_is_off() -> None:
+    """Nextcloud opens its introduction dialog over the Files list on an
+    account's first login, and the dialog needs a click to close. The hook
+    disables the app on every start of an installed Nextcloud."""
+    hook = _hook(_documents(*BUNDLED))
+
+    assert "occ app:disable firstrunwizard 2>&1 || true" in hook
+    assert hook.index("app:disable firstrunwizard") > hook.index('"installed":true')
+
+
 def test_a_setup_hook_change_restarts_nextcloud() -> None:
     """The hook runs only when Nextcloud starts and is mounted by subPath, so
     a release that changes it must roll the Pod, or the old settings stay."""

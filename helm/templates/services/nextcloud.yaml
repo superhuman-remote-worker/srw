@@ -214,7 +214,7 @@ restarts Nextcloud instead of leaving the running settings as they were.
 #   0. Background jobs: pins trash/version retention and internal share
 #      expiry off, and sets the background-job mode; S3 primary storage
 #      skips its per-connection bucket check; new accounts get no sample
-#      files
+#      files and no first-run wizard
 #   1. OIDC: Registers Keycloak as OpenID Connect provider, and sends
 #      browsers past Nextcloud's own login page (nextcloud.skipLoginPage)
 #   2. OIDC: Keeps group provisioning off (SRW writes project groups)
@@ -348,6 +348,15 @@ fi
 # =========================================================================
 occ config:system:set skeletondirectory --value='' 2>&1 || true
 occ config:system:set templatedirectory --value='' 2>&1 || true
+
+# =========================================================================
+# 0f. No first-run wizard. Nextcloud otherwise opens its introduction
+#     dialog over the Files list on an account's first login, and the
+#     dialog needs a click to close. The firstrunwizard app also owns the
+#     user menu's "About & What's new" entry, which goes with it.
+#     Disabled on every start, so an occ app:enable alone does not last.
+# =========================================================================
+occ app:disable firstrunwizard 2>&1 || true
 
 # Allow OIDC login over plain HTTP (local dev without TLS reverse proxy).
 # Only effective when OVERWRITEPROTOCOL != https (i.e. dev environments).

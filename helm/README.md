@@ -968,6 +968,12 @@ member; that copy was most of a first login's time. The hook sets
 `skeletondirectory` and `templatedirectory` to an empty string on every start.
 Homes that already hold the sample files keep them.
 
+The first-run wizard is off. Nextcloud otherwise opens its introduction dialog
+over the Files list on an account's first login, and the dialog needs a click
+to close. The hook disables the `firstrunwizard` app on every start, so an
+`occ app:enable` alone does not last. The user menu's **About & What's new**
+entry belongs to that app and goes with it.
+
 ### Nextcloud share-create rate limit
 
 Nextcloud lets each user create 20 shares per 600 s. SRW's `agent-service`
