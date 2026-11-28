@@ -2009,6 +2009,35 @@ Its credentials stay where they are (`NEO4J_USERNAME`, `NEO4J_PASSWORD` in
 the Secret). Installs written by the installer generator set
 `databases.neo4j.enabled` explicitly and are not affected.
 
+### The bundled Nextcloud skips its login page (0.4.0)
+
+Since 0.4.0 the bundled Nextcloud sends a browser without a Nextcloud session
+straight to Keycloak. Nextcloud's own login page, with its username form and
+the **Login with Keycloak** button, is no longer shown. The change arrives
+with the upgrade: the Nextcloud pod restarts once and its setup hook writes
+the setting.
+
+What to do:
+
+- **If someone signs in with a local Nextcloud account** (the `admin` account,
+  or one you created by hand), tell them the new address: `/login?direct=1`
+  still shows Nextcloud's form.
+- **To keep the login page**, set this in your values before upgrading:
+
+  ```yaml
+  nextcloud:
+    skipLoginPage: false
+  ```
+
+Nothing to do for WebDAV and OCS clients that use basic auth or an app
+password; they never passed the login page.
+
+Two more defaults change in the same release and need no action. New accounts
+start with an empty home instead of Nextcloud's sample files, and the
+first-run wizard is off, so the user menu has no **About & What's new** entry.
+Homes that already hold the sample files keep them. Details:
+[Bundled Nextcloud sign-in and new accounts](#bundled-nextcloud-sign-in-and-new-accounts).
+
 ### What an upgrade leaves alone in the bundled Keycloak realm
 
 Keycloak imports the `srw` realm once, on the first install. Some realm
