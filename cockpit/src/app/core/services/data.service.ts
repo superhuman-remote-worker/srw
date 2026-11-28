@@ -28,12 +28,12 @@ import { JobContextService } from './job-context.service';
 /** Where the AUTO switch is remembered, per browser. */
 const AUTO_REFRESH_STORAGE_KEY = 'workbench-auto-refresh';
 
-/** AUTO is on until the reader switches it off. */
+/** AUTO is off until the reader switches it on. */
 function storedAutoRefresh(): boolean {
   try {
-    return localStorage.getItem(AUTO_REFRESH_STORAGE_KEY) !== 'off';
+    return localStorage.getItem(AUTO_REFRESH_STORAGE_KEY) === 'on';
   } catch {
-    return true;
+    return false;
   }
 }
 
@@ -53,8 +53,9 @@ export class DataService {
   // ===== The AUTO switch =====
   /**
    * While it is on, LiveTailService refreshes the job list every 15 s and
-   * lets the open panels follow a running job. On by default, remembered per
-   * browser. Off: the list and the panels stay as loaded until refreshed.
+   * lets the open panels follow a running job. Off by default, so an open
+   * workbench sends no requests of its own; the reader's choice is remembered
+   * per browser. Off: the list and the panels stay as loaded until refreshed.
    */
   readonly autoRefreshEnabled = signal<boolean>(storedAutoRefresh());
 

@@ -101,22 +101,23 @@ describe('DataService', () => {
   });
 
   describe('the AUTO switch', () => {
-    it('is on until the reader switches it off', () => {
-      expect(service.autoRefreshEnabled()).toBe(true);
+    it('is off until the reader switches it on', () => {
+      expect(service.autoRefreshEnabled()).toBe(false);
     });
 
     it('is remembered per browser', () => {
       service.toggleAutoRefresh();
-      expect(service.autoRefreshEnabled()).toBe(false);
-      expect(build().autoRefreshEnabled()).toBe(false);
-
-      service.startAutoRefresh();
+      expect(service.autoRefreshEnabled()).toBe(true);
       expect(build().autoRefreshEnabled()).toBe(true);
+
       service.stopAutoRefresh();
       expect(build().autoRefreshEnabled()).toBe(false);
+      service.startAutoRefresh();
+      expect(build().autoRefreshEnabled()).toBe(true);
     });
 
     it('deselecting the job leaves the switch alone', () => {
+      service.startAutoRefresh();
       service.setCurrentJob('test-job-1');
       service.setCurrentJob(null);
       expect(service.autoRefreshEnabled()).toBe(true);

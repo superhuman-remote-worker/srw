@@ -11,7 +11,7 @@ import { JobPickerComponent } from '../job-picker/job-picker.component';
  * The picker shows and sets the one selection every panel reads
  * (`DataService.currentJobId`); the workbench page keeps it in the URL.
  *
- * AUTO (on by default) refreshes the job list every 15 s and lets the open
+ * AUTO (off by default) refreshes the job list every 15 s and lets the open
  * panels follow a running job (LiveTailService). The refresh button reloads
  * the list and brings every open panel up to date, whatever AUTO says.
  */
