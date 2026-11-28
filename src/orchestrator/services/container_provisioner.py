@@ -17229,14 +17229,25 @@ class ContainerProvisioner:
                                 "mountPath": "/var/lib/srw-system",
                             },
                         ],
+                        # sshd listens about a second after the container
+                        # starts. The startup probe looks every second, so
+                        # the Pod is Ready within about 2 s of the start; a
+                        # readiness probe alone found the port only on its
+                        # 5 s beat. It gives a slow start 120 s, which is the
+                        # budget a create has, and then hands over: readiness
+                        # and liveness run only after it has passed, so they
+                        # need no start delay of their own.
+                        "startupProbe": {
+                            "tcpSocket": {"port": 30022},
+                            "periodSeconds": 1,
+                            "failureThreshold": 120,
+                        },
                         "readinessProbe": {
                             "tcpSocket": {"port": 30022},
-                            "initialDelaySeconds": 3,
                             "periodSeconds": 5,
                         },
                         "livenessProbe": {
                             "tcpSocket": {"port": 30022},
-                            "initialDelaySeconds": 10,
                             "periodSeconds": 30,
                         },
                     }

@@ -2047,6 +2047,49 @@ class TestPodManifest:
         # but sudo is not installed, so agent-host cannot escalate
         assert container_sc["allowPrivilegeEscalation"] is True
 
+    def test_workspace_container_is_ready_about_a_second_after_sshd_listens(self):
+        """A startup probe looks at the SSH port every second.
+
+        Without it the readiness probe finds the port only on its 5 s beat
+        and after its start delay, which kept a started container unready
+        for about 7 s. Readiness and liveness wait for the startup probe, so
+        a start delay on them would only add that wait back.
+        """
+        from orchestrator.services.container_provisioner import (
+            ContainerProvisioner,
+        )
+
+        provisioner = ContainerProvisioner()
+        manifest = provisioner._build_pod_manifest(
+            pod_name="workspace-abc123",
+            owner=WorkspaceOwner.job("abc123-full-uuid"),
+            image="test-image:latest",
+            cpu="500m",
+            memory="1Gi",
+            cpu_limit="2000m",
+            memory_limit="4Gi",
+        )
+        (workspace,) = [
+            c for c in manifest["spec"]["containers"] if c["name"] == "workspace"
+        ]
+        ssh = {"tcpSocket": {"port": 30022}}
+
+        assert workspace["startupProbe"] == {
+            **ssh,
+            "periodSeconds": 1,
+            "failureThreshold": 120,
+        }
+        assert workspace["readinessProbe"] == {**ssh, "periodSeconds": 5}
+        assert workspace["livenessProbe"] == {**ssh, "periodSeconds": 30}
+
+        # The kubelet gives up on a container that never listens only after
+        # the time a create is given to become Ready.
+        startup = workspace["startupProbe"]
+        assert startup["periodSeconds"] * startup["failureThreshold"] == 120
+        # Workspace Pods are not restarted in place: a failed start ends the
+        # Pod and the provisioner's own handling takes over.
+        assert manifest["spec"]["restartPolicy"] == "Never"
+
 
 class TestNetworkTierResolution:
     """Tests for _resolve_network_tier — the orchestrator → DB → pod label path."""
