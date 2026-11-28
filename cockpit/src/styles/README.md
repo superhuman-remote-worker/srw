@@ -133,7 +133,7 @@ The current token set:
 
 **Focus**: `--ring` (derived: 28% accent — the focus halo on every primitive)
 
-**Text**: `--text-primary`, `--text-secondary`, `--text-muted`
+**Text**: `--text-primary`, `--text-secondary`, `--text-muted`. Muted text is body-size text (IDs, dates, counts, hints, column heads), so it has to reach 4.5:1 too. Travertine's value measures 5.5:1 on `--panel-bg`, 5.1:1 on `--app-bg` and 4.7:1 on `--surface-0`, and it stays above 4.5:1 under a `--hover` fill on the panel and the page. It is 3.9:1 on `--surface-1` and 2.9:1 on `--surface-2`, so text on those takes `--text-secondary`.
 
 **Accent**: `--accent-color`, `--accent-hover`, `--on-accent`, `--user-bubble`, `--user-bubble-text` — per accent, from `$accents` (see the accent axis above); `--ring` and the accent-tinted shadows derive from `--accent-color`.
 
