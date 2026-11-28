@@ -121,8 +121,8 @@ def test_layout_tables_are_presentational() -> None:
 
 
 def test_footer_note_uses_text_secondary_not_text_muted() -> None:
-    """text-muted fails WCAG AA on every Travertine surface (see
-    tests/test_brand_palette.py); footer_note must render in text-secondary.
+    """footer_note must render in text-secondary (ruled 2026-08-16, when
+    text-muted failed WCAG AA; see tests/test_brand_palette.py for the history).
     Scoped to the footer <td> specifically -- a whole-document check would
     still pass if some other element happened to carry text-secondary while
     the footer itself quietly reverted to text-muted.

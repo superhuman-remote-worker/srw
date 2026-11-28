@@ -112,11 +112,12 @@ def _contrast_ratio(hex_a: str, hex_b: str) -> float:
 
 
 def test_footer_text_colour_meets_wcag_aa_on_light_surfaces() -> None:
-    """text-muted fails AA (needs 4.5:1) on every Travertine surface it was
-    used on -- 3.26:1 on surface-0, 3.82:1 on panel-bg, 3.50:1 on app-bg.
-    Footer/legal/muted copy uses text-secondary instead (7.06-8.27:1 on those
-    same surfaces). This guards against text-muted quietly creeping back into
-    that role.
+    """Footer/legal copy uses text-secondary (7.06-8.27:1 on these surfaces).
+
+    Ruled 2026-08-16, when text-muted was #8a7b66 and failed AA (needs 4.5:1)
+    on every Travertine surface it was used on: 3.26:1 on surface-0, 3.82:1 on
+    panel-bg, 3.50:1 on app-bg. text-muted passes since 2026-11-28 (see the
+    next test); the ruling was not reopened, so footers stay on text-secondary.
     """
     footer_colour = brand.TRAVERTINE["text-secondary"]
     for surface in ("panel-bg", "surface-0", "app-bg"):
@@ -126,18 +127,19 @@ def test_footer_text_colour_meets_wcag_aa_on_light_surfaces() -> None:
         )
 
 
-def test_text_muted_itself_fails_aa_on_light_surfaces() -> None:
-    """Documents *why* the ruling above exists: text-muted is not usable for
-    body-weight text against any current Travertine surface. If this ever
-    starts passing (e.g. the token's value changes), the ruling that moved
-    footer copy to text-secondary should be revisited.
+def test_text_muted_meets_aa_on_light_surfaces() -> None:
+    """text-muted is body-size text in the Cockpit (IDs, dates, counts, hints,
+    column heads), so it has to reach 4.5:1 on the surfaces it sits on.
+
+    Until 2026-11-28 it was #8a7b66 and this test asserted the opposite, to
+    document why footer copy had moved to text-secondary. The token is #6e6252
+    now: 5.52:1 on panel-bg, 4.71:1 on surface-0, 5.06:1 on app-bg. A lighter
+    value fails here before it reaches a screen.
     """
     muted = brand.TRAVERTINE["text-muted"]
     for surface in ("panel-bg", "surface-0", "app-bg"):
         ratio = _contrast_ratio(muted, brand.TRAVERTINE[surface])
-        assert ratio < 4.5, (
-            f"text-muted on {surface} is now {ratio:.2f}:1 (>= 4.5:1) -- "
-            "the text-muted-fails-AA premise behind the text-secondary "
-            "ruling no longer holds; re-check whether footer text should "
-            "move back."
+        assert ratio >= 4.5, (
+            f"text-muted on {surface} is {ratio:.2f}:1 -- AA needs 4.5:1 for "
+            "the body-size text this token colours"
         )
