@@ -24,7 +24,6 @@ import pytest
 
 pytest.importorskip("testcontainers.postgres")
 
-import asyncpg  # noqa: E402
 import pytest_asyncio  # noqa: E402
 
 from orchestrator.database.postgres import PostgresDB  # noqa: E402
