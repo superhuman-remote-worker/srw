@@ -995,8 +995,8 @@
     "projectUnknown": "Unbekanntes Projekt",
     "failureReason": "Grund",
     "workspace": {
-      "summary": "Workspace: {{tier}}",
-      "summaryNotReady": "Workspace: {{tier}} · {{note}}",
+      "summary": "Arbeitsbereich: {{tier}}",
+      "summaryNotReady": "Arbeitsbereich: {{tier}} · {{note}}",
       "notReady": {
         "waiting": "nicht bereit",
         "failed": "fehlgeschlagen",
@@ -1217,9 +1217,9 @@
         "system_default": "System-Standard"
       },
       "modelSourceHint": {
-        "expert": "Am Job wurde kein Modell gesetzt. Sein Experte gibt dieses vor.",
-        "account_default": "Weder am Job noch an seinem Experten wurde ein Modell gesetzt. Dies ist das Standardmodell des Kontos, das den Job gestartet hat.",
-        "system_default": "Weder am Job, an seinem Experten noch am Konto, das ihn gestartet hat, wurde ein Modell gesetzt. Dies ist das Standardmodell der Installation."
+        "expert": "Für den Job wurde kein Modell festgelegt. Sein Experte gibt dieses vor.",
+        "account_default": "Weder für den Job noch für seinen Experten wurde ein Modell festgelegt. Dies ist das Standardmodell des Kontos, das den Job gestartet hat.",
+        "system_default": "Weder für den Job noch für seinen Experten noch für das Konto, das ihn gestartet hat, wurde ein Modell festgelegt. Dies ist das Standardmodell der Installation."
       },
       "origin": "Herkunft",
       "scopeCovers": "Summiert über {{count}} Jobs — diesen Job und alle darunter liegenden Teil-Jobs, unabhängig vom aktuellen Filter.",
@@ -1547,8 +1547,8 @@
       "presets": {
         "contextWindow": "Vorgaben für das Kontextfenster",
         "contextCap": "Vorgaben für die Kontextobergrenze",
-        "familyDefault": "Standard der Familie",
-        "modelMaximum": "Maximum des Modells"
+        "familyDefault": "Familien-Standard",
+        "modelMaximum": "Modell-Maximum"
       }
     }
   },
@@ -4517,8 +4517,8 @@
     "newTurns": "{{n}} neu",
     "sortOldest": "↑ Älteste",
     "sortNewest": "↓ Neueste",
-    "sortOldestHint": "Älteste zuerst. Klicken, um die neuesten zuerst zu zeigen",
-    "sortNewestHint": "Neueste zuerst. Klicken, um die ältesten zuerst zu zeigen"
+    "sortOldestHint": "Älteste zuerst. Klicken, um die neuesten zuerst anzuzeigen",
+    "sortNewestHint": "Neueste zuerst. Klicken, um die ältesten zuerst anzuzeigen"
   },
   "configEditor": {
     "loading": "Schema wird geladen …",
