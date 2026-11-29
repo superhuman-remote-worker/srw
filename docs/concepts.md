@@ -118,6 +118,12 @@ A session has a **Canvas** beside the chat. The agent puts things there for
 you to look at: a file from its workspace (Markdown, code, images, HTML pages,
 Office documents), and its **shared browser**.
 
+When an answer has a shape, such as a trend or a comparison, the agent answers in
+words and draws the chart on the Canvas in the same reply. The chart fits the
+pane, follows the light or dark theme and shows each value on hover; ask for a
+change ("make it a line chart") and it redraws. An Expert stops charting
+unasked with `interactive.proactive_visuals: false`.
+
 The shared browser is the browser in the session's workspace, shown live in
 the Canvas. The agent and you take turns: choose **Take control** to click and
 type yourself, **Release control** to hand it back. Because the browser runs
