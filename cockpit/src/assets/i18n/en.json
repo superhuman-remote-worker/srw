@@ -1446,7 +1446,7 @@
       "desc": "System-scoped LLM providers, custom endpoints, and default models. Changes apply to every user.",
       "keys": {
         "title": "Provider API Keys",
-        "desc": "System-wide API keys used when a user hasn't supplied their own. Stored encrypted at rest.",
+        "desc": "The deployment's API keys: every model of a provider runs on its key, for every user. Stored encrypted at rest.",
         "empty": "No system keys configured. Add one below, or seed via helm.llm.seed.systemApiKeys.",
         "colProvider": "Provider",
         "colKey": "Key",

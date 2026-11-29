@@ -1446,7 +1446,7 @@
       "desc": "Systemweite LLM-Anbieter, eigene Endpunkte und Standardmodelle. Änderungen gelten für alle Nutzer.",
       "keys": {
         "title": "Anbieter-API-Keys",
-        "desc": "Systemweite API-Keys, die verwendet werden, wenn Nutzer keinen eigenen Key hinterlegt haben. Verschlüsselt gespeichert.",
+        "desc": "Die API-Keys der Installation: Jedes Modell eines Anbieters läuft für alle Nutzer mit dessen Key. Verschlüsselt gespeichert.",
         "empty": "Keine Systemkeys konfiguriert. Unten hinzufügen oder über helm.llm.seed.systemApiKeys einspielen.",
         "colProvider": "Anbieter",
         "colKey": "Key",
