@@ -802,6 +802,7 @@
     "emptyCta": "Start chatting",
     "emptyFilterActive": "No active sessions.",
     "emptyFilterEnded": "No ended sessions.",
+    "endedTag": "ended",
     "untitledSession": "Untitled Session",
     "confirmDelete": "Delete this session permanently?",
     "confirmForceDelete": "The agent is still working on a turn in this session. Delete anyway? The in-flight turn will be lost.",

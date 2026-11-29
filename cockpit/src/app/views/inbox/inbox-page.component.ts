@@ -396,7 +396,8 @@ function relativeTime(iso: string, nowLabel: string, now: number): string {
     }
     .list-item:hover { background: color-mix(in srgb, var(--surface-1) 40%, transparent); }
     .list-item.selected { background: var(--surface-0); }
-    .list-item.resolved { opacity: 0.55; }
+    /* A resolved item says so with its tag; dimming it took every text in the
+       row to about 2.1:1. */
 
     .item-urgency-bar {
       width: 3px;

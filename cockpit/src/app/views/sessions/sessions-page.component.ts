@@ -19,6 +19,7 @@ import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.co
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
+import {AppBadgeComponent} from '../../ui/badge';
 import {AppButtonComponent} from '../../ui/button';
 import {AppDialogComponent} from '../../ui/dialog';
 import {AppIconButtonComponent} from '../../ui/icon-button';
@@ -69,6 +70,7 @@ const ENDING_POLL_MAX_MS = 15_000;
         AppIconComponent,
         AppFormFieldComponent,
         AppDialogComponent,
+        AppBadgeComponent,
         VMCreationWaitComponent,
     ],
     template: `
@@ -201,6 +203,11 @@ const ENDING_POLL_MAX_MS = 15_000;
                 </span>
               </div>
               <div class="session-meta" (click)="openSession(thread)">
+                @if (thread.status === 'ended') {
+                  <app-badge tone="neutral" size="xs" [uppercase]="true" data-testid="session-ended-tag">
+                    {{ 'sessions.endedTag' | transloco }}
+                  </app-badge>
+                }
                 <span class="session-id" title="Session ID">{{ thread.id.slice(0, 8) }}</span>
                 <span class="session-config">{{ thread.config_name | titlecase }}</span>
                 @if (officerBadge(thread); as ob) {
@@ -439,7 +446,8 @@ const ENDING_POLL_MAX_MS = 15_000;
     }
 
     .session-card:hover { border-color: var(--accent-color, var(--accent-color)); }
-    .session-card.ended { opacity: 0.6; }
+    /* An ended session says so with its tag; dimming it took every text in
+       the card to about 2.4:1. */
 
     /* The title gets its own full-width row so it shows as much as possible;
        the id/config/meta and the action buttons sit on the row beneath it. */
