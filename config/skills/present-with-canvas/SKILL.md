@@ -1,6 +1,6 @@
 ---
 name: present-with-canvas
-description: Present or collaboratively edit a substantial visual artifact, document, image, static HTML prototype, or other workspace file on the user's shared Canvas when seeing or working with it is more useful than reading it inline in chat.
+description: Present or collaboratively edit a substantial visual artifact, document, image, static HTML prototype, chart page (see `charts`), or other workspace file on the user's shared Canvas when seeing or working with it is more useful than reading it inline in chat.
 ---
 
 # Present With Canvas

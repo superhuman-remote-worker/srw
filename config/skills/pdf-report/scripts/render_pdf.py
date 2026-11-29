@@ -169,7 +169,10 @@ def main() -> int:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         from render_pages import look_hint, render
 
-        print(look_hint(render(dst)))
+        pages = render(dst)
+        for p in pages:
+            print(p)
+        print(look_hint(pages, warnings))
     return 0
 
 

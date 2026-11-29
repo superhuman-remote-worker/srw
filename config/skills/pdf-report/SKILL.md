@@ -1,6 +1,6 @@
 ---
 name: pdf-report
-description: Use when the deliverable is a PDF or any document a person will read, print or forward — a report, one-pager, overview, briefing, summary, handout, invoice or certificate. Write it as HTML with print CSS, print it with the workspace's headless Chromium, then render the pages to PNG and look at them before delivering. Also covers reading, merging, splitting and filling existing PDFs. Charts inside the report come from `charts`, the numbers behind it from `data-analysis`; an editable Word file is `document`, a deck is `slides`.
+description: Use when the deliverable is a PDF or any document a person will read, print or forward — a report, one-pager, overview, briefing, summary, handout, invoice or certificate. Write it as HTML with print CSS, print it with the workspace's headless Chromium, then render the pages to PNG and look at them once before delivering. Also covers reading, merging, splitting and filling existing PDFs. Charts inside the report come from `charts`, the numbers behind it from `data-analysis`; an editable Word file is `document`, a deck is `slides`.
 display_name: PDF Report
 icon: picture_as_pdf
 color: "#f38ba8"
@@ -50,15 +50,17 @@ Everything below runs in the workspace shell. The bundled files are in
    margins from the CSS, warns about content wider than the page, broken
    images and leftover placeholders (treat every warning as a defect), and
    renders the pages to PNG under `.render/`.
-5. **Look at every page.** The script ends with a `LOOK NOW: read_file …`
-   line: do exactly that. (`read_file` on the PDF itself skips pages that
-   hold only text and vector graphics, so it is no substitute.) Read the
-   sheet for the overall rhythm, then each page you need to check closely,
-   and go through the check list below. For any other PDF or Office file:
-   `python skills/pdf-report/scripts/render_pages.py FILE`.
-6. **Fix and print again** until a page you would send to a customer comes
-   out. Two or three rounds is normal. Deliver the PDF in `output/`; keep the
-   HTML source in the work folder.
+5. **Look once.** The script prints the page images and, last, what to
+   look at. Fix every `WARNING` line first and print again. With no
+   warnings, read the sheet once for the overall rhythm and go through the
+   check list below; open a single page only to read what the sheet shows
+   too small. (`read_file` on the PDF itself skips pages that hold only text
+   and vector graphics, so it is no substitute.) For any other PDF or Office
+   file: `python skills/pdf-report/scripts/render_pages.py FILE`.
+6. **Fix, print again, deliver.** Your first render usually has a few real
+   issues. Look once, fix what is wrong, re-render, look only at what you
+   changed, and deliver. Deliver the PDF in `output/`; keep the HTML source
+   in the work folder.
 
 ## Check list for each page
 

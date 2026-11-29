@@ -1,6 +1,6 @@
 ---
 name: slides
-description: Use when the deliverable is a presentation — slides, a deck, a pitch, a talk, a training, a board or team update — as PDF or as an editable PowerPoint (.pptx), or when an existing .pptx must be read or changed. Write the storyline first with one message per slide, build the deck from the house template (HTML printed to PDF, or python-pptx for PowerPoint), then render every slide to an image and look at it before delivering. Charts come from `charts`, numbers from `data-analysis`.
+description: Use when the deliverable is a presentation — slides, a deck, a pitch, a talk, a training, a board or team update — as PDF or as an editable PowerPoint (.pptx), or when an existing .pptx must be read or changed. Write the storyline first with one message per slide, build the deck from the house template (HTML printed to PDF, or python-pptx for PowerPoint), then render the slides to images and look at them once before delivering. Charts come from `charts`, numbers from `data-analysis`.
 display_name: Slides
 icon: slideshow
 color: "#fab387"
@@ -66,15 +66,19 @@ Templates and helpers are in `skills/slides/`.
 
    Charts for slides: `ck.use(scale=1.6)` and `figsize=(11, 5.5)` in the
    `charts` helpers, saved as PNG.
-4. **Look at every slide.** `render_deck.py` ends with a `LOOK NOW:
-   read_file …` line; do exactly that. For a .pptx:
+4. **Look once.** `render_deck.py` prints a line per slide (fix every
+   `WARNING` and `ERROR` first), then the slide images and what to look at.
+   For a .pptx:
    `python skills/pdf-report/scripts/render_pages.py output/review.pptx`.
-   Read the sheet for the rhythm of the deck, then each slide. Check:
-   readable from the back of a room, nothing touching the edges, the title
-   says the takeaway, the highlighted number or bar is the one the title
-   talks about, consistent positions from slide to slide.
-5. **Fix, render again, deliver** the PDF or PPTX in `output/`. For a talk,
-   put what to say in the speaker notes (`notes=` in pptx_kit) rather than on
+   Read the sheet once for the rhythm of the deck; open a single slide only
+   to read what the sheet shows too small. Check: readable from the back of
+   a room, nothing touching the edges, the title says the takeaway, the
+   highlighted number or bar is the one the title talks about, consistent
+   positions from slide to slide.
+5. **Fix, render again, deliver.** Your first render usually has a few real
+   issues. Look once, fix what is wrong, re-render, look only at the slides
+   you changed, and deliver the PDF or PPTX in `output/`. For a talk, put
+   what to say in the speaker notes (`notes=` in pptx_kit) rather than on
    the slide.
 
 ## Design rules

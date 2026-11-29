@@ -48,8 +48,11 @@ up (German CSVs, Excel dates, months, weekdays).
    a unit error: find it before you report it.
 6. **Answer.** Lead with the answer in one or two sentences, with the size
    of the effect and since when. Then the evidence: a small table, a chart if
-   it helps (`charts`), the months or groups that stand out and why. Then a
-   short method note: source, period, definitions, cleaning decisions.
+   it helps (`charts`), the months or groups that stand out and why. In a
+   Session with the Canvas, show a trend or a larger comparison there, after
+   the answer, with the `charts` page template (one `set_canvas` call with
+   `template` and `data`). Then a short method note: source, period,
+   definitions, cleaning decisions.
 7. **Say what the data cannot tell.** Correlation is not cause; name what
    would confirm one (a menu change, a closed street, a competitor). If the
    sample is small or a period is incomplete, say so next to the number.
