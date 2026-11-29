@@ -743,9 +743,13 @@ export function buildCanvasFrameWrapper(
   referrer.name = 'referrer';
   referrer.content = 'no-referrer';
   const style = wrapper.createElement('style');
+  // The wrapper follows the scheme the Cockpit sets on its iframe and paints
+  // the system canvas colour, so a dark page never sits on a white frame.
+  // Constant text: a theme switch never changes the srcdoc or reloads a page.
   style.textContent =
-    'html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#fff}' +
-    'iframe{display:block;width:100%;height:100%;border:0;background:#fff}';
+    ':root{color-scheme:light dark}' +
+    'html,body{width:100%;height:100%;margin:0;overflow:hidden;background:Canvas}' +
+    'iframe{display:block;width:100%;height:100%;border:0;background:Canvas}';
   wrapper.head.replaceChildren(csp, referrer, style);
 
   const frame = wrapper.createElement('iframe');

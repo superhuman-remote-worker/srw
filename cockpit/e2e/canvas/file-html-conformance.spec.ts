@@ -240,6 +240,43 @@ test.describe('File-backed HTML Canvas production-browser conformance', () => {
     expect(violations).toEqual([]);
   });
 
+  test('the chart page follows the Cockpit theme, not the operating system', async ({
+    browserName,
+    context,
+    request,
+  }) => {
+    test.skip(
+      browserName === 'webkit',
+      'Safari resolves prefers-color-scheme to the system setting inside iframes',
+    );
+    // Playwright emulates a light scheme by default, and in Chromium that
+    // emulation overrides prefers-color-scheme in every frame, masking the
+    // iframe's own value: reset it, so the headless browser's light setting
+    // stays and only the Cockpit theme can make the page dark.
+    await resetFixture(request, 'file-chart');
+    for (const [theme, dark] of [
+      ['senate', true],
+      ['travertine', false],
+    ] as const) {
+      const page = await context.newPage();
+      await page.emulateMedia({colorScheme: null});
+      await page.addInitScript(value => localStorage.setItem('cockpit:theme', value), theme);
+      await openFileCanvas(page, INTERACTIVE_OUTER_FRAME, '#plot svg');
+      await expect(page.locator(INTERACTIVE_OUTER_FRAME)).toHaveCSS(
+        'color-scheme',
+        dark ? 'dark' : 'light',
+      );
+      const frame = await nestedCanvasFrame(page, INTERACTIVE_OUTER_FRAME);
+      expect(
+        await frame.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches),
+      ).toBe(dark);
+      expect(
+        await frame.locator('body').evaluate(element => getComputedStyle(element).backgroundColor),
+      ).toBe(dark ? 'rgb(28, 28, 34)' : 'rgb(255, 255, 255)');
+      await page.close();
+    }
+  });
+
   test('blocks meta refresh after hostile content removes the fragment base', async ({
     page,
     request,

@@ -12,6 +12,7 @@ import {
   signal,
 } from '@angular/core';
 import {DomSanitizer, SafeHtml} from '@angular/platform-browser';
+import {ThemeService} from '../../core/services/theme.service';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {AppIconComponent} from '../../ui/icon';
 import {AppIconButtonComponent} from '../../ui/icon-button';
@@ -263,6 +264,17 @@ export class CanvasImageRendererComponent implements AfterViewInit {
   }
 }
 
+/**
+ * CSS `color-scheme` for a Canvas frame, from the resolved Cockpit theme. Set
+ * on the Cockpit-side iframe, it becomes the frame chain's preferred scheme, so
+ * a page that declares `color-scheme: light dark` follows the Cockpit
+ * (canvas_native_visuals part 4). Call in an injection context.
+ */
+export function canvasFrameColorScheme() {
+  const theme = inject(ThemeService);
+  return computed(() => (theme.resolved() === 'senate' ? 'dark' : 'light'));
+}
+
 @Component({
   selector: 'app-canvas-html-renderer',
   standalone: true,
@@ -273,12 +285,13 @@ export class CanvasImageRendererComponent implements AfterViewInit {
       <div class="canvas-render-limit" role="alert">{{ 'canvas.contentTooComplex' | transloco }}</div>
     } @else if (srcdoc(); as frameDocument) {
       <iframe sandbox loading="lazy" referrerpolicy="no-referrer"
+              [style.color-scheme]="colorScheme()"
               [title]="title()" [srcdoc]="frameDocument"></iframe>
     }
   `,
   styles: `
     :host { display: block; width: 100%; height: 100%; min-height: 320px; }
-    iframe { display: block; width: 100%; height: 100%; min-height: 320px; border: 0; background: white; }
+    iframe { display: block; width: 100%; height: 100%; min-height: 320px; border: 0; }
     .canvas-render-limit { padding: 20px; color: var(--text-muted); }
   `,
 })
@@ -286,6 +299,8 @@ export class CanvasHtmlRendererComponent {
   readonly content = input('');
   readonly title = input('');
   private readonly sanitizer = inject(DomSanitizer);
+  /** The frame's scheme follows the Cockpit theme, live and without a reload. */
+  readonly colorScheme = canvasFrameColorScheme();
   readonly rendered = computed(() => {
     const content = renderCanvasStaticHtml(this.content());
     return content.errorCode
@@ -312,12 +327,13 @@ export class CanvasHtmlRendererComponent {
       <iframe sandbox="allow-scripts" loading="lazy" referrerpolicy="no-referrer"
               allow="camera 'none'; microphone 'none'; geolocation 'none';
                      clipboard-read 'none'; clipboard-write 'none'"
+              [style.color-scheme]="colorScheme()"
               [title]="title()" [srcdoc]="frameDocument"></iframe>
     }
   `,
   styles: `
     :host { display: block; width: 100%; height: 100%; min-height: 320px; }
-    iframe { display: block; width: 100%; height: 100%; min-height: 320px; border: 0; background: white; }
+    iframe { display: block; width: 100%; height: 100%; min-height: 320px; border: 0; }
     .canvas-render-limit { padding: 20px; color: var(--text-muted); }
   `,
 })
@@ -325,6 +341,9 @@ export class CanvasInteractiveHtmlRendererComponent {
   readonly content = input('');
   readonly title = input('');
   private readonly sanitizer = inject(DomSanitizer);
+  /** The page's prefers-color-scheme follows the Cockpit theme, live, without
+   *  a reload (the srcdoc stays the same). Safari keeps the OS's scheme. */
+  readonly colorScheme = canvasFrameColorScheme();
   readonly rendered = computed(() => {
     const content = renderCanvasInteractiveHtml(this.content());
     return content.errorCode
