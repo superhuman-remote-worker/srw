@@ -13,6 +13,7 @@ import {
   pausedReason,
   jobExpertLabel,
   jobModelLabel,
+  jobModelNotices,
   jobModelSource,
   jobPhasesFactKey,
   liveSubjobCount,
@@ -672,6 +673,58 @@ describe('jobModelSource', () => {
       TestBed.resetTestingModule();
       const loaded = mountPanel({}, {detail: {model: null, model_source: null} as unknown as Job});
       expect(factText(loaded, 'job-model-fact')).toBe(en.jobs.detail.unknown);
+    });
+  });
+});
+
+describe('jobModelNotices', () => {
+  const restricted = {slot: 'llm', skipped: 'gpt-restricted', reason: 'not_allowed', used: 'gpt-open', source: 'account.default_model'};
+  const auxOff = {slot: 'auxiliary', skipped: 'aux-restricted', reason: 'not_allowed', used: null, source: 'dispatch'};
+
+  it('reads admission notices from the frozen config and dispatch notices from the context', () => {
+    const detail = {
+      resolved_config: JSON.stringify({agent: {_model_notices: [restricted]}}),
+      context: {model_notices: [auxOff]},
+    } as unknown as Job;
+    expect(jobModelNotices(detail)).toEqual([restricted, auxOff]);
+  });
+
+  it('shows one skip recorded by both once, and ignores malformed entries', () => {
+    const detail = {
+      resolved_config: {agent: {_model_notices: [restricted, {slot: 'x'}, 'junk']}},
+      context: JSON.stringify({model_notices: [restricted]}),
+    } as unknown as Job;
+    expect(jobModelNotices(detail)).toEqual([restricted]);
+    expect(jobModelNotices(null)).toEqual([]);
+    expect(jobModelNotices({} as Job)).toEqual([]);
+  });
+
+  describe('rendered', () => {
+    beforeAll(async () => {
+      await ɵresolveComponentResources(() => Promise.resolve(''));
+    });
+    afterEach(() => TestBed.resetTestingModule());
+
+    it('lists what was replaced and what was turned off', () => {
+      const root = mountPanel({}, {
+        detail: {
+          model: 'gpt-open',
+          resolved_config: {agent: {_model_notices: [restricted]}},
+          context: {model_notices: [auxOff]},
+        } as unknown as Job,
+      });
+      const items = Array.from(root.querySelectorAll('[data-testid="job-model-notices"] li')).map(
+        (li) => li.textContent?.trim(),
+      );
+      expect(items).toEqual([
+        'Your default main model gpt-restricted is not available to you, so this job uses gpt-open.',
+        'The auxiliary model aux-restricted is not available to you, so the auxiliary model was turned off.',
+      ]);
+    });
+
+    it('shows no notice section without notices', () => {
+      const root = mountPanel({}, {detail: {model: 'm'} as unknown as Job});
+      expect(root.querySelector('[data-testid="job-model-notices"]')).toBeNull();
     });
   });
 });

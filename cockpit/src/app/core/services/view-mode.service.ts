@@ -1,6 +1,7 @@
 import {Injectable, computed, effect, inject, signal, untracked} from '@angular/core';
 import {UserService} from './user.service';
 import {SettingsService} from './settings.service';
+import {ModelService} from './model.service';
 
 /**
  * Persists the admin "View as" toggle.
@@ -31,6 +32,7 @@ const DEFAULT_MODE: ViewMode = 'all';
 export class ViewModeService {
   private readonly userService = inject(UserService);
   private readonly settings = inject(SettingsService);
+  private readonly modelService = inject(ModelService);
 
   /** Current toggle state. Hydrated from localStorage, reconciled to server. */
   readonly viewMode = signal<ViewMode>(DEFAULT_MODE);
@@ -76,8 +78,12 @@ export class ViewModeService {
   }
 
   setMode(mode: ViewMode): void {
+    const changed = this.viewMode() !== mode;
     this.viewMode.set(mode);
     this.writeMirror(mode);
+    // The model list is filtered per user and the header decides whether the
+    // server sees an admin, so the pickers' list follows the mode.
+    if (changed) this.modelService.reload();
     // Persist server-side so the choice follows the account. localStorage
     // already holds it, so a failed PATCH is non-fatal for this session.
     this.settings.updatePreferences({admin_view_mode: mode}).subscribe({

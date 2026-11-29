@@ -566,6 +566,8 @@ export class SettingsPaneComponent {
             // entries are hidden: knowledge bindings don't rewire live (v1).
             const projectIds = ((thread?.['project_ids'] ?? []) as string[]).map(String);
             this.datasourceProjectIds = projectIds;
+            // The model picker lists what this user may use in the session's projects.
+            this.modelService.load(projectIds);
             this.loadEligibleDatasources(threadId, ids, projectIds);
             this.loadLockedFacts(threadId, thread, metadata, projectIds);
         });

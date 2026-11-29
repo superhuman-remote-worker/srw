@@ -304,9 +304,12 @@ export function mergeExpertsById(first: Expert[], second: Expert[]): Expert[] {
             <app-form-field [label]="'experts.subagents.model' | transloco">
               <app-select
                 [value]="draft.model"
-                [disabled]="disabled() || modelGated()"
+                [disabled]="disabled()"
                 (valueChange)="patch(draft.key, {model: $event ?? ''})"
               >
+                @if (draft.model && !modelAllowed()(draft.model)) {
+                  <option [value]="draft.model">{{ 'common.modelNotAvailable' | transloco: {model: draft.model} }}</option>
+                }
                 <option value="">{{ 'experts.subagents.modelInherit' | transloco }}</option>
                 @for (g of models(); track g.group) {
                   <optgroup [label]="g.group">
@@ -529,9 +532,8 @@ export class SubagentsEditorComponent {
   models = input<readonly ModelCatalogGroup[]>([]);
   /** Option text: the catalog label; the value stays the model id. */
   readonly modelLabel = chatModelLabel;
-  /** True when a model_selection restriction is in force. */
-  modelGated = input(false);
-  /** Per-model allow predicate (deny-default PDP mirror). */
+  /** True when the user may pick `model` (it is in their model list). A
+   *  pinned model it refuses shows as "— not available to you". */
   modelAllowed = input<(model: string) => boolean>(() => true);
   disabled = input(false);
 

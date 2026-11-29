@@ -551,7 +551,8 @@
     "copyFailed": "Kopieren in die Zwischenablage fehlgeschlagen",
     "never": "Nie",
     "default": "Standard",
-    "noKey": "(kein Schlüssel)"
+    "noKey": "(kein Schlüssel)",
+    "modelNotAvailable": "{{model}} — für dich nicht verfügbar"
   },
   "externalImage": {
     "title": "Externes Bild blockiert",
@@ -1221,6 +1222,24 @@
         "account_default": "Weder für den Job noch für seinen Experten wurde ein Modell festgelegt. Dies ist das Standardmodell des Kontos, das den Job gestartet hat.",
         "system_default": "Weder für den Job noch für seinen Experten noch für das Konto, das ihn gestartet hat, wurde ein Modell festgelegt. Dies ist das Standardmodell der Installation."
       },
+      "modelNotices": {
+        "title": "Für diesen Job geänderte Modelle",
+        "usedYours": "Dein Standardmodell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb nutzt dieser Job {{used}}.",
+        "used": "Das Modell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb nutzt dieser Job {{used}}.",
+        "offYours": "Dein Standardmodell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb ist das Modell ({{slot}}) ausgeschaltet.",
+        "off": "Das Modell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb ist das Modell ({{slot}}) ausgeschaltet.",
+        "slot": {
+          "llm": "Hauptmodell",
+          "auxiliary": "Hilfsmodell",
+          "summarization": "Zusammenfassung",
+          "vision": "Bilderkennung",
+          "whisper": "Transkription",
+          "tts": "Vorlesen",
+          "search": "Suche",
+          "fetch": "Abruf",
+          "image_generation": "Bilderzeugung"
+        }
+      },
       "origin": "Herkunft",
       "scopeCovers": "Summiert über {{count}} Jobs — diesen Job und alle darunter liegenden Teil-Jobs, unabhängig vom aktuellen Filter.",
       "scopeJob": "Dieser Job",
@@ -1502,6 +1521,7 @@
           "saveFailed": "Die Bildeinstellungen konnten nicht gespeichert werden."
         },
         "autoPinned": "Automatisch gewählt, weil kein Standard gesetzt war. Wähle ein anderes Modell, um ihn zu ändern.",
+        "saveFailed": "Der Standard konnte nicht gespeichert werden.",
         "emptyCatalog": "Der Modellkatalog ist leer. Füge oben einen Anbieter-Key oder Endpunkt hinzu, danach einen Standard auswählen.",
         "auxiliaryGroup": "Hilfsmodelle",
         "kind": {
@@ -1554,6 +1574,7 @@
   },
   "emptyCatalog": {
     "bannerUser": "Noch keine Modelle verfügbar — bitte eine Administratorin oder einen Administrator, unter Einstellungen → Modelle eines hinzuzufügen.",
+    "bannerNoneAllowed": "Für dich sind keine Modelle verfügbar — wende dich an eine Administratorin oder einen Administrator.",
     "bannerAdmin": "Noch keine LLMs konfiguriert — konfiguriere unter Einstellungen → Modelle → Anbieter einen Anbieter, um die App zu nutzen.",
     "pickerCta": "Konfiguriere einen Anbieter, um diese Auswahl zu aktivieren.",
     "dismiss": "Schließen"
@@ -1817,6 +1838,7 @@
       "save": "Voreinstellungen speichern",
       "unavailable": "nicht verfügbar",
       "modelUnavailable": "{{model}} ist nicht mehr verfügbar. Neue Arbeit verwendet den Systemstandard, bis Sie ein anderes Modell wählen und speichern.",
+      "modelNotAllowed": "{{model}} ist für dich nicht verfügbar. Neue Arbeit verwendet das nächste Modell, das du nutzen darfst, bis du ein anderes Modell wählst und speicherst.",
       "unsaved": "Ungespeicherte Änderungen",
       "saveFailed": "Die Voreinstellungen konnten nicht gespeichert werden."
     },

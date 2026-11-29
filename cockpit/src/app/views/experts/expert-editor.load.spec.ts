@@ -1,4 +1,4 @@
-import {CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources} from '@angular/core';
+import {ChangeDetectorRef, CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources} from '@angular/core';
 import {FormsModule} from '@angular/forms';
 import {TestBed} from '@angular/core/testing';
 import {ActivatedRoute, convertToParamMap, Router} from '@angular/router';
@@ -7,7 +7,7 @@ import {of, throwError} from 'rxjs';
 import {beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 import en from '../../../assets/i18n/en.json';
 import {ApiService} from '../../core/services/api.service';
-import {ModelService} from '../../core/services/model.service';
+import {ModelGroup, ModelService} from '../../core/services/model.service';
 import {ExpertEditorComponent} from './expert-editor.component';
 
 // A copy of a bundled expert: export refuses it (409, installed asset), the
@@ -35,7 +35,7 @@ const api = {
 };
 const router = {navigate: vi.fn(), getCurrentNavigation: () => null};
 
-function create(data: Record<string, unknown> = {}) {
+function create(data: Record<string, unknown> = {}, models: ModelGroup[] = []) {
   TestBed.configureTestingModule({
     imports: [
       ExpertEditorComponent,
@@ -47,7 +47,7 @@ function create(data: Record<string, unknown> = {}) {
     ],
     providers: [
       {provide: ApiService, useValue: api},
-      {provide: ModelService, useValue: {models: signal([]), load: vi.fn()}},
+      {provide: ModelService, useValue: {models: signal(models), loaded: signal(true), load: vi.fn()}},
       {provide: Router, useValue: router},
       {
         provide: ActivatedRoute,
@@ -212,6 +212,56 @@ describe('ExpertEditorComponent loading a stored expert', () => {
     expect(router.navigate).toHaveBeenCalledWith(['/experts', 'new-copy', 'edit'], {
       state: {dropped: ['shell_tools'], duplicated: true},
     });
+  });
+});
+
+describe('ExpertEditorComponent model picker', () => {
+  const MODELS: ModelGroup[] = [{group: 'OpenAI', provider: 'openai', configured: true, models: ['gpt-a']}];
+
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    api.getExpertSource.mockReturnValue(of(structuredClone(SOURCE)));
+  });
+
+  /** The model row's select: the first one offering the catalog's models. */
+  function modelSelect(fixture: ReturnType<typeof create>): HTMLElement & {disabled?: boolean} {
+    return Array.from((fixture.nativeElement as HTMLElement).querySelectorAll('app-select'))
+      .find((s) => s.textContent?.includes('gpt-a'))! as HTMLElement & {disabled?: boolean};
+  }
+
+  it('shows a pinned model the user may not use as a first option "— not available to you"', () => {
+    const fixture = create({}, MODELS);
+    fixture.componentInstance.form.model = 'restricted-x';
+    // form is a plain object: mark the view, and skip the dev-mode re-check of
+    // the summary binding (it reads form too).
+    fixture.componentRef.injector.get(ChangeDetectorRef).markForCheck();
+    fixture.detectChanges(false);
+    const options = modelSelect(fixture).querySelectorAll('option');
+    expect(options[0].textContent?.trim()).toBe('restricted-x — not available to you');
+    expect(options[0].value).toBe('restricted-x');
+    expect(fixture.componentInstance.modelAllowed('gpt-a')).toBe(true);
+  });
+
+  it('a listed pin gets no synthetic option', () => {
+    const fixture = create({}, MODELS);
+    fixture.componentInstance.form.model = 'gpt-a';
+    fixture.detectChanges(false);
+    expect((fixture.nativeElement as HTMLElement).textContent).not.toContain('not available to you');
+  });
+
+  it('a model_selection list keeps the hint but no longer disables the select', () => {
+    api.getMyCapabilities.mockReturnValue(of({grants: {model_selection: ['gpt-a']}, catalog: {}}) as never);
+    const fixture = create({}, MODELS);
+    fixture.detectChanges();
+    const editor = fixture.componentInstance;
+    expect(editor.hasModelList()).toBe(true);
+    expect((fixture.nativeElement as HTMLElement).querySelector('.lock-hint')?.textContent)
+      .toContain(en.grants.locked.model_selection);
+    expect(modelSelect(fixture).disabled).toBe(false);
   });
 });
 

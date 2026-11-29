@@ -160,7 +160,7 @@ function createComponent(lang: 'en' | 'de-DE' = 'en') {
     providers: [
       { provide: ApiService, useValue: api },
       { provide: Router, useValue: router },
-      { provide: ModelService, useValue: { load: vi.fn(), models: () => [] } },
+      { provide: ModelService, useValue: { load: vi.fn(), models: () => [], loaded: () => true } },
       { provide: HttpClient, useValue: http },
       { provide: NotificationService, useValue: feed },
       { provide: TranslocoService, useValue: transloco },
@@ -307,7 +307,7 @@ async function renderComponent(post: OfficerPost, lang: 'en' | 'de-DE') {
       { provide: Router, useValue: { navigate: vi.fn().mockResolvedValue(true) } },
       {
         provide: ModelService,
-        useValue: { load: vi.fn(), models: () => [] },
+        useValue: { load: vi.fn(), models: () => [], loaded: () => true },
       },
       {
         provide: HttpClient,
@@ -336,6 +336,14 @@ async function renderComponent(post: OfficerPost, lang: 'en' | 'de-DE') {
 // ---------------------------------------------------------------------------
 // Recent notifications from this officer (the unified feed replaced the
 // digest ring and the pages-per-day budget).
+
+describe('a pinned model the user may not use', () => {
+  it('is offered as "— not available to you" (empty list, list loaded)', () => {
+    const { component } = createComponent();
+    expect(component.unlistedModel('restricted-x')).toBe('restricted-x');
+    expect(component.unlistedModel('')).toBeNull();
+  });
+});
 
 describe('recent notifications from this officer', () => {
   const page = (items: unknown[]) => ({ items, next_before: null, counts: { unseen: 0, unread: 0, pending: 0, by_category: {} } });

@@ -354,10 +354,11 @@ describe('ModelGroupComponent', () => {
     });
 
     it('preselects the remembered pick only when the config pins no model', () => {
-      localStorage.setItem('ui.lastModel.job', 'saved-job-model');
+      // A model in the user's list: one the list leaves out is dropped.
+      localStorage.setItem('ui.lastModel.job', 'gpt-5.4');
       const {component} = createComponent();
       component.prefillFromConfig({});
-      expect(component.model()).toBe('saved-job-model');
+      expect(component.model()).toBe('gpt-5.4');
 
       component.prefillFromConfig({llm: {model: 'pinned'}});
       expect(component.model()).toBeNull();
@@ -734,7 +735,10 @@ describe('ModelGroupComponent — rendering', () => {
   });
 
   it('renders the resolved notice text — not the raw translation key — once an involuntary prefill clears a pick', () => {
-    const fixture = mount('session');
+    // The remembered pick must be in the user's list, or the prefill drops it.
+    const fixture = mount('session', [
+      {group: 'OpenAI', provider: 'openai', configured: true, models: ['gpt-5.6-sol']},
+    ]);
     const component = fixture.componentInstance;
 
     // Drives the field into existence and gives it something to lose.
@@ -769,8 +773,86 @@ describe('ModelGroupComponent — rendering', () => {
     expect(text).toBe(en.agentSettings.model.reasoningResetNotice);
   });
 
+  describe('a value not in the user list', () => {
+    const groups: ModelGroup[] = [
+      {group: 'OpenAI', provider: 'openai', configured: true, models: ['gpt-5.6-sol']},
+    ];
+
+    it('an override shows as a selected first option "— not available to you"', async () => {
+      const fixture = mount('job', groups);
+      fixture.componentInstance.onModelChange('restricted-x');
+      fixture.detectChanges();
+      await fixture.whenStable();
+      const select = (fixture.nativeElement as HTMLElement).querySelector('select')!;
+      const first = select.options[0];
+      expect(first.textContent?.trim()).toBe('restricted-x — not available to you');
+      expect(first.value).toBe('restricted-x');
+      expect(select.value).toBe('restricted-x');
+    });
+
+    it('a listed override gets no synthetic option', () => {
+      const fixture = mount('job', groups);
+      fixture.componentInstance.onModelChange('gpt-5.6-sol');
+      fixture.detectChanges();
+      const text = (fixture.nativeElement as HTMLElement).querySelector('select')!.textContent ?? '';
+      expect(text).not.toContain('not available to you');
+    });
+
+    it('the default label names an unlisted default model as not available', () => {
+      const fixture = mount('job', groups);
+      expect(
+        fixture.componentInstance.defaultLabel({model: 'restricted-x', source: 'expert'}, null),
+      ).toBe('restricted-x — not available to you (from expert)');
+      expect(fixture.componentInstance.defaultLabel({model: 'gpt-5.6-sol', source: 'expert'}, null))
+        .toBe('gpt-5.6-sol (from expert)');
+    });
+
+    it('drops a remembered pick that is not in the list', () => {
+      localStorage.setItem('ui.lastModel.job', 'restricted-x');
+      localStorage.setItem('ui.lastModel.subagent', 'restricted-y');
+      const fixture = mount('job', groups);
+      const component = fixture.componentInstance;
+      component.prefillFromConfig({});
+      expect(component.model()).toBeNull();
+      expect(component.subagentModel()).toBeNull();
+      expect(component.getOverrides()).toEqual({});
+    });
+
+    it('keeps a remembered pick that is in the list', () => {
+      localStorage.setItem('ui.lastModel.job', 'gpt-5.6-sol');
+      const fixture = mount('job', groups);
+      const component = fixture.componentInstance;
+      component.prefillFromConfig({});
+      expect(component.model()).toBe('gpt-5.6-sol');
+    });
+
+    it('drops a remembered pick when a list arriving later leaves it out', () => {
+      localStorage.setItem('ui.lastModel.job', 'gpt-5.6-sol');
+      const fixture = mount('job', groups);
+      const component = fixture.componentInstance;
+      component.prefillFromConfig({});
+      expect(component.model()).toBe('gpt-5.6-sol');
+      // The list for the job's project arrives without it.
+      const models = TestBed.inject(ModelService) as unknown as {models: {set(v: ModelGroup[]): void}};
+      models.models.set([{group: 'OpenAI', provider: 'openai', configured: true, models: ['other']}]);
+      expect(component.model()).toBeNull();
+    });
+
+    it('never drops a pick made in this form', () => {
+      const fixture = mount('job', groups);
+      const component = fixture.componentInstance;
+      component.onModelChange('restricted-x');
+      const models = TestBed.inject(ModelService) as unknown as {models: {set(v: ModelGroup[]): void}};
+      models.models.set([{group: 'OpenAI', provider: 'openai', configured: true, models: ['other']}]);
+      expect(component.model()).toBe('restricted-x');
+    });
+  });
+
   it('the notice disappears once the user dismisses it with a fresh pick', () => {
-    const fixture = mount('session');
+    // The remembered pick must be in the user's list, or the prefill drops it.
+    const fixture = mount('session', [
+      {group: 'OpenAI', provider: 'openai', configured: true, models: ['gpt-5.6-sol']},
+    ]);
     const component = fixture.componentInstance;
 
     component.onModelChange('gpt-5.6-sol');

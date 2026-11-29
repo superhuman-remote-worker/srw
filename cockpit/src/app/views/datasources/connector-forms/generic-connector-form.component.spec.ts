@@ -116,7 +116,7 @@ describe('GenericConnectorFormComponent', () => {
 
   beforeEach(async () => {
     TestBed.configureTestingModule({
-      providers: [{provide: ModelService, useValue: {load: vi.fn(), liveVoiceModels: signal([
+      providers: [{provide: ModelService, useValue: {load: vi.fn(), loaded: signal(true), liveVoiceModels: signal([
         {id: 'gpt-live-1', label: 'GPT-Live', configured: true},
         {id: 'unconfigured', label: 'Needs credentials', configured: false},
       ])}}],
@@ -389,7 +389,7 @@ describe('model capability hint', () => {
     const load = vi.fn();
     TestBed.configureTestingModule({imports: [GenericConnectorFormComponent,
       TranslocoTestingModule.forRoot({langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}})],
-      providers: [{provide: ModelService, useValue: {load, liveVoiceModels: signal([
+      providers: [{provide: ModelService, useValue: {load, loaded: signal(true), liveVoiceModels: signal([
         {id: 'gpt-live-1', label: 'GPT-Live', configured: true},
         {id: 'unconfigured', label: 'Needs credentials', configured: false},
       ])}}]});
@@ -413,5 +413,12 @@ describe('model capability hint', () => {
     type('config/model', '/config/model', 'gpt-live-1');
     expect(last().config).toEqual({model: 'gpt-live-1'});
     expect(last().problems).toEqual([]);
+    expect(field(host, '/config/model').textContent).not.toContain('not available to you');
+
+    // A stored model this user may not use shows as a selected first option.
+    type('config/model', '/config/model', 'restricted-live');
+    const first = field(host, '/config/model').querySelector('option')!;
+    expect(first.value).toBe('restricted-live');
+    expect(first.textContent?.trim()).toBe('restricted-live — not available to you');
   });
 });

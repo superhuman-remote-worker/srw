@@ -224,6 +224,9 @@ import {
                 <app-select size="sm" [value]="text(path)"
                   (changed)="set(path, $event ?? '', pointer)"
                   [disabled]="locked()" [ariaLabel]="field.label">
+                  @if (unlistedModel(field.modelCapability, text(path)); as pinned) {
+                    <option [value]="pinned">{{ 'common.modelNotAvailable' | transloco: {model: pinned} }}</option>
+                  }
                   <option value="">{{ 'datasources.generic.unset' | transloco }}</option>
                   @for (model of modelsFor(field.modelCapability); track model.id) {
                     <option [value]="model.id" [disabled]="!model.configured">{{ model.label }}</option>
@@ -698,6 +701,13 @@ export class GenericConnectorFormComponent {
       case 'fetch': return this.models.fetchModels();
       default: return [];
     }
+  }
+
+  /** A stored model this user may not use (missing from their list once it
+   *  has loaded): shown as "— not available to you" instead of a blank select. */
+  protected unlistedModel(capability: string, value: string): string | null {
+    if (!value || !this.models.loaded()) return null;
+    return this.modelsFor(capability).some((model) => model.id === value) ? null : value;
   }
 
   protected optionLabel(option: unknown): string {

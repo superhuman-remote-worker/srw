@@ -2,7 +2,10 @@ import {ChangeDetectionStrategy, Component, computed, inject, OnInit, signal} fr
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AdminProvidersService, DEFAULT_MODEL_KINDS, DefaultModelKind, HelmManagedDefault} from '../../../core/services/admin-providers.service';
 import {HelmManagedBadgeComponent} from '../../../ui/helm-managed-badge/helm-managed-badge.component';
-import {chatModelLabel, ModelService} from '../../../core/services/model.service';
+import {chatModelLabel, ModelGroup} from '../../../core/services/model.service';
+import {AdminModelsService, catalogErrorDetail} from '../../../core/services/admin-models.service';
+import type {CatalogCapability, CatalogModel} from '../../../core/models/api.model';
+import {AppToastService} from '../../../ui/toast';
 import {AppSelectComponent} from '../../../ui/select';
 import {AppFormFieldComponent} from '../../../ui/form-field';
 import {AppInputComponent} from '../../../ui/input';
@@ -36,64 +39,30 @@ import {AppInputComponent} from '../../../ui/input';
                   <app-helm-managed-badge [managed]="helm.managed_by_helm" [drift]="helm.helm_drift" />
                 }
                 <app-select
+                  #select
                   [value]="admin.defaults()[kind] ?? ''"
-                  (changed)="setDefault(kind, $event ?? '')"
+                  (changed)="setDefault(kind, $event ?? '', select)"
                 >
                   <option value="">
                     {{ ((kind === 'search_fallback' || kind === 'live_voice' || kind === 'image_generation')
                       ? 'admin.providers.defaults.none'
                       : 'admin.providers.defaults.unset') | transloco }}
                   </option>
-                  @if (kind === 'embedding') {
-                    @for (m of modelService.embeddingModels(); track m.id) {
-                      <option [value]="m.id">{{ m.label }}</option>
-                    }
-                  } @else if (kind === 'live_voice') {
-                    @for (m of modelService.liveVoiceModels(); track m.id) {
-                      <option [value]="m.id">{{ m.label }}</option>
-                    }
-                  } @else if (kind === 'image_generation') {
-                    <!-- Pin-only: without a pin the agent has no image tool. -->
-                    @for (m of modelService.imageGenerationModels(); track m.id) {
-                      <option [value]="m.id">{{ m.label }}</option>
-                    }
-                  } @else if (kind === 'rerank') {
-                    @for (m of modelService.rerankModels(); track m.id) {
-                      <option [value]="m.id">{{ m.label }}</option>
-                    }
-                  } @else if (kind === 'vision') {
-                    @for (m of modelService.visionModels(); track m.id) {
-                      <option [value]="m.id">{{ m.label }}</option>
-                    }
-                  } @else if (kind === 'whisper') {
-                    @for (m of modelService.whisperModels(); track m.id) {
-                      <option [value]="m.id">{{ m.label }}</option>
-                    }
-                  } @else if (kind === 'tts') {
-                    @for (m of modelService.ttsModels(); track m.id) {
-                      <option [value]="m.id">{{ m.label }}</option>
-                    }
-                  } @else if (kind === 'auxiliary') {
-                    <!-- Strict: only rows whose capabilities[] includes
-                         'auxiliary'. Under the array fan-out a chat row
-                         registered as ['chat','auxiliary'] surfaces
-                         here too — same row serves both slots. -->
-                    @for (m of modelService.auxiliaryModels(); track m.id) {
-                      <option [value]="m.id">{{ m.label }}</option>
-                    }
-                  } @else if (kind === 'search' || kind === 'search_fallback') {
-                    @for (m of modelService.searchModels(); track m.id) {
-                      <option [value]="m.id">{{ m.label }}</option>
-                    }
-                  } @else if (kind === 'fetch') {
-                    @for (m of modelService.fetchModels(); track m.id) {
+                  @if (helperCapability(kind); as capability) {
+                    <!-- Helper kinds: the enabled open rows whose
+                         capabilities[] include the kind's capability. Under
+                         the array fan-out a chat row registered as
+                         ['chat','auxiliary'] surfaces under Auxiliary too;
+                         search_fallback offers the search rows. Image
+                         generation is pin-only: without a pin the agent has
+                         no image tool. -->
+                    @for (m of helperOptions()[capability] ?? []; track m.id) {
                       <option [value]="m.id">{{ m.label }}</option>
                     }
                   } @else {
-                    <!-- Chat-slot kinds (chat/browser/citation):
-                         strict filter by 'chat' capability via the
-                         pre-bucketed groups list. -->
-                    @for (group of modelService.models(); track group.group) {
+                    <!-- Chat-slot kinds (chat/browser/citation): the enabled
+                         open chat rows, grouped by provider or endpoint. -->
+                    @for (group of chatGroups(); track group.group) {
                       <optgroup [label]="group.group">
                         @for (model of group.models; track model) {
                           <option [value]="model">{{ modelLabel(group, model) }}</option>
@@ -213,25 +182,28 @@ import {AppInputComponent} from '../../../ui/input';
 })
 export class AdminDefaultsComponent implements OnInit {
   readonly admin = inject(AdminProvidersService);
-  readonly modelService = inject(ModelService);
+  private readonly catalog = inject(AdminModelsService);
+  private readonly toast = inject(AppToastService);
   /** Option text: the catalog label; the value stays the model id. */
   readonly modelLabel = chatModelLabel;
   private readonly transloco = inject(TranslocoService);
 
   readonly defaultKinds: DefaultModelKind[] = DEFAULT_MODEL_KINDS;
-  readonly catalogEmpty = computed(() =>
-    this.modelService.models().length === 0 &&
-    this.modelService.auxiliaryModels().length === 0 &&
-    this.modelService.embeddingModels().length === 0 &&
-    this.modelService.visionModels().length === 0 &&
-    this.modelService.whisperModels().length === 0 &&
-    this.modelService.ttsModels().length === 0 &&
-    this.modelService.searchModels().length === 0 &&
-    this.modelService.fetchModels().length === 0 &&
-    this.modelService.rerankModels().length === 0 &&
-    this.modelService.liveVoiceModels().length === 0 &&
-    this.modelService.imageGenerationModels().length === 0,
+
+  /** The admin catalog's enabled rows (not the user-facing list, which an
+   *  admin's "View as user" would filter). */
+  private readonly enabledRows = computed(() => this.catalog.models().filter((row) => row.enabled));
+  /** Rows a default may name: a restricted model can never be a system default. */
+  private readonly openRows = computed(() =>
+    this.enabledRows().filter((row) => row.access !== 'restricted'),
   );
+  /** capability → options, in catalog order. */
+  readonly helperOptions = computed(() => helperDefaultOptions(this.openRows()));
+  /** The chat rows grouped by provider or endpoint, as `GET /api/models` groups them. */
+  readonly chatGroups = computed(() =>
+    chatDefaultGroups(this.openRows(), this.admin.systemEndpoints()),
+  );
+  readonly catalogEmpty = computed(() => this.enabledRows().length === 0);
   /** i18n key of the last image-settings problem, or null. */
   readonly imageSettingsError = signal<string | null>(null);
   readonly searchFallbackMatchesPrimary = computed(() => {
@@ -243,7 +215,13 @@ export class AdminDefaultsComponent implements OnInit {
     this.admin.loadDefaults();
     this.admin.loadHelmManaged();
     this.admin.loadImageGenerationSettings();
-    this.modelService.load();
+    this.admin.loadSystemEndpoints();
+    this.catalog.loadModels();
+  }
+
+  /** The helper capability a kind's options come from; null for the chat-slot kinds. */
+  helperCapability(kind: DefaultModelKind): CatalogCapability | null {
+    return HELPER_KIND_CAPABILITY[kind] ?? null;
   }
 
   /** Provenance of one pin from `GET /api/admin/helm-managed`, once loaded. */
@@ -270,14 +248,99 @@ export class AdminDefaultsComponent implements OnInit {
     });
   }
 
-  setDefault(kind: DefaultModelKind, model: string): void {
+  /** Pin `model` for `kind`. `select` is the picker the choice came from: a
+   *  cancelled or refused change puts it back on the still-current pin (its
+   *  bound value did not change, so a re-render alone would leave the pick). */
+  setDefault(kind: DefaultModelKind, model: string, select?: {value: {set(v: string): void}}): void {
+    const restore = () => select?.value.set(this.admin.defaults()[kind] ?? '');
     if (this.helmFor(kind)?.managed_by_helm) {
       if (!confirm(this.transloco.translate('admin.helm.confirmOverride'))) {
-        // Re-render the select with the still-current pin.
-        this.admin.defaults.set({...this.admin.defaults()});
+        restore();
         return;
       }
     }
-    this.admin.setDefault(kind, model).subscribe();
+    this.admin.setDefault(kind, model).subscribe({
+      error: (err: unknown) => {
+        // The server refuses a model that is missing, disabled, lacks the
+        // kind's capability, or is restricted, and names the reason.
+        this.toast.danger(
+          catalogErrorDetail(err, this.transloco.translate('admin.providers.defaults.saveFailed')),
+        );
+        restore();
+      },
+    });
   }
+}
+
+/** Default kind → the helper capability whose rows it offers. Kinds not
+ *  listed (chat, browser, citation) offer the chat rows. */
+const HELPER_KIND_CAPABILITY: Partial<Record<DefaultModelKind, CatalogCapability>> = {
+  embedding: 'embedding',
+  live_voice: 'live_voice',
+  image_generation: 'image_generation',
+  rerank: 'rerank',
+  vision: 'vision',
+  whisper: 'whisper',
+  tts: 'tts',
+  auxiliary: 'auxiliary',
+  search: 'search',
+  search_fallback: 'search',
+  fetch: 'fetch',
+};
+
+export interface DefaultOption {
+  id: string;
+  label: string;
+}
+
+/** capability → the rows claiming it, as picker options (one row may fan out to several). */
+export function helperDefaultOptions(
+  rows: readonly CatalogModel[],
+): Partial<Record<CatalogCapability, DefaultOption[]>> {
+  const out: Partial<Record<CatalogCapability, DefaultOption[]>> = {};
+  for (const row of rows) {
+    for (const capability of row.capabilities ?? []) {
+      (out[capability] ??= []).push({id: row.model_id, label: row.display_label || row.model_id});
+    }
+  }
+  return out;
+}
+
+/** The chat rows grouped like `GET /api/models`: a system provider's rows
+ *  under its name, an endpoint's under "System: <label>". */
+export function chatDefaultGroups(
+  rows: readonly CatalogModel[],
+  endpoints: readonly {id: string; label: string}[],
+): ModelGroup[] {
+  const endpointLabel = new Map(endpoints.map((e) => [String(e.id), e.label]));
+  const groups = new Map<string, ModelGroup>();
+  for (const row of rows) {
+    if (!(row.capabilities ?? []).includes('chat')) continue;
+    const key = `${row.provider_kind}:${row.provider_ref}`;
+    let group = groups.get(key);
+    if (!group) {
+      const ref = row.provider_ref;
+      group =
+        row.provider_kind === 'system'
+          ? {group: providerGroupName(ref), provider: ref, configured: true, models: [], labels: {}}
+          : {
+              group: `System: ${endpointLabel.get(ref) ?? `endpoint:${ref.slice(0, 8)}`}`,
+              provider: 'system',
+              configured: true,
+              models: [],
+              labels: {},
+            };
+      groups.set(key, group);
+    }
+    group.models.push(row.model_id);
+    group.labels![row.model_id] = row.display_label;
+  }
+  return [...groups.values()];
+}
+
+/** A system provider's group name as the server writes it (Python's
+ *  `str.title()` for an all-lowercase ref, else the ref itself). */
+function providerGroupName(ref: string): string {
+  if (ref !== ref.toLowerCase()) return ref;
+  return ref.replace(/(^|[^a-z])([a-z])/g, (_m, before: string, letter: string) => before + letter.toUpperCase());
 }

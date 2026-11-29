@@ -15,7 +15,7 @@ import { UserService } from '../../core/services/user.service';
 import { ViewModeService } from '../../core/services/view-mode.service';
 import { ApiService } from '../../core/services/api.service';
 import { SettingsService } from '../../core/services/settings.service';
-import { chatModelLabel, ModelService } from '../../core/services/model.service';
+import { chatModelLabel, listedChatModelIds, ModelService } from '../../core/services/model.service';
 import { CapabilitiesService } from '../../core/services/capabilities.service';
 import { normalizePermissionMode } from '../../core/models/permission-mode';
 import { I18nService, SupportedLang } from '../../core/services/i18n.service';
@@ -65,6 +65,14 @@ export type SettingsSection =
   | 'mcp'
   | 'subscriptions'
   | 'cloud';
+
+/** The model preferences whose picker shows a stored value that can't be used. */
+type ModelPreferencePath =
+  | 'default_model'
+  | 'default_auxiliary_model'
+  | 'default_vision_model'
+  | 'default_whisper_model'
+  | 'default_tts_model';
 
 /** Page title per section — the same keys the settings rail labels its entries with. */
 const SECTION_TITLE_KEYS: Record<SettingsSection, string> = {
@@ -208,8 +216,14 @@ const EXPIRY_OPTIONS = [
                   <app-form-field
                     [label]="'settings.voice.provider' | transloco"
                     [hint]="'settings.voice.providerHint' | transloco"
+                    [error]="unavailableHint('default_tts_model', ttsModel())"
                   >
                     <app-select [value]="ttsModel()" (changed)="setTtsModel($any($event))">
+                      @if (storedUnavailable('default_tts_model'); as stale) {
+                        <option [value]="stale" data-testid="pref-tts-unavailable-option">
+                          {{ storedUnavailableLabel('default_tts_model', stale) }}
+                        </option>
+                      }
                       @for (m of modelService.ttsModels(); track m.id) {
                         <option [value]="m.id">
                           {{ m.label
@@ -578,7 +592,7 @@ const EXPIRY_OPTIONS = [
                     >
                       @if (storedUnavailable('default_model'); as stale) {
                         <option [value]="stale" data-testid="pref-model-unavailable-option">
-                          {{ stale }} ({{ 'settings.preferences.unavailable' | transloco }})
+                          {{ storedUnavailableLabel('default_model', stale) }}
                         </option>
                       }
                       @for (group of modelService.models(); track group.group) {
@@ -613,7 +627,7 @@ const EXPIRY_OPTIONS = [
                     >
                       @if (storedUnavailable('default_auxiliary_model'); as stale) {
                         <option [value]="stale">
-                          {{ stale }} ({{ 'settings.preferences.unavailable' | transloco }})
+                          {{ storedUnavailableLabel('default_auxiliary_model', stale) }}
                         </option>
                       }
                       @for (m of modelService.auxiliaryModels(); track m.id) {
@@ -717,11 +731,17 @@ const EXPIRY_OPTIONS = [
                   <app-form-field
                     [label]="'settings.preferences.visionModel' | transloco"
                     [hint]="'settings.preferences.visionHint' | transloco"
+                    [error]="unavailableHint('default_vision_model', prefVisionModel())"
                   >
                     <app-select
                       [value]="prefVisionModel() ?? resolved().default_vision_model ?? ''"
                       (changed)="onPrefChange(prefVisionModel, resolved().default_vision_model, $event)"
                     >
+                      @if (storedUnavailable('default_vision_model'); as stale) {
+                        <option [value]="stale" data-testid="pref-vision-unavailable-option">
+                          {{ storedUnavailableLabel('default_vision_model', stale) }}
+                        </option>
+                      }
                       @for (m of modelService.visionModels(); track m.id) {
                         <option [value]="m.id">
                           {{ m.label
@@ -737,6 +757,7 @@ const EXPIRY_OPTIONS = [
                   <app-form-field
                     [label]="'settings.preferences.whisperModel' | transloco"
                     [hint]="'settings.preferences.whisperHint' | transloco"
+                    [error]="unavailableHint('default_whisper_model', prefWhisperModel())"
                   >
                     <app-select
                       [value]="prefWhisperModel() ?? resolved().default_whisper_model ?? ''"
@@ -744,6 +765,11 @@ const EXPIRY_OPTIONS = [
                         onPrefChange(prefWhisperModel, resolved().default_whisper_model, $event)
                       "
                     >
+                      @if (storedUnavailable('default_whisper_model'); as stale) {
+                        <option [value]="stale" data-testid="pref-whisper-unavailable-option">
+                          {{ storedUnavailableLabel('default_whisper_model', stale) }}
+                        </option>
+                      }
                       @for (m of modelService.whisperModels(); track m.id) {
                         <option [value]="m.id">
                           {{ m.label
@@ -3071,24 +3097,61 @@ export class SettingsComponent implements OnInit, OnDestroy {
 
   // ── Preferences ───────────────────────────────────────────────────
 
-  /** The stored value of an unavailable model preference, so the select can
-   * show it instead of going blank; null when the stored value is fine. */
-  storedUnavailable(path: 'default_model' | 'default_auxiliary_model'): string | null {
-    if (!this.unavailablePrefs()[path]) return null;
-    return this.settingsService.preferences()[path] ?? null;
+  /** The ids each model preference's picker offers: this user's list. */
+  private listedPreferenceIds(path: ModelPreferencePath): Set<string> {
+    switch (path) {
+      case 'default_model':
+        return listedChatModelIds(this.modelService.models());
+      case 'default_auxiliary_model':
+        return new Set(this.modelService.auxiliaryModels().map((m) => m.id));
+      case 'default_vision_model':
+        return new Set(this.modelService.visionModels().map((m) => m.id));
+      case 'default_whisper_model':
+        return new Set(this.modelService.whisperModels().map((m) => m.id));
+      case 'default_tts_model':
+        return new Set(this.modelService.ttsModels().map((m) => m.id));
+    }
+  }
+
+  /** The stored value of a model preference that can't be used — the server
+   * flags it (`_unavailable`: it can no longer run, or `not_allowed`) or it is
+   * missing from this user's list — so the select can show it instead of
+   * going blank; null when the stored value is fine. */
+  storedUnavailable(path: ModelPreferencePath): string | null {
+    const stored = this.settingsService.preferences()[path] ?? null;
+    if (!stored) return null;
+    if (this.unavailablePrefs()[path]) return stored;
+    if (this.modelService.loaded() && !this.listedPreferenceIds(path).has(stored)) return stored;
+    return null;
+  }
+
+  /** Option text for {@link storedUnavailable}: "<id> — not available to you"
+   * when the user may not use it (or it is just missing from their list),
+   * "<id> (unavailable)" when it can no longer run. */
+  storedUnavailableLabel(path: ModelPreferencePath, stale: string): string {
+    const reason = this.unavailablePrefs()[path];
+    if (!reason || reason === 'not_allowed') {
+      return this.transloco.translate('common.modelNotAvailable', { model: stale });
+    }
+    return `${stale} (${this.transloco.translate('settings.preferences.unavailable')})`;
   }
 
   /** Warning under a model field while it still shows a stored preference
-   * that can no longer run. */
+   * that can no longer run, or that this user may not use. */
   unavailableHint(path: string, current: string | null): string {
-    if (!this.unavailablePrefs()[path] || !current) return '';
+    const reason = this.unavailablePrefs()[path];
+    if (!reason || !current) return '';
     const prefs = this.settingsService.preferences();
     const stored =
       path === 'persistent_agent.model'
         ? prefs.persistent_agent?.model
         : (prefs as Record<string, unknown>)[path];
     if (current !== stored) return '';
-    return this.transloco.translate('settings.preferences.modelUnavailable', { model: current });
+    const key =
+      reason === 'not_allowed'
+        ? 'settings.preferences.modelNotAllowed'
+        : 'settings.preferences.modelUnavailable';
+    return this.transloco.translate(key, { model: current });
   }
 
   /** The server's refusal (it names the model) or a generic failure line. */

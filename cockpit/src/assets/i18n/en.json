@@ -551,7 +551,8 @@
     "copyFailed": "Couldn't copy to clipboard",
     "never": "Never",
     "default": "default",
-    "noKey": "(no key)"
+    "noKey": "(no key)",
+    "modelNotAvailable": "{{model}} — not available to you"
   },
   "externalImage": {
     "title": "External image blocked",
@@ -1221,6 +1222,24 @@
         "account_default": "No model was set on the job or its Expert. This is the default model of the account that started the job.",
         "system_default": "No model was set on the job, its Expert or the account that started it. This is the installation's default model."
       },
+      "modelNotices": {
+        "title": "Models changed for this job",
+        "usedYours": "Your default {{slot}} model {{skipped}} is not available to you, so this job uses {{used}}.",
+        "used": "The {{slot}} model {{skipped}} is not available to you, so this job uses {{used}}.",
+        "offYours": "Your default {{slot}} model {{skipped}} is not available to you, so the {{slot}} model was turned off.",
+        "off": "The {{slot}} model {{skipped}} is not available to you, so the {{slot}} model was turned off.",
+        "slot": {
+          "llm": "main",
+          "auxiliary": "auxiliary",
+          "summarization": "summarization",
+          "vision": "vision",
+          "whisper": "transcription",
+          "tts": "read-aloud",
+          "search": "search",
+          "fetch": "fetch",
+          "image_generation": "image generation"
+        }
+      },
       "origin": "Origin",
       "scopeCovers": "Summed across {{count}} jobs — this job and every sub-job beneath it, whether or not the current filter shows them.",
       "scopeJob": "This job",
@@ -1502,6 +1521,7 @@
           "saveFailed": "Could not save the image settings."
         },
         "autoPinned": "Picked automatically because no default was set. Choose another model to change it.",
+        "saveFailed": "The default could not be saved.",
         "emptyCatalog": "No models in the catalog yet. Add a provider key or endpoint above, then pick a default.",
         "auxiliaryGroup": "Auxiliary (helper)",
         "kind": {
@@ -1554,6 +1574,7 @@
   },
   "emptyCatalog": {
     "bannerUser": "No models are available yet — ask an administrator to add one under Settings → Models.",
+    "bannerNoneAllowed": "No models are available to you — ask an administrator.",
     "bannerAdmin": "No LLMs configured yet — configure a provider in Settings → Models → Providers to use the app.",
     "pickerCta": "Configure a provider to enable this picker.",
     "dismiss": "Dismiss"
@@ -1817,6 +1838,7 @@
       "save": "Save Preferences",
       "unavailable": "unavailable",
       "modelUnavailable": "{{model}} is no longer available. New work uses the system default until you choose another model and save.",
+      "modelNotAllowed": "{{model}} is not available to you. New work uses the next model you may use until you choose another model and save.",
       "unsaved": "Unsaved changes",
       "saveFailed": "Preferences could not be saved."
     },

@@ -3,7 +3,7 @@ import {WorkspacePickerComponent} from '../agent-settings/workspace-picker.compo
 import {WorkspaceChoice} from '../../core/models/workspace-template.model';
 import {choiceBackend, choiceRequestFields} from '../workspaces/workspace-template-utils';
 import {workspaceCreationFields, workspacePreviewConfig} from "../agent-settings/workspace-selection";
-import {AfterViewInit, Component, computed, effect, ElementRef, inject, Injector, linkedSignal, OnInit, signal, ViewChild} from '@angular/core';
+import {AfterViewInit, Component, computed, effect, ElementRef, inject, Injector, linkedSignal, OnInit, signal, untracked, ViewChild} from '@angular/core';
 import {ActivatedRoute, Router} from '@angular/router';
 import {ApiService} from '../../core/services/api.service';
 import {pickOwnDefaultProject} from '../../core/util/own-default-project';
@@ -1195,9 +1195,18 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
     });
     effect(() => {
       const userId = this.userService.currentUserId();
-      if (userId) {
-        this.loadProjects(userId);
-      }
+      // Untracked: a list answering synchronously (a cached or test
+      // observable) must not make this effect track the selection it sets,
+      // or every later pick would reload the list and reset the selection.
+      if (userId) untracked(() => this.loadProjects(userId));
+    });
+    // The model list holds what this user may use in the job's project, so
+    // it follows the selected project however it was set: a pick, the
+    // preselected default project or a deep link. ModelService drops an
+    // answer for a scope that is no longer asked for.
+    effect(() => {
+      const projectId = this.selectedProjectId();
+      untracked(() => this.modelService.load(projectId));
     });
   }
 
@@ -1315,7 +1324,6 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
   }
 
   ngOnInit(): void {
-    this.modelService.load();
     this.loadExperts();
     this.loadDatasources();
     // accountDefaults: resolve against the same layers the dispatcher will —

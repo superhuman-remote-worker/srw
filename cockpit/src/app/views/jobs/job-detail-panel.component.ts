@@ -27,7 +27,7 @@ import {JobSummary} from '../../core/models/audit.model';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
 import {AppBadgeComponent, BadgeTone} from '../../ui/badge';
 import {AppSpinnerComponent} from '../../ui/spinner';
-import {isTerminalJobStatus, jobStatusTone} from '../../core/util/job-status';
+import {asRecord, isTerminalJobStatus, jobStatusTone} from '../../core/util/job-status';
 import {workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {subagentStatusTone} from '../../core/util/subagent-status';
 import {jobPhases, phasesValueKey} from '../../core/util/phases';
@@ -121,6 +121,64 @@ const NOTED_MODEL_SOURCES: ReadonlySet<JobModelSource> = new Set<JobModelSource>
 export function jobModelSource(detail: Job | null): JobModelSource | null {
   const source = detail?.model_source;
   return source && NOTED_MODEL_SOURCES.has(source) && jobModelLabel(detail) ? source : null;
+}
+
+/** Settings a model notice names in words; any other shows as written. */
+const NOTICE_SLOTS: ReadonlySet<string> = new Set([
+  'llm', 'auxiliary', 'summarization', 'vision', 'whisper', 'tts', 'search', 'fetch',
+  'image_generation',
+]);
+
+/** A model the default order skipped for this job (restricted models). */
+export interface JobModelNotice {
+  /** The setting: `llm`, `auxiliary`, `summarization`, `vision`, … */
+  slot: string;
+  /** The model that was skipped. */
+  skipped: string;
+  /** Why: `not_allowed` for a model this user may not use. */
+  reason: string;
+  /** What the job uses instead; null = the helper is off. */
+  used: string | null;
+  /** Where the skipped model came from (`account.<key>`, `dispatch`, …). */
+  source: string;
+}
+
+function noticeList(raw: unknown): JobModelNotice[] {
+  if (!Array.isArray(raw)) return [];
+  const out: JobModelNotice[] = [];
+  for (const item of raw) {
+    const n = asRecord(item);
+    const skipped = typeof n?.['skipped'] === 'string' ? n['skipped'] : '';
+    if (!n || !skipped) continue;
+    out.push({
+      slot: typeof n['slot'] === 'string' ? n['slot'] : '',
+      skipped,
+      reason: typeof n['reason'] === 'string' ? n['reason'] : '',
+      used: typeof n['used'] === 'string' && n['used'] ? n['used'] : null,
+      source: typeof n['source'] === 'string' ? n['source'] : '',
+    });
+  }
+  return out;
+}
+
+/**
+ * What the default order skipped for this job: admission's notices (frozen
+ * with the configuration, `resolved_config.agent._model_notices`) then
+ * dispatch's (`context.model_notices`). The same skip recorded by both shows
+ * once.
+ */
+export function jobModelNotices(detail: Job | null): JobModelNotice[] {
+  if (!detail) return [];
+  const resolved = asRecord((detail as {resolved_config?: unknown}).resolved_config);
+  const admission = noticeList(asRecord(resolved?.['agent'])?.['_model_notices']);
+  const dispatch = noticeList(asRecord(detail.context)?.['model_notices']);
+  const seen = new Set<string>();
+  return [...admission, ...dispatch].filter((n) => {
+    const key = `${n.slot}|${n.skipped}|${n.used ?? ''}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 /** Framework roots a job stores as `config_name` when its Expert is not a bundled one. */
@@ -446,6 +504,19 @@ export function failureReason(
           <span class="fact-value">{{ formatCount(job().audit_count) }}</span>
         </div>
       </div>
+
+      @if (modelNotices().length) {
+        <!-- What the default order skipped: a model this user may not use
+             was replaced by the next allowed one, or the helper turned off. -->
+        <section class="recovery-detail model-notices" data-testid="job-model-notices" role="note">
+          <strong>{{ 'jobs.detail.modelNotices.title' | transloco }}</strong>
+          <ul>
+            @for (notice of modelNotices(); track $index) {
+              <li>{{ modelNoticeText(notice) }}</li>
+            }
+          </ul>
+        </section>
+      }
 
       @if (job().workspace_recovery; as recovery) {
         <section class="recovery-detail" [class.attention]="recovery.state === 'paused_attention'">
@@ -843,6 +914,14 @@ export function failureReason(
         overflow-wrap: anywhere;
         min-width: 0;
       }
+      .model-notices {
+        flex-direction: column;
+      }
+      .model-notices ul {
+        margin: 0;
+        padding-left: 18px;
+        overflow-wrap: anywhere;
+      }
       .usage-block {
         display: flex;
         flex-direction: column;
@@ -1226,6 +1305,23 @@ export class JobDetailPanelComponent {
   readonly subtreeJobCount = computed(() => this.data()?.usageSubtree?.job_count ?? 0);
   readonly modelLabel = computed(() => jobModelLabel(this.data()?.detail ?? null));
   readonly modelSource = computed(() => jobModelSource(this.data()?.detail ?? null));
+  readonly modelNotices = computed(() => jobModelNotices(this.data()?.detail ?? null));
+
+  /** One notice as a sentence: what was skipped, and what the job uses instead. */
+  modelNoticeText(notice: JobModelNotice): string {
+    const slot = NOTICE_SLOTS.has(notice.slot)
+      ? this.transloco.translate(`jobs.detail.modelNotices.slot.${notice.slot}`)
+      : notice.slot;
+    const yours = notice.source.startsWith('account');
+    const key = notice.used
+      ? (yours ? 'usedYours' : 'used')
+      : (yours ? 'offYours' : 'off');
+    return this.transloco.translate(`jobs.detail.modelNotices.${key}`, {
+      slot,
+      skipped: notice.skipped,
+      used: notice.used ?? '',
+    });
+  }
   /** True until the single-job read answered (or failed) for the first time. */
   readonly detailPending = computed(() => {
     const data = this.data();

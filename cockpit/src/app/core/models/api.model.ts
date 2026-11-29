@@ -1075,6 +1075,29 @@ export interface CatalogModel {
   effective_client_protocol?: string;
   subscription_sources?: string[];
   routing_needs_review?: boolean;
+  /** Who may use the row: every user, or only the listed users and projects
+   * (admins always may). Optional for older backends (= everyone). */
+  access?: CatalogModelAccessFlag;
+  /** How many users and projects the row's access list names (list endpoint only). */
+  access_count?: number;
+}
+
+export type CatalogModelAccessFlag = 'everyone' | 'restricted';
+
+/** `GET`/`PUT /api/admin/providers/models/{id}/access`. */
+export interface CatalogModelAccess {
+  model_row_id: string;
+  model_id: string;
+  access: CatalogModelAccessFlag;
+  users: {id: string; display_name: string | null; email: string | null; granted_by: string | null; created_at: string | null}[];
+  projects: {id: string; name: string; is_default: boolean; granted_by: string | null; created_at: string | null}[];
+}
+
+/** Body of `PUT /api/admin/providers/models/{id}/access`: the flag and the whole list. */
+export interface CatalogModelAccessSetRequest {
+  access: CatalogModelAccessFlag;
+  user_ids: string[];
+  project_ids: string[];
 }
 
 export interface CatalogModelCreateRequest {
@@ -1093,6 +1116,7 @@ export interface CatalogModelCreateRequest {
   params_json?: Record<string, unknown> | null;
   enabled?: boolean;
   notes?: string | null;
+  access?: CatalogModelAccessFlag;
 }
 
 export interface CatalogModelUpdateRequest {
@@ -1108,6 +1132,7 @@ export interface CatalogModelUpdateRequest {
   params_json?: Record<string, unknown> | null;
   enabled?: boolean;
   notes?: string | null;
+  access?: CatalogModelAccessFlag;
 }
 
 export interface CatalogModelTestResult {

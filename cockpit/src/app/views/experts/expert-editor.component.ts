@@ -3,7 +3,7 @@ import {ActivatedRoute, Router, RouterLink} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {ApiService} from '../../core/services/api.service';
 import type {SessionToolGroupsResponse} from '../../core/services/api.service';
-import {chatModelLabel, ModelService} from '../../core/services/model.service';
+import {chatModelLabel, listedChatModelIds, ModelService} from '../../core/services/model.service';
 import type {
   EffectiveModels,
   ExpertCreateRequest,
@@ -31,7 +31,7 @@ import {AdvancedAccordionComponent} from '../agent-settings/advanced-accordion.c
 import {deepMergeConfig} from '../agent-settings/config-merge';
 import {assembleExpertConfig, liftLegacyTiers, splitExpertConfig} from './expert-config';
 import {SubagentsEditorComponent} from './subagents-editor.component';
-import {isModelAllowed} from '../agent-settings/capability-gates';
+import {hasModelSelectionList, isModelAllowed} from '../agent-settings/capability-gates';
 import {normalizePermissionMode} from '../../core/models/permission-mode';
 import {defaultModelOptionLabel} from '../agent-settings/agent-settings.types';
 import {expertPlansInPhases, phasesFragment} from '../../core/util/phases';
@@ -561,9 +561,12 @@ interface EditorForm {
             <app-form-field [label]="'experts.model.model' | transloco">
               <app-select
                 [value]="form.model"
-                [disabled]="readOnly() || isModelGated()"
+                [disabled]="readOnly()"
                 (valueChange)="form.model = $event ?? ''"
               >
+                @if (unlistedModel(form.model); as pinned) {
+                  <option [value]="pinned">{{ 'common.modelNotAvailable' | transloco: {model: pinned} }}</option>
+                }
                 <option value="">{{ baseDefaultLabel('model') }}</option>
                 @for (g of models(); track g.group) {
                   <optgroup [label]="g.group">
@@ -581,9 +584,12 @@ interface EditorForm {
               >
                 <app-select
                   [value]="form.subagentModel"
-                  [disabled]="readOnly() || isModelGated()"
+                  [disabled]="readOnly()"
                   (valueChange)="form.subagentModel = $event ?? ''"
                 >
+                  @if (unlistedModel(form.subagentModel); as pinned) {
+                    <option [value]="pinned">{{ 'common.modelNotAvailable' | transloco: {model: pinned} }}</option>
+                  }
                   <option value="">{{ baseDefaultLabel('subagent') }}</option>
                   @for (g of models(); track g.group) {
                     <optgroup [label]="g.group">
@@ -596,7 +602,7 @@ interface EditorForm {
               </app-form-field>
             }
           </div>
-          @if (isModelGated()) {
+          @if (hasModelList()) {
             <p class="lock-hint"><app-icon size="xs">lock</app-icon> {{ 'grants.locked.model_selection' | transloco }}</p>
           }
         </div>
@@ -637,7 +643,6 @@ interface EditorForm {
           <p class="hint">{{ 'experts.subagents.hint' | transloco }}</p>
           <app-subagents-editor
             [models]="models()"
-            [modelGated]="isModelGated()"
             [modelAllowed]="modelAllowed"
             [disabled]="readOnly()"
           />
@@ -1067,12 +1072,19 @@ export class ExpertEditorComponent implements OnInit {
   catalog = signal<GrantCatalog>({});
   /** What the group components consume; null ⇒ no gating (admin / loading). */
   gatedCapabilities = computed(() => this.capabilities() ?? null);
-  /** True only when a model_selection restriction is in force. */
-  isModelGated = computed(() => {
-    const g = this.capabilities();
-    return g != null && Array.isArray((g as Record<string, unknown>)['model_selection']);
-  });
-  modelAllowed = (id: string): boolean => isModelAllowed(this.capabilities() ?? null, id);
+  /** True when a model_selection list is in force: the lock hint says the
+   *  list limits the models. Nothing is disabled by it — the model list holds
+   *  only what this user may pick. */
+  hasModelList = computed(() => hasModelSelectionList(this.capabilities()));
+  /** Chat model ids in this user's list; null until the list has loaded. */
+  private readonly listedModelIds = computed(() =>
+    this.modelService.loaded() ? listedChatModelIds(this.models()) : null,
+  );
+  modelAllowed = (id: string): boolean => isModelAllowed(this.listedModelIds(), id);
+  /** A pinned model this user may not use (shown as "— not available to you"). */
+  unlistedModel(id: string): string | null {
+    return id && !this.modelAllowed(id) ? id : null;
+  }
 
   /** "(base default)" option label, naming the model the unpinned slot inherits
    *  from the framework base (account/system chat pin) when known. */
