@@ -526,7 +526,6 @@ function relativeTime(iso: string, nowLabel: string, now: number): string {
     .detail-empty-hint {
       font-size: 11px;
       color: var(--text-muted);
-      opacity: 0.6;
     }
 
     .detail-empty-hint kbd {
