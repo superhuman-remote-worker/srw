@@ -72,6 +72,15 @@ class TestModelAllowed:
     def test_allowed_ids_keeps_order(self):
         assert allowed_ids(["c", "x", "a"], _grants(denied=["x"])) == ["c", "a"]
 
+    def test_refused_models_reads_only_model_refusals(self):
+        from shared.runtime.core.model_access import refused_models
+
+        grants = _grants(selection=["a"], denied=["x"])
+        texts = [refusal_reason("x", grants), refusal_reason("b", grants)]
+        assert refused_models(texts) == ["x", "b"]
+        assert refused_models([*texts, "shell_tools: tools.shell requires it"]) is None
+        assert refused_models([]) is None
+
     def test_the_deny_set_never_leaves_the_server(self):
         grants = _grants(denied=["x"])
         stripped = without_model_denied(grants)
@@ -93,10 +102,8 @@ class TestEvaluateRefusesRestrictedChatSlots:
             },
         }
         violations = evaluate(fragment, _grants(denied=["x"]))
-        assert violations == [
-            "model_selection: model 'x' is not available to you",
-            "model_selection: model 'x' is not available to you",
-        ]
+        # Two slots on the same model are one refusal for the reader.
+        assert violations == ["model_selection: model 'x' is not available to you"]
 
     def test_helper_slots_are_never_refused(self):
         # B5: auxiliary and summarization fall back at dispatch instead.

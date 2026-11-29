@@ -74,6 +74,31 @@ def refusal_reason(model_id: Any, grants: Mapping[str, Any] | None) -> str | Non
     return f"model_selection: model '{model_id}' is not in the permitted set"
 
 
+_REFUSAL_PREFIX = "model_selection: model '"
+_REFUSAL_SUFFIXES = ("' is not available to you", "' is not in the permitted set")
+
+
+def refused_models(violations: Iterable[str]) -> list[str] | None:
+    """The model ids a PDP refusal names, when EVERY violation is a model
+    refusal (``refusal_reason``'s texts); ``None`` when any other grant is
+    involved or nothing is. Lets an attach that only a model blocks answer
+    like an unavailable model, naming it, instead of a bare grant denial."""
+    models: list[str] = []
+    seen = False
+    for violation in violations:
+        seen = True
+        if not violation.startswith(_REFUSAL_PREFIX):
+            return None
+        rest = violation[len(_REFUSAL_PREFIX) :]
+        suffix = next((s for s in _REFUSAL_SUFFIXES if rest.endswith(s)), None)
+        if suffix is None:
+            return None
+        model = rest[: -len(suffix)]
+        if model not in models:
+            models.append(model)
+    return models if seen else None
+
+
 def allowed_ids(
     model_ids: Iterable[Any], grants: Mapping[str, Any] | None
 ) -> list[Any]:
@@ -96,5 +121,6 @@ __all__ = [
     "allowed_ids",
     "model_allowed",
     "refusal_reason",
+    "refused_models",
     "without_model_denied",
 ]

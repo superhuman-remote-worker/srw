@@ -505,7 +505,9 @@ def evaluate(fragment: dict, grants: dict, *, is_admin: bool = False) -> list[st
         v.append(
             f"permission_mode: '{inter.get('permission_mode')}' exceeds the ceiling"
         )
-    return v
+    # The same model in several slots (a roster entry carrying its parent's
+    # model) is one refusal for the reader; order kept.
+    return list(dict.fromkeys(v))
 
 
 def _drop_key(container: Any, key: str) -> None:

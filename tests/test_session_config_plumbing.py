@@ -1212,6 +1212,87 @@ class TestSendSessionAttachPayload:
             "narration_mode": expected_narration,
         }
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("violations", "names_the_model"),
+        [
+            (
+                [
+                    "model_selection: model 'x' is not available to you",
+                    "model_selection: model 'x' is not available to you",
+                ],
+                True,
+            ),
+            (
+                [
+                    "model_selection: model 'x' is not available to you",
+                    "shell_tools: tools.shell requires the shell_tools grant",
+                ],
+                False,
+            ),
+        ],
+        ids=["only-a-model", "a-model-and-another-grant"],
+    )
+    async def test_attach_blocked_only_by_a_model_names_it(
+        self, violations, names_the_model
+    ):
+        """restricted_models A6: removing someone from a restricted model
+        refuses their open session's next attach like an unavailable model, so
+        the turn parks at once naming it; any other grant stays a plain denial."""
+        from orchestrator.services.grant_enforcement import GrantDenied
+        from orchestrator.services.model_availability import (
+            REASON_NOT_ALLOWED,
+            ModelUnavailable,
+        )
+
+        thread = self._thread(user_id="owner-1", permission_mode="autonomous")
+        with (
+            patch.object(
+                orch_main.app.state.resources.postgres_db,
+                "get_thread",
+                AsyncMock(return_value=thread),
+            ),
+            patch.object(
+                workspace_tier_policy_module,
+                "inject_lite_workspace_config",
+                side_effect=lambda value, **_kwargs: value,
+            ),
+            patch.object(
+                thread_mount_rows_module,
+                "thread_project_ids",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(
+                thread_project_authorization_module,
+                "revalidate_thread_project_ids",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(
+                thread_datasource_authorization_module,
+                "resolve_authorized_thread_datasources",
+                AsyncMock(return_value=[]),
+            ),
+            patch.object(
+                session_config_resolution_module,
+                "resolve_session_config",
+                AsyncMock(side_effect=GrantDenied(violations)),
+            ),
+        ):
+            attach = session_attach_payload.assemble_session_attach_payload(
+                self.thread_id,
+                dependencies=preparation_composition.session_attach_payload_dependencies(
+                    orch_main.app.state.resources
+                ),
+            )
+            if names_the_model:
+                with pytest.raises(ModelUnavailable) as raised:
+                    await attach
+                [entry] = raised.value.entries
+                assert (entry.model, entry.reason) == ("x", REASON_NOT_ALLOWED)
+                assert "not available to you" in raised.value.message()
+            else:
+                assert await attach is None
+
     # The keyword parameters of ``agent.api.persistent_app._attach_session``
     # in the deployed agent images, frozen on purpose. The stateless executor
     # calls ``pa._attach_session(**claim_bundle["attach"])`` and the function

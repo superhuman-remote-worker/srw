@@ -40,7 +40,12 @@ from orchestrator.services.config_overrides import deep_merge_dicts as _deep_mer
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
 )
-from orchestrator.services.model_availability import ModelUnavailable
+from orchestrator.services.model_availability import (
+    REASON_NOT_ALLOWED,
+    ModelUnavailable,
+    UnavailableModel,
+)
+from shared.runtime.core.model_access import refused_models
 from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
@@ -296,6 +301,18 @@ async def assemble_session_attach_payload(
             )
     except GrantDenied as gd:
         logger.warning("Session attach denied for thread %s: %s", thread_id, gd)
+        # Only a model blocks it (restricted, or off the user's list): refuse
+        # like an unavailable model, naming it, so the turn parks at once with
+        # that message instead of retrying a bare denial (restricted_models
+        # A6). Any other grant keeps the plain denial.
+        refused = refused_models(gd.violations)
+        if refused:
+            raise ModelUnavailable(
+                [
+                    UnavailableModel(slot="llm", model=model, reason=REASON_NOT_ALLOWED)
+                    for model in refused
+                ]
+            ) from gd
         return None
     except ModelUnavailable as unavailable:
         # Not a fallback case: the caller turns it into a refusal that names
