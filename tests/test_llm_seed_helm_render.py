@@ -462,3 +462,44 @@ def test_served_model_id_renders_for_endpoint_and_system_models(tmp_path: Path) 
     assert endpoint_models[0]["servedModelId"] == "claude-opus-5-5"
     assert "servedModelId" not in endpoint_models[1]
     assert payload["systemModels"][0]["servedModelId"] == "claude-opus-5-5"
+
+
+def test_access_renders_for_endpoint_and_system_models_only_when_declared(
+    tmp_path: Path,
+) -> None:
+    # restricted_models.md decision 7 (option B): a values entry may say who
+    # may use a model only as a flag; undeclared entries render no key, so
+    # their reconcile hash is unchanged.
+    payload = _render_seed_payload(
+        tmp_path,
+        {
+            "systemEndpoints": [
+                {
+                    "label": "Proxy",
+                    "baseUrl": "https://proxy.example/v1",
+                    "models": [
+                        {
+                            "id": "closed",
+                            "capabilities": ["chat"],
+                            "access": "restricted",
+                        },
+                        {"id": "plain", "capabilities": ["chat"]},
+                    ],
+                }
+            ],
+            "systemModels": [
+                {
+                    "provider": "anthropic",
+                    "id": "claude-opus-5-5",
+                    "capabilities": ["chat"],
+                    "access": "restricted",
+                },
+                {"provider": "anthropic", "id": "open", "capabilities": ["chat"]},
+            ],
+        },
+    )
+    endpoint_models = payload["systemEndpoints"][0]["models"]
+    assert endpoint_models[0]["access"] == "restricted"
+    assert "access" not in endpoint_models[1]
+    assert payload["systemModels"][0]["access"] == "restricted"
+    assert "access" not in payload["systemModels"][1]

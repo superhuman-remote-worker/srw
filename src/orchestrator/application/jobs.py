@@ -664,6 +664,9 @@ def job_naming_dependencies(
             resources,
         ),
         ledger=resources.usage_ledger,
+        resolve_model_grants=preparation_composition.dispatch_credential_dependencies(
+            resources
+        ).resolve_model_grants,
     )
 
 

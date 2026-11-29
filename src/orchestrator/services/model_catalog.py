@@ -15,6 +15,7 @@ from typing import Any, TYPE_CHECKING
 from fastapi import HTTPException
 
 from orchestrator.schemas.model_catalog import (
+    ModelAccessSet,
     CatalogModelCreate,
     CatalogModelUpdate,
     VALID_CATALOG_CAPABILITIES,
@@ -34,6 +35,7 @@ from orchestrator.schemas.provider_catalog import (
 from orchestrator.services import endpoint_tls
 from orchestrator.services.provider_catalog import EndpointProbe
 from orchestrator.services.readiness import try_auto_pin_required_defaults
+from shared.runtime.core.model_access import EXEMPT_CAPABILITIES, model_allowed
 from shared.runtime.core.model_registry import served_model_problem
 from shared.subscription_routing import validate_routing_params
 from typing import Protocol
@@ -94,6 +96,29 @@ def _catalog_routing(row: Mapping[str, Any]):
     from shared.subscription_routing import routing_from_params
 
     return routing_from_params(row.get("params_json"))
+
+
+#: ``list_available_models``' default: no grants resolved, list everything.
+_UNFILTERED: Any = object()
+
+
+def _jsonable_access(access: Mapping[str, Any]) -> dict[str, Any]:
+    """The access read with its timestamps as ISO strings."""
+
+    def entry(item: Mapping[str, Any]) -> dict[str, Any]:
+        created = item.get("created_at")
+        return {
+            **dict(item),
+            "created_at": created.isoformat()
+            if hasattr(created, "isoformat")
+            else created,
+        }
+
+    return {
+        **dict(access),
+        "users": [entry(u) for u in access.get("users") or []],
+        "projects": [entry(p) for p in access.get("projects") or []],
+    }
 
 
 def _effective_client_protocol(
@@ -250,6 +275,9 @@ class ModelCatalogService:
             "subscription_sources": list(_catalog_routing(row).subscription_sources),
             "routing_needs_review": _catalog_routing(row).needs_review,
             "enabled": row.get("enabled", True),
+            # Who may use it (restricted_models.md): ``everyone`` or
+            # ``restricted`` to the users and projects on its list.
+            "access": row.get("access") or "everyone",
             "seeded_from": row.get("seeded_from"),
             "source": row.get("source"),
             "notes": row.get("notes"),
@@ -414,10 +442,18 @@ class ModelCatalogService:
             enabled_only=enabled_only,
         )
         manifest, endpoints = await self._provenance_context()
-        return [
-            self._serialize_catalog_model(r, manifest=manifest, endpoints=endpoints)
-            for r in rows
-        ]
+        count_access = getattr(self.store, "count_model_access", None)
+        access_counts = await count_access() if count_access is not None else {}
+        out = []
+        for r in rows:
+            shaped = self._serialize_catalog_model(
+                r, manifest=manifest, endpoints=endpoints
+            )
+            # How many users and projects a restricted row lists (the Access
+            # dialog reads the names; the grid shows the count).
+            shaped["access_count"] = access_counts.get(str(r["id"]), 0)
+            out.append(shaped)
+        return out
 
     async def create_catalog_model(self, body: CatalogModelCreate) -> dict[str, Any]:
         """Insert a new catalog row.
@@ -438,6 +474,8 @@ class ModelCatalogService:
         await self._refuse_held_model_id(
             model_id, provider_kind=body.provider_kind, provider_ref=body.provider_ref
         )
+        if body.access == "restricted":
+            await self._refuse_restricting(model_id, list(body.capabilities))
         try:
             row = await self.store.create_model(
                 provider_kind=body.provider_kind,
@@ -453,6 +491,7 @@ class ModelCatalogService:
                 notes=body.notes,
                 source=SOURCE_UI,
                 served_model_id=served_model_id,
+                access=body.access,
             )
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -555,6 +594,18 @@ class ModelCatalogService:
                     provider_ref=ref,
                     catalog_id=catalog_id,
                 )
+        if {"access", "model_id", "capabilities"} & fields.keys():
+            if existing is None:
+                existing = await self.store.get_model(catalog_id)
+                if existing is None:
+                    raise HTTPException(status_code=404, detail="Catalog row not found")
+            if fields.get("access", existing.get("access")) == "restricted":
+                await self._refuse_restricting(
+                    fields.get("model_id", existing["model_id"]),
+                    list(
+                        fields.get("capabilities") or existing.get("capabilities") or []
+                    ),
+                )
         # An admin write is recorded as such; a Helm-reconciled row then shows
         # as overridden until the next `helm upgrade` re-applies it.
         fields["source"] = SOURCE_UI
@@ -578,6 +629,73 @@ class ModelCatalogService:
         return self._serialize_catalog_model(
             row, manifest=manifest, endpoints=endpoints
         )
+
+    async def _refuse_restricting(self, model_id: str, capabilities: list[str]) -> None:
+        """A row may be (or stay) restricted only when it is a model users
+        pick and no system default names it (restricted_models.md decisions 4
+        and 6): an embedding or rerank row is exempt from both model settings
+        (400), and a restricted model can never be a system default (409,
+        naming every kind that pins it — ``builder`` too, which Admin →
+        Defaults does not show)."""
+        if capabilities and set(capabilities) <= set(EXEMPT_CAPABILITIES):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "An embedding or rerank model can't be restricted: every "
+                    "user may use those"
+                ),
+            )
+        pins = await self.store.list_default_pin_kinds_for_model(model_id)
+        if pins:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "model.default_pinned",
+                    "message": (
+                        f"'{model_id}' is the system default for "
+                        f"{', '.join(pins)}; a restricted model can't be a "
+                        "system default. Choose another default first."
+                    ),
+                    "kinds": pins,
+                },
+            )
+
+    async def get_model_access(self, catalog_id: str) -> dict[str, Any]:
+        """Who may use one catalog row: the flag and the list."""
+        access = await self.store.get_model_access(catalog_id)
+        if access is None:
+            raise HTTPException(status_code=404, detail="Catalog row not found")
+        return _jsonable_access(access)
+
+    async def set_model_access(
+        self, catalog_id: str, body: ModelAccessSet, *, admin: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Write the flag and the list in one transaction. Restricting is
+        refused like a PATCH (embedding/rerank-only 400, pinned 409); unknown
+        users or projects are refused with 400 naming them."""
+        existing = await self.store.get_model(catalog_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Catalog row not found")
+        if body.access == "restricted":
+            await self._refuse_restricting(
+                existing["model_id"], list(existing.get("capabilities") or [])
+            )
+        try:
+            access = await self.store.set_model_access(
+                catalog_id,
+                access=body.access,
+                user_ids=body.user_ids,
+                project_ids=body.project_ids,
+                granted_by=str(admin["id"]) if admin.get("id") else None,
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if access is None:
+            raise HTTPException(status_code=404, detail="Catalog row not found")
+        if body.access == "everyone" and existing.get("access") == "restricted":
+            # An opened row may give a required capability its first default.
+            await try_auto_pin_required_defaults(self.store)
+        return _jsonable_access(access)
 
     async def delete_catalog_model(self, catalog_id: str) -> dict[str, Any]:
         """Hard-delete a catalog row. Returns a warning when the row's model_id
@@ -737,7 +855,7 @@ class ModelCatalogService:
         }
 
     async def list_available_models(
-        self, project_id: str | None = None
+        self, project_id: str | None = None, *, grants: Any = _UNFILTERED
     ) -> dict[str, Any]:
         """List all models from the admin-curated catalog.
 
@@ -755,11 +873,17 @@ class ModelCatalogService:
         removed in chunk 7 of the models_yaml_removal work — the job-create
         UX picks strategic and tactical models individually now.
 
-        Query params:
-            project_id: kept for backward compatibility — no longer affects the
-                response shape now that the catalog is the source of truth.
+        ``grants`` (restricted_models.md § What users see): the caller's
+        grants for the scope asked for. A chat or helper row the caller may not
+        use is left out — hidden, not greyed (decision 3); embedding and rerank
+        rows are always listed (decision 4). ``filtered`` says whether anything
+        was left out, so the empty-catalog banner can tell "nothing for you"
+        from "nothing configured". The default lists everything (an admin, or
+        a caller that resolved no grants).
         """
-        _ = project_id  # accepted but unused post-flip
+        _ = project_id  # the scope arrives already resolved into ``grants``
+        check = grants is not _UNFILTERED
+        hidden = False
 
         # Catalog rows joined to transport (only enabled rows surface).
         catalog_rows = await self.store.list_models(enabled_only=True)
@@ -797,6 +921,15 @@ class ModelCatalogService:
                 "label": row["display_label"],
                 "configured": True,
             }
+            if check and not model_allowed(row["model_id"], grants):
+                # Only the exempt buckets still list it.
+                if capabilities_set - set(EXEMPT_CAPABILITIES):
+                    hidden = True
+                if "embedding" in capabilities_set:
+                    embedding.append(helper_entry)
+                if "rerank" in capabilities_set:
+                    rerank.append(helper_entry)
+                continue
             if "auxiliary" in capabilities_set:
                 auxiliary.append(helper_entry)
             if "vision" in capabilities_set:
@@ -884,6 +1017,7 @@ class ModelCatalogService:
             "live_voice_models": live_voice,
             "image_generation_models": image_generation,
             "configured_providers": sorted(configured_providers),
+            "filtered": hidden,
             "reasoning_by_model": reasoning_by_model,
         }
 

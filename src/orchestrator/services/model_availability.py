@@ -45,6 +45,10 @@ REASON_ENDPOINT_KEY = "endpoint_key"
 # endpoint can't be read. A pin that can't be read is never treated as no pin.
 # Carried as :class:`EndpointPinUnreadable`, which names the endpoint.
 REASON_ENDPOINT_PIN = "endpoint_pin"
+# ``not_allowed``: the model runs, but this principal may not use it — a
+# restricted model they are not listed for, or one off their model_selection
+# list (restricted_models.md, Layer 3).
+REASON_NOT_ALLOWED = "not_allowed"
 #: The refusals that name an endpoint: the fix is there, not another model.
 _ENDPOINT_REASONS = (REASON_ENDPOINT_KEY, REASON_ENDPOINT_PIN)
 
@@ -122,6 +126,16 @@ def model_slots(config: dict[str, Any] | None) -> list[ModelSlot]:
                         "chat",
                     )
     return out
+
+
+#: Slot labels the delivery check refuses (Layer 3): the chat slots, the same
+#: set the grants PDP walks (``capability_grants._fragment_models``). Every
+#: other model slot is a helper slot: one the principal may not use falls back
+#: instead (restricted_models.md § Build decisions, B5/B9).
+def is_helper_slot(label: str) -> bool:
+    """``auxiliary`` and every ``summarization`` slot: never refused, only
+    replaced by an allowed model or cleared."""
+    return label == "auxiliary" or label.endswith("summarization")
 
 
 def slot_model(slot: ModelSlot) -> str | None:
@@ -345,6 +359,11 @@ def _model_text(entries: list[UnavailableModel], *, where: str | None) -> str:
                 f"The model `{entry.model}` cannot be used as the {name}. "
                 f"Choose another model in {place}."
             )
+        elif entry.reason == REASON_NOT_ALLOWED:
+            text = (
+                f"The model `{entry.model}` ({name}) is not available to you. "
+                f"Choose another model in {place}, or ask your administrator."
+            )
         else:
             text = (
                 f"The model `{entry.model}` ({name}) is no longer available. "
@@ -482,6 +501,7 @@ __all__ = [
     "REASON_DISABLED",
     "REASON_ENDPOINT_KEY",
     "REASON_ENDPOINT_PIN",
+    "REASON_NOT_ALLOWED",
     "REASON_UNKNOWN",
     "WHERE_ACCOUNT",
     "WHERE_JOB",
@@ -492,6 +512,7 @@ __all__ = [
     "ModelUnavailable",
     "UnavailableModel",
     "endpoint_key_unreadable",
+    "is_helper_slot",
     "keeps_explicit_transport",
     "model_slots",
     "model_unavailable_reason",

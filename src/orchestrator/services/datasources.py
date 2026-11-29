@@ -607,10 +607,16 @@ def _validation_context(
     async def can_autonomous_send() -> bool:
         return bool(await dependencies.store.user_can_autonomous_send(user))
 
+    async def model_grants() -> Any:
+        from orchestrator.services.model_grants import save_scope_model_grants
+
+        return await save_scope_model_grants(dependencies.store, user)
+
     return ValidationContext(
         environment=environment,
         can_autonomous_send=can_autonomous_send,
         store=dependencies.store,
+        model_grants=model_grants,
     )
 
 

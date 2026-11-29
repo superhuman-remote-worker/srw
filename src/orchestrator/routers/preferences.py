@@ -11,11 +11,13 @@ from pydantic import BaseModel, field_validator
 from orchestrator.security.auth import require_approved_user
 from orchestrator.services.model_availability import (
     MODEL_UNAVAILABLE_CODE,
+    REASON_NOT_ALLOWED,
     WHERE_ACCOUNT,
     UnavailableModel,
     render_unavailable_message,
     stale_account_model_reason,
 )
+from shared.runtime.core.model_access import model_allowed
 from orchestrator.services.preference_defaults import resolve_preference_defaults
 
 router = APIRouter(prefix="/api/settings/preferences")
@@ -26,7 +28,20 @@ _MODEL_PREFERENCES = (
     (("default_model",), "llm", "chat"),
     (("default_auxiliary_model",), "auxiliary", "auxiliary"),
     (("persistent_agent", "model"), "llm", "chat"),
+    # The helper picks (restricted_models.md decisions 4 and 5): both model
+    # settings cover them. Embedding and rerank stay outside (decision 4).
+    (("default_vision_model",), "vision", "vision"),
+    (("default_whisper_model",), "whisper", "whisper"),
+    (("default_tts_model",), "tts", "tts"),
+    (("default_search_model",), "search", "search"),
+    (("default_fetch_model",), "fetch", "fetch"),
+    (("default_search_fallback_model",), "search fallback", "search"),
+    (("default_image_generation_model",), "image generation", "image_generation"),
 )
+
+#: The refusal code for a model the user may not use (restricted, or off
+#: their model_selection list); ``model.unavailable`` is for one that can't run.
+MODEL_NOT_ALLOWED_CODE = "model.not_allowed"
 
 
 def _preference_value(settings: Mapping[str, Any] | None, path: tuple[str, ...]) -> Any:
@@ -48,6 +63,18 @@ class PreferencesDependencies:
     require_approved_user: Callable[[Request, Any], Awaitable[dict[str, Any]]] = (
         require_approved_user
     )
+    #: ``(user) -> grants | None`` in the user's save scope (restricted models;
+    #: ``None`` = admin). Bound by the application; without it no model
+    #: preference is checked against the grants.
+    resolve_save_grants: Callable[[Mapping[str, Any]], Awaitable[Any]] | None = None
+
+
+async def _save_grants(
+    user: Mapping[str, Any], dependencies: "PreferencesDependencies"
+) -> Any:
+    if dependencies.resolve_save_grants is None:
+        return None
+    return await dependencies.resolve_save_grants(user)
 
 
 def get_preferences_dependencies(request: Request) -> PreferencesDependencies:
@@ -273,12 +300,20 @@ async def get_user_preferences(
     # A stored model preference that can no longer run, keyed by its dotted
     # path, so the page can show it as unavailable instead of a blank select.
     unavailable: dict[str, str] = {}
+    grants = await _save_grants(user, dependencies)
     for path, _slot, capability in _MODEL_PREFERENCES:
         model = _preference_value(prefs, path)
         if not model or not isinstance(model, str):
             continue
-        reason = await stale_account_model_reason(
-            model, user_id=str(user["id"]), capability=capability, store=dependencies.db
+        reason = (
+            REASON_NOT_ALLOWED
+            if not model_allowed(model, grants)
+            else await stale_account_model_reason(
+                model,
+                user_id=str(user["id"]),
+                capability=capability,
+                store=dependencies.db,
+            )
         )
         if reason is not None:
             unavailable[".".join(path)] = reason
@@ -312,7 +347,9 @@ async def _refuse_unavailable_model_preferences(
     settings: Mapping[str, Any],
     dependencies: PreferencesDependencies,
 ) -> None:
-    """Refuse saving a model preference that cannot run (400, the model named).
+    """Refuse saving a model preference that cannot run, or that the user may
+    not use (400, the model named; ``model.not_allowed`` wins when one save
+    hits both — restricted_models.md § Build decisions).
 
     Only a value that differs from the stored one is checked: the page saves
     every field together, and an already-stale stored default must not block
@@ -327,9 +364,17 @@ async def _refuse_unavailable_model_preferences(
     ]
     stored: Mapping[str, Any] | None = None
     entries: list[UnavailableModel] = []
+    grants = await _save_grants(user, dependencies) if candidates else None
     for path, slot, capability, model in candidates:
-        reason = await stale_account_model_reason(
-            model, user_id=str(user["id"]), capability=capability, store=dependencies.db
+        reason = (
+            REASON_NOT_ALLOWED
+            if not model_allowed(model, grants)
+            else await stale_account_model_reason(
+                model,
+                user_id=str(user["id"]),
+                capability=capability,
+                store=dependencies.db,
+            )
         )
         if reason is None:
             continue
@@ -339,10 +384,13 @@ async def _refuse_unavailable_model_preferences(
             continue
         entries.append(UnavailableModel(slot=slot, model=model, reason=reason))
     if entries:
+        not_allowed = any(entry.reason == REASON_NOT_ALLOWED for entry in entries)
         raise HTTPException(
             status_code=400,
             detail={
-                "code": MODEL_UNAVAILABLE_CODE,
+                "code": MODEL_NOT_ALLOWED_CODE
+                if not_allowed
+                else MODEL_UNAVAILABLE_CODE,
                 "message": render_unavailable_message(
                     entries,
                     where=WHERE_ACCOUNT,

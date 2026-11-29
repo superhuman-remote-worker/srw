@@ -42,6 +42,9 @@ import orchestrator.main  # noqa: E402
 from orchestrator.services import knowledge_index  # noqa: E402
 from shared.runtime.core.model_registry import ModelMeta  # noqa: E402
 
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
+
 
 async def _build_kb_embedding_service():
     """The central indexer's embedding resolution, through main's live wiring.

@@ -48,6 +48,9 @@ from shared.runtime.core.model_registry import (  # noqa: E402
     UnknownModelError,
 )
 
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
+
 
 # --------------------------------------------------------------------------
 # Sentinels. Every one of these is a *secret*; no log line and no redacted

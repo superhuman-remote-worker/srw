@@ -510,3 +510,82 @@ async def test_get_flags_a_stored_unavailable_model(preferences_api, stale_regis
         "default_model": "disabled",
         "persistent_agent.model": "disabled",
     }
+
+
+# ---------------------------------------------------------------------------
+# Restricted models (restricted_models.md, WP2): model.not_allowed
+# ---------------------------------------------------------------------------
+
+
+def _with_grants(api, grants):
+    """Bind a save-scope grants resolver for this request only."""
+    from orchestrator.routers.preferences import PreferencesDependencies
+
+    api.app.state.preferences_dependencies = PreferencesDependencies(
+        db=api.db,
+        role_base=api.roles,
+        environ=os.environ,
+        resolve_save_grants=AsyncMock(return_value=grants),
+    )
+
+
+@pytest.mark.asyncio
+async def test_patch_refuses_a_restricted_helper_pick_with_not_allowed(
+    preferences_api, stale_registry
+):
+    api = preferences_api
+    _with_grants(api, {"model_denied": ["gpt-6-astra"], "model_selection": None})
+    response = await request(
+        api, "PATCH", {"default_image_generation_model": "gpt-6-astra"}
+    )
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert detail["code"] == "model.not_allowed"
+    assert (
+        "`gpt-6-astra` (image generation) is not available to you" in detail["message"]
+    )
+    api.db.update_user_settings.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_not_allowed_wins_when_one_save_hits_both(
+    preferences_api, stale_registry
+):
+    api = preferences_api
+    api.db.catalog_model_states = AsyncMock(
+        return_value=[{"enabled": False, "capabilities": ["chat", "tts"]}]
+    )
+    _with_grants(api, {"model_denied": [], "model_selection": ["gpt-6-astra"]})
+    response = await request(
+        api,
+        "PATCH",
+        {"default_model": "MiniMax-M3", "default_tts_model": "tts-off-the-list"},
+    )
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "model.not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_restricted_pick_rides_along(
+    preferences_api, stale_registry
+):
+    api = preferences_api
+    _with_grants(api, {"model_denied": ["gpt-6-astra"], "model_selection": None})
+    api.db.get_user_settings.side_effect = None
+    api.db.get_user_settings.return_value = {"default_tts_model": "gpt-6-astra"}
+    response = await request(
+        api, "PATCH", {"default_tts_model": "gpt-6-astra", "language": "en"}
+    )
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_get_flags_a_stored_pick_the_user_may_no_longer_use(
+    preferences_api, stale_registry
+):
+    api = preferences_api
+    _with_grants(api, {"model_denied": ["gpt-6-astra"], "model_selection": None})
+    api.db.get_user_settings.side_effect = None
+    api.db.get_user_settings.return_value = {"default_vision_model": "gpt-6-astra"}
+    response = await request(api, "GET")
+    assert response.json()["_unavailable"] == {"default_vision_model": "not_allowed"}

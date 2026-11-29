@@ -67,6 +67,8 @@ GET    /api/admin/providers/models                                              
 POST   /api/admin/providers/models                                                      pat=admin           admin:_require_admin
 DELETE /api/admin/providers/models/{catalog_id}                                         pat=admin           admin:_require_admin
 PATCH  /api/admin/providers/models/{catalog_id}                                         pat=admin           admin:_require_admin
+GET    /api/admin/providers/models/{catalog_id}/access                                  pat=admin           admin:_require_admin
+PUT    /api/admin/providers/models/{catalog_id}/access                                  pat=admin           admin:_require_admin
 POST   /api/admin/providers/models/{catalog_id}/test                                    pat=admin           admin:_require_admin
 GET    /api/admin/providers/subscriptions/availability                                  pat=admin           admin:_require_admin
 GET    /api/admin/run-queue                                                             pat=admin           admin:_require_admin

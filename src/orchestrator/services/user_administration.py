@@ -187,6 +187,40 @@ def validate_grant_value(key: str, value: Any) -> None:
         raise HTTPException(
             status_code=400, detail=f"{key}: value_json must be a list or null"
         )
+    if t == "list" and isinstance(value, list):
+        bad = [entry for entry in value if not isinstance(entry, str) or not entry]
+        if bad:
+            raise HTTPException(
+                status_code=400,
+                detail=f"{key}: every entry must be a non-empty string",
+            )
+
+
+async def _refuse_unknown_models(
+    key: str,
+    value: Any,
+    scope_kind: str,
+    scope_id: str | None,
+    dependencies: "UserAdministrationDependencies",
+) -> None:
+    """A ``model_selection`` list may only ADD catalog model ids
+    (restricted_models.md WP6). An id the stored row already holds may stay
+    even after its model was deleted, so an admin can still save any other
+    edit; the grants page shows it as "no longer in the catalog"."""
+    if key != "model_selection" or not isinstance(value, list) or not value:
+        return
+    stored = await dependencies.store.list_grants(
+        scope_kind=scope_kind, scope_id=scope_id
+    )
+    held = next((g.get("value_json") for g in stored if g.get("key") == key), None)
+    held_ids = set(held) if isinstance(held, list) else set()
+    catalog_ids = {row["model_id"] for row in await dependencies.store.list_models()}
+    unknown = [m for m in value if m not in catalog_ids and m not in held_ids]
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{key}: not in the model catalog: {', '.join(unknown)}",
+        )
 
 
 async def list_grants(
@@ -221,6 +255,13 @@ async def set_grant(
     if key not in capability_grants.CATALOG or scope_kind not in GRANT_SCOPE_KINDS:
         raise HTTPException(status_code=400, detail="unknown key or scope_kind")
     validate_grant_value(key, value_json)
+    await _refuse_unknown_models(
+        key,
+        value_json,
+        scope_kind,
+        None if scope_kind == "global" else scope_id,
+        dependencies,
+    )
     if key == "permission_mode":
         # Grant rows must stay readable by an orchestrator from before the
         # read_only rename until rollback below it is ruled out; the contract

@@ -41,6 +41,9 @@ import orchestrator.main  # noqa: E402
 from orchestrator.security.access import redact_config_override  # noqa: E402
 from shared.runtime.core.model_registry import ModelMeta  # noqa: E402
 
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
+
 
 ENDPOINT_ID = "11111111-1111-1111-1111-111111111111"
 BASE_URL = "https://ai.h4ll.app/v1"

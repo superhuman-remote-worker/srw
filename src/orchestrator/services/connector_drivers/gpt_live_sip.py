@@ -133,10 +133,37 @@ class GptLiveSipDriver(DatasourceDriver):
             if not isinstance(model, str) or not model.strip():
                 raise HTTPException(400, "A phone line needs a live voice model")
             config["model"] = model.strip()
+            await self._refuse_a_model_the_user_may_not_use(
+                config["model"], existing=existing, ctx=ctx
+            )
             config.update(await self._engine_host(config["model"], ctx))
         return NormalizedConnector(
             connection_url=None, config=config, credentials=credentials
         )
+
+    async def _refuse_a_model_the_user_may_not_use(
+        self,
+        model: str,
+        *,
+        existing: Mapping[str, Any] | None,
+        ctx: ValidationContext,
+    ) -> None:
+        """A newly chosen live voice model must be one the acting user may use
+        (restricted models, decision 4). An unchanged model rides along, as an
+        unchanged Preferences pick does: an admin's later restriction must not
+        block an unrelated edit of the line."""
+        from shared.runtime.core.model_access import model_allowed
+
+        resolve = getattr(ctx, "model_grants", None)
+        if resolve is None:
+            return
+        stored = ((existing or {}).get("config") or {}).get("model")
+        if stored == model:
+            return
+        if not model_allowed(model, await resolve()):
+            raise HTTPException(
+                400, f"The live voice model {model!r} is not available to you"
+            )
 
     async def _engine_host(self, model: str, ctx: ValidationContext) -> dict[str, Any]:
         """The pod's egress: the host and port of the model's endpoint."""

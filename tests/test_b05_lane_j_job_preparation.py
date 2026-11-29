@@ -117,7 +117,11 @@ from orchestrator.services import workspace_lifecycle as workspace_lifecycle_mod
 from orchestrator.services import workspace_suspension as workspace_suspension_module
 from orchestrator.services import workspace_tier_policy as workspace_tier_policy_module
 from shared.runtime.core import model_registry as model_registry_module
+from orchestrator.services import model_grants as model_grants_module
 import functools
+
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
 
 
 # =============================================================================
@@ -248,6 +252,9 @@ def _dispatch_credential_deps() -> (
         ),
         dispatch_llm_provider_fallback=dispatch_credentials_module.dispatch_llm_provider_fallback,
         nested_model_slots=dispatch_credentials_module.nested_model_slots,
+        resolve_model_grants=preparation_composition._model_grants_resolver(
+            main.app.state.resources
+        ),
     )
 
 
@@ -4212,6 +4219,9 @@ _DELIVERY = "delivery"
 _ADMIN = "admin"
 _CATALOGUE = "catalogue"
 _CONSTANT = "constant"
+#: The restricted-models grant lookup: a closure over the current store that
+#: calls ``services.model_grants.resolve_model_grants`` at call time.
+_MODEL_GRANTS = "model_grants"
 
 _PREP = preparation_composition
 
@@ -4432,6 +4442,13 @@ LATE_BINDING_TABLE = [
         "nested_model_slots",
         _OWNER,
         (dispatch_credentials_module, "nested_model_slots"),
+        None,
+    ),
+    (
+        _dispatch_credential_deps,
+        "resolve_model_grants",
+        _MODEL_GRANTS,
+        (model_grants_module, "resolve_model_grants"),
         None,
     ),
     (_start_bundle_deps, "store", _RESOURCE, "postgres_db", None),
@@ -4770,6 +4787,19 @@ class TestLateBoundResolution:
         self, factory, field, mode, owner, bound_dependencies, side, monkeypatch
     ):
         resources = main.app.state.resources
+        if mode == _MODEL_GRANTS:
+            module, attribute = owner
+            recorder = _Recorder(is_async=True)
+            monkeypatch.setattr(module, attribute, recorder.make())
+            value = getattr(_build(factory, side), field)
+            assert await _call(value, "user", ["project"]) is recorder.result
+            assert recorder.calls == [
+                (
+                    (resources.postgres_db,),
+                    {"user_id": "user", "project_ids": ["project"]},
+                )
+            ]
+            return
         if mode == _CONSTANT:
             module, attribute = owner
             assert getattr(_build(factory, side), field) is getattr(module, attribute)

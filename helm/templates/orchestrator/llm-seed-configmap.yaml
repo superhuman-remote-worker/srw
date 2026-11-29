@@ -58,6 +58,9 @@ data:
             {{- with .servedModelId }}
             servedModelId: {{ . | quote }}
             {{- end }}
+            {{- with .access }}
+            access: {{ . | quote }}
+            {{- end }}
             {{- with .capabilities }}
             capabilities:
               {{- range . }}
@@ -120,6 +123,9 @@ data:
         displayName: {{ default .id .displayName | quote }}
         {{- with .servedModelId }}
         servedModelId: {{ . | quote }}
+        {{- end }}
+        {{- with .access }}
+        access: {{ . | quote }}
         {{- end }}
         {{- with .capabilities }}
         capabilities:

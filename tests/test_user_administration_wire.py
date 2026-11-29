@@ -257,14 +257,60 @@ def test_a_list_grant_rejects_a_scalar():
     assert resp.json()["detail"] == f"{key}: value_json must be a list or null"
 
 
+def _with_catalog(wire, *, model_ids=("a", "b"), held=None):
+    """The catalog and the stored row a model_selection write is checked
+    against (restricted_models.md WP6)."""
+    wire.store.list_models = AsyncMock(
+        return_value=[{"model_id": m} for m in model_ids]
+    )
+    wire.store.list_grants = AsyncMock(
+        return_value=[{"key": "model_selection", "value_json": held}]
+        if held is not None
+        else []
+    )
+    return wire
+
+
 @pytest.mark.parametrize("value", [None, [], ["a", "b"]])
 def test_a_list_grant_accepts_a_list_or_null(value):
     key, _ = _catalog_key("list")
-    wire = _wire()
+    wire = _with_catalog(_wire())
     resp = wire.client.put(
         f"/api/admin/grants/user/{USER_ID}/{key}", json={"value_json": value}
     )
     assert resp.status_code == 200
+
+
+def test_a_model_selection_entry_must_be_a_catalog_model():
+    wire = _with_catalog(_wire())
+    resp = wire.client.put(
+        f"/api/admin/grants/user/{USER_ID}/model_selection",
+        json={"value_json": ["a", "typo-model"]},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == (
+        "model_selection: not in the model catalog: typo-model"
+    )
+    wire.store.set_grant.assert_not_awaited()
+
+
+def test_a_stale_entry_the_row_already_holds_may_stay():
+    """A deleted model must not block every other edit of the list."""
+    wire = _with_catalog(_wire(), held=["a", "deleted-model"])
+    resp = wire.client.put(
+        f"/api/admin/grants/user/{USER_ID}/model_selection",
+        json={"value_json": ["a", "b", "deleted-model"]},
+    )
+    assert resp.status_code == 200
+
+
+def test_a_list_entry_must_be_a_string():
+    wire = _with_catalog(_wire())
+    resp = wire.client.put(
+        f"/api/admin/grants/user/{USER_ID}/model_selection",
+        json={"value_json": ["a", 7]},
+    )
+    assert resp.status_code == 400
 
 
 def test_delete_grant_refuses_a_bad_scope_kind():

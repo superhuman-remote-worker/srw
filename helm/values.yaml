@@ -4488,6 +4488,25 @@ llm:
     #           reconcile: true             # this catalog row's fields
     #   defaults:
     #     chat: {model: "RedHatAI/gemma-4-31B-it-FP8-Dynamic", reconcile: true}
+    #
+    # -- Who may use a catalog model: any model entry (systemModels[] or
+    # systemEndpoints[].models[]) may say `access: restricted`, or
+    # `access: everyone` (the default). A restricted model is open only to the
+    # users and projects an admin lists for it in Admin → Models → Access;
+    # Helm never names them, so the list survives every upgrade. A new row
+    # takes the value when it is inserted; an existing row only when its entry
+    # has `reconcile: true` (then switching it back in the UI is reverted on
+    # the next upgrade, and an entry WITHOUT `access` leaves a UI restriction
+    # alone). Refused, logged and recorded under `refused` in the
+    # `helm.reconcile` row — never a failed upgrade: an invalid value,
+    # `restricted` on an embedding- or rerank-only row, and `restricted` on a
+    # row a system default names (a restricted model can't be a default).
+    #
+    #   systemModels:
+    #     - provider: anthropic
+    #       id: claude-opus-5-5
+    #       access: restricted
+    #       reconcile: true
 
     # -- Resource requests for the short-lived seed Job pod.
     resources:

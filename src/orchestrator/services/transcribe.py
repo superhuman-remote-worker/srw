@@ -19,14 +19,17 @@ import io
 import logging
 import uuid
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from shared.speech_transcript import extract_transcript as _extract_transcript
 from shared.tls_pinning import pin_failure_in, pinned_sdk_http_client
 
-from orchestrator.services.capability_credentials import resolve_capability_credentials
+from orchestrator.services.capability_credentials import (
+    UNCHECKED,
+    resolve_capability_credentials,
+)
 from orchestrator.services.usage_ledger import UsageEvent, UsageLedger
 
 logger = logging.getLogger(__name__)
@@ -60,6 +63,7 @@ async def transcribe_thread_audio(
     ledger: Optional[UsageLedger] = None,
     ref_id: Optional[str] = None,
     project_id: Optional[str] = None,
+    grants: Any = UNCHECKED,
 ) -> Optional[str]:
     """Transcribe recorded audio to text.
 
@@ -84,6 +88,7 @@ async def transcribe_thread_audio(
         user_id=user_id,
         resolved_keys=resolved_keys,
         postgres_db=postgres_db,
+        grants=grants,
     )
     if creds is None:
         logger.info("No STT (whisper) model configured for user %s", user_id)

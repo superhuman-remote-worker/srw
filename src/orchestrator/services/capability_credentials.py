@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from shared.runtime.core.model_access import model_allowed
 from shared.runtime.core.model_registry import (
     UnknownModelError,
     resolve_model as _resolve_model,
@@ -13,6 +14,10 @@ from shared.runtime.core.model_registry import (
 from shared.tls_pinning import TlsPin, pin_applies, read_stored_pin
 
 logger = logging.getLogger(__name__)
+
+#: ``grants=`` default: the caller resolved no grants, so the selection is not
+#: checked (an admin's request passes ``None``, which allows every model).
+UNCHECKED: Any = object()
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +83,8 @@ async def resolve_capability_credentials(
     resolved_keys: dict[str, str],
     postgres_db,
     setting_key: str | None = None,
+    grants: Any = UNCHECKED,
+    notices: list[dict[str, Any]] | None = None,
 ) -> CapabilityCredentials | None:
     """Resolve a capability selection to its parsed catalog row and transport.
 
@@ -90,13 +97,44 @@ async def resolve_capability_credentials(
     An endpoint row's pinned certificate comes back as ``tls_pin``. A stored
     pin that can't be read resolves to ``None`` (the model is unusable, like an
     unconfigured one), never to credentials without the pin.
+
+    ``grants`` (restricted_models.md, Layer 2): when the caller resolved the
+    principal's grants, a pick the principal may not use is skipped for the
+    system default, then the first row they may use (never for a pin-only
+    kind); with nothing allowed the capability is not configured (``None``).
+    Each skip is appended to ``notices`` when given.
     """
+    from orchestrator.services.model_grants import allowed_default
 
     user_key = setting_key or f"default_{capability}_model"
+    default_kind = user_key.removeprefix("default_").removesuffix("_model")
+    checked = grants is not UNCHECKED
     model_id = user_settings.get(user_key)
+    if model_id and checked and not model_allowed(str(model_id), grants):
+        logger.info(
+            "Capability %s: the user's pick %r is not available to them; using "
+            "the next allowed default",
+            capability,
+            model_id,
+        )
+        if notices is not None:
+            notices.append(
+                {
+                    "slot": default_kind,
+                    "skipped": str(model_id),
+                    "reason": "not_allowed",
+                    "used": None,
+                    "source": f"account.{user_key}",
+                }
+            )
+        model_id = None
     if not model_id:
-        default_kind = user_key.removeprefix("default_").removesuffix("_model")
-        model_id = await postgres_db.resolve_default_for_capability(default_kind)
+        if checked:
+            model_id = await allowed_default(
+                postgres_db, default_kind, grants, capability=capability
+            )
+        else:
+            model_id = await postgres_db.resolve_default_for_capability(default_kind)
     if not model_id:
         return None
 

@@ -78,6 +78,12 @@ def subscription_management_dependencies(
     )
 
 
+async def _account_model_grants(resources: ApplicationResources, user_id: str):
+    from orchestrator.services.model_grants import account_model_grants
+
+    return await account_model_grants(resources.postgres_db, user_id)
+
+
 def voice_dependencies(
     resources: ApplicationResources,
 ) -> voice_routes.VoiceDependencies:
@@ -89,6 +95,9 @@ def voice_dependencies(
             store=resources.postgres_db,
             logger=logger,
             ledger=resources.usage_ledger,
+            resolve_account_model_grants=lambda user_id: _account_model_grants(
+                resources, user_id
+            ),
         ),
         require_approved_user=auth.require_approved_user,
         require_thread_owner=access.require_thread_owner,

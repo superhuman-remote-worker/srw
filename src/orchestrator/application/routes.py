@@ -143,6 +143,14 @@ from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
 from orchestrator.uploads import router as uploads_router
 
 
+async def _save_scope_model_grants(resources, user):
+    """Restricted models: the grants a Preferences save is checked against
+    (the user's save scope; ``None`` for an admin)."""
+    from orchestrator.services.model_grants import save_scope_model_grants
+
+    return await save_scope_model_grants(resources.postgres_db, user)
+
+
 def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> None:
     """Publish every router's per-request dependency factory on ``app.state``."""
     app.state.live_dependencies_factory = lambda: live_composition.live_dependencies(
@@ -376,6 +384,7 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
         db=resources.postgres_db,
         role_base=lambda role: expert_catalog.role_base_or_empty(role),
         environ=os.environ,
+        resolve_save_grants=lambda user: _save_scope_model_grants(resources, user),
     )
     app.state.cloud_user_root_dependencies_factory = lambda: (
         cloud_user_root_routes.CloudUserRootDependencies(

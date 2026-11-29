@@ -183,8 +183,14 @@ class VisionHelper:
         # string its catalog row names (VISION_SERVED_MODEL), when it names one.
         catalog_model = os.getenv("VISION_MODEL")
         served_model = served_model_from_env("VISION") if catalog_model else None
-        self.model = wire_model_id(
-            served_model or catalog_model or "gpt-4o", self.api_base
+        # No VISION_MODEL means the run has no vision model: the dispatcher sends
+        # none when nothing the job's user may use is configured (restricted
+        # models, Layer 2). Never a literal default model on whatever key the
+        # environment holds (agent_helper_models_fall_back_to_hardcoded_names).
+        self.model = (
+            wire_model_id(served_model or catalog_model, self.api_base)
+            if catalog_model
+            else ""
         )
         self.timeout = float(os.getenv("VISION_TIMEOUT", "120"))
         try:
@@ -212,6 +218,9 @@ class VisionHelper:
             self.api_key = ""
             logger.error("Vision is unavailable: %s", exc)
 
+        if not catalog_model and not self.pin_error:
+            self.pin_error = "no vision model is configured for this run"
+            self.api_key = ""
         if not self.api_key and not self.pin_error:
             logger.warning(
                 "No VISION_API_KEY or OPENAI_API_KEY configured - vision tasks will fail"

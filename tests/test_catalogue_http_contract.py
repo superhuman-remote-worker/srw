@@ -84,6 +84,8 @@ def catalogue(monkeypatch, tmp_path):
     from shared.runtime.core import loader
 
     store = MagicMock()
+    # Restricted models: the admin list counts each row's access entries.
+    store.count_model_access = AsyncMock(return_value={})
     for name in (
         "list_system_api_keys",
         "upsert_system_api_key",

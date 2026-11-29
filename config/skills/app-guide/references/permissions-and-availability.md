@@ -117,12 +117,37 @@ or user grant set to off. The current grant catalog covers:
   in review until that pull request lands: approval is refused, and a job that
   would complete itself is routed to review instead. Merging the pull request is
   the normal way past this, not the grant;
-- `model_selection` — restrict the selectable model set;
+- `model_selection` — restrict the models a user may use, helper models
+  (auxiliary, vision, speech, read-aloud, search, fetch, image, live voice)
+  included; embedding and rerank models are always allowed. An empty list
+  allows none;
 - `autonomy_ceiling` — cap worker-job autonomy. A Job still starts at Review
   unless the user or the expert picks more; and
 - `permission_mode` — cap persistent-session permission mode.
 
 An unavailable choice may be greyed out with **Requires a capability grant**.
+Model pickers are the exception: a model you may not use is not listed at all.
+
+## Models only some people may use
+
+An administrator can restrict a catalog model to chosen users and projects
+(**Settings → Models**, the model's **Access**). A restricted model is listed
+and runs only for the people on its list, for jobs and sessions in a listed
+project (as its owner or editor), and for administrators. It works together
+with `model_selection`: a user needs both, and neither widens the other.
+Embedding and rerank models are never restricted.
+
+- **What you see.** Pickers list only the models you may use in the project you
+  chose. A value that was set before and is no longer yours to use shows as
+  "not available to you".
+- **Your defaults.** A default model, helper model or voice you may no longer
+  use is skipped for the next model you may use, and the job records a notice;
+  a job whose expert or settings name such a model as its main model is
+  refused when it starts, naming the model.
+- **Removing someone.** It takes effect when their job next starts or resumes,
+  their session next attaches, or their next voice request — never mid-run.
+- **System defaults.** A restricted model can't be a system default. Pick
+  another default before restricting a model that is one.
 Administrators manage scoped values under **Settings → Grants** (Administration
 group). Changing the UI does not replace server enforcement: session creation,
 attachment, provisioning, dispatch, and individual actions recheck the

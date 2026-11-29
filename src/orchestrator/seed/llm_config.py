@@ -269,22 +269,9 @@ _CAPABILITY_ENUM = (
 # mirrors ``orchestrator.schemas.provider_catalog.VALID_DEFAULT_MODEL_KINDS``
 # (pinned by a test) so the seed and Admin → Models → Defaults accept the same
 # kinds; the chart template carries the same list to fail a typo at render.
-DEFAULT_PIN_CAPABILITY_BY_KIND: dict[str, str] = {
-    "chat": "chat",
-    "auxiliary": "auxiliary",
-    "browser": "chat",
-    "citation": "chat",
-    "embedding": "embedding",
-    "vision": "vision",
-    "whisper": "whisper",
-    "tts": "tts",
-    "search": "search",
-    "fetch": "fetch",
-    "search_fallback": "search",
-    "rerank": "rerank",
-    "live_voice": "live_voice",
-    "image_generation": "image_generation",
-}
+# Moved to ``orchestrator.schemas.provider_catalog`` (the request path's
+# home); re-exported here, where the seed and its tests read it.
+from orchestrator.schemas.provider_catalog import DEFAULT_PIN_CAPABILITY_BY_KIND  # noqa: E402
 
 
 def _resolve_capabilities_from_entry(
@@ -377,6 +364,13 @@ class SeedReport:
     # the subset whose previous writer was an admin (override reverted).
     reconciled: list[tuple[str, str]] = field(default_factory=list)
     reverted: list[tuple[str, str]] = field(default_factory=list)
+    # Restricted models (restricted_models.md § Helm): a declared ``access``
+    # the seed would not apply — (anchor, model, why) — and a default pin it
+    # would not set on a restricted row — (kind, model, why). Logged, counted
+    # in the summary and saved in the ``helm.reconcile`` row; never a failed
+    # upgrade.
+    models_refused: list[tuple[str, str, str]] = field(default_factory=list)
+    defaults_refused: list[tuple[str, str, str]] = field(default_factory=list)
     manifest: dict[str, list[str]] = field(default_factory=empty_manifest)
     manifest_written: bool = False
 
@@ -385,7 +379,7 @@ class SeedReport:
             "seed summary — keys seeded=%d skipped=%d, endpoints seeded=%d "
             "skipped=%d, models seeded=%d skipped=%d, defaults seeded=%d "
             "skipped=%d auto-pinned=%d, reconciled=%d (admin overrides "
-            "reverted=%d), manifest written=%s",
+            "reverted=%d), refused access=%d defaults=%d, manifest written=%s",
             len(self.api_keys_seeded),
             len(self.api_keys_skipped),
             len(self.endpoints_seeded),
@@ -397,6 +391,8 @@ class SeedReport:
             len(self.defaults_auto_pinned),
             len(self.reconciled),
             len(self.reverted),
+            len(self.models_refused),
+            len(self.defaults_refused),
             self.manifest_written,
         )
 
@@ -804,6 +800,13 @@ def _declared_model_fields(
     }
     if served and served != model_id:
         fields["served_model_id"] = served
+    # Who may use the row (restricted_models.md decision 7, option B): only
+    # when declared, so entries without it keep the hash they had, and a
+    # reconcile without it leaves a UI restriction alone. Never who: the list
+    # is the UI's (Helm never writes model_access rows).
+    access = entry.get("access")
+    if access is not None:
+        fields["access"] = access
     return fields
 
 
@@ -836,6 +839,9 @@ async def _apply_model_row(
         report.models_skipped.append((report_key, model_id))
         return
     declared_hash = value_hash(fields)
+    fields, written_hash = await _applicable_access(
+        db, report, fields, declared_hash, model_id=model_id, report_key=report_key
+    )
     if reconcile:
         report.manifest["models"].append(identity)
     inserted = await db.create_model(
@@ -845,7 +851,7 @@ async def _apply_model_row(
         seeded_from=SEEDED_FROM_TAG,
         on_conflict_do_nothing=True,
         source=SOURCE_HELM,
-        helm_value_hash=declared_hash,
+        helm_value_hash=written_hash,
         **fields,
     )
     if inserted is not None:
@@ -881,6 +887,22 @@ async def _apply_model_row(
         report.models_skipped.append((report_key, model_id))
         return
     if not reconcile:
+        if (
+            "access" in fields
+            and holder is not None
+            and (holder.get("access") or "everyone") != fields["access"]
+        ):
+            # An insert-only entry never rewrites a row, so its access is
+            # ignored like its other fields; say so, once per run.
+            logger.warning(
+                "catalog row %s under %s: values declare access=%s but the "
+                "entry is insert-only (no reconcile: true), so the row keeps "
+                "access=%s",
+                model_id,
+                anchor_desc,
+                fields["access"],
+                holder.get("access") or "everyone",
+            )
         report.models_skipped.append((report_key, model_id))
         return
     rows = await db.list_models(provider_kind=provider_kind, provider_ref=provider_ref)
@@ -892,7 +914,8 @@ async def _apply_model_row(
         return
     if (
         current.get("source") == SOURCE_HELM
-        and current.get("helm_value_hash") == declared_hash
+        and current.get("helm_value_hash") == written_hash
+        and written_hash == declared_hash
     ):
         report.models_skipped.append((report_key, model_id))
         logger.info("catalog row %s matches the declared value — skipped", model_id)
@@ -900,12 +923,70 @@ async def _apply_model_row(
     await db.update_model(
         str(current["id"]),
         source=SOURCE_HELM,
-        helm_value_hash=declared_hash,
+        helm_value_hash=written_hash,
         # Absent from `fields` when undeclared; clear a previous value then.
         **{"served_model_id": None, **fields},
     )
     _record_reconcile(report, "models", identity, current.get("source"))
     logger.info("reconciled catalog row %s under %s", model_id, anchor_desc)
+
+
+async def _applicable_access(
+    db: PostgresDB,
+    report: SeedReport,
+    fields: dict[str, Any],
+    declared_hash: str,
+    *,
+    model_id: str,
+    report_key: str,
+) -> tuple[dict[str, Any], str]:
+    """The fields to write and the hash to stamp, after the ``access`` rules
+    (restricted_models.md § Helm):
+
+    * a value other than ``everyone`` / ``restricted`` is refused (logged,
+      reported) and the rest of the row still applies — it must never reach
+      the DB CHECK, which would fail the post-upgrade hook and the upgrade;
+    * ``restricted`` on an embedding- or rerank-only row is refused (every
+      user may use those, decision 4);
+    * ``restricted`` on a row a system default names is refused (decision 6).
+
+    A refused ``access`` is written without it, under a hash taken WITHOUT it,
+    so the stored hash never claims the refused value was applied: the next
+    upgrade sees the declared hash differ, retries, and reports it again.
+    """
+    access = fields.get("access")
+    if access is None:
+        return fields, declared_hash
+    reason: str | None = None
+    if access not in PostgresDB.MODEL_ACCESS_VALUES:
+        reason = f"invalid access {access!r} (everyone or restricted)"
+    elif access == "restricted":
+        from shared.runtime.core.model_access import EXEMPT_CAPABILITIES
+
+        caps = set(fields.get("capabilities") or [])
+        if caps and caps <= set(EXEMPT_CAPABILITIES):
+            reason = "an embedding or rerank model can't be restricted"
+        else:
+            pins = await db.list_default_pin_kinds_for_model(model_id)
+            if pins:
+                reason = (
+                    "it is the system default for "
+                    + ", ".join(pins)
+                    + "; a restricted model can't be a system default"
+                )
+    if reason is None:
+        return fields, declared_hash
+    logger.error(
+        "catalog row %s under %s: access=%r refused — %s; the row is applied "
+        "without it",
+        model_id,
+        report_key,
+        access,
+        reason,
+    )
+    report.models_refused.append((report_key, model_id, reason))
+    applied = {k: v for k, v in fields.items() if k != "access"}
+    return applied, value_hash(applied)
 
 
 def _default_model_from_entry(value: Any) -> str | None:
@@ -954,6 +1035,21 @@ async def _seed_defaults(
         reconcile = isinstance(declared, dict) and _wants_reconcile(declared)
         if reconcile:
             report.manifest["defaults"].append(kind)
+        # Checked before every skip below: a restricted model is never a
+        # system default (decision 6), and a pin that matched last run must
+        # not stay because nothing re-checked it.
+        holder = await db.find_model_by_model_id(model)
+        if holder is not None and holder.get("access") == "restricted":
+            report.defaults_refused.append(
+                (kind, model, "the model is restricted to selected users and projects")
+            )
+            logger.error(
+                "defaults[%s]: %r is restricted to selected users and projects, "
+                "so it can't be a system default — skipped",
+                kind,
+                model,
+            )
+            continue
         declared_hash = value_hash(model)
         existing = await db.get_default_llm_model(kind)
         previous_source: str | None = None
@@ -1025,13 +1121,25 @@ async def _write_manifest(db: PostgresDB, report: SeedReport) -> None:
         section: sorted(set(ids)) for section, ids in report.manifest.items()
     }
     manifest["applied_at"] = datetime.now(timezone.utc).isoformat()
+    # What this run would not apply (restricted models): kept for an admin to
+    # read after the Job and its logs are gone; never part of the hash.
+    manifest["refused"] = {
+        "models": [
+            {"anchor": anchor, "model": model, "reason": why}
+            for anchor, model, why in report.models_refused
+        ],
+        "defaults": [
+            {"kind": kind, "model": model, "reason": why}
+            for kind, model, why in report.defaults_refused
+        ],
+    }
     await db.upsert_system_setting(
         RECONCILE_MANIFEST_KEY,
         manifest,
         updated_by=SEEDED_FROM_TAG,
         source=SOURCE_HELM,
         helm_value_hash=value_hash(
-            {k: v for k, v in manifest.items() if k != "applied_at"}
+            {k: v for k, v in manifest.items() if k not in ("applied_at", "refused")}
         ),
     )
     report.manifest_written = True

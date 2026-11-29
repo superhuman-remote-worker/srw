@@ -27,6 +27,10 @@ SNAPSHOT_FORMAT = "srw/resolved-config-v1"
 # Loader-owned key of a job's frozen ``agent`` block: where its model came
 # from (see :func:`job_model_source`). No authored layer can write it.
 MODEL_SOURCE_KEY = "_model_source"
+# Next to it, what the default order skipped at admission: an account or
+# system default the job's user may not use (restricted_models.md § Build
+# decisions: job notices). The Job detail panel shows them.
+MODEL_NOTICES_KEY = "_model_notices"
 
 
 class ExecutionGrantDenied(HTTPException):
@@ -322,11 +326,29 @@ async def prepare_srw_snapshot(
     config_name = validated_config_name(config_name) or (
         "session_base" if role == "session" else "worker_base"
     )
-    deps = SimpleNamespace(store=db)
+    from orchestrator.services.model_grants import resolve_model_grants
+
+    async def _model_grants(user_id, scope_ids):
+        return await resolve_model_grants(db, user_id=user_id, project_ids=scope_ids)
+
+    # The default order skips a default the owner may not use (restricted
+    # models, Layer 2), resolved whatever the user_experts switch says (D9).
+    deps = SimpleNamespace(store=db, resolve_model_grants=_model_grants)
+    admission_notices: list[dict[str, Any]] = []
     defaults = await (
-        session_config.resolve_session_account_defaults(owner_id, dependencies=deps)
+        session_config.resolve_session_account_defaults(
+            owner_id,
+            dependencies=deps,
+            notices=admission_notices,
+            project_ids=list(project_ids),
+        )
         if role == "session"
-        else session_config.resolve_default_models(owner_id, dependencies=deps)
+        else session_config.resolve_default_models(
+            owner_id,
+            dependencies=deps,
+            notices=admission_notices,
+            project_ids=list(project_ids),
+        )
     )
     project_override = None
     if (
@@ -417,6 +439,8 @@ async def prepare_srw_snapshot(
         )
         if model_source:
             blob["agent"][MODEL_SOURCE_KEY] = model_source
+        if admission_notices:
+            blob["agent"][MODEL_NOTICES_KEY] = admission_notices
     if await user_experts_enabled(dependencies=deps):
         grants = await resolve_runner_grants(
             runner_user_id=owner_id,

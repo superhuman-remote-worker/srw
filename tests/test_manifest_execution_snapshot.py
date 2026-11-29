@@ -45,6 +45,9 @@ from tests._shipped_expert_catalog import (
     shipped_catalog,
 )
 
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
+
 
 USER = "11111111-1111-4111-8111-111111111111"
 WORK = "22222222-2222-4222-8222-222222222222"

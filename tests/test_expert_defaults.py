@@ -17,6 +17,9 @@ import orchestrator.main as orchestrator_main
 from shared.runtime.core.tool_policy import enumerate_only_members
 from orchestrator.application import catalogue as catalogue_composition
 
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
+
 
 @pytest.mark.asyncio
 async def test_session_defaults_use_persistent_base():

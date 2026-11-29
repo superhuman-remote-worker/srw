@@ -206,8 +206,14 @@ class AudioHelper:
         # string its catalog row names (WHISPER_SERVED_MODEL), when it names one.
         catalog_model = os.getenv("WHISPER_MODEL")
         served_model = served_model_from_env("WHISPER") if catalog_model else None
-        self.model = wire_model_id(
-            served_model or catalog_model or "whisper-1", self.api_base
+        # No WHISPER_MODEL means the run has no speech-to-text model: the dispatcher sends
+        # none when nothing the job's user may use is configured (restricted
+        # models, Layer 2). Never a literal default model on whatever key the
+        # environment holds (agent_helper_models_fall_back_to_hardcoded_names).
+        self.model = (
+            wire_model_id(served_model or catalog_model, self.api_base)
+            if catalog_model
+            else ""
         )
         self.timeout = float(os.getenv("WHISPER_TIMEOUT", "300"))
         self.default_language = os.getenv("WHISPER_LANGUAGE")
@@ -231,6 +237,9 @@ class AudioHelper:
             self.pin_error = str(exc)
             logger.error("Transcription is unavailable: %s", exc)
 
+        if not catalog_model and not self.pin_error:
+            self.pin_error = "no speech-to-text model is configured for this run"
+            self.api_key = ""
         if not self.api_key and not self.pin_error:
             logger.warning(
                 "No WHISPER_API_KEY or OPENAI_API_KEY configured - transcription will fail"

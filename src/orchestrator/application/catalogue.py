@@ -110,6 +110,29 @@ def model_catalog_dependencies(
         ),
         require_admin=functools.partial(access_composition.require_admin, resources),
         require_approved_user=approved_user,
+        resolve_picker_grants=functools.partial(_picker_grants, resources),
+    )
+
+
+async def _picker_grants(
+    resources: ApplicationResources, request: Request, project_ids: list[str]
+) -> Any:
+    """``GET /api/models``' scope: authorize every project at ``viewer``
+    (404/403, an MCP token's project enforced), then resolve the caller's
+    grants counting only the projects they own or edit."""
+    from orchestrator.security.access import require_project_member
+    from orchestrator.services.model_grants import picker_model_grants
+
+    store = resources.postgres_db
+    user = await auth.require_approved_user(request, store)
+    for project_id in project_ids:
+        await require_project_member(request, store, project_id)
+
+    async def role_in_project(project_id: str) -> str | None:
+        return await store.get_user_role_in_project(project_id, str(user["id"]))
+
+    return await picker_model_grants(
+        store, user, project_ids, role_in_project=role_in_project
     )
 
 

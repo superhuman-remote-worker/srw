@@ -62,6 +62,22 @@ class VoiceDependencies:
     logger: VoiceLogger
     #: The metering ledger; ``None`` before ``lifespan`` has built it.
     ledger: Any = None
+    #: ``(user_id) -> grants | None`` for restricted models (the user's save
+    #: scope; ``None`` = admin). Bound by the application; without it the
+    #: voice routes check nothing.
+    resolve_account_model_grants: Any = None
+
+
+async def _voice_grants(user_id: str, dependencies: VoiceDependencies) -> Any:
+    """The caller's grants for picking a TTS, Whisper or rewrite model: a pick
+    they may not use falls back to the next allowed default, or the feature
+    reports itself unavailable (restricted_models.md, Layer 2)."""
+    from orchestrator.services.capability_credentials import UNCHECKED
+
+    resolve = getattr(dependencies, "resolve_account_model_grants", None)
+    if resolve is None:
+        return UNCHECKED
+    return await resolve(user_id)
 
 
 def tts_synthesis_http_error(exc: Exception) -> HTTPException:
@@ -108,6 +124,7 @@ async def preview_tts_voice(
             postgres_db=dependencies.store,
             text=text or None,
             ledger=dependencies.ledger,
+            grants=await _voice_grants(user_id, dependencies),
         )
     except tts_service.TtsSynthesisError as exc:
         raise tts_synthesis_http_error(exc) from exc
@@ -243,6 +260,7 @@ async def synthesize_thread_message_tts(
             postgres_db=dependencies.store,
             ledger=dependencies.ledger,
             ref_id=thread_id,
+            grants=await _voice_grants(user_id, dependencies),
         )
     except tts_service.TtsSynthesisError as exc:
         raise tts_synthesis_http_error(exc) from exc
@@ -282,6 +300,7 @@ async def plan_thread_message_tts(
             ledger=dependencies.ledger,
             ref_id=thread_id,
             reformulate=reformulate,
+            grants=await _voice_grants(user_id, dependencies),
         )
     except Exception as exc:
         dependencies.logger.exception(
@@ -313,6 +332,7 @@ async def stream_thread_message_tts_plan(
         ``event: error`` → ``{"message"}`` on an unexpected stream failure
     """
     content = _require_content(body)
+    grants = await _voice_grants(user_id, dependencies)
 
     async def event_stream():
         # Kickstart comment: fires the reader immediately and defeats proxy idle
@@ -325,6 +345,7 @@ async def stream_thread_message_tts_plan(
                 postgres_db=dependencies.store,
                 ledger=dependencies.ledger,
                 ref_id=thread_id,
+                grants=grants,
             ):
                 etype = ev.get("type")
                 if etype == "unavailable":
@@ -404,6 +425,7 @@ async def transcribe_audio(
             postgres_db=dependencies.store,
             ledger=dependencies.ledger,
             ref_id=thread_id,
+            grants=await _voice_grants(user_id, dependencies),
         )
     except transcribe_service.TranscriptionError as exc:
         # A pinned certificate that no longer matches says so (an admin must
@@ -429,12 +451,26 @@ async def voice_capabilities(
     endpoint still reports available and surfaces a real error (``502``) on use,
     which is the honest signal we want.
     """
+    from orchestrator.services.capability_credentials import UNCHECKED
+    from orchestrator.services.model_grants import allowed_default
+    from shared.runtime.core.model_access import model_allowed
+
     settings = await dependencies.store.get_user_settings(user_id) or {}
+    grants = await _voice_grants(user_id, dependencies)
 
     async def _has(capability: str, setting_key: str) -> bool:
-        if settings.get(setting_key):
+        if grants is UNCHECKED:
+            if settings.get(setting_key):
+                return True
+            return bool(
+                await dependencies.store.resolve_default_for_capability(capability)
+            )
+        # The same order the routes use: the user's pick if they may use it,
+        # else the next allowed default (restricted_models.md, Layer 2).
+        pick = settings.get(setting_key)
+        if pick and model_allowed(str(pick), grants):
             return True
-        return bool(await dependencies.store.resolve_default_for_capability(capability))
+        return bool(await allowed_default(dependencies.store, capability, grants))
 
     return {
         "tts": await _has("tts", "default_tts_model"),

@@ -6,9 +6,13 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 
-from orchestrator.schemas.model_catalog import CatalogModelCreate, CatalogModelUpdate
+from orchestrator.schemas.model_catalog import (
+    CatalogModelCreate,
+    CatalogModelUpdate,
+    ModelAccessSet,
+)
 from orchestrator.services.model_catalog import ModelCatalogService
 
 router = APIRouter()
@@ -19,6 +23,11 @@ class ModelCatalogDependencies:
     service: ModelCatalogService
     require_admin: Callable[[Request], Awaitable[dict[str, Any]]]
     require_approved_user: Callable[[Request], Awaitable[dict[str, Any]]]
+    #: ``(request, project_ids) -> grants | None`` for ``GET /api/models``:
+    #: authorizes each project (404/403) and resolves the caller's grants for
+    #: the scope (restricted_models.md § What users see). Without it the list
+    #: is unfiltered.
+    resolve_picker_grants: Callable[..., Awaitable[Any]] | None = None
 
 
 def get_model_catalog_dependencies(request: Request) -> ModelCatalogDependencies:
@@ -102,6 +111,35 @@ async def admin_delete_catalog_model(
     return await dependencies.service.delete_catalog_model(catalog_id=catalog_id)
 
 
+@router.get("/api/admin/providers/models/{catalog_id}/access")
+async def admin_get_model_access(
+    request: Request,
+    catalog_id: str,
+    *,
+    dependencies: ModelCatalogDependencies = Depends(get_model_catalog_dependencies),
+) -> dict[str, Any]:
+    """Who may use one catalog row: ``everyone``, or ``restricted`` to the
+    listed users and projects (restricted_models.md). Admins always may."""
+    await dependencies.require_admin(request)
+    return await dependencies.service.get_model_access(catalog_id)
+
+
+@router.put("/api/admin/providers/models/{catalog_id}/access")
+async def admin_set_model_access(
+    request: Request,
+    catalog_id: str,
+    body: ModelAccessSet,
+    *,
+    dependencies: ModelCatalogDependencies = Depends(get_model_catalog_dependencies),
+) -> dict[str, Any]:
+    """Write the flag and the whole list in one transaction. 409 while a
+    system default pins the model; 400 for an embedding or rerank row, or an
+    unknown user or project. A flag change counts as an admin edit of a
+    Helm-managed row; a list-only change does not."""
+    admin = await dependencies.require_admin(request)
+    return await dependencies.service.set_model_access(catalog_id, body, admin=admin)
+
+
 @router.post("/api/admin/providers/models/{catalog_id}/test")
 async def admin_test_catalog_model(
     request: Request,
@@ -162,7 +200,8 @@ async def admin_detect_family(
 @router.get("/api/models")
 async def list_available_models(
     request: Request,
-    project_id: str | None = None,
+    response: Response,
+    project_id: list[str] = Query(default_factory=list),
     *,
     dependencies: ModelCatalogDependencies = Depends(get_model_catalog_dependencies),
 ) -> dict[str, Any]:
@@ -182,12 +221,22 @@ async def list_available_models(
     removed in chunk 7 of the models_yaml_removal work — the job-create
     UX picks strategic and tactical models individually now.
 
+    Only the models the caller may use are listed (restricted models and
+    ``model_selection``; embedding and rerank always). ``filtered`` is true when
+    something was left out.
+
     Query params:
-        project_id: kept for backward compatibility — no longer affects the
-            response shape now that the catalog is the source of truth.
+        project_id: repeatable. The projects a run would happen in: each must
+            be one the caller can see (404/403), and only those the caller owns
+            or edits count. Without one, the caller's save scope.
     """
     await dependencies.require_approved_user(request)
-    return await dependencies.service.list_available_models(project_id=project_id)
+    # Per-user content: never cached by a shared cache.
+    response.headers["Cache-Control"] = "private, no-store"
+    if dependencies.resolve_picker_grants is None:
+        return await dependencies.service.list_available_models()
+    grants = await dependencies.resolve_picker_grants(request, list(project_id))
+    return await dependencies.service.list_available_models(grants=grants)
 
 
 @router.post("/api/models/reload")

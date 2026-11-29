@@ -18,6 +18,9 @@ from orchestrator.services import (
 )
 from orchestrator.services import session_tool_policy as session_tool_policy_module
 
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
+
 
 ROOT = Path(__file__).resolve().parents[1]
 

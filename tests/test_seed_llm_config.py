@@ -1775,3 +1775,139 @@ class TestReconcileNeverWritesThePin:
         assert not [k for k in kwargs if "tls" in k or "pin" in k]
         db.set_llm_endpoint_tls_pin.assert_not_called()
         db.clear_llm_endpoint_tls_pin.assert_not_called()
+
+
+class TestRestrictedModelAccess:
+    """Helm option B (restricted_models.md decision 7): an entry may declare
+    ``access``, never who. A refused value is logged, reported and recorded,
+    never raised: the seed is a post-upgrade hook and a raise fails the
+    upgrade."""
+
+    def _entry(self, **extra):
+        return {"provider": "openai", "id": "x", "capabilities": ["chat"], **extra}
+
+    def _declared(self, entry):
+        from orchestrator.seed.llm_config import _declared_model_fields
+        from shared.runtime.core.model_registry import family_of
+
+        return _declared_model_fields(
+            entry,
+            model_id="x",
+            capabilities=["chat", "auxiliary"],
+            family_of=family_of,
+            context="t",
+        )
+
+    def test_access_is_hashed_only_when_declared(self):
+        assert "access" not in self._declared(self._entry())
+        assert self._declared(self._entry(access="restricted"))["access"] == (
+            "restricted"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_new_row_takes_the_declared_access(self):
+        db = _fake_db(existing_api_keys=[{"provider": "openai"}])
+        db.list_default_pin_kinds_for_model = AsyncMock(return_value=[])
+        report = await seed(db, {"systemModels": [self._entry(access="restricted")]})
+        assert db.create_model.await_args.kwargs["access"] == "restricted"
+        assert report.models_refused == []
+
+    @pytest.mark.asyncio
+    async def test_a_reconcile_without_access_leaves_a_ui_restriction_alone(self):
+        row = {
+            "id": "catalog-x",
+            "provider_kind": "system",
+            "provider_ref": "openai",
+            "model_id": "x",
+            "capabilities": ["chat"],
+            "enabled": True,
+            "source": "ui",
+            "helm_value_hash": "stale",
+            "access": "restricted",
+        }
+        db = _fake_db(
+            existing_api_keys=[{"provider": "openai"}],
+            existing_catalog_keys={("openai", "x")},
+            catalog_rows=[row],
+        )
+        await seed(db, {"systemModels": [self._entry(reconcile=True)]})
+        assert "access" not in db.update_model.await_args.kwargs
+
+    @pytest.mark.asyncio
+    async def test_restricting_a_pinned_row_is_refused_and_retried(self):
+        from orchestrator.seed.llm_config import value_hash
+
+        db = _fake_db(existing_api_keys=[{"provider": "openai"}])
+        db.list_default_pin_kinds_for_model = AsyncMock(return_value=["chat"])
+        entry = self._entry(access="restricted", reconcile=True)
+        report = await seed(db, {"systemModels": [entry]})
+        kwargs = db.create_model.await_args.kwargs
+        assert "access" not in kwargs
+        assert report.models_refused == [
+            (
+                "openai",
+                "x",
+                "it is the system default for chat; a restricted model can't be "
+                "a system default",
+            )
+        ]
+        # The stored hash never claims the refused value was applied...
+        assert kwargs["helm_value_hash"] != value_hash(self._declared(entry))
+        # ...so the next upgrade re-applies the entry and reports it again.
+        db._rows[0]["source"] = "helm"
+        report = await seed(db, {"systemModels": [entry]})
+        db.update_model.assert_awaited_once()
+        assert "access" not in db.update_model.await_args.kwargs
+        assert len(report.models_refused) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_invalid_value_skips_access_and_never_raises(self, caplog):
+        db = _fake_db(existing_api_keys=[{"provider": "openai"}])
+        db.list_default_pin_kinds_for_model = AsyncMock(return_value=[])
+        with caplog.at_level("ERROR", logger="orchestrator.seed.llm_config"):
+            report = await seed(db, {"systemModels": [self._entry(access="nobody")]})
+        assert "access" not in db.create_model.await_args.kwargs
+        assert report.models_refused[0][2].startswith("invalid access")
+        assert "refused" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_embedding_only_rows_cant_be_restricted(self):
+        db = _fake_db(existing_api_keys=[{"provider": "openai"}])
+        db.list_default_pin_kinds_for_model = AsyncMock(return_value=[])
+        entry = {
+            "provider": "openai",
+            "id": "e",
+            "capabilities": ["embedding"],
+            "access": "restricted",
+        }
+        report = await seed(db, {"systemModels": [entry]})
+        assert "access" not in db.create_model.await_args.kwargs
+        assert len(report.models_refused) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_restricted_default_is_refused_even_when_unchanged(self):
+        from orchestrator.seed.llm_config import value_hash
+
+        row = {
+            "id": "catalog-x",
+            "provider_kind": "system",
+            "provider_ref": "openai",
+            "model_id": "x",
+            "capabilities": ["chat", "auxiliary"],
+            "enabled": True,
+            "access": "restricted",
+        }
+        db = _fake_db(
+            catalog_rows=[row],
+            existing_defaults={"chat": "x"},
+            existing_default_provenance={"chat": ("helm", value_hash("x"))},
+        )
+        report = await seed(
+            db,
+            {"defaults": {"chat": {"model": "x", "reconcile": True}}},
+            record_manifest=True,
+        )
+        assert report.defaults_refused[0][:2] == ("chat", "x")
+        db.set_default_llm_model.assert_not_awaited()
+        manifest = db._settings["helm.reconcile"]["value"]
+        assert manifest["refused"]["defaults"][0]["model"] == "x"

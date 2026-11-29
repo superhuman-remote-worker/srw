@@ -82,6 +82,8 @@ def _model(mid, kind, ref, model_id, source):
 
 def _provider_store(*, manifest=MANIFEST):
     store = MagicMock()
+    # Restricted models: the admin list counts each row's access entries.
+    store.count_model_access = AsyncMock(return_value={})
     store.get_system_setting = AsyncMock(
         side_effect=lambda key: (
             {"key": key, "value": manifest, "source": "helm"}
@@ -170,6 +172,16 @@ class TestCockpitWritesAreStampedUi:
     @pytest.mark.asyncio
     async def test_default_pin(self):
         store = _provider_store()
+        # A default must be an enabled, open catalog row with the kind's
+        # capability (restricted_models.md decision 6).
+        store.find_model_by_model_id = AsyncMock(
+            return_value={
+                "model_id": "gpt-5-mini",
+                "enabled": True,
+                "capabilities": ["chat", "auxiliary"],
+                "access": "everyone",
+            }
+        )
         await _provider_service(store).set_provider_default(
             "chat", AdminDefaultModelSet(model="gpt-5-mini"), admin={"id": "admin-1"}
         )
