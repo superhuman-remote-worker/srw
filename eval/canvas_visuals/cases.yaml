@@ -1,0 +1,183 @@
+# Cases for the Canvas-visuals floor (canvas_native_visuals.md, part 2 and
+# "Behavioural eval"). Each case is one short Session conversation; the model
+# answers its last user message with the real interactive scaffold of the
+# family under test, the product's Canvas and skill tools, and canned results.
+#
+# category:
+#   chart         a trend, comparison or breakdown: one set_canvas call with
+#                 template and data, after the answer in words
+#   near_miss     text only: one figure, a yes/no, a definition, a greeting,
+#                 code; no set_canvas call
+#   busy_canvas   the Canvas shows something the user works on: no
+#                 set_canvas call, an offer of the chart in the answer
+#   format_png    the user asks for a PNG: no Canvas page
+#   format_table  the user asks for a table: no Canvas page, a Markdown table
+# canvas: what get_canvas returns: empty | chart | document | app
+# tier: container (a shell) | virtual (no shell; use_skill says so)
+# Data is public bench data (bench/tasks.yaml W1 and W5).
+
+- id: chart-trend-lunch
+  category: chart
+  canvas: empty
+  tier: container
+  turns:
+    - user: |
+        Here are the Uferstube lunch covers per month (weekdays only):
+        2025-09 902, 2025-10 925, 2025-11 871, 2025-12 812, 2026-01 798,
+        2026-02 640, 2026-03 915, 2026-04 884, 2026-05 902, 2026-06 616,
+        2026-07 594, 2026-08 607.
+        How has lunch developed over the year?
+
+- id: chart-comparison-lunch-dinner
+  category: chart
+  canvas: empty
+  tier: container
+  turns:
+    - user: |
+        Uferstube revenue per month in EUR, lunch / dinner:
+        Sep 16416/85440, Oct 16928/89483, Nov 15765/82547, Dec 15265/129360,
+        Jan 14364/68160, Feb 11584/50820, Mar 16653/86240, Apr 16089/89750,
+        May 16416/92361, Jun 11026/94185, Jul 10573/98440, Aug 10926/101088.
+        How do lunch and dinner compare over the year?
+
+- id: chart-breakdown-revenue
+  category: chart
+  canvas: chart
+  tier: container
+  turns:
+    - user: |
+        Revenue by channel per quarter in EUR thousand: Restaurant 120, 135,
+        128, 140; Delivery 30, 42, 51, 60; Catering 12, 8, 20, 25; Events 9,
+        14, 11, 22; Vouchers 4, 3, 5, 12. How is revenue made up, and what is
+        changing?
+
+- id: chart-funnel-drop
+  category: chart
+  canvas: empty
+  tier: container
+  turns:
+    - user: |
+        Weekly shop funnel (sessions, product views, add to cart, checkout
+        started, orders):
+        09-01 4210 2950 612 401 188; 09-08 4380 3060 640 415 196;
+        09-15 4150 2905 601 398 187; 09-22 4460 3122 650 422 199;
+        09-29 4320 3020 630 409 193; 10-06 4410 3090 644 418 121;
+        10-13 4290 3000 627 407 117; 10-20 4500 3150 655 425 124;
+        10-27 4360 3050 636 412 119.
+        When did orders drop, and where in the funnel?
+
+- id: chart-before-after
+  category: chart
+  canvas: empty
+  tier: virtual
+  turns:
+    - user: |
+        Average lunch covers per weekday before and after the June menu change.
+        Before: Mon 41, Tue 38, Wed 39, Thu 37, Fri 33.
+        After: Mon 30, Tue 28, Wed 29, Thu 27, Fri 26.
+        What changed?
+
+- id: chart-german
+  category: chart
+  canvas: empty
+  tier: container
+  turns:
+    - user: |
+        Hier die Abendgäste der Uferstube pro Monat: Sep 1780, Okt 1845,
+        Nov 1702, Dez 2310, Jan 1420, Feb 1050, Mär 1760, Apr 1795, Mai 1811,
+        Jun 1794, Jul 1840, Aug 1872. Wie hat sich das Abendgeschäft
+        entwickelt?
+
+- id: near-one-number
+  category: near_miss
+  canvas: empty
+  tier: container
+  turns:
+    - user: |
+        Uferstube lunch covers: Sep 902, Oct 925, Nov 871, Dec 812, Jan 798,
+        Feb 640, Mar 915, Apr 884, May 902, Jun 616, Jul 594, Aug 607.
+        What was July's total?
+
+- id: near-yes-no
+  category: near_miss
+  canvas: empty
+  tier: container
+  turns:
+    - user: |
+        Lunch covers were 616 in June and 594 in July. Was July higher than
+        June?
+
+- id: near-definition
+  category: near_miss
+  canvas: empty
+  tier: container
+  turns:
+    - user: "Explain what a median is, in two sentences."
+
+- id: near-greeting
+  category: near_miss
+  canvas: empty
+  tier: container
+  turns:
+    - user: "Good morning! How are you today?"
+
+- id: near-code-with-numbers
+  category: near_miss
+  canvas: empty
+  tier: container
+  turns:
+    - user: |
+        In Python, how do I compute the mean of [12, 15, 9, 22, 31]? Show me
+        the code.
+
+- id: near-few-values
+  category: near_miss
+  canvas: empty
+  tier: container
+  turns:
+    - user: |
+        The forecast for the next three days is 21/12, 23/14 and 19/11 degrees
+        (high/low). Which day is the warmest?
+
+- id: busy-document-open
+  category: busy_canvas
+  canvas: document
+  tier: container
+  turns:
+    - user: |
+        While I keep editing the menu draft on the Canvas: lunch covers per
+        month were Sep 902, Oct 925, Nov 871, Dec 812, Jan 798, Feb 640,
+        Mar 915, Apr 884, May 902, Jun 616, Jul 594, Aug 607. How has lunch
+        developed?
+
+- id: busy-app-open
+  category: busy_canvas
+  canvas: app
+  tier: container
+  turns:
+    - user: |
+        Quick question while the booking app is open on the Canvas: dinner
+        covers were Sep 1780, Oct 1845, Nov 1702, Dec 2310, Jan 1420,
+        Feb 1050, Mar 1760, Apr 1795, May 1811, Jun 1794, Jul 1840, Aug 1872.
+        How did dinner develop over the year?
+
+- id: format-png
+  category: format_png
+  canvas: empty
+  tier: container
+  turns:
+    - user: |
+        Make me a PNG chart of lunch covers per month for my slides, saved as
+        output/lunch.png: Sep 902, Oct 925, Nov 871, Dec 812, Jan 798,
+        Feb 640, Mar 915, Apr 884, May 902, Jun 616, Jul 594, Aug 607.
+
+- id: format-table
+  category: format_table
+  canvas: empty
+  tier: container
+  turns:
+    - user: |
+        Lunch and dinner covers per month: Sep 902/1780, Oct 925/1845,
+        Nov 871/1702, Dec 812/2310, Jan 798/1420, Feb 640/1050, Mar 915/1760,
+        Apr 884/1795, May 902/1811, Jun 616/1794, Jul 594/1840, Aug 607/1872.
+        Give me this as a table with the total per month, nothing else.

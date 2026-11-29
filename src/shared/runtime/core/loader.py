@@ -2928,6 +2928,10 @@ class InteractiveConfig:
     )
     narration_mode: str = "auto"  # silent | verbose | auto
     idle_timeout_minutes: int = 30  # 0 = disabled
+    #: The Canvas-visuals floor: a chart on the Canvas when an answer has a
+    #: shape (canvas_native_visuals part 2). An operator switches it off per
+    #: expert with ``interactive.proactive_visuals: false``.
+    proactive_visuals: bool = True
 
 
 @dataclass
@@ -3832,6 +3836,7 @@ def load_agent_config(
             interactive_data.get("permission_mode", DEFAULT_PERMISSION_MODE)
         ),
         idle_timeout_minutes=interactive_data.get("idle_timeout_minutes", 30),
+        proactive_visuals=interactive_data.get("proactive_visuals", True) is not False,
     )
 
     # Parse headless config (Phase 6 — polite mode + per-thread attention-sleep)
@@ -4136,6 +4141,7 @@ def load_agent_config_from_dict(
             interactive_data.get("permission_mode", DEFAULT_PERMISSION_MODE)
         ),
         idle_timeout_minutes=interactive_data.get("idle_timeout_minutes", 30),
+        proactive_visuals=interactive_data.get("proactive_visuals", True) is not False,
     )
 
     # Parse headless config (Phase 6 — polite mode + per-thread attention-sleep)
@@ -6616,6 +6622,51 @@ def delegation_system_floor(
     )
 
 
+#: The Canvas-visuals floor (canvas_native_visuals part 2): when an answer has
+#: a shape, a chart on the Canvas is part of it, after the words. The skill and
+#: the tool say how; this says when, at trusted system altitude.
+CANVAS_VISUALS_FLOOR = """<canvas_visuals>
+When an answer rests on a trend over time, or on a comparison or breakdown with more values than a short table holds, its shape is easier to see than to read. Then a chart on the Canvas is part of the answer: write the answer first, with its conclusion and key number, then show the chart with one set_canvas call that fills the charts skill's page template with the data (template and data), then say in one short sentence that the chart is on the Canvas. Don't repeat its values.
+Answer in text only for one figure, a yes/no, a definition or a few values (a small table), and when the user asked for text only or for a file such as a PNG.
+If the Canvas shows something other than an earlier chart, such as a file the user is editing, an app or the browser, don't replace it: end your answer by offering the chart in one sentence.{get_canvas}
+</canvas_visuals>"""
+CANVAS_VISUALS_GET_CANVAS = " If you are not sure what it shows, call get_canvas."
+#: The delivered ``charts`` skill must carry the page template the floor names;
+#: a Session created before it froze a ``charts`` without one.
+CHART_PAGE_TEMPLATE_FILE = "templates/chart.html"
+
+
+def canvas_visuals_system_floor(
+    tool_names: "set[str] | frozenset[str] | list[str] | tuple[str, ...] | None",
+    resolved_skills: Any = None,
+    *,
+    enabled: bool = True,
+) -> str:
+    """When to put a chart on the Canvas, or "".
+
+    knowledge-base/knowledge/features/canvas_native_visuals.md part 2. A floor
+    for the reasons :func:`scheduled_work_system_floor` gives: one text for
+    every interactive family, recomputed per prompt build, beyond any
+    expert's reach. Gated on the tools it names (``set_canvas`` and
+    ``use_skill``; the ``get_canvas`` sentence only when that is bound too,
+    since Canvas tools are granted one by one), on the delivered ``charts``
+    skill carrying the page template (a Session's skills are frozen when it is
+    created, so an older Session keeps today's behaviour instead of being sent
+    to a template it lacks), and on the expert's
+    ``interactive.proactive_visuals`` switch.
+    """
+    names = set(tool_names or ())
+    if not enabled or not {"set_canvas", "use_skill"} <= names:
+        return ""
+    files = resolved_skills.get("files") if isinstance(resolved_skills, dict) else None
+    charts = files.get("charts") if isinstance(files, dict) else None
+    if not isinstance(charts, dict) or CHART_PAGE_TEMPLATE_FILE not in charts:
+        return ""
+    return CANVAS_VISUALS_FLOOR.format(
+        get_canvas=CANVAS_VISUALS_GET_CANVAS if "get_canvas" in names else ""
+    )
+
+
 # Prefix of the date line every system prompt carries. Kept distinct so
 # ``with_current_date`` can find a stale line and rewrite it where it stands,
 # without disturbing the rest of the prompt.
@@ -6819,6 +6870,18 @@ def get_phase_system_prompt(
         )
         if cloud_floor:
             rendered = f"{rendered}\n\n{cloud_floor}"
+
+        # When a chart on the Canvas is part of the answer. Empty without the
+        # Canvas tools, without the charts page template, or switched off.
+        visuals_floor = canvas_visuals_system_floor(
+            tool_names,
+            config.extra.get("_resolved_skills"),
+            enabled=getattr(
+                getattr(config, "interactive", None), "proactive_visuals", True
+            ),
+        )
+        if visuals_floor:
+            rendered = f"{rendered}\n\n{visuals_floor}"
 
         # Stamped before the product-guide floor so the floor stays the tail.
         # persistent_graph rewrites this line in place on later turns.

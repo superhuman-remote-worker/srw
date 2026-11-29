@@ -416,3 +416,6 @@ interactive:
   permission_mode: read_only   # read_only | auto_accept | autonomous
   narration_mode: auto          # silent | verbose | auto
   idle_timeout_minutes: 30      # Auto-pause session after idle period (0 = disabled)
+  # A chart on the Canvas when an answer has a shape (the Canvas-visuals
+  # prompt floor); false switches the floor off for this expert.
+  proactive_visuals: true

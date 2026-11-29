@@ -236,6 +236,7 @@ eval/memory/runs/
 eval/app_guide/runs/
 # Personal memory eval artifacts (the corpora and harness are tracked)
 eval/personal_memory/runs/
+eval/canvas_visuals/runs/
 
 # Superpowers brainstorm companion (local mockups)
 .superpowers/

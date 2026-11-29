@@ -43,6 +43,13 @@ _LOGICAL_STATE_FIELDS = (
 )
 
 
+_RENDERER_DESCRIPTION = (
+    "How the Cockpit shows a file. 'auto' picks by the file and shows .html "
+    "strictly ('html'): its scripts, styles and SVG are removed. Name "
+    "'html-interactive' for a chart, a diagram or any page with its own CSS or "
+    "script; it runs in a sandbox with no network, so everything must be "
+    "inline. A fill with data uses 'html-interactive' by itself."
+)
 _TEMPLATE_DESCRIPTION = (
     "workspace_file only, with data: a page template from a skill, under "
     "skills/ (for a chart: 'skills/charts/templates/chart.html'). set_canvas "
@@ -89,11 +96,7 @@ class _SetFileCanvasArguments(BaseModel):
         "auto", "markdown", "text", "html", "html-interactive", "image", "office"
     ] = Field(
         default="auto",
-        description=(
-            "Trusted installed renderer. 'auto' detects strict HTML, which strips "
-            "style blocks and scripts; explicitly choose 'html-interactive' for a "
-            "self-contained HTML artifact needing full CSS or inline JavaScript."
-        ),
+        description=_RENDERER_DESCRIPTION,
     )
     editable: bool = Field(
         default=False,
@@ -166,11 +169,7 @@ class _SetLiveCanvasArguments(BaseModel):
         "auto", "markdown", "text", "html", "html-interactive", "image", "office"
     ] = Field(
         default="auto",
-        description=(
-            "File renderer. 'html' is strict and inert; 'html-interactive' preserves "
-            "self-contained CSS and inline scripts in a no-network sandbox. Live "
-            "applications require 'auto'."
-        ),
+        description=_RENDERER_DESCRIPTION + " A live application requires 'auto'.",
     )
     editable: bool = Field(
         default=False,
@@ -265,11 +264,7 @@ class _SetBrowserCanvasArguments(BaseModel):
         "auto", "markdown", "text", "html", "html-interactive", "image", "office"
     ] = Field(
         default="auto",
-        description=(
-            "File renderer. 'html' is strict and inert; 'html-interactive' preserves "
-            "self-contained CSS and inline scripts in a no-network sandbox. Browser "
-            "presentation requires 'auto'."
-        ),
+        description=_RENDERER_DESCRIPTION + " The browser requires 'auto'.",
     )
     editable: bool = Field(
         default=False,
@@ -368,11 +363,8 @@ class _SetLiveBrowserCanvasArguments(BaseModel):
         "auto", "markdown", "text", "html", "html-interactive", "image", "office"
     ] = Field(
         default="auto",
-        description=(
-            "File renderer. 'html' is strict and inert; 'html-interactive' preserves "
-            "self-contained CSS and inline scripts in a no-network sandbox. Live "
-            "applications and browser require 'auto'."
-        ),
+        description=_RENDERER_DESCRIPTION
+        + " A live application and the browser require 'auto'.",
     )
     editable: bool = Field(
         default=False,
@@ -701,7 +693,13 @@ def create_canvas_tools(context: ToolContext) -> list[Any]:
 
     @tool(args_schema=_NoCanvasArguments)
     async def get_canvas() -> dict[str, Any] | None:
-        """Inspect the current shared Canvas presentation, if one exists."""
+        """See what the user's Canvas shows now: its source, renderer and
+        whether the user can edit it, or nothing when it is empty.
+
+        Call it before you replace a presentation you did not put there in
+        this conversation, or when you are not sure what the user is looking
+        at (after a long break, or when they may have closed or changed it).
+        """
         thread_id, user_id = _require_persistent_identity(context)
         client = _client_for(context, user_id)
         try:
@@ -733,12 +731,25 @@ def create_canvas_tools(context: ToolContext) -> list[Any]:
         template: str | None = None,
         data: dict[str, Any] | None = None,
     ) -> dict[str, Any] | str:
-        """Present a file, attested app, or current browser when advertised.
+        """Show something on the user's Canvas, the pane beside the chat: a
+        workspace file, or where advertised a workspace app or the shared
+        browser.
 
-        ``browser_id='current'`` resolves at call time. Presenting it does not
-        take the control baton away from a user who already holds it. Strict
-        ``html`` strips style blocks and scripts; ``html-interactive`` runs a
-        self-contained document in an opaque, no-network sandbox.
+        Use it for something the user should look at or work on: a document,
+        an image, a page, a chart. A short answer belongs in the chat, not
+        here. It replaces whatever the Canvas shows; when you are not sure
+        what that is, call get_canvas first. After you change a presented
+        file, call set_canvas again with the same path, or the Canvas keeps
+        showing the old version.
+
+        A chart is one call: template, the charts skill's page
+        ('skills/charts/templates/chart.html'), and data, the chart's fields;
+        set_canvas writes the page under output/charts/ and shows it. To
+        change the chart, call again with the same path and new data, without
+        template.
+
+        ``browser_id='current'`` resolves at call time; presenting it does
+        not take the control baton from a user who already holds it.
         """
         thread_id, user_id = _require_persistent_identity(context)
         page_written = False
