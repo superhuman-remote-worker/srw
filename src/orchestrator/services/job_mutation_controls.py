@@ -55,6 +55,20 @@ def _harness_lacks_pause(capabilities: Mapping[str, Any]) -> bool:
 
 _TEARDOWN_TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
 
+# The row-delete guard of migration 0198 names these when a job's Kubernetes
+# workspace was not released for good (prevent_workspace_owner_delete_before_
+# cleanup). Delete asks the same question before it deletes anything.
+_KEPT_WORKSPACE_DELETE_CONSTRAINTS = frozenset(
+    {
+        "managed_repository_terminal_workspace_cleanup_required_before_owner_delete",
+        "managed_repository_legacy_workspace_cleanup_required_before_owner_delete",
+    }
+)
+_KEPT_WORKSPACE_DELETE_MESSAGE = (
+    "This job still keeps its workspace. Cancel the job first; it can be "
+    "deleted once its workspace is released, about a minute later."
+)
+
 
 def _container_workspace_context(job: Mapping[str, Any]) -> dict[str, Any]:
     context = job.get("context") or {}
@@ -403,6 +417,13 @@ class JobControlOperations:
                 raise HTTPException(
                     status_code=409, detail="Job has child jobs; delete them first"
                 )
+            if job.get("status") not in _TEARDOWN_TERMINAL_STATUSES:
+                # A job that is not finished (one waiting for review above
+                # all) keeps its workspace, and nothing below releases it for
+                # good. Refuse before the workspace step touches its Pod.
+                # A finished job's own teardown may still be settling, which
+                # the workspace step below waits for, so it is asked after.
+                await self._refuse_delete_of_kept_workspace(job_id)
 
             stateless = job.get("execution_lane") == "stateless"
             if stateless and not await store.prepare_stateless_job_for_delete(job_id):
@@ -485,6 +506,12 @@ class JobControlOperations:
                         status_code=503,
                         detail="Workspace authority retirement is incomplete",
                     ) from retry_exc
+
+            # Everything from here on cannot be undone, and the row delete at
+            # the end refuses a workspace that was not released for good.
+            # Ask its question now, while the snapshot, the log archives, the
+            # repository and the vector scope are all still there.
+            await self._refuse_delete_of_kept_workspace(job_id)
 
             if d.snapshot_service.is_available:
                 try:
@@ -601,11 +628,47 @@ class JobControlOperations:
                     status_code=503,
                     detail="Repository containment changed; retry deletion",
                 ) from exc
+            if exc.constraint_name in _KEPT_WORKSPACE_DELETE_CONSTRAINTS:
+                # The read above covers the plain case; this is the guard's
+                # own answer for the rest. A known state, never a 500.
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "job_workspace_kept",
+                        "message": _KEPT_WORKSPACE_DELETE_MESSAGE,
+                    },
+                ) from exc
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except HTTPException:
             raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    async def _refuse_delete_of_kept_workspace(self, job_id: str) -> None:
+        """Answer 409 or 503 when the row delete would refuse the workspace."""
+        ask = getattr(self.dependencies.store, "job_workspace_delete_blocker", None)
+        if ask is None:
+            return
+        blocker = await ask(job_id)
+        if blocker == "kept":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "job_workspace_kept",
+                    "message": _KEPT_WORKSPACE_DELETE_MESSAGE,
+                },
+            )
+        if blocker == "releasing":
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "code": "job_workspace_releasing",
+                    "message": (
+                        "The job's workspace is still being released. "
+                        "Try deleting the job again in a minute."
+                    ),
+                },
+            )
 
     async def _signal(
         self,

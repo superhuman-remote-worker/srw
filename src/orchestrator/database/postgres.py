@@ -5680,6 +5680,77 @@ class PostgresDB:
                 )
             )
 
+    async def job_workspace_delete_blocker(self, job_id: str) -> str | None:
+        """Ask the row-delete guard's workspace question before Delete deletes.
+
+        ``prevent_workspace_owner_delete_before_cleanup`` (migration 0198)
+        refuses to delete a job row whose Kubernetes workspace or IDE
+        projection has no settled ``terminal_reclaim`` cleanup for its
+        runtime. It fires at the row delete, after Delete has removed the
+        snapshot, the log archives, the repository and the vector scope. This
+        read asks the same question first, for the plain case only: a ``k8s``
+        projection with a runtime incarnation, no creation in flight, not
+        inherited from a parent job. What it does not cover is left to the
+        trigger, so it never refuses a Delete the trigger would let through.
+
+        Returns ``None`` when nothing here blocks, ``"releasing"`` when a
+        terminal reclaim is admitted and not settled yet, and ``"kept"`` when
+        none is admitted (a job waiting for review keeps its workspace).
+        """
+        try:
+            uuid_val = UUID(job_id)
+        except ValueError:
+            return None
+
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT "
+                "  EXISTS (SELECT 1 "
+                "    FROM managed_repository_workspace_cleanup_intents i "
+                "   WHERE i.owner_kind = 'job' AND i.owner_id = j.id "
+                "     AND i.scope = s.scope "
+                "     AND i.runtime_incarnation::TEXT "
+                "         = j.context -> s.state_key ->> '_runtime_incarnation' "
+                "     AND i.resource_policy = 'terminal_reclaim' "
+                "     AND i.target_disposition = 'deleted' "
+                "     AND i.result_kind = 'settled' "
+                "     AND i.cleanup_completed_at IS NOT NULL "
+                "     AND i.settled_at IS NOT NULL) AS settled, "
+                "  EXISTS (SELECT 1 "
+                "    FROM managed_repository_workspace_cleanup_intents i "
+                "   WHERE i.owner_kind = 'job' AND i.owner_id = j.id "
+                "     AND i.scope = s.scope "
+                "     AND i.runtime_incarnation::TEXT "
+                "         = j.context -> s.state_key ->> '_runtime_incarnation' "
+                "     AND i.resource_policy = 'terminal_reclaim' "
+                "     AND i.target_disposition = 'deleted' "
+                "     AND i.settled_at IS NULL) AS admitted "
+                "FROM jobs j "
+                "CROSS JOIN (VALUES "
+                "  ('workspace_container', 'workspace_container', "
+                "   'provisioner', 'k8s'), "
+                "  ('ide', 'ide_session', 'restore_type', 'k8s_container')"
+                ") AS s(scope, state_key, kind_key, kind_value) "
+                "WHERE j.id = $1 "
+                "  AND jsonb_typeof(j.context -> s.state_key) = 'object' "
+                "  AND j.context -> s.state_key ->> s.kind_key = s.kind_value "
+                "  AND j.context -> s.state_key ->> '_runtime_incarnation' "
+                "      ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' "
+                "  AND NOT (j.parent_job_id IS NOT NULL "
+                "           AND j.context ->> 'inherits_parent_workspace' = 'true') "
+                "  AND NOT EXISTS (SELECT 1 "
+                "    FROM managed_repository_workspace_creation_reservations r "
+                "   WHERE r.owner_kind = 'job' AND r.owner_id = j.id "
+                "     AND r.scope = s.scope AND r.settled_at IS NULL)",
+                uuid_val,
+            )
+        unsettled = [row for row in rows if not row["settled"]]
+        if not unsettled:
+            return None
+        if all(row["admitted"] for row in unsettled):
+            return "releasing"
+        return "kept"
+
     async def has_child_jobs(self, job_id: str) -> bool:
         """True if any job row (any status) has this job as its parent.
 

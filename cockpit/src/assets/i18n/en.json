@@ -5113,6 +5113,8 @@
       "workspace_start_failed": "The job's workspace could not start, and resuming again would fail the same way. Ask an administrator to check the workspace image and settings.",
       "workspace_retirement_refused": "The workspace that did not start could not be replaced yet. Try Resume again in a minute.",
       "workspace_retirement_unavailable": "This deployment cannot replace the job's workspace.",
+      "job_workspace_kept": "This job still keeps its workspace. Cancel the job first; it can be deleted once its workspace is released, about a minute later.",
+      "job_workspace_releasing": "The job's workspace is still being released. Try deleting the job again in a minute.",
       "staging_missing": "The staged content is no longer available in storage, so it cannot be applied. Re-stage the changes and review them again.",
       "invalid_epoch": "This review is out of date. Reload it and decide again.",
       "completion_parked": "This job's last report could not be processed and is waiting for an administrator. It can be resumed once an administrator unparks or resolves the report."

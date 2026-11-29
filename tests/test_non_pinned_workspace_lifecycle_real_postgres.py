@@ -4446,6 +4446,117 @@ async def test_0195_raw_delete_rejects_preserve_only_runtime_cleanup(db, result_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ("workspace_container", "ide"))
+async def test_delete_blocker_read_says_kept_where_the_guard_refuses(db, scope):
+    # A job that waits for review: its workspace is kept with a preserve
+    # cleanup only. Delete asks first, so nothing is deleted before the guard.
+    owner_id, runtime_uid, _reservation = await _create_settled_restore_generation(
+        db, owner_kind="job", scope=scope
+    )
+    async with db.acquire() as conn:
+        await conn.execute(
+            "UPDATE jobs SET status = 'pending_review' WHERE id = $1", UUID(owner_id)
+        )
+    if scope == "workspace_container":
+        preserve = await db.prepare_managed_repository_workspace_cleanup_intent(
+            owner_id,
+            owner_kind="job",
+            scope=scope,
+            runtime_incarnation=runtime_uid,
+            target_disposition="suspended",
+            reclaim_shared_resources=False,
+            admission_source="explicit",
+        )
+        assert preserve is not None
+    # The IDE keeps its runtime with no cleanup at all, which the guard
+    # refuses the same way.
+
+    assert await db.job_workspace_delete_blocker(owner_id) == "kept"
+    async with db.acquire() as conn:
+        with pytest.raises(asyncpg.CheckViolationError) as exc_info:
+            await conn.execute("DELETE FROM jobs WHERE id = $1", UUID(owner_id))
+    assert exc_info.value.constraint_name == (
+        "managed_repository_terminal_workspace_cleanup_required_before_owner_delete"
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_blocker_read_says_releasing_while_terminal_reclaim_is_open(db):
+    owner_id, _runtime_uid, _reservation = await _create_settled_restore_generation(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    async with db.acquire() as conn:
+        # The terminal transition admits the reclaim; nothing has settled it.
+        await conn.execute(
+            "UPDATE jobs SET status = 'failed' WHERE id = $1", UUID(owner_id)
+        )
+
+    assert await db.job_workspace_delete_blocker(owner_id) == "releasing"
+    async with db.acquire() as conn:
+        with pytest.raises(asyncpg.CheckViolationError) as exc_info:
+            await conn.execute("DELETE FROM jobs WHERE id = $1", UUID(owner_id))
+    assert exc_info.value.constraint_name == (
+        "managed_repository_terminal_workspace_cleanup_required_before_owner_delete"
+    )
+
+
+@pytest.mark.asyncio
+async def test_delete_blocker_read_is_clear_where_the_guard_accepts(db):
+    owner_id, runtime_uid, _reservation = await _create_settled_restore_generation(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    async with db.acquire() as conn:
+        await _execute_pre_0195(
+            conn,
+            "UPDATE jobs SET status = 'failed' WHERE id = $1",
+            UUID(owner_id),
+        )
+        await _execute_pre_0195(
+            conn,
+            "INSERT INTO managed_repository_workspace_cleanup_intents ("
+            "owner_kind, owner_id, scope, runtime_incarnation, intent_source, "
+            "target_disposition, resource_policy, reclaim_shared_resources, "
+            "lifecycle_fingerprint, pod_uid, capture_complete, "
+            "resources_captured_at, phase, cleanup_completed_at, settled_at, "
+            "result_kind, projection_transaction_id) VALUES ("
+            "'job', $1, 'workspace_container', $2, 'current', 'deleted', "
+            "'terminal_reclaim', TRUE, '{}'::jsonb, $2, TRUE, now(), "
+            "'settled', now(), now(), 'settled', 1)",
+            UUID(owner_id),
+            UUID(runtime_uid),
+        )
+        await conn.execute(
+            "INSERT INTO managed_repository_process_zero_receipts ("
+            "owner_kind, owner_id, scope, provisioner, runtime_incarnation, "
+            "observed_at) VALUES ("
+            "'job', $1, 'workspace_container', 'k8s', $2, now())",
+            UUID(owner_id),
+            runtime_uid,
+        )
+
+    assert await db.job_workspace_delete_blocker(owner_id) is None
+    async with db.acquire() as conn:
+        assert (
+            await conn.execute("DELETE FROM jobs WHERE id = $1", UUID(owner_id))
+            == "DELETE 1"
+        )
+
+
+@pytest.mark.asyncio
+async def test_delete_blocker_read_leaves_jobs_without_a_kubernetes_workspace(db):
+    job_id = uuid4()
+    async with db.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO jobs (id, description, status, context) VALUES "
+            "($1, 'virtual review', 'pending_review', $2::jsonb)",
+            job_id,
+            json.dumps({"workspace_container": {"provisioner": "docker"}}),
+        )
+    assert await db.job_workspace_delete_blocker(str(job_id)) is None
+    assert await db.job_workspace_delete_blocker("not-a-uuid") is None
+
+
+@pytest.mark.asyncio
 async def test_0195_raw_delete_accepts_exact_terminal_reclaim_settlement(db):
     owner_id, runtime_uid, _reservation = await _create_settled_restore_generation(
         db, owner_kind="job", scope="workspace_container"
