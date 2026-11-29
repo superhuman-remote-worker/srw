@@ -16,6 +16,7 @@ from typing import Any
 
 from shared.connectors.builtin import tool_categories
 from shared.permission_modes import PERMISSION_MODES, normalize_permission_mode
+from shared.runtime.core.model_access import model_allowed, refusal_reason
 
 _AUTONOMY_ORDER = ["dependent", "guided", "partial", "review", "full"]
 _PERMISSION_ORDER = list(PERMISSION_MODES)
@@ -217,7 +218,9 @@ CATALOG: dict[str, dict[str, Any]] = {
         "default": None,
         "restrict_only": True,
         "description": (
-            "Limit which models the user may pick. Empty means every enabled model."
+            "Limit which models the user may use, helper models included "
+            "(embedding and rerank are always allowed). No setting allows every "
+            "model; an empty list allows none."
         ),
     },
     # Default ceiling is full since 2026-11-11 (review before that). The
@@ -475,11 +478,16 @@ def evaluate(fragment: dict, grants: dict, *, is_admin: bool = False) -> list[st
                 "catalog_authoring grant"
             )
 
-    allowed = grants.get("model_selection")  # None = all
-    if allowed is not None:
-        for m in _fragment_models(fragment):
-            if m not in allowed:
-                v.append(f"model_selection: model '{m}' is not in the permitted set")
+    # The chat slots only (restricted_models.md § Build decisions, B5/B9):
+    # a helper slot (auxiliary, summarization, the env-key helpers) is never
+    # refused — the default resolver replaces one the user may not use.
+    # Restricted models (``model_denied``) and ``model_selection`` share the
+    # key, so every consumer of the violation (drift 428, acknowledge, the
+    # editor lock) works unchanged.
+    for m in _fragment_models(fragment):
+        reason = refusal_reason(m, grants)
+        if reason:
+            v.append(reason)
 
     if _enum_exceeds(
         fragment.get("autonomy"),
@@ -542,7 +550,7 @@ def strip_to_grants(fragment: dict, grants: dict) -> tuple[dict, list[str]]:
 
     THIS IS ADVISORY, NOT AUTHORITATIVE. The caller MUST re-run `evaluate` on
     the result and refuse (422) if any violation survives — see
-    `orchestrator.main._strip_save_grants`. That re-check is the safety
+    `orchestrator.services.grant_enforcement.strip_save_grants`. That re-check is the safety
     property: an entry here that is missing or wrong can only ever produce an
     unnecessary drop or a false refusal, never a permitted escape.
     """
@@ -587,24 +595,26 @@ def strip_to_grants(fragment: dict, grants: dict) -> tuple[dict, list[str]]:
         _drop_key(out.get("workspace"), "backend")
         dropped.append("vm_workspace")
     if "model_selection" in flagged:
-        allowed = grants.get("model_selection")
+        # A pin the principal may not use goes, whether a list is set or the
+        # model is restricted (``model_denied``) — not only when a list is
+        # set, or a restricted pin would stay while being reported dropped.
 
         def _drop_model_pin(block: Any) -> None:
             if (
                 isinstance(block, dict)
                 and isinstance(block.get("model"), str)
                 and block["model"] != _INHERIT_MODEL
-                and block["model"] not in allowed
+                and not model_allowed(block["model"], grants)
             ):
                 del block["model"]
 
         llm = out.get("llm")
-        if isinstance(llm, dict) and allowed is not None:
+        if isinstance(llm, dict):
             _drop_model_pin(llm)
             for tier in ("strategic", "tactical"):
                 _drop_model_pin(llm.get(tier))
         subagents = out.get("subagents")
-        if isinstance(subagents, dict) and allowed is not None:
+        if isinstance(subagents, dict):
             # The roster's own slots: the roster-wide pin and each entry's.
             _drop_model_pin(subagents.get("llm"))
             for _name, entry in _roster_entries(out):

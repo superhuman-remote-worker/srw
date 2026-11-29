@@ -160,6 +160,7 @@ async def test_partial_patch_rechecks_full_frozen_policy_under_current_grants():
                 "global": [{"key": "shell_tools", "value_json": False}],
             }
         ),
+        list_denied_model_ids=AsyncMock(return_value=[]),
     )
     with pytest.raises(HTTPException, match="shell_tools"):
         await prepare_srw_session_patch(

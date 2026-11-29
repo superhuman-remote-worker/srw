@@ -55,7 +55,7 @@ from typing import Any
 
 from fastapi import HTTPException, Request
 
-from orchestrator.security.access import user_visible_project_ids
+from orchestrator.security.access import mcp_scope_project_id, user_visible_project_ids
 
 logger = logging.getLogger(__name__)
 
@@ -120,6 +120,20 @@ async def grant_project_ids(
     return [] if vis == "all" else [str(p) for p in vis]
 
 
+async def model_access_project_ids(
+    user: dict, *, dependencies: "GrantEnforcementDependencies"
+) -> list[str]:
+    """The save scope's projects for restricted models: active projects where
+    the user is an owner or editor (restricted_models.md § Build decisions,
+    B2). A token scoped to one project narrows it to that project, as
+    ``grant_project_ids`` does. Viewers don't count: they can't start a run."""
+    projects = await dependencies.store.list_model_access_project_ids(str(user["id"]))
+    scope_pid = mcp_scope_project_id(user)
+    if scope_pid is not None:
+        projects = [p for p in projects if p == str(scope_pid)]
+    return projects
+
+
 async def scan_raw_request_fragment(request: Request) -> None:
     """Slice-2 hardening (decision 10): scan the RAW request bytes for duplicate
     or non-ASCII keys (parser-differential + unicode-confusable defenses) that the
@@ -159,6 +173,9 @@ async def resolve_user_save_grants(
         dependencies.store,
         user_id=str(user["id"]),
         project_ids=await grant_project_ids(user, dependencies=dependencies),
+        access_project_ids=await model_access_project_ids(
+            user, dependencies=dependencies
+        ),
     )
 
 

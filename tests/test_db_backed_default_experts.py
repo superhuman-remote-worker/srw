@@ -34,6 +34,9 @@ class SelectionDB:
     async def list_grants_for_scopes(self, *, user_id, project_ids):
         return {"user": [], "project": [], "global": self.global_grants}
 
+    async def list_denied_model_ids(self, *, user_id, project_ids):
+        return []
+
     async def get_expert_visible_by_id(self, expert_id, **_kwargs):
         return self.explicit if expert_id == self.explicit["id"] else None
 

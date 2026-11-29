@@ -633,6 +633,7 @@ async def test_real_merged_capability_denial_is_refused_before_datasources_or_in
             "global": [{"key": "autonomy_ceiling", "value_json": "review"}],
         }
     )
+    wire.db.list_denied_model_ids = AsyncMock(return_value=[])
     response = await submit(
         wire,
         body(

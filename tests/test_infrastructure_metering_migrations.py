@@ -377,7 +377,7 @@ APP_INPUT_DELIVERY_CONSTRAINTS_NOT_VALID = (
 )
 APP_CURRENT_MIGRATION_HEAD = (
     ROOT
-    / "src/orchestrator/database/migrations/app/0580_drop_user_and_project_provider_keys.sql"
+    / "src/orchestrator/database/migrations/app/0583_model_selection_helper_backfill.sql"
 )
 AUDIT_EXPANSION = (
     ROOT

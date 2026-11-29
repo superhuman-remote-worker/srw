@@ -30623,6 +30623,21 @@ COMMENT ON COLUMN public.message_log.thread_id IS 'Conversation key. Job message
 
 
 --
+-- Name: model_access; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_access (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    model_row_id uuid NOT NULL,
+    user_id uuid,
+    project_id uuid,
+    granted_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT model_access_one_principal CHECK ((num_nonnulls(user_id, project_id) = 1))
+);
+
+
+--
 -- Name: models; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -30646,6 +30661,8 @@ CREATE TABLE public.models (
     helm_value_hash text,
     source_updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     served_model_id text,
+    access text DEFAULT 'everyone'::text NOT NULL,
+    CONSTRAINT models_access_check CHECK ((access = ANY (ARRAY['everyone'::text, 'restricted'::text]))),
     CONSTRAINT models_capabilities_check CHECK (((cardinality(capabilities) >= 1) AND (capabilities <@ ARRAY['chat'::text, 'auxiliary'::text, 'embedding'::text, 'vision'::text, 'whisper'::text, 'tts'::text, 'search'::text, 'fetch'::text, 'rerank'::text, 'live_voice'::text, 'image_generation'::text]))),
     CONSTRAINT models_provider_kind_check CHECK ((provider_kind = ANY (ARRAY['system'::text, 'endpoint'::text]))),
     CONSTRAINT models_source_check CHECK ((source = ANY (ARRAY['default'::text, 'helm'::text, 'ui'::text])))
@@ -36637,6 +36654,14 @@ ALTER TABLE ONLY public.message_log
 
 
 --
+-- Name: model_access model_access_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_access
+    ADD CONSTRAINT model_access_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: models models_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -39819,6 +39844,13 @@ CREATE INDEX idx_mlt_unused_expiry ON public.magic_link_tokens USING btree (expi
 
 
 --
+-- Name: idx_model_access_model; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_model_access_model ON public.model_access USING btree (model_row_id);
+
+
+--
 -- Name: idx_models_capabilities_enabled; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -41174,6 +41206,20 @@ CREATE UNIQUE INDEX uq_managed_repository_creation_live_repo ON public.managed_r
 --
 
 CREATE UNIQUE INDEX uq_managed_repository_creation_live_scope ON public.managed_repository_creation_intents USING btree (authority_kind, authority_id, repository_owner, repo_name) WHERE (status = ANY (ARRAY['pending'::text, 'created'::text, 'deleting'::text]));
+
+
+--
+-- Name: uq_model_access_project; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_model_access_project ON public.model_access USING btree (project_id, model_row_id) WHERE (project_id IS NOT NULL);
+
+
+--
+-- Name: uq_model_access_user; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_model_access_user ON public.model_access USING btree (user_id, model_row_id) WHERE (user_id IS NOT NULL);
 
 
 --
@@ -44788,6 +44834,38 @@ ALTER TABLE ONLY public.message_log
 
 ALTER TABLE ONLY public.message_log
     ADD CONSTRAINT message_log_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: model_access model_access_granted_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_access
+    ADD CONSTRAINT model_access_granted_by_fkey FOREIGN KEY (granted_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: model_access model_access_model_row_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_access
+    ADD CONSTRAINT model_access_model_row_id_fkey FOREIGN KEY (model_row_id) REFERENCES public.models(id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_access model_access_project_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_access
+    ADD CONSTRAINT model_access_project_id_fkey FOREIGN KEY (project_id) REFERENCES public.projects(id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_access model_access_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_access
+    ADD CONSTRAINT model_access_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --

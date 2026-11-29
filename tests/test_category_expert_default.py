@@ -102,6 +102,7 @@ def _grant_store(grants, restricted=()) -> SimpleNamespace:
                 "global": [{"key": key, "value_json": False} for key in restricted],
             }
         ),
+        list_denied_model_ids=AsyncMock(return_value=[]),
     )
 
 

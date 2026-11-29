@@ -326,6 +326,21 @@ def test_a_normal_user_gets_resolved_grants(monkeypatch):
     assert resolve.await_args.kwargs["project_ids"] == [PROJECT_ID]
 
 
+def test_a_normal_user_never_receives_the_restricted_model_deny_set(monkeypatch):
+    """The deny set names exactly the models hidden from the caller
+    (restricted_models.md § What users see, A16)."""
+    from orchestrator.services import grants_service
+
+    resolve = AsyncMock(
+        return_value={"shell_tools": False, "model_denied": ["secret-model"]}
+    )
+    monkeypatch.setattr(grants_service, "resolve_grants_for", resolve)
+    body = _wire().client.get("/api/users/me/capabilities").json()
+
+    assert body["grants"] == {"shell_tools": False}
+    assert "secret-model" not in str(body)
+
+
 # =============================================================================
 # User CRUD
 # =============================================================================

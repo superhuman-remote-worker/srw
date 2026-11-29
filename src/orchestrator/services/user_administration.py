@@ -36,6 +36,7 @@ from shared.permission_modes import (
     normalize_permission_mode,
 )
 from shared.runtime.core import capability_grants
+from shared.runtime.core.model_access import without_model_denied
 
 from orchestrator.schemas.users import (
     AdminBulkApprove,
@@ -285,7 +286,9 @@ async def my_capabilities(
     )
     return {
         "is_admin": False,
-        "grants": grants,
+        # Never the deny set: it names exactly the models hidden from the
+        # caller (restricted_models.md § What users see).
+        "grants": without_model_denied(grants),
         "catalog": capability_grants.CATALOG,
         "features": features,
     }

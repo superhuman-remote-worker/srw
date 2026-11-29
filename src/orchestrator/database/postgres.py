@@ -58565,9 +58565,14 @@ class PostgresDB:
     _MODEL_FIELDS = (
         "id, provider_kind, provider_ref, model_id, served_model_id, "
         "display_label, capabilities, family, context_window, reasoning_level, "
-        "params_json, enabled, seeded_from, notes, "
+        "params_json, enabled, seeded_from, notes, access, "
         "source, helm_value_hash, source_updated_at, created_at, updated_at"
     )
+
+    #: ``models.access`` values (0581): who may use a catalog row. A
+    #: ``restricted`` row is open only to the users and projects listed for it
+    #: in ``model_access``; admins always may (restricted_models.md).
+    MODEL_ACCESS_VALUES = ("everyone", "restricted")
 
     @staticmethod
     def _row_to_model(row: Any) -> Dict[str, Any]:
@@ -58716,8 +58721,13 @@ class PostgresDB:
         source: str | None = None,
         helm_value_hash: str | None = None,
         served_model_id: str | None = None,
+        access: str | None = None,
     ) -> Dict[str, Any] | None:
         """Insert a catalog row.
+
+        ``access`` is ``everyone`` (the default, also for ``None``) or
+        ``restricted``; who a restricted row is open to is ``model_access``
+        (:meth:`set_model_access`).
 
         ``served_model_id`` is the name sent to the provider when it differs
         from ``model_id``; ``None`` sends ``model_id``.
@@ -58751,9 +58761,10 @@ class PostgresDB:
                     (provider_kind, provider_ref, model_id, display_label,
                      capabilities, family, context_window,
                      reasoning_level, params_json, enabled, seeded_from, notes,
-                     source, helm_value_hash, served_model_id, source_updated_at)
+                     source, helm_value_hash, served_model_id, access,
+                     source_updated_at)
                 VALUES ($1, $2, $3, $4, $5::TEXT[], $6, $7, $8, $9, $10, $11, $12,
-                        $13, $14, $15, CURRENT_TIMESTAMP)
+                        $13, $14, $15, COALESCE($16, 'everyone'), CURRENT_TIMESTAMP)
                 {on_conflict}
                 RETURNING {self._MODEL_FIELDS}
                 """,
@@ -58772,6 +58783,7 @@ class PostgresDB:
                 source,
                 helm_value_hash,
                 served_model_id,
+                access,
             )
         return self._row_to_model(row) if row else None
 
@@ -58800,6 +58812,7 @@ class PostgresDB:
             "params_json",
             "enabled",
             "notes",
+            "access",
             # Provenance (shared.helm_provenance): ``source`` stamps who is
             # writing and bumps source_updated_at; ``helm_value_hash`` is set
             # by the seed Job only.
@@ -58882,6 +58895,7 @@ class PostgresDB:
                     m.reasoning_level,
                     m.params_json,
                     m.enabled,
+                    m.access,
                     ska.api_key  AS system_api_key,
                     ule.id       AS endpoint_id,
                     ule.label    AS endpoint_label,
@@ -58940,21 +58954,30 @@ class PostgresDB:
         ]
 
     async def list_models_by_capability_alphabetical(
-        self, capability: str
+        self, capability: str, *, include_restricted: bool = False
     ) -> List[Dict[str, Any]]:
         """Enabled catalog rows that include ``capability`` in their
         ``capabilities[]`` array, sorted by display_label.
 
         Powers the "first-enabled-alphabetical" fallback used by the default-
-        model resolver when no admin pin (or a dangling pin) is set. Under
-        the array model, one chat row with ``['chat', 'auxiliary']`` is
-        considered for both the chat and the auxiliary fallback — the
-        operator's intent ("this model serves both roles") is honored.
+        model resolver when no admin pin (or a dangling pin) is set, and the
+        readiness auto-pin. Under the array model, one chat row with
+        ``['chat', 'auxiliary']`` is considered for both the chat and the
+        auxiliary fallback — the operator's intent ("this model serves both
+        roles") is honored.
+
+        Restricted rows are left out unless ``include_restricted``: a
+        restricted model is never a system default (restricted_models.md
+        decision 6). A per-user fallback passes ``include_restricted=True``
+        and filters with ``model_allowed`` itself, so a user a restricted row
+        is open to can still fall back to it.
         """
+        access_clause = "" if include_restricted else "AND access = 'everyone' "
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"SELECT {self._MODEL_FIELDS} FROM models "
                 "WHERE $1 = ANY(capabilities) AND enabled = TRUE "
+                f"{access_clause}"
                 "ORDER BY display_label ASC, created_at ASC",
                 capability,
             )
@@ -59174,6 +59197,9 @@ class PostgresDB:
           row is available.
         - A pin-only capability (``image_generation``) never falls back: no
           valid pin means ``None``.
+        - A pin naming a restricted row is treated as absent, like a disabled
+          one, and the fallback skips restricted rows: a restricted model is
+          never a system default (restricted_models.md decision 6).
         """
         pinned = await self.get_default_llm_model(capability)
         if capability not in self._CATALOG_CAPABILITIES:
@@ -59182,7 +59208,11 @@ class PostgresDB:
             catalog_row = await self.resolve_catalog_model(
                 pinned, capability=capability
             )
-            if catalog_row is not None and catalog_row.get("enabled"):
+            if (
+                catalog_row is not None
+                and catalog_row.get("enabled")
+                and catalog_row.get("access", "everyone") != "restricted"
+            ):
                 return pinned
         if capability in self._PIN_ONLY_CAPABILITIES:
             return None
@@ -59190,6 +59220,236 @@ class PostgresDB:
         if candidates:
             return candidates[0]["model_id"]
         return None
+
+    # =========================================================================
+    # MODEL ACCESS (restricted models, 0581)
+    # Who may use a restricted catalog row: one model_access row per (model,
+    # user) or (model, project). The deny set a principal resolves to rides in
+    # the grants dict as ``model_denied`` (services/grants_service.py) and is
+    # never sent to a client. Design: restricted_models.md.
+    # =========================================================================
+
+    async def list_denied_model_ids(
+        self, *, user_id: str | None, project_ids: List[str]
+    ) -> List[str]:
+        """The ``model_id`` of every restricted row neither ``user_id`` nor
+        any of ``project_ids`` is listed for. Enabled or not: a disabled row
+        that is enabled later must not open to everyone in between."""
+        rows = await self.fetch(
+            """
+            SELECT m.model_id
+              FROM models m
+             WHERE m.access = 'restricted'
+               AND NOT EXISTS (
+                   SELECT 1 FROM model_access a
+                    WHERE a.model_row_id = m.id
+                      AND (a.user_id = $1 OR a.project_id = ANY($2::uuid[]))
+               )
+             ORDER BY m.model_id
+            """,
+            UUID(user_id) if user_id else None,
+            [UUID(str(p)) for p in project_ids or []],
+        )
+        return [r["model_id"] for r in rows]
+
+    async def list_model_access_project_ids(self, user_id: str) -> List[str]:
+        """The projects that count for a user's *save scope* on restricted
+        models: active projects where the user is an owner or editor. A viewer
+        can't start a run in the project, so its listing would show models the
+        user could never run. No row limit and no hydration, unlike
+        ``get_projects_for_user``."""
+        rows = await self.fetch(
+            """
+            SELECT pm.project_id
+              FROM project_members pm
+              JOIN projects p ON p.id = pm.project_id
+             WHERE pm.user_id = $1
+               AND pm.role IN ('owner', 'editor')
+               AND COALESCE(p.status, 'active') = 'active'
+               AND p.deletion_requested_at IS NULL
+             ORDER BY pm.project_id
+            """,
+            UUID(user_id),
+        )
+        return [str(r["project_id"]) for r in rows]
+
+    async def get_model_access(self, model_row_id: str) -> Dict[str, Any] | None:
+        """``{access, users: [...], projects: [...]}`` for one catalog row
+        (``models.id``), or ``None`` when the row does not exist."""
+        model = await self.get_model(model_row_id)
+        if model is None:
+            return None
+        rows = await self.fetch(
+            """
+            SELECT a.user_id, a.project_id, a.granted_by, a.created_at,
+                   u.display_name AS user_name, u.email AS user_email,
+                   p.name AS project_name, p.is_default AS project_is_default
+              FROM model_access a
+              LEFT JOIN users u ON u.id = a.user_id
+              LEFT JOIN projects p ON p.id = a.project_id
+             WHERE a.model_row_id = $1
+             ORDER BY a.created_at, a.id
+            """,
+            UUID(model_row_id),
+        )
+        users = [
+            {
+                "id": str(r["user_id"]),
+                "display_name": r["user_name"],
+                "email": r["user_email"],
+                "granted_by": str(r["granted_by"]) if r["granted_by"] else None,
+                "created_at": r["created_at"],
+            }
+            for r in rows
+            if r["user_id"] is not None
+        ]
+        projects = [
+            {
+                "id": str(r["project_id"]),
+                "name": r["project_name"],
+                "is_default": bool(r["project_is_default"]),
+                "granted_by": str(r["granted_by"]) if r["granted_by"] else None,
+                "created_at": r["created_at"],
+            }
+            for r in rows
+            if r["project_id"] is not None
+        ]
+        return {
+            "model_row_id": str(model["id"]),
+            "model_id": model["model_id"],
+            "access": model.get("access") or "everyone",
+            "users": users,
+            "projects": projects,
+        }
+
+    async def set_model_access(
+        self,
+        model_row_id: str,
+        *,
+        access: str,
+        user_ids: List[str],
+        project_ids: List[str],
+        granted_by: str | None,
+    ) -> Dict[str, Any] | None:
+        """Write a row's access flag and its list in one transaction.
+
+        The list is replaced: entries not named are removed, new ones are
+        added with ``granted_by``, kept ones keep theirs. A flag change stamps
+        ``source='ui'`` (so a Helm reconcile reverts it, as any admin edit);
+        a list-only change leaves ``source`` alone, so editing who may use a
+        Helm-managed row raises no drift badge. Raises ``ValueError`` naming
+        unknown users or projects. Returns ``None`` for an unknown row.
+        """
+        if access not in self.MODEL_ACCESS_VALUES:
+            raise ValueError(f"access must be one of {list(self.MODEL_ACCESS_VALUES)}")
+        users = sorted({str(UUID(str(u))) for u in user_ids})
+        projects = sorted({str(UUID(str(p))) for p in project_ids})
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                current = await conn.fetchrow(
+                    "SELECT access FROM models WHERE id = $1 FOR UPDATE",
+                    UUID(model_row_id),
+                )
+                if current is None:
+                    return None
+                known_users = {
+                    str(r["id"])
+                    for r in await conn.fetch(
+                        "SELECT id FROM users WHERE id = ANY($1::uuid[])",
+                        [UUID(u) for u in users],
+                    )
+                }
+                known_projects = {
+                    str(r["id"])
+                    for r in await conn.fetch(
+                        "SELECT id FROM projects WHERE id = ANY($1::uuid[])",
+                        [UUID(p) for p in projects],
+                    )
+                }
+                missing = [f"user {u}" for u in users if u not in known_users] + [
+                    f"project {p}" for p in projects if p not in known_projects
+                ]
+                if missing:
+                    raise ValueError("unknown " + ", ".join(missing))
+                await conn.execute(
+                    """
+                    DELETE FROM model_access
+                     WHERE model_row_id = $1
+                       AND NOT (COALESCE(user_id = ANY($2::uuid[]), FALSE)
+                                OR COALESCE(project_id = ANY($3::uuid[]), FALSE))
+                    """,
+                    UUID(model_row_id),
+                    [UUID(u) for u in users],
+                    [UUID(p) for p in projects],
+                )
+                granter = UUID(granted_by) if granted_by else None
+                for u in users:
+                    await conn.execute(
+                        """
+                        INSERT INTO model_access (model_row_id, user_id, granted_by)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (user_id, model_row_id)
+                            WHERE user_id IS NOT NULL DO NOTHING
+                        """,
+                        UUID(model_row_id),
+                        UUID(u),
+                        granter,
+                    )
+                for p in projects:
+                    await conn.execute(
+                        """
+                        INSERT INTO model_access (model_row_id, project_id, granted_by)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (project_id, model_row_id)
+                            WHERE project_id IS NOT NULL DO NOTHING
+                        """,
+                        UUID(model_row_id),
+                        UUID(p),
+                        granter,
+                    )
+                if current["access"] != access:
+                    await conn.execute(
+                        """
+                        UPDATE models
+                           SET access = $2, source = 'ui',
+                               source_updated_at = CURRENT_TIMESTAMP,
+                               updated_at = CURRENT_TIMESTAMP
+                         WHERE id = $1
+                        """,
+                        UUID(model_row_id),
+                        access,
+                    )
+        return await self.get_model_access(model_row_id)
+
+    async def count_model_access(self) -> Dict[str, int]:
+        """``{models.id: number of list entries}`` for every row that has any."""
+        rows = await self.fetch(
+            "SELECT model_row_id, COUNT(*)::INT AS n FROM model_access "
+            "GROUP BY model_row_id"
+        )
+        return {str(r["model_row_id"]): int(r["n"]) for r in rows}
+
+    async def list_default_pin_kinds_for_model(self, model_id: str) -> List[str]:
+        """The kinds whose ``llm.default_<kind>_model`` pin names ``model_id``,
+        every kind included (``builder``, ``citation``, ``browser``,
+        ``search_fallback``), and pins on a disabled or deleted row too. A
+        restricted model can never be a system default (decision 6), so the
+        access switch refuses while this is non-empty."""
+        rows = await self.fetch(
+            """
+            SELECT key FROM system_settings
+             WHERE key LIKE 'llm.default\\_%\\_model'
+               AND COALESCE(
+                     NULLIF(value->>'model', ''),
+                     CASE WHEN jsonb_typeof(value) = 'string'
+                          THEN value #>> '{}' END
+                   ) = $1
+             ORDER BY key
+            """,
+            model_id,
+        )
+        prefix, suffix = "llm.default_", "_model"
+        return [r["key"][len(prefix) : -len(suffix)] for r in rows]
 
     # =========================================================================
     # USER SETTINGS OPERATIONS
