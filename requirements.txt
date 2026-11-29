@@ -39,6 +39,7 @@ pdfplumber>=0.10.0
 pdf2image>=1.16.0  # PDF page rendering (requires poppler system package)
 Pillow>=13.0.0  # Image handling and Dynamic Canvas image validation (13.0.0 fixes 8 CVEs of 2026-10)
 python-magic>=0.4.27  # Dynamic Canvas MIME validation (host also needs libmagic)
+jsonschema>=4.18,<5  # set_canvas validates a page template's data (same range as the orchestrator)
 python-docx>=1.1.0
 docx2txt>=0.8  # Required by langchain Docx2txtLoader
 python-pptx>=0.6.21

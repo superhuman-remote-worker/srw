@@ -1,3 +1,6 @@
+import {readFileSync} from 'node:fs';
+import {dirname, join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
 import {CanvasState} from '../../core/models/canvas.model';
 import {
@@ -359,6 +362,40 @@ describe('Dynamic Canvas rendering trust boundary', () => {
     expect(parsed.querySelector('style')?.textContent).toContain('var(--accent)');
     expect(parsed.querySelector('script')?.textContent).toContain('dataset.ready');
     expect(parsed.querySelector('a')?.getAttribute('href')).toBe('#dashboard');
+  });
+
+  it('keeps the charts skill page whole behind the injected no-network CSP', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const template = readFileSync(
+      join(here, '../../../../../config/skills/charts/templates/chart.html'),
+      'utf8',
+    );
+    const slot = '<script type="application/json" data-srw-data>null</script>';
+    expect(template).toContain(slot);
+    const data = JSON.stringify({
+      title: 'Lunch </script><!-- & more',
+      kind: 'bar',
+      x: ['Mon', 'Tue'],
+      series: [{name: 'Lunch', values: [37.6, 27.9]}],
+    })
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026');
+    const page = template.replace(slot, slot.replace('>null<', `>${data}<`));
+
+    const result = renderCanvasInteractiveHtml(page);
+
+    expect(result.errorCode).toBeNull();
+    const parsed = new DOMParser().parseFromString(result.html, 'text/html');
+    const firstHeadElement = parsed.head.firstElementChild;
+    expect(firstHeadElement?.getAttribute('http-equiv')).toBe('Content-Security-Policy');
+    expect(firstHeadElement?.getAttribute('content')).toBe(INTERACTIVE_HTML_CSP);
+    const slots = parsed.querySelectorAll('script[data-srw-data]');
+    expect(slots).toHaveLength(1);
+    expect(JSON.parse(slots[0].textContent ?? '')).toMatchObject({title: 'Lunch </script><!-- & more'});
+    expect(parsed.querySelectorAll('script')).toHaveLength(2);
+    expect(parsed.querySelector('style')?.textContent).toContain('prefers-color-scheme: dark');
+    expect(parsed.querySelector('link')).toBeNull();
   });
 
   it('nests Canvas srcdoc documents inside renderer-specific navigation ceilings', () => {

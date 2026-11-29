@@ -4865,7 +4865,7 @@
     "permissionModes": {
       "read_only": {
         "label": "Nur lesen",
-        "description": "Liest, sucht und browst frei. Fragt vor Änderungen, Aktionen außerhalb des Workspace und Befehlen."
+        "description": "Liest, sucht und browst frei und zeichnet eigene Diagramme auf dem Canvas. Fragt vor anderen Änderungen, Aktionen außerhalb des Workspace und Befehlen."
       },
       "auto_accept": {
         "label": "Automatisch",

@@ -1,0 +1,729 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="srw-chart-template" content="charts/templates/chart.html v1">
+<title>Chart</title>
+<style>
+/* House chart palette (skills/charts/scripts/chartkit.py COLORS and
+   srw.mplstyle), with the orange darkened to 3:1 on white. Light first, the
+   dark set under prefers-color-scheme; the Cockpit sets the scheme on the
+   frame, so the page follows its theme. tests/test_charts_page_template.py
+   checks both sets for contrast and the light set for drift. */
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --ink: #1b2230;
+  --muted: #5d6677;
+  --grid: #e6e9ef;
+  --axis: #8a92a3;
+  --context: #c9d3e6;
+  --context-edge: #8a92a3;
+  --band: rgba(217, 130, 43, 0.12);
+  --highlight: #c8741f;
+  --s1: #2456c9;
+  --s2: #c8741f;
+  --s3: #2f8f5b;
+  --s4: #8e5cc4;
+  --s5: #c43d3d;
+  --s6: #5d6677;
+  --tip-bg: #ffffff;
+  --tip-edge: #c9d3e6;
+  --error: #9c2832;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c1c22;
+    --ink: #f4f2ee;
+    --muted: #b4b0a8;
+    --grid: #2f2f38;
+    --axis: #7c7b84;
+    --context: #3d4454;
+    --context-edge: #7c7b84;
+    --band: rgba(232, 153, 79, 0.16);
+    --highlight: #e8994f;
+    --s1: #7aa2f0;
+    --s2: #e8994f;
+    --s3: #5cbf8a;
+    --s4: #b493e6;
+    --s5: #ec7070;
+    --s6: #a0a7b4;
+    --tip-bg: #24242c;
+    --tip-edge: #46464f;
+    --error: #ec7070;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--ink); }
+body {
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", "Noto Sans", Roboto, sans-serif;
+  padding: 16px 18px 20px;
+  overflow-wrap: anywhere;
+}
+figure { margin: 0; max-width: 100%; }
+figcaption h1 { font-size: 17px; line-height: 1.3; margin: 0 0 4px; font-weight: 600; }
+figcaption p { margin: 0 0 10px; color: var(--muted); }
+.legend { list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--muted); }
+.legend li { display: inline-flex; align-items: center; gap: 6px; }
+.swatch { width: 12px; height: 12px; border-radius: 2px; display: inline-block; flex: none; }
+.plot-wrap { position: relative; width: 100%; }
+.plot { width: 100%; outline: none; border-radius: 4px; }
+.plot:focus-visible { box-shadow: 0 0 0 2px var(--s1); }
+.plot svg { display: block; overflow: visible; }
+.plot text { font-size: 12px; fill: var(--muted); }
+.tip {
+  position: absolute; top: 4px; left: 0; z-index: 2; pointer-events: none;
+  background: var(--tip-bg); color: var(--ink); border: 1px solid var(--tip-edge);
+  border-radius: 6px; padding: 6px 9px; font-size: 13px; line-height: 1.4;
+  max-width: min(280px, 90%); box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+}
+.tip strong { display: block; margin-bottom: 2px; }
+.tip .row { display: flex; align-items: center; gap: 6px; }
+.live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.source { margin: 8px 0 0; font-size: 12px; color: var(--muted); }
+.error { margin: 8px 0; padding: 8px 10px; border-left: 3px solid var(--error); color: var(--ink); }
+details { margin-top: 10px; font-size: 13px; }
+summary { cursor: pointer; color: var(--muted); }
+.table-scroll { overflow-x: auto; max-width: 100%; }
+table { border-collapse: collapse; margin-top: 6px; font-variant-numeric: tabular-nums; }
+th, td { padding: 3px 10px 3px 0; text-align: right; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+th { font-weight: 600; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<figure id="chart">
+  <figcaption>
+    <h1 id="title">Chart</h1>
+    <p id="summary" hidden></p>
+  </figcaption>
+  <ul id="legend" class="legend" hidden></ul>
+  <div class="plot-wrap">
+    <div id="plot" class="plot" tabindex="0" role="graphics-document" aria-roledescription="chart"></div>
+    <div id="tip" class="tip" hidden></div>
+    <p id="live" class="live" aria-live="polite"></p>
+  </div>
+  <p id="error" class="error" role="alert" hidden></p>
+  <p id="source" class="source" hidden></p>
+  <details id="table-box">
+    <summary id="table-label">Show the numbers</summary>
+    <div id="table" class="table-scroll"></div>
+  </details>
+</figure>
+<script type="application/json" data-srw-data>null</script>
+<script>
+(function () {
+  "use strict";
+
+  var SVG_NS = "http://www.w3.org/2000/svg";
+  var KINDS = ["line", "bar", "area", "table"];
+  var PALETTE = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6"];
+  var doc = document;
+  var plot = doc.getElementById("plot");
+  var tip = doc.getElementById("tip");
+  var live = doc.getElementById("live");
+  var legend = doc.getElementById("legend");
+  var errorBox = doc.getElementById("error");
+  var measure = doc.createElement("canvas").getContext("2d");
+  var model = null;
+  var layout = null;
+  var active = -1;
+
+  function el(name, attrs, parent) {
+    var node = doc.createElementNS(SVG_NS, name);
+    for (var key in attrs) {
+      if (Object.prototype.hasOwnProperty.call(attrs, key)) node.setAttribute(key, attrs[key]);
+    }
+    if (parent) parent.appendChild(node);
+    return node;
+  }
+
+  function html(name, text, parent) {
+    var node = doc.createElement(name);
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    if (parent) parent.appendChild(node);
+    return node;
+  }
+
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  function textWidth(text, size, weight) {
+    if (!measure) return String(text).length * size * 0.6;
+    measure.font = (weight || "400") + " " + size + "px " + getComputedStyle(doc.body).fontFamily;
+    return measure.measureText(String(text)).width;
+  }
+
+  function color(seriesIndex) { return "var(" + PALETTE[seriesIndex % PALETTE.length] + ")"; }
+
+  function showError(message) {
+    errorBox.textContent = message;
+    errorBox.hidden = false;
+  }
+
+  // ---- data -------------------------------------------------------------
+
+  function readSlot() {
+    var slot = doc.querySelector("script[data-srw-data]");
+    var text = slot ? (slot.textContent || "").trim() : "";
+    if (!text || text === "null") return { empty: true };
+    try {
+      return { data: JSON.parse(text) };
+    } catch (e) {
+      return { problem: "The chart data on this page is not valid JSON." };
+    }
+  }
+
+  function parseDate(value) {
+    var m = /^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?)?)?/.exec(String(value));
+    if (!m) return NaN;
+    return Date.UTC(+m[1], m[2] ? +m[2] - 1 : 0, m[3] ? +m[3] : 1, m[4] ? +m[4] : 0, m[5] ? +m[5] : 0, m[6] ? +m[6] : 0);
+  }
+
+  function dateGrain(values) {
+    var grain = "year";
+    values.forEach(function (v) {
+      var s = String(v);
+      if (/[T ]\d{2}:\d{2}/.test(s)) grain = "time";
+      else if (s.length >= 10 && grain !== "time") grain = "day";
+      else if (s.length === 7 && (grain === "year")) grain = "month";
+    });
+    return grain;
+  }
+
+  function makeFormats(locale, grain, values) {
+    var loc = locale;
+    try { new Intl.NumberFormat(loc); } catch (e) { loc = undefined; }
+    var maxAbs = 0;
+    values.forEach(function (v) { if (v !== null) maxAbs = Math.max(maxAbs, Math.abs(v)); });
+    var number = new Intl.NumberFormat(loc, { maximumFractionDigits: maxAbs >= 100 ? 1 : 2 });
+    var short = { year: { year: "numeric" }, month: { month: "short", year: "2-digit" }, day: { day: "numeric", month: "short" }, time: { hour: "2-digit", minute: "2-digit" } };
+    var long = { year: { year: "numeric" }, month: { month: "long", year: "numeric" }, day: { day: "numeric", month: "long", year: "numeric" }, time: { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" } };
+    function dateFormat(options) {
+      var o = { timeZone: "UTC" };
+      for (var k in options) o[k] = options[k];
+      return new Intl.DateTimeFormat(loc, o);
+    }
+    return {
+      locale: loc,
+      number: number,
+      tick: function (step) {
+        var decimals = step > 0 && step < 1 ? Math.min(6, Math.ceil(-Math.log10(step))) : 0;
+        var compact = maxAbs >= 10000;
+        return new Intl.NumberFormat(loc, compact ? { notation: "compact", maximumFractionDigits: 1 } : { maximumFractionDigits: decimals });
+      },
+      shortDate: grain ? dateFormat(short[grain]) : null,
+      longDate: grain ? dateFormat(long[grain]) : null
+    };
+  }
+
+  function normalize(d) {
+    var problems = [];
+    if (!d || typeof d !== "object" || Array.isArray(d)) {
+      return { problems: ["The chart data is not an object."], fatal: true };
+    }
+    var kind = KINDS.indexOf(d.kind) >= 0 ? d.kind : "table";
+    if (KINDS.indexOf(d.kind) < 0) problems.push("The chart kind is missing or unknown, so the numbers are shown as a table.");
+    var x = Array.isArray(d.x) ? d.x.slice() : [];
+    if (!x.length) problems.push("The chart has no x values.");
+    var series = (Array.isArray(d.series) ? d.series : []).filter(function (s) {
+      return s && typeof s === "object" && Array.isArray(s.values);
+    }).map(function (s, i) {
+      return {
+        name: typeof s.name === "string" && s.name ? s.name : "Series " + (i + 1),
+        highlight: s.highlight === true,
+        values: s.values.map(function (v) { return typeof v === "number" && isFinite(v) ? v : null; })
+      };
+    });
+    if (!series.length) problems.push("The chart has no series with values.");
+    var fatal = !x.length || !series.length;
+    series.forEach(function (s) {
+      if (s.values.length !== x.length) {
+        problems.push("“" + s.name + "” has " + s.values.length + " values for " + x.length + " x values.");
+        fatal = true;
+      }
+    });
+    var isDate = d.x_kind === "date";
+    var times = isDate ? x.map(parseDate) : [];
+    if (isDate && times.some(function (t) { return !isFinite(t); })) {
+      problems.push("Some x values are not dates (YYYY, YYYY-MM or YYYY-MM-DD); they are shown as labels.");
+      isDate = false;
+    }
+    var grain = isDate ? dateGrain(x) : null;
+    var all = [];
+    series.forEach(function (s) { all = all.concat(s.values); });
+    var fmt = makeFormats(typeof d.locale === "string" && d.locale ? d.locale : (doc.documentElement.lang || undefined), grain, all);
+    var marked = Array.isArray(d.highlight_x) ? d.highlight_x.map(String) : [];
+    return {
+      title: typeof d.title === "string" && d.title ? d.title : "Chart",
+      summary: typeof d.summary === "string" ? d.summary : "",
+      source: typeof d.source === "string" ? d.source : "",
+      unit: typeof d.unit === "string" ? d.unit : "",
+      kind: kind,
+      stacked: d.stacked === true && series.length > 1 && kind !== "line",
+      x: x,
+      times: isDate ? times : null,
+      series: series,
+      marked: marked,
+      anyHighlighted: series.some(function (s) { return s.highlight; }),
+      fmt: fmt,
+      problems: problems,
+      fatal: fatal
+    };
+  }
+
+  function xLabel(m, i, long) {
+    if (m.times) return (long ? m.fmt.longDate : m.fmt.shortDate).format(new Date(m.times[i]));
+    return String(m.x[i]);
+  }
+
+  function valueText(m, v) {
+    if (v === null || v === undefined) return "–";
+    return m.fmt.number.format(v) + (m.unit ? " " + m.unit : "");
+  }
+
+  // ---- caption, legend, table -------------------------------------------
+
+  function renderCaption(m) {
+    doc.title = m.title;
+    doc.getElementById("title").textContent = m.title;
+    var summary = doc.getElementById("summary");
+    summary.textContent = m.summary;
+    summary.hidden = !m.summary;
+    var source = doc.getElementById("source");
+    source.textContent = m.source ? "Source: " + m.source : "";
+    source.hidden = !m.source;
+    plot.setAttribute("aria-label", m.title + (m.summary ? ". " + m.summary : ""));
+  }
+
+  function seriesColor(m, j) {
+    if (m.anyHighlighted && !m.series[j].highlight) return "var(--context)";
+    return color(j);
+  }
+
+  function renderLegend(m, direct) {
+    legend.textContent = "";
+    var show = m.kind !== "table" && m.series.length > 1 && !direct;
+    legend.hidden = !show;
+    if (!show) return;
+    m.series.forEach(function (s, j) {
+      var item = html("li", null, legend);
+      var swatch = html("span", null, item);
+      swatch.className = "swatch";
+      swatch.style.background = seriesColor(m, j);
+      if (m.anyHighlighted && !s.highlight) swatch.style.boxShadow = "inset 0 0 0 1px var(--context-edge)";
+      html("span", s.name, item);
+    });
+  }
+
+  function renderTable(m) {
+    var box = doc.getElementById("table");
+    box.textContent = "";
+    if (!m || !m.x.length) return;
+    var table = html("table", null, box);
+    var head = html("tr", null, html("thead", null, table));
+    html("th", "", head);
+    m.series.forEach(function (s) { html("th", s.name + (m.unit ? " (" + m.unit + ")" : ""), head); });
+    var body = html("tbody", null, table);
+    m.x.forEach(function (_, i) {
+      var row = html("tr", null, body);
+      html("td", xLabel(m, i, true), row);
+      m.series.forEach(function (s) {
+        var v = s.values[i];
+        html("td", v === null || v === undefined ? "–" : m.fmt.number.format(v), row);
+      });
+    });
+    if (m.kind === "table" || m.fatal) {
+      doc.getElementById("table-box").open = true;
+      doc.getElementById("table-label").textContent = "The numbers";
+    }
+  }
+
+  // ---- scales -----------------------------------------------------------
+
+  function niceStep(span, count) {
+    var raw = span / Math.max(1, count);
+    var power = Math.pow(10, Math.floor(Math.log10(raw)));
+    var f = raw / power;
+    return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 2.5 ? 2.5 : f <= 5 ? 5 : 10) * power;
+  }
+
+  function yExtent(m) {
+    var lo = Infinity, hi = -Infinity;
+    if (m.stacked) {
+      m.x.forEach(function (_, i) {
+        var pos = 0, neg = 0;
+        m.series.forEach(function (s) {
+          var v = s.values[i];
+          if (v === null) return;
+          if (v >= 0) pos += v; else neg += v;
+        });
+        lo = Math.min(lo, neg); hi = Math.max(hi, pos);
+      });
+    } else {
+      m.series.forEach(function (s) {
+        s.values.forEach(function (v) { if (v !== null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } });
+      });
+    }
+    if (!isFinite(lo)) { lo = 0; hi = 1; }
+    var zero = m.kind !== "line" || (lo >= 0 && lo <= 0.3 * hi);
+    if (zero) { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
+    if (lo === hi) { if (hi === 0) hi = 1; else if (hi > 0) lo = zero ? 0 : hi * 0.9; else hi = 0; }
+    return { lo: lo, hi: hi };
+  }
+
+  function yScale(m, top, bottom, count) {
+    var ext = yExtent(m);
+    var step = niceStep(ext.hi - ext.lo, count);
+    var lo = Math.floor(ext.lo / step) * step;
+    var hi = Math.ceil(ext.hi / step) * step;
+    if (hi === lo) hi = lo + step;
+    var ticks = [];
+    for (var t = lo; t <= hi + step / 2; t += step) ticks.push(Math.round(t / step) * step);
+    return {
+      lo: lo, hi: hi, step: step, ticks: ticks,
+      at: function (v) { return bottom - (v - lo) / (hi - lo) * (bottom - top); }
+    };
+  }
+
+  function xPositions(m, left, right) {
+    var n = m.x.length;
+    var band = (right - left) / n;
+    if (m.times && m.kind !== "bar" && n > 1) {
+      var t0 = m.times[0], t1 = m.times[n - 1];
+      var span = t1 - t0 || 1;
+      var inset = Math.min(band / 2, 12);
+      return {
+        band: (right - left - 2 * inset) / Math.max(1, n - 1),
+        at: function (i) { return left + inset + (m.times[i] - t0) / span * (right - left - 2 * inset); }
+      };
+    }
+    return { band: band, at: function (i) { return left + band * (i + 0.5); } };
+  }
+
+  // ---- drawing ----------------------------------------------------------
+
+  function draw() {
+    var m = model;
+    plot.textContent = "";
+    tip.hidden = true;
+    if (!m || m.fatal || m.kind === "table") {
+      plot.hidden = true;
+      legend.hidden = true;
+      return;
+    }
+    plot.hidden = false;
+    var width = Math.max(240, Math.floor(plot.clientWidth || plot.getBoundingClientRect().width || 600));
+    var height = clamp(Math.round(width * 0.6), 260, 440);
+    var lines = m.kind !== "bar";
+    var direct = lines && m.series.length > 1 && m.series.length <= 4;
+    var labelRoom = 0;
+    if (direct) {
+      m.series.forEach(function (s) { labelRoom = Math.max(labelRoom, textWidth(s.name, 12)); });
+      labelRoom = Math.min(labelRoom + 12, width * 0.28);
+      if (labelRoom < 40) direct = false;
+    }
+    renderLegend(m, direct);
+
+    var top = m.unit ? 26 : 10;
+    // One tick count for both passes, so the labels measured for the left
+    // margin are the ticks that are drawn.
+    var tickCount = clamp(Math.round((height - top - 40) / 48), 2, 8);
+    var y = yScale(m, top, height - 26, tickCount);
+    var tickFmt = m.fmt.tick(y.step);
+    var tickLabels = y.ticks.map(function (t) { return tickFmt.format(t); });
+    var left = 8 + Math.max.apply(null, tickLabels.map(function (t) { return textWidth(t, 12); })) + 8;
+    var right = width - (direct ? labelRoom : 12);
+
+    var xs = xPositions(m, left, right);
+    var n = m.x.length;
+    var labels = m.x.map(function (_, i) { return xLabel(m, i, false); });
+    var maxLabel = Math.max.apply(null, labels.map(function (t) { return textWidth(t, 12); }));
+    var spacing = n > 1 ? Math.abs(xs.at(n - 1) - xs.at(0)) / (n - 1) : right - left;
+    var step = Math.max(1, Math.ceil((maxLabel + 12) / Math.max(1, spacing)));
+    var rotate = step > 1 && maxLabel * 0.71 + 14 <= 96;
+    if (rotate) step = Math.max(1, Math.ceil(18 / Math.max(1, spacing)));
+    var bottom = height - (rotate ? Math.ceil(maxLabel * 0.71) + 18 : 26);
+    y = yScale(m, top, bottom, tickCount);
+
+    // Drawn at the measured width, never scaled by a viewBox, so 12 px
+    // labels stay 12 px on a narrow pane.
+    var svg = el("svg", { width: width, height: height, "aria-hidden": "true", focusable: "false" }, plot);
+
+    if (m.unit) el("text", { x: left, y: 12, "dominant-baseline": "middle" }, svg).textContent = m.unit;
+
+    var grid = el("g", {}, svg);
+    y.ticks.forEach(function (t, k) {
+      var py = y.at(t);
+      el("line", { x1: left, x2: right, y1: py, y2: py, style: "stroke: var(--grid)", "stroke-width": 1, "shape-rendering": "crispEdges" }, grid);
+      var label = el("text", { x: left - 8, y: py, "text-anchor": "end", "dominant-baseline": "middle" }, grid);
+      label.textContent = tickLabels[k] !== undefined ? tickLabels[k] : tickFmt.format(t);
+    });
+
+    // Marked x values: a band behind lines, the highlight colour on bars.
+    if (m.marked.length && lines) {
+      m.x.forEach(function (v, i) {
+        if (m.marked.indexOf(String(v)) < 0) return;
+        var w = Math.max(6, xs.band);
+        el("rect", { x: xs.at(i) - w / 2, y: top, width: w, height: bottom - top, style: "fill: var(--band)" }, svg);
+      });
+    }
+
+    var marks = el("g", {}, svg);
+    if (m.kind === "bar") drawBars(m, marks, xs, y);
+    else drawLines(m, marks, xs, y, direct, right);
+
+    if (y.lo < 0 || m.kind !== "line") {
+      var zy = y.at(0);
+      el("line", { x1: left, x2: right, y1: zy, y2: zy, style: "stroke: var(--axis)", "stroke-width": 1, "shape-rendering": "crispEdges" }, svg);
+    }
+
+    var axis = el("g", {}, svg);
+    for (var i = 0; i < n; i += step) {
+      var px = xs.at(i);
+      var ty = bottom + 16;
+      var text = el("text", rotate
+        ? { x: px, y: bottom + 10, "text-anchor": "end", transform: "rotate(-45 " + px + " " + (bottom + 10) + ")" }
+        : { x: px, y: ty, "text-anchor": "middle" }, axis);
+      text.textContent = labels[i];
+    }
+
+    var guide = el("line", { y1: top, y2: bottom, style: "stroke: var(--axis)", "stroke-width": 1, "stroke-dasharray": "3 3", visibility: "hidden" }, svg);
+    var dots = el("g", { visibility: "hidden" }, svg);
+    layout = { svg: svg, xs: xs, y: y, guide: guide, dots: dots, left: left, right: right, width: width, lines: lines };
+    if (active >= 0) showIndex(active, false);
+  }
+
+  function drawBars(m, g, xs, y) {
+    var n = m.x.length, k = m.series.length;
+    var group = xs.band * (m.stacked ? 0.62 : 0.76);
+    var barW = m.stacked ? group : group / k;
+    var single = k === 1;
+    var labelValues = single && n <= 24;
+    var pos = [], neg = [];
+    for (var i = 0; i < n; i++) { pos.push(0); neg.push(0); }
+    m.series.forEach(function (s, j) {
+      s.values.forEach(function (v, i) {
+        if (v === null) return;
+        var base = 0;
+        if (m.stacked) { base = v >= 0 ? pos[i] : neg[i]; if (v >= 0) pos[i] += v; else neg[i] += v; }
+        var x0 = xs.at(i) - group / 2 + (m.stacked ? 0 : j * barW);
+        var y0 = y.at(base), y1 = y.at(base + v);
+        var marked = single && m.marked.length;
+        var fill = marked ? (m.marked.indexOf(String(m.x[i])) >= 0 ? "var(--highlight)" : "var(--context)") : seriesColor(m, j);
+        var receded = fill === "var(--context)";
+        el("rect", {
+          x: x0 + (barW > 4 ? 0.5 : 0), y: Math.min(y0, y1), width: Math.max(1, barW - (barW > 4 ? 1 : 0)), height: Math.max(0.5, Math.abs(y1 - y0)),
+          style: "fill: " + fill + (receded ? "; stroke: var(--context-edge); stroke-width: 1" : "")
+        }, g);
+        if (labelValues) {
+          var text = m.fmt.number.format(v);
+          if (textWidth(text, 12) + 4 <= xs.band) {
+            var ly = v >= 0 ? y1 - 5 : y1 + 14;
+            el("text", { x: x0 + barW / 2, y: ly, "text-anchor": "middle" }, g).textContent = text;
+          }
+        }
+      });
+    });
+  }
+
+  function linePath(points) {
+    var d = "", pen = false;
+    points.forEach(function (p) {
+      if (!p) { pen = false; return; }
+      d += (pen ? "L" : "M") + p[0].toFixed(1) + " " + p[1].toFixed(1);
+      pen = true;
+    });
+    return d;
+  }
+
+  function drawLines(m, g, xs, y, direct, right) {
+    var n = m.x.length;
+    var cumulative = [];
+    for (var i = 0; i < n; i++) cumulative.push(0);
+    var ends = [];
+    m.series.forEach(function (s, j) {
+      var baseline = cumulative.slice();
+      var points = s.values.map(function (v, i) {
+        if (v === null) return null;
+        var value = m.stacked ? cumulative[i] + v : v;
+        if (m.stacked) cumulative[i] = value;
+        return [xs.at(i), y.at(value)];
+      });
+      var stroke = seriesColor(m, j);
+      // A receded line is drawn in the context edge colour, which keeps 3:1.
+      var line = stroke === "var(--context)" ? "var(--context-edge)" : stroke;
+      var emphasis = m.anyHighlighted ? (s.highlight ? 2.8 : 1.6) : 2.2;
+      if (m.kind === "area") {
+        var area = "";
+        var run = [];
+        var flush = function () {
+          if (!run.length) return;
+          var lower = run.map(function (i) { return [xs.at(i), y.at(m.stacked ? baseline[i] : 0)]; }).reverse();
+          var upper = run.map(function (i) { return points[i]; });
+          area += linePath(upper) + lower.map(function (p) { return "L" + p[0].toFixed(1) + " " + p[1].toFixed(1); }).join("") + "Z";
+          run = [];
+        };
+        points.forEach(function (p, i) { if (p) run.push(i); else flush(); });
+        flush();
+        el("path", { d: area, style: "fill: " + stroke + "; fill-opacity: 0.22; stroke: none" }, g);
+      }
+      el("path", { d: linePath(points), style: "fill: none; stroke: " + line, "stroke-width": emphasis, "stroke-linejoin": "round", "stroke-linecap": "round" }, g);
+      if (n <= 60) {
+        points.forEach(function (p) {
+          if (p) el("circle", { cx: p[0], cy: p[1], r: 2.6, style: "fill: " + line }, g);
+        });
+      }
+      var last = n - 1;
+      while (last >= 0 && !points[last]) last--;
+      if (direct && last >= 0) ends.push({ y: points[last][1], x: points[last][0], name: s.name, j: j });
+    });
+    if (!direct) return;
+    ends.sort(function (a, b) { return a.y - b.y; });
+    for (var k = 1; k < ends.length; k++) {
+      if (ends[k].y - ends[k - 1].y < 15) ends[k].y = ends[k - 1].y + 15;
+    }
+    ends.forEach(function (e) {
+      var text = el("text", { x: Math.min(e.x + 8, right + 8), y: e.y, "dominant-baseline": "middle" }, g);
+      text.textContent = e.name;
+      var receded = m.anyHighlighted && !m.series[e.j].highlight;
+      text.setAttribute("style", "fill: " + (receded ? "var(--muted)" : "var(--ink)"));
+    });
+  }
+
+  // ---- hover and keyboard -----------------------------------------------
+
+  function nearest(px) {
+    var best = 0, dist = Infinity;
+    for (var i = 0; i < model.x.length; i++) {
+      var d = Math.abs(layout.xs.at(i) - px);
+      if (d < dist) { dist = d; best = i; }
+    }
+    return best;
+  }
+
+  function readout(i) {
+    var m = model;
+    return xLabel(m, i, true) + ": " + m.series.map(function (s) {
+      return s.name + " " + valueText(m, s.values[i]);
+    }).join("; ");
+  }
+
+  function showIndex(i, announce) {
+    var m = model;
+    if (!layout || !m) return;
+    active = i;
+    var px = layout.xs.at(i);
+    layout.guide.setAttribute("x1", px);
+    layout.guide.setAttribute("x2", px);
+    layout.guide.setAttribute("visibility", "visible");
+    layout.dots.textContent = "";
+    if (layout.lines && !m.stacked) {
+      m.series.forEach(function (s, j) {
+        var v = s.values[i];
+        if (v === null) return;
+        var ring = seriesColor(m, j) === "var(--context)" ? "var(--context-edge)" : seriesColor(m, j);
+        el("circle", { cx: px, cy: layout.y.at(v), r: 4.5, style: "fill: var(--bg); stroke: " + ring + "; stroke-width: 2" }, layout.dots);
+      });
+      layout.dots.setAttribute("visibility", "visible");
+    }
+    tip.textContent = "";
+    html("strong", xLabel(m, i, true), tip);
+    m.series.forEach(function (s, j) {
+      var row = html("div", null, tip);
+      row.className = "row";
+      var sw = html("span", null, row);
+      sw.className = "swatch";
+      sw.style.background = seriesColor(m, j);
+      html("span", (m.series.length > 1 ? s.name + ": " : "") + valueText(m, s.values[i]), row);
+    });
+    tip.hidden = false;
+    var tipWidth = tip.offsetWidth || 160;
+    var x = px + 14;
+    if (x + tipWidth > layout.width) x = px - 14 - tipWidth;
+    tip.style.left = clamp(x, 0, Math.max(0, layout.width - tipWidth)) + "px";
+    if (announce) live.textContent = readout(i);
+  }
+
+  function hide() {
+    active = -1;
+    tip.hidden = true;
+    if (!layout) return;
+    layout.guide.setAttribute("visibility", "hidden");
+    layout.dots.setAttribute("visibility", "hidden");
+  }
+
+  plot.addEventListener("pointermove", function (event) {
+    if (!layout || !model) return;
+    var box = layout.svg.getBoundingClientRect();
+    showIndex(nearest(event.clientX - box.left), false);
+  });
+  plot.addEventListener("pointerleave", function () { if (doc.activeElement !== plot) hide(); });
+  plot.addEventListener("focus", function () {
+    if (!model || !layout) return;
+    showIndex(active >= 0 ? active : model.x.length - 1, true);
+  });
+  plot.addEventListener("blur", hide);
+  plot.addEventListener("keydown", function (event) {
+    if (!model || !layout) return;
+    var n = model.x.length, i = active < 0 ? n - 1 : active;
+    if (event.key === "ArrowRight" || event.key === "ArrowUp") i = Math.min(n - 1, i + 1);
+    else if (event.key === "ArrowLeft" || event.key === "ArrowDown") i = Math.max(0, i - 1);
+    else if (event.key === "Home") i = 0;
+    else if (event.key === "End") i = n - 1;
+    else if (event.key === "Escape") { hide(); return; }
+    else return;
+    event.preventDefault();
+    showIndex(i, true);
+  });
+
+  // ---- start ------------------------------------------------------------
+
+  var slot = readSlot();
+  if (slot.empty) {
+    showError("This chart page has no data yet.");
+    plot.hidden = true;
+    doc.getElementById("table-box").hidden = true;
+    return;
+  }
+  if (slot.problem) {
+    showError(slot.problem);
+    plot.hidden = true;
+    doc.getElementById("table-box").hidden = true;
+    return;
+  }
+  model = normalize(slot.data);
+  if (model.problems.length) showError(model.problems.join(" "));
+  if (!model.x) {
+    model = null;
+    plot.hidden = true;
+    doc.getElementById("table-box").hidden = true;
+    return;
+  }
+  renderCaption(model);
+  renderTable(model);
+  draw();
+
+  // Redraw when the pane's width changes; a height change alone (the chart's
+  // own redraw) must not loop.
+  var pending = false;
+  var drawnWidth = plot.parentNode.clientWidth;
+  function schedule() {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(function () {
+      pending = false;
+      var w = plot.parentNode.clientWidth;
+      if (w === drawnWidth) return;
+      drawnWidth = w;
+      draw();
+    });
+  }
+  if (typeof ResizeObserver === "function") new ResizeObserver(schedule).observe(plot.parentNode);
+  else window.addEventListener("resize", schedule);
+})();
+</script>
+</body>
+</html>

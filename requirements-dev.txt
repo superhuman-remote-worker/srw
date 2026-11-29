@@ -17,3 +17,7 @@ import-linter==2.13
 
 # Reproducible source-tree codemod fixtures run in the normal Python test job.
 -r scripts/requirements-flatten.txt
+
+# The charts skill's chartkit layout warnings (tests/test_chartkit_layout_warnings.py);
+# the same pin as the workspace image (docker/workspace-office-requirements.txt).
+matplotlib==3.10.7

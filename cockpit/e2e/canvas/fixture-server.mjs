@@ -53,6 +53,38 @@ const INTERACTIVE_HTML_FILE = `<!doctype html>
   </body>
 </html>`;
 
+// The charts skill's page template, filled the way set_canvas fills it: the
+// data as JSON in the one slot, with <, > and & escaped.
+const CHART_TEMPLATE = readFileSync(
+  resolve(REPOSITORY_ROOT, 'config/skills/charts/templates/chart.html'),
+  'utf8',
+);
+const CHART_SLOT = '<script type="application/json" data-srw-data>null</script>';
+export const CHART_DATA = {
+  title: 'Weekday lunch fell by a quarter from June',
+  summary: '37.6 covers per day before June, 27.9 after (-25.7 %).',
+  kind: 'bar',
+  x: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug'],
+  series: [{name: 'Lunch', values: [38.1, 37.2, 37.9, 38.4, 36.5, 29.0, 27.1, 26.8]}],
+  highlight_x: ['Jun', 'Jul', 'Aug'],
+  unit: 'covers per day',
+  locale: 'en-GB',
+  source: '</script><script>document.body.dataset.injected="yes"</script>',
+};
+if (!CHART_TEMPLATE.includes(CHART_SLOT)) {
+  throw new Error('The charts page template no longer has its empty data slot');
+}
+const CHART_HTML_FILE = CHART_TEMPLATE.replace(
+  CHART_SLOT,
+  CHART_SLOT.replace(
+    '>null<',
+    `>${JSON.stringify(CHART_DATA)
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026')}<`,
+  ),
+);
+
 const COCKPIT_CSP = "frame-ancestors 'none'; img-src 'self' blob: data:";
 const X_FRAME_OPTIONS = 'DENY';
 const MIME_TYPES = new Map([
@@ -121,6 +153,7 @@ function canvasState() {
   if (state.scenario === 'shared-browser') return browserCanvasState();
   if (state.scenario === 'file-static') return fileCanvasState('html');
   if (state.scenario === 'file-interactive') return fileCanvasState('html-interactive');
+  if (state.scenario === 'file-chart') return fileCanvasState('html-interactive', 'chart');
   const cleared = state.revoked;
   return {
     canvas_id: 'main',
@@ -149,7 +182,7 @@ function canvasState() {
   };
 }
 
-function fileCanvasState(renderer) {
+function fileCanvasState(renderer, kind = null) {
   const cleared = state.revoked;
   const query = new URLSearchParams({
     presentation_revision: String(state.presentationRevision),
@@ -163,13 +196,20 @@ function fileCanvasState(renderer) {
       ? null
       : {
           type: 'workspace_file',
-          path: renderer === 'html' ? 'canvas/static.html' : 'canvas/interactive.html',
+          path:
+            kind === 'chart'
+              ? 'output/charts/weekday-lunch.html'
+              : renderer === 'html'
+                ? 'canvas/static.html'
+                : 'canvas/interactive.html',
         },
     title: cleared
       ? null
-      : renderer === 'html'
-        ? 'Static HTML conformance'
-        : 'Interactive HTML conformance',
+      : kind === 'chart'
+        ? 'Weekday lunch'
+        : renderer === 'html'
+          ? 'Static HTML conformance'
+          : 'Interactive HTML conformance',
     renderer: cleared ? 'auto' : renderer,
     editable: false,
     alt_text: null,
@@ -490,7 +530,9 @@ const server = createServer(async (req, res) => {
         ? STATIC_HTML_FILE
         : state.scenario === 'file-interactive'
           ? INTERACTIVE_HTML_FILE
-          : null;
+          : state.scenario === 'file-chart'
+            ? CHART_HTML_FILE
+            : null;
       if (content === null) {
         return json(res, 404, {detail: {code: 'fixture_content_missing'}});
       }

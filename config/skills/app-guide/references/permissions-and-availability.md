@@ -39,8 +39,10 @@ declares what kind of effect it has, and the mode decides which kinds ask:
 
 - **Read-only** runs reads freely — files, search, git history, the knowledge
   base, web search, fetching pages, browser navigation — and the agent's own
-  task and canvas bookkeeping. It asks before anything that changes files or
-  data, acts outside the workspace, or runs a shell command.
+  task and canvas bookkeeping, including the chart pages it draws on the Canvas
+  under `output/charts/` (never over a page someone changed). It asks before
+  anything else that changes files or data, acts outside the workspace, or runs
+  a shell command.
 - **Auto-accept** also runs workspace edits freely (writing, editing, moving
   files, commits). It still asks before irreversible or outbound actions —
   deleting files, sending or drafting mail, pushing, database writes, starting

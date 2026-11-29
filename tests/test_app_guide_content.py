@@ -444,7 +444,8 @@ def test_permissions_guide_keeps_current_policy_and_workspace_boundaries():
     assert "uses `get_product_capabilities`" in body
     assert "advisory, time-stamped observation, not authorization" in body
     assert "**read-only** runs reads freely" in body
-    assert "asks before anything that changes files or data" in body
+    assert "asks before anything else that changes files or data" in body
+    assert "chart pages it draws on the canvas under `output/charts/`" in body
     assert "**auto-accept** also runs workspace edits freely" in body
     assert "irreversible or outbound actions" in body
     assert "not the same as a connector's read-only access level" in body

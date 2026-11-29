@@ -41,7 +41,11 @@ CANVAS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
             "the agent's current browser at call time; control may remain with "
             "the user. Never supply a hostname or URL. Re-read files the user "
             "may have changed before overwriting them, and call set_canvas again "
-            "after updating a presented source."
+            "after updating a presented source. With template and data it also "
+            "draws a page from a skill's template (a chart: the charts skill's "
+            "page) under output/charts/ and presents it in one call; it writes "
+            "only such pages, and never over one someone changed, which is why "
+            "it stays bookkeeping in every permission mode."
         ),
         "category": "canvas",
         "effect": "bookkeeping",

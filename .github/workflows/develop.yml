@@ -813,7 +813,10 @@ jobs:
             echo "python=false" >> "$GITHUB_OUTPUT"
           fi
 
+          # The charts skill's Canvas page is served by the Canvas e2e
+          # fixture, so a template change runs the browser gate too.
           if git diff --name-only "$BASE" HEAD -- 'cockpit/' \
+            'config/skills/charts/templates/' \
             '.github/workflows/main.yml' '.github/workflows/develop.yml' | grep -q .; then
             echo "cockpit=true" >> "$GITHUB_OUTPUT"
           else

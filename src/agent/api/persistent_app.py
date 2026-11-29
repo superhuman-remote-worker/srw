@@ -6150,8 +6150,14 @@ async def _loop_on_tool_result(
         frame["result_state"] = result_state
     _broadcast("tool.completed", frame)
 
-    # Notify frontend of file checkpoint availability after writes
-    if tool_name in ("write_file", "edit_file") and _session is not None:
+    # Notify frontend of file checkpoint availability after writes; set_canvas
+    # writes only when it filled a chart page (its result names the page).
+    wrote_chart_page = (
+        tool_name == "set_canvas" and not is_error and "page_written" in result
+    )
+    if (
+        tool_name in ("write_file", "edit_file") or wrote_chart_page
+    ) and _session is not None:
         _broadcast(
             "file.checkpoint",
             {"turn_id": _session.turn_count},

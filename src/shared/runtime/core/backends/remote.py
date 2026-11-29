@@ -2438,6 +2438,36 @@ __SRW_WORKSPACE_UID_ZERO_PY__
             except IOError:
                 return None
 
+    def path_has_symlink(self, path: str) -> bool:
+        """Walk ``path`` from the workspace root with ``lstat``: True at the
+        first component that is a link, False when a component is missing
+        (nothing below it exists to be a link)."""
+        cleaned = posixpath.normpath(path or ".")
+        if cleaned in ("", "."):
+            return False
+        self._resolve(cleaned)  # boundary check
+        self._ensure_connected()
+        current = self._remote_root
+        for part in cleaned.split("/"):
+            current = posixpath.join(current, part)
+            with self._sftp_lock:
+                try:
+                    st = self._sftp.lstat(current)
+                except FileNotFoundError:
+                    return False
+                except socket.timeout as e:
+                    raise RemoteCommandTimeoutError(
+                        f"Workspace I/O timed out lstat {current}"
+                    ) from e
+                except IOError as e:
+                    # Fail closed: only a missing component ends the walk.
+                    if getattr(e, "errno", None) == errno.ENOENT:
+                        return False
+                    raise
+            if stat_module.S_ISLNK(st.st_mode):
+                return True
+        return False
+
     def _ensure_remote_dir(self, remote_path: str) -> None:
         """Recursively create directories on the remote."""
         # Walk up to find an existing ancestor, then create downward

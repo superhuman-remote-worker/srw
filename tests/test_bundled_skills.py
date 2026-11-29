@@ -317,7 +317,7 @@ def test_office_skill_paths_named_in_any_skill_exist():
     """Every skills/<name>/<path> a SKILL.md names must ship, so the agent
     never runs a script that is not there."""
     pattern = re.compile(
-        r"skills/([a-z0-9-]+)/((?:scripts|assets|references)/[\w./-]+\.\w+)"
+        r"skills/([a-z0-9-]+)/((?:scripts|assets|references|templates)/[\w./-]+\.\w+)"
     )
     for skill in OFFICE_SKILLS:
         text = (_SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")

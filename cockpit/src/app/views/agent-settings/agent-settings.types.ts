@@ -114,7 +114,7 @@ export const PERMISSION_MODES = [
     value: 'read_only',
     label: 'Read-only',
     description:
-      'Reads, searches and browses freely. Asks before changing anything, acting outside the workspace, or running commands.',
+      'Reads, searches and browses freely, and draws its own charts on the Canvas. Asks before changing anything else, acting outside the workspace, or running commands.',
   },
   {
     value: 'auto_accept',

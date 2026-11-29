@@ -169,6 +169,77 @@ test.describe('File-backed HTML Canvas production-browser conformance', () => {
     ).toEqual([]);
   });
 
+  test('draws the charts skill page: SVG, values on hover and by keyboard, no egress', async ({
+    context,
+    request,
+  }) => {
+    await resetFixture(request, 'file-chart');
+    // Actual refusals only; Chromium also notes the CSP's own `webrtc`
+    // directive as unrecognized, which blocks nothing.
+    const violations: string[] = [];
+    context.on('console', message => {
+      if (/refused to|settings blocked/i.test(message.text())) violations.push(message.text());
+    });
+    // Any request a Canvas frame makes is an escape; the Cockpit shell's own
+    // assets (its web fonts) come from the top-level page and do not count.
+    const escapedRequests: string[] = [];
+    await context.route(
+      url => !url.href.startsWith(BASE_URL),
+      async route => {
+        let fromCanvas = false;
+        try {
+          const frame = route.request().frame();
+          fromCanvas = frame.parentFrame() !== null;
+        } catch {
+          fromCanvas = false;
+        }
+        if (fromCanvas) escapedRequests.push(route.request().url());
+        await route.abort('blockedbyclient');
+      },
+    );
+
+    for (const width of [1400, 400]) {
+      const page = await context.newPage();
+      await page.setViewportSize({width, height: 900});
+      await openFileCanvas(page, INTERACTIVE_OUTER_FRAME, '#plot svg');
+      const frame = await nestedCanvasFrame(page, INTERACTIVE_OUTER_FRAME);
+
+      await expect(frame.locator('#title')).toHaveText('Weekday lunch fell by a quarter from June');
+      await expect(frame.locator('#plot svg rect')).toHaveCount(8);
+      expect(await frame.evaluate(() => document.body.dataset['injected'] ?? null)).toBeNull();
+      await expect(frame.locator('#source')).toContainText('</script>');
+      expect(
+        await frame.evaluate(
+          () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+        ),
+      ).toBe(true);
+      const smallest = await frame.evaluate(() =>
+        Math.min(
+          ...Array.from(document.querySelectorAll('text, p, li, h1, summary')).map(node =>
+            parseFloat(getComputedStyle(node).fontSize),
+          ),
+        ),
+      );
+      expect(smallest).toBeGreaterThanOrEqual(12);
+
+      const box = await frame.locator('#plot svg').boundingBox();
+      expect(box).not.toBeNull();
+      await frame.locator('#plot svg').hover({position: {x: box!.width - 30, y: box!.height / 2}});
+      await expect(frame.locator('#tip')).toBeVisible();
+      await expect(frame.locator('#tip')).toContainText('26.8 covers per day');
+
+      await frame.locator('#plot').focus();
+      await frame.locator('#plot').press('Home');
+      await expect(frame.locator('#live')).toHaveText('Jan: Lunch 38.1 covers per day');
+      await frame.locator('#plot').press('ArrowRight');
+      await expect(frame.locator('#live')).toHaveText('Feb: Lunch 37.2 covers per day');
+      await page.close();
+    }
+
+    expect(escapedRequests).toEqual([]);
+    expect(violations).toEqual([]);
+  });
+
   test('blocks meta refresh after hostile content removes the fragment base', async ({
     page,
     request,

@@ -44,8 +44,10 @@ def is_permission_mode(value: Any) -> bool:
 # What a tool call does, declared per tool next to its definition (the tool
 # catalog's ``effect`` key). The mode decides which effects ask first.
 READ = "read"  # observes only; may save what it fetched into the workspace
+# The canvas includes the chart pages set_canvas draws itself: only under
+# output/charts/, never over a page someone changed (canvas_native_visuals D6).
 BOOKKEEPING = "bookkeeping"  # the session's own tasks, canvas, pauses
-WRITE = "write"  # changes workspace files or project state
+WRITE = "write"  # changes other workspace files or project state
 EXTERNAL = "external"  # irreversible, or acts outside the workspace
 SHELL = "shell"  # runs a command
 

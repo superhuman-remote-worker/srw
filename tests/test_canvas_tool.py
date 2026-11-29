@@ -142,6 +142,8 @@ def test_set_schema_is_flat_file_only_and_exposes_conditional_editing():
         "renderer",
         "editable",
         "alt_text",
+        "template",
+        "data",
     }
     assert schema["properties"]["source_type"]["const"] == "workspace_file"
     assert "html-interactive" in schema["properties"]["renderer"]["enum"]
@@ -179,6 +181,8 @@ def test_set_schema_adds_flat_port_fields_only_for_attested_backend(monkeypatch)
         "editable",
         "alt_text",
         "new_app",
+        "template",
+        "data",
     }
     assert schema["properties"]["source_type"]["enum"] == [
         "workspace_file",
@@ -203,7 +207,16 @@ def test_set_schema_adds_flat_port_fields_only_for_attested_backend(monkeypatch)
         (
             False,
             False,
-            {"source_type", "path", "title", "renderer", "editable", "alt_text"},
+            {
+                "source_type",
+                "path",
+                "title",
+                "renderer",
+                "editable",
+                "alt_text",
+                "template",
+                "data",
+            },
             ["workspace_file"],
         ),
         (
@@ -219,6 +232,8 @@ def test_set_schema_adds_flat_port_fields_only_for_attested_backend(monkeypatch)
                 "editable",
                 "alt_text",
                 "new_app",
+                "template",
+                "data",
             },
             ["workspace_file", "workspace_port"],
         ),
@@ -233,6 +248,8 @@ def test_set_schema_adds_flat_port_fields_only_for_attested_backend(monkeypatch)
                 "renderer",
                 "editable",
                 "alt_text",
+                "template",
+                "data",
             },
             ["workspace_file", "browser"],
         ),
@@ -250,6 +267,8 @@ def test_set_schema_adds_flat_port_fields_only_for_attested_backend(monkeypatch)
                 "editable",
                 "alt_text",
                 "new_app",
+                "template",
+                "data",
             },
             ["workspace_file", "workspace_port", "browser"],
         ),
