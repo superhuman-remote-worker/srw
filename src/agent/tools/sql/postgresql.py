@@ -71,6 +71,63 @@ def _begin_read_only(cur: Any) -> None:
     cur.execute("SET TRANSACTION READ ONLY")
 
 
+# What a read-only tool runs: one query. A read-only transaction refuses
+# writes to the database, but not COPY to a server file or a program, nor a
+# DO block, a procedure (CALL) or LOAD, which can do the same. With a login
+# that has the rights (a superuser, pg_write_server_files,
+# pg_execute_server_program) they wrote files and ran programs on the
+# database server through sql_query. Those statements can only stand first:
+# they cannot sit inside WITH, a subquery or EXPLAIN, and the extended
+# protocol runs one statement. So the first word decides.
+_READ_ONLY_FIRST_WORDS = ("SELECT", "WITH", "VALUES", "TABLE", "EXPLAIN", "SHOW")
+
+
+def _first_word(text: str) -> str:
+    """The statement's first keyword, as PostgreSQL's lexer reads it.
+
+    Skips whitespace, opening parentheses, ``--`` comments (to a line end,
+    ``\\n`` or ``\\r``) and ``/* */`` comments, which nest. Where this reads
+    differently from PostgreSQL it finds no allowed word and refuses.
+    """
+    i, n = 0, len(text)
+    while i < n:
+        if text[i].isspace() or text[i] == "(":
+            i += 1
+        elif text.startswith("--", i):
+            ends = [p for p in (text.find("\n", i), text.find("\r", i)) if p >= 0]
+            i = min(ends) + 1 if ends else n
+        elif text.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+        else:
+            break
+    j = i
+    while j < n and (text[j].isalnum() or text[j] == "_"):
+        j += 1
+    return text[i:j].upper()
+
+
+def _read_only_refusal(tool_name: str, query: str, *, export_bound: bool) -> str:
+    """Why a read-only tool will not run ``query``, or "" when it will."""
+    word = _first_word(query)
+    if word in _READ_ONLY_FIRST_WORDS:
+        return ""
+    refusal = (
+        f"Refused: {tool_name} runs one read-only query, which starts with "
+        f"{', '.join(_READ_ONLY_FIRST_WORDS[:-1])} or {_READ_ONLY_FIRST_WORDS[-1]}. "
+        + (f"This one starts with {word}." if word else "This text has no query.")
+    )
+    if word == "COPY" and export_bound and tool_name != "sql_export":
+        refusal += " To write a query's rows to a workspace file, use sql_export."
+    return refusal
+
+
 def create_postgresql_tools(context: ToolContext) -> List[Any]:
     """Create PostgreSQL tools with injected context.
 
@@ -114,6 +171,10 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
         """
         if not conn:
             return "Error: No PostgreSQL connection available"
+
+        refusal = _read_only_refusal("sql_query", query, export_bound=export_bound())
+        if refusal:
+            return refusal
 
         try:
             with conn.cursor() as cur:
@@ -199,7 +260,9 @@ def create_postgresql_tools(context: ToolContext) -> List[Any]:
         if not conn:
             return "Error: No PostgreSQL connection available"
 
-        refusal = export_refusal(context, path, overwrite=overwrite)
+        refusal = _read_only_refusal(
+            "sql_export", query, export_bound=True
+        ) or export_refusal(context, path, overwrite=overwrite)
         if refusal:
             return refusal
 

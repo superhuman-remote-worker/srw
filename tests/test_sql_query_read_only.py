@@ -63,12 +63,18 @@ class TestSqlQueryRefusesWrites:
         out = sql_query.invoke({"query": query})
 
         assert _ids(pg_url) == _ROWS
-        assert out.startswith(("Error executing query", "Query executed but"))
+        assert out.startswith(("Refused: sql_query", "Error executing query"))
 
     def test_a_lone_commit_does_not_open_the_next_call(self, sql_query, pg_url):
-        sql_query.invoke({"query": "COMMIT"})
-        out = sql_query.invoke({"query": "DELETE FROM t WHERE id = 1"})
+        first = sql_query.invoke({"query": "COMMIT"})
+        out = sql_query.invoke(
+            {
+                "query": "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) "
+                "SELECT * FROM d"
+            }
+        )
 
+        assert first.startswith("Refused: sql_query")
         assert "read-only transaction" in out
         assert _ids(pg_url) == _ROWS
 
@@ -106,6 +112,97 @@ class TestSqlQueryStillReads:
         out = sql_query.invoke({"query": "SELECT generate_series(1, 150) AS g"})
 
         assert out.endswith("... showing 100 of 150 rows")
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "(SELECT 2 AS id)",
+            "/* the second row */ SELECT 2 AS id",
+            "-- the second row\nSELECT 2 AS id",
+            "select 2 as id",
+            "VALUES (2)",
+            "TABLE t",
+            "EXPLAIN SELECT 2 AS id",
+            "SHOW server_version_num",
+        ],
+    )
+    def test_every_kind_of_query_still_runs(self, sql_query, query):
+        out = sql_query.invoke({"query": query})
+
+        assert out.startswith("Columns: "), out
+
+
+def _server_file(pg_url, path):
+    """What the database server's filesystem holds at ``path``, or None."""
+    with psycopg.connect(pg_url, autocommit=True) as admin:
+        return admin.execute("SELECT pg_stat_file(%s, true)", (path,)).fetchone()[0]
+
+
+class TestSqlQueryRunsNothingOnTheServer:
+    """A superuser login (the test container's) can write server files and run
+    programs with COPY, inside a read-only transaction too. sql_query ran
+    them (2026-11-27); it now runs only queries."""
+
+    def test_the_read_only_transaction_alone_lets_copy_write(self, pg_url):
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            assert admin.execute(
+                "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
+            ).fetchone()[0]
+            with admin.transaction():
+                admin.execute("SET TRANSACTION READ ONLY")
+                admin.execute("COPY (SELECT 1) TO '/tmp/srw_control'")
+
+        assert _server_file(pg_url, "/tmp/srw_control") is not None
+
+    @pytest.mark.parametrize(
+        ("query", "path"),
+        [
+            ("COPY (SELECT 1) TO '/tmp/srw_copy_query'", "/tmp/srw_copy_query"),
+            ("COPY t TO '/tmp/srw_copy_table'", "/tmp/srw_copy_table"),
+            (
+                "COPY (SELECT 1) TO PROGRAM 'touch /tmp/srw_copy_program'",
+                "/tmp/srw_copy_program",
+            ),
+            (
+                "DO $$ BEGIN EXECUTE 'COPY (SELECT 1) TO ''/tmp/srw_do'''; END $$",
+                "/tmp/srw_do",
+            ),
+            (
+                "/* SELECT */ COPY (SELECT 1) TO '/tmp/srw_block_comment'",
+                "/tmp/srw_block_comment",
+            ),
+            (
+                "/* /* */ SELECT */ COPY (SELECT 1) TO '/tmp/srw_nested'",
+                "/tmp/srw_nested",
+            ),
+            (
+                "-- SELECT\nCOPY (SELECT 1) TO '/tmp/srw_line_comment'",
+                "/tmp/srw_line_comment",
+            ),
+            (
+                "-- SELECT\rCOPY (SELECT 1) TO '/tmp/srw_cr_comment'",
+                "/tmp/srw_cr_comment",
+            ),
+            ("  copy (select 1) to '/tmp/srw_lower_case'", "/tmp/srw_lower_case"),
+        ],
+    )
+    def test_copy_and_do_are_refused_and_write_no_file(
+        self, sql_query, pg_url, query, path
+    ):
+        out = sql_query.invoke({"query": query})
+
+        assert out.startswith("Refused: sql_query runs one read-only query"), out
+        assert _server_file(pg_url, path) is None
+
+    @pytest.mark.parametrize(
+        ("query", "word"),
+        [("CALL p()", "CALL"), ("LOAD 'auto_explain'", "LOAD"), ("", "")],
+    )
+    def test_other_statements_are_refused_by_name(self, sql_query, query, word):
+        out = sql_query.invoke({"query": query})
+
+        assert out.startswith("Refused: sql_query")
+        assert (f"starts with {word}." if word else "has no query") in out
 
 
 class _SlowRollback:

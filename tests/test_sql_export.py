@@ -485,22 +485,53 @@ class TestSqlExportRefusesWrites:
         out = pg["sql_export"].invoke({"query": query, "path": "out.csv"})
 
         assert _ids(pg_url) == _ROWS
-        assert out.startswith("Error executing query")
+        assert out.startswith(("Refused: sql_export", "Error executing query"))
         assert _files(tmp_path) == []
 
     def test_a_lone_commit_does_not_open_the_next_call(self, pg, pg_url, tmp_path):
         first = pg["sql_export"].invoke({"query": "COMMIT", "path": "out.csv"})
         out = pg["sql_export"].invoke(
-            {"query": "DELETE FROM t WHERE id = 1 RETURNING id", "path": "out.csv"}
+            {
+                "query": "WITH d AS (DELETE FROM t WHERE id = 1 RETURNING id) "
+                "SELECT * FROM d",
+                "path": "out.csv",
+            }
         )
 
-        assert first == (
-            "Query executed but returned no result set. sql_export needs a "
-            "SELECT query."
-        )
+        assert first.startswith("Refused: sql_export runs one read-only query")
         assert "read-only transaction" in out
         assert _ids(pg_url) == _ROWS
         assert _files(tmp_path) == []
+
+
+class TestSqlExportRunsNothingOnTheServer:
+    @pytest.mark.parametrize(
+        ("query", "path"),
+        [
+            ("COPY (SELECT 1) TO '/tmp/srw_export_copy'", "/tmp/srw_export_copy"),
+            (
+                "COPY (SELECT 1) TO PROGRAM 'touch /tmp/srw_export_program'",
+                "/tmp/srw_export_program",
+            ),
+        ],
+    )
+    def test_copy_is_refused_and_writes_no_file_anywhere(
+        self, pg, pg_url, tmp_path, query, path
+    ):
+        out = pg["sql_export"].invoke({"query": query, "path": "out.csv"})
+
+        assert out.startswith("Refused: sql_export runs one read-only query"), out
+        assert _files(tmp_path) == []
+        with psycopg.connect(pg_url, autocommit=True) as admin:
+            found = admin.execute("SELECT pg_stat_file(%s, true)", (path,)).fetchone()[
+                0
+            ]
+        assert found is None
+
+    def test_sql_query_points_a_copy_to_sql_export(self, pg):
+        out = pg["sql_query"].invoke({"query": "COPY t TO STDOUT"})
+
+        assert out.endswith("use sql_export.")
 
 
 class TestOneCallAtATimeOnTheConnection:
