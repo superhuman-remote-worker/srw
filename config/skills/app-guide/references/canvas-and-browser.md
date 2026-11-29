@@ -94,14 +94,20 @@ The shipped file renderers support:
 - PNG, JPEG, WebP, and GIF raster images.
 
 SVG, PDF, Mermaid, and compiled full-document LaTeX are not supported file
-Canvas renderers today.
+Canvas renderers today; an SVG file is refused with the advice to put the SVG
+inline in an HTML page.
 
-Strict `html`—and `auto` when it detects an HTML file—is deliberately inert:
-scripts, forms, animations, style blocks, external resources, embedded data
-assets, and other active content are removed. For a mockup, visualization,
-widget, or small game that needs CSS or inline JavaScript, the agent can
-explicitly choose `html-interactive` only when that value appears in its
-current `set_canvas` schema. `auto` never selects it. Interactive HTML runs in
+Strict `html` is deliberately inert: scripts, forms, animations, style
+blocks, external resources, embedded data assets, and other active content
+are removed, and the agent is told what was removed. With `auto`, a plain
+HTML file is shown strictly too, but an HTML file with its own scripts,
+styles, or SVG is not shown stripped: the agent is asked to choose
+`html-interactive` to run it or `html` to show it stripped. For a mockup,
+visualization, widget, or small game that needs CSS or inline JavaScript, the
+agent can explicitly choose `html-interactive` only when that value appears
+in its current `set_canvas` schema. `auto` never selects it. A chart is one
+`set_canvas` call that fills the `charts` skill's page template with the data
+and shows it with `html-interactive`. Interactive HTML runs in
 an opaque, no-network sandbox with no forms, popups, storage, parent-page
 access, or external and sibling resources; every CSS, script, image, and font
 must be in the one bounded HTML file. It is an isolated artifact, not a live

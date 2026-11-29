@@ -44,11 +44,12 @@ _LOGICAL_STATE_FIELDS = (
 
 
 _RENDERER_DESCRIPTION = (
-    "How the Cockpit shows a file. 'auto' picks by the file and shows .html "
-    "strictly ('html'): its scripts, styles and SVG are removed. Name "
+    "How the Cockpit shows a file. 'auto' picks by the file; for an .html "
+    "with its own scripts, styles or SVG it asks you to choose. Name "
     "'html-interactive' for a chart, a diagram or any page with its own CSS or "
     "script; it runs in a sandbox with no network, so everything must be "
-    "inline. A fill with data uses 'html-interactive' by itself."
+    "inline. 'html' shows a page stripped of its scripts, styles and SVG. A "
+    "fill with data uses 'html-interactive' by itself."
 )
 _TEMPLATE_DESCRIPTION = (
     "workspace_file only, with data: a page template from a skill, under "
@@ -451,6 +452,24 @@ class _SetLiveBrowserCanvasArguments(BaseModel):
         return self
 
 
+def _strict_note(renderer: Any, removed: tuple[str, ...]) -> str | None:
+    """One fixed sentence from the strict-renderer advisory (part 3)."""
+    if not removed:
+        return None
+    tags = ", ".join(f"<{name}>" for name in removed)
+    if renderer == "markdown":
+        return (
+            f"The Canvas removed {tags} from this Markdown. For a chart or a "
+            "designed page, write an .html file and present it with renderer "
+            "'html-interactive'."
+        )
+    return (
+        f"The Canvas shows this page as strict HTML, which removed its {tags}. "
+        "To show the page as written, call set_canvas again with renderer "
+        "'html-interactive' (it has no network, so everything must be inline)."
+    )
+
+
 def get_canvas_metadata() -> Dict[str, Dict[str, Any]]:
     """Return registry metadata for the Canvas category."""
     return CANVAS_TOOLS_METADATA.copy()
@@ -813,6 +832,11 @@ def create_canvas_tools(context: ToolContext) -> list[Any]:
         if page_written:
             # Also the transport's cue that a file changed (file.checkpoint).
             state["page_written"] = path
+        note = _strict_note(
+            state.get("renderer"), getattr(result, "strict_removed", ())
+        )
+        if note:
+            state["note"] = note
         return state
 
     @tool(args_schema=_NoCanvasArguments)

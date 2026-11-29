@@ -418,6 +418,10 @@ def test_canvas_guide_keeps_renderer_handoff_and_availability_boundaries():
     assert "svg, pdf, mermaid" in body and "are not supported" in body
     assert "scripts, forms, animations" in body
     assert "html-interactive" in body and "`auto` never selects it" in body
+    assert "the agent is told what was removed" in body
+    assert "is not shown stripped" in body and "show it stripped" in body
+    assert "inline in an html page" in body
+    assert "fills the `charts` skill's page template" in body
     assert "opaque, no-network sandbox" in body
     assert "every css, script, image, and font" in body
     assert "live preview" in body and "deployment enables" in body

@@ -458,10 +458,42 @@ class CanvasClientError(RuntimeError):
 
 @dataclass(frozen=True, slots=True)
 class CanvasSetResult:
-    """Internal set response plus its non-model-visible mutation signal."""
+    """Internal set response plus its non-model-visible mutation signal.
+
+    ``strict_removed`` names the tags the strict renderer removes from the
+    presented file (the ``X-Canvas-Strict-Removed`` advisory), filtered to
+    the closed vocabulary below; empty when nothing is removed or the
+    orchestrator predates the advisory."""
 
     state: dict[str, Any]
     changed: bool
+    strict_removed: tuple[str, ...] = ()
+
+
+#: The tags the orchestrator's advisory may name (its strict forbid lists
+#: without ``base`` and ``meta``; tests compare the two). Anything else in the
+#: header is dropped, so no orchestrator text reaches the model.
+CANVAS_STRICT_REMOVED_TAGS = frozenset(
+    {
+        "button",
+        "embed",
+        "form",
+        "iframe",
+        "img",
+        "input",
+        "link",
+        "object",
+        "script",
+        "select",
+        "style",
+        "svg",
+        "textarea",
+        "video",
+    }
+)
+#: The agent's opt-in to D5: ``auto`` refuses an ``.html`` with its own
+#: scripts, styles or SVG instead of showing it stripped.
+CANVAS_AGENT_HEADERS = {"X-SRW-Canvas-Agent": "html-needs-renderer"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -501,6 +533,11 @@ _CANVAS_PUBLIC_ERROR_MESSAGES = {
     "canvas_cleared": "Canvas is cleared",
     "canvas_file_not_found": "Canvas file was not found",
     "canvas_file_too_large": "Canvas content is too large",
+    "canvas_html_needs_renderer": (
+        "This page has its own scripts, styles or SVG. Call set_canvas again "
+        "with renderer 'html-interactive' to run it, or 'html' to show it "
+        "stripped."
+    ),
     "canvas_image_too_large": "Canvas image is too large",
     "canvas_not_file": "Canvas is not file-backed",
     "canvas_office_unavailable": (
@@ -512,6 +549,10 @@ _CANVAS_PUBLIC_ERROR_MESSAGES = {
     "canvas_port_reserved": "Canvas application port is reserved",
     "canvas_regular_file_required": "Canvas sources must be regular files",
     "canvas_replaced": "Canvas source was replaced; inspect it and try again",
+    "canvas_svg_unsupported": (
+        "The Canvas does not show SVG files. Put the SVG inline in an .html "
+        "page and present that with renderer 'html-interactive'."
+    ),
     "canvas_symlink_rejected": "Canvas paths may not contain symlinks",
     "invalid_canvas_image": "Canvas image is invalid or unsafe",
     "invalid_canvas_entry_path": "Canvas application entry path is invalid",
@@ -2425,6 +2466,7 @@ class OrchestratorClient:
             response = await self._client.post(
                 url,
                 json=payload,
+                headers=CANVAS_AGENT_HEADERS,
                 timeout=CANVAS_REQUEST_TIMEOUT_SECONDS,
             )
         except httpx.RequestError:
@@ -2456,7 +2498,16 @@ class OrchestratorClient:
                 "invalid_canvas_response",
                 "Canvas service returned an invalid response",
             )
-        return CanvasSetResult(state=data, changed=changed)
+        removed_header = response.headers.get("X-Canvas-Strict-Removed") or ""
+        strict_removed = tuple(
+            sorted(
+                {name.strip() for name in removed_header.split(",")}
+                & CANVAS_STRICT_REMOVED_TAGS
+            )
+        )
+        return CanvasSetResult(
+            state=data, changed=changed, strict_removed=strict_removed
+        )
 
     async def clear_thread_canvas(self, thread_id: str) -> CanvasClearResult | None:
         """Clear ``main`` through the internal delegated-user Canvas adapter.

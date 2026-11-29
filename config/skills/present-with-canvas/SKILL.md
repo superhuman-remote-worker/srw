@@ -45,9 +45,14 @@ needs style blocks or inline JavaScript, explicitly choose
 `renderer="html-interactive"`. This mode preserves the document's HTML, CSS, and
 inline scripts inside an opaque-origin sandbox. It has no network access, forms,
 popups, storage, parent-page access, or external/relative resources, so inline
-every required CSS, script, image, and font. `auto` never selects this mode.
-Keep the file bounded and self-contained, and do not describe it as a live
-workspace application.
+every required CSS, script, image, and font. `auto` never selects this mode;
+with `auto`, a page that has its own scripts, styles, or SVG is refused with a
+request to name `html-interactive` or `html`. Keep the file bounded and
+self-contained, and do not describe it as a live workspace application.
+
+For a chart, use the `charts` skill's page template instead of writing a page:
+one `set_canvas` call with `template` and `data` writes it under
+`output/charts/` and shows it.
 
 When the mockup is for a real organization, place, or product, show its real
 material instead of drawn stand-ins. Download its logo, a few key photos, and

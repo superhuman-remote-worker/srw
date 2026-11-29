@@ -23,6 +23,7 @@ from contextlib import asynccontextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import PurePosixPath
 from typing import Any, Awaitable, Callable, Literal
 from uuid import UUID
@@ -126,6 +127,90 @@ _TEXT_EXTENSIONS = frozenset(
     }
 )
 _HTML_EXTENSIONS = frozenset({".html", ".htm"})
+
+#: The tags the Cockpit's strict renderers remove: ``renderCanvasStaticHtml``
+#: and ``renderCanvasMarkdown`` FORBID_TAGS in ``canvas-rendering.ts``
+#: (tests/test_canvas_strict_advisory.py compares the lists).
+STRICT_HTML_FORBIDDEN_TAGS = frozenset(
+    {
+        "base",
+        "button",
+        "embed",
+        "form",
+        "iframe",
+        "input",
+        "link",
+        "meta",
+        "object",
+        "script",
+        "select",
+        "style",
+        "svg",
+        "textarea",
+        "video",
+    }
+)
+MARKDOWN_FORBIDDEN_TAGS = frozenset(
+    {"form", "iframe", "img", "object", "script", "style", "svg"}
+)
+#: Removed too, but invisible on the page, so never worth a word to the agent.
+_UNREPORTED_TAGS = frozenset({"base", "meta"})
+#: What makes an ``.html`` need a renderer choice under ``auto`` (D5).
+SCRIPTED_HTML_TAGS = frozenset({"script", "style", "svg"})
+#: The agent's opt-in to D5's refusal: a request header, because the set
+#: request body forbids unknown keys and an older agent must keep today's
+#: behaviour (canvas_native_visuals part 3, rollout).
+CANVAS_AGENT_HEADER = "X-SRW-Canvas-Agent"
+CANVAS_AGENT_HTML_NEEDS_RENDERER = "html-needs-renderer"
+#: The advisory's response header beside ``X-Canvas-Mutation-Changed``.
+STRICT_REMOVED_HEADER = "X-Canvas-Strict-Removed"
+
+
+class _StartTags(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self.names: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        self.names.add(tag.lower())
+
+    def handle_startendtag(self, tag: str, attrs: Any) -> None:
+        self.names.add(tag.lower())
+
+
+def strict_removed_tags(data: bytes, renderer: str) -> tuple[str, ...]:
+    """The tags a strict renderer removes from these bytes, sorted; empty for
+    any other renderer. A closed vocabulary (the forbid lists), so the names
+    can cross to the agent; ``base`` and ``meta`` are left out because they
+    show nothing either way."""
+
+    if renderer == "html":
+        forbidden = STRICT_HTML_FORBIDDEN_TAGS
+    elif renderer == "markdown":
+        forbidden = MARKDOWN_FORBIDDEN_TAGS
+    else:
+        return ()
+    parser = _StartTags()
+    try:
+        parser.feed(data.decode("utf-8", errors="replace"))
+        parser.close()
+    except Exception:  # noqa: BLE001 - an advisory never fails a presentation
+        return ()
+    return tuple(sorted((parser.names & forbidden) - _UNREPORTED_TAGS))
+
+
+def html_needs_renderer(file: "ValidatedCanvasFile", requested_renderer: str) -> bool:
+    """D5: ``auto`` resolved an ``.html`` that has its own scripts, styles or
+    SVG to strict ``html``. Only a new presentation asks this, and only for an
+    agent that sent the opt-in header; a stored one keeps its renderer."""
+
+    return (
+        requested_renderer == "auto"
+        and file.renderer == "html"
+        and bool(SCRIPTED_HTML_TAGS & set(strict_removed_tags(file.data, "html")))
+    )
+
+
 _IMAGE_EXTENSIONS = frozenset({".gif", ".jpeg", ".jpg", ".png", ".webp"})
 _OFFICE_MEDIA_BY_EXTENSION = {
     ".docx": (
@@ -514,6 +599,15 @@ def validate_canvas_bytes(
     detected = _magic_media_type(data)
     renderer: Literal["markdown", "text", "html", "html-interactive", "image", "office"]
     media_type: str
+
+    if extension == ".svg" or detected == "image/svg+xml":
+        # Never a raster image, and no Canvas renderer shows SVG as a file.
+        # Name the way that works instead of "invalid or unsafe image".
+        raise CanvasFileError(
+            422,
+            "canvas_svg_unsupported",
+            "SVG files are not shown on the Canvas; inline the SVG in an HTML page",
+        )
 
     office_media_type = _office_media_type(extension, detected)
     if office_media_type is not None:
@@ -1768,14 +1862,22 @@ class ThreadWorkspaceFileGateway:
 
 
 __all__ = [
+    "CANVAS_AGENT_HEADER",
+    "CANVAS_AGENT_HTML_NEEDS_RENDERER",
     "CanvasFileError",
     "CanvasResponseLease",
+    "MARKDOWN_FORBIDDEN_TAGS",
     "RawWorkspaceFile",
+    "SCRIPTED_HTML_TAGS",
+    "STRICT_HTML_FORBIDDEN_TAGS",
+    "STRICT_REMOVED_HEADER",
     "ThreadWorkspaceFileGateway",
     "ValidatedCanvasFile",
     "acquire_canvas_response_lease",
     "canonical_workspace_path",
     "current_workspace_generation",
+    "html_needs_renderer",
+    "strict_removed_tags",
     "validate_canvas_bytes",
     "vm_canvas_write_authority",
 ]
