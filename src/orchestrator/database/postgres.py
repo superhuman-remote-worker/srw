@@ -57242,7 +57242,7 @@ class PostgresDB:
         replacement_subagents: Dict[str, Any] | None = None,
         expected_description: str | None = None,
         replacement_description: str | None = None,
-        expected_persona: str | None = None,
+        expected_persona: str | Sequence[str] | None = None,
         replacement_persona: str | None = None,
     ) -> Dict[str, Any] | None:
         """Additive seed upgrade (services.default_experts.upgrade_managed_seed).
@@ -57257,7 +57257,8 @@ class PostgresDB:
         The optional description pair replaces the description (column and
         ``config.description``) only where it still equals the expected text,
         compared after stripping; any other description is the operator's.
-        The persona pair does the same for ``prompts.persona``.
+        The persona pair does the same for ``prompts.persona``; the expected
+        side may name several shipped texts (a seed that shipped two).
         """
         repair = (expected_seed_version, expected_subagents, replacement_subagents)
         if any(value is not None for value in repair) and any(
@@ -57296,10 +57297,16 @@ class PostgresDB:
                 if str(config.get("description") or "").strip() == expected:
                     config["description"] = replacement_description
             prompts = dict(current.get("prompts") or {})
-            if expected_persona is not None and (
-                str(prompts.get("persona") or "").strip() == expected_persona.strip()
-            ):
-                prompts["persona"] = replacement_persona
+            if expected_persona is not None:
+                shipped = (
+                    (expected_persona,)
+                    if isinstance(expected_persona, str)
+                    else tuple(expected_persona)
+                )
+                if str(prompts.get("persona") or "").strip() in {
+                    text.strip() for text in shipped
+                }:
+                    prompts["persona"] = replacement_persona
             row = await self.fetchrow(
                 "UPDATE experts SET seed_version=$2,description=COALESCE($3,description),version=version+1,updated_at=now() WHERE id=$1 RETURNING *",
                 current["id"],
