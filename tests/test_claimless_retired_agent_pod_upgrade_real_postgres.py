@@ -433,6 +433,9 @@ async def _application_data(database):
 #: Tables a migration published after the capture drops on purpose, so the
 #: upgrade cannot keep their rows: users' and projects' provider keys (0580).
 DROPPED_BY_LATER_MIGRATIONS = frozenset({"user_api_keys", "project_api_keys"})
+#: Rows a migration published after the capture adds on purpose: the
+#: model_selection backfill's marker (0583).
+ADDED_BY_LATER_MIGRATIONS = {"system_settings": ("key", {"models.selection_backfill"})}
 
 
 def _project(before, after):
@@ -443,6 +446,9 @@ def _project(before, after):
         if table in DROPPED_BY_LATER_MIGRATIONS:
             continue
         _, rows = after[table]
+        if table in ADDED_BY_LATER_MIGRATIONS:
+            column, values = ADDED_BY_LATER_MIGRATIONS[table]
+            rows = [row for row in rows if row.get(column) not in values]
         projected[table] = (
             columns,
             sorted(

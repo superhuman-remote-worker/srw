@@ -119,7 +119,7 @@ async def admin_get_model_access(
     dependencies: ModelCatalogDependencies = Depends(get_model_catalog_dependencies),
 ) -> dict[str, Any]:
     """Who may use one catalog row: ``everyone``, or ``restricted`` to the
-    listed users and projects (restricted_models.md). Admins always may."""
+    listed users and projects. Admins always may."""
     await dependencies.require_admin(request)
     return await dependencies.service.get_model_access(catalog_id)
 
