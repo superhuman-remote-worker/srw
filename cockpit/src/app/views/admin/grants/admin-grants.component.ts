@@ -4,12 +4,56 @@ import {SidebarToggleComponent} from '../../../shell/sidebar-toggle/sidebar-togg
 import {AdminGrantsService, ScopeKind} from '../../../core/services/admin-grants.service';
 import {AdminUsersService} from '../../../core/services/admin-users.service';
 import {ApiService} from '../../../core/services/api.service';
-import {Expert, GrantCatalogEntry} from '../../../core/models/api.model';
+import {AdminModelsService} from '../../../core/services/admin-models.service';
+import {AdminProvidersService} from '../../../core/services/admin-providers.service';
+import {CatalogModel, Expert, GrantCatalogEntry} from '../../../core/models/api.model';
 import {normalizePermissionMode} from '../../../core/models/permission-mode';
-import {TranslocoPipe} from '@jsverse/transloco';
+import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {RouterLink} from '@angular/router';
+import {AppMultiSelectComponent, MultiSelectOption} from '../../../ui/multi-select';
+import {AppButtonComponent} from '../../../ui/button';
 
 const INHERIT = '__inherit__';
+const MODEL_SELECTION = 'model_selection';
+
+/**
+ * The model_selection picker's options: every catalog row (disabled ones too),
+ * labelled "Display label · model_id · provider or endpoint", then an id the
+ * list holds that is no longer a catalog model id, labelled by `stale` so
+ * unticking it removes it.
+ */
+export function modelSelectionOptions(
+  rows: readonly CatalogModel[],
+  endpoints: readonly {id: string; label: string}[],
+  listed: readonly string[],
+  stale: (id: string) => string,
+): MultiSelectOption[] {
+  const endpointLabel = new Map(endpoints.map((e) => [String(e.id), e.label]));
+  const out: MultiSelectOption[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (seen.has(row.model_id)) continue;
+    seen.add(row.model_id);
+    const where =
+      row.provider_kind === 'endpoint'
+        ? (endpointLabel.get(row.provider_ref) ?? row.provider_ref)
+        : row.provider_ref;
+    const label = [row.display_label || row.model_id, row.model_id, where].join(' · ');
+    out.push({value: row.model_id, label});
+  }
+  for (const id of listed) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push({value: id, label: stale(id)});
+  }
+  return out;
+}
+
+function sameIds(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const set = new Set(a);
+  return b.every((id) => set.has(id));
+}
 
 /**
  * Admin → Grants panel: set/revoke capability grants per user/project/global.
@@ -20,7 +64,7 @@ const INHERIT = '__inherit__';
   selector: 'app-admin-grants',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [FormsModule, SidebarToggleComponent, TranslocoPipe, RouterLink],
+  imports: [FormsModule, SidebarToggleComponent, TranslocoPipe, RouterLink, AppMultiSelectComponent, AppButtonComponent],
   template: `
     <div class="admin-page">
       <div class="admin-container">
@@ -130,11 +174,39 @@ const INHERIT = '__inherit__';
                             <option [value]="o">{{ o }}</option>
                           }
                         </select>
+                      } @else if (k === 'model_selection') {
+                        <!-- Ticks are a draft: nothing is written until Save
+                             (or Allow all models), and the draft belongs to the
+                             scope it was made in. -->
+                        <div class="model-list" data-testid="model-selection">
+                          <app-multi-select
+                            [options]="modelOptions()"
+                            [selected]="modelSelection()"
+                            [label]="'grants.modelSelection.none' | transloco"
+                            [filterPlaceholder]="'grants.modelSelection.filter' | transloco"
+                            [disabled]="listSaving()"
+                            (selectionChange)="onModelSelection($event)"
+                          />
+                          <div class="model-list-actions">
+                            <app-button variant="primary" size="sm" data-testid="model-selection-save"
+                                        [loading]="listSaving()"
+                                        [disabled]="!modelListDirty() || listSaving()"
+                                        (clicked)="saveModelList()">
+                              {{ 'grants.modelSelection.save' | transloco }}
+                            </app-button>
+                            <app-button variant="secondary" size="sm" data-testid="model-selection-allow-all"
+                                        [disabled]="(storedModelList() === null && !modelListDirty()) || listSaving()"
+                                        (clicked)="allowAllModels()">
+                              {{ 'grants.modelSelection.allowAll' | transloco }}
+                            </app-button>
+                            @if (modelListDirty()) {
+                              <span class="unsaved">{{ 'grants.modelSelection.unsaved' | transloco }}</span>
+                            }
+                          </div>
+                          <span class="capability-desc">{{ 'grants.modelSelection.hint' | transloco }}</span>
+                        </div>
                       } @else {
-                        <input type="text" [ngModel]="listText(k)"
-                               (ngModelChange)="listDraft.set($event)"
-                               (blur)="applyList(k, listDraft())"
-                               placeholder="model ids, comma-separated — empty = all" />
+                        <span class="muted">{{ fmt(storedList(k)) }}</span>
                       }
                     </td>
                   </tr>
@@ -179,6 +251,9 @@ const INHERIT = '__inherit__';
       display: block; margin-top: 0.2rem; max-width: 46ch;
       color: var(--text-muted); font-size: 0.8rem; line-height: 1.35;
     }
+    .model-list { display: flex; flex-direction: column; gap: 0.4rem; min-width: 16rem; max-width: 32rem; }
+    .model-list-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+    .unsaved { color: var(--warning, #b45309); font-size: 0.8rem; }
     .banner { margin-top: 1rem; padding: 0.5rem 0.75rem; border-radius: var(--radius-control); }
     .banner.err { background: var(--danger-tint); color: var(--danger); }
     .banner.info {
@@ -212,10 +287,16 @@ export class AdminGrantsComponent implements OnInit {
   readonly svc = inject(AdminGrantsService);
   readonly users = inject(AdminUsersService);
   private readonly api = inject(ApiService);
+  private readonly catalog = inject(AdminModelsService);
+  private readonly providers = inject(AdminProvidersService);
+  private readonly transloco = inject(TranslocoService);
 
   scopeKind = signal<ScopeKind>('user');
   scopeId = signal<string | null>(null);
-  listDraft = signal('');
+  /** The unsaved model_selection ticks, tied to the scope they were made in,
+   *  so a scope switch never carries them to another user or project. */
+  readonly listDraft = signal<{scope: string; ids: string[]} | null>(null);
+  readonly listSaving = signal(false);
   projects = signal<{id: string; name: string}[]>([]);
   error = signal('');
   readonly expertTypes = ['worker', 'session'] as const;
@@ -235,8 +316,33 @@ export class AdminGrantsComponent implements OnInit {
     !!this.users.users().find((u) => u.id === this.scopeId())?.is_admin,
   );
 
+  private readonly scopeKey = computed(() => `${this.scopeKind()}:${this.scopeId() ?? ''}`);
+  /** The stored model_selection list for this scope; null = no row (every model). */
+  readonly storedModelList = computed<string[] | null>(() => this.storedList(MODEL_SELECTION));
+  private readonly currentDraft = computed(() => {
+    const draft = this.listDraft();
+    return draft && draft.scope === this.scopeKey() ? draft.ids : null;
+  });
+  /** What the picker shows ticked: the draft, else the stored list. */
+  readonly modelSelection = computed(() => this.currentDraft() ?? this.storedModelList() ?? []);
+  readonly modelListDirty = computed(() => {
+    const draft = this.currentDraft();
+    return draft !== null && !sameIds(draft, this.storedModelList() ?? []);
+  });
+  /** The full catalog, disabled rows included, plus any listed id it no longer holds. */
+  readonly modelOptions = computed(() =>
+    modelSelectionOptions(
+      this.catalog.models(),
+      this.providers.systemEndpoints(),
+      [...(this.storedModelList() ?? []), ...(this.currentDraft() ?? [])],
+      (id) => this.transloco.translate('grants.modelSelection.stale', {id}),
+    ),
+  );
+
   ngOnInit(): void {
     this.users.loadUsers();
+    this.catalog.loadModels();
+    this.providers.loadSystemEndpoints();
     this.api.getProjects().subscribe({
       next: (ps) => this.projects.set((ps ?? []).map((p) => ({id: p.id, name: p.name}))),
       // A scope picker with no projects is honest about what it can offer; the
@@ -284,11 +390,13 @@ export class AdminGrantsComponent implements OnInit {
   onScopeKindChange(kind: ScopeKind): void {
     this.scopeKind.set(kind);
     this.scopeId.set(null);
+    this.listDraft.set(null);
     this.reload();
   }
 
   onScopeId(id: string | null): void {
     this.scopeId.set(id);
+    this.listDraft.set(null);
     this.reload();
   }
 
@@ -315,9 +423,14 @@ export class AdminGrantsComponent implements OnInit {
     return String(row.value_json);
   }
 
-  listText(key: string): string {
+  /** A list key's stored value for this scope; null when no row is set. */
+  storedList(key: string): string[] | null {
     const row = this.svc.grants().find((g) => g.key === key);
-    return Array.isArray(row?.value_json) ? (row!.value_json as string[]).join(', ') : '';
+    return Array.isArray(row?.value_json) ? (row!.value_json as string[]).map(String) : null;
+  }
+
+  onModelSelection(ids: string[]): void {
+    this.listDraft.set({scope: this.scopeKey(), ids});
   }
 
   apply(key: string, raw: string): void {
@@ -334,18 +447,46 @@ export class AdminGrantsComponent implements OnInit {
     }
   }
 
-  applyList(key: string, raw: string): void {
-    this.error.set('');
-    const ids = raw.split(',').map((s) => s.trim()).filter(Boolean);
-    const done = {
-      next: () => this.svc.load(this.scopeKind(), this.scopeId()),
-      error: (e: unknown) => this.error.set(this.detail(e)),
-    };
-    if (ids.length === 0) {
-      this.svc.deleteGrant(this.scopeKind(), this.scopeId(), key).subscribe(done);
-    } else {
-      this.svc.setGrant(this.scopeKind(), this.scopeId(), key, ids).subscribe(done);
+  /** Write the ticked list once. An empty list removes the row (every model
+   *  allowed), as Allow all models does. */
+  saveModelList(): void {
+    if (!this.modelListDirty() || this.listSaving()) return;
+    const ids = this.modelSelection();
+    this.writeModelList(ids.length ? ids : null);
+  }
+
+  /** Remove the list for this scope: every model the access settings allow. */
+  allowAllModels(): void {
+    if (this.listSaving()) return;
+    if (this.storedModelList() === null) {
+      this.listDraft.set(null);
+      return;
     }
+    this.writeModelList(null);
+  }
+
+  private writeModelList(ids: string[] | null): void {
+    this.error.set('');
+    this.listSaving.set(true);
+    const kind = this.scopeKind();
+    const id = this.scopeId();
+    const request =
+      ids === null
+        ? this.svc.deleteGrant(kind, id, MODEL_SELECTION)
+        : this.svc.setGrant(kind, id, MODEL_SELECTION, ids);
+    request.subscribe({
+      next: () => {
+        this.listSaving.set(false);
+        this.listDraft.set(null);
+        this.svc.load(kind, id);
+      },
+      // The server names an id that is not a catalog model; the draft stays
+      // so the admin can untick it.
+      error: (e: unknown) => {
+        this.listSaving.set(false);
+        this.error.set(this.detail(e));
+      },
+    });
   }
 
   private detail(err: unknown): string {

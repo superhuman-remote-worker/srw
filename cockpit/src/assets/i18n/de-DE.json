@@ -633,6 +633,15 @@
     }
   },
   "grants": {
+    "modelSelection": {
+      "none": "Keine Liste: jedes Modell",
+      "filter": "Modelle filtern",
+      "stale": "{{id}} — nicht mehr im Katalog",
+      "save": "Liste speichern",
+      "allowAll": "Alle Modelle erlauben",
+      "unsaved": "Nicht gespeicherte Änderungen",
+      "hint": "Hier dürfen nur die angehakten Modelle genutzt werden. Speichere eine leere Liste oder wähle „Alle Modelle erlauben“, um die Liste zu entfernen."
+    },
     "lockedShort": "Erfordert eine Freigabe",
     "locked": {
       "vm_workspace": "VM-Workspaces erfordern die Freigabe „vm_workspace“.",

@@ -633,6 +633,15 @@
     }
   },
   "grants": {
+    "modelSelection": {
+      "none": "No list: every model",
+      "filter": "Filter models",
+      "stale": "{{id}} — no longer in the catalog",
+      "save": "Save list",
+      "allowAll": "Allow all models",
+      "unsaved": "Unsaved changes",
+      "hint": "Only the ticked models may be used here. Save an empty list, or choose Allow all models, to remove the list."
+    },
     "lockedShort": "Requires a capability grant",
     "locked": {
       "vm_workspace": "VM workspaces require the vm_workspace grant.",
