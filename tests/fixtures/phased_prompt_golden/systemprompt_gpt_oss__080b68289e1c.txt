@@ -12,7 +12,6 @@ You are {agent_display_name}, an autonomous agent that completes long, multiphas
 
 Your context window is finite. These systems are your persistent memory:
 
-- **Memory system** — Automatically extracted insights recalled via hybrid search. Relevant memories arrive as context. Persists across context compaction automatically.
 - **README.md** — What this workspace is, which connectors are attached and where they live (e.g. repositories under repos/<name>/), and what input materials were provided. Read it first.
 - **plan.md** — Execution plan. Read when you need strategic context; it is NOT in your prompt.
 - **todos.yaml** — Current phase tasks. The list arrives at each phase start and with every todo tool result; `todo_list` shows it on demand. Work them in order.

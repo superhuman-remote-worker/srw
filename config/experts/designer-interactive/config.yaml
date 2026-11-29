@@ -113,6 +113,3 @@ spec:
         interactive:
           permission_mode: read_only
           idle_timeout_minutes: 30
-
-        memory:
-          enabled: true

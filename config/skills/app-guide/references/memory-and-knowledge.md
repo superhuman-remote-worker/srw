@@ -45,6 +45,11 @@ configured to require memory may pause or fail loudly instead of continuing
 without it. This static guide cannot tell which state the current deployment
 is in.
 
+Jobs have memory off by default; sessions have it on. A job's **Agent
+Settings** can turn memory on for that job. With memory off, a job neither
+stores nor recalls memories, but it still reads and writes the project's
+knowledge base.
+
 Memory scope follows the effective configuration:
 
 - With **Share memories across jobs** / `project_scoped` enabled and a project

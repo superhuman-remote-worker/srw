@@ -188,10 +188,13 @@ _POST_SPLIT_OVERLAY_CHANGES: dict[str, tuple[str, ...]] = {
     # recall_hybrid (both roles).
     # Owner decision 2026-11-21: the per-job tool-call ceiling is off by
     # default (5000 -> 0), like every limit on a job's own work.
+    # Owner decision 2026-11-29: project memory is off for jobs (true ->
+    # false), a precaution until memory is reworked.
     "worker": (
         "memory.pipeline.writers",
         "memory.pipeline.retrievers",
         "limits.max_tool_calls_per_job",
+        "memory.enabled",
     ),
     "session": (
         "browser.security.blocked_domains",
