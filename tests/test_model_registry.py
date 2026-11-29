@@ -2,8 +2,9 @@
 
 Pins the post-chunk-6 contract:
 
-- Resolution chain is custom → system → catalog → ``UnknownModelError``.
-  No YAML fallback, no ``LLM_BASE_URL`` env-var inheritance.
+- Resolution is the catalog alone → ``UnknownModelError``. No YAML
+  fallback, no ``LLM_BASE_URL`` env-var inheritance, and no per-user or
+  system endpoint-model lookups (users' own endpoints were retired).
 - ``family_of`` is a sync prefix-pattern fallback for callers that don't
   have a catalog row in hand.
 - ``UnknownModelError``'s message points operators at the right admin
@@ -21,18 +22,31 @@ from shared.runtime.core.model_registry import (
     UnknownModelError,
     _catalog_row_to_meta,
     _endpoint_factory_provider,
-    _endpoint_row_to_meta,
     _factory_provider,
     family_of,
     register_catalog_lookup,
-    register_custom_lookup,
-    register_system_lookup,
     resolve_model,
 )
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _MODEL_CONFIG_MATRIX_YAML = _REPO_ROOT / "config" / "model_config_matrix.yaml"
+
+
+def _endpoint_row_to_meta(row: dict) -> ModelMeta:
+    """An endpoint-anchored catalog row, built from an endpoint-shaped dict
+    (``base_url``, ``label``, ``endpoint_id``): the meta builder every
+    endpoint-backed model goes through."""
+    catalog_row = {
+        k: v for k, v in row.items() if k not in ("base_url", "label", "display_name")
+    }
+    catalog_row.update(
+        provider_kind="endpoint",
+        provider_ref=row.get("endpoint_id"),
+        endpoint_base_url=row.get("base_url"),
+        endpoint_label=row.get("label"),
+    )
+    return _catalog_row_to_meta(catalog_row)
 
 
 def _load_yaml(path: Path) -> dict:
@@ -104,7 +118,7 @@ class TestEndpointMetaProviderResolution:
             "endpoint_id": "e1",
             "family": "gpt-5",
         }
-        assert _endpoint_row_to_meta(row, origin="system").provider == "codex"
+        assert _endpoint_row_to_meta(row).provider == "codex"
 
     def test_endpoint_row_generic_endpoint(self):
         row = {
@@ -113,7 +127,7 @@ class TestEndpointMetaProviderResolution:
             "label": "homelab",
             "endpoint_id": "e2",
         }
-        assert _endpoint_row_to_meta(row, origin="system").provider == "openai"
+        assert _endpoint_row_to_meta(row).provider == "openai"
 
     def test_catalog_endpoint_row_codex_proxy(self):
         row = {
@@ -159,20 +173,18 @@ class TestCodexContextWindowCap:
 
     def test_null_window_becomes_cap(self):
         # The live-wedge case: NULL row would otherwise inherit the family's ~1M.
-        meta = _endpoint_row_to_meta(self._codex_endpoint_row(None), origin="system")
+        meta = _endpoint_row_to_meta(self._codex_endpoint_row(None))
         assert meta.provider == "codex"
         assert meta.context_window == 400_000
 
     def test_oversized_window_clamped_to_cap(self):
-        meta = _endpoint_row_to_meta(
-            self._codex_endpoint_row(1_050_000), origin="system"
-        )
+        meta = _endpoint_row_to_meta(self._codex_endpoint_row(1_050_000))
         assert meta.context_window == 400_000
 
     def test_smaller_window_respected(self):
         # A deliberately-smaller admin window wins (cost control) — cap is a
         # ceiling, not a fixed value.
-        meta = _endpoint_row_to_meta(self._codex_endpoint_row(200_000), origin="system")
+        meta = _endpoint_row_to_meta(self._codex_endpoint_row(200_000))
         assert meta.context_window == 200_000
 
     def test_non_codex_window_untouched(self):
@@ -183,7 +195,7 @@ class TestCodexContextWindowCap:
             "endpoint_id": "e2",
             "context_window": 1_050_000,
         }
-        meta = _endpoint_row_to_meta(row, origin="system")
+        meta = _endpoint_row_to_meta(row)
         assert meta.provider == "openai"
         assert meta.context_window == 1_050_000
 
@@ -202,22 +214,20 @@ class TestCodexContextWindowCap:
 
     def test_env_override(self, monkeypatch):
         monkeypatch.setenv("CODEX_CONTEXT_WINDOW_CAP", "256000")
-        meta = _endpoint_row_to_meta(self._codex_endpoint_row(None), origin="system")
+        meta = _endpoint_row_to_meta(self._codex_endpoint_row(None))
         assert meta.context_window == 256_000
 
     def test_env_zero_disables_clamp(self, monkeypatch):
         # Kill-switch for the day OpenAI ships 1M-for-Codex: fall back to the
         # model's own window (None here → inherit family default downstream).
         monkeypatch.setenv("CODEX_CONTEXT_WINDOW_CAP", "0")
-        meta = _endpoint_row_to_meta(
-            self._codex_endpoint_row(1_050_000), origin="system"
-        )
+        meta = _endpoint_row_to_meta(self._codex_endpoint_row(1_050_000))
         assert meta.context_window == 1_050_000
 
     def test_malformed_env_falls_back_to_default(self, monkeypatch):
         # A typo must not silently un-cap and re-wedge sessions.
         monkeypatch.setenv("CODEX_CONTEXT_WINDOW_CAP", "banana")
-        meta = _endpoint_row_to_meta(self._codex_endpoint_row(None), origin="system")
+        meta = _endpoint_row_to_meta(self._codex_endpoint_row(None))
         assert meta.context_window == 400_000
 
     def test_null_window_on_sub_cap_family_uses_family_window(self):
@@ -240,7 +250,7 @@ class TestCodexContextWindowCap:
             "family": "codex-spark",
             "context_window": None,
         }
-        meta = _endpoint_row_to_meta(row, origin="system")
+        meta = _endpoint_row_to_meta(row)
         assert meta.provider == "codex"
         assert meta.context_window == 128_000
 
@@ -271,7 +281,7 @@ class TestCodexContextWindowCap:
             "family": "codex-spark",
             "context_window": None,
         }
-        assert _endpoint_row_to_meta(row, origin="system").context_window == 64_000
+        assert _endpoint_row_to_meta(row).context_window == 64_000
 
     def test_unknown_family_null_window_uses_matrix_default(self):
         # An unrecognised model resolves to the matrix ``default`` family, whose
@@ -286,7 +296,7 @@ class TestCodexContextWindowCap:
             "endpoint_id": "e1",
             "context_window": None,
         }
-        assert _endpoint_row_to_meta(row, origin="system").context_window == 128_000
+        assert _endpoint_row_to_meta(row).context_window == 128_000
 
 
 class TestFamilyOf:
@@ -413,12 +423,8 @@ class TestFamilyOf:
 class TestUnknownModels:
     @pytest.fixture(autouse=True)
     def _clear_hooks(self):
-        register_custom_lookup(None)
-        register_system_lookup(None)
         register_catalog_lookup(None)
         yield
-        register_custom_lookup(None)
-        register_system_lookup(None)
         register_catalog_lookup(None)
 
     @pytest.mark.asyncio
@@ -467,226 +473,6 @@ class TestCatalogCoverage:
         )
 
 
-class TestCustomEndpointLookup:
-    """Per-user custom endpoints take precedence over system + catalog."""
-
-    @pytest.fixture(autouse=True)
-    def _clear_hook(self):
-        register_custom_lookup(None)
-        register_system_lookup(None)
-        register_catalog_lookup(None)
-        yield
-        register_custom_lookup(None)
-        register_system_lookup(None)
-        register_catalog_lookup(None)
-
-    @pytest.mark.asyncio
-    async def test_custom_lookup_wins(self):
-        """A user-registered 'gpt-4o' should route to their endpoint."""
-        calls = []
-
-        async def fake_lookup(user_id, model_id, capability="chat"):
-            calls.append((user_id, model_id))
-            return {
-                "endpoint_id": "00000000-0000-0000-0000-000000000001",
-                "base_url": "https://my-vllm.example/v1",
-                "model_id": model_id,
-                "display_name": "My Private GPT-4o",
-                "family": "gpt-4o",
-                "context_window": 128000,
-                "reasoning_level": None,
-            }
-
-        register_custom_lookup(fake_lookup)
-
-        meta = await resolve_model("gpt-4o", user_id="user-1")
-        assert meta.origin == "custom"
-        assert meta.provider == "openai"
-        assert meta.base_url == "https://my-vllm.example/v1"
-        assert meta.endpoint_id == "00000000-0000-0000-0000-000000000001"
-        assert meta.api_key_ref is None
-        assert calls == [("user-1", "gpt-4o")]
-
-    @pytest.mark.asyncio
-    async def test_missing_custom_row_with_no_other_hooks_raises(self):
-        """No catalog or system hook, custom returns None → UnknownModelError."""
-
-        async def fake_lookup(user_id, model_id, capability="chat"):
-            return None
-
-        register_custom_lookup(fake_lookup)
-
-        with pytest.raises(UnknownModelError):
-            await resolve_model("gpt-4o", user_id="user-1")
-
-    @pytest.mark.asyncio
-    async def test_no_user_id_skips_hook(self):
-        """user_id=None never invokes the per-user hook."""
-        hook_called = False
-
-        async def fake_lookup(user_id, model_id, capability="chat"):
-            nonlocal hook_called
-            hook_called = True
-            return None
-
-        register_custom_lookup(fake_lookup)
-
-        with pytest.raises(UnknownModelError):
-            await resolve_model("gpt-4o", user_id=None)
-        assert hook_called is False
-
-    @pytest.mark.asyncio
-    async def test_hook_none_falls_to_unknown(self):
-        """Registering None (orchestrator shutdown path) must not raise
-        — but resolve_model itself does, since no other source matches."""
-        register_custom_lookup(None)
-        with pytest.raises(UnknownModelError):
-            await resolve_model("gpt-4o", user_id="user-1")
-
-    @pytest.mark.asyncio
-    async def test_custom_family_default_when_null(self):
-        async def fake_lookup(user_id, model_id, capability="chat"):
-            return {
-                "endpoint_id": "00000000-0000-0000-0000-000000000001",
-                "base_url": "https://x/v1",
-                "model_id": model_id,
-                "display_name": "X",
-                "family": None,
-                "context_window": None,
-                "reasoning_level": None,
-            }
-
-        register_custom_lookup(fake_lookup)
-        meta = await resolve_model("some-custom-id", user_id="user-1")
-        assert meta.family == "default"
-
-
-class TestSystemEndpointLookup:
-    """resolve_model() consults the system-scope hook after the user hook
-    and before the catalog. System rows are visible to all users."""
-
-    @pytest.fixture(autouse=True)
-    def _clear_hooks(self):
-        register_custom_lookup(None)
-        register_system_lookup(None)
-        register_catalog_lookup(None)
-        yield
-        register_custom_lookup(None)
-        register_system_lookup(None)
-        register_catalog_lookup(None)
-
-    @pytest.mark.asyncio
-    async def test_system_lookup_wins(self):
-        """A seeded system endpoint for 'gpt-4o' should route there."""
-
-        async def fake_sys(model_id, capability="chat"):
-            return {
-                "endpoint_id": "00000000-0000-0000-0000-0000000000aa",
-                "base_url": "http://vllm.ai.svc.cluster.local:8000/v1",
-                "model_id": model_id,
-                "display_name": "Shared vLLM",
-                "family": "gpt-4o",
-                "context_window": 128000,
-                "reasoning_level": None,
-            }
-
-        register_system_lookup(fake_sys)
-        meta = await resolve_model("gpt-4o")
-        assert meta.origin == "system"
-        assert meta.provider == "openai"
-        assert meta.base_url == "http://vllm.ai.svc.cluster.local:8000/v1"
-        assert meta.endpoint_id == "00000000-0000-0000-0000-0000000000aa"
-        assert meta.api_key_ref is None
-
-    @pytest.mark.asyncio
-    async def test_user_custom_beats_system(self):
-        """User-scoped endpoint takes precedence over system."""
-        custom_calls = []
-        system_calls = []
-
-        async def fake_custom(user_id, model_id, capability="chat"):
-            custom_calls.append((user_id, model_id))
-            return {
-                "endpoint_id": "11111111-1111-1111-1111-111111111111",
-                "base_url": "https://user.example/v1",
-                "model_id": model_id,
-                "display_name": "User's override",
-                "family": None,
-                "context_window": None,
-                "reasoning_level": None,
-            }
-
-        async def fake_sys(model_id, capability="chat"):
-            system_calls.append(model_id)
-            return None
-
-        register_custom_lookup(fake_custom)
-        register_system_lookup(fake_sys)
-
-        meta = await resolve_model("gpt-4o", user_id="user-1")
-        assert meta.origin == "custom"
-        assert meta.base_url == "https://user.example/v1"
-        # system lookup must not run if custom hit
-        assert system_calls == []
-        assert custom_calls == [("user-1", "gpt-4o")]
-
-    @pytest.mark.asyncio
-    async def test_system_lookup_runs_without_user_id(self):
-        """System lookup is queried even when user_id is None."""
-        called_with = []
-
-        async def fake_sys(model_id, capability="chat"):
-            called_with.append(model_id)
-            return {
-                "endpoint_id": "22222222-2222-2222-2222-222222222222",
-                "base_url": "http://shared/v1",
-                "model_id": model_id,
-                "display_name": "Shared",
-                "family": None,
-                "context_window": None,
-                "reasoning_level": None,
-            }
-
-        register_system_lookup(fake_sys)
-        meta = await resolve_model("gpt-4o", user_id=None)
-        assert meta.origin == "system"
-        assert called_with == ["gpt-4o"]
-
-    @pytest.mark.asyncio
-    async def test_system_miss_falls_to_unknown(self):
-        async def fake_sys(model_id, capability="chat"):
-            return None
-
-        register_system_lookup(fake_sys)
-        with pytest.raises(UnknownModelError):
-            await resolve_model("gpt-4o")
-
-    @pytest.mark.asyncio
-    async def test_custom_miss_falls_through_to_system(self):
-        """When user hook returns None, system hook still runs."""
-
-        async def fake_custom(user_id, model_id, capability="chat"):
-            return None
-
-        async def fake_sys(model_id, capability="chat"):
-            return {
-                "endpoint_id": "33333333-3333-3333-3333-333333333333",
-                "base_url": "http://sys/v1",
-                "model_id": model_id,
-                "display_name": "System fallback",
-                "family": None,
-                "context_window": None,
-                "reasoning_level": None,
-            }
-
-        register_custom_lookup(fake_custom)
-        register_system_lookup(fake_sys)
-
-        meta = await resolve_model("gpt-4o", user_id="user-1")
-        assert meta.origin == "system"
-        assert meta.base_url == "http://sys/v1"
-
-
 class TestModelMetaShape:
     """ModelMeta is frozen and carries the expected fields."""
 
@@ -728,20 +514,16 @@ class TestModelMetaShape:
 
 
 class TestCatalogLookup:
-    """resolve_model() consults the DB-backed catalog hook between the
-    system-endpoint hook and the (now removed) YAML fallback. Catalog rows
+    """resolve_model() consults the DB-backed catalog hook, its only source.
+    Catalog rows
     carry their transport: 'endpoint' rows inherit base_url+api_key from
     the joined llm_endpoints row; 'system' rows carry api_key_ref so the
     dispatcher resolves the key via system_api_keys."""
 
     @pytest.fixture(autouse=True)
     def _clear_hooks(self):
-        register_custom_lookup(None)
-        register_system_lookup(None)
         register_catalog_lookup(None)
         yield
-        register_custom_lookup(None)
-        register_system_lookup(None)
         register_catalog_lookup(None)
 
     @pytest.mark.asyncio
@@ -793,34 +575,6 @@ class TestCatalogLookup:
         assert meta.api_key_ref == "anthropic"
         assert meta.base_url is None
         assert meta.endpoint_id is None
-
-    @pytest.mark.asyncio
-    async def test_catalog_runs_after_system_lookup(self):
-        """Catalog hook only fires when the system endpoint hook misses."""
-        order: list[str] = []
-
-        async def fake_sys(model_id, capability="chat"):
-            order.append("system")
-            return None
-
-        async def fake_catalog(model_id, capability="chat"):
-            order.append("catalog")
-            return {
-                "provider_kind": "system",
-                "provider_ref": "openai",
-                "model_id": model_id,
-                "display_label": "Custom GPT",
-                "capability": capability,
-                "family": "default",
-                "enabled": True,
-            }
-
-        register_system_lookup(fake_sys)
-        register_catalog_lookup(fake_catalog)
-
-        meta = await resolve_model("gpt-4o")
-        assert order == ["system", "catalog"]
-        assert meta.origin == "catalog"
 
     @pytest.mark.asyncio
     async def test_catalog_miss_raises_unknown(self):

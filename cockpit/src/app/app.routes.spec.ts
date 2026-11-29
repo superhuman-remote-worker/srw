@@ -101,7 +101,11 @@ describe('app.routes — admin section shell', () => {
 });
 
 describe('app.routes — settings sections', () => {
-  const SECTIONS = ['general', 'defaults', 'provider-keys', 'notifications', 'mcp'];
+  const SECTIONS = ['general', 'defaults', 'notifications', 'mcp'];
+
+  it('has no provider-keys page (users hold no provider keys)', () => {
+    expect(routes.find((route) => route.path === 'settings/provider-keys')).toBeUndefined();
+  });
 
   it('sends /settings to the General section', () => {
     const r = routes.find((route) => route.path === 'settings');

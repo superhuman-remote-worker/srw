@@ -2113,8 +2113,6 @@ REQUIRED_TABLES = [
     "jobs",
     "agents",
     "datasources",
-    "user_api_keys",
-    "project_api_keys",
     "models",
     "experts",
     "application_expert_defaults",
@@ -56429,73 +56427,6 @@ class PostgresDB:
             )
 
     # =========================================================================
-    # USER API KEY OPERATIONS
-    # =========================================================================
-
-    async def upsert_user_api_key(
-        self,
-        user_id: str,
-        provider: str,
-        api_key: str,
-        key_prefix: str,
-        label: str | None = None,
-    ) -> Dict[str, Any]:
-        """Create or replace a user's API key for a provider."""
-        async with self.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO user_api_keys (user_id, provider, api_key, key_prefix, label)
-                VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (user_id, provider) DO UPDATE
-                SET api_key = EXCLUDED.api_key,
-                    key_prefix = EXCLUDED.key_prefix,
-                    label = EXCLUDED.label,
-                    updated_at = CURRENT_TIMESTAMP
-                RETURNING id, user_id, provider, key_prefix, label, created_at, updated_at
-                """,
-                UUID(user_id),
-                provider,
-                encrypt(api_key),
-                key_prefix,
-                label,
-            )
-            return dict(row)
-
-    async def list_user_api_keys(self, user_id: str) -> List[Dict[str, Any]]:
-        """List all API keys for a user (key_prefix only, no full key)."""
-        async with self.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, provider, key_prefix, label, created_at, updated_at
-                FROM user_api_keys
-                WHERE user_id = $1
-                ORDER BY provider
-                """,
-                UUID(user_id),
-            )
-            return [dict(r) for r in rows]
-
-    async def get_user_api_key(self, user_id: str, provider: str) -> str | None:
-        """Get the full API key for a user+provider (for dispatch only)."""
-        async with self.acquire() as conn:
-            stored = await conn.fetchval(
-                "SELECT api_key FROM user_api_keys WHERE user_id = $1 AND provider = $2",
-                UUID(user_id),
-                provider,
-            )
-        return _decrypt_stored(stored, field=f"user_api_keys[{provider}]")
-
-    async def delete_user_api_key(self, user_id: str, provider: str) -> bool:
-        """Delete a user's API key for a provider."""
-        async with self.acquire() as conn:
-            result = await conn.execute(
-                "DELETE FROM user_api_keys WHERE user_id = $1 AND provider = $2",
-                UUID(user_id),
-                provider,
-            )
-            return result == "DELETE 1"
-
-    # =========================================================================
     # USER SSH KEY OPERATIONS
     # =========================================================================
 
@@ -56846,128 +56777,26 @@ class PostgresDB:
         return int(count or 0)
 
     # =========================================================================
-    # PROJECT API KEY OPERATIONS
+    # API KEY RESOLUTION (for dispatch)
     # =========================================================================
 
-    async def upsert_project_api_key(
-        self,
-        project_id: str,
-        provider: str,
-        api_key: str,
-        key_prefix: str,
-        label: str | None = None,
-    ) -> Dict[str, Any]:
-        """Create or replace a project's API key for a provider."""
-        async with self.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO project_api_keys (project_id, provider, api_key, key_prefix, label)
-                VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (project_id, provider) DO UPDATE
-                SET api_key = EXCLUDED.api_key,
-                    key_prefix = EXCLUDED.key_prefix,
-                    label = EXCLUDED.label,
-                    updated_at = CURRENT_TIMESTAMP
-                RETURNING id, project_id, provider, key_prefix, label, created_at, updated_at
-                """,
-                UUID(project_id),
-                provider,
-                encrypt(api_key),
-                key_prefix,
-                label,
-            )
-            return dict(row)
+    async def resolve_system_api_keys(self) -> Dict[str, str]:
+        """The deployment's provider keys, ``provider -> api_key``.
 
-    async def list_project_api_keys(self, project_id: str) -> List[Dict[str, Any]]:
-        """List all API keys for a project (key_prefix only, no full key)."""
-        async with self.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, provider, key_prefix, label, created_at, updated_at
-                FROM project_api_keys
-                WHERE project_id = $1
-                ORDER BY provider
-                """,
-                UUID(project_id),
-            )
-            return [dict(r) for r in rows]
-
-    async def get_project_api_key(self, project_id: str, provider: str) -> str | None:
-        """Get the full API key for a project+provider (for dispatch only)."""
-        async with self.acquire() as conn:
-            stored = await conn.fetchval(
-                "SELECT api_key FROM project_api_keys WHERE project_id = $1 AND provider = $2",
-                UUID(project_id),
-                provider,
-            )
-        return _decrypt_stored(stored, field=f"project_api_keys[{provider}]")
-
-    async def delete_project_api_key(self, project_id: str, provider: str) -> bool:
-        """Delete a project's API key for a provider."""
-        async with self.acquire() as conn:
-            result = await conn.execute(
-                "DELETE FROM project_api_keys WHERE project_id = $1 AND provider = $2",
-                UUID(project_id),
-                provider,
-            )
-            return result == "DELETE 1"
-
-    # =========================================================================
-    # API KEY RESOLUTION (for job dispatch)
-    # =========================================================================
-
-    async def resolve_api_keys_for_job(
-        self,
-        user_id: str | None,
-        project_id: str | None,
-    ) -> Dict[str, str]:
-        """Resolve all API keys for a job.
-
-        Precedence (lowest → highest): system → project → user. Higher-
-        precedence values overwrite lower ones in the returned dict.
-        Returns a dict mapping provider -> api_key for every provider
-        where at least one key is configured.
+        One key per provider, from ``system_api_keys`` (Admin → Providers or
+        the Helm seed). Users and projects hold no provider keys: every
+        catalog row runs on its provider's system key or on its endpoint's
+        own key. A key that fails to decrypt is left out.
         """
         resolved: Dict[str, str] = {}
-
-        # System-level keys (lowest precedence; replaces env-var fallback)
         async with self.acquire() as conn:
             rows = await conn.fetch("SELECT provider, api_key FROM system_api_keys")
-            for row in rows:
-                plain = _decrypt_stored(
-                    row["api_key"], field=f"system_api_keys[{row['provider']}]"
-                )
-                if plain is not None:
-                    resolved[row["provider"]] = plain
-
-        # Project keys override system
-        if project_id:
-            async with self.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT provider, api_key FROM project_api_keys WHERE project_id = $1",
-                    UUID(project_id),
-                )
-                for row in rows:
-                    plain = _decrypt_stored(
-                        row["api_key"], field=f"project_api_keys[{row['provider']}]"
-                    )
-                    if plain is not None:
-                        resolved[row["provider"]] = plain
-
-        # User keys override project and system
-        if user_id:
-            async with self.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT provider, api_key FROM user_api_keys WHERE user_id = $1",
-                    UUID(user_id),
-                )
-                for row in rows:
-                    plain = _decrypt_stored(
-                        row["api_key"], field=f"user_api_keys[{row['provider']}]"
-                    )
-                    if plain is not None:
-                        resolved[row["provider"]] = plain
-
+        for row in rows:
+            plain = _decrypt_stored(
+                row["api_key"], field=f"system_api_keys[{row['provider']}]"
+            )
+            if plain is not None:
+                resolved[row["provider"]] = plain
         return resolved
 
     # =========================================================================
@@ -57023,8 +56852,7 @@ class PostgresDB:
     # =========================================================================
     # SYSTEM API KEY OPERATIONS
     # Provider-level keys shared across users, seeded by helm or managed via
-    # Admin → Providers. Consulted by resolve_api_keys_for_job after user/
-    # project keys; replaces the legacy env-var fallback.
+    # Admin → Providers. Read at dispatch by resolve_system_api_keys.
     # =========================================================================
 
     async def list_system_api_keys(self) -> List[Dict[str, Any]]:

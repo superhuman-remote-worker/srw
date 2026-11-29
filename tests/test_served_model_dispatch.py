@@ -273,7 +273,7 @@ class TestCapabilityCredentials:
         client.close = AsyncMock()
         db = MagicMock()
         db.get_user_settings = AsyncMock(return_value={})
-        db.resolve_api_keys_for_job = AsyncMock(return_value={})
+        db.resolve_system_api_keys = AsyncMock(return_value={})
         with (
             patch(
                 "orchestrator.services.transcribe.AsyncOpenAI",
@@ -323,7 +323,7 @@ class TestJobTopLevelModel:
         from orchestrator.services import job_dispatch_credentials as jdc
 
         store = _NullStore(
-            resolve_api_keys_for_job=AsyncMock(return_value={}),
+            resolve_system_api_keys=AsyncMock(return_value={}),
             get_user_settings=AsyncMock(return_value={}),
             get_user_llm_endpoint=AsyncMock(
                 return_value={

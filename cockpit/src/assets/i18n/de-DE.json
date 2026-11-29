@@ -1552,7 +1552,7 @@
     }
   },
   "emptyCatalog": {
-    "bannerUser": "Noch keine LLMs konfiguriert — füge in Einstellungen → Anbieter-Schlüssel einen Key hinzu oder registriere ein eigenes LLM.",
+    "bannerUser": "Noch keine Modelle verfügbar — bitte eine Administratorin oder einen Administrator, unter Einstellungen → Modelle eines hinzuzufügen.",
     "bannerAdmin": "Noch keine LLMs konfiguriert — konfiguriere unter Einstellungen → Modelle → Anbieter einen Anbieter, um die App zu nutzen.",
     "pickerCta": "Konfiguriere einen Anbieter, um diese Auswahl zu aktivieren.",
     "dismiss": "Schließen"
@@ -1565,7 +1565,6 @@
       "groupAdmin": "Administration",
       "general": "Allgemein",
       "defaults": "Standardwerte",
-      "providerKeys": "Anbieter-Schlüssel",
       "notifications": "Benachrichtigungen",
       "connectorDrivers": "Konnektortreiber",
       "apiKeys": "API-Schlüssel",
@@ -1659,19 +1658,6 @@
       "label": "Anzeigen",
       "optionAll": "Alle Daten",
       "optionMe": "Nur eigene Daten"
-    },
-    "providerKeys": {
-      "title": "API-Keys für LLM-Anbieter",
-      "desc": "Hinterlege eigene API-Keys für LLM-Anbieter und Tools. Diese haben bei der Ausführung von Aufträgen Vorrang vor den systemweiten Keys.",
-      "empty": "Keine API-Keys hinterlegt. Füge einen hinzu, um eigene Anbieter-Keys zu verwenden.",
-      "colProvider": "Anbieter",
-      "colKey": "Key",
-      "colLabel": "Label",
-      "colUpdated": "Aktualisiert",
-      "addTitle": "Key hinzufügen / aktualisieren",
-      "labelPlaceholder": "Label (optional)",
-      "keyPlaceholder": "API-Key (z. B. sk-...)",
-      "saveButton": "Key speichern"
     },
     "apiKeys": {
       "title": "Personal Access Tokens",

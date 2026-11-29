@@ -116,8 +116,8 @@ async def resolve_capability_credentials(
 
         base_url = row.get("endpoint_base_url")
         api_key = row.get("api_key")
-        # A system catalog transport may be overridden by a per-user/project
-        # provider key. Endpoint rows remain authoritative for their own key.
+        # A provider-anchored row runs on the deployment's key for its
+        # provider. Endpoint rows carry their own key.
         if row.get("provider_kind") == "system" and provider_ref:
             api_key = resolved_keys.get(str(provider_ref), api_key)
 
@@ -147,11 +147,7 @@ async def resolve_capability_credentials(
     # resolver is catalog-backed, but explicit legacy user settings can survive
     # an upgrade and should retain their previous transport behavior.
     try:
-        meta = await _resolve_model(
-            model_id,
-            user_id=user_id,
-            capability=capability,
-        )
+        meta = await _resolve_model(model_id, capability=capability)
     except UnknownModelError:
         meta = None
 

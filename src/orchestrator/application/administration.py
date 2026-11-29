@@ -29,7 +29,6 @@ from orchestrator.routers import (
     identity as identity_routes,
     infrastructure_admin as infrastructure_admin_routes,
     job_diagnostics as job_diagnostics_routes,
-    provider_credentials as provider_credentials_routes,
     ssh_access as ssh_access_routes,
     subscription_management as subscription_management_routes,
     system_settings as system_settings_routes,
@@ -50,7 +49,6 @@ from orchestrator.services import (
     job_diagnostics as job_diagnostics_operations,
     notification_service as notification_service_module,
     project_provisioning as project_provisioning_operations,
-    provider_credentials as provider_credentials_operations,
     snapshot_service as snapshot_service_module,
     ssh_access as ssh_access_operations,
     subscription_management as subscription_management_operations,
@@ -64,23 +62,6 @@ from orchestrator.services import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def provider_credentials_dependencies(
-    resources: ApplicationResources,
-) -> provider_credentials_routes.ProviderCredentialsDependencies:
-    """Resolve the credential store per invocation.
-
-    ``postgres_db`` is rebound during ``lifespan``; a factory that captured it
-    at import would bind the unconnected instance forever.
-    """
-    return provider_credentials_routes.ProviderCredentialsDependencies(
-        store=resources.postgres_db,
-        operations=provider_credentials_operations.ProviderCredentialDependencies(
-            store=resources.postgres_db
-        ),
-        require_approved_user=auth.require_approved_user,
-    )
 
 
 def subscription_management_dependencies(

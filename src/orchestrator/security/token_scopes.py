@@ -295,7 +295,6 @@ _RULES: tuple[_Rule, ...] = (
     _exact("/api/manifests/apply", _RESOURCES_WRITE, "POST"),
     _exact("/api/resources/{resource_id}", _RESOURCES_WRITE, "DELETE"),
     # -- Catalog: read as a job reader, change as admin ---------------------
-    _prefix(f"{_PROJECT}/api-keys", _ADMIN),
     _prefix(f"{_PROJECT}/contacts", _ADMIN),
     _prefix("/api/projects", _CATALOG),
     _prefix("/api/datasources", _CATALOG),

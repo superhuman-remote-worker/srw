@@ -66,7 +66,7 @@ ROUTER_META = ModelMeta(
 class _Store:
     """Minimal dispatch store: system provider keys + one endpoint row."""
 
-    async def resolve_api_keys_for_job(self, *, user_id=None, project_id=None):
+    async def resolve_system_api_keys(self):
         return {"openrouter": SYSTEM_OR_KEY, "openai": ENDPOINT_KEY}
 
     async def get_user_settings(self, user_id):

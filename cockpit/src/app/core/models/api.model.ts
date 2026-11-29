@@ -805,21 +805,9 @@ export interface McpServerQuestionsSetting {
 // =============================================================================
 
 /**
- * Supported LLM and tool provider slugs for API key management.
+ * Provider slugs for the deployment's API keys (Admin → Providers).
  */
 export type ApiKeyProvider = 'openai' | 'anthropic' | 'google' | 'groq' | 'openrouter' | 'mistral' | 'codex' | 'vision';
-
-/**
- * An API key entry (as returned by GET endpoints — no full key, prefix only).
- */
-export interface ApiKeyEntry {
-  id: string;
-  provider: ApiKeyProvider;
-  key_prefix: string;
-  label: string | null;
-  created_at: string;
-  updated_at: string;
-}
 
 /**
  * Request body for setting an API key.

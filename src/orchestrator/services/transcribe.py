@@ -76,9 +76,7 @@ async def transcribe_thread_audio(
     # Both the resolver inputs are drawn from the same pools the dispatcher and
     # TTS use, keyed on the authenticated user.
     user_settings = await postgres_db.get_user_settings(user_id) or {}
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
 
     creds = await resolve_capability_credentials(
         capability="whisper",

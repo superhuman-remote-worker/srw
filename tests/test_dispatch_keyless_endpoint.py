@@ -105,7 +105,7 @@ class _Store:
         self.defaults = defaults or {}
         self.endpoint_reads: list[str] = []
 
-    async def resolve_api_keys_for_job(self, *, user_id=None, project_id=None):
+    async def resolve_system_api_keys(self):
         return {"openai": SYSTEM_OPENAI_KEY}
 
     async def get_user_settings(self, user_id):

@@ -467,9 +467,6 @@ GET    /api/projects/linkable-datasource-targets                                
 DELETE /api/projects/{project_id}                                                       pat=admin           gated:require_project_owner
 GET    /api/projects/{project_id}                                                       pat=jobs:read       gated:require_project_member
 PATCH  /api/projects/{project_id}                                                       pat=admin           gated:require_project_owner
-GET    /api/projects/{project_id}/api-keys                                              pat=admin           gated:require_approved_user
-DELETE /api/projects/{project_id}/api-keys/{provider}                                   pat=admin           gated:require_approved_user
-PUT    /api/projects/{project_id}/api-keys/{provider}                                   pat=admin           gated:require_approved_user
 GET    /api/projects/{project_id}/backlog                                               pat=jobs:read       gated:require_project_member
 GET    /api/projects/{project_id}/connector-defaults                                    pat=jobs:read       gated:require_project_member
 PUT    /api/projects/{project_id}/connector-defaults                                    pat=admin           gated:require_project_owner
@@ -542,9 +539,6 @@ GET    /api/session-runtime/personal-memory                                     
 POST   /api/session-runtime/personal-memory/edits                                       pat=refused         internal:require_internal_service
 GET    /api/sessions/{thread_id}/connection                                             pat=chat:write      gated:require_approved_user
 POST   /api/sessions/{thread_id}/prepare                                                pat=chat:write      gated:require_approved_user
-GET    /api/settings/api-keys                                                           pat=admin           gated:require_approved_user
-DELETE /api/settings/api-keys/{provider}                                                pat=admin           gated:require_approved_user
-PUT    /api/settings/api-keys/{provider}                                                pat=admin           gated:require_approved_user
 GET    /api/settings/preferences                                                        pat=admin           gated:require_approved_user
 PATCH  /api/settings/preferences                                                        pat=admin           gated:require_approved_user
 GET    /api/settings/tts/library                                                        pat=admin           gated:require_approved_user

@@ -871,9 +871,7 @@ async def _resolve_elevenlabs_context(
     Shared by the account-voice list and the Voice Library proxies so all three
     agree on which ElevenLabs account (and key) they're talking to."""
     user_settings = await postgres_db.get_user_settings(user_id) or {}
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
     tts_creds = await _resolve_capability_credentials(
         capability="tts",
         user_settings=user_settings,
@@ -1225,9 +1223,7 @@ async def generate_message_tts(
     # Resolve user settings + API keys once. Both auxiliary and TTS draw
     # from the same pools.
     user_settings = await postgres_db.get_user_settings(user_id) or {}
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
 
     tts_creds = await _resolve_capability_credentials(
         capability="tts",
@@ -1374,9 +1370,7 @@ async def synthesize_voice_preview(
     :func:`generate_message_tts`.
     """
     user_settings = await postgres_db.get_user_settings(user_id) or {}
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
     tts_creds = await _resolve_capability_credentials(
         capability="tts",
         user_settings=user_settings,
@@ -1851,9 +1845,7 @@ async def plan_tts_chunks(
         logger.debug("TTS chunk-plan cache hit")
         return {"chunks": list(cached["chunks"]), "rewritten": cached["rewritten"]}
 
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
 
     # A TTS model must be configured at all, so the endpoint can 204 cleanly
     # (the chunks are useless without something to synthesize them).
@@ -1963,9 +1955,7 @@ async def stream_tts_chunks(
         return
 
     user_settings = await postgres_db.get_user_settings(user_id) or {}
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
 
     tts_creds = await _resolve_capability_credentials(
         capability="tts",

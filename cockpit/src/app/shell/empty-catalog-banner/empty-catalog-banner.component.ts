@@ -25,9 +25,6 @@ import {UserService} from '../../core/services/user.service';
             </a>
           } @else {
             {{ 'emptyCatalog.bannerUser' | transloco }}
-            <a routerLink="/settings/provider-keys" class="banner-link">
-              {{ 'nav.settings' | transloco }} →
-            </a>
           }
         </span>
         <button

@@ -66,7 +66,6 @@ function createMocks() {
     };
 
     const mockSettings: any = {
-        apiKeys: signal([]),
         preferences: signal({}),
         updatePreferences: vi.fn().mockReturnValue(of({status: 'ok'})),
     };

@@ -83,15 +83,11 @@ function login(overrides: Partial<SubscriptionLogin> = {}): SubscriptionLogin {
 
 function makeSettingsService() {
   return {
-    apiKeys: signal([]),
     preferences: signal({}),
     resolvedDefaults: signal({}),
     unavailablePreferences: signal({}),
-    loadApiKeys: vi.fn(),
     loadPreferences: vi.fn(),
     updatePreferences: vi.fn(() => of({status: 'ok'})),
-    setApiKey: vi.fn(() => of({})),
-    deleteApiKey: vi.fn(() => of({status: 'ok'})),
     getSubscriptionsStatus: vi.fn(() => of(status())),
     getSubscriptionAccounts: vi.fn(() => of({accounts: []})),
     getSubscriptionUsage: vi.fn(() => of({available: false, reason: 'unsupported_provider'})),
@@ -408,53 +404,6 @@ describe('SettingsComponent — AI Subscriptions', () => {
   });
 });
 
-// The provider-key card used to borrow the PAT page's settings.apiKeys.title /
-// .desc / .empty and reference seven settings.apiKeys.* keys that no longer
-// existed, so /settings showed "Personal Access Tokens" twice and never named
-// the LLM-provider card (issues/settings_menu_dead_and_unwired_controls.md §9).
-describe('SettingsComponent — LLM provider key card', () => {
-  beforeAll(async () => {
-    await ɵresolveComponentResources(() => Promise.resolve(''));
-  });
-
-  it('names itself rather than the PAT page and renders its own column and form keys', () => {
-    const service = makeSettingsService();
-    service.apiKeys.set([
-      {id: 'k1', provider: 'openai', key_prefix: 'sk-ab', label: null, updated_at: '2026-09-01T00:00:00Z'},
-    ] as never);
-    const fixture = setup(service, true, 'provider-keys');
-    const el = fixture.nativeElement as HTMLElement;
-    const text = (root: Element, sel: string) =>
-      [...root.querySelectorAll(sel)].map((node) => node.textContent!.trim()).filter(Boolean);
-
-    const headings = text(el, 'h2');
-    expect(headings).toContain('settings.providerKeys.title');
-    // The PAT heading belongs to the PAT page alone.
-    expect(headings).not.toContain('settings.apiKeys.title');
-    const card = [...el.querySelectorAll('section')].find(
-      (section) => section.querySelector('h2')?.textContent?.trim() === 'settings.providerKeys.title',
-    )!;
-    expect(text(card, '.section-desc')).toEqual(['settings.providerKeys.desc']);
-    expect(text(card, '.key-header span')).toEqual([
-      'settings.providerKeys.colProvider',
-      'settings.providerKeys.colKey',
-      'settings.providerKeys.colLabel',
-      'settings.providerKeys.colUpdated',
-    ]);
-    expect(text(card, '.form-title')).toEqual(['settings.providerKeys.addTitle']);
-    fixture.destroy();
-  });
-
-  it('carries copy distinct from the PAT card in both locales', () => {
-    for (const locale of [en, de]) {
-      const {providerKeys, apiKeys} = locale.settings;
-      expect(providerKeys.title).not.toBe(apiKeys.title);
-      expect(providerKeys.desc).not.toBe(apiKeys.desc);
-      expect(providerKeys.empty).not.toBe(apiKeys.empty);
-    }
-  });
-});
-
 // navigation_fixed_rail.md F5: one route per section, and each renders — and
 // fetches for — only its own cards.
 describe('SettingsComponent — sections', () => {
@@ -473,7 +422,6 @@ describe('SettingsComponent — sections', () => {
       ['settings.appearance.title', 'settings.chatDisplay.title', 'settings.language.title', 'settings.dataVisibility.title'],
     ],
     ['defaults', ['settings.expertDefaults.title', 'settings.preferences.title', 'settings.persistent.title']],
-    ['provider-keys', ['settings.providerKeys.title']],
     ['notifications', ['settings.communication.title']],
     ['subscriptions', ['settings.subscriptions.title']],
     ['cloud', ['settings.cloud.title']],
@@ -485,7 +433,6 @@ describe('SettingsComponent — sections', () => {
 
   it.each<[SettingsSection, string]>([
     ['general', 'settings.nav.general'],
-    ['provider-keys', 'settings.nav.providerKeys'],
     ['cloud', 'settings.nav.cloud'],
   ])('titles the %s page with its rail label', (section, key) => {
     const fixture = setup(makeSettingsService(), true, section);
@@ -515,14 +462,9 @@ describe('SettingsComponent — sections', () => {
     fixture.destroy();
   });
 
-  it('loads provider keys only on their own page', () => {
-    const elsewhere = makeSettingsService();
-    setup(elsewhere, false, 'general');
-    expect(elsewhere.loadApiKeys).not.toHaveBeenCalled();
-
-    const own = makeSettingsService();
-    setup(own, false, 'provider-keys');
-    expect(own.loadApiKeys).toHaveBeenCalled();
+  it('has no provider-keys copy: the deployment holds every provider key', () => {
+    expect((en as {settings: Record<string, unknown>}).settings['providerKeys']).toBeUndefined();
+    expect((de as {settings: Record<string, unknown>}).settings['providerKeys']).toBeUndefined();
   });
 });
 

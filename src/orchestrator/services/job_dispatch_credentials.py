@@ -4,8 +4,9 @@ Extracted verbatim from ``orchestrator.main`` (R1.B05 lane J, census group
 ``R_DISPATCH``). This module owns the *composition* only: the individual
 injectors — model slots, env-key slots, search credentials, the system KB
 embedding profile, the provider fallback and the nested roster slot walk — are
-lane C's and arrive as injected callables. Credential storage stays with
-``services.provider_credentials`` / ``services.capability_credentials``.
+lane C's and arrive as injected callables. Provider keys are the deployment's
+(``system_api_keys``); capability rows resolve through
+``services.capability_credentials``.
 
 Two properties this composition must keep:
 
@@ -53,9 +54,7 @@ from shared.tls_pinning import TLS_PINNED_CERT_SUFFIX, UNREADABLE_PIN
 
 
 class DispatchCredentialStore(Protocol):
-    async def resolve_api_keys_for_job(
-        self, *, user_id: str | None, project_id: str | None
-    ) -> dict[str, Any]: ...
+    async def resolve_system_api_keys(self) -> dict[str, Any]: ...
 
     async def get_user_settings(self, user_id: str) -> dict[str, Any] | None: ...
 
@@ -132,8 +131,8 @@ async def inject_dispatch_credentials(
     """Resolve and inject API keys, model routing, and capability defaults.
 
     Mutates ``config_override`` in place (creating it if None) with everything
-    the agent needs to reach its configured LLM endpoints: per-user/project
-    API keys, endpoint base_url + api_key for catalog-routed models, user-
+    the agent needs to reach its configured LLM endpoints: the deployment's
+    provider keys, endpoint base_url + api_key for catalog-routed models, user-
     preference fallbacks (default chat/auxiliary/strategic/tactical models,
     autonomy, reasoning level, vision/whisper/tts), and the system-level
     default chat model when no override pinned one.
@@ -163,12 +162,8 @@ async def inject_dispatch_credentials(
 
     job_id = str(job["id"])
     user_id_str = str(job["user_id"]) if job.get("user_id") else None
-    project_id_str = str(job["project_id"]) if job.get("project_id") else None
 
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id_str,
-        project_id=project_id_str,
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
     user_settings: dict[str, Any] = {}
     if user_id_str:
         user_settings = await postgres_db.get_user_settings(user_id_str) or {}
@@ -185,7 +180,7 @@ async def inject_dispatch_credentials(
     main_unavailable = False
     if model_id:
         try:
-            meta = await dependencies.resolve_model(model_id, user_id=user_id_str)
+            meta = await dependencies.resolve_model(model_id)
         except UnknownModelError:
             meta = None
         if meta is None:
@@ -205,11 +200,7 @@ async def inject_dispatch_credentials(
     # the `served_model` sentinel).
     main_pin: str | None = None
 
-    if (
-        meta is not None
-        and meta.origin in ("custom", "system", "catalog")
-        and meta.endpoint_id
-    ):
+    if meta is not None and meta.endpoint_id:
         # Endpoint-backed models carry their agent-side factory in meta.provider
         # (``openai`` for the OpenAI-compatible wire, ``codex`` for the Responses-
         # API Codex proxy). Inject it so the agent builds the right factory — the

@@ -274,9 +274,8 @@ async def _auxiliary_section(
     """
     store = dependencies.store
     user_id = str(job["user_id"])
-    project_id = str(job["project_id"]) if job.get("project_id") else None
     user_settings = await store.get_user_settings(user_id) or {}
-    resolved_keys = await store.resolve_api_keys_for_job(user_id, project_id)
+    resolved_keys = await store.resolve_system_api_keys()
     candidates: list[str] = []
     for model in (
         user_settings.get("default_auxiliary_model"),

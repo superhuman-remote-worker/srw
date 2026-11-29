@@ -63,7 +63,7 @@ def _store(**overrides):
     store = SimpleNamespace(
         catalog_model_states=AsyncMock(side_effect=catalog_model_states),
         get_user_llm_endpoint=AsyncMock(side_effect=get_user_llm_endpoint),
-        resolve_api_keys_for_job=AsyncMock(return_value={"openai": "sk-real-openai"}),
+        resolve_system_api_keys=AsyncMock(return_value={"openai": "sk-real-openai"}),
         resolve_default_for_capability=AsyncMock(return_value=None),
         get_user=AsyncMock(return_value={"is_admin": False}),
     )

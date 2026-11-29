@@ -40,7 +40,6 @@ function createComponent(overrides?: {
   const mockHttp = {get: vi.fn().mockReturnValue(of({}))};
 
   const mockSettings = {
-    apiKeys: signal([]),
     preferences: signal({}),
     updatePreferences: vi.fn().mockReturnValue(of({status: 'ok'})),
   };

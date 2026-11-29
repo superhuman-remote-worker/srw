@@ -81,7 +81,7 @@ def _mock_db() -> MagicMock:
     """A postgres_db double whose pool-reading methods are awaitable no-ops."""
     db = MagicMock()
     db.get_user_settings = AsyncMock(return_value={})
-    db.resolve_api_keys_for_job = AsyncMock(return_value={})
+    db.resolve_system_api_keys = AsyncMock(return_value={})
     db.resolve_catalog_model = AsyncMock(return_value=None)  # no per-model voice
     return db
 
@@ -1777,7 +1777,7 @@ def _voices_db(*, tts_model, params_json=None, api_keys=None):
     with an optional catalog ``params_json`` (provider/voice)."""
     db = MagicMock()
     db.get_user_settings = AsyncMock(return_value={"default_tts_model": tts_model})
-    db.resolve_api_keys_for_job = AsyncMock(return_value=api_keys or {})
+    db.resolve_system_api_keys = AsyncMock(return_value=api_keys or {})
     db.resolve_default_for_capability = AsyncMock(return_value=None)
     db.resolve_catalog_model = AsyncMock(
         return_value={"params_json": params_json} if params_json is not None else None
@@ -1838,7 +1838,7 @@ class TestListAccountVoices:
 
         db = MagicMock()
         db.get_user_settings = AsyncMock(return_value={})
-        db.resolve_api_keys_for_job = AsyncMock(return_value={})
+        db.resolve_system_api_keys = AsyncMock(return_value={})
         db.resolve_default_for_capability = AsyncMock(return_value=None)
         out = await list_account_voices(user_id="u1", postgres_db=db)
         assert out == {"backend": None, "voices": []}

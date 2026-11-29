@@ -5,7 +5,7 @@ Covers:
 - system_llm_endpoints CRUD (create/update/delete; decrypted get for probe).
 - system_llm_endpoint_models CRUD.
 - Default LLM model helpers over system_settings.
-- resolve_api_keys_for_job precedence (system < project < user).
+- resolve_system_api_keys (the deployment's keys; users and projects hold none).
 
 Mocks the asyncpg pool the same way tests/test_thread_db.py does.
 """
@@ -135,63 +135,27 @@ class TestSystemApiKeys:
 
 
 # ---------------------------------------------------------------------------
-# resolve_api_keys_for_job — precedence (system < project < user)
+# resolve_system_api_keys — the deployment's keys, one per provider
 # ---------------------------------------------------------------------------
 
 
-class TestResolveApiKeysPrecedence:
+class TestResolveSystemApiKeys:
     @pytest.mark.asyncio
-    async def test_system_only(self):
+    async def test_system_keys(self):
         conn = _conn()
         conn.fetch = AsyncMock(
-            return_value=[{"provider": "openai", "api_key": encrypt("system-key")}]
-        )
-        db = _make_db(conn)
-
-        resolved = await db.resolve_api_keys_for_job(user_id=None, project_id=None)
-        assert resolved == {"openai": "system-key"}
-
-    @pytest.mark.asyncio
-    async def test_user_overrides_system(self):
-        conn = _conn()
-        # Order of calls: system fetch, user fetch.
-        conn.fetch = AsyncMock(
-            side_effect=[
-                [{"provider": "openai", "api_key": encrypt("system-key")}],
-                [{"provider": "openai", "api_key": encrypt("user-key")}],
+            return_value=[
+                {"provider": "openai", "api_key": encrypt("system-openai")},
+                {"provider": "groq", "api_key": encrypt("system-groq")},
             ]
         )
         db = _make_db(conn)
 
-        resolved = await db.resolve_api_keys_for_job(
-            user_id="aaaaaaaa-0000-0000-0000-000000000001", project_id=None
-        )
-        assert resolved == {"openai": "user-key"}
-
-    @pytest.mark.asyncio
-    async def test_project_overrides_system_user_overrides_project(self):
-        conn = _conn()
-        conn.fetch = AsyncMock(
-            side_effect=[
-                # system
-                [
-                    {"provider": "openai", "api_key": encrypt("system-openai")},
-                    {"provider": "groq", "api_key": encrypt("system-groq")},
-                ],
-                # project
-                [{"provider": "openai", "api_key": encrypt("proj-openai")}],
-                # user
-                [{"provider": "openai", "api_key": encrypt("user-openai")}],
-            ]
-        )
-        db = _make_db(conn)
-
-        resolved = await db.resolve_api_keys_for_job(
-            user_id="aaaaaaaa-0000-0000-0000-000000000001",
-            project_id="bbbbbbbb-0000-0000-0000-000000000002",
-        )
-        # openai: user wins; groq: only system had it, survives.
-        assert resolved == {"openai": "user-openai", "groq": "system-groq"}
+        resolved = await db.resolve_system_api_keys()
+        assert resolved == {"openai": "system-openai", "groq": "system-groq"}
+        # One query, over system_api_keys only.
+        (query,) = conn.fetch.await_args.args
+        assert "FROM system_api_keys" in query
 
     @pytest.mark.asyncio
     async def test_non_encrypted_rows_are_dropped(self):
@@ -205,7 +169,7 @@ class TestResolveApiKeysPrecedence:
         )
         db = _make_db(conn)
 
-        resolved = await db.resolve_api_keys_for_job(user_id=None, project_id=None)
+        resolved = await db.resolve_system_api_keys()
         assert resolved == {"groq": "valid"}
 
 

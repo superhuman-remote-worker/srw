@@ -3645,7 +3645,7 @@ class UniversalAgent:
             )
             logger.info("Applied inline config overrides")
 
-        # Apply env_keys overrides (user/project API keys for non-LLM providers).
+        # Apply env_keys overrides (provider keys for non-LLM capabilities).
         # In the blob-delivery path the orchestrator sends config_override=None and
         # carries the credentials inside resolved_config.agent.env_keys (via
         # inject_blob_credentials). Fall back to the blob so embedding / vision /

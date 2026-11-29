@@ -2363,7 +2363,7 @@ class TestDispatchCredentialComposition:
             main.app.state.resources,
             "postgres_db",
             _NullStore(
-                resolve_api_keys_for_job=AsyncMock(
+                resolve_system_api_keys=AsyncMock(
                     return_value={"vision": "sk-super-secret"}
                 )
             ),

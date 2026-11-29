@@ -246,9 +246,7 @@ class ThreadConfigStore(Protocol):
         self, *, datasource_ids: list[str], project_ids: list[str]
     ) -> list[dict[str, Any]]: ...
 
-    async def resolve_api_keys_for_job(
-        self, *, user_id: str | None, project_id: str | None
-    ) -> dict[str, Any]: ...
+    async def resolve_system_api_keys(self) -> dict[str, Any]: ...
 
     async def merge_thread_config_override(
         self, thread_id: str, config_override: dict[str, Any]
@@ -749,19 +747,14 @@ async def apply_thread_config_update_locked(
         )
 
     # Enrich endpoint-backed model swaps with base_url + api_key so the
-    # persisted override is complete. Without this, a hot-swap to a
-    # custom-endpoint model leaves the next session attach pointing at
+    # persisted override is complete. Without this, a hot-swap to an
+    # endpoint-backed model leaves the next session attach pointing at
     # the default OpenAI base.
     llm_section = config_override.get("llm")
     if llm_section and llm_section.get("model"):
         if thread_row:
             user_id = str(thread_row["user_id"]) if thread_row.get("user_id") else None
-            project_id = (
-                str(thread_row["project_id"]) if thread_row.get("project_id") else None
-            )
-            resolved_keys = await dependencies.store.resolve_api_keys_for_job(
-                user_id=user_id, project_id=project_id
-            )
+            resolved_keys = await dependencies.store.resolve_system_api_keys()
             llm_section = dict(llm_section)
             reason = await dependencies.inject_model_credentials(
                 section=llm_section,

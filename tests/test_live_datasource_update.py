@@ -285,7 +285,7 @@ def patched_main(monkeypatch):
         set_thread_datasource_ids=AsyncMock(return_value=True),
         merge_thread_config_override=AsyncMock(return_value=True),
         record_security_event=AsyncMock(),
-        resolve_api_keys_for_job=AsyncMock(return_value={}),
+        resolve_system_api_keys=AsyncMock(return_value={}),
     )
     db.datasource_policy_rows = policy_rows
 

@@ -31022,23 +31022,6 @@ COMMENT ON TABLE public.processed_inbound_emails IS 'Insert-as-claim dedup guard
 
 
 --
--- Name: project_api_keys; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.project_api_keys (
-    id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
-    project_id uuid NOT NULL,
-    provider character varying(50) NOT NULL,
-    api_key text NOT NULL,
-    key_prefix character varying(12) NOT NULL,
-    label text,
-    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
-    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT valid_project_api_key_provider CHECK (((provider)::text = ANY ((ARRAY['openai'::character varying, 'anthropic'::character varying, 'google'::character varying, 'groq'::character varying, 'openrouter'::character varying, 'mistral'::character varying, 'vision'::character varying])::text[])))
-);
-
-
---
 -- Name: project_connector_defaults; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -34654,23 +34637,6 @@ CREATE TABLE public.usage_rollup_v2_bootstrap_state (
 
 
 --
--- Name: user_api_keys; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.user_api_keys (
-    id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
-    user_id uuid NOT NULL,
-    provider character varying(50) NOT NULL,
-    api_key text NOT NULL,
-    key_prefix character varying(12) NOT NULL,
-    label text,
-    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
-    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT valid_user_api_key_provider CHECK (((provider)::text = ANY ((ARRAY['openai'::character varying, 'anthropic'::character varying, 'google'::character varying, 'groq'::character varying, 'openrouter'::character varying, 'mistral'::character varying, 'vision'::character varying])::text[])))
-);
-
-
---
 -- Name: user_expert_defaults; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -36815,14 +36781,6 @@ ALTER TABLE ONLY public.processed_inbound_emails
 
 
 --
--- Name: project_api_keys project_api_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.project_api_keys
-    ADD CONSTRAINT project_api_keys_pkey PRIMARY KEY (id);
-
-
---
 -- Name: project_connector_defaults project_connector_defaults_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -38194,14 +38152,6 @@ ALTER TABLE ONLY public.usage_rollup_day_state
 
 ALTER TABLE ONLY public.usage_rollup_v2_bootstrap_state
     ADD CONSTRAINT usage_rollup_v2_bootstrap_state_pkey PRIMARY KEY (singleton);
-
-
---
--- Name: user_api_keys user_api_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.user_api_keys
-    ADD CONSTRAINT user_api_keys_pkey PRIMARY KEY (id);
 
 
 --
@@ -39918,13 +39868,6 @@ CREATE INDEX idx_officer_ticket_claims_project_ticket ON public.officer_ticket_c
 
 
 --
--- Name: idx_project_api_keys_project; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_project_api_keys_project ON public.project_api_keys USING btree (project_id);
-
-
---
 -- Name: idx_project_contacts_contact; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -40482,13 +40425,6 @@ CREATE INDEX idx_tpr_thread_pending ON public.thread_permission_requests USING b
 --
 
 CREATE INDEX idx_tpr_thread_requested ON public.thread_permission_requests USING btree (thread_id, requested_at DESC);
-
-
---
--- Name: idx_user_api_keys_user; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_user_api_keys_user ON public.user_api_keys USING btree (user_id);
 
 
 --
@@ -41269,13 +41205,6 @@ CREATE UNIQUE INDEX uq_officer_floor_wake_active_episode ON public.officer_floor
 
 
 --
--- Name: uq_project_api_keys_provider; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX uq_project_api_keys_provider ON public.project_api_keys USING btree (project_id, provider);
-
-
---
 -- Name: uq_project_default_expert; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -41350,13 +41279,6 @@ CREATE UNIQUE INDEX uq_tn_sent_request_kind ON public.thread_notifications USING
 --
 
 COMMENT ON INDEX public.uq_tn_sent_request_kind IS 'At most one delivery_status=''sent'' row per (request_id, kind). The insert-as-claim dedup slot for headless emails (HA / M1) — send_permission_pending_email claims it before sending so the transient dual-leader window cannot double-send. NULL request_id rows are unconstrained.';
-
-
---
--- Name: uq_user_api_keys_provider; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX uq_user_api_keys_provider ON public.user_api_keys USING btree (user_id, provider);
 
 
 --
@@ -43432,13 +43354,6 @@ CREATE TRIGGER update_jobs_updated_at BEFORE UPDATE ON public.jobs FOR EACH ROW 
 
 
 --
--- Name: project_api_keys update_project_api_keys_updated_at; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER update_project_api_keys_updated_at BEFORE UPDATE ON public.project_api_keys FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
-
-
---
 -- Name: project_officers update_project_officers_updated_at; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -43457,13 +43372,6 @@ CREATE TRIGGER update_project_repositories_updated_at BEFORE UPDATE ON public.pr
 --
 
 CREATE TRIGGER update_projects_updated_at BEFORE UPDATE ON public.projects FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
-
-
---
--- Name: user_api_keys update_user_api_keys_updated_at; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER update_user_api_keys_updated_at BEFORE UPDATE ON public.user_api_keys FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
 
 
 --
@@ -44955,14 +44863,6 @@ ALTER TABLE ONLY public.pinned_job_wait_receipts
 
 
 --
--- Name: project_api_keys project_api_keys_project_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.project_api_keys
-    ADD CONSTRAINT project_api_keys_project_id_fkey FOREIGN KEY (project_id) REFERENCES public.projects(id) ON DELETE CASCADE;
-
-
---
 -- Name: project_connector_defaults project_connector_defaults_project_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -46000,14 +45900,6 @@ ALTER TABLE ONLY public.usage_rate_card_versions_v2
 
 ALTER TABLE ONLY public.usage_rate_components_v2
     ADD CONSTRAINT usage_rate_components_v2_version_id_fkey FOREIGN KEY (version_id) REFERENCES public.usage_rate_card_versions_v2(id) ON DELETE RESTRICT;
-
-
---
--- Name: user_api_keys user_api_keys_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.user_api_keys
-    ADD CONSTRAINT user_api_keys_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --

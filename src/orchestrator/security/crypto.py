@@ -1,8 +1,6 @@
 """AES-GCM encryption at rest for stored credentials.
 
 Used for:
-- user_api_keys.api_key
-- project_api_keys.api_key
 - system_api_keys.api_key
 - llm_endpoints.api_key
 

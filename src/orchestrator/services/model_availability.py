@@ -2,8 +2,8 @@
 
 Design: ``knowledge-base/knowledge/features/unavailable_model_handling.md``.
 
-The model registry (``shared.runtime.core.model_registry.resolve_model``: user
-custom endpoints, system endpoint models, the admin catalog) is the only
+The model registry (``shared.runtime.core.model_registry.resolve_model``, over
+the admin catalog) is the only
 authority for an executable model slot. When it cannot resolve a model the
 answer is "not available" — dispatch never guesses a provider from the model
 name. :class:`ModelUnavailable` is the one refusal for that case, raised by
@@ -438,13 +438,9 @@ async def model_unavailable_reason(
     store: Any,
     resolve_model: Callable[..., Awaitable[Any]],
 ) -> str | None:
-    """``None`` when ``model_id`` resolves for ``capability``, else the reason.
-
-    Goes through ``resolve_model`` with the user, so a user's own
-    custom-endpoint model counts as available; the catalog alone would not.
-    """
+    """``None`` when ``model_id`` resolves for ``capability``, else the reason."""
     try:
-        await resolve_model(model_id, user_id=user_id, capability=capability)
+        await resolve_model(model_id, capability=capability)
         return None
     except UnknownModelError:
         return await unresolved_model_reason(store, model_id)

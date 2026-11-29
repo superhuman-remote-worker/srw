@@ -23,15 +23,11 @@ import { AppToastService } from '../../ui/toast';
 
 function makeSettingsService() {
   return {
-    apiKeys: signal([]),
     preferences: signal({}),
     resolvedDefaults: signal({}),
     unavailablePreferences: signal({}),
-    loadApiKeys: vi.fn(),
     loadPreferences: vi.fn(),
     updatePreferences: vi.fn(() => of({ status: 'ok' })),
-    setApiKey: vi.fn(() => of({})),
-    deleteApiKey: vi.fn(() => of({ status: 'ok' })),
     getSubscriptionsStatus: vi.fn(() => of({ reachable: false, connected: false, proxy_url: '', error: null, accounts: [], model_count: 0, providers: [] })),
     getSubscriptionAccounts: vi.fn(() => of({ accounts: [] })),
     getSubscriptionUsage: vi.fn(() => of({ available: false, reason: 'unsupported_provider' })),

@@ -159,7 +159,7 @@ class TestResolver:
 def _stt_db():
     db = MagicMock()
     db.get_user_settings = AsyncMock(return_value={})
-    db.resolve_api_keys_for_job = AsyncMock(return_value={})
+    db.resolve_system_api_keys = AsyncMock(return_value={})
     return db
 
 

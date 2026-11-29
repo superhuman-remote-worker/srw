@@ -2,8 +2,6 @@ import { inject, Injectable, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { catchError, Observable, of, tap } from 'rxjs';
 import {
-  ApiKeyEntry,
-  ApiKeySetRequest,
   ResolvedDefaults,
   SubscriptionAccount,
   SubscriptionLogin,
@@ -23,9 +21,6 @@ export class SettingsService {
   private readonly adminProviders = inject(AdminProvidersService);
   private readonly baseUrl = environment.apiUrl;
 
-  /** Current user's API keys (prefix only, no full keys). */
-  readonly apiKeys = signal<ApiKeyEntry[]>([]);
-
   /** Current user's preference settings (user overrides only). */
   readonly preferences = signal<UserSettings>({});
 
@@ -34,27 +29,6 @@ export class SettingsService {
 
   /** Stored model preferences the server reports as unavailable (path → reason). */
   readonly unavailablePreferences = signal<Record<string, string>>({});
-
-  // ── User API Keys ──────────────────────────────────────────────────
-
-  loadApiKeys(): void {
-    this.http
-      .get<ApiKeyEntry[]>(`${this.baseUrl}/settings/api-keys`)
-      .pipe(catchError(() => of([])))
-      .subscribe((keys) => this.apiKeys.set(keys));
-  }
-
-  setApiKey(provider: string, body: ApiKeySetRequest): Observable<ApiKeyEntry> {
-    return this.http
-      .put<ApiKeyEntry>(`${this.baseUrl}/settings/api-keys/${provider}`, body)
-      .pipe(tap(() => this.loadApiKeys()));
-  }
-
-  deleteApiKey(provider: string): Observable<{ status: string }> {
-    return this.http
-      .delete<{ status: string }>(`${this.baseUrl}/settings/api-keys/${provider}`)
-      .pipe(tap(() => this.loadApiKeys()));
-  }
 
   // ── User Preferences ──────────────────────────────────────────────
 
@@ -78,10 +52,6 @@ export class SettingsService {
       .patch<{ status: string }>(`${this.baseUrl}/settings/preferences`, settings)
       .pipe(tap(() => this.loadPreferences()));
   }
-
-  // Per-project LLM provider keys (`/api/projects/{id}/api-keys`) have no
-  // cockpit surface; the endpoints and their place in the system > project >
-  // user precedence chain are exercised at dispatch, not from the browser.
 
   // ── AI Subscriptions (Admin) ──────────────────────────────────
   //

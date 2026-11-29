@@ -112,7 +112,7 @@ def _store(defaults: dict[str, str] | None = None):
 
     return SimpleNamespace(
         get_user_llm_endpoint=AsyncMock(side_effect=get_user_llm_endpoint),
-        resolve_api_keys_for_job=AsyncMock(return_value={"openai": "sk-system"}),
+        resolve_system_api_keys=AsyncMock(return_value={"openai": "sk-system"}),
         resolve_default_for_capability=AsyncMock(
             side_effect=resolve_default_for_capability
         ),

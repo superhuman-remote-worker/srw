@@ -71,9 +71,7 @@ interface ModelsResponse {
 }
 
 /**
- * Fetches the available models from the backend API.
- * Models are filtered server-side based on the user's API key access
- * (system env vars, user keys, project keys).
+ * Fetches the catalog's models (Admin → Models) from the backend API.
  */
 @Injectable({providedIn: 'root'})
 export class ModelService {
@@ -99,7 +97,7 @@ export class ModelService {
 
   /**
    * Load available models from the API. Idempotent — skips if already loaded
-   * unless `force` is true. Pass `projectId` to include project-level API keys.
+   * unless `force` is true.
    */
   load(projectId?: string, force = false): void {
     if ((this.loaded() || this.fetchInFlight) && !force) return;

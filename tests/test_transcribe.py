@@ -33,7 +33,7 @@ def _mock_db() -> MagicMock:
     """A postgres_db double whose pool-reading methods are awaitable no-ops."""
     db = MagicMock()
     db.get_user_settings = AsyncMock(return_value={})
-    db.resolve_api_keys_for_job = AsyncMock(return_value={})
+    db.resolve_system_api_keys = AsyncMock(return_value={})
     return db
 
 

@@ -58,23 +58,22 @@ ENDPOINT_ID = "11111111-1111-1111-1111-111111111111"
 ENDPOINT_BASE_URL = "https://endpoint.example/v1"
 
 ENDPOINT_KEY = "sk-endpoint-SECRET-aaaa"
-USER_OPENAI_KEY = "sk-user-openai-SECRET-bbbb"
-USER_OPENROUTER_KEY = "sk-or-v1-user-SECRET-cccc"
-SYSTEM_OPENAI_KEY = "sk-system-openai-SECRET-dddd"
+OPENAI_KEY = "sk-openai-SECRET-bbbb"
+OPENROUTER_KEY = "sk-or-v1-SECRET-cccc"
 SEARCH_KEY = "srch-SECRET-eeee"
 FETCH_KEY = "ftch-SECRET-ffff"
 
 SECRETS = (
     ENDPOINT_KEY,
-    USER_OPENAI_KEY,
-    USER_OPENROUTER_KEY,
-    SYSTEM_OPENAI_KEY,
+    OPENAI_KEY,
+    OPENROUTER_KEY,
     SEARCH_KEY,
     FETCH_KEY,
 )
 
-USER_KEYS = {"openai": USER_OPENAI_KEY, "openrouter": USER_OPENROUTER_KEY}
-SYSTEM_KEYS = {"openai": SYSTEM_OPENAI_KEY}
+#: The deployment's provider keys (``system_api_keys``): users and projects
+#: hold none, so every slot draws from this one map.
+KEYS = {"openai": OPENAI_KEY, "openrouter": OPENROUTER_KEY}
 
 
 _METAS = {
@@ -155,12 +154,8 @@ def patched_main(monkeypatch):
             }
         return None
 
-    async def fake_resolve_keys(*, user_id=None, project_id=None):
-        # The system profile deliberately resolves with user_id/project_id None
-        # and must NOT see the per-user map.
-        if user_id is None and project_id is None:
-            return dict(SYSTEM_KEYS)
-        return dict(USER_KEYS)
+    async def fake_resolve_keys():
+        return dict(KEYS)
 
     endpoints = AsyncMock(side_effect=fake_get_endpoint)
     keys = AsyncMock(side_effect=fake_resolve_keys)
@@ -172,7 +167,7 @@ def patched_main(monkeypatch):
     )
     monkeypatch.setattr(
         orchestrator.main.app.state.resources.postgres_db,
-        "resolve_api_keys_for_job",
+        "resolve_system_api_keys",
         keys,
     )
     monkeypatch.setattr(
@@ -272,7 +267,7 @@ class TestInjectors:
                 {"research": {"search_fallback": {"provider": "stale"}}},
                 user_settings={},
                 user_id="u",
-                resolved_keys=dict(USER_KEYS),
+                resolved_keys=dict(KEYS),
                 dependencies=_deps(),
             )
         assert resolver.await_count == 3
@@ -313,7 +308,7 @@ class TestInjectors:
                 {},
                 user_settings={},
                 user_id="u",
-                resolved_keys=dict(USER_KEYS),
+                resolved_keys=dict(KEYS),
                 dependencies=_deps(),
             )
         assert out["research"]["search_fallback"]["provider"] == "brave"
@@ -396,17 +391,16 @@ class TestCredentialPrivacy:
         walk(out, "")
 
         assert found[ENDPOINT_KEY] == [".llm.api_key"]
-        assert found[USER_OPENROUTER_KEY] == [
+        assert found[OPENROUTER_KEY] == [
             ".auxiliary.api_key",
             ".env_keys.OPENROUTER_API_KEY",
         ]
-        assert found[USER_OPENAI_KEY] == [
-            ".subagents.roster.critic.llm.api_key",
+        # The KB profile runs on the deployment's key, like every other slot.
+        assert sorted(found[OPENAI_KEY]) == [
             ".env_keys.EMBEDDING_API_KEY",
+            ".env_keys.KB_EMBEDDING_API_KEY",
+            ".subagents.roster.critic.llm.api_key",
         ]
-        # The KB profile is SYSTEM-scoped: it carries the system key, never the
-        # user's, and never the reverse.
-        assert found[SYSTEM_OPENAI_KEY] == [".env_keys.KB_EMBEDDING_API_KEY"]
         assert found[SEARCH_KEY] == [".research.search.api_key"]
         assert found[FETCH_KEY] == [".research.fetch.api_key"]
 
@@ -458,7 +452,7 @@ class TestCredentialPrivacy:
             prefix="EMBEDDING",
             model_id="endpoint-chat",
             user_id="u",
-            resolved_keys=dict(USER_KEYS),
+            resolved_keys=dict(KEYS),
             capability="embedding",
             dependencies=_deps(),
         )
@@ -497,19 +491,14 @@ class TestCredentialPrivacy:
         assert redacted["env_keys"]["KB_EMBEDDING_PROFILE_ID"] == "catalog:openai"
 
     @pytest.mark.asyncio
-    async def test_kb_profile_never_carries_the_users_key(self, patched_main):
-        """``_inject_system_kb_embedding_profile`` is system-scoped, not per-user.
-
-        It must resolve its own key map with ``user_id=None, project_id=None``;
-        reusing the job's already-resolved map would reintroduce exactly the
-        per-user profile skew the separate prefix exists to prevent.
-        """
+    async def test_kb_profile_carries_the_deployments_key(self, patched_main):
+        """``_inject_system_kb_embedding_profile`` resolves the deployment's
+        keys itself, so it never depends on what a caller passed in."""
         patched_main.defaults.side_effect = _capability_default
         env: dict = {}
         await dc.inject_system_kb_embedding_profile(env, dependencies=_deps())
-        assert env["KB_EMBEDDING_API_KEY"] == SYSTEM_OPENAI_KEY
-        assert env["KB_EMBEDDING_API_KEY"] != USER_OPENAI_KEY
-        patched_main.keys.assert_awaited_once_with(user_id=None, project_id=None)
+        assert env["KB_EMBEDDING_API_KEY"] == OPENAI_KEY
+        patched_main.keys.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_kb_profile_is_dropped_when_not_requested(self, patched_main):
@@ -520,7 +509,7 @@ class TestCredentialPrivacy:
             AsyncMock(return_value=None),
         ):
             out = await dc.inject_thread_dispatch_credentials(
-                {"env_keys": {"KB_EMBEDDING_API_KEY": SYSTEM_OPENAI_KEY}},
+                {"env_keys": {"KB_EMBEDDING_API_KEY": OPENAI_KEY}},
                 user_id="u",
                 project_id="p",
                 include_kb_profile=False,
@@ -539,7 +528,7 @@ class TestCredentialPrivacy:
         }
         await dc.inject_system_kb_embedding_profile(env, dependencies=_deps())
         assert env["KB_EMBEDDING_MODEL"] == "sys-embed"
-        assert env["KB_EMBEDDING_API_KEY"] == SYSTEM_OPENAI_KEY
+        assert env["KB_EMBEDDING_API_KEY"] == OPENAI_KEY
         assert "attacker" not in "".join(_collect_strings(env))
 
 
@@ -557,7 +546,7 @@ class TestResolutionPrecedence:
             section=section,
             model_id="builtin-chat",
             user_id="u",
-            resolved_keys=dict(USER_KEYS),
+            resolved_keys=dict(KEYS),
             dependencies=_deps(),
         )
         assert section["api_key"] == "sk-caller-pinned"
@@ -578,11 +567,11 @@ class TestResolutionPrecedence:
             section=section,
             model_id="builtin-chat",
             user_id="u",
-            resolved_keys=dict(USER_KEYS),
+            resolved_keys=dict(KEYS),
             dependencies=_deps(),
         )
         assert section["api_key"] == "sk-caller-pinned"
-        assert USER_OPENAI_KEY not in _collect_strings(section)
+        assert OPENAI_KEY not in _collect_strings(section)
 
     @pytest.mark.asyncio
     async def test_caller_pinned_env_key_wins_over_the_key_map(self, patched_main):
@@ -593,7 +582,7 @@ class TestResolutionPrecedence:
             prefix="VISION",
             model_id="builtin-chat",
             user_id="u",
-            resolved_keys=dict(USER_KEYS),
+            resolved_keys=dict(KEYS),
             capability="vision",
             dependencies=_deps(),
         )
@@ -612,7 +601,7 @@ class TestResolutionPrecedence:
             section=section,
             model_id="endpoint-chat",
             user_id="u",
-            resolved_keys=dict(USER_KEYS),
+            resolved_keys=dict(KEYS),
             dependencies=_deps(),
         )
         assert section["api_key"] == ENDPOINT_KEY
@@ -625,10 +614,10 @@ class TestResolutionPrecedence:
             section=section,
             model_id="router-chat",
             user_id="u",
-            resolved_keys=dict(USER_KEYS),
+            resolved_keys=dict(KEYS),
             dependencies=_deps(),
         )
-        assert section["api_key"] == USER_OPENROUTER_KEY
+        assert section["api_key"] == OPENROUTER_KEY
         assert section["provider"] == "openrouter"
 
     @pytest.mark.asyncio
@@ -638,7 +627,7 @@ class TestResolutionPrecedence:
             section=section,
             model_id="router-chat",
             user_id="u",
-            resolved_keys=dict(USER_KEYS),
+            resolved_keys=dict(KEYS),
             dependencies=_deps(),
         )
         assert section["client_protocol"] == "openai-chat"
@@ -838,10 +827,10 @@ class TestResolutionPrecedence:
             out = await dc.inject_thread_dispatch_credentials(
                 override, user_id="u", project_id="p", dependencies=_deps()
             )
-        assert out["llm"]["summarization"]["api_key"] == USER_OPENROUTER_KEY
+        assert out["llm"]["summarization"]["api_key"] == OPENROUTER_KEY
         assert out["subagents"]["llm"]["api_key"] == ENDPOINT_KEY
         assert out["subagents"]["roster"]["critic"]["llm"]["api_key"] == (
-            USER_OPENROUTER_KEY
+            OPENROUTER_KEY
         )
         # `inherit` is a sentinel, not a model: it is never looked up at all.
         # Asserting only "no api_key landed" would pass for an injector that DID
@@ -876,7 +865,7 @@ class TestResolutionPrecedence:
                 dependencies=_deps(),
             )
         assert out["llm"]["api_key"] == ENDPOINT_KEY
-        assert out["llm"]["summarization"]["api_key"] == USER_OPENROUTER_KEY
+        assert out["llm"]["summarization"]["api_key"] == OPENROUTER_KEY
 
     @pytest.mark.asyncio
     async def test_seed_setdefault_leaves_a_caller_pin_and_never_mutates_input(
@@ -959,10 +948,10 @@ class TestProviderFallbackIsNotADefault:
             section=section,
             model_id="router-chat",
             user_id="u",
-            resolved_keys=dict(USER_KEYS),
+            resolved_keys=dict(KEYS),
             dependencies=_deps(),
         )
-        assert section["api_key"] == USER_OPENROUTER_KEY
+        assert section["api_key"] == OPENROUTER_KEY
 
     @pytest.mark.asyncio
     async def test_registry_miss_is_reported_not_guessed(
@@ -981,7 +970,7 @@ class TestProviderFallbackIsNotADefault:
             section=section,
             model_id="gpt-unknown-model",
             user_id="u",
-            resolved_keys=dict(USER_KEYS),
+            resolved_keys=dict(KEYS),
             dependencies=_deps(),
         )
         assert reason == "unknown"
@@ -1004,12 +993,12 @@ class TestProviderFallbackIsNotADefault:
             section=section,
             model_id="self-hosted-model",
             user_id="u",
-            resolved_keys=dict(USER_KEYS),
+            resolved_keys=dict(KEYS),
             dependencies=_deps(),
         )
         assert reason is None
         assert section["provider"] == "openai"
-        assert section["api_key"] == USER_OPENAI_KEY
+        assert section["api_key"] == OPENAI_KEY
 
     @pytest.mark.asyncio
     async def test_job_dispatch_does_not_fall_back_when_the_registry_resolved(
@@ -1036,7 +1025,7 @@ class TestProviderFallbackIsNotADefault:
                 orchestrator.main.app.state.resources
             ).inject_dispatch_credentials
             out = await inject(_job(), {"llm": {"model": "router-chat"}})
-        assert out["llm"]["api_key"] == USER_OPENROUTER_KEY
+        assert out["llm"]["api_key"] == OPENROUTER_KEY
 
 
 # ==========================================================================

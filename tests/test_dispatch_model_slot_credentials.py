@@ -131,7 +131,7 @@ def patched_main(monkeypatch):
     )
     monkeypatch.setattr(
         orchestrator.main.app.state.resources.postgres_db,
-        "resolve_api_keys_for_job",
+        "resolve_system_api_keys",
         AsyncMock(return_value={}),
     )
     # No user-default fallback — the incident scenario is purely
@@ -366,7 +366,7 @@ def patched_main_phase_prefs(monkeypatch):
     )
     monkeypatch.setattr(
         orchestrator.main.app.state.resources.postgres_db,
-        "resolve_api_keys_for_job",
+        "resolve_system_api_keys",
         AsyncMock(return_value={}),
     )
     monkeypatch.setattr(
@@ -467,7 +467,7 @@ def patched_main_openrouter(monkeypatch):
     )
     monkeypatch.setattr(
         orchestrator.main.app.state.resources.postgres_db,
-        "resolve_api_keys_for_job",
+        "resolve_system_api_keys",
         AsyncMock(return_value={"openrouter": OR_KEY}),
     )
     monkeypatch.setattr(
@@ -602,7 +602,7 @@ def patched_main_ctx(monkeypatch):
     )
     monkeypatch.setattr(
         orchestrator.main.app.state.resources.postgres_db,
-        "resolve_api_keys_for_job",
+        "resolve_system_api_keys",
         AsyncMock(return_value={}),
     )
     monkeypatch.setattr(
@@ -896,7 +896,7 @@ def patched_main_embedding(monkeypatch):
     )
     monkeypatch.setattr(
         orchestrator.main.app.state.resources.postgres_db,
-        "resolve_api_keys_for_job",
+        "resolve_system_api_keys",
         AsyncMock(return_value={}),
     )
     monkeypatch.setattr(
@@ -1023,7 +1023,7 @@ class TestEmbeddingCredentialReliability:
         )
         monkeypatch.setattr(
             orchestrator.main.app.state.resources.postgres_db,
-            "resolve_api_keys_for_job",
+            "resolve_system_api_keys",
             AsyncMock(return_value={}),
         )
         monkeypatch.setattr(
@@ -1648,7 +1648,7 @@ def patched_main_subs(monkeypatch):
     )
     monkeypatch.setattr(
         orchestrator.main.app.state.resources.postgres_db,
-        "resolve_api_keys_for_job",
+        "resolve_system_api_keys",
         AsyncMock(return_value={}),
     )
     monkeypatch.setattr(

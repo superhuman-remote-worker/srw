@@ -156,7 +156,6 @@ export const routes: Routes = [
   {path: 'settings', pathMatch: 'full', redirectTo: 'settings/general'},
   {path: 'settings/general', loadComponent: loadSettings, canActivate: [authGuard], data: {section: 'general'}},
   {path: 'settings/defaults', loadComponent: loadSettings, canActivate: [authGuard], data: {section: 'defaults'}},
-  {path: 'settings/provider-keys', loadComponent: loadSettings, canActivate: [authGuard], data: {section: 'provider-keys'}},
   {path: 'settings/notifications', loadComponent: loadSettings, canActivate: [authGuard], data: {section: 'notifications'}},
   {path: 'settings/mcp', loadComponent: loadSettings, canActivate: [authGuard], data: {section: 'mcp'}},
   {

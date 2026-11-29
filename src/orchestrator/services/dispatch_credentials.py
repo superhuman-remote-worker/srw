@@ -4,9 +4,9 @@ Extracted verbatim from ``orchestrator.main`` (R1.B05 lane C, census groups
 ``R_CREDENTIALS`` and ``R_PROVIDER``). This module owns *policy over* the
 existing credential authorities, never a second copy of them:
 
-* ``services/provider_credentials.py`` remains the store for user/project
-  provider keys; the resolved key map still arrives from
-  ``store.resolve_api_keys_for_job``.
+* The deployment's provider keys arrive from
+  ``store.resolve_system_api_keys`` (Admin → Providers); users and projects
+  hold no provider keys.
 * ``services/capability_credentials.py`` remains the resolver for
   capability-scoped rows (search / fetch / tts / transcribe);
   :func:`inject_search_credentials` selects and shapes what it returns and
@@ -90,7 +90,7 @@ class DispatchCredentialDependencies:
     """Collaborators for one credential-injection call, resolved per invocation.
 
     ``store`` is the application ``PostgresDB`` (``get_user_llm_endpoint``,
-    ``resolve_api_keys_for_job``, ``resolve_default_for_capability``).
+    ``resolve_system_api_keys``, ``resolve_default_for_capability``).
     ``resolve_model`` is ``shared.runtime.core.model_registry.resolve_model`` as
     the application currently binds it — injected rather than imported so a
     late rebind or a monkeypatch on the application module still steers this
@@ -291,7 +291,7 @@ async def seed_registry_model_overrides(
     if not model_id:
         return request_override
     try:
-        meta = await dependencies.resolve_model(model_id, user_id=user_id)
+        meta = await dependencies.resolve_model(model_id)
     except UnknownModelError:
         return request_override
     if not meta or not (meta.context_window or meta.max_output_tokens):
@@ -328,10 +328,9 @@ async def inject_model_credentials(
     it cannot run (``model_availability.REASON_*``) — the section is then left
     untouched and the caller reports it.
 
-    For endpoint-backed models (``origin`` in {``custom``, ``system``}):
-    looks up the endpoint row and inlines its ``base_url`` + ``api_key``.
-    Custom endpoints are user-scoped; system endpoints are helm-seeded or
-    managed via Admin → Providers. Both live in llm_endpoints. A row whose
+    For endpoint-backed catalog rows (an ``endpoint_id`` on the meta): looks
+    up the endpoint row and inlines its ``base_url`` + ``api_key``. Endpoints
+    are helm-seeded or managed via Admin → Providers (``llm_endpoints``). A row whose
     stored key did not decrypt is refused with
     ``model_availability.EndpointKeyUnreadable`` (and an ERROR) rather than
     sent keyless; a row registered without a key (``api_key_stored`` false)
@@ -347,7 +346,7 @@ async def inject_model_credentials(
     before that and leaves the section untouched.
 
     For system-anchored catalog rows: injects the row's provider key from
-    ``resolved_keys`` (the user > project > env resolution chain).
+    ``resolved_keys`` (the deployment's keys, ``resolve_system_api_keys``).
 
     A model the registry cannot resolve is never routed by guessing a provider
     from its name (unavailable_model_handling.md D1). The one exception is a
@@ -361,9 +360,7 @@ async def inject_model_credentials(
     """
     meta = None
     try:
-        meta = await dependencies.resolve_model(
-            model_id, user_id=user_id, capability=capability
-        )
+        meta = await dependencies.resolve_model(model_id, capability=capability)
     except UnknownModelError:
         meta = None
 
@@ -439,11 +436,7 @@ async def inject_model_credentials(
     if transport_complete and not (meta is not None and meta.endpoint_id):
         return None
 
-    if (
-        meta is not None
-        and meta.origin in ("custom", "system", "catalog")
-        and meta.endpoint_id
-    ):
+    if meta is not None and meta.endpoint_id:
         endpoint_row = await dependencies.store.get_user_llm_endpoint(meta.endpoint_id)
         unreadable = endpoint_key_unreadable(endpoint_row, meta.endpoint_id)
         if unreadable is not None:
@@ -534,8 +527,8 @@ async def inject_env_key_credentials(
 
     Sibling of :func:`inject_model_credentials` for capabilities that travel as
     flat env vars (vision, whisper, tts, ...) rather than structured config
-    sections. Endpoint-backed models (origin in {'custom','system','catalog'}
-    with an endpoint_id) contribute the inline base_url+api_key from the
+    sections. Endpoint-backed catalog rows (an endpoint_id on the meta)
+    contribute the inline base_url+api_key from the
     endpoint row, which overwrites any pre-set endpoint name (a row the store
     marks ``api_key_stored=False`` gets ``NO_KEY_SENTINEL`` as its key; one whose
     stored key did not decrypt is refused); built-ins and
@@ -571,9 +564,7 @@ async def inject_env_key_credentials(
 
     meta = None
     try:
-        meta = await dependencies.resolve_model(
-            model_id, user_id=user_id, capability=capability
-        )
+        meta = await dependencies.resolve_model(model_id, capability=capability)
     except UnknownModelError:
         meta = None
     # Set or dropped on every resolution, like the section's `served_model`: a
@@ -592,11 +583,7 @@ async def inject_env_key_credentials(
         else:
             env_keys.pop(CITATION_PROVIDER_ENV_KEY, None)
 
-    if (
-        meta is not None
-        and meta.origin in ("custom", "system", "catalog")
-        and meta.endpoint_id
-    ):
+    if meta is not None and meta.endpoint_id:
         endpoint_row = await dependencies.store.get_user_llm_endpoint(meta.endpoint_id)
         if endpoint_row:
             base_url = endpoint_row.get("base_url")
@@ -1038,10 +1025,7 @@ async def inject_system_kb_embedding_profile(
     # Built-in/catalog transports use system_api_keys. Do not reuse the job's
     # already-resolved key map here: it includes project/user overrides and
     # would recreate the same per-user profile skew this path prevents.
-    system_keys = await dependencies.store.resolve_api_keys_for_job(
-        user_id=None,
-        project_id=None,
-    )
+    system_keys = await dependencies.store.resolve_system_api_keys()
     await inject_env_key_credentials(
         env_keys=env_keys,
         prefix="KB_EMBEDDING",
@@ -1053,9 +1037,7 @@ async def inject_system_kb_embedding_profile(
     )
 
     try:
-        meta = await dependencies.resolve_model(
-            model_id, user_id=None, capability="embedding"
-        )
+        meta = await dependencies.resolve_model(model_id, capability="embedding")
     except UnknownModelError:
         meta = None
     env_keys["KB_EMBEDDING_PROVIDER"] = (
@@ -1124,10 +1106,7 @@ async def inject_thread_dispatch_credentials(
             for _k in [_k for _k, _v in _sect.items() if _v is None]:
                 del _sect[_k]
 
-    resolved_keys = await dependencies.store.resolve_api_keys_for_job(
-        user_id=user_id,
-        project_id=project_id,
-    )
+    resolved_keys = await dependencies.store.resolve_system_api_keys()
 
     # Chat model. Fall back to the system default chat pin so the agent never
     # boots on its YAML default (which has no transport → api.openai.com 401).

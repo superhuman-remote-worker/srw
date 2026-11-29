@@ -822,7 +822,6 @@ export class SidebarComponent {
           ...(this.capabilities.personalMemoryAvailable()
             ? [{path: '/settings/memory', labelKey: 'settings.nav.memory'}]
             : []),
-          {path: '/settings/provider-keys', labelKey: 'settings.nav.providerKeys'},
           {path: '/settings/notifications', labelKey: 'settings.nav.notifications'},
           {path: '/settings/connector-drivers', labelKey: 'settings.nav.connectorDrivers'},
         ],

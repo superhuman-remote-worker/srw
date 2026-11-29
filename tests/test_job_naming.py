@@ -151,7 +151,7 @@ def dependencies(
         get_user_settings=AsyncMock(
             return_value={"default_auxiliary_model": account_model}
         ),
-        resolve_api_keys_for_job=AsyncMock(return_value={"openai": "sk-user"}),
+        resolve_system_api_keys=AsyncMock(return_value={"openai": "sk-user"}),
         resolve_default_for_capability=AsyncMock(return_value=system_model),
         set_job_title_if_unnamed=AsyncMock(return_value=named),
     )
@@ -201,7 +201,7 @@ class TestNameJob:
 
         await name_job(job(), dependencies=deps)
 
-        deps.store.resolve_api_keys_for_job.assert_awaited_once_with(USER, PROJECT)
+        deps.store.resolve_system_api_keys.assert_awaited_once_with()
         call = deps.inject_model_credentials.await_args.kwargs
         assert (call["user_id"], call["capability"]) == (USER, "auxiliary")
 

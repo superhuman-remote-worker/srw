@@ -89,7 +89,7 @@ def patched_main(monkeypatch):
     )
     monkeypatch.setattr(
         orchestrator.main.app.state.resources.postgres_db,
-        "resolve_api_keys_for_job",
+        "resolve_system_api_keys",
         AsyncMock(return_value={}),
     )
     monkeypatch.setattr(
@@ -202,7 +202,7 @@ class TestInjectThreadCredentials:
         )
         monkeypatch.setattr(
             orchestrator.main.app.state.resources.postgres_db,
-            "resolve_api_keys_for_job",
+            "resolve_system_api_keys",
             AsyncMock(return_value={}),
         )
         monkeypatch.setattr(
@@ -413,7 +413,7 @@ def patched_main_codex_endpoint(monkeypatch):
     )
     monkeypatch.setattr(
         orchestrator.main.app.state.resources.postgres_db,
-        "resolve_api_keys_for_job",
+        "resolve_system_api_keys",
         AsyncMock(return_value={}),
     )
     monkeypatch.setattr(
