@@ -1569,6 +1569,30 @@
         "contextCap": "Vorgaben für die Kontextobergrenze",
         "familyDefault": "Familien-Standard",
         "modelMaximum": "Modell-Maximum"
+      },
+      "deleteConfirm": "„{{label}}“ aus dem Katalog löschen?",
+      "access": {
+        "title": "Wer es nutzen darf",
+        "intro": "Wer {{label}} wählen und damit arbeiten darf. Administratorinnen und Administratoren dürfen es immer.",
+        "openLabel": "Wer {{label}} nutzen darf: {{access}}. Bearbeiten.",
+        "loading": "Zugriffsliste wird geladen…",
+        "everyone": "Alle",
+        "everyoneShort": "Alle",
+        "restricted": "Nur ausgewählte Nutzer und Projekte",
+        "restrictedCount": "Eingeschränkt · {{count}}",
+        "users": "Nutzer",
+        "projects": "Projekte",
+        "noUsers": "Keine Nutzer",
+        "noProjects": "Keine Projekte",
+        "filterUsers": "Nutzer filtern",
+        "filterProjects": "Projekte filtern",
+        "userLabel": "{{name}} ({{email}})",
+        "personalProject": "{{name}} (persönlich)",
+        "hint": "Ein gelisteter Nutzer darf das Modell überall nutzen; ein gelistetes Projekt öffnet es für die Arbeit in diesem Projekt. Eine Modellauswahl-Grenze gilt weiterhin. Die Liste bleibt erhalten, solange das Modell für alle offen ist.",
+        "twinWarning": "Ein anderes Modell bedient dasselbe Upstream-Modell und ist für alle offen: {{label}} ({{model}}).",
+        "loadFailed": "Die Zugriffsliste konnte nicht gelesen werden.",
+        "saveFailed": "Die Zugriffseinstellung konnte nicht gespeichert werden.",
+        "deleteConfirmRestricted": "„{{label}}“ aus dem Katalog löschen? Die Liste der Nutzer und Projekte geht verloren, und ein unter dieser ID neu angelegtes Modell ist für alle offen."
       }
     }
   },

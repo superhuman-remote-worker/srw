@@ -1,15 +1,21 @@
-import {ChangeDetectionStrategy, Component, computed, DestroyRef, effect, ElementRef, inject, OnInit, signal, viewChild} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, DestroyRef, effect, ElementRef, inject, Injector, OnInit, signal, viewChild} from '@angular/core';
 import {tlsView} from '../providers/admin-providers.tls-pin';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AdminModelsService, catalogErrorDetail} from '../../../core/services/admin-models.service';
 import {AdminProvidersService} from '../../../core/services/admin-providers.service';
+import {AdminUsersService} from '../../../core/services/admin-users.service';
+import {ApiService} from '../../../core/services/api.service';
 import {AdminModelsCoordinatorService} from '../models/admin-models-coordinator.service';
 import {
   CATALOG_CAPABILITIES,
   CatalogCapability,
   CatalogModel,
+  CatalogModelAccess,
+  CatalogModelAccessFlag,
   CatalogModelTestResult,
+  Project,
+  User,
   CatalogProviderKind,
   LlmEndpoint,
   LlmEndpointDiscoveredModel,
@@ -28,6 +34,8 @@ import {AppBadgeComponent} from '../../../ui/badge';
 import {HelmManagedBadgeComponent} from '../../../ui/helm-managed-badge/helm-managed-badge.component';
 import {AppDialogComponent} from '../../../ui/dialog';
 import {AppPresetChipsComponent, PresetOption} from '../../../ui/preset-chips';
+import {AppMultiSelectComponent, MultiSelectOption} from '../../../ui/multi-select';
+import {AppRadioComponent, AppRadioGroupComponent} from '../../../ui/radio-group';
 import {formatTokens, parseTokens} from '../../../core/util/format-tokens';
 
 interface ProviderOption {
@@ -280,6 +288,79 @@ export function mergeRoutingProtocol(
   return next;
 }
 
+/** Capabilities every user may use whatever a row's access says (decision 4). */
+const ACCESS_EXEMPT: ReadonlySet<CatalogCapability> = new Set<CatalogCapability>(['embedding', 'rerank']);
+
+/** A row takes an access setting unless its only capabilities are embedding/rerank. */
+export function accessApplies(m: Pick<CatalogModel, 'capabilities'>): boolean {
+  return (m.capabilities ?? []).some((c) => !ACCESS_EXEMPT.has(c));
+}
+
+/**
+ * Another enabled row open to everyone that serves the same upstream model as
+ * `row` (`served_model_id`, else `model_id`): restricting `row` alone then
+ * leaves that model reachable. Null when there is none.
+ */
+export function openTwinOf(row: CatalogModel, rows: readonly CatalogModel[]): CatalogModel | null {
+  const upstream = row.served_model_id || row.model_id;
+  return (
+    rows.find(
+      (other) =>
+        other.id !== row.id &&
+        other.enabled &&
+        (other.access ?? 'everyone') !== 'restricted' &&
+        (other.served_model_id || other.model_id) === upstream,
+    ) ?? null
+  );
+}
+
+/**
+ * The user picker's options: every user, then a listed user the list lacks
+ * (by the name the access read returned), then a selected id neither knows.
+ */
+export function accessUserOptions(
+  users: readonly Pick<User, 'id' | 'display_name' | 'email'>[],
+  listed: readonly {id: string; display_name: string | null; email: string | null}[],
+  selected: readonly string[],
+  label: (name: string, email: string) => string,
+): MultiSelectOption[] {
+  const out: MultiSelectOption[] = [];
+  const seen = new Set<string>();
+  const add = (id: string, name: string | null | undefined, email: string | null | undefined) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    out.push({value: id, label: email ? label(name || email, email) : name || id});
+  };
+  for (const u of users) add(u.id, u.display_name, u.email);
+  for (const u of listed) add(u.id, u.display_name, u.email);
+  for (const id of selected) add(id, null, null);
+  return out;
+}
+
+/**
+ * The project picker's options: every project, then a listed project the list
+ * lacks, then a selected id neither knows. A personal (default) project is
+ * marked, since many share a name.
+ */
+export function accessProjectOptions(
+  projects: readonly Pick<Project, 'id' | 'name' | 'is_default'>[],
+  listed: readonly {id: string; name: string; is_default: boolean}[],
+  selected: readonly string[],
+  personal: (name: string) => string,
+): MultiSelectOption[] {
+  const out: MultiSelectOption[] = [];
+  const seen = new Set<string>();
+  const add = (id: string, name: string, isDefault: boolean) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    out.push({value: id, label: isDefault ? personal(name) : name});
+  };
+  for (const p of projects) add(p.id, p.name, p.is_default);
+  for (const p of listed) add(p.id, p.name, p.is_default);
+  for (const id of selected) add(id, id, false);
+  return out;
+}
+
 export function reasoningStarveWarning(ctx: number | null): string | null {
   if (ctx == null || ctx <= 0) return null; // unset → family/default governs
   const backstop = Math.max(4096, ctx - Math.floor(ctx * 0.8) - 4096);
@@ -306,6 +387,9 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
     AppBadgeComponent,
     AppDialogComponent,
     AppPresetChipsComponent,
+    AppMultiSelectComponent,
+    AppRadioGroupComponent,
+    AppRadioComponent,
   ],
   template: `
     <div class="admin-models">
@@ -355,6 +439,17 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                     <span class="col-display">
                       {{ m.display_label }}
                       <app-helm-managed-badge [managed]="m.managed_by_helm" [drift]="m.helm_drift" />
+                      @if (accessApplies(m)) {
+                        <!-- Who may use the row; opens the Access dialog. -->
+                        <button
+                          type="button"
+                          class="access-cell"
+                          data-testid="access-cell"
+                          [class.restricted]="m.access === 'restricted'"
+                          [attr.aria-label]="'admin.catalog.access.openLabel' | transloco: {label: m.display_label, access: accessLabel(m)}"
+                          (click)="openAccess(m)"
+                        >{{ accessLabel(m) }}</button>
+                      }
                     </span>
                     <span
                       class="col-id mono"
@@ -1056,6 +1151,86 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
             </div>
           </app-dialog>
         }
+
+        @if (accessRow(); as row) {
+          <app-dialog
+            [open]="true"
+            [title]="'admin.catalog.access.title' | transloco"
+            size="md"
+            (closed)="closeAccess()"
+          >
+            <p class="dialog-intro">
+              {{ 'admin.catalog.access.intro' | transloco: {label: row.display_label} }}
+            </p>
+
+            @if (accessLoading()) {
+              <p class="muted">{{ 'admin.catalog.access.loading' | transloco }}</p>
+            } @else {
+              <app-radio-group
+                orientation="vertical"
+                [value]="accessMode()"
+                [disabled]="accessSaving()"
+                (valueChange)="setAccessMode($event)"
+              >
+                <app-radio value="everyone">{{ 'admin.catalog.access.everyone' | transloco }}</app-radio>
+                <app-radio value="restricted">{{ 'admin.catalog.access.restricted' | transloco }}</app-radio>
+              </app-radio-group>
+
+              <div class="access-pickers">
+                <app-form-field [label]="'admin.catalog.access.users' | transloco">
+                  <app-multi-select
+                    data-testid="access-users"
+                    [options]="accessUserOptions()"
+                    [selected]="accessUsers()"
+                    [label]="'admin.catalog.access.noUsers' | transloco"
+                    [filterPlaceholder]="'admin.catalog.access.filterUsers' | transloco"
+                    [disabled]="accessMode() !== 'restricted' || accessSaving()"
+                    (selectionChange)="accessUsers.set($event)"
+                  />
+                </app-form-field>
+                <app-form-field [label]="'admin.catalog.access.projects' | transloco">
+                  <app-multi-select
+                    data-testid="access-projects"
+                    [options]="accessProjectOptions()"
+                    [selected]="accessProjects()"
+                    [label]="'admin.catalog.access.noProjects' | transloco"
+                    [filterPlaceholder]="'admin.catalog.access.filterProjects' | transloco"
+                    [disabled]="accessMode() !== 'restricted' || accessSaving()"
+                    (selectionChange)="accessProjects.set($event)"
+                  />
+                </app-form-field>
+              </div>
+              <p class="field-hint">{{ 'admin.catalog.access.hint' | transloco }}</p>
+
+              @if (accessMode() === 'restricted' && openTwinOf(row); as twin) {
+                <p class="form-hint-warning" data-testid="access-twin-warning">
+                  {{ 'admin.catalog.access.twinWarning' | transloco: {label: twin.display_label, model: twin.model_id} }}
+                </p>
+              }
+            }
+
+            @if (accessError(); as err) {
+              <p class="form-error" role="alert" data-testid="access-error">{{ err }}</p>
+            }
+
+            <div appDialogActions>
+              <app-button
+                variant="secondary"
+                size="sm"
+                [disabled]="accessSaving()"
+                (clicked)="closeAccess()"
+              >{{ 'common.cancel' | transloco }}</app-button>
+              <app-button
+                variant="primary"
+                size="sm"
+                data-testid="access-save"
+                [loading]="accessSaving()"
+                [disabled]="accessSaving() || accessLoading()"
+                (clicked)="saveAccess()"
+              >{{ 'common.save' | transloco }}</app-button>
+            </div>
+          </app-dialog>
+        }
     </div>
   `,
   styles: [`
@@ -1176,6 +1351,35 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
     .pricing-cell:focus-visible {
       background: var(--hover);
       color: var(--text-primary);
+    }
+    /* Who may use the row: a quiet line under the label, a button like the
+       pricing cell, so the grid needs no column of its own. */
+    .access-cell {
+      display: block;
+      background: none;
+      border: none;
+      padding: 1px 4px;
+      margin: 2px -4px 0;
+      font: inherit;
+      font-size: 11px;
+      color: var(--text-muted);
+      text-align: left;
+      cursor: pointer;
+      border-radius: var(--radius-control);
+    }
+    .access-cell.restricted {
+      color: var(--warning, #b45309);
+    }
+    .access-cell:hover,
+    .access-cell:focus-visible {
+      background: var(--hover);
+      color: var(--text-primary);
+    }
+    .access-pickers {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 12px;
     }
     .dialog-intro {
       margin: 0 0 12px;
@@ -1560,6 +1764,10 @@ export class AdminCatalogComponent implements OnInit {
   private readonly coordinator = inject(AdminModelsCoordinatorService);
   private readonly destroyRef = inject(DestroyRef);
   private readonly transloco = inject(TranslocoService);
+  /** The Access dialog's user and project lists come from services resolved
+   *  when it first opens, not with the page. */
+  private readonly injector = inject(Injector);
+  private readonly usersService = signal<AdminUsersService | null>(null);
 
   private readonly discoverPaneRef = viewChild<ElementRef<HTMLElement>>('discoverPane');
   private readonly modelFormRef = viewChild<ElementRef<HTMLElement>>('modelForm');
@@ -1657,6 +1865,140 @@ export class AdminCatalogComponent implements OnInit {
   protected readonly tlsView = tlsView;
   protected readonly pricingModeOf = pricingModeOf;
   protected readonly pricingLabelOf = pricingLabelOf;
+
+  // --- Access: who may use a row -------------------------------------------
+  // Everyone, or only the listed users and projects (admins always may). One
+  // PUT writes the flag and the whole list; the list is kept while the flag
+  // is "everyone", so switching back and forth loses nothing.
+  /** The row whose Access dialog is open; null when closed. */
+  readonly accessRow = signal<CatalogModel | null>(null);
+  readonly accessMode = signal<CatalogModelAccessFlag>('everyone');
+  readonly accessUsers = signal<string[]>([]);
+  readonly accessProjects = signal<string[]>([]);
+  readonly accessLoading = signal(false);
+  readonly accessSaving = signal(false);
+  readonly accessError = signal<string | null>(null);
+  /** The names the access read returned, so a listed user or project the
+   *  pickers' own lists lack still shows by name. */
+  private readonly accessListed = signal<CatalogModelAccess | null>(null);
+  /** Every project, for the project picker; loaded when a dialog first opens. */
+  private readonly allProjects = signal<Project[]>([]);
+  private projectsLoaded = false;
+
+  readonly accessUserOptions = computed(() =>
+    accessUserOptions(
+      this.usersService()?.users() ?? [],
+      this.accessListed()?.users ?? [],
+      this.accessUsers(),
+      (name, email) => this.transloco.translate('admin.catalog.access.userLabel', {name, email}),
+    ),
+  );
+  readonly accessProjectOptions = computed(() =>
+    accessProjectOptions(
+      this.allProjects(),
+      this.accessListed()?.projects ?? [],
+      this.accessProjects(),
+      (name) => this.transloco.translate('admin.catalog.access.personalProject', {name}),
+    ),
+  );
+
+  /** Whether the row takes an access setting: not one whose only capabilities
+   *  are embedding/rerank (every user may use those). */
+  accessApplies(m: CatalogModel): boolean {
+    return accessApplies(m);
+  }
+
+  /** The row's indicator: "Everyone" or "Restricted · N". */
+  accessLabel(m: CatalogModel): string {
+    return m.access === 'restricted'
+      ? this.transloco.translate('admin.catalog.access.restrictedCount', {count: m.access_count ?? 0})
+      : this.transloco.translate('admin.catalog.access.everyoneShort');
+  }
+
+  /** Another enabled row open to everyone that serves the same upstream model. */
+  openTwinOf(row: CatalogModel): CatalogModel | null {
+    return openTwinOf(row, this.models.models());
+  }
+
+  openAccess(m: CatalogModel): void {
+    this.accessRow.set(m);
+    this.accessMode.set(m.access === 'restricted' ? 'restricted' : 'everyone');
+    this.accessUsers.set([]);
+    this.accessProjects.set([]);
+    this.accessListed.set(null);
+    this.accessError.set(null);
+    this.accessLoading.set(true);
+    let users = this.usersService();
+    if (!users) {
+      users = this.injector.get(AdminUsersService);
+      this.usersService.set(users);
+    }
+    users.loadUsers();
+    if (!this.projectsLoaded) {
+      this.projectsLoaded = true;
+      this.injector.get(ApiService).getProjects().subscribe({
+        next: (projects) => this.allProjects.set(projects ?? []),
+        // The listed projects still show by the names the access read returns.
+        error: () => (this.projectsLoaded = false),
+      });
+    }
+    this.models.getModelAccess(m.id).subscribe({
+      next: (access) => {
+        if (this.accessRow()?.id !== m.id) return;
+        this.accessListed.set(access);
+        this.accessMode.set(access.access);
+        this.accessUsers.set(access.users.map((u) => u.id));
+        this.accessProjects.set(access.projects.map((p) => p.id));
+        this.accessLoading.set(false);
+      },
+      error: (err) => {
+        if (this.accessRow()?.id !== m.id) return;
+        this.accessError.set(
+          catalogErrorDetail(err, this.transloco.translate('admin.catalog.access.loadFailed')),
+        );
+        this.accessLoading.set(false);
+      },
+    });
+  }
+
+  setAccessMode(mode: unknown): void {
+    if (mode === 'everyone' || mode === 'restricted') this.accessMode.set(mode);
+    this.accessError.set(null);
+  }
+
+  closeAccess(): void {
+    if (this.accessSaving()) return;
+    this.accessRow.set(null);
+  }
+
+  saveAccess(): void {
+    const row = this.accessRow();
+    if (!row || this.accessLoading()) return;
+    // A flag change is an admin edit of a Helm-managed row (a list-only change is not).
+    if ((row.access ?? 'everyone') !== this.accessMode() && !this.confirmHelmOverride(row)) return;
+    this.accessSaving.set(true);
+    this.accessError.set(null);
+    this.models
+      .setModelAccess(row.id, {
+        access: this.accessMode(),
+        user_ids: this.accessUsers(),
+        project_ids: this.accessProjects(),
+      })
+      .subscribe({
+        next: () => {
+          this.accessSaving.set(false);
+          this.accessRow.set(null);
+        },
+        error: (err) => {
+          // 409 while a system default pins the model; 400 for an embedding or
+          // rerank row, or a user or project that no longer exists.
+          this.accessError.set(
+            catalogErrorDetail(err, this.transloco.translate('admin.catalog.access.saveFailed')),
+          );
+          this.accessSaving.set(false);
+        },
+      });
+  }
 
 
   // Mirror for the number input — keeps an empty string when null so the
@@ -2260,7 +2602,13 @@ export class AdminCatalogComponent implements OnInit {
   }
 
   deleteRow(model: CatalogModel): void {
-    if (!confirm(`Delete "${model.display_label}" from the catalog?`)) return;
+    // A restricted row's access list goes with it: a row added again under
+    // the same id (by hand or by a Helm re-insert) is open to everyone.
+    const key =
+      model.access === 'restricted'
+        ? 'admin.catalog.access.deleteConfirmRestricted'
+        : 'admin.catalog.deleteConfirm';
+    if (!confirm(this.transloco.translate(key, {label: model.display_label}))) return;
     if (!this.confirmHelmOverride(model)) return;
     this.models.deleteModel(model.id).subscribe((res) => {
       if (res.warning) alert(res.warning);

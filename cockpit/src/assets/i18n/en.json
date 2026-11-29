@@ -1569,6 +1569,30 @@
         "contextCap": "Context cap presets",
         "familyDefault": "Family default",
         "modelMaximum": "Model maximum"
+      },
+      "deleteConfirm": "Delete \"{{label}}\" from the catalog?",
+      "access": {
+        "title": "Who can use it",
+        "intro": "Who may pick {{label}} and run on it. Administrators always may.",
+        "openLabel": "Who can use {{label}}: {{access}}. Edit.",
+        "loading": "Loading the access list…",
+        "everyone": "Everyone",
+        "everyoneShort": "Everyone",
+        "restricted": "Only selected users and projects",
+        "restrictedCount": "Restricted · {{count}}",
+        "users": "Users",
+        "projects": "Projects",
+        "noUsers": "No users",
+        "noProjects": "No projects",
+        "filterUsers": "Filter users",
+        "filterProjects": "Filter projects",
+        "userLabel": "{{name}} ({{email}})",
+        "personalProject": "{{name}} (personal)",
+        "hint": "A listed user may use the model anywhere; a listed project opens it for work in that project. A model selection limit still applies. The list is kept while the model is open to everyone.",
+        "twinWarning": "Another model serves the same upstream model and is open to everyone: {{label}} ({{model}}).",
+        "loadFailed": "The access list could not be read.",
+        "saveFailed": "The access setting could not be saved.",
+        "deleteConfirmRestricted": "Delete \"{{label}}\" from the catalog? Its list of users and projects is lost, and a model added again under this id is open to everyone."
       }
     }
   },
