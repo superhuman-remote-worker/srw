@@ -36,6 +36,7 @@ const SKILLS: Skill[] = [
   mkSkill({id: 'verify-before-done', name: 'verify-before-done', display_name: 'Verify Before Done'}),
   mkSkill({id: DB_ID, name: 'my-method', display_name: 'My Method', source: 'user'}),
   mkSkill({id: GLOBAL_ID, name: 'house-style', display_name: 'House Style', source: 'global'}),
+  mkSkill({id: 'app-guide', name: 'app-guide', display_name: 'App Guide', source: 'bundled'}),
 ];
 
 const INLINE_MD = '---\nname: interview-notes\ndescription: Turns transcripts into notes.\n---\nBody';
@@ -287,6 +288,14 @@ describe('ExpertSkillsEditorComponent editing', () => {
     expect(values).not.toContain('code-review');
     expect(values).toContain('verify-before-done');
     expect(values).toContain(DB_ID);
+  });
+
+  it('never offers the reserved app-guide, which the server refuses in a list', () => {
+    const {editor} = createEditor();
+    editor.prefill(undefined, false);
+    const offered = editor.skillGroups().flatMap((g) => g.options.map((o) => o.value));
+    expect(offered).not.toContain('app-guide');
+    expect(editor.pickerOptions().map((o) => o.value)).not.toContain('app-guide');
   });
 
   it('groups the skills by where they live: yours, global, bundled', () => {

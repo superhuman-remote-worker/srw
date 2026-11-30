@@ -92,6 +92,11 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+/** Skill names SRW keeps for itself (`RESERVED_SYSTEM_SKILL_NAMES` in
+ *  `shared/runtime/core/skill_resolution.py`): the session App Guide has its
+ *  own reader, and the server refuses it in an expert's list. */
+const RESERVED_SKILL_NAMES: ReadonlySet<string> = new Set(['app-guide']);
+
 /** The `$ref` spelling of a skill in SRW: bundled by name, a DB skill by id
  *  (a name would resolve to the person's own skill of that name first). */
 export function skillRefSpelling(s: Skill): string {
@@ -224,16 +229,22 @@ export function skillEntryFromDraft(draft: SkillEntryDraft, extra: Record<string
         (valueChange)="setChoice($event)"
       >
         <app-radio value="default">
-          <span class="choice-label">{{ 'experts.editor.sections.skills.choiceDefault' | transloco }}</span>
-          <span class="choice-hint">{{ 'experts.editor.sections.skills.choiceDefaultHint' | transloco }}</span>
+          <span class="choice-text">
+            <span class="choice-label">{{ 'experts.editor.sections.skills.choiceDefault' | transloco }}</span>
+            <span class="choice-hint">{{ 'experts.editor.sections.skills.choiceDefaultHint' | transloco }}</span>
+          </span>
         </app-radio>
         <app-radio value="none">
-          <span class="choice-label">{{ 'experts.editor.sections.skills.choiceNone' | transloco }}</span>
-          <span class="choice-hint">{{ 'experts.editor.sections.skills.choiceNoneHint' | transloco }}</span>
+          <span class="choice-text">
+            <span class="choice-label">{{ 'experts.editor.sections.skills.choiceNone' | transloco }}</span>
+            <span class="choice-hint">{{ 'experts.editor.sections.skills.choiceNoneHint' | transloco }}</span>
+          </span>
         </app-radio>
         <app-radio value="list">
-          <span class="choice-label">{{ 'experts.editor.sections.skills.choiceList' | transloco }}</span>
-          <span class="choice-hint">{{ 'experts.editor.sections.skills.choiceListHint' | transloco }}</span>
+          <span class="choice-text">
+            <span class="choice-label">{{ 'experts.editor.sections.skills.choiceList' | transloco }}</span>
+            <span class="choice-hint">{{ 'experts.editor.sections.skills.choiceListHint' | transloco }}</span>
+          </span>
         </app-radio>
       </app-radio-group>
 
@@ -448,12 +459,16 @@ export function skillEntryFromDraft(draft: SkillEntryDraft, extra: Record<string
         flex-direction: column;
         gap: 1rem;
       }
+      /* The radio's content box is a row; the label and its hint stack. */
+      .choice-text {
+        display: flex;
+        flex-direction: column;
+        gap: 0.125rem;
+      }
       .choice-label {
-        display: block;
         font-weight: 500;
       }
       .choice-hint {
-        display: block;
         color: var(--text-muted);
         font-size: 0.8125rem;
         line-height: 1.4;
@@ -644,6 +659,7 @@ export class ExpertSkillsEditorComponent {
       {source: 'bundled', options: []},
     ];
     for (const s of this.skills()) {
+      if (RESERVED_SKILL_NAMES.has(s.name)) continue;
       const source = isBundledSkill(s) ? 'bundled' : s.source === 'global' ? 'global' : 'user';
       groups.find((g) => g.source === source)!.options.push({value: skillRefSpelling(s), label: this.skillLabel(s)});
     }
