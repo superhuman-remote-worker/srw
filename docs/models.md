@@ -220,7 +220,9 @@ users and projects: you pick them in the Cockpit, and they survive every
 upgrade. A new model takes the value when it is inserted; an existing one only
 when its entry has `reconcile: true`. A value Helm cannot apply (for example
 `restricted` on the current chat default) is skipped and logged, and the
-upgrade still succeeds.
+upgrade still succeeds. An entry whose `access` is neither `everyone` nor
+`restricted` is skipped as a whole, so a misspelt value never adds the model
+open to everyone.
 
 ## What other providers can supply
 

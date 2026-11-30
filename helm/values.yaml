@@ -4498,9 +4498,11 @@ llm:
     # has `reconcile: true` (then switching it back in the UI is reverted on
     # the next upgrade, and an entry WITHOUT `access` leaves a UI restriction
     # alone). Refused, logged and recorded under `refused` in the
-    # `helm.reconcile` row — never a failed upgrade: an invalid value,
-    # `restricted` on an embedding- or rerank-only row, and `restricted` on a
-    # row a system default names (a restricted model can't be a default).
+    # `helm.reconcile` row — never a failed upgrade: an invalid value (the
+    # whole entry is skipped, so a typo never adds the model open to
+    # everyone), `restricted` on an embedding- or rerank-only row, and
+    # `restricted` on a row a system default names (a restricted model can't
+    # be a default; the rest of the entry still applies).
     #
     #   systemModels:
     #     - provider: anthropic
