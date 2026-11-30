@@ -64,6 +64,12 @@ def preferences_api(monkeypatch, user_a):
                 # No whisper default: WHISPER_MODEL is the fallback.
             }.get
         ),
+        # The default order's step 4, for a user whose grants skip a pin.
+        list_models_by_capability_alphabetical=AsyncMock(
+            side_effect=lambda capability, include_restricted=False: [
+                {"model_id": f"open-{capability}", "access": "everyone"}
+            ]
+        ),
     )
     identity = AsyncMock(return_value=user_a)
     roles = Mock(side_effect=lambda role: deepcopy(ROLE_BASES[role]))
@@ -589,3 +595,37 @@ async def test_get_flags_a_stored_pick_the_user_may_no_longer_use(
     api.db.get_user_settings.return_value = {"default_vision_model": "gpt-6-astra"}
     response = await request(api, "GET")
     assert response.json()["_unavailable"] == {"default_vision_model": "not_allowed"}
+
+
+@pytest.mark.asyncio
+async def test_get_labels_show_the_default_a_list_user_falls_back_to(
+    preferences_api,
+):
+    """A model list that leaves out a system default: the "Server default"
+    label names the model the user's runs get instead (restricted_models.md
+    § The default order), and no base-config placeholder or env name stands
+    in for a slot the list allows nothing for."""
+    api = preferences_api
+    _with_grants(
+        api,
+        {"model_selection": ["open-chat", "open-auxiliary", "open-vision"]},
+    )
+    resolved = (await request(api, "GET")).json()["_resolved"]
+    assert resolved["default_model"] == "open-chat"
+    assert resolved["persistent_agent"]["model"] == "open-chat"
+    assert resolved["default_auxiliary_model"] == "open-auxiliary"
+    assert resolved["default_vision_model"] == "open-vision"
+    # Off the list and no allowed row: nothing, not WHISPER_MODEL / TTS_MODEL.
+    assert resolved["default_whisper_model"] is None
+    assert resolved["default_tts_model"] is None
+    # Embedding is outside model_selection.
+    assert resolved["default_embedding_model"] == "registry-embedding"
+
+
+@pytest.mark.asyncio
+async def test_get_labels_for_an_admin_are_the_system_defaults(preferences_api):
+    api = preferences_api
+    _with_grants(api, None)
+    resolved = (await request(api, "GET")).json()["_resolved"]
+    assert resolved["default_model"] == "registry-chat"
+    assert resolved["default_whisper_model"] == "env-whisper"

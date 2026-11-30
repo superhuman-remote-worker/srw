@@ -761,7 +761,9 @@ class TestAccountDefaultFallback:
         assert [n["source"] for n in notices] == ["account.persistent_agent.model"]
 
     @pytest.mark.asyncio
-    async def test_the_create_form_shows_the_skipped_preference(self, registry):
+    async def test_the_create_form_shows_the_skipped_preference(
+        self, registry, admin_model_grants
+    ):
         from orchestrator.services.expert_catalog import ExpertCatalogService
 
         service = ExpertCatalogService.__new__(ExpertCatalogService)

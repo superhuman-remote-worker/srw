@@ -294,13 +294,16 @@ async def get_user_preferences(
             for key, value in prefs["persistent_agent"].items()
             if key != "workspace_backend"
         }
+    grants = await _save_grants(user, dependencies)
     prefs["_resolved"] = await resolve_preference_defaults(
-        dependencies.db, role_base=dependencies.role_base, environ=dependencies.environ
+        dependencies.db,
+        role_base=dependencies.role_base,
+        environ=dependencies.environ,
+        grants=grants,
     )
     # A stored model preference that can no longer run, keyed by its dotted
     # path, so the page can show it as unavailable instead of a blank select.
     unavailable: dict[str, str] = {}
-    grants = await _save_grants(user, dependencies)
     for path, _slot, capability in _MODEL_PREFERENCES:
         model = _preference_value(prefs, path)
         if not model or not isinstance(model, str):

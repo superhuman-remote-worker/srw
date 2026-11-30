@@ -42,7 +42,10 @@ from shared.runtime.core.srw_manifest_config import (
 )
 
 from orchestrator.services.expert_catalog_contracts import ExpertCatalogDependencies
-from orchestrator.services.model_availability import stale_account_model_reason
+from orchestrator.services.model_availability import (
+    REASON_NOT_ALLOWED,
+    stale_account_model_reason,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -524,12 +527,23 @@ class ExpertCatalogService:
     ) -> dict[str, dict[str, Any]]:
         """Combine the expert's own pins with the user's account default_model and
         the system registry chat default (``resolve_default_for_capability`` — the
-        same source dispatch uses)."""
+        same source dispatch uses).
+
+        Both defaults go through the user's model grants (save scope, ``None``
+        for an admin), as at admission: a personal default the user may no
+        longer use is skipped, and a system default their list leaves out
+        shows the model their run falls back to (restricted_models.md § The
+        default order)."""
+        from orchestrator.services import model_grants
+        from shared.runtime.core.model_access import model_allowed
+
         account_default = None
+        grants = None
         if user_id:
             settings = await self.store.get_user_settings(str(user_id)) or {}
             account_default = settings.get("default_model")
-        system_default = await self.store.resolve_default_for_capability("chat")
+            grants = await model_grants.account_model_grants(self.store, str(user_id))
+        system_default = await model_grants.allowed_default(self.store, "chat", grants)
         # Same rule as dispatch (resolve_default_models): a stored default that
         # can no longer run gives way to the system default, so the form shows
         # what will actually run — and which preference was skipped.
@@ -541,6 +555,8 @@ class ExpertCatalogService:
                 capability="chat",
                 store=self.store,
             )
+            if reason is None and not model_allowed(str(account_default), grants):
+                reason = REASON_NOT_ALLOWED
             if reason is not None:
                 skipped = {"model": str(account_default), "reason": reason}
                 account_default = None

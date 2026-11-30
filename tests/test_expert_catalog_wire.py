@@ -722,6 +722,9 @@ def managed_child_row():
     )
 
 
+# The detail's effective models resolve the user's model grants; this fake
+# store predates restricted models, so it resolves them as an admin's.
+@pytest.mark.usefixtures("admin_model_grants")
 class TestLinkedExpertDetailRedaction:
     """The expert detail a project member reads carries the project's
     override layers twice — merged into ``config`` and inside ``manifest`` —

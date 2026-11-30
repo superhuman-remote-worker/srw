@@ -273,6 +273,32 @@ class TestDefaultOrder:
         }
 
     @pytest.mark.asyncio
+    async def test_the_create_form_shows_the_default_the_list_user_gets(
+        self, monkeypatch
+    ):
+        """The expert create forms' "Default (X)" follows the default order:
+        a personal default off the list is skipped, and a system default off
+        the list shows the first model the list allows."""
+        from orchestrator.services import model_grants
+        from orchestrator.services.expert_catalog import ExpertCatalogService
+
+        async def grants_for(_store, _user_id):
+            return _grants(selection=["a-open"])
+
+        monkeypatch.setattr(model_grants, "account_model_grants", grants_for)
+        service = ExpertCatalogService.__new__(ExpertCatalogService)
+        service.store = _Store(
+            pins={"chat": "c-open"}, settings={"default_model": "b-restricted"}
+        )
+        effective = await service.compute_expert_effective_models({}, "u")
+        assert effective["model"]["model"] == "a-open"
+        assert effective["model"]["source"] == "system_default"
+        assert effective["model"]["skipped_account_default"] == {
+            "model": "b-restricted",
+            "reason": "not_allowed",
+        }
+
+    @pytest.mark.asyncio
     async def test_pin_only_kinds_never_take_step_four(self):
         store = _Store(pins={"citation": "b-restricted"})
         assert (
