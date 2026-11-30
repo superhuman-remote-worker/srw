@@ -3796,6 +3796,8 @@
       "accessReadWriteOnlyHint": "Für diesen Konnektortyp hat SRW keinen Nur-Lese-Modus: Agenten erhalten alle Werkzeuge, die er anbietet. Was erlaubt ist, entscheiden seine Zugangsdaten, für alle, die den Konnektor nutzen.",
       "accessKbHint": "Wissensdatenbanken sind für alle, die sie nutzen, immer nur lesbar: SRW indexiert das Repository, und Agenten erhalten Suchwerkzeuge, aber nie seine Zugangsdaten.",
       "accessGithubAppHint": "Nur Lesen heißt: SRW gibt Agenten für diesen Konnektor keine Schreibwerkzeuge, für alle, die ihn nutzen. Bei einem GitHub-App-Konnektor erzeugt SRW das Token jeder Ausführung zusätzlich mit contents: read, sodass GitHub Pushes mit diesem Token ablehnt.",
+      "sqlLoginNoticeTitle": "Nur Lesen ist eine Hilfe, keine Garantie",
+      "sqlLoginNotice": "Mit „Nur Lesen“ erhalten Agenten nur Abfragewerkzeuge, und diese lehnen schreibende Anweisungen ab. Was möglich ist, entscheidet trotzdem der Datenbank-Login: Ein Superuser etwa kann Dateien auf dem Datenbankserver lesen. Wenn nichts geändert werden darf, verwenden Sie einen Login, der nur lesen kann, mit SELECT auf den Tabellen, die die Agenten brauchen.",
       "serverQuestionsLabel": "Wenn der Server während eines Aufrufs eine Frage stellt",
       "serverQuestionsInherit": "Der Voreinstellung der Installation folgen",
       "serverQuestionsInheritDecline": "Der Voreinstellung folgen (Ablehnen)",

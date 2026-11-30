@@ -3796,6 +3796,8 @@
       "accessReadWriteOnlyHint": "SRW has no read-only mode for this connector type: agents get every tool it offers. Its credential decides what is allowed, for everyone who uses the connector.",
       "accessKbHint": "Knowledge bases are always read-only, for everyone who uses them: SRW indexes the repository, and agents get search tools but never its credentials.",
       "accessGithubAppHint": "Read-only means SRW gives agents no write tools for this connector, for everyone who uses it. For a GitHub App connector SRW also mints each run's token with contents: read, so pushes made with that token are refused by GitHub.",
+      "sqlLoginNoticeTitle": "Read-only is a help, not a guarantee",
+      "sqlLoginNotice": "With Read-only, agents get only query tools, and those refuse statements that write. The database login still decides what is possible: a superuser, for example, can read files on the database server. If nothing may change, use a login that can only read, with SELECT on the tables agents need.",
       "serverQuestionsLabel": "When the server asks a question mid-call",
       "serverQuestionsInherit": "Follow the installation default",
       "serverQuestionsInheritDecline": "Follow the default (Decline)",
