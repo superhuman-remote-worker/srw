@@ -8474,6 +8474,20 @@ async def _loop_on_turn_settled(turn_id: int) -> None:
     reuse the loop on another pod/claim.
     """
 
+    # The turn's object-store op tally, its children's included (they share
+    # the session's store). On a virtual workspace every op is a process
+    # spawn, so this line is the turn's real cost (fan-out issue note).
+    session = _session
+    if session is not None:
+        drain = getattr(session, "_drain_store_stats", None)
+        if callable(drain):
+            try:
+                ops = drain()
+                if ops not in ("none", "n/a"):
+                    logger.info("turn %s store ops: %s", turn_id, ops)
+            except Exception:
+                logger.debug("turn store-op tally failed (non-fatal)", exc_info=True)
+
     hook = _turn_complete_external_hook
     if hook is not None:
         try:
