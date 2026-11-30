@@ -504,7 +504,7 @@ async def test_get_session_context_remains_available(
         async def __aexit__(self, *args: Any) -> None:
             return None
 
-        async def get(self, url: str) -> httpx.Response:
+        async def get(self, url: str, params: Any = None) -> httpx.Response:
             request = httpx.Request("GET", url)
             if url.endswith("/api/models"):
                 return httpx.Response(
@@ -532,3 +532,60 @@ async def test_get_session_context_remains_available(
     assert "Primary project ID: project-1" in result
     assert "Available chat models: gpt-5.6" in result
     assert "admin (unrestricted)" in result
+
+
+def _model_lookup_recorder(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Patch the tool's client; return the params each /api/models call sent."""
+    sent: list[Any] = []
+
+    class RecordingClient:
+        async def __aenter__(self) -> RecordingClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def get(self, url: str, params: Any = None) -> httpx.Response:
+            request = httpx.Request("GET", url)
+            if url.endswith("/api/models"):
+                sent.append(params)
+                return httpx.Response(
+                    200, request=request, json={"groups": [{"models": ["m-1"]}]}
+                )
+            return httpx.Response(
+                200, request=request, json={"is_admin": False, "grants": {}}
+            )
+
+    monkeypatch.setattr(jobs_module, "_get_client", lambda **_: RecordingClient())
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_session_context_lists_the_models_of_the_jobs_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """restricted_models.md § Other callers: the list is the one admission
+    checks for a job this session creates, which lands in the session's
+    primary project, not the account's save scope."""
+    sent = _model_lookup_recorder(monkeypatch)
+    context = ToolContext(_thread_id="thread-1", user_id="user-1")
+    context.project_ids = ["project-a", "project-b"]
+
+    result = await _tool(
+        create_orchestrator_tools(context), "get_session_context"
+    ).ainvoke({})
+
+    assert sent == [{"project_id": "project-a"}]
+    assert "Available chat models: m-1" in result
+
+
+@pytest.mark.asyncio
+async def test_session_context_without_a_project_lists_the_save_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sent = _model_lookup_recorder(monkeypatch)
+    context = ToolContext(_thread_id="thread-1", user_id="user-1")
+
+    await _tool(create_orchestrator_tools(context), "get_session_context").ainvoke({})
+
+    assert sent == [None]

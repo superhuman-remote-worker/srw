@@ -228,10 +228,20 @@ def create_orchestrator_tools(context: ToolContext) -> List[Any]:
         """
         chat_models: Optional[List[str]] = None
         capabilities: Optional[Dict[str, Any]] = None
+        # The models for the project a create_job lands in by default (its
+        # primary project, the same one the job-create funnel uses), not the
+        # account's save scope: a restricted model granted to another of the
+        # user's projects is refused at admission here, and a project's
+        # model_selection can allow more than the account-wide meet.
+        model_params = (
+            {"project_id": context.project_id} if context.project_id else None
+        )
         try:
             async with _get_client(user_id=context.user_id) as client:
                 try:
-                    resp = await client.get(f"{base_url}/api/models")
+                    resp = await client.get(
+                        f"{base_url}/api/models", params=model_params
+                    )
                     resp.raise_for_status()
                     groups = resp.json().get("groups") or []
                     models = [
