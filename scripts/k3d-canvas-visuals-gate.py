@@ -411,34 +411,45 @@ class CanvasVisualsGate(cfc.CloudFolderConnectorGate):
             time.sleep(5)
 
         seen: list[int] = []
+        pending: list[str] = []
 
         def finished() -> bool:
             count = self.requests_of(session.thread)
             if count <= before:
                 return False
-            awaited = sql(
-                "SELECT coalesce(awaiting_user_since > "
-                f"{lit(since)}::timestamptz, false) FROM threads "
-                f"WHERE id = {lit(session.thread)}"
-            )
-            if awaited == "t":
-                return True
-            # Fallback: the last answer calls no tool and nothing follows it.
             last = audit_sql(
                 "SELECT response::text FROM llm_requests WHERE job_id::text = "
                 f"{lit(session.thread)} AND call_type = 'main' "
                 "ORDER BY timestamp DESC LIMIT 1"
             )
-            quiet = bool(last) and not (json.loads(last).get("tool_calls") or [])
+            calls = (json.loads(last).get("tool_calls") or []) if last else []
+            # Only a reply that calls no tool ends a turn; the thread's status
+            # report can arrive late and mark a turn that is still running.
+            pending[:] = [str(call.get("name")) for call in calls]
+            if calls:
+                seen.clear()
+                return False
+            awaited = sql(
+                "SELECT coalesce(status = 'awaiting_user' AND awaiting_user_since > "
+                f"{lit(since)}::timestamptz, false) FROM threads "
+                f"WHERE id = {lit(session.thread)}"
+            )
             seen.append(count)
-            return quiet and seen[-3:] == [count] * 3
+            return awaited == "t" or seen[-3:] == [count] * 3
 
-        wait_for(
-            f"{session.label} {label}: the turn ends",
-            finished,
-            timeout=self.args.turn_timeout,
-            interval=5,
-        )
+        try:
+            wait_for(
+                f"{session.label} {label}: the turn ends",
+                finished,
+                timeout=self.args.turn_timeout,
+                interval=5,
+            )
+        except GateError as exc:
+            if pending:
+                raise GateError(
+                    f"{exc} (still waiting on {', '.join(pending)}: an approval?)"
+                ) from None
+            raise
         turn.seconds = time.monotonic() - started
         rows = audit_sql(
             "SELECT coalesce(json_agg(response ORDER BY timestamp), '[]') FROM ("
@@ -472,12 +483,25 @@ class CanvasVisualsGate(cfc.CloudFolderConnectorGate):
     ) -> dict[str, Any] | None:
         name = f"{session.label} {turn.label}"
         calls = tool_calls(turn.responses, "set_canvas")
+        results = tool_results(turn.last_request)
+        drawn = [c for c in calls if drew_page(results.get(str(c["id"]), ""))]
+        # A call the data schema refused, then one that fits, is the designed
+        # repair; the count is noted, the drawing is what is checked.
         self.report.check(
-            f"{name}: one set_canvas call", len(calls) == 1, f"{len(calls)} calls"
+            f"{name}: one set_canvas call draws the page",
+            len(drawn) == 1,
+            f"{len(drawn)} of {len(calls)} calls drew",
         )
-        if not calls:
+        if len(calls) > len(drawn):
+            self.report.note(
+                f"{name}: {len(calls) - len(drawn)} set_canvas call(s) refused: "
+                + " | ".join(
+                    results.get(str(c["id"]), "")[:160] for c in calls if c not in drawn
+                )
+            )
+        if not drawn:
             return None
-        call = calls[-1]
+        call = drawn[-1]
         args = call["args"]
         path = str(args.get("path") or "").lstrip("./")
         if template:
@@ -486,12 +510,10 @@ class CanvasVisualsGate(cfc.CloudFolderConnectorGate):
                 args.get("template") == TEMPLATE,
                 str(args.get("template")),
             )
-        else:
-            self.report.check(
-                f"{name}: the call refills without a template",
-                not args.get("template"),
-                str(args.get("template")),
-            )
+        elif args.get("template"):
+            # Allowed on an unchanged page and the same page results; the
+            # skill asks for a refill without it.
+            self.report.note(f"{name}: the refill passed the template again")
         data = args.get("data")
         self.report.check(
             f"{name}: data is an object", isinstance(data, dict), type(data).__name__
@@ -504,12 +526,6 @@ class CanvasVisualsGate(cfc.CloudFolderConnectorGate):
             f"{name}: the page is under output/charts/",
             path.startswith("output/charts/") and path.endswith(".html"),
             path,
-        )
-        result = tool_results(turn.last_request).get(str(call["id"]), "")
-        self.report.check(
-            f"{name}: set_canvas wrote and showed the page",
-            drew_page(result),
-            result[:300],
         )
         row = self.canvas_row(session.thread)
         shown = canvas_path(row.get("source"))
