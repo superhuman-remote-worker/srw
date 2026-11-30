@@ -467,7 +467,9 @@ async def inject_dispatch_credentials(
                     store=postgres_db,
                     logger=logger,
                     grants=grants,
-                ) or await allowed_default(postgres_db, "auxiliary", grants)
+                ) or await allowed_default(
+                    postgres_db, "auxiliary", grants, notices=notices
+                )
             clear_section_route(_section)
             # An empty auxiliary model makes the agent reuse the summarization
             # model; a summarization section without a model uses the main one.
@@ -533,7 +535,9 @@ async def inject_dispatch_credentials(
             grants=grants,
         )
         if not aux_model:
-            aux_model = await allowed_default(postgres_db, "auxiliary", grants)
+            aux_model = await allowed_default(
+                postgres_db, "auxiliary", grants, notices=notices
+            )
         if not aux_model and grants is not None:
             # Nothing allowed: the agent reuses its summarization model, never
             # the base config's placeholder.
@@ -658,6 +662,7 @@ async def inject_dispatch_credentials(
                     _kind,
                     grants if _checked else None,
                     capability=_capability,
+                    notices=notices,
                 )
             if not _model:
                 continue
@@ -739,7 +744,9 @@ async def inject_dispatch_credentials(
     # silently routes to api.openai.com with "not-needed".
     llm_override_check = config_override.get("llm") or {}
     if "model" not in llm_override_check:
-        system_chat_model = await allowed_default(postgres_db, "chat", grants)
+        system_chat_model = await allowed_default(
+            postgres_db, "chat", grants, notices=notices, slot="llm"
+        )
         if system_chat_model:
             llm_override = config_override.setdefault("llm", {})
             llm_override["model"] = system_chat_model

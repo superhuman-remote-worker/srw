@@ -131,7 +131,12 @@ async def resolve_capability_credentials(
     if not model_id:
         if checked:
             model_id = await allowed_default(
-                postgres_db, default_kind, grants, capability=capability
+                postgres_db,
+                default_kind,
+                grants,
+                capability=capability,
+                notices=notices,
+                slot=default_kind,
             )
         else:
             model_id = await postgres_db.resolve_default_for_capability(default_kind)

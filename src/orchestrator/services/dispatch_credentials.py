@@ -1182,7 +1182,9 @@ async def inject_thread_dispatch_credentials(
     # boots on its YAML default (which has no transport → api.openai.com 401).
     llm_section = config_override.get("llm") or {}
     if not llm_section.get("model"):
-        system_chat_model = await allowed_default(dependencies.store, "chat", grants)
+        system_chat_model = await allowed_default(
+            dependencies.store, "chat", grants, notices=notices, slot="llm"
+        )
         if system_chat_model:
             llm_section["model"] = system_chat_model
             dependencies.logger.info(
@@ -1248,7 +1250,9 @@ async def inject_thread_dispatch_credentials(
             )
             aux_model = None
         if not aux_model:
-            aux_model = await allowed_default(dependencies.store, "auxiliary", grants)
+            aux_model = await allowed_default(
+                dependencies.store, "auxiliary", grants, notices=notices
+            )
         if aux_model:
             aux_section["model"] = aux_model
             dependencies.logger.info(
@@ -1404,7 +1408,9 @@ async def inject_thread_dispatch_credentials(
         clear_env_route(env_keys_block, "WHISPER")
         whisper_model = None
     if not whisper_model:
-        whisper_model = await allowed_default(dependencies.store, "whisper", grants)
+        whisper_model = await allowed_default(
+            dependencies.store, "whisper", grants, notices=notices
+        )
     if whisper_model:
         await inject_env_key_credentials(
             env_keys=env_keys_block,

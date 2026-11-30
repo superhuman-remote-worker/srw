@@ -216,6 +216,63 @@ class TestDefaultOrder:
         assert await allowed_default(store, "chat", _grants(selection=[])) is None
 
     @pytest.mark.asyncio
+    async def test_a_skipped_system_pin_is_a_notice(self):
+        """A7/A10: a list that leaves out the system default runs on its own
+        model, and the run records which default it skipped."""
+        store = _Store(pins={"chat": "c-open", "citation": "c-open"})
+        notices: list[dict] = []
+        used = await allowed_default(
+            store, "chat", _grants(selection=["a-open"]), notices=notices, slot="llm"
+        )
+        assert used == "a-open"
+        assert notices == [
+            {
+                "slot": "llm",
+                "skipped": "c-open",
+                "reason": "not_allowed",
+                "used": "a-open",
+                "source": "system.default_chat_model",
+            }
+        ]
+        # A pin-only kind is switched off, and says so.
+        await allowed_default(
+            store,
+            "citation",
+            _grants(selection=["a-open"]),
+            capability="chat",
+            notices=notices,
+        )
+        assert notices[-1]["slot"] == "citation" and notices[-1]["used"] is None
+        # Nothing skipped, nothing recorded; admins never skip.
+        notices.clear()
+        await allowed_default(store, "chat", _grants(), notices=notices)
+        await allowed_default(store, "chat", None, notices=notices)
+        assert notices == []
+
+    @pytest.mark.asyncio
+    async def test_admission_records_the_skipped_system_defaults(self):
+        from types import SimpleNamespace
+
+        from orchestrator.services.session_config_resolution import (
+            resolve_default_models,
+        )
+
+        store = _Store(pins={"chat": "c-open", "auxiliary": "c-open"})
+        store.get_user_settings = AsyncMock(return_value={})
+
+        async def grants_for(_user, _scope):
+            return _grants(selection=["a-open"])
+
+        deps = SimpleNamespace(store=store, resolve_model_grants=grants_for)
+        notices: list[dict] = []
+        layer = await resolve_default_models("u1", dependencies=deps, notices=notices)
+        assert layer["llm"]["model"] == "a-open"
+        assert {(n["slot"], n["skipped"], n["used"]) for n in notices} == {
+            ("llm", "c-open", "a-open"),
+            ("auxiliary", "c-open", "a-open"),
+        }
+
+    @pytest.mark.asyncio
     async def test_pin_only_kinds_never_take_step_four(self):
         store = _Store(pins={"citation": "b-restricted"})
         assert (

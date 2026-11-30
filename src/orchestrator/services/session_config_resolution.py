@@ -170,7 +170,9 @@ async def _account_model_or_fallback(
             reason = REASON_NOT_ALLOWED
         if reason is None:
             return stored
-        system = await allowed_default(store, capability, grants)
+        system = await allowed_default(
+            store, capability, grants, notices=notices, slot=slot
+        )
         if not system:
             return stored if capability == "chat" else None
         logger.info(
@@ -191,7 +193,7 @@ async def _account_model_or_fallback(
                 }
             )
         return system
-    return await allowed_default(store, capability, grants)
+    return await allowed_default(store, capability, grants, notices=notices, slot=slot)
 
 
 async def _default_order_grants(

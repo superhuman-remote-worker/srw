@@ -176,19 +176,39 @@ async def allowed_default(
     grants: Mapping[str, Any] | None,
     *,
     capability: str | None = None,
+    notices: list[dict[str, Any]] | None = None,
+    slot: str | None = None,
 ) -> str | None:
     """Steps 3 and 4: the system pin for ``kind`` when the principal may use
     it, else the first row it may use, else ``None``. Pin-only kinds never
     take step 4. ``capability`` is the catalog capability when it differs
-    from the kind (``citation`` → ``chat``)."""
+    from the kind (``citation`` → ``chat``).
+
+    A skipped system pin (only a ``model_selection`` list can skip one: a
+    restricted model is never a default) is recorded in ``notices`` when the
+    caller collects them, under ``slot`` (default: ``kind``), like every step
+    the default order skips (restricted_models.md § The default order)."""
     system = await store.resolve_default_for_capability(kind)
     if grants is None or _is_exempt(capability or kind):
         return system
     if system and model_allowed(system, grants):
         return system
-    if kind in PIN_ONLY_KINDS:
-        return None
-    return await first_allowed_model(store, capability or kind, grants)
+    used = (
+        None
+        if kind in PIN_ONLY_KINDS
+        else await first_allowed_model(store, capability or kind, grants)
+    )
+    if system and notices is not None:
+        notices.append(
+            fallback_notice(
+                slot=slot or kind,
+                skipped=system,
+                used=used,
+                source=f"system.default_{kind}_model",
+                reason="not_allowed",
+            )
+        )
+    return used
 
 
 def fallback_notice(
