@@ -819,6 +819,32 @@ def build_context_manager(cfg: Any) -> Any:
     )
 
 
+#: The web providers the dispatch injects into the parent's ``research`` block
+#: (``dispatch_credentials``); ``agent.tools.research.web`` binds web_search,
+#: extract_webpage, crawl_website and map_website only when they are present.
+RESEARCH_PROVIDER_KEYS = ("search", "search_fallback", "fetch")
+
+
+def _child_research(
+    own: Any, parent: Optional[Mapping[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    """The child's ``research`` block: its own settings, plus each web provider
+    of the parent's that it does not configure itself.
+
+    Every child carries expert_base's ``research`` block (only ``proxy``). Laid
+    over the parent's whole block, it used to drop the injected providers, so no
+    child ever had web_search or extract_webpage, whatever its roster entry
+    granted (seen on k3d 2026-11-30, refine-design smoke).
+    """
+    if not isinstance(parent, Mapping):
+        return None
+    merged: Dict[str, Any] = dict(own) if isinstance(own, Mapping) else dict(parent)
+    for key in RESEARCH_PROVIDER_KEYS:
+        if merged.get(key) is None and parent.get(key) is not None:
+            merged[key] = parent[key]
+    return merged
+
+
 def child_tool_config(
     cfg: Any, parent_tool_config: Optional[Mapping[str, Any]]
 ) -> Dict[str, Any]:
@@ -834,6 +860,11 @@ def child_tool_config(
     out.update(cfg.extra)
     out.pop("delegation", None)
     out.pop("subagents", None)
+    research = _child_research(
+        cfg.extra.get("research"), (parent_tool_config or {}).get("research")
+    )
+    if research is not None:
+        out["research"] = research
     out.update(
         {
             "agent_id": cfg.agent_id,

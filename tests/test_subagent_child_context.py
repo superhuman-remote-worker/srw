@@ -788,6 +788,53 @@ class TestChildLLM:
         assert tc["model_max_context_tokens"] == cfg.limits.model_max_context_tokens
         assert tc["tags"] == ["subagent"]
 
+    def test_child_keeps_the_parents_web_providers(self):
+        """The dispatch injects the web providers into the parent's
+        ``research`` block. The child's own block (expert_base: ``proxy``
+        only) used to replace it whole, so no child bound a web tool."""
+        cfg = build_child_config(_entry(), live_llm_config=LLMConfig(**_PARENT_LLM))
+        assert set(cfg.extra["research"]) == {"proxy"}
+        search = {"provider": "searxng", "ops": ["search"], "base_url": "http://s"}
+        fetch = {"provider": "searxng", "ops": ["extract"], "base_url": "http://s"}
+        tc = child_tool_config(
+            cfg,
+            {
+                "research": {
+                    "search": search,
+                    "fetch": fetch,
+                    "proxy": {"enabled": True},
+                }
+            },
+        )
+        assert tc["research"]["search"] == search
+        assert tc["research"]["fetch"] == fetch
+        # The child's own settings still win where it has them.
+        assert tc["research"]["proxy"] == cfg.extra["research"]["proxy"]
+        # A child that configures a provider itself keeps its own.
+        cfg.extra["research"] = {"search": {"provider": "brave", "ops": ["search"]}}
+        tc = child_tool_config(cfg, {"research": {"search": search}})
+        assert tc["research"]["search"]["provider"] == "brave"
+        # Without parent providers nothing is invented.
+        cfg.extra["research"] = {"proxy": {"enabled": False}}
+        assert "search" not in child_tool_config(cfg, {})["research"]
+
+    def test_child_web_tools_bind_from_the_parents_providers(self):
+        """Through the real factory: a child of a parent with web providers
+        gets web_search and extract_webpage."""
+        from agent.tools.research.web import create_web_tools
+
+        cfg = build_child_config(_entry(), live_llm_config=LLMConfig(**_PARENT_LLM))
+        provider = {
+            "provider": "searxng",
+            "ops": ["search", "extract"],
+            "base_url": "http://searxng.invalid",
+        }
+        tc = child_tool_config(
+            cfg, {"research": {"search": provider, "fetch": provider}}
+        )
+        names = {t.name for t in create_web_tools(ToolContext(config=tc))}
+        assert {"web_search", "extract_webpage"} <= names
+
     def test_rebase_resets_current_phase(self):
         ctx = ToolContext(config={"a": 1})
         ctx._current_phase = "strategic"
