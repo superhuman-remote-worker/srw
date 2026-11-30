@@ -663,6 +663,19 @@ def render_subagent_environment(
 
     return_kind = str(entry.get("return") or "summary")
     expectation = _RETURN_EXPECTATIONS.get(return_kind, _RETURN_EXPECTATIONS["summary"])
+    caps = [
+        f"{value} {unit}"
+        for value, unit in (
+            (budgets.max_turns, "turns"),
+            (budgets.max_tokens, "tokens"),
+        )
+        if value
+    ]
+    budget_line = (
+        f"Budget: at most {' and '.join(caps)}; your report"
+        if caps
+        else "Budget: your report"
+    )
     return "\n".join(
         [
             "<subagent_environment>",
@@ -672,8 +685,7 @@ def render_subagent_environment(
             write_line,
             f"Expected report ({return_kind}): {expectation}.",
             (
-                f"Budget: at most {budgets.max_turns} turns and "
-                f"{budgets.max_tokens} tokens; your report is trimmed past "
+                f"{budget_line} is trimmed past "
                 f"{budgets.return_budget_tokens} tokens — the full text is spilled "
                 f"to `.subagents/{handle}/report.md`."
             ),

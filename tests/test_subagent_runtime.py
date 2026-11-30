@@ -597,3 +597,57 @@ class TestLedgerReplay:
             in envelope
         )
         assert "read_file it for the elided part" in envelope
+
+
+# ---------------------------------------------------------------------------
+# Child budgets: no token cap by default, a generous turn guard
+# ---------------------------------------------------------------------------
+
+
+def test_built_in_children_have_no_token_cap_and_a_generous_turn_guard():
+    from agent.subagents.budgets import BUILTIN_DEFAULTS, FALLBACK_DEFAULTS
+
+    for name, row in {**BUILTIN_DEFAULTS, "fallback": FALLBACK_DEFAULTS}.items():
+        budgets = ChildBudgets(*row)
+        assert budgets.max_tokens == 0, name
+        assert budgets.max_turns == 150, name
+
+
+def test_bundled_library_entries_resolve_to_no_token_cap():
+    from shared.runtime.core.subagent_roster import resolve_subagent_roster
+
+    names = (
+        "explorer",
+        "reader",
+        "implementer",
+        "tester",
+        "reviewer",
+        "verifier",
+        "probe",
+    )
+    data = {
+        "agent_id": "parent",
+        "display_name": "Parent",
+        "llm": {"model": "gpt-4o-mini", "provider": "openai"},
+        "subagents": {"roster": {n: {"$ref": f"subagents/{n}"} for n in names}},
+    }
+    roster = resolve_subagent_roster(data, db_refs={}, on_missing="raise")["subagents"][
+        "roster"
+    ]
+    for name in names:
+        budgets = ChildBudgets.from_entry(roster[name], name)
+        assert (budgets.max_turns, budgets.max_tokens) == (150, 0), name
+
+
+def test_a_roster_entry_can_still_set_or_switch_off_a_cap():
+    entry = {"agent_id": "explorer", "limits": {"max_tokens": 300000}}
+    assert ChildBudgets.from_entry(entry, "explorer").max_tokens == 300000
+    entry = {"agent_id": "explorer", "limits": {"max_turns": 0}}
+    assert ChildBudgets.from_entry(entry, "explorer").max_turns == 0
+    # A negative or non-numeric value is a typo: the default stays.
+    entry = {"agent_id": "explorer", "limits": {"max_turns": -5, "max_tokens": "x"}}
+    budgets = ChildBudgets.from_entry(entry, "explorer")
+    assert (budgets.max_turns, budgets.max_tokens) == (150, 0)
+    # 0 is not "off" for the return budget or staleness.
+    entry = {"agent_id": "explorer", "limits": {"return_budget_tokens": 0}}
+    assert ChildBudgets.from_entry(entry, "explorer").return_budget_tokens == 2000

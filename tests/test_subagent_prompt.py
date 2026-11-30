@@ -8,6 +8,8 @@ from shared.runtime.core.srw_manifest_config import (
 
 from pathlib import Path
 
+import re
+
 import pytest
 import yaml
 
@@ -81,6 +83,33 @@ def test_subagent_environment_honours_each_return_shape(return_kind, expected):
     assert "at most 12 turns and 34000 tokens" in rendered
     assert "trimmed past 567 tokens" in rendered
     assert "`.subagents/reader-001/report.md`" in rendered
+
+
+@pytest.mark.parametrize(
+    ("budgets", "line"),
+    [
+        (
+            ChildBudgets(150, 0, 567, 89, 123),
+            "Budget: at most 150 turns; your report is trimmed past 567 tokens",
+        ),
+        (
+            ChildBudgets(0, 0, 567, 89, 123),
+            "Budget: your report is trimmed past 567 tokens",
+        ),
+    ],
+)
+def test_subagent_environment_names_only_the_caps_that_are_on(budgets, line):
+    """0 means no cap: the child is not told about a limit it does not have."""
+    rendered = render_subagent_environment(
+        {"return": "summary"},
+        budgets,
+        handle="explorer-001",
+        subagent_type="explorer",
+        isolation="shared",
+        write_policy="none",
+    )
+    assert line in rendered
+    assert not re.search(r"\b0 (tokens|turns)\b", rendered)
 
 
 def test_subagent_environment_renders_every_write_and_isolation_policy():

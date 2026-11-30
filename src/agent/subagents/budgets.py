@@ -3,7 +3,8 @@
 Parsed from the RAW roster entry's ``limits`` block — ``LimitsConfig`` is a
 closed dataclass, so the five child keys never reach the parsed config —
 with per-built-in defaults. ``max_turns`` counts provider calls per brief,
-``max_tokens`` the cumulative input+output spend across those calls.
+``max_tokens`` the cumulative input+output spend across those calls. For both,
+0 means no cap.
 
 There is deliberately no wall clock inside the loop (the note §1.3): the only
 time-based bound is the :class:`StalenessWatcher`, which watches the driver's
@@ -31,16 +32,26 @@ _FIELDS: Tuple[str, ...] = (
 
 #: Per-built-in defaults: (max_turns, max_tokens, return_budget_tokens,
 #: stale_idle_s, stale_in_tool_s). B.4.
+#:
+#: No token cap by default (``max_tokens`` 0): limits on a job's own work are
+#: optional in SRW, and a research child's answer improves with the tokens it
+#: spends. The 200k explorer cap ended 8 of 8 refine-design children early on
+#: k3d (issue explorer_token_cap_cuts_research_children). ``max_turns`` stays
+#: as a generous loop guard, since a parent waits on its foreground children
+#: and an active loop never looks stale. A roster entry's ``limits`` (or 0)
+#: overrides either.
 BUILTIN_DEFAULTS: Mapping[str, Tuple[int, int, int, int, int]] = {
-    "explorer": (40, 200_000, 2000, 300, 600),
-    "reader": (30, 150_000, 1500, 300, 600),
-    "implementer": (150, 600_000, 3000, 450, 1200),
-    "tester": (60, 300_000, 2500, 300, 1800),
-    "reviewer": (60, 300_000, 3000, 300, 600),
-    "verifier": (60, 300_000, 3000, 300, 1200),
-    "probe": (60, 300_000, 4000, 300, 1200),
+    "explorer": (150, 0, 2000, 300, 600),
+    "reader": (150, 0, 1500, 300, 600),
+    "implementer": (150, 0, 3000, 450, 1200),
+    "tester": (150, 0, 2500, 300, 1800),
+    "reviewer": (150, 0, 3000, 300, 600),
+    "verifier": (150, 0, 3000, 300, 1200),
+    "probe": (150, 0, 4000, 300, 1200),
 }
-FALLBACK_DEFAULTS: Tuple[int, int, int, int, int] = (50, 250_000, 2000, 300, 900)
+FALLBACK_DEFAULTS: Tuple[int, int, int, int, int] = (150, 0, 2000, 300, 900)
+#: Budgets where 0 is a valid value meaning "no cap".
+NO_CAP_WHEN_ZERO: Tuple[str, ...] = ("max_turns", "max_tokens")
 
 
 def default_budget_key(entry: Mapping[str, Any], subagent_type: Optional[str]) -> str:
@@ -69,7 +80,8 @@ def default_budget_key(entry: Mapping[str, Any], subagent_type: Optional[str]) -
 
 @dataclass(frozen=True)
 class ChildBudgets:
-    """The five child bounds. ``stale_*`` are seconds of *no activity*."""
+    """The five child bounds. ``stale_*`` are seconds of *no activity*;
+    ``max_turns`` / ``max_tokens`` 0 means no cap."""
 
     max_turns: int
     max_tokens: int
@@ -93,8 +105,9 @@ class ChildBudgets:
     ) -> "ChildBudgets":
         """Budgets of a RESOLVED roster entry: its ``limits`` over the defaults.
 
-        A key that is absent, non-numeric or not positive falls back to the
-        default for that field (logged) — a typo never disables a bound.
+        A key that is absent, non-numeric or negative falls back to the
+        default for that field (logged). 0 switches ``max_turns`` /
+        ``max_tokens`` off; for the other fields it falls back too.
         """
         base = cls.defaults_for(default_budget_key(entry, subagent_type))
         limits = entry.get("limits")
@@ -111,6 +124,9 @@ class ChildBudgets:
                 number = float(raw)
             except (TypeError, ValueError):
                 number = float("nan")
+            if number == 0 and name in NO_CAP_WHEN_ZERO:
+                values[name] = 0
+                continue
             if not (number > 0):
                 logger.warning(
                     "subagent %s: limits.%s=%r is not a positive number — using %s",

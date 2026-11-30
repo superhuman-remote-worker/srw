@@ -915,14 +915,14 @@ class SubagentDriver:
             task.add_done_callback(self._bg_tasks.discard)
         except RuntimeError:  # no running loop (sync test harness)
             _do()
-        if self.provider_calls >= self.budgets.max_turns:
+        if self.budgets.max_turns and self.provider_calls >= self.budgets.max_turns:
             self._arm_cap("turns")
 
     async def on_usage(self, usage: Dict[str, Any], *args: Any, **kwargs: Any) -> None:
         self.tokens_in += int(usage.get("input_tokens") or 0)
         self.tokens_out += int(usage.get("output_tokens") or 0)
         self._activity()
-        if self.tokens >= self.budgets.max_tokens:
+        if self.budgets.max_tokens and self.tokens >= self.budgets.max_tokens:
             self._arm_cap("tokens")
 
     async def on_workspace_upgrade_needed(
