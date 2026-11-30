@@ -60,8 +60,13 @@ _TEMPLATE_DESCRIPTION = (
 )
 _DATA_DESCRIPTION = (
     "workspace_file only: the JSON object for the page's data slot, in the "
-    "fields the skill documents. The page is written and shown with "
-    "'html-interactive' unless renderer names another."
+    "fields the skill documents. For the charts template: title (the message "
+    "as a sentence), kind ('line', 'bar', 'area' or 'table'), x (the "
+    "categories or dates, in order), series ([{name, values}], one number or "
+    "null per x); optional summary, stacked, x_kind ('category' or 'date'), "
+    "highlight_x, unit, locale, source, and highlight on a series. The page "
+    "is written and shown with 'html-interactive' unless renderer names "
+    "another."
 )
 
 

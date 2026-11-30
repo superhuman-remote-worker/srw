@@ -327,3 +327,18 @@ def test_the_skill_text_has_no_template_blocks_and_no_cdn():
     assert "<script src" not in text and "https://cdn" not in text
     assert "PNG for chat, the canvas" not in text
     assert "skills/charts/templates/chart.html" in text
+
+
+def test_set_canvas_names_every_field_of_the_chart_page():
+    """A model that skips the skill still finds the fields in the tool, so its
+    first call fits (seen on k3d: gpt-5-mini guessed 'categories')."""
+    from agent.tools import canvas
+
+    schema = json.loads((CHARTS / "templates" / "chart.schema.json").read_text())
+    names = set(schema["properties"]) | set(
+        schema["properties"]["series"]["items"]["properties"]
+    )
+    for name in names:
+        assert re.search(rf"\b{name}\b", canvas._DATA_DESCRIPTION), name
+    for kind in schema["properties"]["kind"]["enum"]:
+        assert f"'{kind}'" in canvas._DATA_DESCRIPTION, kind
