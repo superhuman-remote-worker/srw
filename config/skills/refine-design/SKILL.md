@@ -244,6 +244,8 @@ the user can pin a T3 research model for the expert before the next run.
 - One `delegate_agent` call per agent, all first-wave calls in a single message, in the
   foreground: leave `run_in_background` unset, so the reports come back together as the
   calls' results. Calls above the session's concurrency limit queue; they don't fail.
+  Some model families make one tool call per message; then the agents run one after
+  another. Send them back to back and synthesise only after the last one.
 - `subagent_type`: the roster's read-only research type, `explorer` (workspace, web,
   paper, knowledge-base and git read tools, no write tools). If the roster has no
   `explorer`, use `reader`. Never send a research brief to a type that can write.
