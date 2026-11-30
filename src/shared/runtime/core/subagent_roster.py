@@ -619,7 +619,11 @@ def _resolve_entry(ctx: _Context, name: str, raw: Any) -> Dict[str, Any]:
     prune_ignored_keys(merged)
     merged.pop(IGNORE_KEYS_DIRECTIVE, None)
     merged.update(meta)
-    return merged
+    # The child's `use_skill` follows its own skills like any config
+    # (expert_skills.md D4); its list is resolved by the orchestrator.
+    from shared.runtime.core.expert_skills import imply_skill_tool
+
+    return imply_skill_tool(merged)
 
 
 def resolve_subagent_roster(

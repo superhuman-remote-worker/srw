@@ -421,6 +421,10 @@ def _format_expert_detail(expert_id: str, detail: Dict[str, Any]) -> str:
         if disabled:
             lines.append(f"Disabled tool categories: {', '.join(disabled)}")
 
+    from shared.runtime.core.expert_skills import describe_skills_declaration
+
+    lines.append(f"Skills: {_truncate(describe_skills_declaration(config), limit=600)}")
+
     effective_models = detail.get("effective_models")
     if isinstance(effective_models, dict) and effective_models:
         model_parts = []

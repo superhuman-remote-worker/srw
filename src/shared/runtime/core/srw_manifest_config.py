@@ -46,6 +46,13 @@ def srw_private_config(manifest: dict[str, Any]) -> dict[str, Any]:
         not isinstance(layer, dict) for layer in layers
     ):
         raise ValueError("SRW harness layers must be an array of objects")
+    # A declared skills list is checked when the manifest is written, not
+    # first at the next job (knowledge-base/knowledge/features/expert_skills.md
+    # D6). SkillsDeclarationError is a ValueError, like every refusal here.
+    from shared.runtime.core.expert_skills import validate_skills_in_fragment
+
+    for fragment in (private.get("config"), *layers):
+        validate_skills_in_fragment(fragment)
     return deepcopy(private)
 
 

@@ -2240,9 +2240,16 @@ class PersistentSession:
                         if entry.skill not in missing_bound_skills:
                             missing_bound_skills.append(entry.skill)
                         continue
-                    content = render_instruction_content(
-                        content, [], origin=f"bound skill {entry.skill!r}"
-                    )
+                    # A DB or inline skill from the expert's `skills:` list is
+                    # user-authored: written verbatim, never rendered
+                    # (expert_skills.md D5).
+                    unrendered = (self.config.extra.get("_resolved_skills") or {}).get(
+                        "unrendered"
+                    ) or ()
+                    if entry.skill not in unrendered:
+                        content = render_instruction_content(
+                            content, [], origin=f"bound skill {entry.skill!r}"
+                        )
                     parent_dir = str(Path(entry.path).parent)
                     if parent_dir and parent_dir != ".":
                         self.workspace_manager.backend.mkdir(parent_dir)

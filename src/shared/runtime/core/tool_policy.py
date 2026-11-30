@@ -486,6 +486,9 @@ def normalize_tool_policy(fragment: Any, *, source: str = "config-layer") -> Any
     on a now enumerate-only category (:data:`LEGACY_TRUE_EXPANSIONS`) triggers.
     Both are config-layer compat only — the request boundary does not map them.
 
+    It also writes a layer's ``skills: null`` / ``None`` as ``skills: []``
+    (:func:`~shared.runtime.core.expert_skills.normalize_skills_key`).
+
     Keys that address no known category pass through **verbatim**, preserving
     today's end-to-end silent-ignore for a typo like ``tools.workspaces``.
     ``config/schema.json``'s ``additionalProperties: false`` is what catches
@@ -493,6 +496,12 @@ def normalize_tool_policy(fragment: Any, *, source: str = "config-layer") -> Any
     """
     if not isinstance(fragment, dict):
         return fragment
+    # The per-layer seam also maps ``skills: null`` / ``None`` to ``[]`` before
+    # the layer merges: deep_merge reads None as "delete this key", which would
+    # turn "no skills" into "the default list" (expert_skills.md D2).
+    from shared.runtime.core.expert_skills import normalize_skills_key
+
+    fragment = normalize_skills_key(fragment)
     tools = fragment.get("tools")
     if not isinstance(tools, dict):
         return fragment

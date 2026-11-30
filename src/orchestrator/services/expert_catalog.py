@@ -1330,7 +1330,12 @@ class ExpertCatalogService:
 
         menu: list[dict[str, Any]] = []
         files: dict[str, dict[str, str]] = {}
+        # Which side won each name: a declared ``$ref`` that resolves to a DB
+        # skill delivers a bound body verbatim (expert_skills.md D5). Dropped
+        # from the frozen payload by resolve_config.
+        sources: dict[str, str] = {}
         for row in menu_rows:
+            sources[row["name"]] = "bundled" if row["_source"] == "bundled" else "db"
             menu.append(
                 {
                     "id": row.get("id"),
@@ -1349,7 +1354,42 @@ class ExpertCatalogService:
             else:
                 files[row["name"]] = await self.store.get_skill_files(row["_ref"])
 
-        return {"menu": menu, "files": files}
+        return {"menu": menu, "files": files, "sources": sources}
+
+    async def prefetch_skill_refs(
+        self, fragments: list[Any], *, user_id: str | None
+    ) -> dict[str, dict[str, Any]]:
+        """The DB skills a ``skills:`` declaration names by id, as the runner
+        may see them (owned or global, like the default list; admins get no
+        extra reach here). ``{id: {name, description, ..., files, source}}``.
+
+        Names are resolved from the default list itself (``gather_in_scope_skills``)
+        and from the bundled folder, so only ids need a database read. An id
+        the runner cannot see is simply absent; resolution refuses it with a
+        message naming the entry (expert_skills.md D3).
+        """
+        from shared.runtime.core.expert_skills import declared_skill_ids
+
+        ids = declared_skill_ids(fragments)
+        if not ids or not user_id:
+            return {}
+        found: dict[str, dict[str, Any]] = {}
+        for skill_id in sorted(ids):
+            try:
+                row = await self.store.get_skill_by_id(skill_id)
+            except Exception:  # noqa: BLE001 - a malformed id is just unseen
+                row = None
+            if not row or not (
+                row.get("is_global") is True
+                or str(row.get("owner_id") or "") == str(user_id)
+            ):
+                continue
+            found[skill_id] = {
+                **skill_row_to_meta(row),
+                "files": await self.store.get_skill_files(str(row["id"])),
+                "source": "db",
+            }
+        return found
 
     def bundled_expert_bundle(self, expert_id: str) -> dict[str, Any] | None:
         """Portable bundle from a bundled (disk) expert: raw config.yaml fragment

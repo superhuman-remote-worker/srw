@@ -172,6 +172,11 @@ async def open_stores(resources: ApplicationResources) -> tuple[bool, Any]:
             resources
         ).gather_in_scope_skills(*args, **kwargs)
     )
+    resources.postgres_db.manifest_skill_refs_provider = (
+        lambda *args, **kwargs: catalogue_composition.expert_catalog_service(
+            resources
+        ).prefetch_skill_refs(*args, **kwargs)
+    )
     await migrate_stored_experts(resources.postgres_db)
     managed_defaults = await default_experts.seed_managed_default_experts(
         resources.postgres_db, catalogue_composition.get_config_dir()

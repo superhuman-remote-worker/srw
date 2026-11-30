@@ -138,6 +138,10 @@ class SessionConfigDependencies:
     # = admin): the default order skips a pick the user may not use. The
     # application binds it; a bundle without it checks nothing.
     resolve_model_grants: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
+    # ``(fragments, *, user_id) -> {skill_id: bundle}``: the DB skills a
+    # ``skills:`` list names by id, as the runner sees them
+    # (expert_skills.md D3). A bundle without it resolves names only.
+    prefetch_skill_refs: Callable[..., Awaitable[dict[str, Any]]] | None = None
 
 
 async def _account_model_or_fallback(
@@ -699,18 +703,38 @@ async def resolve_session_config(
             project_ids=[project_id] if project_id else [],
             dependencies=dependencies,
         )
-        resolved = resolve_config(
-            base_config_name=base,
-            base_defaults=base_defaults,
-            expert_row=expert_row,
-            project_overrides=project_overrides,
-            request_override=request_override,
-            expert_type="session",
-            capture=_cap,
-            skills=_skills_payload,
-            grant_strip=_grant_strip,
-            db_refs=roster_refs,
+        skill_refs = (
+            await dependencies.prefetch_skill_refs(
+                [
+                    (expert_row or {}).get("config"),
+                    *((expert_row or {}).get("harness_config_layers") or []),
+                    project_overrides,
+                    request_override,
+                ],
+                user_id=user_id,
+            )
+            if dependencies.prefetch_skill_refs is not None
+            else {}
         )
+        from shared.runtime.core.expert_skills import SkillsResolutionError
+
+        try:
+            resolved = resolve_config(
+                base_config_name=base,
+                base_defaults=base_defaults,
+                expert_row=expert_row,
+                project_overrides=project_overrides,
+                request_override=request_override,
+                expert_type="session",
+                capture=_cap,
+                skills=_skills_payload,
+                grant_strip=_grant_strip,
+                db_refs=roster_refs,
+                skill_refs=skill_refs,
+            )
+        except SkillsResolutionError as exc:
+            # A declared skill this person cannot get (expert_skills.md D3).
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         # Bound skills are delivered deterministically (instructions channel);
         # strip them from the model-invoked catalog so they aren't double-offered.
         from shared.runtime.core.skill_resolution import filter_bound_skills

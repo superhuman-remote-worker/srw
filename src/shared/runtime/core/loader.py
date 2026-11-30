@@ -3844,7 +3844,11 @@ def load_agent_config(
     # Parse officer config (centurion — shared helper, both loader paths)
     officer_config = _parse_officer_config(data)
 
-    ensure_skill_tool_for_bindings(tools_config, instruction_files)
+    from shared.runtime.core.expert_skills import declared_skills
+
+    ensure_skill_tool_for_bindings(
+        tools_config, instruction_files, declared_skills(data)
+    )
 
     return AgentConfig(
         agent_id=data["agent_id"],
@@ -4144,7 +4148,11 @@ def load_agent_config_from_dict(
     # Parse officer config (centurion — shared helper, both loader paths)
     officer_config = _parse_officer_config(data)
 
-    ensure_skill_tool_for_bindings(tools_config, instruction_files)
+    from shared.runtime.core.expert_skills import declared_skills
+
+    ensure_skill_tool_for_bindings(
+        tools_config, instruction_files, declared_skills(data)
+    )
 
     return AgentConfig(
         agent_id=data["agent_id"],
@@ -7271,31 +7279,66 @@ def _with_unplaced_skills_menu(rendered: str, template: str, menu: str) -> str:
 
 
 def ensure_skill_tool_for_bindings(
-    tools: "ToolsConfig", instruction_files: List["InstructionFileEntry"]
+    tools: "ToolsConfig",
+    instruction_files: List["InstructionFileEntry"],
+    declared: Any = None,
 ) -> None:
-    """Put ``use_skill`` into ``tools.skills`` when a bound skill needs it.
+    """Make ``tools.skills`` follow the config's skills, at load.
 
-    A ``before_tool`` skill binding is a read gate the agent has to open, and
-    ``use_skill`` is the skill route to it, so an expert that binds one gets
-    the tool even with ``tools.skills: []`` (owner decision, 2026-10-15).
-    ``phase_start`` bindings do not count: their text arrives as a message.
-    Runs at load, so the frozen resolved config shows the tool. A name already
-    listed under any category (a frozen blob from before the ``skills``
-    category lists it under ``workspace``) is left alone.
+    The rule is :func:`~shared.runtime.core.expert_skills.skill_tool_wanted`.
+    ``resolve_config`` already applied it before the policy capture
+    (``imply_skill_tool``); this is the backstop for configs that never went
+    through it (older frozen blobs, configs loaded straight from disk).
+
+    * No ``skills`` declaration (``declared`` is ``ABSENT``, the default): the
+      old behaviour -- only ever ADD ``use_skill``, for a ``before_tool`` skill
+      binding (a read gate the agent has to open; owner decision 2026-10-15).
+    * A declaration: set ``use_skill`` exactly as the rule says, so
+      ``skills: []`` loaded from disk binds no tool either.
+
+    ``phase_start`` bindings never count: their text arrives as a message,
+    and neither does a ``before_tool`` gate on a tool the config does not hold.
+    A name already listed under another category (a frozen blob from before
+    the ``skills`` category lists it under ``workspace``) is left alone.
 
     This is one of the implicit grants listed in
-    knowledge-base/knowledge/issues/expert_config_is_not_the_whole_toolset.md.
+    knowledge-base/knowledge/issues/expert_config_is_not_the_whole_toolset.md;
+    knowledge-base/knowledge/features/expert_skills.md makes it the rule.
     """
-    if not any(
-        entry.skill and entry.trigger_type == "before_tool"
-        for entry in instruction_files
-    ):
+    from shared.runtime.core.expert_skills import ABSENT, skill_tool_wanted
+
+    from shared.runtime.core.expert_skills import has_before_tool_skill_binding
+
+    if declared is None:
+        declared = ABSENT
+    held = {
+        name
+        for category in _tools_config_field_names()
+        if isinstance(getattr(tools, category, None), list)
+        for name in getattr(tools, category)
+    }
+    if declared is ABSENT:
+        # No declaration: the old behaviour exactly (only a read gate adds it).
+        wanted = has_before_tool_skill_binding(instruction_files, declared, held)
+    else:
+        wanted = skill_tool_wanted(
+            declared=declared,
+            tools_skills=tools.skills,
+            instruction_files=instruction_files,
+            tool_names=held,
+        )
+    elsewhere = any(
+        isinstance(getattr(tools, category, None), list)
+        and SKILL_TOOL_NAME in getattr(tools, category)
+        for category in _tools_config_field_names()
+        if category != "skills"
+    )
+    if wanted:
+        if SKILL_TOOL_NAME not in tools.skills and not elsewhere:
+            tools.skills = [*tools.skills, SKILL_TOOL_NAME]
         return
-    for category in _tools_config_field_names():
-        names = getattr(tools, category, None)
-        if isinstance(names, list) and SKILL_TOOL_NAME in names:
-            return
-    tools.skills = [*tools.skills, SKILL_TOOL_NAME]
+    if declared is not ABSENT and SKILL_TOOL_NAME in tools.skills:
+        tools.skills = [name for name in tools.skills if name != SKILL_TOOL_NAME]
 
 
 def get_all_tool_names(config: AgentConfig) -> List[str]:

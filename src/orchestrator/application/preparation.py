@@ -112,6 +112,11 @@ def session_config_dependencies(
                 resources
             ).gather_in_scope_skills(*args, **kwargs)
         ),
+        prefetch_skill_refs=(
+            lambda *args, **kwargs: catalogue_composition.expert_catalog_service(
+                resources
+            ).prefetch_skill_refs(*args, **kwargs)
+        ),
         seed_registry_model_overrides=bound(
             dispatch_credentials.seed_registry_model_overrides,
             dispatch_credential_dependencies,

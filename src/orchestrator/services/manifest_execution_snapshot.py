@@ -252,6 +252,7 @@ async def prepare_srw_snapshot(
         validate_expert_persona_placeholders,
     )
     from shared.runtime.core.model_registry import resolve_model
+    from shared.runtime.core.expert_skills import SkillsResolutionError
     from shared.runtime.core.skill_resolution import filter_bound_skills
     from shared.runtime.core.subagent_roster import RosterResolutionError
 
@@ -410,6 +411,14 @@ async def prepare_srw_snapshot(
         if callable(skills_provider)
         else None
     )
+    # DB skills a `skills:` declaration names by id, seen as the runner sees
+    # them (expert_skills.md D3/D5). The same layers the roster prefetch reads.
+    skill_refs_provider = getattr(db, "manifest_skill_refs_provider", None)
+    skill_refs = (
+        await skill_refs_provider(roster_overrides, user_id=owner_id)
+        if callable(skill_refs_provider)
+        else {}
+    )
     capture: dict[str, Any] = {}
     try:
         blob = resolve_config(
@@ -422,11 +431,16 @@ async def prepare_srw_snapshot(
             capture=capture,
             skills=skills,
             db_refs=refs,
+            skill_refs=skill_refs,
         )
     except RosterResolutionError as exc:
         # The fragments above passed one layer at a time; a merged roster
         # entry that breaks the live voice contract is refused here (a
         # `live` block on an entry that is not `driver: live`).
+        raise HTTPException(422, str(exc)) from exc
+    except SkillsResolutionError as exc:
+        # A declared skill the runner cannot get (one they cannot see, or a
+        # missing `file:` folder) refuses the work at creation, never later.
         raise HTTPException(422, str(exc)) from exc
     filter_bound_skills(blob)
     policy = capture["merged_fragment"]

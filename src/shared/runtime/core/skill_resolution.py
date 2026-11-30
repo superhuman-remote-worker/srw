@@ -440,14 +440,17 @@ def add_persistent_system_skills(
 
 
 def filter_bound_skills(blob: dict[str, Any]) -> dict[str, Any]:
-    """Remove skills delivered via deterministic bindings (instruction_files
-    ``skill:`` entries) from the model-invoked catalog (menu + files).
+    """Take skills delivered via deterministic bindings (instruction_files
+    ``skill:`` entries) out of the model-invoked list.
 
-    Bound skills are materialized through the flag-independent instructions
-    channel (serialize / _deploy_instruction_files), so they must not also be
-    offered as optional ``use_skill`` entries. Mutates ``blob`` in place and
-    returns it; no-op when there is no skills payload or no bound skills.
-    Slice 3.
+    A bound skill's ``SKILL.md`` is materialized through the instructions
+    channel (serialize / _deploy_instruction_files), so it must not also be
+    offered as an optional ``use_skill`` entry: its name leaves ``menu`` and
+    its ``SKILL.md`` leaves ``files``. Its OTHER files (references, scripts)
+    stay in ``files``, so the body's links resolve in the workspace; before
+    2026-11-30 they were dropped with it (expert_skills.md, defect 2).
+    Mutates ``blob`` in place and returns it; no-op when there is no skills
+    payload or no bound skills. Slice 3.
     """
     skills = blob.get("skills")
     if not skills:
@@ -465,12 +468,25 @@ def filter_bound_skills(blob: dict[str, Any]) -> dict[str, Any]:
     # not have.
     from shared.job_phases import DIRECT_TASK_SKILL, PHASE_PROCEDURE_SKILLS
 
+    excluded: set[str] = set()
     if DIRECT_TASK_SKILL in bound:
-        bound |= set(PHASE_PROCEDURE_SKILLS)
+        excluded = set(PHASE_PROCEDURE_SKILLS) - bound
+    hidden = bound | excluded
     if skills.get("menu"):
-        skills["menu"] = [m for m in skills["menu"] if m.get("name") not in bound]
+        skills["menu"] = [m for m in skills["menu"] if m.get("name") not in hidden]
     if skills.get("files"):
-        skills["files"] = {n: f for n, f in skills["files"].items() if n not in bound}
+        kept: dict[str, Any] = {}
+        for name, files in skills["files"].items():
+            if name in excluded:
+                continue
+            if name in bound and isinstance(files, dict):
+                files = {
+                    path: text for path, text in files.items() if path != "SKILL.md"
+                }
+                if not files:
+                    continue
+            kept[name] = files
+        skills["files"] = kept
     return blob
 
 
@@ -499,13 +515,15 @@ def scope_skills_for_tools(
     if APP_GUIDE_LOADER_TOOL not in available:
         _remove_skill(scoped, APP_GUIDE_SKILL)
     if SKILL_TOOL_NAME not in available:
+        # Only the list follows the tool. Files of names that are not in the
+        # list belong to bound skills (filter_bound_skills keeps a bound
+        # skill's references), which arrive whatever the tool says.
         menu = scoped.get("menu")
-        files = scoped.get("files")
         names = {
             str(item.get("name"))
             for item in (menu if isinstance(menu, list) else [])
             if isinstance(item, dict)
-        } | set(files if isinstance(files, dict) else ())
+        }
         for name in names - {APP_GUIDE_SKILL}:
             _remove_skill(scoped, name)
     if not {SKILL_TOOL_NAME, "set_canvas"}.issubset(available):

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import copy
 import logging
-from typing import Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 from orchestrator.security.config_redaction import strip_in_flight_only_keys
 from shared.job_phases import PHASES_KEY, plans_in_phases
@@ -90,6 +90,7 @@ def resolve_config(
     skills: Optional[dict] = None,
     grant_strip: Optional[Callable[[dict], dict]] = None,
     db_refs: Optional[dict] = None,
+    skill_refs: Optional[dict] = None,
 ) -> dict:
     """Resolve the full agent config to a ``serialize_resolved_config``-shaped blob.
 
@@ -141,6 +142,17 @@ def resolve_config(
     ``defaults`` (``base_defaults``) or ``base`` (the base config's
     placeholder). Layers merge most-specific last, so it is the last one that
     states a model.
+
+    ``skills`` is the runner's default skill list (``gather_in_scope_skills``)
+    and ``skill_refs`` the DB skills a ``skills:`` declaration names by id
+    (prefetched with the runner's visibility). When ``skills`` is given, the
+    merged declaration is resolved here (expert_skills.md D5): the payload
+    becomes ``blob["skills"]``, declared bindings join ``instruction_files``
+    before the phase step, and bound DB / inline bodies are frozen verbatim.
+    A caller that passes no ``skills`` (a capture for a policy check or a tool
+    preview) still gets ``tools.skills`` derived from the declaration (D4).
+    Raises :class:`~shared.runtime.core.expert_skills.SkillsResolutionError`
+    (a ``ValueError``) for a declared skill the runner cannot get.
     """
     if (
         expert_row
@@ -343,6 +355,34 @@ def resolve_config(
     # what the role does not read (e.g. `workspace.backend` for a subagent).
     data = prune_ignored_keys(data)
 
+    # Declared skills (knowledge-base/knowledge/features/expert_skills.md D5):
+    # resolved before the phase step, so a job without phases rewrites the
+    # declared bindings like any other, and before the capture, so the stored
+    # policy and the frozen blob agree. Content is only resolved for a caller
+    # that gathered the runner's default list.
+    resolved_skills = None
+    if skills is not None:
+        from shared.runtime.core.expert_skills import (
+            declared_skills,
+            resolve_declared_skills,
+        )
+
+        resolved_skills = resolve_declared_skills(
+            declared_skills(data),
+            catalog=skills,
+            refs=skill_refs,
+            deployment_dir=deployment_dir,
+        )
+        if resolved_skills.bindings:
+            entries = data.get("instruction_files")
+            data = {
+                **data,
+                "instruction_files": [
+                    *(entries if isinstance(entries, list) else []),
+                    *resolved_skills.bindings,
+                ],
+            }
+
     # Phase-skill floor (U2, worker role): the strategic-phase /
     # tactical-phase bindings replaced an unconditional system-prompt swap, so
     # a worker must always carry them. `deep_merge` replaces lists wholesale —
@@ -367,6 +407,14 @@ def resolve_config(
             data = apply_no_phases(data)
             data[PHASES_KEY] = False
 
+    # The tool follows the skills (expert_skills.md D4): `tools.skills` is
+    # derived from the declaration, the final bindings and a run's
+    # `tools.skills: []` switch, here before the capture so every reader of
+    # the stored policy sees the same answer.
+    from shared.runtime.core.expert_skills import imply_skill_tool
+
+    data = imply_skill_tool(data)
+
     # Roster materialisation: every `subagents.roster` entry becomes its fully
     # merged subagent-role config (pruning point 3 of 3 runs per entry inside).
     # The parent's llm is final here — an `inherit` entry copies the model the
@@ -379,6 +427,12 @@ def resolve_config(
             deployment_dir=deployment_dir,
             on_missing="drop",
         )
+        if skills is not None:
+            # An entry that declares `skills` gets its own list; one that does
+            # not inherits the parent's at spawn (expert_skills.md, children).
+            from shared.runtime.core.expert_skills import resolve_roster_skills
+
+            data = resolve_roster_skills(data, catalog=skills, refs=skill_refs)
 
     _apply_settings_matrix(data, explicit_llm_keys, deployment_dir)
 
@@ -415,12 +469,50 @@ def resolve_config(
         if prompts_override.get(_k):
             blob["prompts"][_k] = prompts_override[_k]
 
-    # Slice-2 skills runtime: attach the pre-gathered in-scope skill menu + file
-    # trees. DB I/O happens in the caller (orchestrator/main.py); this keeps the
-    # blob shape identical for jobs and sessions and unit-testable without a DB.
-    if skills:
-        blob["skills"] = skills
+    # Slice-2 skills runtime: attach the resolved skill list + file trees. DB
+    # I/O happens in the caller; this keeps the blob shape identical for jobs
+    # and sessions and unit-testable without a DB.
+    if resolved_skills is not None:
+        blob = _attach_resolved_skills(blob, config, resolved_skills, deployment_dir)
 
+    return blob
+
+
+def _attach_resolved_skills(
+    blob: dict, config: Any, resolved: Any, deployment_dir: Optional[str]
+) -> dict:
+    """Write the resolved skills into the blob (expert_skills.md D5).
+
+    * ``blob["skills"]`` = ``{menu, files}``, plus ``unrendered`` naming the
+      bound skills whose body is user-authored (DB or inline): the agent
+      writes those verbatim and never through the Jinja renderer.
+    * A bound DB / inline / ``file:`` skill's ``SKILL.md`` is frozen into
+      ``blob["instructions"]`` (``serialize_resolved_config`` only reads the
+      bundled folder, and would read the bundled skill of the same name).
+    * Every bound skill keeps its other files (references, scripts): a
+      bundled one's are read from its folder when the list does not carry
+      them. ``filter_bound_skills`` later drops the bound ``SKILL.md`` copies
+      from ``files`` and the bound names from ``menu``.
+    """
+    from shared.runtime.core.expert_skills import bound_skill_disk_files
+
+    bound = [entry.skill for entry in config.instruction_files if entry.skill]
+    instructions = blob.setdefault("instructions", {})
+    for name, body in resolved.bodies.items():
+        if name in bound:
+            instructions[name] = body
+    files = dict(resolved.files)
+    for name in bound:
+        if name not in files:
+            disk = bound_skill_disk_files(name, deployment_dir)
+            if disk:
+                files[name] = disk
+    payload: dict[str, Any] = {"menu": list(resolved.menu), "files": files}
+    unrendered = [name for name in resolved.unrendered if name in bound]
+    if unrendered:
+        payload["unrendered"] = unrendered
+    if payload["menu"] or payload["files"]:
+        blob["skills"] = payload
     return blob
 
 

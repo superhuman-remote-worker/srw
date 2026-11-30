@@ -5382,6 +5382,13 @@ class UniversalAgent:
             )
             deployed_paths: set[str] = set()
             missing_bound_skills: list[str] = []
+            # Bound skills whose body is user-authored (a DB or inline skill on
+            # the expert's `skills:` list) are written verbatim: user text never
+            # reaches the Jinja renderer (expert_skills.md D5).
+            unrendered_skills = set(
+                (self.config.extra.get("_resolved_skills") or {}).get("unrendered")
+                or ()
+            )
             for entry in self.config.instruction_files:
                 if entry.path in deployed_paths:
                     continue
@@ -5399,11 +5406,12 @@ class UniversalAgent:
                             if entry.skill not in missing_bound_skills:
                                 missing_bound_skills.append(entry.skill)
                             continue
-                        content = render_instruction_content(
-                            content,
-                            loaded_tool_names,
-                            origin=f"bound skill {entry.skill!r}",
-                        )
+                        if entry.skill not in unrendered_skills:
+                            content = render_instruction_content(
+                                content,
+                                loaded_tool_names,
+                                origin=f"bound skill {entry.skill!r}",
+                            )
                         parent_dir = str(Path(entry.path).parent)
                         if parent_dir and parent_dir != ".":
                             self._workspace_manager.backend.mkdir(parent_dir)

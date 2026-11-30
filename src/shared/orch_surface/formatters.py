@@ -1966,6 +1966,44 @@ def format_models(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _describe_skills(config: dict[str, Any]) -> str:
+    """What an expert's ``skills:`` key says (absent = the default list,
+    ``[]`` / ``null`` = none, a list = only those). The surface reads stored
+    config text only, so this mirrors
+    ``shared.runtime.core.expert_skills.describe_skills_declaration`` without
+    importing the runtime."""
+    if "skills" not in config:
+        return "default list (bundled + the user's own + global)"
+    declared = config.get("skills")
+    if not isinstance(declared, list) or not declared:
+        return "none"
+    parts: list[str] = []
+    for entry in declared:
+        if not isinstance(entry, dict):
+            continue
+        if "$ref" in entry:
+            label = str(entry["$ref"])
+        elif "file" in entry:
+            label = f"file:{entry['file']}"
+        elif "inline" in entry:
+            label = "inline"
+            files = (entry.get("inline") or {}).get("files") or []
+            for item in files if isinstance(files, list) else []:
+                if isinstance(item, dict) and item.get("path") == "SKILL.md":
+                    for line in str(item.get("content") or "").splitlines()[1:]:
+                        if line.strip() == "---":
+                            break
+                        if line.startswith("name:"):
+                            label = f"{line[5:].strip()} (inline)"
+                            break
+        else:
+            continue
+        if entry.get("trigger"):
+            label += f" [{entry['trigger']}]"
+        parts.append(label)
+    return f"only these {len(parts)}: " + ", ".join(parts)
+
+
 def format_expert_detail(expert_id: str, data: dict[str, Any]) -> str:
     """Format expert config detail."""
     lines = [f"Expert: {expert_id}\n"]
@@ -1992,6 +2030,8 @@ def format_expert_detail(expert_id: str, data: dict[str, Any]) -> str:
             for category, tool_list in tools.items():
                 if tool_list:
                     lines.append(f"  {category}: {', '.join(tool_list)}")
+
+    lines.append(f"\nSkills: {_describe_skills(config or {})}")
 
     # Instructions
     instructions = data.get("instructions")

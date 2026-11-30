@@ -1,0 +1,37 @@
+# An expert that names its own skills (config/README.md § Skills).
+#
+#   srw apply -f examples/manifests/expert-with-skills.yaml
+#
+# Without a `skills:` key the expert would get the default list. With
+# `skills: []` it would get none. With this list it gets exactly these:
+apiVersion: srw/v1alpha1
+kind: Expert
+metadata:
+  name: research-interviewer
+  scope: {kind: Account, name: personal}
+spec:
+  runtime:
+    adapter: srw/v1
+    config:
+      config_name: worker_base
+      prompts:
+        persona: Run user research interviews and turn them into notes the team can act on.
+      config:
+        skills:
+          # A skill already in SRW, by name.
+          - $ref: brainstorming
+          # A skill folder next to this file. srw reads it and sends it inline.
+          - file: skills/interview-notes
+          # A skill written out here, pushed into context at the start of
+          # every work phase instead of waiting for the model to load it.
+          - inline:
+              files:
+                - path: SKILL.md
+                  content: |
+                    ---
+                    name: house-style
+                    description: The team's writing rules for research notes.
+                    ---
+                    Write in short sentences. Quote people exactly. Mark every
+                    guess as a guess.
+            trigger: phase_start:tactical

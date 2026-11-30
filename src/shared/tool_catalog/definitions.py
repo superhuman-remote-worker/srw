@@ -962,6 +962,9 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "set_expert_bundle",
         "description": (
             "Create, update, or fork an expert from a portable JSON bundle. "
+            "Its config may set skills: leave it out for the default list, [] "
+            "for none, or list entries {$ref: name-or-id} / {inline: {files: "
+            "[{path, content}]}}, each optionally with a trigger. "
             "dry_run defaults true; set dry_run=false to write. Authoring "
             "support; not injected by default."
         ),

@@ -48,6 +48,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 
 from agent.core.backends.subdir import SubdirBackend
 from shared.runtime.core.loader import ROSTER_INHERIT_MARKER, get_project_root
+from shared.tool_catalog.names import SKILL_TOOL_NAME
 
 from agent.subagents.host import ParentHost
 
@@ -693,6 +694,73 @@ def child_system_prompt(cfg: Any, tools: List[Any], *, environment: str) -> str:
     )
 
 
+def child_own_skills(entry: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """The skill list resolved for this roster entry's own ``skills:``
+    declaration, or ``None`` when the entry declares none (it then inherits
+    the parent's)."""
+    from shared.runtime.core.expert_skills import ROSTER_SKILLS_KEY
+
+    own = entry.get(ROSTER_SKILLS_KEY)
+    return dict(own) if isinstance(own, Mapping) else None
+
+
+def _apply_child_skills(
+    cfg: Any,
+    own_skills: Optional[Mapping[str, Any]],
+    parent_context: Any,
+    names: Sequence[str],
+) -> None:
+    """Put the child's skill list in ``cfg.extra["_resolved_skills"]``.
+
+    Its own list when the entry declares one, else the parent's. Before
+    2026-11-30 nothing set it, so a child's prompt showed no skill list at all
+    while ``use_skill`` still authorized the parent's (expert_skills.md,
+    defect 3). Scoped by the child's own tools: without ``use_skill`` the
+    list goes.
+    """
+    from shared.runtime.core.skill_resolution import scope_skills_for_tools
+
+    if own_skills is not None:
+        payload: Any = own_skills
+    else:
+        parent_config = getattr(parent_context, "config", None) or {}
+        payload = (
+            parent_config.get("_resolved_skills")
+            if isinstance(parent_config, Mapping)
+            else None
+        ) or {}
+    cfg.extra["_resolved_skills"] = scope_skills_for_tools(payload, list(names))
+
+
+def write_child_skill_files(
+    own_skills: Mapping[str, Any], workspace_manager: Any, *, handle: str
+) -> None:
+    """Write a child's own skill files under ``skills/<name>/``, keeping any
+    path the parent already wrote (one tree, the parent's files win)."""
+    from shared.runtime.core.skill_resolution import skill_files_to_workspace
+
+    kept: List[str] = []
+    files = own_skills.get("files") if isinstance(own_skills, Mapping) else None
+    for path, content in skill_files_to_workspace(files or {}).items():
+        try:
+            if workspace_manager.exists(path):
+                kept.append(path)
+                continue
+            parent_dir = str(Path(path).parent)
+            if parent_dir and parent_dir != ".":
+                workspace_manager.backend.mkdir(parent_dir)
+            workspace_manager.write_file(path, content)
+        except Exception as exc:  # noqa: BLE001 - one file never fails a spawn
+            logger.warning("subagent %s: could not write %s: %s", handle, path, exc)
+    if kept:
+        logger.info(
+            "subagent %s: kept %d existing skill file(s) of the parent: %s",
+            handle,
+            len(kept),
+            ", ".join(kept[:5]),
+        )
+
+
 def drop_missing_before_tool_bindings(
     cfg: Any, workspace_manager: Any, *, handle: str
 ) -> List[str]:
@@ -1029,9 +1097,17 @@ async def build_child(
         if parent_tool_names is not None
         else (getattr(parent_context, "_resolved_tool_names", None) or [])
     )
+    own_skills = child_own_skills(entry)
+    if own_skills and own_skills.get("menu") and SKILL_TOOL_NAME not in parent_names:
+        # use_skill only reads skills/<name>/ files the child is authorized
+        # for, so it gives the child no reach the parent lacks: a parent with
+        # `skills: []` can still run a child that has skills
+        # (expert_skills.md, children).
+        parent_names.append(SKILL_TOOL_NAME)
     names, dropped = select_child_tool_names(
         entry_tool_names(entry), parent_names, write_policy=write_policy
     )
+    _apply_child_skills(cfg, own_skills, parent_context, names)
     if dropped:
         logger.info(
             "subagent %s (%s): %d tool(s) not bound — %s",
@@ -1099,6 +1175,11 @@ async def build_child(
             workspace_manager=workspace_manager,
             shell_manager=shell_manager,
         )
+        # A child with its own skills writes their files next to the parent's
+        # (existing paths are kept), before the impossible-gate sweep below so
+        # its own bound skills count as present.
+        if own_skills:
+            write_child_skill_files(own_skills, workspace_manager, handle=handle)
         # The parent deploys instruction artifacts before any child exists. A
         # `$ref` may carry gates for artifacts that are not in this parent's
         # tree; remove only those impossible gates before wrapping tools.
