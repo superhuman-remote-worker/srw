@@ -1185,6 +1185,93 @@ class ExpertCatalogService:
                     ),
                 )
 
+    async def require_visible_skill_refs(
+        self, config: dict[str, Any] | None, *, user: dict[str, Any]
+    ) -> None:
+        """Every skill a ``skills:`` list names by ``$ref`` must exist for the
+        AUTHOR: a name in their default list (their own, a global or a bundled
+        skill, hidden bundled ones included) or the id of a DB skill they own
+        or that is global -- 422 otherwise, so a typo shows at save and not as
+        a refused job later (expert_skills.md D3/R4). Admins get no extra
+        reach: a skill someone else keeps private would refuse every other
+        runner anyway. Checks the fragment's own list and each roster entry's.
+        """
+        from shared.runtime.core.expert_skills import (
+            SKILLS_KEY,
+            declared_skill_ids,
+            is_uuid_ref,
+        )
+        from shared.runtime.core.skill_format import SKILL_MD, skill_dir_under
+
+        fragment = config or {}
+        lists: list[Any] = [fragment.get(SKILLS_KEY)]
+        subagents = fragment.get("subagents")
+        roster = subagents.get("roster") if isinstance(subagents, dict) else None
+        for entry in (roster or {}).values() if isinstance(roster, dict) else []:
+            if isinstance(entry, dict):
+                lists.append(entry.get(SKILLS_KEY))
+        names = {
+            str(entry["$ref"])
+            for value in lists
+            if isinstance(value, list)
+            for entry in value
+            if isinstance(entry, dict)
+            and isinstance(entry.get("$ref"), str)
+            and not is_uuid_ref(entry["$ref"])
+        }
+        # A name defined inline in the same list is a repeat, not a lookup.
+        for value in lists:
+            for entry in value if isinstance(value, list) else []:
+                inline = entry.get("inline") if isinstance(entry, dict) else None
+                for item in (inline or {}).get("files") or []:
+                    if isinstance(item, dict) and item.get("path") == SKILL_MD:
+                        from shared.runtime.core.skill_format import (
+                            SkillFormatError,
+                            parse_skill_md,
+                            skill_identity,
+                        )
+
+                        try:
+                            names.discard(
+                                skill_identity(parse_skill_md(item["content"])[0])[0]
+                            )
+                        except (SkillFormatError, KeyError, TypeError):
+                            pass
+        user_id = str(user["id"])
+        if names:
+            if self.state.skills is None:
+                self.state.skills = self.scan_skills()
+            known = {s.name for s in self.state.skills}
+            known |= {
+                str(r.get("name"))
+                for r in await self.store.list_skills_visible(user_id=user_id)
+            }
+            root = self.deps.get_config_dir() / "skills"
+            for name in sorted(names - known):
+                try:
+                    exists = (skill_dir_under(root, name) / SKILL_MD).is_file()
+                except ValueError:
+                    exists = False
+                if not exists:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            f"skills: $ref {name!r} names no skill you can see "
+                            "(your own, a global one or a bundled one)"
+                        ),
+                    )
+        ids = declared_skill_ids([fragment])
+        if ids:
+            found = await self.prefetch_skill_refs([fragment], user_id=user_id)
+            for skill_id in sorted(ids - set(found)):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"skills: $ref {skill_id!r} is not a skill visible to you "
+                        "(own it, or pick a global one)"
+                    ),
+                )
+
     def scan_skills(self) -> list[SkillInfo]:
         """Scan config/skills/<name>/SKILL.md for bundled skills.
 

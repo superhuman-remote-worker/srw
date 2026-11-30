@@ -612,3 +612,78 @@ def test_the_manifest_example_is_a_valid_skills_list():
     assert resolved.bindings == [
         {"skill": "house-style", "trigger": "phase_start:tactical", "enforce": True}
     ]
+
+
+# ── D3 / R4: an expert save refuses a skill its author cannot see ────────────
+class TestSaveTimeRefs:
+    def _catalog(self, *, visible=(), row=None):
+        from pathlib import Path
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from orchestrator.services.expert_catalog import ExpertCatalogService
+
+        store = SimpleNamespace(
+            list_skills_visible=AsyncMock(
+                return_value=[{"name": name} for name in visible]
+            ),
+            get_skill_by_id=AsyncMock(return_value=row),
+            get_skill_files=AsyncMock(return_value={"SKILL.md": skill_md("x")}),
+        )
+        config_dir = Path(__file__).resolve().parents[1] / "config"
+        return ExpertCatalogService(
+            SimpleNamespace(
+                store=store,
+                state=SimpleNamespace(skills=None),
+                get_config_dir=lambda: config_dir,
+            )
+        )
+
+    @pytest.mark.asyncio
+    async def test_bundled_hidden_own_and_inline_names_pass(self):
+        await self._catalog(visible=["my-method"]).require_visible_skill_refs(
+            {
+                "skills": [
+                    {"$ref": "code-review"},
+                    {"$ref": "direct-task"},
+                    {"$ref": "my-method"},
+                    inline("house"),
+                    {"$ref": "house", "trigger": "before_tool:read_file"},
+                ],
+                "subagents": {"roster": {"c": {"skills": [{"$ref": "brainstorming"}]}}},
+            },
+            user={"id": "u1"},
+        )
+
+    @pytest.mark.asyncio
+    async def test_an_unknown_name_is_refused(self):
+        with pytest.raises(HTTPException) as caught:
+            await self._catalog().require_visible_skill_refs(
+                {"subagents": {"roster": {"c": {"skills": [{"$ref": "nope-nope"}]}}}},
+                user={"id": "u1"},
+            )
+        assert caught.value.status_code == 422 and "nope-nope" in caught.value.detail
+
+    @pytest.mark.asyncio
+    async def test_another_users_private_id_is_refused_even_for_an_admin(self):
+        row = {"id": DB_ID, "name": "x", "owner_id": "u2", "is_global": False}
+        with pytest.raises(HTTPException) as caught:
+            await self._catalog(row=row).require_visible_skill_refs(
+                {"skills": [{"$ref": DB_ID}]}, user={"id": "u1", "is_admin": True}
+            )
+        assert caught.value.status_code == 422
+
+    @pytest.mark.asyncio
+    async def test_an_own_id_passes(self):
+        row = {
+            "id": DB_ID,
+            "name": "x",
+            "display_name": "X",
+            "icon": "i",
+            "color": "c",
+            "owner_id": "u1",
+            "is_global": False,
+        }
+        await self._catalog(row=row).require_visible_skill_refs(
+            {"skills": [{"$ref": DB_ID}]}, user={"id": "u1"}
+        )
