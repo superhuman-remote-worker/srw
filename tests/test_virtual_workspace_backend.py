@@ -9,6 +9,8 @@ backend satisfies — plus the S3-isms the backend has to approximate
 content search) and the prefix-isolation / boundary-escape guarantees.
 """
 
+import os
+
 import pytest
 
 from shared.runtime.core.backends.object_store import InMemoryObjectStore  # noqa: E402
@@ -305,6 +307,202 @@ class TestSearch:
         results = backend.search_files("needle", path="keep")
         assert len(results) == 1
         assert results[0]["path"] == "keep/a.txt"
+
+
+class _SearchOpsStore(InMemoryObjectStore):
+    """Counts the store calls a search makes; can drop files from a batch."""
+
+    def __init__(self):
+        super().__init__()
+        self.calls: list[str] = []
+        self.batches: list[list[str]] = []
+        self.staging_dirs: list[str] = []
+        self.undelivered: set[str] = set()
+        self.fail_gets = False
+
+    def list(self, prefix):
+        self.calls.append("list")
+        return super().list(prefix)
+
+    def head(self, key):
+        self.calls.append("head")
+        return super().head(key)
+
+    def get(self, key):
+        self.calls.append("get")
+        if self.fail_gets:
+            from shared.runtime.core.backends.object_store import ObjectStoreError
+
+            raise ObjectStoreError("transport down")
+        return super().get(key)
+
+    def download_files(self, prefix, names, dest_dir):
+        # One transfer per batch, like ``rclone copy``: no per-file calls.
+        self.calls.append("download_files")
+        self.batches.append(list(names))
+        self.staging_dirs.append(dest_dir)
+        for name in names:
+            if prefix + name in self.undelivered or prefix + name not in self._data:
+                continue
+            path = os.path.join(dest_dir, *name.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as handle:
+                handle.write(self._data[prefix + name])
+
+
+class TestSearchFetchesInBatches:
+    """A folder search reads its files in bounded batches, not one by one
+    (session_subagent_fanout_starves_the_stateless_executor)."""
+
+    @pytest.fixture
+    def ops(self) -> _SearchOpsStore:
+        return _SearchOpsStore()
+
+    @pytest.fixture
+    def b(self, ops) -> VirtualWorkspaceBackend:
+        return VirtualWorkspaceBackend(ops, prefix=PREFIX)
+
+    def _pages(self, b, n, needle_every=10):
+        for i in range(n):
+            body = f"# page {i}\nsome text\n"
+            if i % needle_every == 0:
+                body += "the zebraquokka line\n"
+            b.write_file(f"documents/external/p{i:04d}.md", body)
+
+    def test_one_listing_and_one_transfer_for_a_folder(self, b, ops):
+        self._pages(b, 300)
+        ops.calls.clear()
+        hits = b.search_files("zebraquokka", path="documents")
+        assert len(hits) == 30
+        # is_file probe on the named path, the one listing, one batch.
+        assert ops.calls == ["head", "list", "download_files"]
+
+    def test_a_root_search_needs_no_probe(self, b, ops):
+        self._pages(b, 5, needle_every=1)
+        ops.calls.clear()
+        assert len(b.search_files("zebraquokka")) == 5
+        assert ops.calls == ["list", "download_files"]
+
+    def test_results_keep_listing_order_and_shape(self, b):
+        b.write_file("b.txt", "x\nneedle two\n")
+        b.write_file("a.txt", "needle one\n")
+        assert b.search_files("needle") == [
+            {"path": "a.txt", "line_number": 1, "line": "needle one"},
+            {"path": "b.txt", "line_number": 2, "line": "needle two"},
+        ]
+
+    def test_filters_run_on_the_listing(self, b, ops):
+        b.write_file("keep.txt", "needle")
+        b.write_file("image.png", b"needle")
+        b.write_file("node_modules/x.txt", "needle")
+        b.mkdir("empty")
+        ops.calls.clear()
+        hits = b.search_files("needle", exclude_dirs=["node_modules"])
+        assert [h["path"] for h in hits] == ["keep.txt"]
+        assert ops.batches[-1] == ["keep.txt"]
+
+    def test_files_over_the_cap_are_never_fetched(self, ops):
+        b = VirtualWorkspaceBackend(ops, prefix=PREFIX, search_file_bytes=8)
+        b.write_file("small.txt", "needle")
+        b.write_file("big.txt", "needle and much more")
+        assert [h["path"] for h in b.search_files("needle")] == ["small.txt"]
+        assert ops.batches[-1] == ["small.txt"]
+
+    def test_a_file_that_grew_past_the_cap_is_skipped(self, ops):
+        b = VirtualWorkspaceBackend(ops, prefix=PREFIX, search_file_bytes=8)
+        b.write_file("a.txt", "needle")
+
+        real = ops.download_files
+
+        def grow_then_copy(prefix, names, dest_dir):
+            ops._data[PREFIX + "a.txt"] = b"needle and now much longer"
+            real(prefix, names, dest_dir)
+
+        ops.download_files = grow_then_copy
+        assert b.search_files("needle") == []
+
+    def test_an_undecodable_file_is_skipped(self, b):
+        b.write_file("bad.txt", b"needle \xff\xfe")
+        b.write_file("good.txt", "needle")
+        assert [h["path"] for h in b.search_files("needle")] == ["good.txt"]
+
+    def test_a_file_missing_from_the_batch_is_read_on_its_own(self, b, ops):
+        b.write_file("a.txt", "needle a")
+        b.write_file("b.txt", "needle b")
+        ops.undelivered = {PREFIX + "b.txt"}
+        ops.calls.clear()
+        assert [h["path"] for h in b.search_files("needle")] == ["a.txt", "b.txt"]
+        assert ops.calls == ["list", "download_files", "get"]
+
+    def test_a_file_that_vanished_is_skipped(self, b, ops):
+        b.write_file("a.txt", "needle a")
+        b.write_file("gone.txt", "needle gone")
+
+        real = ops.download_files
+
+        def delete_then_copy(prefix, names, dest_dir):
+            del ops._data[PREFIX + "gone.txt"]
+            real(prefix, names, dest_dir)
+
+        ops.download_files = delete_then_copy
+        assert [h["path"] for h in b.search_files("needle")] == ["a.txt"]
+
+    def test_a_failed_transfer_raises_not_no_matches(self, b, ops):
+        b.write_file("a.txt", "needle")
+        ops.undelivered = {PREFIX + "a.txt"}
+        ops.fail_gets = True
+        from shared.runtime.core.backends.object_store import ObjectStoreError
+
+        with pytest.raises(ObjectStoreError):
+            b.search_files("needle")
+
+    def test_batches_are_bounded_by_bytes_and_files(self, b, ops, monkeypatch):
+        import agent.core.backends.virtual as virtual
+
+        monkeypatch.setattr(virtual, "SEARCH_BATCH_MAX_FILES", 4)
+        self._pages(b, 10, needle_every=1)
+        assert len(b.search_files("zebraquokka")) == 10
+        assert [len(batch) for batch in ops.batches] == [4, 4, 2]
+
+        ops.batches.clear()
+        monkeypatch.setattr(virtual, "SEARCH_BATCH_MAX_FILES", 2000)
+        monkeypatch.setattr(virtual, "SEARCH_BATCH_MAX_BYTES", 100)
+        assert len(b.search_files("zebraquokka")) == 10
+        assert len(ops.batches) > 1
+        assert sum(len(batch) for batch in ops.batches) == 10
+
+    def test_stops_at_the_hard_cap(self, b, ops, monkeypatch):
+        import agent.core.backends.virtual as virtual
+
+        monkeypatch.setattr(virtual, "SEARCH_RESULT_HARD_CAP", 5)
+        monkeypatch.setattr(virtual, "SEARCH_BATCH_MAX_FILES", 3)
+        self._pages(b, 20, needle_every=1)
+        assert len(b.search_files("zebraquokka")) == 5
+        # The search stopped fetching once it had enough.
+        assert len(ops.batches) == 2
+
+    def test_staging_is_removed(self, b, ops):
+        self._pages(b, 3, needle_every=1)
+        b.search_files("zebraquokka")
+        assert ops.staging_dirs
+        assert all(not os.path.exists(d) for d in ops.staging_dirs)
+
+    def test_a_name_a_batch_cannot_carry_is_read_on_its_own(self, b, ops):
+        ops.put(PREFIX + "odd\x01name.txt", b"needle")
+        b.write_file("plain.txt", "needle")
+        ops.calls.clear()
+        hits = b.search_files("needle")
+        assert sorted(h["path"] for h in hits) == ["odd\x01name.txt", "plain.txt"]
+        assert ops.batches[-1] == ["plain.txt"]
+        assert ops.calls == ["list", "download_files", "get"]
+
+    def test_a_single_file_path_reads_that_file(self, b, ops):
+        b.write_file("notes/a.md", "x\nneedle\n")
+        ops.calls.clear()
+        assert b.search_files("needle", path="notes/a.md") == [
+            {"path": "notes/a.md", "line_number": 2, "line": "needle"}
+        ]
+        assert "download_files" not in ops.calls
 
 
 # =============================================================================

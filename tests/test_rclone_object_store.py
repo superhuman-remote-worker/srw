@@ -390,7 +390,7 @@ class TestListDir:
         )
         entries = store.list_dir("jobs/1/")
         argv = run_mock.call_args.args[0]
-        assert argv == ["rclone", "lsjson", "srw:my-bucket/jobs/1/"]
+        assert argv == ["rclone", "lsjson", "--no-mimetype", "srw:my-bucket/jobs/1/"]
         assert entries == [
             ObjectStat(
                 key="jobs/1/a.txt",
@@ -539,6 +539,7 @@ class TestList:
             "--recursive",
             "--files-only",
             "--no-modtime",
+            "--no-mimetype",
             "srw:my-bucket/jobs/1/",
         ]
 
@@ -755,3 +756,28 @@ class TestCloudStoreFromSpec:
         )
         with pytest.raises(ValueError, match="no rclone remote type"):
             cloud_object_store_from_spec({"name": "x"}, remote_name="cloud_x")
+
+
+class TestOpTally:
+    """A store is shared by a session and its children, whose tools run on
+    several threads at once: the tally must not lose counts."""
+
+    def test_concurrent_ops_are_all_counted(self, store, run_mock):
+        import threading
+
+        run_mock.return_value = _cp(stdout=b"[]")
+        barrier = threading.Barrier(8)
+
+        def worker():
+            barrier.wait()
+            for _ in range(200):
+                store.list("jobs/1/")
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        assert store.op_stats["lsjson"][0] == 1600
+        assert store.drain_op_stats().startswith("1600 ops ")
+        assert store.drain_op_stats() == "none"

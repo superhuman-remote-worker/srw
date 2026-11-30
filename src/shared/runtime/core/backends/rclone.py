@@ -36,6 +36,7 @@ import selectors
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence
 
@@ -139,6 +140,7 @@ class RcloneObjectStore(ObjectStore):
 
         # verb -> (count, seconds). Diagnostic only; see drain_op_stats.
         self.op_stats: Dict[str, tuple] = {}
+        self._op_stats_lock = threading.Lock()
         # Child-process environment: parent env is inherited at call time; here
         # we only assemble the remote-defining overlay so secrets are scoped to
         # the rclone children, never the agent's own environment.
@@ -218,23 +220,26 @@ class RcloneObjectStore(ObjectStore):
             # Every op here is a process spawn against an object store. Their
             # count is the whole performance story of the virtual tier, so
             # keep a running tally the session can log per phase.
+            # A store is shared by a session and its children, whose tools run
+            # on several threads at once, so the update holds a lock.
             verb = args[0] if args else "?"
-            count, total = self.op_stats.get(verb, (0, 0.0))
-            self.op_stats[verb] = (count + 1, total + (_t.perf_counter() - _t0))
+            elapsed = _t.perf_counter() - _t0
+            with self._op_stats_lock:
+                count, total = self.op_stats.get(verb, (0, 0.0))
+                self.op_stats[verb] = (count + 1, total + elapsed)
 
     def drain_op_stats(self) -> str:
         """Human-readable op tally since the last drain, then reset."""
-        if not self.op_stats:
+        with self._op_stats_lock:
+            stats, self.op_stats = self.op_stats, {}
+        if not stats:
             return "none"
         parts = [
             f"{verb}x{count}={total:.2f}s"
-            for verb, (count, total) in sorted(
-                self.op_stats.items(), key=lambda kv: -kv[1][1]
-            )
+            for verb, (count, total) in sorted(stats.items(), key=lambda kv: -kv[1][1])
         ]
-        n = sum(c for c, _ in self.op_stats.values())
-        secs = sum(t for _, t in self.op_stats.values())
-        self.op_stats = {}
+        n = sum(c for c, _ in stats.values())
+        secs = sum(t for _, t in stats.values())
         return f"{n} ops {secs:.2f}s [{' '.join(parts)}]"
 
     @staticmethod
@@ -317,11 +322,10 @@ class RcloneObjectStore(ObjectStore):
                     proc.wait()
             if proc.stdout is not None:
                 proc.stdout.close()
-            count, total = self.op_stats.get("lsjson", (0, 0.0))
-            self.op_stats["lsjson"] = (
-                count + 1,
-                total + (time.perf_counter() - started),
-            )
+            elapsed = time.perf_counter() - started
+            with self._op_stats_lock:
+                count, total = self.op_stats.get("lsjson", (0, 0.0))
+                self.op_stats["lsjson"] = (count + 1, total + elapsed)
 
     def _exact_file_size(
         self,
@@ -548,7 +552,9 @@ class RcloneObjectStore(ObjectStore):
         """The entries directly under ``prefix`` in one ``lsjson`` call:
         files with their version token, folders as ``is_dir`` entries. A
         prefix the remote does not have lists as empty."""
-        proc = self._run(["lsjson", self._remote_path(prefix)])
+        # ModTime feeds the version token; MimeType is never read, and on S3
+        # each one costs a HEAD per entry.
+        proc = self._run(["lsjson", "--no-mimetype", self._remote_path(prefix)])
         if proc.returncode != 0:
             if proc.returncode in (3, 4) or self._is_not_found(proc):
                 return []
@@ -578,6 +584,9 @@ class RcloneObjectStore(ObjectStore):
                 "--recursive",
                 "--files-only",
                 "--no-modtime",
+                # Nothing here reads MimeType, and on S3 each one costs a HEAD
+                # per listed object.
+                "--no-mimetype",
                 self._remote_path(prefix),
             ]
         )
