@@ -58,6 +58,12 @@ worker pool. Omit `image` so the definition follows installation upgrades; an
 explicit image must match that installation at admission. Generic runtimes require
 their own image and launch it directly. See [installed SRW Expert](installed-srw-expert.yaml)
 and the [configuration guide](../../config/README.md) for existing-definition migration.
+[expert-with-skills.yaml](expert-with-skills.yaml) gives an SRW Expert only the skills it
+lists: one already in SRW by name, a skill folder next to the manifest
+([skills/interview-notes](skills/interview-notes/SKILL.md)) that `srw apply` reads and
+sends inline, and one written out in the manifest that is put in front of the agent at
+the start of each work phase (at the start of a job without phases). Without a `skills` key an Expert gets the default list;
+`skills: []` gives it none ([configuration guide § Skills](../../config/README.md)).
 New execution snapshots record the selected concrete SRW image; reapplying a Job
 after a rollout preserves its existing execution.
 The [2026-09-10 k3d verification](verification/k3d-installed-harness-2026-09-10.json)
