@@ -385,6 +385,35 @@ class TestTheToolFollowsTheSkills:
         }
         assert imply_skill_tool(data)["tools"]["skills"] == []
 
+    def test_a_framework_gate_keeps_no_tool_for_an_expert_with_no_skills(self):
+        # The worker overlay binds cite-as-you-write before cite_web; its
+        # refusal carries the text, so `skills: []` binds no use_skill.
+        data = {
+            "skills": [],
+            "tools": {"skills": ["use_skill"], "citation": ["cite_web"]},
+            "instruction_files": [
+                {"skill": "cite-as-you-write", "trigger": "before_tool:cite_web"}
+            ],
+        }
+        assert imply_skill_tool(data)["tools"]["skills"] == []
+        # Without a declaration it still binds it, as before.
+        data.pop("skills")
+        data["tools"]["skills"] = []
+        assert imply_skill_tool(data)["tools"]["skills"] == ["use_skill"]
+
+    def test_the_switch_empties_the_list_even_when_a_gate_keeps_the_tool(self):
+        blob = resolve_config(
+            base_config_name="worker_base",
+            expert_row={
+                "name": "e",
+                "config": {"phases": False, "tools": {"skills": []}},
+            },
+            expert_type="worker",
+            skills=CATALOG,
+        )
+        blob = filter_bound_skills(blob)
+        assert menu_names(blob) == []
+
     def test_the_legacy_switch_still_turns_the_list_off(self):
         blob = session_blob(
             [{"$ref": "code-review"}], request={"tools": {"skills": []}}

@@ -365,6 +365,7 @@ def resolve_config(
         from shared.runtime.core.expert_skills import (
             declared_skills,
             resolve_declared_skills,
+            skill_tool_switched_off,
         )
 
         resolved_skills = resolve_declared_skills(
@@ -373,6 +374,17 @@ def resolve_config(
             refs=skill_refs,
             deployment_dir=deployment_dir,
         )
+        tools_now = data.get("tools") if isinstance(data.get("tools"), dict) else {}
+        if skill_tool_switched_off(tools_now.get("skills")):
+            # The run switched skills off (`tools.skills: []`): no list, even
+            # when a read gate keeps `use_skill` bound. Bound skills stay.
+            bound_names = {entry["skill"] for entry in resolved_skills.bindings}
+            resolved_skills.menu = []
+            resolved_skills.files = {
+                name: files
+                for name, files in resolved_skills.files.items()
+                if name in bound_names
+            }
         if resolved_skills.bindings:
             entries = data.get("instruction_files")
             data = {

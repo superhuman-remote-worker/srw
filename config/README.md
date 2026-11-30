@@ -810,12 +810,13 @@ declared earlier in the same list first). The bindings are added after the
 role overlay's own `instruction_files`, so they never replace the phase skills.
 
 `use_skill`, the only tool in the `skills` group, follows the skills: it is
-bound when the list offers a skill, or when a skill must be read before a tool
-the expert has (a `before_tool:` binding, here or in `instruction_files`).
-`phase_start:` bindings do not need it: their text arrives as a message. A
-run's `tools.skills: []` (the Skills switch on New Session, or a running
-session's Tools pane) still switches the list off. Workspace tiers without
-file tools drop the group, like `workspace`.
+bound when the list offers a skill, or when one of its entries must be read
+before a tool the expert has. `phase_start:` bindings do not need it: their
+text arrives as a message. Without a `skills:` setting it is bound as before,
+and a `before_tool:` skill binding in `instruction_files` brings it back even
+when skills are switched off. A run's `tools.skills: []` (the Skills switch on
+New Session, or a running session's Tools pane) switches the list off.
+Workspace tiers without file tools drop the group, like `workspace`.
 
 The skill files are copied to `skills/<name>/` in the workspace. A bound
 skill's `SKILL.md` arrives through its binding; its other files (references,

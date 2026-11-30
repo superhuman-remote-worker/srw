@@ -258,8 +258,11 @@ class Gate:
         return row if isinstance(row, dict) else {}
 
     def frozen(self, job_id: str) -> dict:
+        """The blob frozen at admission (the execution spec's resolved config)."""
         raw = self.psql(
-            f"SELECT resolved_config::text FROM jobs WHERE id = {sql_literal(job_id)}"
+            "SELECT (resolved->'spec'->'execution'->'expert'->'inline'->'runtime'"
+            "->'config'->'resolved')::text FROM srw_execution_specs WHERE work_id = "
+            f"{sql_literal(job_id)} ORDER BY generation DESC LIMIT 1"
         )
         return json.loads(raw) if raw else {}
 
@@ -487,13 +490,13 @@ class Gate:
                 row.get("status") in ("completed", "pending_review"),
                 row.get("status"),
             )
+            self.check(
+                f"{label} freezes no list", menu == [], [m.get("name") for m in menu]
+            )
             if key == "none":
-                self.check(
-                    f"{label} freezes no list",
-                    menu == [],
-                    [m.get("name") for m in menu],
-                )
-            self.check(f"{label} binds no use_skill", tools == [], tools)
+                # The legacy switch keeps use_skill for a framework read gate,
+                # as it always did; a declared `skills: []` does not.
+                self.check(f"{label} binds no use_skill", tools == [], tools)
 
         if "default" in ids:
             row = self.run_job(U["token"], ids["default"], U["project"])
@@ -532,7 +535,7 @@ class Gate:
         with tempfile.TemporaryDirectory() as scratch:
             binary = Path(scratch) / "srw"
             build = subprocess.run(
-                ["go", "build", "-o", str(binary), "./cmd/srw"],
+                ["go", "build", "-o", str(binary), "."],
                 cwd=REPO / "cli",
                 capture_output=True,
                 text=True,
@@ -634,6 +637,7 @@ class Gate:
     def cleanup(self) -> None:
         lit = sql_literal
         for job_id in self.jobs:
+            self.call(self.admin, "PUT", f"/api/jobs/{job_id}/cancel", {})
             self.call(self.admin, "DELETE", f"/api/jobs/{job_id}")
         for expert_id in self.experts:
             self.call(self.admin, "DELETE", f"/api/experts/{expert_id}")

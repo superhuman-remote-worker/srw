@@ -533,6 +533,13 @@ def offers_skill_list(declared: Any) -> bool:
     )
 
 
+def skill_tool_switched_off(tools_skills: Any) -> bool:
+    """A run's legacy off switch: an explicit ``tools.skills: []`` (session
+    creation's Skills switch, a running session's Tools pane, an expert saved
+    before the ``skills:`` key)."""
+    return isinstance(tools_skills, list) and not tools_skills
+
+
 def skill_tool_wanted(
     *,
     declared: Any,
@@ -542,15 +549,23 @@ def skill_tool_wanted(
 ) -> bool:
     """The one rule for ``use_skill``.
 
-    Bound when a skill must be read before a tool (D4 of
-    skills_tool_category.md, kept), or when the declaration offers a list and
-    the run has not switched skills off with ``tools.skills: []`` -- the
-    legacy switch that session creation and a live session's Tools pane
-    still write.
+    * No declaration (the default list): as before 2026-11-30 -- bound unless
+      the run switched skills off, and a ``before_tool`` skill binding in
+      ``instruction_files`` on a held tool brings it back even then (D4 of
+      skills_tool_category.md).
+    * A declaration: bound when the list offers a skill to choose (and the
+      run did not switch skills off) or one of ITS entries must be read
+      before a held tool. The role overlay's framework gates do not count:
+      their refusal already carries the skill's full text, so ``skills: []``
+      binds no ``use_skill``.
     """
-    if has_before_tool_skill_binding(instruction_files, declared, tool_names):
+    switched_off = skill_tool_switched_off(tools_skills)
+    if declared is ABSENT:
+        if has_before_tool_skill_binding(instruction_files, ABSENT, tool_names):
+            return True
+        return not switched_off
+    if has_before_tool_skill_binding(None, declared, tool_names):
         return True
-    switched_off = isinstance(tools_skills, list) and not tools_skills
     return offers_skill_list(declared) and not switched_off
 
 
