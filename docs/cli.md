@@ -145,6 +145,28 @@ itself and `--wait` exits with 0.
 files. Several files are checked and applied as one bundle, and an error
 names the file it is in.
 
+An expert's skill list may name a skill folder next to the manifest, the way
+Kustomize's `configMapGenerator` names files:
+
+```yaml
+# reviewer.yaml, next to skills/interview-notes/SKILL.md
+spec:
+  runtime:
+    adapter: srw/v1
+    config:
+      config:
+        skills:
+          - $ref: code-review
+          - file: skills/interview-notes
+```
+
+`srw` reads the folder and sends its files inline, so the server stores the
+skill and never reads a file. The folder must be inside the manifest's
+folder, hold a `SKILL.md` and only text files; hidden files and
+`__pycache__` are skipped. Only a manifest that names a skill folder is
+rewritten before it is sent; every other file goes as it is. A manifest read
+from standard input cannot name one.
+
 `apply` asks the server for a preview first and applies exactly what the
 preview saw. If someone changed a resource in between, nothing is applied
 and `srw` exits with code 5; run it again. To apply exactly what you
