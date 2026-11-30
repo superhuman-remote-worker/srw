@@ -77,6 +77,24 @@ The editor can change persona, instructions, prompts, tools, models, workspace,
 and other allowed configuration. Capability grants still restrict what the
 saved expert may enable, and credential-bearing configuration is rejected.
 
+The editor's **Skills** section says which skills the expert gets:
+
+- **Default skills** — every bundled skill plus the user's own and the global
+  ones from the **Skills** page. Experts made before this setting existed
+  behave this way.
+- **No skills** — none, and no `use_skill` tool.
+- **Only these skills** — a list. Each entry is a skill already in SRW, a
+  skill written out in the expert, or (on installed experts and manifests
+  applied with `srw apply`) a skill folder next to the expert. Each entry also
+  says when it loads: when the agent chooses, at the start of each planning or
+  work phase, or as a must-read before a named tool.
+
+The `use_skill` tool follows the skills; it is not switched in the Tools
+section of the expert editor. A skill the person running the expert cannot see
+(another user's private skill) refuses the job or session when it starts, with
+a message naming it; making that skill global, or copying the expert and
+replacing the skill, fixes it.
+
 If **New**, **Import**, or editing is unavailable, the deployment may have
 DB-backed experts or user expert authoring disabled. This static guide cannot
 inspect that state. Bundled experts remain usable, and project repositories can

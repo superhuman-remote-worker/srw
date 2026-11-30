@@ -24,6 +24,17 @@ configuration, not separate programs: every one is the same agent runtime with
 a different YAML configuration, and administrators can copy, change and add
 experts. [Expert configuration](../config/README.md) describes the format.
 
+An expert can also say which **skills** it gets. A skill is a folder with a
+`SKILL.md` that describes how to do something well (the open
+[Agent Skills](https://agentskills.io/specification) format), plus optional
+references and scripts. Without a `skills:` setting an expert gets the default
+list: every bundled skill plus your own and the global ones from the Skills
+page. `skills: []` means none, and a list means only those. A listed skill is
+either a skill already in SRW, written out in the expert, or a folder next to
+the expert's manifest, and it can be loaded when the agent chooses, at the
+start of a phase, or before a tool runs. The `use_skill` tool comes with the
+skills.
+
 ### Workspace
 
 A workspace is *where* the work happens. Choose one of four tiers:

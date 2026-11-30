@@ -770,23 +770,65 @@ This means the agent config controls non-database tools, while the orchestrator 
 
 ### Skills
 
-`use_skill` is the only tool in the `skills` group, which every expert inherits
-from `expert_base.yaml`. The skill list in the system prompt follows the tool:
+Which skills an expert gets is the top-level `skills:` key. It has three states:
 
-- With `use_skill` bound, the agent sees the skill list (bundled skills plus the
-  user's, global and project skills) and the skill files are copied to
-  `skills/<name>/` in the workspace. A model-family prompt template without an
-  `{available_skills}` placeholder gets the list appended after its body.
-- With `skills: []` (or `false`), the agent sees no list and gets no skill files.
-- An `instruction_files` entry with `skill:` and a `before_tool:` trigger makes
-  the agent read that skill before the tool runs, so it brings `use_skill` back
-  even when `skills: []`. `phase_start:` bindings do not: their text arrives as
-  a message. Every worker that keeps the worker overlay's `todo-guide` and
-  `verify-before-done` gates therefore has `use_skill`.
-- Workspace tiers without file tools drop the group, like `workspace`.
+| `skills:` | The agent gets |
+|---|---|
+| not set | The default list: the bundled skills plus the user's own and the global ones. |
+| `[]`, `null` or `None` | No skills. |
+| a list | Only the listed skills. |
 
-A `workspace` list that still names `use_skill` (written before the group
-existed) is converted when the config is loaded.
+Each entry names a skill one of three ways:
+
+```yaml
+skills:
+  - $ref: code-review                 # a skill in SRW by name: the user's own, then a global one, then the bundled one
+  - $ref: 3f1c2a9e-…                  # one stored skill by id
+  - inline:                           # the skill written out
+      files:
+        - path: SKILL.md
+          content: |
+            ---
+            name: interview-notes
+            description: Turns interview transcripts into notes. Use when …
+            ---
+            …
+  - file: skills/my-method            # a skill folder next to this expert
+```
+
+A `file:` folder is read from the expert's own folder (`config/experts/<name>/`)
+for an installed expert. In a manifest, `srw apply -f` reads it next to the
+manifest file and sends it inline; the server never reads a file.
+
+An entry without `trigger` is in the list the model chooses from with
+`use_skill`. An entry with one is pushed into context instead, with the same
+fields as an `instruction_files` binding: `trigger` (`phase_start:strategic`,
+`phase_start:tactical` or `before_tool:<tool>`), `enforce`, `phases`,
+`read_scope` and `max_read_age_turns`. To bind one skill to two tools, repeat
+it with its own trigger (`{$ref: <name>, trigger: …}`; a `$ref` finds a name
+declared earlier in the same list first). The bindings are added after the
+role overlay's own `instruction_files`, so they never replace the phase skills.
+
+`use_skill`, the only tool in the `skills` group, follows the skills: it is
+bound when the list offers a skill, or when a skill must be read before a tool
+the expert has (a `before_tool:` binding, here or in `instruction_files`).
+`phase_start:` bindings do not need it: their text arrives as a message. A
+run's `tools.skills: []` (the Skills switch on New Session, or a running
+session's Tools pane) still switches the list off. Workspace tiers without
+file tools drop the group, like `workspace`.
+
+The skill files are copied to `skills/<name>/` in the workspace. A bound
+skill's `SKILL.md` arrives through its binding; its other files (references,
+scripts) are copied with the rest. A model-family prompt template without an
+`{available_skills}` placeholder gets the list appended after its body.
+
+A subagent roster entry may carry its own `skills:`; without one, the child
+sees its parent's list.
+
+Each skill holds at most 100 files, and one config holds at most 1 MiB of
+inline skill text. The reserved `app-guide` cannot be listed. A `workspace`
+list that still names `use_skill` (written before the group existed) is
+converted when the config is loaded.
 
 ### Context Management
 
