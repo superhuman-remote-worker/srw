@@ -201,7 +201,9 @@ while the model is open to everyone, so switching back restores it.
 - **Pickers hide what a user may not use.** New Job, New Session, the session
   settings, Preferences and the expert editors list only the allowed models for
   the chosen project. A value set earlier that is no longer allowed shows as
-  "not available to you".
+  "not available to you". A "Default" label names the model the user's run
+  gets: for a user whose list leaves out the deployment default, the first
+  model their list allows.
 - **Defaults fall back.** A personal default, a helper model (auxiliary,
   vision, speech, read-aloud, search, fetch, image) or a deployment default
   that a user may not use is skipped for the next one they may use, and the
