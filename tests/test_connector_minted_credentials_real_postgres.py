@@ -447,7 +447,13 @@ async def test_a_dispatch_never_waits_on_a_provider(db, kube, monkeypatch):
         with pytest.raises(BindTimePending, match="being minted|took too long"):
             await _deliver_only(db, copy.deepcopy(entries), owner)
         assert time.monotonic() - started < 1
-    # One mint in flight for the job and connector, one record.
+    # One mint in flight for the job and connector, one record. The mint's
+    # background task writes that record on its own schedule, so wait for it
+    # (develop run 46524505680 on a busy runner: assert 0 == 1).
+    for _ in range(100):
+        if await _rows(db):
+            break
+        await asyncio.sleep(0.02)
     assert len(minted._inflight) == 1 and len(await _rows(db)) == 1
     release.set()
     await minted.settle_background_mints()
