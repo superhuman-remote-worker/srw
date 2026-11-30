@@ -1,9 +1,11 @@
 import {describe, expect, it} from 'vitest';
 import {
   assembleExpertConfig,
+  legacySkillsOff,
   liftLegacyTiers,
   MANAGED_CONFIG_KEYS,
   REPLACED_CONFIG_KEYS,
+  settleSkillsKeys,
   splitExpertConfig,
 } from './expert-config';
 
@@ -30,6 +32,65 @@ describe('MANAGED_CONFIG_KEYS', () => {
   it('owns the subagents roster so it never leaks into the raw-JSON flap', () => {
     expect(MANAGED_CONFIG_KEYS.has('subagents')).toBe(true);
     expect(REPLACED_CONFIG_KEYS).toContain('subagents');
+  });
+
+  it('owns the skills list: kept out of the raw-JSON flap, replaced wholesale', () => {
+    expect(MANAGED_CONFIG_KEYS.has('skills')).toBe(true);
+    expect(REPLACED_CONFIG_KEYS).toContain('skills');
+    const stored = {skills: [{$ref: 'a'}, {$ref: 'b'}], instruction_files: []};
+    const {managed, rawRemainderText} = splitExpertConfig(stored);
+    expect(managed).toEqual({skills: [{$ref: 'a'}, {$ref: 'b'}]});
+    expect(JSON.parse(rawRemainderText)).toEqual({instruction_files: []});
+    // An empty list (no skills) is a real value and replaces the stored one.
+    expect(assembleExpertConfig(stored, {skills: []}, {})['skills']).toEqual([]);
+    expect(assembleExpertConfig(stored, {skills: [{$ref: 'b'}]}, {})['skills']).toEqual([{$ref: 'b'}]);
+    // Not emitted: the stored list rides along in the managed base.
+    expect(assembleExpertConfig(stored, {}, {})['skills']).toEqual([{$ref: 'a'}, {$ref: 'b'}]);
+  });
+});
+
+describe('legacySkillsOff', () => {
+  it('is tools.skills: [] with no skills key of its own', () => {
+    expect(legacySkillsOff({tools: {skills: []}})).toBe(true);
+    expect(legacySkillsOff({tools: {skills: [], shell: []}})).toBe(true);
+  });
+
+  it('is not a non-empty list, an absent switch, or a fragment that says skills itself', () => {
+    expect(legacySkillsOff({tools: {skills: ['use_skill']}})).toBe(false);
+    expect(legacySkillsOff({tools: {shell: []}})).toBe(false);
+    expect(legacySkillsOff({})).toBe(false);
+    expect(legacySkillsOff({tools: {skills: []}, skills: [{$ref: 'a'}]})).toBe(false);
+  });
+});
+
+describe('settleSkillsKeys', () => {
+  it('Default skills is the absent key: a stored list is removed, never sent as null', () => {
+    const out = settleSkillsKeys({skills: [{$ref: 'a'}], autonomy: 'full'}, false, {});
+    expect(out).toEqual({autonomy: 'full'});
+    expect('skills' in out).toBe(false);
+  });
+
+  it('keeps a present list as it is, empty included', () => {
+    expect(settleSkillsKeys({skills: []}, true, {})).toEqual({skills: []});
+    expect(settleSkillsKeys({skills: [{$ref: 'a'}]}, true, {})).toEqual({skills: [{$ref: 'a'}]});
+  });
+
+  it('lets a skills key typed into the JSON field win, as the field does for every key', () => {
+    expect(settleSkillsKeys({skills: [{$ref: 'x'}]}, false, {skills: [{$ref: 'x'}]})).toEqual({
+      skills: [{$ref: 'x'}],
+    });
+  });
+
+  it('drops the derived tools.skills, and a tools block it leaves empty', () => {
+    expect(settleSkillsKeys({tools: {skills: [], shell: []}}, true, {})).toEqual({tools: {shell: []}});
+    expect(settleSkillsKeys({tools: {skills: ['use_skill']}}, false, {})).toEqual({});
+  });
+
+  it('never mutates its input', () => {
+    const config = {skills: [{$ref: 'a'}], tools: {skills: [], shell: []}};
+    const before = structuredClone(config);
+    settleSkillsKeys(config, false, {});
+    expect(config).toEqual(before);
   });
 });
 

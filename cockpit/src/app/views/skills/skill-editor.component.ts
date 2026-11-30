@@ -5,10 +5,10 @@ import {ApiService} from '../../core/services/api.service';
 import type {SkillCreateRequest, SkillUpdateRequest} from '../../core/models/api.model';
 import {AppButtonComponent} from '../../ui/button';
 import {AppInputComponent} from '../../ui/input';
-import {AppTextareaComponent} from '../../ui/textarea';
 import {AppFormFieldComponent} from '../../ui/form-field';
 import {AppIconComponent} from '../../ui/icon';
 import {EditorHeaderComponent} from '../../shell/editor-header/editor-header.component';
+import {SkillFilesEditorComponent} from './skill-files-editor.component';
 import {
   filesToRecord,
   hasSkillMd,
@@ -24,10 +24,10 @@ import {
     TranslocoPipe,
     AppButtonComponent,
     AppInputComponent,
-    AppTextareaComponent,
     AppFormFieldComponent,
     AppIconComponent,
     EditorHeaderComponent,
+    SkillFilesEditorComponent,
   ],
   template: `
     <!-- The same top edge as the expert and workspace editors: back to the
@@ -70,35 +70,7 @@ import {
 
       <section class="files">
         <p class="hint">{{ 'skills.filesHint' | transloco }}</p>
-        <div class="file-tabs">
-          @for (f of files(); track f.path; let i = $index) {
-            <button
-              type="button"
-              class="file-tab"
-              [class.active]="i === selected()"
-              (click)="selected.set(i)"
-            >
-              {{ f.path }}
-            </button>
-          }
-          <app-button variant="secondary" (clicked)="addFile()">
-            + {{ 'skills.addFile' | transloco }}
-          </app-button>
-        </div>
-        <app-textarea
-          class="mono"
-          [value]="currentContent()"
-          [rows]="22"
-          (valueChange)="setContent($event)"
-        />
-        @if (canRemoveCurrent()) {
-          <div class="file-remove">
-            <app-button variant="danger" (clicked)="removeCurrent()">
-              <app-icon size="sm">delete</app-icon>
-              {{ 'skills.removeFile' | transloco }}
-            </app-button>
-          </div>
-        }
+        <app-skill-files-editor [files]="files()" (filesChange)="files.set($event)" />
       </section>
     </div>
   `,
@@ -134,9 +106,6 @@ import {
         border: 1px solid var(--border-hairline);
         border-radius: var(--radius-surface);
       }
-      .mono {
-        font-family: var(--font-mono, monospace);
-      }
       @media (max-width: 640px) {
         .editor {
           padding: 0.75rem 1rem 3rem;
@@ -149,30 +118,6 @@ import {
       .hint {
         color: var(--text-muted);
         margin: 0 0 0.5rem;
-      }
-      .file-tabs {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 0.25rem;
-        align-items: center;
-        margin-bottom: 0.5rem;
-      }
-      .file-tab {
-        padding: 0.25rem 0.6rem;
-        border: 1px solid var(--border-color);
-        border-radius: var(--radius-control);
-        background: var(--surface-2, transparent);
-        color: var(--text-primary);
-        cursor: pointer;
-        font-family: var(--font-mono, monospace);
-        font-size: 0.85rem;
-      }
-      .file-tab.active {
-        border-color: var(--accent-color);
-        background: color-mix(in srgb, var(--accent-color) 12%, transparent);
-      }
-      .file-remove {
-        margin-top: 0.5rem;
       }
       .banner {
         padding: 0.5rem 0.75rem;
@@ -196,7 +141,6 @@ export class SkillEditorComponent implements OnInit {
   saving = signal(false);
   errorMessage = signal('');
   files = signal<SkillFile[]>([{path: 'SKILL.md', content: NEW_SKILL_TEMPLATE}]);
-  selected = signal(0);
 
   form = {display_name: '', icon: 'extension', color: '#6B7280', tags: ''};
 
@@ -207,9 +151,6 @@ export class SkillEditorComponent implements OnInit {
     if (!this.isEdit()) return this.transloco.translate('skills.newTitle');
     return this.form.display_name.trim() || this.transloco.translate('skills.editTitle');
   }
-
-  currentContent = computed(() => this.files()[this.selected()]?.content ?? '');
-  canRemoveCurrent = computed(() => this.files()[this.selected()]?.path !== 'SKILL.md');
 
   ngOnInit(): void {
     const id = this.route.snapshot.paramMap.get('id');
@@ -223,27 +164,7 @@ export class SkillEditorComponent implements OnInit {
       this.form.tags = (d.tags ?? []).join(', ');
       const arr = recordToFiles(d.files ?? {});
       this.files.set(arr.length ? arr : [{path: 'SKILL.md', content: NEW_SKILL_TEMPLATE}]);
-      this.selected.set(0);
     });
-  }
-
-  setContent(v: string): void {
-    const i = this.selected();
-    this.files.update((fs) => fs.map((f, idx) => (idx === i ? {...f, content: v} : f)));
-  }
-
-  addFile(): void {
-    const path = prompt(this.transloco.translate('skills.newFilePath'), 'references/guide.md');
-    if (!path || this.files().some((f) => f.path === path)) return;
-    this.files.update((fs) => [...fs, {path, content: ''}]);
-    this.selected.set(this.files().length - 1);
-  }
-
-  removeCurrent(): void {
-    const i = this.selected();
-    if (this.files()[i]?.path === 'SKILL.md') return;
-    this.files.update((fs) => fs.filter((_, idx) => idx !== i));
-    this.selected.set(0);
   }
 
   save(): void {

@@ -1,5 +1,17 @@
-import {Component, computed, effect, inject, OnInit, signal, viewChild} from '@angular/core';
-import {ActivatedRoute, Router, RouterLink} from '@angular/router';
+import {
+  afterNextRender,
+  Component,
+  computed,
+  DestroyRef,
+  effect,
+  ElementRef,
+  inject,
+  Injector,
+  OnInit,
+  signal,
+  viewChild,
+} from '@angular/core';
+import {ActivatedRoute, Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {ApiService} from '../../core/services/api.service';
 import type {SessionToolGroupsResponse} from '../../core/services/api.service';
@@ -29,8 +41,16 @@ import {ExecutionGroupComponent} from '../agent-settings/execution-group.compone
 import {ToolsGroupComponent} from '../agent-settings/tools-group.component';
 import {AdvancedAccordionComponent} from '../agent-settings/advanced-accordion.component';
 import {deepMergeConfig} from '../agent-settings/config-merge';
-import {assembleExpertConfig, liftLegacyTiers, splitExpertConfig} from './expert-config';
+import {
+  assembleExpertConfig,
+  legacySkillsOff,
+  liftLegacyTiers,
+  settleSkillsKeys,
+  SKILLS_KEY,
+  splitExpertConfig,
+} from './expert-config';
 import {SubagentsEditorComponent} from './subagents-editor.component';
+import {ExpertSkillsEditorComponent} from './expert-skills-editor.component';
 import {hasModelSelectionList, isModelAllowed} from '../agent-settings/capability-gates';
 import {normalizePermissionMode} from '../../core/models/permission-mode';
 import {defaultModelOptionLabel} from '../agent-settings/agent-settings.types';
@@ -48,6 +68,10 @@ export function slugify(s: string): string {
   if (!base) return 'expert';
   return /^[a-z]/.test(base) ? base : `e-${base}`;
 }
+
+/** How long the Skills section waits for edits to settle before it asks the
+ *  server what the Tools section will bind. */
+export const DRAFT_TOOL_PREVIEW_DEBOUNCE_MS = 400;
 
 export interface ParsedConfig {
   config?: Record<string, unknown>;
@@ -307,7 +331,6 @@ interface EditorForm {
   selector: 'app-expert-editor',
   standalone: true,
   imports: [
-    RouterLink,
     TranslocoPipe,
     AppBadgeComponent,
     AppButtonComponent,
@@ -324,6 +347,7 @@ interface EditorForm {
     ToolsGroupComponent,
     AdvancedAccordionComponent,
     SubagentsEditorComponent,
+    ExpertSkillsEditorComponent,
   ],
   template: `
     <app-editor-header
@@ -513,12 +537,15 @@ interface EditorForm {
             </app-form-field>
             <!-- Expert instructions are being phased out in favour of skills
                  (vault: issues/expert_instructions_phase_out.md). A session
-                 never reads them at all, so that expert is told so. -->
+                 never reads them at all, so that expert is told so. The link
+                 opens this expert's own Skills section. -->
             <p class="deprecation">
               <app-badge tone="warning" size="xs">{{ 'experts.editor.deprecated' | transloco }}</app-badge>
               <span>
                 {{ (mode() === 'session' ? 'experts.editor.instructionsDeprecatedSession' : 'experts.editor.instructionsDeprecated') | transloco }}
-                <a routerLink="/skills">{{ 'experts.editor.instructionsDeprecatedLink' | transloco }}</a>
+                <button type="button" class="link-button" (click)="goToSkills()">
+                  {{ 'experts.editor.instructionsDeprecatedLink' | transloco }}
+                </button>
               </span>
             </p>
           </div>
@@ -628,6 +655,7 @@ interface EditorForm {
             [gatedCapabilities]="gatedCapabilities()"
             [resolved]="toolPreview()"
             [readsResolvedToolset]="true"
+            [derivedCategories]="derivedToolCategories"
           />
         </div>
       </app-expander>
@@ -645,6 +673,26 @@ interface EditorForm {
             [models]="models()"
             [modelAllowed]="modelAllowed"
             [disabled]="readOnly()"
+          />
+        </div>
+      </app-expander>
+
+      <!-- The expert's skills (config.skills): the default list, none, or
+           only the listed ones. The Tools section's Skills row follows it. -->
+      <app-expander
+        #skillsSection
+        icon="auto_stories"
+        data-testid="expert-skills-section"
+        [heading]="'experts.editor.sections.skills.title' | transloco"
+        [summary]="skillsSummary()"
+        [(expanded)]="skillsOpen"
+      >
+        <div class="section">
+          <p class="hint">{{ 'experts.editor.sections.skills.hint' | transloco }}</p>
+          <app-expert-skills-editor
+            [mode]="mode()"
+            [disabled]="readOnly()"
+            (settingsChange)="scheduleDraftToolPreview()"
           />
         </div>
       </app-expander>
@@ -876,13 +924,22 @@ interface EditorForm {
       .deprecation app-badge {
         flex-shrink: 0;
       }
-      .deprecation a {
+      .deprecation .link-button {
+        padding: 0;
+        border: 0;
+        background: none;
         color: var(--accent-color);
-        text-decoration: none;
+        font: inherit;
         white-space: nowrap;
+        cursor: pointer;
       }
-      .deprecation a:hover {
+      .deprecation .link-button:hover {
         text-decoration: underline;
+      }
+      .deprecation .link-button:focus-visible {
+        outline: 2px solid var(--accent-color);
+        outline-offset: 2px;
+        border-radius: var(--radius-control);
       }
       .hint {
         margin: 0;
@@ -990,11 +1047,20 @@ export class ExpertEditorComponent implements OnInit {
   private route = inject(ActivatedRoute);
   private transloco = inject(TranslocoService);
   private modelService = inject(ModelService);
+  private injector = inject(Injector);
 
   private execGroup = viewChild(ExecutionGroupComponent);
   private toolsGroup = viewChild(ToolsGroupComponent);
   private advancedGroup = viewChild(AdvancedAccordionComponent);
   private subagentsEditor = viewChild(SubagentsEditorComponent);
+  private skillsEditor = viewChild(ExpertSkillsEditorComponent);
+  private skillsSection = viewChild('skillsSection', {read: ElementRef});
+
+  /** The Tools section's Skills row is not a switch here: the server binds
+   *  `use_skill` from the Skills section (vault features/expert_skills.md D4). */
+  readonly derivedToolCategories: Readonly<Record<string, string>> = {
+    skills: 'experts.editor.sections.skills.toolDerived',
+  };
 
   /** The backend picked in the Execution card, fed to the Advanced accordion so
    *  it greys the tools a lite tier cannot run. The selector is a level-1
@@ -1042,6 +1108,11 @@ export class ExpertEditorComponent implements OnInit {
    */
   toolPreview = signal<SessionToolGroupsResponse | null>(null);
   private toolPreviewSerial = 0;
+  /** The pending draft re-read of the preview (see scheduleDraftToolPreview). */
+  private draftPreviewTimer: ReturnType<typeof setTimeout> | null = null;
+  /** What the last preview read knew of the Skills section; null = the saved
+   *  fragment's answer is on screen. */
+  private previewedSkillsShape: string | null = null;
   /**
    * True once a resolved answer has anchored the tool switches.
    *
@@ -1138,6 +1209,7 @@ export class ExpertEditorComponent implements OnInit {
   readonly modelOpen = signal(false);
   readonly toolsOpen = signal(false);
   readonly subagentsOpen = signal(false);
+  readonly skillsOpen = signal(false);
   readonly defaultsOpen = signal(false);
   readonly advancedOpen = signal(false);
 
@@ -1198,6 +1270,21 @@ export class ExpertEditorComponent implements OnInit {
     return names.length > 4 ? this.summary('subagentsMore', {names: shown, n: names.length - 4}) : shown;
   }
 
+  skillsSummary(): string {
+    const editor = this.skillsEditor();
+    if (!editor) return '';
+    const choice = editor.choice();
+    if (choice === 'default') return this.summary('skillsDefault');
+    const n = editor.entries().length;
+    if (choice === 'none' || n === 0) return this.summary('skillsNone');
+    const names = editor.names();
+    if (names.length === 0) return this.summary('skillsListCount', {n});
+    const shown = names.slice(0, 4).join(', ');
+    return names.length > 4
+      ? this.summary('skillsListMore', {names: shown, n: names.length - 4})
+      : this.summary('skillsList', {names: shown});
+  }
+
   defaultsSummary(): string {
     const exec = this.execGroup();
     if (!exec) return '';
@@ -1251,11 +1338,19 @@ export class ExpertEditorComponent implements OnInit {
     effect(() => {
       const frag = this.rawFragment();
       const ready =
-        this.execGroup() && this.toolsGroup() && this.advancedGroup() && this.subagentsEditor();
+        this.execGroup() &&
+        this.toolsGroup() &&
+        this.advancedGroup() &&
+        this.subagentsEditor() &&
+        this.skillsEditor();
       if (!this.prefillDone && ready && Object.keys(frag).length) {
         this.prefillDone = true;
         this.applyPrefill(frag);
       }
+    });
+
+    inject(DestroyRef).onDestroy(() => {
+      if (this.draftPreviewTimer !== null) clearTimeout(this.draftPreviewTimer);
     });
   }
 
@@ -1333,6 +1428,12 @@ export class ExpertEditorComponent implements OnInit {
     this.form.subagentModel =
       typeof rosterModel === 'string' && rosterModel !== SUBAGENT_INHERIT_MODEL ? rosterModel : '';
     this.subagentsEditor()?.prefill(subagents ?? null);
+    // Absent key = the default list; a legacy `tools.skills: []` reads as
+    // "No skills" and is saved back as `skills: []`.
+    this.skillsEditor()?.prefill(
+      Object.prototype.hasOwnProperty.call(frag, SKILLS_KEY) ? frag[SKILLS_KEY] : undefined,
+      legacySkillsOff(frag),
+    );
 
     // Skipped once the server has answered: see `resolvedAnchorApplied`. The
     // fragment still drives every other control here — only the tool switches
@@ -1408,15 +1509,22 @@ export class ExpertEditorComponent implements OnInit {
    * their head is the base, the grant reasons and the counts, and those are what
    * this fetches. `origin: "prediction"` labels it either way — no agent exists.
    *
+   * The one exception is the Skills section: the Skills row follows it on the
+   * server and cannot be ticked, so an edit there re-reads the preview with
+   * the DRAFT fragment (`scheduleDraftToolPreview`). A failed draft read keeps
+   * the answer on screen rather than dropping to the static list.
+   *
    * Serial-guarded so a slow answer for a type the user has switched away from
    * cannot paint over the current one.
    */
-  private loadToolPreview(): void {
+  private loadToolPreview(fragment: Record<string, unknown> = this.rawFragment(), keepOnFailure = false): void {
+    if (!keepOnFailure) this.previewedSkillsShape = null;
     const serial = ++this.toolPreviewSerial;
     this.api
-      .previewToolGroups(expertToolPreviewRequest(this.expertType(), this.rawFragment()))
+      .previewToolGroups(expertToolPreviewRequest(this.expertType(), fragment))
       .subscribe((preview) => {
         if (serial !== this.toolPreviewSerial) return;
+        if (!preview && keepOnFailure) return;
         this.toolPreview.set(preview);
         const categories = preview?.categories;
         const group = this.toolsGroup();
@@ -1425,6 +1533,46 @@ export class ExpertEditorComponent implements OnInit {
           this.resolvedAnchorApplied = true;
         }
       });
+  }
+
+  /**
+   * Re-read the tool preview with the draft config once Skills edits settle,
+   * so the Tools section shows `use_skill` on or off before saving. Skipped
+   * while the Skills section has errors (the server would refuse the draft),
+   * and when only a skill's text changed: `use_skill` follows the choice, the
+   * entries and their triggers, nothing else.
+   */
+  scheduleDraftToolPreview(): void {
+    if (this.readOnly()) return;
+    if (this.draftPreviewTimer !== null) clearTimeout(this.draftPreviewTimer);
+    this.draftPreviewTimer = setTimeout(() => {
+      this.draftPreviewTimer = null;
+      const skills = this.skillsEditor();
+      if (!skills || skills.hasErrors()) return;
+      const value = skills.getValue();
+      const shape = value.present ? JSON.stringify(value.value.map((e) => e.trigger ?? '')) : 'default';
+      if (shape === this.previewedSkillsShape) return;
+      const rawFlap = parseConfigText(this.form.configText).config ?? {};
+      this.loadToolPreview(this.assembleConfig(rawFlap), true);
+      this.previewedSkillsShape = shape;
+    }, DRAFT_TOOL_PREVIEW_DEBOUNCE_MS);
+  }
+
+  /** The deprecation notice's link: open the Skills section and bring it
+   *  into view, focus on its heading. */
+  goToSkills(): void {
+    this.skillsOpen.set(true);
+    afterNextRender(
+      () => {
+        const el = this.skillsSection()?.nativeElement as HTMLElement | undefined;
+        if (!el) return;
+        const reduce =
+          typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+        el.scrollIntoView?.({behavior: reduce ? 'auto' : 'smooth', block: 'start'});
+        el.querySelector<HTMLElement>('.expander-trigger')?.focus({preventScroll: true});
+      },
+      {injector: this.injector},
+    );
   }
 
   private loadFrameworkDefaults(expertType: 'worker' | 'session'): void {
@@ -1452,28 +1600,16 @@ export class ExpertEditorComponent implements OnInit {
       this.errorMessage.set(`Config: ${parsed.error}`);
       return;
     }
-    const roster = this.subagentsEditor();
-    if (roster?.hasErrors()) {
+    if (this.subagentsEditor()?.hasErrors()) {
       this.errorMessage.set(this.transloco.translate('experts.subagents.invalid'));
       return;
     }
-    // Merge the structured controls' fragments + the model selects. The
-    // subagents block is emitted whole (replaced, not merged — see
-    // REPLACED_CONFIG_KEYS) so a removed roster entry stays removed.
-    const groupOverrides = [
-      this.execGroup()?.getOverrides() ?? {},
-      this.toolsGroup()?.getOverrides() ?? {},
-      this.advancedGroup()?.getOverrides() ?? {},
-      buildModelFragment(this.form.model),
-      // Job-only: a session expert's stored phases rides along in the
-      // managed base untouched.
-      this.mode() === 'job' ? phasesFragment(this.phases(), this.rawFragment()) : {},
-      {subagents: buildSubagentsFragment(roster?.getValue() ?? null, this.form.subagentModel)},
-    ].reduce((acc, frag) => deepMergeConfig(acc, frag), {} as Record<string, unknown>);
-
-    const config = stripEmptySubagents(
-      assembleExpertConfig(this.rawFragment(), groupOverrides, parsed.config ?? {}),
-    );
+    if (this.skillsEditor()?.hasErrors()) {
+      this.errorMessage.set(this.transloco.translate('experts.editor.sections.skills.invalid'));
+      this.skillsOpen.set(true);
+      return;
+    }
+    const config = this.assembleConfig(parsed.config ?? {});
 
     const payload: ExpertCreateRequest = {
       name: this.form.name,
@@ -1501,6 +1637,35 @@ export class ExpertEditorComponent implements OnInit {
         );
       },
     });
+  }
+
+  /**
+   * The config to persist (and the draft the Skills section previews).
+   *
+   * The structured controls' fragments + the model selects, merged over the
+   * stored managed keys, then the JSON field. The subagents block and the
+   * skills list are emitted whole (replaced, not merged — see
+   * REPLACED_CONFIG_KEYS) so a removed entry stays removed. "Default skills"
+   * is the absent key, and `tools.skills` is derived on the server, so
+   * `settleSkillsKeys` removes both; without the Skills section mounted the
+   * stored keys ride along untouched.
+   */
+  private assembleConfig(rawFlap: Record<string, unknown>): Record<string, unknown> {
+    const skills = this.skillsEditor()?.getValue();
+    const groupOverrides = [
+      this.execGroup()?.getOverrides() ?? {},
+      this.toolsGroup()?.getOverrides() ?? {},
+      this.advancedGroup()?.getOverrides() ?? {},
+      buildModelFragment(this.form.model),
+      // Job-only: a session expert's stored phases rides along in the
+      // managed base untouched.
+      this.mode() === 'job' ? phasesFragment(this.phases(), this.rawFragment()) : {},
+      {subagents: buildSubagentsFragment(this.subagentsEditor()?.getValue() ?? null, this.form.subagentModel)},
+      skills?.present ? {[SKILLS_KEY]: skills.value} : {},
+    ].reduce((acc, frag) => deepMergeConfig(acc, frag), {} as Record<string, unknown>);
+
+    const config = stripEmptySubagents(assembleExpertConfig(this.rawFragment(), groupOverrides, rawFlap));
+    return skills ? settleSkillsKeys(config, skills.present, rawFlap) : config;
   }
 
   /** The read-only view's way to edit: copy the expert, open the copy here. */

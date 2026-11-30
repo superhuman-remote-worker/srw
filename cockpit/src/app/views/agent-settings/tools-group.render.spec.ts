@@ -56,6 +56,7 @@ function mount(options: {
   enumerateOnly?: Record<string, string[]> | null;
   config?: Record<string, unknown> | (() => Record<string, unknown>);
   delegationCapScope?: 'worker' | 'session';
+  derivedCategories?: Record<string, string> | null;
 } = {}) {
   TestBed.configureTestingModule({
     imports: [
@@ -88,6 +89,11 @@ function mount(options: {
   if (options.delegationCapScope) {
     Object.defineProperty(instance, 'delegationCapScope', {
       value: () => options.delegationCapScope,
+    });
+  }
+  if (options.derivedCategories !== undefined) {
+    Object.defineProperty(instance, 'derivedCategories', {
+      value: () => options.derivedCategories,
     });
   }
   fixture.detectChanges();
@@ -857,5 +863,100 @@ describe('ToolsGroupComponent session delegation cap', () => {
     expect(capInput(fixture).value).toBe('4');
     type(fixture, '2');
     expect(fixture.componentInstance.getOverrides()).toEqual({delegation: {max_concurrent: 2}});
+  });
+});
+
+describe('ToolsGroupComponent derived categories (the expert editor\'s Skills row)', () => {
+  const DERIVED = {skills: 'experts.editor.sections.skills.toolDerived'};
+
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  function box(fixture: {nativeElement: unknown}): HTMLInputElement {
+    return rowFor(fixture, 'Skills').querySelector('input[type="checkbox"]') as HTMLInputElement;
+  }
+
+  it('an ON derived row is checked, cannot be switched, and says what it follows', () => {
+    const fixture = mount({
+      mode: 'job',
+      derivedCategories: DERIVED,
+      resolved: response({categories: {skills: cat({tools: ['use_skill']}), canvas: cat()}}),
+    });
+    const row = rowFor(fixture, 'Skills');
+    expect(box(fixture).checked).toBe(true);
+    expect(box(fixture).disabled).toBe(true);
+    expect(row.querySelector('.tool-toggle-note')?.textContent?.trim()).toBe('Follows the Skills section');
+    expect(row.querySelector('.tool-lock')).toBeNull(); // not a grant lock
+    expect(row.getAttribute('title')).toBe('Follows the Skills section');
+  });
+
+  it('an OFF derived row is an unticked, inert box — not a block glyph, not a warning', () => {
+    const fixture = mount({
+      mode: 'job',
+      derivedCategories: DERIVED,
+      resolved: response({categories: {skills: cat({state: 'off'})}}),
+    });
+    const row = rowFor(fixture, 'Skills');
+    expect(row.querySelector('.tool-state-blocked')).toBeNull();
+    expect(box(fixture).checked).toBe(false);
+    expect(box(fixture).disabled).toBe(true);
+    expect(row.querySelector('.tool-toggle-reason')).toBeNull();
+    expect(row.querySelector('.tool-toggle-note')?.textContent?.trim()).toBe('Follows the Skills section');
+  });
+
+  it('shows the SERVER\'s state even after the switches were anchored otherwise', () => {
+    const fixture = mount({
+      mode: 'job',
+      derivedCategories: DERIVED,
+      resolved: response({categories: {skills: cat({state: 'on'}), canvas: cat()}}),
+    });
+    const group = fixture.componentInstance;
+    // A config prefill that read the legacy `tools.skills: []` as off.
+    group.prefillFromConfig({tools: {skills: []}});
+    fixture.detectChanges();
+    expect(box(fixture).checked).toBe(true);
+  });
+
+  it('is never written, and select-all leaves it alone', () => {
+    const fixture = mount({
+      mode: 'job',
+      derivedCategories: DERIVED,
+      resolved: response({categories: {skills: cat({state: 'off'}), canvas: cat({state: 'off'})}}),
+    });
+    const group = fixture.componentInstance;
+    group.prefillFromResolved({skills: cat({state: 'off'}), canvas: cat({state: 'off'})});
+    group.toggleAll();
+    expect(group.getOverrides()).toEqual({tools: {canvas: true}});
+    expect(group.hasToolEdits()).toBe(true);
+    group.toggleCategory('skills'); // not reachable from the UI; still never written
+    expect(group.getOverrides()['tools']).not.toHaveProperty('skills');
+  });
+
+  it('a lock the server reports itself keeps the server\'s reason', () => {
+    const fixture = mount({
+      mode: 'job',
+      derivedCategories: DERIVED,
+      resolved: response({
+        categories: {
+          skills: cat({state: 'unavailable', settable: false, reason: 'this workspace tier has no file tools'}),
+        },
+      }),
+    });
+    const row = rowFor(fixture, 'Skills');
+    expect(row.querySelector('.tool-state-blocked')).not.toBeNull();
+    expect(row.querySelector('.tool-toggle-reason')?.textContent?.trim()).toBe('this workspace tier has no file tools');
+  });
+
+  it('other hosts (no derived map) keep the Skills switch as it was', () => {
+    const fixture = mount({mode: 'job', resolved: response({categories: {skills: cat({state: 'off'})}})});
+    expect(box(fixture).disabled).toBe(false);
+    expect(rowFor(fixture, 'Skills').querySelector('.tool-toggle-note')).toBeNull();
+  });
+
+  it('without a server answer the static row is inert too (session list; the job list has none)', () => {
+    const fixture = mount({mode: 'session', resolved: null, derivedCategories: DERIVED});
+    expect(box(fixture).disabled).toBe(true);
+    expect(fixture.componentInstance.getOverrides()).toEqual({});
   });
 });
