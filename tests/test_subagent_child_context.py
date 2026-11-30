@@ -3,9 +3,11 @@ LLM inheritance, write policy, the single-writer guard, officer never on."""
 
 from __future__ import annotations
 
+import copy
 import logging
 import subprocess
 from collections import deque
+from pathlib import Path
 
 import pytest
 from langchain_core.tools import tool
@@ -122,6 +124,83 @@ def _parent(tmp_path, *, git=False, names=None):
 
 def _host(**kw):
     return SimpleParentHost(job_id="parent-job", agent_type="developer", **kw)
+
+
+class _RecordingShellBackend(FilesystemTestBackend):
+    """A shell-capable filesystem backend that records what reaches it."""
+
+    supports_shell = True
+
+    def __init__(self, root):
+        super().__init__(root)
+        self.ran: list[str] = []
+
+    def shell_run(self, command, timeout=None, tab_name="default", working_dir=None):
+        self.ran.append(command)
+        return f"ran {command}"
+
+    def shell_ensure_tab(self, name):
+        pass
+
+    def shell_list_tabs(self):
+        return []
+
+    def shell_close_tab(self, name):
+        return "closed"
+
+
+_DENIAL = (
+    "Command blocked: sudo was denied for this job by alice. Do not re-attempt sudo."
+)
+
+
+def _shell_parent(tmp_path, *, parent_sudo, parent_message=None, git=False):
+    """A parent whose LIVE ShellManager says ``parent_sudo`` while its config
+    still says ``freeze``: a session after an in-process VM upgrade, and the
+    shape a job's manager has after dispatch resolved its policy."""
+    from agent.managers.git_manager import GitManager
+    from agent.tools.shell.shell_manager import ShellManager
+
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "README.md").write_text("# parent\n")
+    if git:
+        _git(["init", "-q"], root)
+        _git(["config", "user.email", "t@t.com"], root)
+        _git(["config", "user.name", "T"], root)
+        _git(["add", "."], root)
+        _git(["commit", "-q", "-m", "init"], root)
+    backend = _RecordingShellBackend(root)
+    ws = WorkspaceManager(
+        job_id="parent-job",
+        config=WorkspaceManagerConfig(
+            structure=[], base_path=str(root), git_versioning=False
+        ),
+        backend=backend,
+    )
+    ws._initialized = True
+    if git:
+        ws._git_manager = GitManager(root)
+    ctx = ToolContext(
+        workspace_manager=ws,
+        orchestrator_client=object(),
+        _job_metadata={"job_id": "parent-job", "project_id": "proj"},
+        config={"agent_id": "developer", "shell": {"sudo_action": "freeze"}},
+        _resolved_tool_names=["read_file", "write_file", "run_command", "shell_read"],
+    )
+    ctx.shell_manager = ShellManager(
+        job_id="parent-job",
+        backend=backend,
+        sudo_action=parent_sudo,
+        sudo_block_message=parent_message,
+    )
+    return ctx, backend
+
+
+def _implementer(**kw):
+    return _entry(
+        name="implementer", ref="subagents/implementer", write_policy="full", **kw
+    )
 
 
 async def _build(ctx, entry, **kw):
@@ -518,6 +597,75 @@ class TestBuildShared:
         await build.release()
         assert backend.tabs == []  # only the child's tabs were closed
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("isolation", ["shared", "worktree"])
+    async def test_child_sudo_runs_where_the_parent_may(self, tmp_path, isolation):
+        """On a VM the parent's live manager says ``allow``; a child's sudo
+        used to freeze the parent to ask for the VM it already had."""
+        ctx, backend = _shell_parent(
+            tmp_path, parent_sudo="allow", git=isolation == "worktree"
+        )
+        build = await _build(
+            ctx,
+            _implementer(isolation=isolation),
+            handle="implementer-7f3a",
+            subagent_type="implementer",
+        )
+        child_shell = build.tool_context.shell_manager
+        assert child_shell is not None and child_shell.sudo_action == "allow"
+        out = child_shell.run_sync("sudo apt-get install -y jq")
+        assert "ran" in out
+        assert any("sudo apt-get install -y jq" in c for c in backend.ran)
+        await build.release()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("isolation", ["shared", "worktree"])
+    async def test_child_gets_the_operators_sudo_denial(self, tmp_path, isolation):
+        """After an operator denied sudo, a child used to freeze the parent
+        again (shared) or see a generic text (worktree)."""
+        ctx, backend = _shell_parent(
+            tmp_path,
+            parent_sudo="block",
+            parent_message=_DENIAL,
+            git=isolation == "worktree",
+        )
+        build = await _build(
+            ctx,
+            _implementer(isolation=isolation),
+            handle="implementer-7f3a",
+            subagent_type="implementer",
+        )
+        child_shell = build.tool_context.shell_manager
+        assert child_shell.run_sync("sudo apt-get install -y jq") == _DENIAL
+        assert not [c for c in backend.ran if "sudo" in c]
+        await build.release()
+
+
+class TestChildShellPolicy:
+    def test_the_parents_live_manager_wins_over_config(self, tmp_path):
+        from agent.tools.shell.shell_manager import ShellManager, child_shell_policy
+
+        live = ShellManager(
+            job_id="j",
+            backend=_RecordingShellBackend(tmp_path),
+            sudo_action="block",
+            sudo_block_message=_DENIAL,
+        )
+        policy = child_shell_policy(live, {"sudo_action": "freeze"})
+        assert policy["sudo_action"] == "block"
+        assert policy["sudo_block_message"] == _DENIAL
+        assert policy["blocked_commands"] == live.blocked_commands
+
+    def test_without_a_parent_manager_the_parents_config_decides(self):
+        from agent.tools.shell.shell_manager import child_shell_policy
+
+        assert child_shell_policy(None, {"sudo_action": "allow"}) == {
+            "sudo_action": "allow",
+            "sudo_block_message": None,
+            "blocked_commands": None,
+        }
+        assert child_shell_policy(None, None)["sudo_action"] == "freeze"
+
 
 class TestChildTabNames:
     """The child tab prefix must satisfy the REAL transport validator.
@@ -791,32 +939,20 @@ class TestChildLLM:
     def test_child_keeps_the_parents_web_providers(self):
         """The dispatch injects the web providers into the parent's
         ``research`` block. The child's own block (expert_base: ``proxy``
-        only) used to replace it whole, so no child bound a web tool."""
+        only) used to replace it whole, so no child bound a web tool. The run
+        is the parent's: the child gets the parent's block as it is."""
         cfg = build_child_config(_entry(), live_llm_config=LLMConfig(**_PARENT_LLM))
         assert set(cfg.extra["research"]) == {"proxy"}
         search = {"provider": "searxng", "ops": ["search"], "base_url": "http://s"}
         fetch = {"provider": "searxng", "ops": ["extract"], "base_url": "http://s"}
-        tc = child_tool_config(
-            cfg,
-            {
-                "research": {
-                    "search": search,
-                    "fetch": fetch,
-                    "proxy": {"enabled": True},
-                }
-            },
-        )
-        assert tc["research"]["search"] == search
-        assert tc["research"]["fetch"] == fetch
-        # The child's own settings still win where it has them.
-        assert tc["research"]["proxy"] == cfg.extra["research"]["proxy"]
-        # A child that configures a provider itself keeps its own.
+        research = {"search": search, "fetch": fetch, "proxy": {"enabled": True}}
+        tc = child_tool_config(cfg, {"research": research})
+        assert tc["research"] is research
+        # A child's own research block never replaces the run's.
         cfg.extra["research"] = {"search": {"provider": "brave", "ops": ["search"]}}
-        tc = child_tool_config(cfg, {"research": {"search": search}})
-        assert tc["research"]["search"]["provider"] == "brave"
-        # Without parent providers nothing is invented.
-        cfg.extra["research"] = {"proxy": {"enabled": False}}
-        assert "search" not in child_tool_config(cfg, {})["research"]
+        assert child_tool_config(cfg, {"research": research})["research"] is research
+        # Without a parent block nothing is invented.
+        assert "research" not in child_tool_config(cfg, {})
 
     def test_child_web_tools_bind_from_the_parents_providers(self):
         """Through the real factory: a child of a parent with web providers
@@ -1120,3 +1256,173 @@ def test_rebase_context_resets_the_parent_side_subagent_stashes():
     ):
         assert getattr(child, name) is None, name
         assert getattr(parent, name) is not None, name
+
+
+# ---------------------------------------------------------------------------
+# The run is the parent's: every bundled parent, every roster child
+# ---------------------------------------------------------------------------
+
+_CONFIG = Path(__file__).resolve().parents[1] / "config"
+
+#: Every top-level key a bundled expert puts in ``config.extra`` (and so in its
+#: tool config), as worker and as session. A child inherits each of them from
+#: its parent. A new key fails ``test_every_parent_config_key_is_classified``:
+#: add it here if a child should run under the parent's value (the default),
+#: or to ``PARENT_ONLY_TOOL_CONFIG_KEYS`` in ``agent/subagents/child.py`` if it
+#: must never reach a child. ``_``-prefixed loader plumbing is exempt.
+_KNOWN_PARENT_CONFIG_KEYS = {
+    "browser",
+    "color",
+    "communication",
+    "curator",
+    "icon",
+    "phases",
+    "research",
+    "scholar",
+    "shell",
+    "verification",
+    # Written by dispatch (see _DISPATCHED).
+    "env_keys",
+    "image",
+    "live_session",
+}
+
+#: What dispatch writes into a run's config (stand-in values): the web
+#: providers (``dispatch_credentials.inject_search_credentials``), image
+#: generation, env keys, a live session, the sudo policy
+#: (``job_workspace_runtime``).
+_DISPATCHED = {
+    "research": {
+        "search": {"provider": "searxng", "base_url": "http://s", "ops": ["search"]},
+        "fetch": {"provider": "searxng", "base_url": "http://s", "ops": ["extract"]},
+        "proxy": {
+            "enabled": True,
+            "type": "socks5",
+            "host": "proxy.example",
+            "port": 1080,
+        },
+    },
+    "shell": {"sudo_action": "block", "sudo_block_message": _DENIAL},
+    "image": {"provider": "openai", "ops": ["generate"]},
+    "env_keys": {"EMBEDDING_MODEL": "e"},
+    "live_session": {"connector_id": "c1"},
+}
+
+
+def _bundled(role):
+    from shared.runtime.core.loader import (
+        deep_merge,
+        load_agent_config_from_dict,
+        load_and_merge_config,
+    )
+
+    out = []
+    for path in sorted((_CONFIG / "experts").glob("*/config.yaml")):
+        data = load_and_merge_config(str(path), role=role)
+        data = deep_merge(data, copy.deepcopy(_DISPATCHED))
+        data["llm"] = {**(data.get("llm") or {}), **_PARENT_LLM}
+        data = resolve_subagent_roster(
+            data, db_refs={}, deployment_dir=str(path.parent), on_missing="drop"
+        )
+        out.append(
+            (path.parent.name, load_agent_config_from_dict(data, str(path.parent)))
+        )
+    return out
+
+
+def _parent_tool_config(cfg, role):
+    """The parent's tool config as agent.py (job) and
+    persistent_session._tool_config (session) build it."""
+    tc = {
+        **cfg.extra,
+        "agent_id": cfg.agent_id,
+        "multimodal": cfg.llm.multimodal,
+        "image_max_edge": 1568,
+        "model_max_context_tokens": cfg.limits.model_max_context_tokens,
+        "pdf_render_dpi": None,
+        "delegation": {"enabled": True},
+        "subagents": {"roster": {}},
+        "tags": list(cfg.tags),
+        "_resolved_skills": {"menu": [{"name": "parent-skill"}]},
+    }
+    if role == "session":
+        tc.update(
+            officer_session=False,
+            parallel_tool_calls=cfg.llm.parallel_tool_calls,
+            cloud_mount={"active": True, "root": "/cloud", "scan_guard": "block"},
+        )
+    return tc
+
+
+class TestChildRunsUnderTheParentsRun:
+    @pytest.mark.parametrize("role", ["worker", "session"])
+    def test_every_parent_config_key_is_classified(self, role):
+        seen = {
+            key
+            for _, cfg in _bundled(role)
+            for key in cfg.extra
+            if not key.startswith("_")
+        }
+        assert seen <= _KNOWN_PARENT_CONFIG_KEYS, sorted(
+            seen - _KNOWN_PARENT_CONFIG_KEYS
+        )
+
+    @pytest.mark.parametrize("role", ["worker", "session"])
+    def test_every_roster_child_gets_the_parents_run(self, role):
+        from agent.subagents.child import (
+            CHILD_IDENTITY_KEYS,
+            PARENT_ONLY_TOOL_CONFIG_KEYS,
+        )
+
+        checked = 0
+        for expert, cfg in _bundled(role):
+            parent = _parent_tool_config(cfg, role)
+            for name, entry in (cfg.subagents.roster or {}).items():
+                child = build_child_config(entry, live_llm_config=cfg.llm)
+                child.extra["_resolved_skills"] = {"menu": [{"name": "own"}]}
+                tc = child_tool_config(child, parent)
+                inherited = {
+                    k: v
+                    for k, v in parent.items()
+                    if k not in CHILD_IDENTITY_KEYS
+                    and k not in PARENT_ONLY_TOOL_CONFIG_KEYS
+                    and k != "_resolved_skills"
+                }
+                where = f"{expert}/{role} -> {name}"
+                for key, value in inherited.items():
+                    assert tc[key] is value, f"{where}: {key}"
+                assert set(tc) == (
+                    set(inherited) | set(CHILD_IDENTITY_KEYS) | {"_resolved_skills"}
+                ), where
+                assert tc["_resolved_skills"] == {"menu": [{"name": "own"}]}, where
+                assert tc["agent_id"] == name, where
+                checked += 1
+        assert checked >= 10
+
+    def test_child_uses_the_runs_proxy(self):
+        from agent.tools.research.utils.network import get_proxy_from_context
+
+        cfg = build_child_config(_entry(), live_llm_config=LLMConfig(**_PARENT_LLM))
+        tc = child_tool_config(cfg, copy.deepcopy(_DISPATCHED))
+        proxy = get_proxy_from_context(ToolContext(config=tc))
+        assert proxy.is_configured and proxy.host == "proxy.example"
+
+    def test_probe_child_opens_localhost_where_its_worker_parent_may(self):
+        """The worker overlay clears localhost from the blocklist (the browser
+        runs in the isolated workspace); expert_base blocks it. A probe child
+        used to carry expert_base's list."""
+        from agent.tools.research.browser_security import validate_url_with_config
+
+        worker = dict(_bundled("worker"))["product-qa"]
+        entry = worker.subagents.roster["probe"]
+        child = build_child_config(entry, live_llm_config=worker.llm)
+        tc = child_tool_config(child, _parent_tool_config(worker, "worker"))
+        assert validate_url_with_config("http://localhost:4200/", tc["browser"])
+
+        session = dict(_bundled("session"))["product-qa"]
+        child = build_child_config(
+            session.subagents.roster["probe"], live_llm_config=session.llm
+        )
+        tc = child_tool_config(child, _parent_tool_config(session, "session"))
+        with pytest.raises(Exception):
+            validate_url_with_config("http://169.254.169.254/latest", tc["browser"])

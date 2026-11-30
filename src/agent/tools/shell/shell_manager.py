@@ -20,6 +20,7 @@ Two tools expose this manager: shell_execute / run_command and shell_read.
 
 import logging
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -42,6 +43,30 @@ from shared.runtime.core.shell_protocol import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def child_shell_policy(parent_shell: Any, shell_cfg: Any) -> Dict[str, Any]:
+    """The sudo and command policy a subagent's shell takes from its parent.
+
+    A child shares its parent's workspace, so it runs under the parent's
+    policy as the parent holds it now. The live manager is the source: a
+    session's in-process VM upgrade sets ``allow`` on it and never in config,
+    and a job's manager already carries what dispatch resolved (``allow`` on
+    a VM, ``block`` plus the operator's message after a denial). Without a
+    parent manager the parent's ``shell`` config block decides.
+    """
+    if isinstance(getattr(parent_shell, "sudo_action", None), str):
+        return {
+            "sudo_action": parent_shell.sudo_action,
+            "sudo_block_message": getattr(parent_shell, "sudo_block_message", None),
+            "blocked_commands": getattr(parent_shell, "blocked_commands", None),
+        }
+    cfg = shell_cfg if isinstance(shell_cfg, Mapping) else {}
+    return {
+        "sudo_action": cfg.get("sudo_action", "freeze"),
+        "sudo_block_message": cfg.get("sudo_block_message"),
+        "blocked_commands": cfg.get("blocked_commands"),
+    }
 
 
 @dataclass

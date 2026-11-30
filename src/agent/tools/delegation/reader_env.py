@@ -218,7 +218,7 @@ async def acquire_reader_env(
     reader_shell = None
     if getattr(subdir_backend, "supports_shell", False):
         try:
-            from agent.tools.shell.shell_manager import ShellManager
+            from agent.tools.shell.shell_manager import ShellManager, child_shell_policy
 
             shell_cfg = (parent_context.config or {}).get("shell", {})
             reader_shell = ShellManager(
@@ -226,10 +226,11 @@ async def acquire_reader_env(
                 max_tabs=shell_cfg.get("max_tabs", 15),
                 scrollback_limit=shell_cfg.get("scrollback_limit", 5000),
                 default_timeout=shell_cfg.get("default_timeout", 120),
-                blocked_commands=shell_cfg.get("blocked_commands"),
                 sandbox_cwd=None,  # SubdirBackend already re-roots working_dir
                 backend=subdir_backend,
-                sudo_action=shell_cfg.get("sudo_action", "freeze"),
+                **child_shell_policy(
+                    getattr(parent_context, "shell_manager", None), shell_cfg
+                ),
             )
         except Exception as e:
             logger.warning(

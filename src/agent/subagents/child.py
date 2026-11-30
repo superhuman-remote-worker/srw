@@ -819,52 +819,51 @@ def build_context_manager(cfg: Any) -> Any:
     )
 
 
-#: The web providers the dispatch injects into the parent's ``research`` block
-#: (``dispatch_credentials``); ``agent.tools.research.web`` binds web_search,
-#: extract_webpage, crawl_website and map_website only when they are present.
-RESEARCH_PROVIDER_KEYS = ("search", "search_fallback", "fetch")
-
-
-def _child_research(
-    own: Any, parent: Optional[Mapping[str, Any]]
-) -> Optional[Dict[str, Any]]:
-    """The child's ``research`` block: its own settings, plus each web provider
-    of the parent's that it does not configure itself.
-
-    Every child carries expert_base's ``research`` block (only ``proxy``). Laid
-    over the parent's whole block, it used to drop the injected providers, so no
-    child ever had web_search or extract_webpage, whatever its roster entry
-    granted (seen on k3d 2026-11-30, refine-design smoke).
-    """
-    if not isinstance(parent, Mapping):
-        return None
-    merged: Dict[str, Any] = dict(own) if isinstance(own, Mapping) else dict(parent)
-    for key in RESEARCH_PROVIDER_KEYS:
-        if merged.get(key) is None and parent.get(key) is not None:
-            merged[key] = parent[key]
-    return merged
+#: Tool-config keys that describe the child itself (its model, its roster
+#: name), set from the child's own config.
+CHILD_IDENTITY_KEYS = (
+    "agent_id",
+    "multimodal",
+    "image_max_edge",
+    "model_max_context_tokens",
+    "pdf_render_dpi",
+    "tags",
+)
+#: Keys of the child's own ``cfg.extra`` that reach its tool config: its skill
+#: list, which ``_apply_child_skills`` already chose (its own, else the
+#: parent's, scoped to its tools).
+CHILD_OWN_EXTRA_KEYS = ("_resolved_skills",)
+#: Keys of the parent's tool config a child never gets: depth 1 (D7).
+PARENT_ONLY_TOOL_CONFIG_KEYS = ("delegation", "subagents")
 
 
 def child_tool_config(
     cfg: Any, parent_tool_config: Optional[Mapping[str, Any]]
 ) -> Dict[str, Any]:
-    """The child's ``ToolContext.config``: the parent's runtime facts (cloud
-    mount, resolved skills, ...) under the child's own settings and identity;
-    never the ``delegation`` / ``subagents`` blocks."""
-    identity = ("agent_id", "multimodal", "model_max_context_tokens", "pdf_render_dpi")
+    """The child's ``ToolContext.config``: the run is the parent's, the
+    definition is the child's.
+
+    A child runs inside its parent's run, on its workspace, with no dispatch
+    of its own, so everything the run resolved reaches it from the parent's
+    tool config: the web providers and the proxy (``research``), the shell
+    and browser settings, the cloud mount, image generation. The child sets
+    only its identity (``CHILD_IDENTITY_KEYS``) and its skill list. Its
+    model, prompt, tools, limits, write policy and isolation are typed
+    fields of its own config and never pass through this dict.
+
+    The child's own ``research`` / ``shell`` / ``browser`` blocks are not
+    used here. Laid over the parent's, expert_base's defaults used to drop
+    the run's web providers, sudo policy and browser policy (issue
+    subagent_child_config_drops_the_parents_run_facts).
+    """
     out: Dict[str, Any] = {
         k: v
         for k, v in (parent_tool_config or {}).items()
-        if k not in identity and k not in ("delegation", "subagents", "tags")
+        if k not in CHILD_IDENTITY_KEYS and k not in PARENT_ONLY_TOOL_CONFIG_KEYS
     }
-    out.update(cfg.extra)
-    out.pop("delegation", None)
-    out.pop("subagents", None)
-    research = _child_research(
-        cfg.extra.get("research"), (parent_tool_config or {}).get("research")
-    )
-    if research is not None:
-        out["research"] = research
+    for key in CHILD_OWN_EXTRA_KEYS:
+        if key in cfg.extra:
+            out[key] = cfg.extra[key]
     out.update(
         {
             "agent_id": cfg.agent_id,
@@ -1044,7 +1043,7 @@ def _shared_shell_manager(
         backend, shell_tab_prefix=child_tab_prefix(handle)
     )
     try:
-        from agent.tools.shell.shell_manager import ShellManager
+        from agent.tools.shell.shell_manager import ShellManager, child_shell_policy
 
         shell_cfg = tool_config.get("shell") or {}
         if not isinstance(shell_cfg, Mapping):
@@ -1057,13 +1056,13 @@ def _shared_shell_manager(
             max_tabs=shell_cfg.get("max_tabs", 15),
             scrollback_limit=shell_cfg.get("scrollback_limit", 5000),
             default_timeout=shell_cfg.get("default_timeout", 120),
-            blocked_commands=shell_cfg.get("blocked_commands"),
             sandbox_cwd=str(workspace_manager.path)
             if shell_cfg.get("sandbox", True)
             else None,
             backend=prefixed,
-            sudo_action=shell_cfg.get("sudo_action", "freeze"),
-            sudo_block_message=shell_cfg.get("sudo_block_message"),
+            **child_shell_policy(
+                getattr(parent_context, "shell_manager", None), shell_cfg
+            ),
         )
     except Exception as e:
         logger.warning(
