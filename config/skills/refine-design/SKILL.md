@@ -252,7 +252,8 @@ the user can pin a T3 research model for the expert before the next run.
 - `description`: the question and its lens, e.g. `Q3 Reference: retry backoff`.
 - `prompt`: the filled brief. The child sees nothing of this conversation. Leave `fork`
   false: it would hand the child your whole conversation, proposal included.
-- The roster sets each child's turn and token budget. A child that runs out returns a
-  partial report; treat its gaps as unresolved, not as "not found".
+- A child has no token budget by default and stops on its own; the roster can set a turn
+  or token cap. A child that hits one returns a partial report; treat its gaps as
+  unresolved, not as "not found".
 - Each result starts with a header line giving the child's turns and tokens. Record them
   for the refinement record; your own tokens are not visible to you.

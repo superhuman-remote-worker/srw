@@ -214,7 +214,9 @@ An expert can delegate part of its work to a **subagent**: a short-lived child
 agent from the expert's roster (for example an explorer, an implementer or a
 reviewer) that runs on the parent's workspace and reports back. Delegation is
 off unless the expert enables it and names the `delegate_agent` tool, and it
-is one level deep: subagents never delegate further.
+is one level deep: subagents never delegate further. A subagent runs under its
+parent's run: the same web search, proxy, browser settings and sudo policy.
+Its own model, prompt, tools and limits come from the roster.
 
 ## Where it runs
 
