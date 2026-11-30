@@ -1861,14 +1861,24 @@ class TestRestrictedModelAccess:
         assert len(report.models_refused) == 1
 
     @pytest.mark.asyncio
-    async def test_an_invalid_value_skips_access_and_never_raises(self, caplog):
+    @pytest.mark.parametrize("reconcile", [False, True])
+    async def test_an_invalid_value_skips_the_row_and_never_raises(
+        self, caplog, reconcile
+    ):
+        """A misspelt "restricted" must not create the model open to everyone,
+        nor re-apply an existing row (§ Helm, "Invalid values")."""
         db = _fake_db(existing_api_keys=[{"provider": "openai"}])
         db.list_default_pin_kinds_for_model = AsyncMock(return_value=[])
+        entry = self._entry(access="restriced", reconcile=reconcile)
         with caplog.at_level("ERROR", logger="orchestrator.seed.llm_config"):
-            report = await seed(db, {"systemModels": [self._entry(access="nobody")]})
-        assert "access" not in db.create_model.await_args.kwargs
-        assert report.models_refused[0][2].startswith("invalid access")
-        assert "refused" in caplog.text
+            report = await seed(db, {"systemModels": [entry]})
+        db.create_model.assert_not_awaited()
+        db.update_model.assert_not_awaited()
+        assert report.models_refused == [
+            ("openai", "x", "invalid access 'restriced' (everyone or restricted)")
+        ]
+        assert ("openai", "x") in report.models_skipped
+        assert "skipped: invalid access" in caplog.text
 
     @pytest.mark.asyncio
     async def test_embedding_only_rows_cant_be_restricted(self):

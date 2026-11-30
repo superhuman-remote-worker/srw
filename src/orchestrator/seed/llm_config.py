@@ -838,6 +838,20 @@ async def _apply_model_row(
         )
         report.models_skipped.append((report_key, model_id))
         return
+    access = fields.get("access")
+    if access is not None and access not in PostgresDB.MODEL_ACCESS_VALUES:
+        # The whole row is skipped, never applied without it: a misspelt
+        # "restricted" must not create the model open to everyone. Nor may
+        # the value reach the DB CHECK, whose raise would fail the
+        # post-upgrade hook and with it the upgrade (restricted_models.md
+        # § Helm, "Invalid values").
+        reason = f"invalid access {access!r} (everyone or restricted)"
+        logger.error(
+            "catalog row %s under %s skipped: %s", model_id, anchor_desc, reason
+        )
+        report.models_refused.append((report_key, model_id, reason))
+        report.models_skipped.append((report_key, model_id))
+        return
     declared_hash = value_hash(fields)
     fields, written_hash = await _applicable_access(
         db, report, fields, declared_hash, model_id=model_id, report_key=report_key
@@ -943,9 +957,8 @@ async def _applicable_access(
     """The fields to write and the hash to stamp, after the ``access`` rules
     (restricted_models.md § Helm):
 
-    * a value other than ``everyone`` / ``restricted`` is refused (logged,
-      reported) and the rest of the row still applies — it must never reach
-      the DB CHECK, which would fail the post-upgrade hook and the upgrade;
+    * a value other than ``everyone`` / ``restricted`` never gets here:
+      ``_apply_model_row`` skips the whole row first;
     * ``restricted`` on an embedding- or rerank-only row is refused (every
       user may use those, decision 4);
     * ``restricted`` on a row a system default names is refused (decision 6).
@@ -958,9 +971,7 @@ async def _applicable_access(
     if access is None:
         return fields, declared_hash
     reason: str | None = None
-    if access not in PostgresDB.MODEL_ACCESS_VALUES:
-        reason = f"invalid access {access!r} (everyone or restricted)"
-    elif access == "restricted":
+    if access == "restricted":
         from shared.runtime.core.model_access import EXEMPT_CAPABILITIES
 
         caps = set(fields.get("capabilities") or [])
