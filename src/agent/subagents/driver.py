@@ -88,6 +88,20 @@ TRUNCATION_MARKER = "⚠ Output truncated at the model's limit"
 _UNSET = object()
 _SEED_PERSIST_TIMEOUT_S = 5.0
 
+#: A transcript save waits this long per attempt. A session child's save is
+#: strict (the child has no turn-end reconcile), so a save that times out is
+#: retried: the same idempotent upsert, under fresh authority each time, with a
+#: ``_TRANSCRIPT_SAVE_RETRY_S * attempt`` pause, as the parent's delegation
+#: result is (``persistent_graph._persist_delegation_result``). The worst case,
+#: 16.5 s, stays well inside the 60 s run-queue lease.
+_TRANSCRIPT_SAVE_TIMEOUT_S = 5.0
+_TRANSCRIPT_SAVE_ATTEMPTS = 3
+_TRANSCRIPT_SAVE_RETRY_S = 0.5
+
+
+class SubagentTranscriptNotSaved(RuntimeError):
+    """A session child's transcript row stayed unsaved after every attempt."""
+
 
 def message_text(content: Any) -> str:
     """Plain text of a message's content (string or provider blocks)."""
@@ -812,23 +826,53 @@ class SubagentDriver:
 
     async def persist_message(self, msg: Any, *args: Any, **kwargs: Any) -> None:
         self._sync_durable_messages_from_loop()
-        try:
-            await asyncio.wait_for(
-                self.ledger.persist_message(self.subagent_id, msg, self.turn_number),
-                timeout=5.0,
-            )
-        except asyncio.TimeoutError:
-            if self._requires_strict_persistence():
+        strict = self._requires_strict_persistence()
+        attempts = _TRANSCRIPT_SAVE_ATTEMPTS if strict else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                await asyncio.wait_for(
+                    self.ledger.persist_message(
+                        self.subagent_id, msg, self.turn_number
+                    ),
+                    timeout=_TRANSCRIPT_SAVE_TIMEOUT_S,
+                )
+                return
+            except asyncio.TimeoutError as exc:
+                if not strict:
+                    logger.warning(
+                        "subagent %s: transcript save timed out (5s)", self.handle
+                    )
+                    return
+                # Logged on every attempt so a retry that succeeds still shows
+                # the stall: a timed-out save means a starved executor, not a
+                # slow database (fan-out issue note).
+                logger.warning(
+                    "subagent %s: transcript save timed out (attempt %d/%d); "
+                    "the executor may be starved",
+                    self.handle,
+                    attempt,
+                    attempts,
+                )
+                if attempt == attempts:
+                    raise SubagentTranscriptNotSaved(
+                        "the subagent's transcript could not be saved: the save "
+                        f"timed out {attempts} times, so the executor running it "
+                        "is probably overloaded"
+                    ) from exc
+                await asyncio.sleep(_TRANSCRIPT_SAVE_RETRY_S * attempt)
+            except asyncio.CancelledError:
                 raise
-            logger.warning("subagent %s: transcript save timed out (5s)", self.handle)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            if self._requires_strict_persistence():
-                raise
-            logger.warning(
-                "subagent %s: transcript save failed (non-fatal): %s", self.handle, e
-            )
+            except Exception as e:
+                # A refusal (lost authority, an ended child) or any other error
+                # is never retried: fencing must hold.
+                if strict:
+                    raise
+                logger.warning(
+                    "subagent %s: transcript save failed (non-fatal): %s",
+                    self.handle,
+                    e,
+                )
+                return
 
     def archive_llm_call(
         self, prepared: Any, response: Any, metrics: Any, *args: Any, **kwargs: Any
