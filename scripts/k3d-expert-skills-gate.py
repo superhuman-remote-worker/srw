@@ -605,9 +605,15 @@ class Gate:
             and all("file" not in entry for entry in stored_skills),
             inline_names,
         )
-        expert_id = self.psql(
-            "SELECT id::text FROM experts WHERE name = "
-            f"{sql_literal(self.gate_id + '-interviewer')} LIMIT 1"
+        # An applied Expert is stored as an expert row named
+        # <name>-<resource uid> and linked by manifest_resource_id.
+        expert_id = (
+            self.psql(
+                "SELECT id::text FROM experts WHERE manifest_resource_id = "
+                f"{sql_literal(uid)}::uuid LIMIT 1"
+            )
+            if uid
+            else ""
         )
         if not self.check(
             "A6: the manifest expert is listed", bool(expert_id), expert_id
