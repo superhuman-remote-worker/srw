@@ -59833,11 +59833,14 @@ class PostgresDB:
     # USER OPERATIONS
     # =========================================================================
 
-    async def list_users(self, limit: int = 100) -> List[Dict[str, Any]]:
+    async def list_users(self, limit: int | None = None) -> List[Dict[str, Any]]:
         """List all users.
 
         Args:
-            limit: Maximum users to return
+            limit: Maximum users to return; ``None`` (the default) returns
+                every user. The admin Users page and the grants page's user
+                picker list this whole table: a default cap dropped the newest
+                users from both once there were more than 100.
 
         Returns:
             List of user dicts ordered by created_at ASC
