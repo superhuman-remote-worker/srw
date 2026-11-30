@@ -326,6 +326,31 @@ class TestBindings:
         assert "house-style" not in menu_names(blob)
         assert blob["skills"]["menu"] == []
 
+    def test_no_skills_still_delivers_the_phase_skills_of_a_phased_job(self):
+        # A2: `skills: []` takes the list and use_skill away, never the
+        # framework's own phase skills.
+        blob = filter_bound_skills(
+            resolve_config(
+                base_config_name="worker_base",
+                expert_row={"name": "e", "config": {"phases": True, "skills": []}},
+                expert_type="worker",
+                skills=CATALOG,
+            )
+        )
+        triggers = {
+            e["skill"]: e["trigger"]
+            for e in blob["agent"]["instruction_files"]
+            if e.get("skill") in ("strategic-phase", "tactical-phase")
+        }
+        assert triggers == {
+            "strategic-phase": "phase_start:strategic",
+            "tactical-phase": "phase_start:tactical",
+        }
+        assert blob["instructions"]["strategic-phase"].strip()
+        assert blob["instructions"]["tactical-phase"].strip()
+        assert menu_names(blob) == []
+        assert "use_skill" not in (blob["agent"].get("tools") or {}).get("skills", [])
+
     def test_a_job_without_phases_moves_a_tactical_binding_to_strategic(self):
         blob = resolve_config(
             base_config_name="worker_base",

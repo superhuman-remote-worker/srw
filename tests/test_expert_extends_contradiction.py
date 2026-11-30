@@ -412,6 +412,7 @@ def rest():
     catalog = SimpleNamespace(
         validate_expert_fragment=_validate_fragment,
         require_visible_roster_refs=AsyncMock(),
+        require_visible_skill_refs=AsyncMock(),
         bundled_expert_source=AsyncMock(return_value=None),
         deps=SimpleNamespace(
             looks_like_uuid=lambda value: True,
