@@ -8,6 +8,12 @@ const TEXT_SIZE_KEY = 'cockpit:chat:textSize';
 const PLAYBACK_SPEED_KEY = 'cockpit:chat:playbackSpeed';
 const OFFICER_LENS_FOLDED_KEY = 'cockpit:chat:officerLensFolded';
 const CLOUD_FOLDERS_FOLDED_KEY = 'cockpit:chat:cloudFoldersFolded';
+const CANVAS_CHAT_PERCENT_KEY = 'cockpit:chat:canvasChatPercent';
+
+/** The chat's share of the chat/Canvas split, in percent, and its bounds. */
+export const CANVAS_CHAT_PERCENT_DEFAULT = 40;
+export const CANVAS_CHAT_PERCENT_MIN = 25;
+export const CANVAS_CHAT_PERCENT_MAX = 75;
 
 /** Reading-column width preset for the chat transcript. */
 export type ReadingWidth = 'comfortable' | 'wide' | 'full';
@@ -136,6 +142,34 @@ export class ChatPreferencesService {
     this.writeString(PLAYBACK_SPEED_KEY, speed);
   }
 
+  /**
+   * The chat's share of the split while the Canvas (or settings) pane is open.
+   * Defaults to 40, so the Canvas gets the larger side: it is where the agent
+   * shows its work, like a shared screen, and a page or chart needs the room
+   * more than the transcript does. A drag of the gutter holds on this device.
+   */
+  readonly canvasChatPercent = signal<number>(
+    this.readPercent(CANVAS_CHAT_PERCENT_KEY, CANVAS_CHAT_PERCENT_DEFAULT),
+  );
+
+  /** Set the chat's share of the split (clamped) and persist it for this device. */
+  setCanvasChatPercent(percent: number): void {
+    const value = clampChatPercent(percent);
+    this.canvasChatPercent.set(value);
+    this.writeString(CANVAS_CHAT_PERCENT_KEY, String(value));
+  }
+
+  private readPercent(key: string, fallback: number): number {
+    if (!this.isBrowser) return fallback;
+    try {
+      const raw = window.localStorage.getItem(key);
+      const value = raw === null ? NaN : Number(raw);
+      return Number.isFinite(value) ? clampChatPercent(value) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
   /** Read a stored value, returning the fallback unless it's a known member. */
   private readEnum<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
     if (!this.isBrowser) return fallback;
@@ -178,4 +212,8 @@ export class ChatPreferencesService {
       // applies for this session, it just won't survive a reload.
     }
   }
+}
+
+function clampChatPercent(percent: number): number {
+  return Math.round(Math.max(CANVAS_CHAT_PERCENT_MIN, Math.min(CANVAS_CHAT_PERCENT_MAX, percent)));
 }

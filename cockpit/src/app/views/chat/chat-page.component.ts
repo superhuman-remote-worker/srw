@@ -35,6 +35,7 @@ import {ApiService} from '../../core/services/api.service';
 import {WorkspaceFileDownloadService} from '../../core/services/workspace-file-download.service';
 import {PersistentThreadMessage, Thread} from '../../core/models/api.model';
 import {SubagentTranscriptComponent} from './subagent-transcript.component';
+import {ChatPreferencesService} from '../../core/services/chat-preferences.service';
 
 export interface BrowserReplacementTarget {
     readonly threadId: string;
@@ -280,6 +281,7 @@ export class ChatPageComponent implements OnInit, OnDestroy {
     private readonly transloco = inject(TranslocoService);
     private readonly api = inject(ApiService);
     private readonly canvas = inject(CanvasService);
+    private readonly chatPreferences = inject(ChatPreferencesService);
     private readonly downloads = inject(WorkspaceFileDownloadService);
     readonly viewport = inject(ViewportService);
     private readonly destroyRef = inject(DestroyRef);
@@ -305,7 +307,7 @@ export class ChatPageComponent implements OnInit, OnDestroy {
     /** A new canvas source arrived while settings held the pane — badge the
      *  canvas toggle instead of stealing (live_session_settings.md Slice A). */
     readonly canvasPending = signal(false);
-    readonly chatPercent = signal(56);
+    readonly chatPercent = this.chatPreferences.canvasChatPercent;
     private previousCanvasThread: string | null = null;
     private previousCanvasSource: string | null = null;
     private canvasOpener: HTMLElement | null = null;
@@ -637,7 +639,7 @@ export class ChatPageComponent implements OnInit, OnDestroy {
     onSplitDragEnd(event: SplitGutterInteractionEvent): void {
         const chatSize = event.sizes[0];
         if (typeof chatSize === 'number') {
-            this.chatPercent.set(Math.max(25, Math.min(75, chatSize)));
+            this.chatPreferences.setCanvasChatPercent(chatSize);
         }
         this.configureSplitterAccessibility();
     }
