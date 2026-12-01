@@ -1,0 +1,44 @@
+"""The container idle release switch and wait period reach the orchestrator."""
+
+from tests.test_helm_vm_workspace_recovery import _env, _orchestrator
+from tests.test_manifest_hosting_helm import render
+
+ENABLED = "CONTAINER_IDLE_RELEASE_ENABLED"
+WAIT = "CONTAINER_IDLE_RELEASE_WAIT_MINUTES"
+
+
+def test_switch_is_off_and_wait_is_fifteen_by_default():
+    rendered = render()
+    env = _env(rendered, _orchestrator(rendered))
+    assert env[ENABLED] == "false"
+    assert env[WAIT] == "15"
+
+
+def test_values_reach_the_orchestrator():
+    rendered = render(
+        "orchestrator.containerIdleRelease.enabled=true",
+        "orchestrator.containerIdleRelease.waitMinutes=3",
+    )
+    env = _env(rendered, _orchestrator(rendered))
+    assert env[ENABLED] == "true"
+    assert env[WAIT] == "3"
+
+
+def test_switch_does_not_turn_on_other_flags():
+    rendered = render("orchestrator.containerIdleRelease.enabled=true")
+    env = _env(rendered, _orchestrator(rendered))
+    assert env["WORKSPACE_CLEANUP_RECONCILIATION_ENABLED"] == "false"
+    assert env["WORKSPACE_IDLE_RELEASE_ENABLED"] == "false"
+
+
+def _checksum(rendered):
+    deployment = _orchestrator(rendered)
+    return deployment["spec"]["template"]["metadata"]["annotations"][
+        "checksum/container-idle-release"
+    ]
+
+
+def test_a_change_replaces_the_orchestrator_pod():
+    default = render()
+    changed = render("orchestrator.containerIdleRelease.waitMinutes=3")
+    assert _checksum(default) != _checksum(changed)

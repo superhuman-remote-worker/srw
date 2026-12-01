@@ -624,6 +624,16 @@ orchestrator:
   # an image that cannot recognize them.
   vmIdleRelease:
     enabled: false
+  # -- Idle release for container workspaces without a volume. A job or Session
+  # that has waited for a person longer than waitMinutes has its home folder
+  # saved to the snapshot store, checked and its Pod released; Resume, a reply,
+  # a message, the IDE or SSH bring it back. Off: nothing new is released;
+  # workspaces already released still come back.
+  containerIdleRelease:
+    enabled: false
+    # -- Minutes a workspace stays warm after the wait starts, or after the
+    # last IDE or SSH connection ends, whichever is later.
+    waitMinutes: 15
   # -- Admit exact never-Ready cancelled Job VM retention. New admissions only:
   # persisted retention guards, retries and typed permanent Delete stay active
   # when false. Enable only after qualified controllers and cleanup actors have

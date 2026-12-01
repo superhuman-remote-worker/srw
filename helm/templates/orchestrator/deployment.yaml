@@ -55,6 +55,9 @@ spec:
         # exact ConfigMap inputs so mode and finalizer changes replace every
         # orchestrator replica without relying on the optional Reloader.
         checksum/completion-control-settings: {{ dict "commandsEnabled" (.Values.orchestrator.completionCommandsEnabled | default false) "statusReorderEnabled" (.Values.orchestrator.completionStatusReorderEnabled | default false) "finalizerInlineDelaySeconds" (.Values.orchestrator.completionFinalizerInlineDelaySeconds | default 0) | toJson | sha256sum | quote }}
+        # Container idle release settings are read per call but a change should
+        # still replace the orchestrator Pod.
+        checksum/container-idle-release: {{ toJson (.Values.orchestrator.containerIdleRelease | default dict) | sha256sum | quote }}
         # Stateless session/worker admission is also read once at startup.
         # Keep the authority that admits work synchronized with executor
         # topology after any source-controlled pool-mode change.
@@ -694,6 +697,16 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: WORKSPACE_IDLE_POD_RELEASE_SECONDS
+            - name: CONTAINER_IDLE_RELEASE_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CONTAINER_IDLE_RELEASE_ENABLED
+            - name: CONTAINER_IDLE_RELEASE_WAIT_MINUTES
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CONTAINER_IDLE_RELEASE_WAIT_MINUTES
             # Gitea
             - name: GITEA_URL
               valueFrom:
