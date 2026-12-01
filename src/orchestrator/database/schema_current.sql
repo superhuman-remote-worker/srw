@@ -35744,6 +35744,27 @@ CREATE TABLE public.worker_batch_attempts (
 
 
 --
+-- Name: workspace_access_leases; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_access_leases (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    owner_kind text NOT NULL,
+    owner_id uuid NOT NULL,
+    access_kind text NOT NULL,
+    holder text NOT NULL,
+    runtime_incarnation uuid,
+    acquired_at timestamp with time zone DEFAULT now() NOT NULL,
+    renewed_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    closed_at timestamp with time zone,
+    CONSTRAINT workspace_access_leases_access_kind_check CHECK ((access_kind = ANY (ARRAY['ide'::text, 'ssh'::text, 'sftp'::text]))),
+    CONSTRAINT workspace_access_leases_holder_check CHECK (((length(holder) >= 1) AND (length(holder) <= 200))),
+    CONSTRAINT workspace_access_leases_owner_kind_check CHECK ((owner_kind = ANY (ARRAY['job'::text, 'thread'::text])))
+);
+
+
+--
 -- Name: workspace_intervals; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -39061,6 +39082,22 @@ ALTER TABLE ONLY public.worker_batch_attempts
 
 
 --
+-- Name: workspace_access_leases workspace_access_leases_owner_kind_owner_id_access_kind_hol_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_access_leases
+    ADD CONSTRAINT workspace_access_leases_owner_kind_owner_id_access_kind_hol_key UNIQUE (owner_kind, owner_id, access_kind, holder);
+
+
+--
+-- Name: workspace_access_leases workspace_access_leases_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_access_leases
+    ADD CONSTRAINT workspace_access_leases_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: workspace_intervals workspace_intervals_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -41698,6 +41735,13 @@ CREATE UNIQUE INDEX vm_workspace_recovery_jobs_one_open_job ON public.vm_workspa
 --
 
 CREATE INDEX vm_workspace_recovery_retention_pin_sync_due_idx ON public.vm_workspace_recovery_retention_pins USING btree (controller_sync_after) WHERE (controller_released_at IS NULL);
+
+
+--
+-- Name: workspace_access_leases_owner_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_access_leases_owner_idx ON public.workspace_access_leases USING btree (owner_kind, owner_id, expires_at);
 
 
 --
