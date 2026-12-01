@@ -474,7 +474,8 @@ th { font-weight: 600; }
 
   // The x values that get a label. Lines never turn them: every k-th value,
   // or for daily and weekly dates the first value of each month. Bars need
-  // every name, so they turn their labels before they drop any.
+  // every name: a name with a space breaks onto two lines first, and only
+  // when that does not fit either do the labels turn.
   function xTicks(m, xs, lines) {
     var n = m.x.length;
     var all = m.x.map(function (_, i) { return { i: i, text: xLabel(m, i, false) }; });
@@ -482,6 +483,15 @@ th { font-weight: 600; }
     var spacing = n > 1 ? Math.abs(xs.at(n - 1) - xs.at(0)) / (n - 1) : Infinity;
     var step = Math.max(1, Math.ceil((widest + 12) / Math.max(1, spacing)));
     if (step === 1) return { ticks: all, rotate: false, widest: widest };
+    if (!lines) {
+      var broken = all.map(function (t) { return { i: t.i, text: t.text, lines: splitLabel(t.text) }; });
+      var widestLine = Math.max.apply(null, broken.map(function (t) {
+        return Math.max.apply(null, t.lines.map(function (line) { return textWidth(line, 12); }));
+      }));
+      if (widestLine + 12 <= spacing) {
+        return { ticks: broken, rotate: false, widest: widestLine, twoLines: true };
+      }
+    }
     if (!lines && widest * 0.71 + 14 <= 96) {
       return { ticks: every(all, Math.max(1, Math.ceil(18 / Math.max(1, spacing)))), rotate: true, widest: widest };
     }
@@ -507,6 +517,16 @@ th { font-weight: 600; }
   }
 
   function tickX(t, xs) { return t.x !== undefined ? t.x : xs.at(t.i); }
+
+  // A label in two lines, broken at the space nearest its middle.
+  function splitLabel(text) {
+    var middle = text.length / 2;
+    var at = -1;
+    for (var k = 0; k < text.length; k++) {
+      if (text[k] === " " && (at < 0 || Math.abs(k - middle) < Math.abs(at - middle))) at = k;
+    }
+    return at < 0 ? [text] : [text.slice(0, at), text.slice(at + 1)];
+  }
 
   function widestLabel(ticks) {
     return Math.max.apply(null, ticks.map(function (t) { return textWidth(t.text, 12); }));
@@ -577,7 +597,7 @@ th { font-weight: 600; }
     var xs = xPositions(m, left, right);
     var axisLabels = xTicks(m, xs, lines);
     var rotate = axisLabels.rotate;
-    var bottom = height - (rotate ? Math.ceil(axisLabels.widest * 0.71) + 18 : 26);
+    var bottom = height - (rotate ? Math.ceil(axisLabels.widest * 0.71) + 18 : axisLabels.twoLines ? 40 : 26);
     y = yScale(m, top, bottom, tickCount);
 
     // Drawn at the measured width, never scaled by a viewBox, so 12 px
@@ -634,7 +654,13 @@ th { font-weight: 600; }
       var text = el("text", rotate
         ? { x: px, y: bottom + 10, "text-anchor": "end", transform: "rotate(-45 " + px + " " + (bottom + 10) + ")" }
         : { x: px, y: bottom + 16, "text-anchor": "middle" }, axis);
-      text.textContent = t.text;
+      if (t.lines && t.lines.length > 1) {
+        t.lines.forEach(function (line, k) {
+          el("tspan", { x: px, dy: k ? 14 : 0 }, text).textContent = line;
+        });
+      } else {
+        text.textContent = t.text;
+      }
     });
 
     var guide = el("line", { y1: top, y2: bottom, style: "stroke: var(--axis)", "stroke-width": 1, "stroke-dasharray": "3 3", visibility: "hidden" }, svg);
