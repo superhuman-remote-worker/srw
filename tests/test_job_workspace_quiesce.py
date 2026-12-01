@@ -1,0 +1,678 @@
+"""The quiesce of a job workspace: the program, the remote command, the wrapper.
+
+DANGER: the program's ``uid`` mode stops every process of the current user,
+which on a developer's machine is the whole desktop session. No test here
+calls ``main`` with ``uid`` and no test runs the remote command: the command
+is inspected as text (``bash -n`` parses it and executes nothing). The only
+process-stopping run is ``tree:<pid>`` on a process tree the test started
+itself with ``start_new_session=True``.
+"""
+
+from __future__ import annotations
+
+import ast
+from contextlib import closing, suppress
+import inspect
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+import pytest
+
+try:
+    import sqlite3
+except ImportError:  # pragma: no cover - a Python built without it
+    sqlite3 = None
+
+from orchestrator.services import job_workspace_quiesce as quiesce
+from orchestrator.services import job_workspace_quiesce_program as program
+from orchestrator.services import managed_repository_process_retirement as retirement
+from orchestrator.services.snapshot_service import _snapshot_tar_pipeline
+from shared.runtime.core.credential_env import WORKSPACE_PYTHON
+from shared.runtime.core.managed_repository import (
+    managed_repository_agent_zero_command,
+)
+
+Proc = program.Proc
+PROGRAM_FILE = Path(program.__file__)
+AGENT = 1000
+
+# A workspace as the entrypoint leaves it, seen from the SSH session that
+# runs the program (pid 303).
+SESSION = [
+    Proc(1, 0, 0, ("/bin/sh", "/usr/local/bin/workspace-entrypoint.sh")),
+    Proc(20, 1, 0, ("/usr/sbin/sshd", "-D", "-e")),
+    Proc(300, 20, 0, ("sshd: agent-host [priv]",)),
+    Proc(301, 300, AGENT, ("sshd: agent-host@notty",)),
+    Proc(302, 301, AGENT, ("bash", "-c", "…")),
+    Proc(303, 302, AGENT, ("/usr/bin/python3", "-I", "-", "uid")),
+]
+CODE_SERVER_ARGV = (
+    "/usr/lib/code-server/lib/node",
+    "/usr/lib/code-server",
+    "--config",
+    "/var/lib/code-server/.srw-auth.yaml",
+    "--bind-addr",
+    "0.0.0.0:38080",
+    "--disable-proxy",
+    "--user-data-dir",
+    "/var/lib/code-server",
+    "--extensions-dir",
+    "/var/lib/code-server/extensions",
+    "/home/agent-host/workspace",
+)
+
+
+def _targets(processes, *, tree_root=None):
+    return program.select_targets(
+        processes, self_pid=303, uid=AGENT, tree_root=tree_root
+    )
+
+
+# --- which processes the program stops --------------------------------------
+
+
+def test_select_targets_in_uid_mode():
+    processes = [
+        *SESSION,
+        Proc(40, 1, 0, ("su", "-s", "/bin/sh", "agent-host", "-c", "…")),
+        Proc(41, 40, AGENT, CODE_SERVER_ARGV),
+        Proc(42, 41, AGENT, ("node", "bootstrap-fork", "--type=extensionHost")),
+        Proc(50, 1, AGENT, ("chromium", "--headless=new")),
+        Proc(60, 1, AGENT + 1, ("sleep", "1000")),
+    ]
+
+    assert _targets(processes) == [50]
+
+
+def test_the_code_server_wrapper_is_a_target_and_code_server_is_not():
+    # ``su … -c "…"`` hands its whole command line to ``sh -c`` as ONE argv
+    # element, so the wrapper does not match the argv rule; the code-server
+    # it starts does, and so do that process's children.
+    wrapper_line = " ".join(CODE_SERVER_ARGV)
+    processes = [
+        *SESSION,
+        Proc(40, 1, 0, ("su", "-s", "/bin/sh", "agent-host", "-c", wrapper_line)),
+        Proc(41, 40, AGENT, ("/bin/sh", "-c", wrapper_line)),
+        Proc(42, 41, AGENT, CODE_SERVER_ARGV),
+        Proc(43, 42, AGENT, ("node", "bootstrap-fork", "--type=extensionHost")),
+        Proc(44, 43, AGENT, ("bash", "--login")),
+    ]
+
+    assert _targets(processes) == [41]
+
+
+def test_another_code_server_is_a_target():
+    processes = [
+        *SESSION,
+        Proc(70, 1, AGENT, ("code-server", "--user-data-dir", "/home/agent-host/x")),
+    ]
+
+    assert _targets(processes) == [70]
+
+
+def test_tree_mode_is_limited_to_the_tree():
+    processes = [
+        *SESSION,
+        Proc(500, 1, AGENT, ("bash", "-c", "writer & wait")),
+        Proc(501, 500, AGENT, ("python3", "writer.py")),
+        Proc(502, 501, AGENT, ("sqlite3", "db")),
+        Proc(600, 1, AGENT, ("vim", "notes.md")),
+    ]
+
+    assert _targets(processes, tree_root=500) == [500, 501, 502]
+    assert _targets(processes, tree_root=501) == [501, 502]
+
+
+def test_tree_mode_never_reaches_the_protected_set():
+    processes = [
+        *SESSION,
+        Proc(500, 1, AGENT, ("bash",)),
+        Proc(501, 500, AGENT, CODE_SERVER_ARGV),
+        Proc(502, 501, AGENT, ("node", "extension-host")),
+        Proc(503, 500, AGENT, ("python3", "writer.py")),
+    ]
+
+    assert _targets(processes, tree_root=500) == [500, 503]
+    # A tree rooted above the session would hold the session itself.
+    assert 303 not in _targets(processes, tree_root=1)
+    assert 302 not in _targets(processes, tree_root=1)
+
+
+# --- the interlock for ``uid`` mode -----------------------------------------
+
+
+def test_uid_mode_needs_a_workspace_home(tmp_path):
+    assert program.uid_mode_allowed(str(tmp_path)) is True
+    assert program.uid_mode_allowed(str(tmp_path / "missing")) is False
+    a_file = tmp_path / "file"
+    a_file.write_text("x")
+    assert program.uid_mode_allowed(str(a_file)) is False
+    a_link = tmp_path / "link"
+    a_link.symlink_to(tmp_path)
+    assert program.uid_mode_allowed(str(a_link)) is False
+    # The default is the workspace's own home.
+    default = inspect.signature(program.uid_mode_allowed).parameters["home"]
+    assert default.default == "/home/agent-host" == program.WORKSPACE_HOME
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root owns /")
+def test_uid_mode_refuses_a_home_another_user_owns():
+    assert program.uid_mode_allowed("/") is False
+
+
+def _main_ast():
+    tree = ast.parse(PROGRAM_FILE.read_text(encoding="utf-8"))
+    return next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "main"
+    )
+
+
+def _called_name(node):
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return None
+
+
+def test_the_uid_branch_checks_the_interlock_before_it_reads_any_process():
+    # ``main`` is never called with ``uid``: its source is read instead.
+    main = _main_ast()
+    interlock = [
+        node
+        for node in ast.walk(main)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.UnaryOp)
+        and isinstance(node.test.op, ast.Not)
+        and isinstance(node.test.operand, ast.Call)
+        and _called_name(node.test.operand) == "uid_mode_allowed"
+    ]
+    assert len(interlock) == 1
+    refusal = interlock[0].body[-1]
+    assert isinstance(refusal, ast.Return)
+    # The branch that holds the interlock is the ``uid`` branch.
+    uid_branch = next(
+        node
+        for node in ast.walk(main)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and any(
+            isinstance(value, ast.Constant) and value.value == "uid"
+            for value in node.test.comparators
+        )
+    )
+    assert interlock[0] in uid_branch.body
+    # Nothing that lists or signals processes comes before it.
+    acting = [
+        node.lineno
+        for node in ast.walk(main)
+        if isinstance(node, ast.Call)
+        and _called_name(node)
+        in {"read_processes", "select_targets", "stop_processes", "kill", "listdir"}
+    ]
+    assert acting
+    assert interlock[0].lineno < min(acting)
+
+
+# --- the remote command, inspected as text ----------------------------------
+
+
+def _heredoc(command):
+    opener = f"{WORKSPACE_PYTHON} - uid <<'{quiesce.PROGRAM_DELIMITER}'\n"
+    head, found, rest = command.partition(opener)
+    assert found, command[:400]
+    body, found, tail = rest.partition(f"\n{quiesce.PROGRAM_DELIMITER}\n")
+    assert found
+    return head, body + "\n", tail
+
+
+def test_quiesce_command_runs_in_uid_mode_and_orders_its_steps():
+    command = quiesce.quiesce_command()
+    head, body, tail = _heredoc(command)
+
+    strip = (
+        f"{WORKSPACE_PYTHON} -c {shlex.quote(retirement.STRIP_CHECKOUT_TOKENS_PROGRAM)}"
+        " /home/agent-host/workspace/repos >/dev/null"
+    )
+    agents = retirement.whole_workspace_agent_retirement_command("/home/agent-host")
+    assert agents.endswith(
+        managed_repository_agent_zero_command(home_path="/home/agent-host")
+    )
+    assert " all " in agents and " zero " in agents
+    assert head.index(strip) < head.index(agents)
+    # The program runs after both credential steps, in ``uid`` mode only:
+    # outside the program's own text the command never names ``tree:``.
+    assert "tree:" not in head and tail == ""
+    # The here-document carries the program file exactly as it is on disk,
+    # and its last statement starts ``main`` with the command's arguments.
+    assert body == PROGRAM_FILE.read_text(encoding="utf-8")
+    assert body.rstrip().endswith("raise SystemExit(main(sys.argv))")
+
+
+def test_a_failed_credential_step_exits_4_before_the_program_runs():
+    head, _body, _tail = _heredoc(quiesce.quiesce_command())
+
+    strip = shlex.quote(retirement.STRIP_CHECKOUT_TOKENS_PROGRAM)
+    agents = retirement.whole_workspace_agent_retirement_command("/home/agent-host")
+    assert agents.startswith("set -eu; ")
+    # The retirement is a set -eu script: it runs as a statement of its own
+    # in a subshell, never in a tested position (``( … ) || x`` makes the
+    # shell ignore its set -e), and its status is read on the next line.
+    assert head == (
+        f"{WORKSPACE_PYTHON} -c {strip} /home/agent-host/workspace/repos"
+        " >/dev/null || exit 4\n"
+        f"( {agents} )\n"
+        '[ "$?" -eq 0 ] || exit 4\n'
+    )
+
+
+def test_the_quiesce_command_is_valid_shell():
+    command = quiesce.quiesce_command()
+
+    # ``-n``: bash parses the command and executes nothing.
+    parsed = subprocess.run(
+        ["bash", "-n"], input=command, text=True, capture_output=True, check=False
+    )
+    assert parsed.returncode == 0, parsed.stderr
+    assert "; ;" not in command
+    # One argv element for the remote shell: far below Linux's 128 KiB cap.
+    assert len(command.encode()) < 96 * 1024
+
+
+def test_the_here_document_delimiter_never_occurs_in_the_program():
+    text = PROGRAM_FILE.read_text(encoding="utf-8")
+
+    assert quiesce.PROGRAM_DELIMITER not in text
+    assert quiesce.PROGRAM_DELIMITER not in retirement.STRIP_CHECKOUT_TOKENS_PROGRAM
+
+
+def test_the_program_is_self_contained_and_runs_on_python_3_9():
+    text = PROGRAM_FILE.read_text(encoding="utf-8")
+    tree = ast.parse(text, feature_version=(3, 9))
+
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0
+            imported.add((node.module or "").split(".")[0])
+    assert imported <= set(sys.stdlib_module_names) | {"__future__"}
+    # ``dataclass(slots=True)`` needs Python 3.10.
+    assert "slots=True" not in text
+
+
+def test_the_program_constants():
+    assert program.CODE_SERVER_DATA_DIR == "/var/lib/code-server"
+    assert program.WORKSPACE_HOME == retirement.WORKSPACE_HOME
+    assert (program.TERM_WAIT_SECONDS, program.KILL_WAIT_SECONDS) == (10.0, 5.0)
+    assert program.POLL_SECONDS == 0.2
+
+
+# --- the wrapper -------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_result_mapping(monkeypatch):
+    statuses = iter([0, 3, None, 2, 4, 1])
+    calls = []
+
+    async def run(**kwargs):
+        calls.append(kwargs)
+        return next(statuses)
+
+    monkeypatch.setattr(retirement, "run_pinned_workspace_command", run)
+
+    results = [
+        await quiesce.quiesce_job_workspace(
+            host="192.0.2.1",
+            port=30022,
+            host_key_fingerprint="SHA256:" + "a" * 43,
+            timeout_seconds=45.0,
+        )
+        for _ in range(6)
+    ]
+
+    assert results == [
+        quiesce.QuiesceResult(True, "ok", 0),
+        quiesce.QuiesceResult(False, "survivors", 1),
+        quiesce.QuiesceResult(False, "ssh_failed", 0),
+        quiesce.QuiesceResult(False, "refused", 0),
+        quiesce.QuiesceResult(False, "credentials", 0),
+        quiesce.QuiesceResult(False, "credentials", 0),
+    ]
+    assert calls[0] == {
+        "host": "192.0.2.1",
+        "port": 30022,
+        "host_key_fingerprint": "SHA256:" + "a" * 43,
+        "command": quiesce.quiesce_command(),
+        "operation": "job workspace quiesce",
+        "timeout_seconds": 45.0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_the_quiesce_reaches_a_pinned_endpoint_and_reads_its_status(
+    monkeypatch, tmp_path
+):
+    # A real SSH server that records the command and answers 3; it never
+    # runs anything.
+    asyncssh = pytest.importorskip("asyncssh")
+    server_key = asyncssh.generate_private_key("ssh-ed25519")
+    client_key = tmp_path / "client-key"
+    client_key.write_bytes(
+        asyncssh.generate_private_key("ssh-ed25519").export_private_key()
+    )
+    monkeypatch.setattr(retirement, "resolve_ssh_key_path", lambda: str(client_key))
+    commands = []
+
+    class Server(asyncssh.SSHServer):
+        def begin_auth(self, _username):
+            return False
+
+    def answer(process):
+        commands.append(process.command)
+        process.exit(3)
+
+    server = await asyncssh.create_server(
+        Server, "127.0.0.1", 0, server_host_keys=[server_key], process_factory=answer
+    )
+    try:
+        result = await quiesce.quiesce_job_workspace(
+            host="127.0.0.1",
+            port=server.get_port(),
+            host_key_fingerprint=server_key.get_fingerprint("sha256"),
+        )
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert result == quiesce.QuiesceResult(False, "survivors", 1)
+    assert commands == [quiesce.quiesce_command()]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fingerprint", ["", "MD5:aa", "sha256:" + "a" * 43, None])
+async def test_run_pinned_workspace_command_refuses_without_a_fingerprint(
+    monkeypatch, fingerprint
+):
+    class AsyncSSH:
+        @staticmethod
+        async def connect(*_args, **_kwargs):  # pragma: no cover - must not run
+            raise AssertionError("connected without a pinned host key")
+
+    monkeypatch.setattr(retirement, "asyncssh", AsyncSSH())
+    monkeypatch.setattr(retirement, "resolve_ssh_key_path", lambda: "/test/key")
+
+    assert (
+        await retirement.run_pinned_workspace_command(
+            host="192.0.2.1",
+            port=30022,
+            host_key_fingerprint=fingerprint,
+            command="true",
+            operation="test",
+        )
+        is None
+    )
+
+
+class _Connection:
+    def __init__(self, exit_status):
+        self.exit_status = exit_status
+        self.runs = []
+
+    async def run(self, command, **kwargs):
+        self.runs.append((command, kwargs))
+        return type("Completed", (), {"exit_status": self.exit_status})()
+
+    def close(self):
+        return None
+
+    async def wait_closed(self):
+        return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_status", [0, 3, 4])
+async def test_run_pinned_workspace_command_returns_the_remote_status(
+    monkeypatch, exit_status
+):
+    connection = _Connection(exit_status)
+
+    class AsyncSSH:
+        @staticmethod
+        async def connect(*_args, **_kwargs):
+            return connection
+
+    monkeypatch.setattr(retirement, "asyncssh", AsyncSSH())
+    monkeypatch.setattr(retirement, "resolve_ssh_key_path", lambda: "/test/key")
+
+    status = await retirement.run_pinned_workspace_command(
+        host="192.0.2.1",
+        port=30022,
+        host_key_fingerprint="SHA256:" + "a" * 43,
+        command="exit 3",
+        operation="test",
+        timeout_seconds=45.0,
+    )
+
+    assert status == exit_status
+    assert connection.runs == [("exit 3", {"check": False, "timeout": 45.0})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout_seconds", [0, -1.0, float("nan"), float("inf"), True])
+async def test_run_pinned_workspace_command_refuses_a_bad_timeout(
+    monkeypatch, timeout_seconds
+):
+    class AsyncSSH:
+        @staticmethod
+        async def connect(*_args, **_kwargs):  # pragma: no cover - must not run
+            raise AssertionError("connected with a bad timeout")
+
+    monkeypatch.setattr(retirement, "asyncssh", AsyncSSH())
+    monkeypatch.setattr(retirement, "resolve_ssh_key_path", lambda: "/test/key")
+
+    assert (
+        await retirement.run_pinned_workspace_command(
+            host="192.0.2.1",
+            port=30022,
+            host_key_fingerprint="SHA256:" + "a" * 43,
+            command="true",
+            operation="test",
+            timeout_seconds=timeout_seconds,
+        )
+        is None
+    )
+
+
+# --- ``tree:<pid>`` mode on processes this test owns ------------------------
+
+
+def _never_signal(monkeypatch):
+    def refuse(pid, sig):  # pragma: no cover - must not run
+        raise AssertionError(f"signalled {pid} with {sig}")
+
+    monkeypatch.setattr(os, "kill", refuse)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "tree:1",
+        "tree:0",
+        "tree:-5",
+        "tree:abc",
+        "tree:",
+        "tree:+7",
+        "tree: 7",
+        "tree:٣",
+        f"tree:{os.getpid()}",
+        f"tree:{os.getppid()}",
+    ],
+)
+def test_tree_mode_refuses_an_unsafe_root(monkeypatch, mode):
+    _never_signal(monkeypatch)
+
+    assert program.main(["prog", mode]) == 2
+
+
+def test_tree_mode_refuses_every_ancestor(monkeypatch):
+    _never_signal(monkeypatch)
+    by_pid = {proc.pid: proc for proc in program.read_processes()}
+    ancestors = []
+    pid = os.getppid()
+    while pid > 1 and pid in by_pid:
+        ancestors.append(pid)
+        pid = by_pid[pid].ppid
+    assert ancestors
+
+    for pid in ancestors:
+        assert program.main(["prog", f"tree:{pid}"]) == 2
+
+
+@pytest.mark.parametrize("argv", [["prog"], ["prog", "tree:5", "x"], ["prog", "all"]])
+def test_a_wrong_argument_is_refused(monkeypatch, argv):
+    _never_signal(monkeypatch)
+
+    assert program.main(argv) == 2
+
+
+_WRITER = r"""
+import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1], isolation_level=None)
+db.execute("PRAGMA journal_mode=WAL")
+db.execute("CREATE TABLE IF NOT EXISTS rows (id INTEGER PRIMARY KEY, payload TEXT)")
+while True:
+    db.execute("INSERT INTO rows (payload) VALUES (?)", ("x" * 256,))
+    time.sleep(0.002)
+"""
+
+
+def _running(pid):
+    """True while the process exists and is not a zombie."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as handle:
+            status = handle.read()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    state = next(
+        line.split(":", 1)[1].strip()
+        for line in status.splitlines()
+        if line.startswith("State:")
+    )
+    return not state.startswith(("Z", "X"))
+
+
+def _rows(database):
+    try:
+        with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as db:
+            return db.execute("SELECT count(*) FROM rows").fetchone()[0]
+    except sqlite3.Error:
+        return 0
+
+
+@pytest.mark.skipif(
+    not (shutil.which("tar") and shutil.which("zstd") and sqlite3),
+    reason="needs tar and zstd for the snapshot pipeline and sqlite3 for the writer",
+)
+def test_a_writer_is_stopped_and_the_archive_is_whole(tmp_path):
+    # The strict pipeline excludes /tmp/*, where pytest's tmp_path lives, so
+    # the home is made under the user's home directory, as the other strict
+    # capture tests do.
+    with tempfile.TemporaryDirectory(prefix="quiesce-", dir=Path.home()) as root:
+        home = Path(root) / "home"
+        home.mkdir()
+        database = home / "rows.sqlite"
+        wrapper = subprocess.Popen(
+            [
+                "bash",
+                "-c",
+                f"{shlex.quote(sys.executable)} -c {shlex.quote(_WRITER)} "
+                f"{shlex.quote(str(database))} & wait",
+            ],
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 30
+            while _rows(database) < 100:
+                assert time.monotonic() < deadline, "the writer never wrote"
+                # Read from /proc, never poll(): the wrapper stays unreaped,
+                # so its pid, the group id, cannot pass to another process.
+                assert _running(wrapper.pid), "the writer tree ended by itself"
+                time.sleep(0.05)
+            writers = [
+                proc.pid
+                for proc in program.read_processes()
+                if proc.ppid == wrapper.pid
+            ]
+            assert len(writers) == 1
+
+            # By file path, in isolated mode as in the workspace, in a process
+            # of its own: never main() in this process with a tree argument.
+            stopped = subprocess.run(
+                [sys.executable, "-I", str(PROGRAM_FILE), f"tree:{wrapper.pid}"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+
+            assert stopped.returncode == 0, stopped.stderr
+            assert json.loads(stopped.stdout) == {"targets": 2, "survivors": 0}
+            assert not _running(writers[0])
+            assert not _running(wrapper.pid)
+
+            archive = tmp_path / "home.tar.zst"
+            with archive.open("wb") as output:
+                captured = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        _snapshot_tar_pipeline([str(home)], strict_terminal=True),
+                    ],
+                    stdout=output,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                    timeout=60,
+                )
+            assert captured.returncode == 0, captured.stderr.decode(errors="replace")
+        finally:
+            # Only this test's own group: started with start_new_session, and
+            # its leader, the wrapper, is unreaped until wait() below.
+            with suppress(ProcessLookupError):
+                os.killpg(wrapper.pid, signal.SIGKILL)
+            wrapper.wait(timeout=10)
+
+    # SIGTERM was enough: the wrapper died of it, or exited with the writer's
+    # SIGTERM status when the writer went first; never SIGKILL.
+    assert wrapper.returncode in (-signal.SIGTERM, 128 + signal.SIGTERM)
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    subprocess.run(
+        [
+            "bash",
+            "-o",
+            "pipefail",
+            "-c",
+            f"zstd -dc -- {shlex.quote(str(archive))} | tar -xf - -C {shlex.quote(str(restored))}",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=60,
+    )
+    copy = next(restored.rglob("rows.sqlite"))
+    with closing(sqlite3.connect(copy)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert db.execute("SELECT count(*) FROM rows").fetchone()[0] >= 100

@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import logging
+import math
 import secrets
 import shlex
 
@@ -80,6 +81,22 @@ def _whole_workspace_retirement(home_path: str) -> str:
     )
 
 
+def whole_workspace_agent_retirement_command(home_path: str) -> str:
+    """Retire every managed ssh-agent of a workspace, then prove zero.
+
+    A ``set -eu`` script: it stops at the first failure with that status.
+    Run it as a command of its own (alone, or as a subshell statement whose
+    status is read afterwards); in a tested position such as ``( … ) || x``
+    the shell ignores ``set -e`` and a failed retirement would go unnoticed.
+    """
+
+    return (
+        _whole_workspace_retirement(home_path)
+        + "; "
+        + managed_repository_agent_zero_command(home_path=home_path)
+    )
+
+
 async def retire_managed_repository_processes(
     *,
     host: str,
@@ -90,16 +107,11 @@ async def retire_managed_repository_processes(
 ) -> bool:
     """Retire and independently prove zero on one pinned runtime endpoint."""
 
-    command = (
-        _whole_workspace_retirement(home_path)
-        + "; "
-        + managed_repository_agent_zero_command(home_path=home_path)
-    )
     return await _run_pinned(
         host=host,
         port=port,
         host_key_fingerprint=host_key_fingerprint,
-        command=command,
+        command=whole_workspace_agent_retirement_command(home_path),
         operation=operation,
     )
 
@@ -289,6 +301,36 @@ async def _run_pinned(
 ) -> bool:
     """Run one credential-free command on an endpoint whose host key is pinned."""
 
+    return (
+        await run_pinned_workspace_command(
+            host=host,
+            port=port,
+            host_key_fingerprint=host_key_fingerprint,
+            command=command,
+            operation=operation,
+        )
+        == 0
+    )
+
+
+async def run_pinned_workspace_command(
+    *,
+    host: str,
+    port: int,
+    host_key_fingerprint: str,
+    command: str,
+    operation: str,
+    timeout_seconds: float = 20.0,
+) -> int | None:
+    """Run one credential-free command on an endpoint whose host key is pinned.
+
+    Returns the remote exit status (asyncssh reports ``-1`` for a command
+    ended by a signal), or None when the SSH authority was incomplete, the
+    transport failed or the time ran out. The command may run for
+    ``timeout_seconds``; connecting and running together get ten seconds
+    more.
+    """
+
     key_path = resolve_ssh_key_path()
     if (
         asyncssh is None
@@ -302,11 +344,18 @@ async def _run_pinned(
         or not host_key_fingerprint.startswith("SHA256:")
     ):
         logger.warning("%s refused without exact SSH authority", operation)
-        return False
+        return None
+    if (
+        isinstance(timeout_seconds, bool)
+        or not isinstance(timeout_seconds, int | float)
+        or not 0 < timeout_seconds < math.inf
+    ):
+        logger.warning("%s refused: the timeout must be a positive number", operation)
+        return None
 
     connection = None
     try:
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(timeout_seconds + 10):
             connection = await asyncssh.connect(
                 host,
                 port=port,
@@ -318,17 +367,16 @@ async def _run_pinned(
                 connect_timeout=10,
                 login_timeout=15,
             )
-            result = await connection.run(command, check=False, timeout=20)
-        if result.exit_status == 0:
-            return True
-        logger.warning("%s failed with rc=%d", operation, result.exit_status)
-        return False
+            result = await connection.run(command, check=False, timeout=timeout_seconds)
+        if result.exit_status != 0:
+            logger.warning("%s failed with rc=%s", operation, result.exit_status)
+        return result.exit_status
     except TimeoutError:
         logger.warning("%s timed out", operation)
-        return False
+        return None
     except Exception:
         logger.warning("%s failed", operation, exc_info=True)
-        return False
+        return None
     finally:
         if connection is not None:
             connection.close()
@@ -338,6 +386,8 @@ async def _run_pinned(
 
 __all__ = [
     "retire_managed_repository_processes",
+    "run_pinned_workspace_command",
     "scrub_workspace_credentials",
+    "whole_workspace_agent_retirement_command",
     "workspace_credential_scrub_command",
 ]
