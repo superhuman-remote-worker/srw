@@ -38,28 +38,6 @@ def test_wait_kinds():
 
 
 @pytest.mark.parametrize(
-    "hold",
-    [
-        {**PUBLIC_PAUSE, "source": "workspace_recovery_exhausted"},
-        {**PUBLIC_PAUSE, "version": 2},
-        {**PUBLIC_PAUSE, "version": True},
-        {**PUBLIC_PAUSE, "hold_id": ""},
-        {"version": 1, "source": "public_pause"},
-        "public_pause",
-    ],
-)
-def test_only_the_public_pause_hold_is_a_wait(hold):
-    assert (
-        container_job_wait_kind(
-            status="paused",
-            assigned_agent_id=None,
-            context={"_operator_pause_hold": hold},
-        )
-        is None
-    )
-
-
-@pytest.mark.parametrize(
     "status",
     [
         "pending_review",

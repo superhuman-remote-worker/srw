@@ -8,11 +8,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from shared.operator_pause_hold import (
-    OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
-    OPERATOR_PAUSE_HOLD_VERSION,
-)
-from shared.worker_execution_hold import WORKER_EXECUTION_HOLD_KEY
+from shared.operator_pause_hold import public_pause_hold_current
 from shared.workspace_idle_policy import RuntimeIdentity
 
 _WAIT_KIND_BY_STATUS = {
@@ -21,38 +17,18 @@ _WAIT_KIND_BY_STATUS = {
 }
 
 
-def _public_pause_held(context: dict) -> bool:
-    """A hold the public Pause wrote, and no worker execution hold.
-
-    The same rule as the idle-owner check of
-    ``PostgresDB.prepare_managed_repository_workspace_cleanup_intent``: only
-    a person's explicit Resume lifts this hold. A recovery hold (another
-    ``source``) or an unknown command outcome is not a wait for a person.
-    """
-    if not isinstance(context, dict) or WORKER_EXECUTION_HOLD_KEY in context:
-        return False
-    pause = context.get(OPERATOR_PAUSE_HOLD_CONTEXT_KEY)
-    return (
-        isinstance(pause, dict)
-        and type(pause.get("version")) is int
-        and pause["version"] == OPERATOR_PAUSE_HOLD_VERSION
-        and pause.get("source") == "public_pause"
-        and isinstance(pause.get("hold_id"), str)
-        and bool(pause["hold_id"])
-    )
-
-
 def container_job_wait_kind(
     *, status: str, assigned_agent_id: object, context: dict
 ) -> str | None:
     """The idle wait kind of a job that waits for a person; None otherwise.
 
-    A job with an assigned agent is never waiting, whatever its status.
+    A job with an assigned agent is never waiting, whatever its status. A
+    ``paused`` job waits only under :func:`public_pause_hold_current`.
     """
     if assigned_agent_id is not None:
         return None
     if status == "paused":
-        return "human_pause" if _public_pause_held(context) else None
+        return "human_pause" if public_pause_hold_current(context) else None
     return _WAIT_KIND_BY_STATUS.get(status)
 
 

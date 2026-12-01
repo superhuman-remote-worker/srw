@@ -17,6 +17,7 @@ belongs to the VM idle path and is never touched.
 from __future__ import annotations
 
 import json
+import logging
 from uuid import UUID, uuid4
 
 from orchestrator.services.container_idle_settings import (
@@ -28,6 +29,8 @@ from shared.container_idle_wait import (
 )
 from shared.workspace_idle_policy import IdlePolicyError, read_episode
 from shared.workspace_idle_store import apply_idle_transition_on_conn
+
+logger = logging.getLogger(__name__)
 
 
 def _decoded(value):
@@ -118,7 +121,8 @@ async def reconcile_container_job_wait_on_conn(conn, *, job_id: UUID) -> str:
             expected_episode_id=episode.episode_id,
         )
         return "rebound"
-    except IdlePolicyError:
+    except IdlePolicyError as exc:
+        logger.info("Idle episode of job %s left as it is: %s", job_id, exc)
         return "none"
 
 

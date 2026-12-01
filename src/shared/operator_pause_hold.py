@@ -202,6 +202,33 @@ def explicit_resume_hold_source(context: Any) -> str | None:
     return None
 
 
+def public_pause_hold_current(context: dict) -> bool:
+    """Whether a person's public Pause holds the job, and nothing else does.
+
+    True only for a well-formed hold the public Pause wrote (this version,
+    ``source == "public_pause"``, a non-empty ``hold_id``) and no worker
+    execution hold. A recovery hold (another ``source``) or an unknown
+    command outcome is not a wait for a person, unlike
+    :func:`operator_pause_hold_present`, which any shape satisfies.
+
+    The idle-owner check of the cleanup admission in
+    ``PostgresDB.prepare_managed_repository_workspace_cleanup_intent``
+    carries this same rule inline, ported unchanged from its source commit;
+    it is to be folded into this function when that branch merges.
+    """
+    if not isinstance(context, dict) or WORKER_EXECUTION_HOLD_KEY in context:
+        return False
+    pause = context.get(OPERATOR_PAUSE_HOLD_CONTEXT_KEY)
+    return (
+        isinstance(pause, dict)
+        and type(pause.get("version")) is int
+        and pause["version"] == OPERATOR_PAUSE_HOLD_VERSION
+        and pause.get("source") == "public_pause"
+        and isinstance(pause.get("hold_id"), str)
+        and bool(pause["hold_id"])
+    )
+
+
 def operator_pause_lift_already_consumed(
     job: Mapping[str, Any] | None, token: str, *, feedback: str | None
 ) -> bool:
@@ -250,4 +277,5 @@ __all__ = [
     "operator_pause_hold_present_sql",
     "operator_pause_lift_already_consumed",
     "operator_pause_lift_token",
+    "public_pause_hold_current",
 ]

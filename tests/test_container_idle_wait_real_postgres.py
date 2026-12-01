@@ -1,6 +1,7 @@
 """The idle episode of a waiting container job, kept by the lifecycle tick."""
 
 import json
+import logging
 from datetime import datetime
 from uuid import UUID, uuid4
 
@@ -176,23 +177,62 @@ async def test_reconcile_exits_when_the_wait_ended(db):
     )
 
 
+async def write_past_the_guards(db, query, *args):
+    """A fixture write the runtime-authority guards would refuse.
+
+    The subject is the episode, not the runtime authority: a real new Pod or
+    a Pod leaving `ready` needs the retirement and creation protocols, which
+    their own suites cover. Only this one write skips the guards.
+    """
+    async with db.acquire() as conn, conn.transaction():
+        await conn.execute("SET LOCAL session_replication_role = 'replica'")
+        await conn.execute(query, *args)
+
+
 async def move_to_a_new_pod(db, job_id):
     """Give the job a new Pod UID and binding generation; returns both."""
     uid, generation = str(uuid4()), str(uuid4())
-    async with db.acquire() as conn, conn.transaction():
-        # The subject is the episode, not the runtime authority: a real new
-        # Pod needs the old one retired and a new creation reservation, which
-        # their own suites cover. Only this fixture write skips the guards.
-        await conn.execute("SET LOCAL session_replication_role = 'replica'")
-        await conn.execute(
-            "UPDATE jobs SET context=jsonb_set(jsonb_set(context,"
-            "'{workspace_container,_runtime_incarnation}',to_jsonb($2::text)),"
-            "'{_workspace_binding,generation}',to_jsonb($3::text)) WHERE id=$1",
-            job_id,
-            uid,
-            generation,
-        )
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(jsonb_set(context,"
+        "'{workspace_container,_runtime_incarnation}',to_jsonb($2::text)),"
+        "'{_workspace_binding,generation}',to_jsonb($3::text)) WHERE id=$1",
+        job_id,
+        uid,
+        generation,
+    )
     return uid, generation
+
+
+@pytest.mark.asyncio
+async def test_reconcile_exits_when_the_pod_is_no_longer_ready(db):
+    job_id = await waiting_job(db, "pending_review")
+    assert await reconcile(db, job_id) == "entered"
+
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,"
+        "'{workspace_container,status}','\"failed\"') WHERE id=$1",
+        job_id,
+    )
+    assert await reconcile(db, job_id) == "exited"
+    row = await job_row(db, job_id)
+    assert row["status"] == "pending_review"
+    assert row["workspace_idle_revision"] == 2
+    assert row["workspace_idle_episode"] is None
+
+
+@pytest.mark.asyncio
+async def test_reconcile_exits_on_the_old_pod_when_the_wait_ended_on_a_new_one(db):
+    job_id = await waiting_job(db, "pending_review")
+    assert await reconcile(db, job_id) == "entered"
+
+    await set_status(db, job_id, "reviewing")
+    await move_to_a_new_pod(db, job_id)
+    assert await reconcile(db, job_id) == "exited"
+    row = await job_row(db, job_id)
+    assert row["workspace_idle_revision"] == 2
+    assert row["workspace_idle_episode"] is None
 
 
 @pytest.mark.asyncio
@@ -305,3 +345,27 @@ async def test_a_vm_episode_is_left_alone(db, status):
 @pytest.mark.asyncio
 async def test_a_missing_row_is_none(db):
     assert await reconcile(db, uuid4()) == "none"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_transition_is_logged(db, caplog):
+    job_id = await waiting_job(db, "pending_review")
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET workspace_idle_revision=1,"
+        "workspace_idle_episode='{\"version\": 1}'::jsonb WHERE id=$1",
+        job_id,
+    )
+    before = await job_row(db, job_id)
+    caplog.set_level(
+        logging.INFO, logger="orchestrator.services.container_idle_source_events"
+    )
+    assert await reconcile(db, job_id) == "none"
+    assert await job_row(db, job_id) == before
+    refused = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "orchestrator.services.container_idle_source_events"
+    ]
+    assert len(refused) == 1
+    assert str(job_id) in refused[0] and "invalid_idle_state" in refused[0]
