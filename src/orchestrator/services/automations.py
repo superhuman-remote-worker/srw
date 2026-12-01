@@ -64,13 +64,40 @@ OWNER_CONNECTORS_UNAVAILABLE = (
 )
 
 
+def _is_transient_database_error(exc: BaseException) -> bool:
+    """A database or pool error that a later attempt is likely to pass.
+
+    ``create_job_from_automation`` works on pooled connections of its own, so
+    such an error leaves the cron tick's claim connection healthy: without
+    this, the tick would record the error and the run would be lost.
+    """
+    import asyncpg
+
+    return isinstance(
+        exc,
+        (
+            TimeoutError,  # pool acquire, statement deadline
+            ConnectionError,
+            asyncpg.PostgresConnectionError,
+            asyncpg.InterfaceError,  # connection closed under the caller
+            asyncpg.TooManyConnectionsError,
+            asyncpg.CannotConnectNowError,
+            asyncpg.TransactionRollbackError,  # deadlock, serialization failure
+            asyncpg.LockNotAvailableError,
+            asyncpg.QueryCanceledError,
+        ),
+    )
+
+
 def classify_fire_error(exc: BaseException) -> tuple[str, str]:
     """Sort an error of :func:`create_job_from_automation` for its two callers.
 
     Returns ``(kind, text)``:
 
-    * ``("retry", "")``: transient, nothing is recorded. The cron tick rolls
-      back and claims the row again on its next pass.
+    * ``("retry", text)``: transient, nothing is recorded. The cron tick rolls
+      back and claims the row again on its next pass (a bounded number of
+      times, see ``cron_dispatcher.MAX_FIRE_RETRIES``). ``text`` is set when
+      there is something to tell a person who clicked Run now.
     * ``("refused", reason)``: the fire cannot run as the automation is set up
       now, and the owner or an administrator can change that. The cron tick
       records the reason as the automation's last status and moves on to the
@@ -81,13 +108,26 @@ def classify_fire_error(exc: BaseException) -> tuple[str, str]:
       surface as the server error it is.
     """
     from orchestrator.services.datasource_policy import DatasourceUnavailableError
+    from orchestrator.services.datasource_policy_errors import (
+        DatasourceMaterializationAuthorizationError,
+        DatasourcePolicyConflictError,
+    )
     from orchestrator.services.manifest_workspace_selection import (
         WorkspaceSelectionRace,
     )
 
     if isinstance(exc, WorkspaceSelectionRace):
         return "retry", ""
-    if isinstance(exc, DatasourceUnavailableError):
+    if isinstance(exc, DatasourcePolicyConflictError):
+        # A connector's policy changed between the selection and the insert.
+        return "retry", str(exc)
+    if _is_transient_database_error(exc):
+        return "retry", ""
+    if isinstance(
+        exc, (DatasourceUnavailableError, DatasourceMaterializationAuthorizationError)
+    ):
+        # The second is the first one's race: the owner lost approval or the
+        # project between the policy check and the insert.
         return "refused", OWNER_CONNECTORS_UNAVAILABLE
     if isinstance(exc, ExpertSelectionError):
         return "refused", f"Not run: {exc}"

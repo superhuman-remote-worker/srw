@@ -677,9 +677,11 @@ async def run_now(
         # left the project, its expert is gone) is the caller's to fix: say
         # why, as the cron tick records it, where this used to be a 500.
         kind, reason = classify_fire_error(exc)
-        if kind != "refused":
-            raise
-        raise HTTPException(status_code=409, detail=reason) from exc
+        if kind == "refused" or (kind == "retry" and reason):
+            # The second case is a connector policy that changed under the
+            # click: nothing was created, and trying again resolves it.
+            raise HTTPException(status_code=409, detail=reason) from exc
+        raise
     if job is None:
         # The service skips-and-logs rather than raising, because its other
         # caller is a cron tick with nobody to answer. Run-now DOES have a

@@ -36,6 +36,7 @@ from zoneinfo import ZoneInfo
 from croniter import croniter
 
 from orchestrator.services.automations import (
+    FIRE_FAILED_STATUS,
     classify_fire_error,
     create_job_from_automation,
 )
@@ -55,6 +56,30 @@ TICK_SECONDS = int(os.getenv("AUTOMATIONS_TICK_SECONDS", "60"))
 # the orchestrator; if we ever legitimately hit this cap we should
 # investigate before raising it.
 MAX_FIRES_PER_TICK = int(os.getenv("AUTOMATIONS_MAX_FIRES_PER_TICK", "50"))
+
+
+# A transient error (a selection race, a connector policy that changed under
+# the fire, a database hiccup) keeps the row for the next tick. Bounded per
+# scheduled slot: a row that kept "retrying" would be first in the queue on
+# every tick and hold up every other cron automation, which is the failure
+# this dispatcher must not have. After the last retry the error is recorded
+# like any other and the schedule advances.
+MAX_FIRE_RETRIES = int(os.getenv("AUTOMATIONS_MAX_FIRE_RETRIES", "3"))
+# automation id -> (the slot being retried, attempts so far). Per process; a
+# second replica counts for itself, so a slot is tried at most
+# MAX_FIRE_RETRIES + 1 times per replica.
+_fire_retries: dict[str, tuple[datetime, int]] = {}
+
+
+def _retry_allowed(automation_id: str, scheduled_for: datetime) -> bool:
+    """Count one more transient failure of this slot; False when it used up
+    its retries."""
+    slot, attempts = _fire_retries.get(automation_id, (scheduled_for, 0))
+    if slot != scheduled_for:
+        attempts = 0
+    attempts += 1
+    _fire_retries[automation_id] = (scheduled_for, attempts)
+    return attempts <= MAX_FIRE_RETRIES
 
 
 # Callback type: invoked once per tick after at least one job was created.
@@ -228,7 +253,7 @@ async def _process_one_due_automation(
                         # put it first in the queue again on every tick, and
                         # every other cron automation of the installation
                         # would wait behind it. Only a transient error keeps
-                        # the row for the next pass.
+                        # the row for the next pass, and only a few times.
                         try:
                             job = await create_job_from_automation(
                                 db, row, trigger_kind="cron"
@@ -236,7 +261,13 @@ async def _process_one_due_automation(
                         except Exception as exc:
                             kind, reason = classify_fire_error(exc)
                             if kind == "retry":
-                                raise
+                                if _retry_allowed(automation_id, scheduled_for):
+                                    raise
+                                kind = "failed"
+                                reason = FIRE_FAILED_STATUS.format(
+                                    error=type(exc).__name__
+                                )
+                            _fire_retries.pop(automation_id, None)
                             if kind == "refused":
                                 # Configuration, not an outage: the owner or
                                 # an administrator can change it.
@@ -270,6 +301,7 @@ async def _process_one_due_automation(
                                     next_run_at=next_run,
                                 )
                             else:
+                                _fire_retries.pop(automation_id, None)
                                 await db.advance_automation_after_fire(
                                     conn,
                                     automation_id,

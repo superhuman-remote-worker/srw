@@ -407,6 +407,47 @@ class TestClassifyFireError:
         assert reason == OWNER_CONNECTORS_UNAVAILABLE
         assert "still an approved member of the project" in reason
 
+    def test_a_policy_that_changed_under_the_fire_is_retried_and_says_so(self):
+        from orchestrator.services.automations import classify_fire_error
+        from orchestrator.services.datasource_policy_errors import (
+            DatasourcePolicyConflictError,
+        )
+
+        error = DatasourcePolicyConflictError("Connector policy changed; try again")
+
+        assert classify_fire_error(error) == (
+            "retry",
+            "Connector policy changed; try again",
+        )
+
+    def test_a_database_hiccup_is_retried(self):
+        import asyncpg
+
+        from orchestrator.services.automations import classify_fire_error
+
+        for error in (
+            asyncpg.DeadlockDetectedError("deadlock detected"),
+            asyncpg.TooManyConnectionsError("too many clients"),
+            asyncpg.ConnectionDoesNotExistError("gone"),
+            TimeoutError("pool acquire"),
+        ):
+            assert classify_fire_error(error) == ("retry", ""), error
+
+    def test_an_owner_who_lost_access_under_the_fire_is_refused_in_the_same_words(
+        self,
+    ):
+        from orchestrator.services.automations import (
+            OWNER_CONNECTORS_UNAVAILABLE,
+            classify_fire_error,
+        )
+        from orchestrator.services.datasource_policy_errors import (
+            DatasourceMaterializationAuthorizationError,
+        )
+
+        error = DatasourceMaterializationAuthorizationError("Work owner gone")
+
+        assert classify_fire_error(error) == ("refused", OWNER_CONNECTORS_UNAVAILABLE)
+
     def test_a_client_error_is_a_refusal_and_a_server_error_is_not(self):
         from fastapi import HTTPException
 
@@ -485,6 +526,30 @@ class TestRunNowSaysWhyAFireCannotRun:
             await self._run_now(monkeypatch, AutomationWorkspaceRefused(422, "No VM"))
 
         assert (excinfo.value.status_code, excinfo.value.detail) == (422, "No VM")
+
+    @pytest.mark.asyncio
+    async def test_a_policy_changed_under_the_click_is_a_409_to_try_again(
+        self, monkeypatch
+    ):
+        from fastapi import HTTPException
+
+        from orchestrator.services.datasource_policy_errors import (
+            DatasourcePolicyConflictError,
+        )
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_now(
+                monkeypatch,
+                DatasourcePolicyConflictError("Connector policy changed; try again"),
+            )
+
+        assert excinfo.value.status_code == 409
+        assert excinfo.value.detail == "Connector policy changed; try again"
+
+    @pytest.mark.asyncio
+    async def test_a_database_hiccup_stays_a_server_error(self, monkeypatch):
+        with pytest.raises(TimeoutError):
+            await self._run_now(monkeypatch, TimeoutError("pool acquire"))
 
     @pytest.mark.asyncio
     async def test_an_unexpected_error_stays_a_server_error(self, monkeypatch):

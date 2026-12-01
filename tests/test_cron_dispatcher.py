@@ -658,6 +658,14 @@ class TestWorkspaceSelectionRace:
         db.create_job.assert_not_awaited()
 
 
+@pytest.fixture(autouse=True)
+def _no_retries_carried_over():
+    """The retry count lives in the dispatcher process; no test inherits one."""
+    cron_dispatcher._fire_retries.clear()
+    yield
+    cron_dispatcher._fire_retries.clear()
+
+
 class TestAFailedFireIsItsOwnRowsProblem:
     """A cron automation whose job cannot be created used to hold up every
     other cron automation of the installation: the error rolled the claim
@@ -790,3 +798,149 @@ class TestAFailedFireIsItsOwnRowsProblem:
         provision.assert_not_awaited()
         db.auto_disable_automation.assert_not_awaited()
         db.skip_automation_fire.assert_not_awaited()
+
+
+class TestATransientErrorKeepsTheRowAFewTimes:
+    """A selection race, a connector policy that changed under the fire or a
+    database hiccup is retried on the next tick, so the run is not lost. The
+    retries are bounded per slot: a row that kept "retrying" would again be
+    first in the queue on every tick and hold up everyone else."""
+
+    AUTOMATION = "22222222-2222-2222-2222-222222222222"
+
+    def _transient_errors(self):
+        import asyncpg
+
+        from orchestrator.services.datasource_policy_errors import (
+            DatasourcePolicyConflictError,
+        )
+        from orchestrator.services.manifest_workspace_selection import (
+            WorkspaceSelectionRace,
+        )
+
+        return [
+            WorkspaceSelectionRace(),
+            DatasourcePolicyConflictError("Connector policy changed"),
+            asyncpg.DeadlockDetectedError("deadlock detected"),
+            asyncpg.TooManyConnectionsError("too many clients"),
+            TimeoutError("pool acquire"),
+            ConnectionResetError("reset"),
+        ]
+
+    def _db(self, slot):
+        db = _make_mock_db(due_row=_make_row(next_run_at=slot))
+        db.refuse_automation_fire = AsyncMock()
+        return db
+
+    @pytest.mark.asyncio
+    async def test_each_kind_is_left_for_the_next_tick(self, monkeypatch) -> None:
+        for error in self._transient_errors():
+            cron_dispatcher._fire_retries.clear()
+            db = self._db(datetime.now(timezone.utc))
+            monkeypatch.setattr(
+                cron_dispatcher,
+                "create_job_from_automation",
+                AsyncMock(side_effect=error),
+            )
+
+            with pytest.raises(type(error)):
+                await _process_one_due_automation(db)
+
+            db.refuse_automation_fire.assert_not_awaited()
+            db.advance_automation_after_fire.assert_not_awaited()
+            db.skip_automation_fire.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_slot_that_keeps_failing_is_recorded_after_its_retries(
+        self, monkeypatch
+    ) -> None:
+        import asyncpg
+
+        slot = datetime.now(timezone.utc)
+        db = self._db(slot)
+        monkeypatch.setattr(
+            cron_dispatcher,
+            "create_job_from_automation",
+            AsyncMock(side_effect=asyncpg.DeadlockDetectedError("deadlock detected")),
+        )
+
+        for _ in range(cron_dispatcher.MAX_FIRE_RETRIES):
+            with pytest.raises(asyncpg.DeadlockDetectedError):
+                await _process_one_due_automation(db)
+        db.refuse_automation_fire.assert_not_awaited()
+
+        # The next tick stops retrying: recorded, advanced, the queue moves.
+        assert await _process_one_due_automation(db) is True
+        recorded = db.refuse_automation_fire.await_args
+        assert recorded.args[1] == self.AUTOMATION
+        assert recorded.kwargs["reason"] == FIRE_FAILED_STATUS.format(
+            error="DeadlockDetectedError"
+        )
+        assert recorded.kwargs["next_run_at"] > slot
+        assert self.AUTOMATION not in cron_dispatcher._fire_retries
+
+    @pytest.mark.asyncio
+    async def test_the_count_belongs_to_one_slot(self, monkeypatch) -> None:
+        from datetime import timedelta
+
+        first = datetime.now(timezone.utc) - timedelta(minutes=10)
+        monkeypatch.setattr(
+            cron_dispatcher,
+            "create_job_from_automation",
+            AsyncMock(side_effect=TimeoutError("pool acquire")),
+        )
+        for _ in range(cron_dispatcher.MAX_FIRE_RETRIES):
+            with pytest.raises(TimeoutError):
+                await _process_one_due_automation(self._db(first))
+
+        # A later slot of the same automation starts counting again.
+        later = self._db(first + timedelta(minutes=5))
+        with pytest.raises(TimeoutError):
+            await _process_one_due_automation(later)
+        later.refuse_automation_fire.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_retry_that_then_fires_leaves_no_count_behind(
+        self, monkeypatch
+    ) -> None:
+        slot = datetime.now(timezone.utc)
+        db = self._db(slot)
+        created = {"id": "11111111-1111-1111-1111-111111111111"}
+        monkeypatch.setattr(
+            cron_dispatcher,
+            "create_job_from_automation",
+            AsyncMock(side_effect=[TimeoutError("pool acquire"), created]),
+        )
+
+        with pytest.raises(TimeoutError):
+            await _process_one_due_automation(db)
+        assert await _process_one_due_automation(db) is True
+
+        db.advance_automation_after_fire.assert_awaited_once()
+        assert cron_dispatcher._fire_retries == {}
+
+    @pytest.mark.asyncio
+    async def test_an_owner_who_lost_the_project_under_the_fire_is_a_refusal(
+        self, monkeypatch
+    ) -> None:
+        """The race of the case this fix started from: the owner is removed
+        between the policy check and the insert."""
+        from orchestrator.services.datasource_policy_errors import (
+            DatasourceMaterializationAuthorizationError,
+        )
+
+        db = self._db(datetime.now(timezone.utc))
+        monkeypatch.setattr(
+            cron_dispatcher,
+            "create_job_from_automation",
+            AsyncMock(
+                side_effect=DatasourceMaterializationAuthorizationError(
+                    "Work owner is no longer authorized"
+                )
+            ),
+        )
+
+        assert await _process_one_due_automation(db) is True
+
+        reason = db.refuse_automation_fire.await_args.kwargs["reason"]
+        assert reason == OWNER_CONNECTORS_UNAVAILABLE
