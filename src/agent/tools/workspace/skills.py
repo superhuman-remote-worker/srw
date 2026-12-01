@@ -208,7 +208,11 @@ def create_skill_tools(context: ToolContext) -> List[Any]:
                     )
                 body = workspace.read_file(skill_md)
                 context.record_file_read(skill_md, body)
-                return f"{_skill_header(skill_name)}\n\n{body}{_script_availability_note(skill_name, body)}"
+                # A bound skill is rendered when it is deployed, except in a
+                # subagent child: it has no instructions channel and gets the
+                # frozen file as it is, so its blocks are resolved here.
+                shown = _body_for_model(skill_name, body, scoped_skills)
+                return f"{_skill_header(skill_name)}\n\n{shown}{_script_availability_note(skill_name, body)}"
             except Exception as e:  # never raise to the model
                 logger.warning("use_skill(%s) failed: %s", skill_name, e)
                 return f"Error loading skill '{skill_name}': {e}"

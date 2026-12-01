@@ -443,6 +443,36 @@ def test_a_configuration_frozen_before_the_list_existed_loads_as_before(tmp_path
     assert "{% if has_shell %}" in out
 
 
+def test_a_childs_bound_framework_skill_is_rendered_when_it_is_loaded(tmp_path):
+    """A subagent child has no instructions channel: its bound skill arrives
+    as the frozen file, so nothing rendered it before the model loads it."""
+    from types import SimpleNamespace
+
+    ws = WorkspaceManager(
+        job_id="t", base_path=tmp_path, backend=FilesystemTestBackend(tmp_path)
+    )
+    ctx = ToolContext(
+        workspace_manager=ws,
+        config={
+            "_resolved_skills": {
+                "menu": [],
+                "files": {"tool-aware": {"SKILL.md": TEMPLATE_BODY}},
+                "templates": ["tool-aware"],
+            }
+        },
+    )
+    ctx._instruction_files = [SimpleNamespace(skill="tool-aware")]
+    ctx._resolved_tool_names = ["run_command"]
+    ws.backend.mkdir("skills/tool-aware")
+    ws.write_file("skills/tool-aware/SKILL.md", TEMPLATE_BODY)
+    use_skill = {t.name: t for t in create_skill_tools(ctx)}["use_skill"]
+
+    out = use_skill.invoke({"skill_name": "tool-aware"})
+
+    assert "Run the script." in out and "Describe the image in words." in out
+    assert "{%" not in out
+
+
 def _bundled_skills() -> dict[str, str]:
     from pathlib import Path
 
