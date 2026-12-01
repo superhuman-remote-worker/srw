@@ -4,6 +4,7 @@ import json
 from uuid import UUID
 from unittest.mock import AsyncMock, Mock
 
+import asyncpg
 import pytest
 
 from orchestrator.services.completion import handle_pod_workspace_recovery
@@ -11,6 +12,7 @@ from orchestrator.services.completion_finalizer import CompletionFinalizer
 from tests import test_container_recovery_cleanup_real_postgres as recovery
 from tests.test_non_pinned_workspace_lifecycle_real_postgres import (
     _create_settled_authoritative_runtime,
+    _execute_pre_0195,
 )
 from tests.test_vm_idle_terminal_review_real_postgres import controls_for
 from tests.test_workspace_report_after_automatic_cleanup_real_postgres import (
@@ -352,3 +354,88 @@ async def test_approve_of_a_released_job_succeeds(db, monkeypatch, tmp_path):
     workspace = approved["context"]["workspace_container"]
     assert workspace["status"] == "deleted"
     assert workspace["_runtime_incarnation"] == runtime
+
+
+async def refusal(db, job_id, sql):
+    """The constraint that refuses ``sql`` on the job; the row stays as it was."""
+
+    read = "SELECT status::text AS status, context FROM jobs WHERE id=$1"
+    before = dict(await db.fetchrow(read, job_id))
+    with pytest.raises(asyncpg.CheckViolationError) as refused:
+        await db.execute(sql, job_id)
+    assert dict(await db.fetchrow(read, job_id)) == before
+    return refused.value.constraint_name
+
+
+@pytest.mark.asyncio
+async def test_a_released_job_cannot_rewrite_its_workspace_identity_as_it_ends(
+    db, monkeypatch
+):
+    released, *_ = await released_job(db, monkeypatch, volume=True)
+
+    assert (
+        await refusal(
+            db,
+            released["id"],
+            "UPDATE jobs SET status='cancelled', context=jsonb_set(context, "
+            "'{workspace_container,pod_name}', '\"workspace-elsewhere\"') WHERE id=$1",
+        )
+        == "managed_repository_workspace_cleanup_in_progress"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_released_job_cannot_wake_its_workspace_as_it_ends(db, monkeypatch):
+    released, *_ = await released_job(db, monkeypatch, volume=True)
+
+    assert (
+        await refusal(
+            db,
+            released["id"],
+            "UPDATE jobs SET status='cancelled', context=jsonb_set(context, "
+            "'{workspace_container,status}', '\"ready\"') WHERE id=$1",
+        )
+        == "managed_repository_retired_workspace_runtime_reactivation"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_released_job_keeps_its_workspace_asleep_until_it_ends(db, monkeypatch):
+    released, *_ = await released_job(db, monkeypatch, volume=True)
+
+    assert (
+        await refusal(
+            db,
+            released["id"],
+            "UPDATE jobs SET context=jsonb_set(context "
+            "#- '{workspace_container,_snapshot_restore_required}' "
+            "#- '{workspace_container,suspended_at}', "
+            "'{workspace_container,status}', '\"deleted\"') WHERE id=$1",
+        )
+        == "managed_repository_retired_workspace_runtime_reactivation"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_record_without_a_status_is_not_exempt(db, monkeypatch):
+    """Without ``status`` the exemption is false, not unknown, so it refuses."""
+
+    released, owner, *_ = await released_job(db, monkeypatch, volume=True)
+    assert await db.cancel_job(owner.id)
+    async with db.acquire() as conn:
+        await _execute_pre_0195(
+            conn,
+            "UPDATE jobs SET context = context #- '{workspace_container,status}' "
+            "WHERE id=$1",
+            released["id"],
+        )
+
+    assert (
+        await refusal(
+            db,
+            released["id"],
+            "UPDATE jobs SET context=jsonb_set(context, "
+            "'{workspace_container,status}', '\"deleted\"') WHERE id=$1",
+        )
+        == "managed_repository_workspace_cleanup_in_progress"
+    )

@@ -16555,7 +16555,7 @@ BEGIN
         -- (0584): its settled `suspended` projection becomes `deleted` with
         -- the same UID while the terminal storage intent for that UID is
         -- pending. Only the status and the dropped restore marker change.
-        suspended_terminal_projection_authorized :=
+        suspended_terminal_projection_authorized := COALESCE((
             source_kind = 'job'
             AND scope_name = 'workspace_container'
             AND old_status = 'suspended'
@@ -16583,7 +16583,8 @@ BEGIN
                    AND intent.runtime_incarnation::TEXT = old_runtime
                    AND intent.target_disposition = 'deleted'
                    AND intent.settled_at IS NULL
-            );
+            )
+        ), FALSE);
         terminal_snapshot_projection_authorized := FALSE;
         IF source_kind = 'thread' AND scope_name = 'workspace_container'
            AND TG_OP = 'UPDATE'
