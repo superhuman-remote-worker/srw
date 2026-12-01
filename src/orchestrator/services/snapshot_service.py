@@ -2109,6 +2109,14 @@ class SnapshotService:
                                 ctx = json.loads(ctx)
                             if ctx.get("snapshot", {}).get("pinned", False):
                                 continue
+                            # D5 (2026-12-01): an unfinished job's snapshot may be its
+                            # only copy. A real retention policy is a follow-up.
+                            if str(job.get("status") or "") not in (
+                                "completed",
+                                "failed",
+                                "cancelled",
+                            ):
+                                continue
 
                         # Check age from manifest
                         manifest = await self.get_manifest(job_id)

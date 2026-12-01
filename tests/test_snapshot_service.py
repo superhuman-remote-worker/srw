@@ -25,6 +25,8 @@ See knowledge-base/knowledge/features/workspace_durability_tiering.md §C2/§C3.
 import hashlib
 import json
 import logging
+import os
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -113,6 +115,10 @@ class FakeS3:
         if src_key not in self.store:
             raise _not_found("CopyObject")
         self.store[Key] = self.store[src_key]
+
+    def copy_object(self, Bucket: str, CopySource: dict, Key: str, **kwargs) -> None:
+        """Plain (non-managed) copy, as ``_soft_delete_snapshot`` uses it."""
+        self.copy(CopySource, Bucket, Key)
 
     def delete_object(self, Bucket: str, Key: str) -> None:
         self.store.pop(Key, None)
@@ -1036,3 +1042,71 @@ class TestStoreReprobe:
 
         assert svc.needs_reprobe is False
         assert await svc.reprobe() is False
+
+
+class TestGcSoftDeleteUnfinishedJobs:
+    """The retention clean-up must not expire the snapshot of a job that is
+    not finished: that snapshot may be the only copy of its workspace."""
+
+    _JOB_ID = "11111111-1111-1111-1111-111111111111"
+
+    def _seed_old_snapshot(self, fake_svc, fake_s3, monkeypatch, job) -> None:
+        monkeypatch.setenv("SNAPSHOT_RETENTION_DAYS", "90")
+        created = datetime.now(timezone.utc) - timedelta(days=200)
+        prefix = f"jobs/{self._JOB_ID}/"
+        fake_s3.store[prefix + "manifest.json"] = json.dumps(
+            {"created_at": created.isoformat()}
+        ).encode()
+        fake_s3.store[prefix + "workspace.tar.zst"] = b"archive"
+        fake_svc._db = MagicMock()
+        fake_svc._db.get_job = AsyncMock(return_value=job)
+
+    async def _run_gc(self, fake_svc) -> dict:
+        stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
+        await fake_svc._gc_soft_delete(
+            datetime.now(timezone.utc),
+            int(os.environ["SNAPSHOT_RETENTION_DAYS"]),
+            stats,
+        )
+        return stats
+
+    @pytest.mark.asyncio
+    async def test_gc_keeps_the_snapshot_of_an_unfinished_job(
+        self, fake_svc, fake_s3, monkeypatch
+    ):
+        self._seed_old_snapshot(
+            fake_svc,
+            fake_s3,
+            monkeypatch,
+            {"status": "pending_review", "context": {}},
+        )
+        before = set(fake_s3.store)
+
+        stats = await self._run_gc(fake_svc)
+
+        assert stats["soft_deleted"] == 0
+        assert stats["errors"] == 0
+        assert set(fake_s3.store) == before
+
+    @pytest.mark.asyncio
+    async def test_gc_expires_the_snapshot_of_a_finished_job(
+        self, fake_svc, fake_s3, monkeypatch
+    ):
+        self._seed_old_snapshot(
+            fake_svc, fake_s3, monkeypatch, {"status": "completed", "context": {}}
+        )
+
+        stats = await self._run_gc(fake_svc)
+
+        assert stats["soft_deleted"] == 1
+        assert not [k for k in fake_s3.store if k.startswith(f"jobs/{self._JOB_ID}/")]
+
+    @pytest.mark.asyncio
+    async def test_gc_expires_a_snapshot_whose_job_row_is_gone(
+        self, fake_svc, fake_s3, monkeypatch
+    ):
+        self._seed_old_snapshot(fake_svc, fake_s3, monkeypatch, None)
+
+        stats = await self._run_gc(fake_svc)
+
+        assert stats["soft_deleted"] == 1
