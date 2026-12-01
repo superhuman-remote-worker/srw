@@ -29,6 +29,7 @@ from pydantic import BaseModel, Field, field_validator
 from orchestrator.security.access import PROJECT_ARCHIVED_DETAIL, require_project_member
 from orchestrator.security.auth import require_approved_user
 from orchestrator.services.automations import (
+    classify_fire_error,
     create_job_from_automation,
     validate_automation_expert_selection,
 )
@@ -664,9 +665,21 @@ async def run_now(
             409, "A live automation fires on an incoming session on its connector"
         )
 
-    job = await create_job_from_automation(
-        dependencies.store, row, trigger_kind="manual"
-    )
+    try:
+        job = await create_job_from_automation(
+            dependencies.store, row, trigger_kind="manual"
+        )
+    except HTTPException:
+        # A workspace refusal or a selection race answers for itself.
+        raise
+    except Exception as exc:
+        # A fire that cannot run as the automation is set up now (its owner
+        # left the project, its expert is gone) is the caller's to fix: say
+        # why, as the cron tick records it, where this used to be a 500.
+        kind, reason = classify_fire_error(exc)
+        if kind != "refused":
+            raise
+        raise HTTPException(status_code=409, detail=reason) from exc
     if job is None:
         # The service skips-and-logs rather than raising, because its other
         # caller is a cron tick with nobody to answer. Run-now DOES have a

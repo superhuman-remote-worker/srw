@@ -36,7 +36,7 @@ from zoneinfo import ZoneInfo
 from croniter import croniter
 
 from orchestrator.services.automations import (
-    AutomationWorkspaceRefused,
+    classify_fire_error,
     create_job_from_automation,
 )
 from orchestrator.services.notification_service import notification_service
@@ -221,30 +221,41 @@ async def _process_one_due_automation(
                         )
                         pending_disable = _build_disable_payload(row, reason)
                     else:
-                        # Fire the job. If create_job_from_automation raises,
-                        # the transaction rolls back and the row stays
-                        # unfired; the next tick will re-claim it.
-                        # At-least-once semantics.
+                        # Fire the job. An error here is this automation's
+                        # alone: it is recorded as the row's last status and
+                        # the schedule advances, so the tick goes on to the
+                        # next due automation. Leaving the row unfired would
+                        # put it first in the queue again on every tick, and
+                        # every other cron automation of the installation
+                        # would wait behind it. Only a transient error keeps
+                        # the row for the next pass.
                         try:
                             job = await create_job_from_automation(
                                 db, row, trigger_kind="cron"
                             )
-                        except AutomationWorkspaceRefused as exc:
-                            # The owner's workspace defaults refused this
-                            # fire. That is configuration, not an outage:
-                            # record it where the owner reads the
-                            # automation's last status and advance, so this
-                            # row can't hold up every later automation.
-                            logger.warning(
-                                "Automation %s fire refused: %s",
-                                automation_id,
-                                exc.detail,
-                            )
+                        except Exception as exc:
+                            kind, reason = classify_fire_error(exc)
+                            if kind == "retry":
+                                raise
+                            if kind == "refused":
+                                # Configuration, not an outage: the owner or
+                                # an administrator can change it.
+                                logger.warning(
+                                    "Automation %s fire refused: %s",
+                                    automation_id,
+                                    reason,
+                                )
+                            else:
+                                logger.exception(
+                                    "Automation %s fire failed; recorded as its "
+                                    "last status, the schedule advances",
+                                    automation_id,
+                                )
                             await db.refuse_automation_fire(
                                 conn,
                                 automation_id,
                                 next_run_at=next_run,
-                                reason=str(exc.detail),
+                                reason=reason,
                             )
                         else:
                             if job is None:

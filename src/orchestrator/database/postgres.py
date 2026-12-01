@@ -69014,11 +69014,12 @@ class PostgresDB:
         next_run_at: datetime,
         reason: str,
     ) -> None:
-        """Advance ``next_run_at`` for a fire the workspace defaults refused.
+        """Advance ``next_run_at`` for a fire that could not create its job.
 
-        Like ``skip_automation_fire``, but the refusal is the owner's to fix,
-        so it becomes the automation's ``last_status``. The next successful
-        fire clears it.
+        Like ``skip_automation_fire``, but the reason becomes the automation's
+        ``last_status``: a refusal the owner can fix (workspace defaults,
+        connectors, expert), or an error (``services.automations
+        .classify_fire_error``). The next successful fire clears it.
         """
         await conn.execute(
             """

@@ -15,8 +15,14 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from orchestrator.services import cron_dispatcher
+from orchestrator.services.automations import (
+    FIRE_FAILED_STATUS,
+    OWNER_CONNECTORS_UNAVAILABLE,
+)
 from orchestrator.services.cron_dispatcher import (
     _process_one_due_automation,
+    _tick,
     compute_initial_next_run,
     compute_next_run_after,
     validate_cron_expr,
@@ -650,3 +656,137 @@ class TestWorkspaceSelectionRace:
         db.skip_automation_fire.assert_not_awaited()
         db.advance_automation_after_fire.assert_not_awaited()
         db.create_job.assert_not_awaited()
+
+
+class TestAFailedFireIsItsOwnRowsProblem:
+    """A cron automation whose job cannot be created used to hold up every
+    other cron automation of the installation: the error rolled the claim
+    back, left the tick, and the same row came first again a minute later
+    (seen on k3d 2026-11-07 after an automation's owner was removed from its
+    project). The row now records why and moves to its next slot."""
+
+    FIRST = "22222222-2222-2222-2222-222222222222"
+    SECOND = "44444444-4444-4444-4444-444444444444"
+
+    def _two_due_rows(self):
+        now = datetime.now(timezone.utc)
+        first = _make_row(next_run_at=now)
+        second = {**_make_row(next_run_at=now), "id": self.SECOND, "name": "second"}
+        db = _make_mock_db(due_row=None)
+        db.fetch_next_due_cron_automation = AsyncMock(side_effect=[first, second, None])
+        db.refuse_automation_fire = AsyncMock()
+        return db, now
+
+    def _first_fire_raises(self, monkeypatch, error):
+        created = {"id": "11111111-1111-1111-1111-111111111111"}
+        fire = AsyncMock(side_effect=[error, created])
+        monkeypatch.setattr(cron_dispatcher, "create_job_from_automation", fire)
+        return fire
+
+    @pytest.mark.asyncio
+    async def test_the_second_automation_fires_in_the_same_tick(
+        self, monkeypatch
+    ) -> None:
+        from orchestrator.services.datasource_policy import DatasourceUnavailableError
+
+        db, now = self._two_due_rows()
+        fire = self._first_fire_raises(monkeypatch, DatasourceUnavailableError())
+
+        drained = await _tick(db)
+
+        assert drained == 2
+        assert fire.await_count == 2
+        # The first row says why and moves to its next slot ...
+        db.refuse_automation_fire.assert_awaited_once()
+        refused = db.refuse_automation_fire.await_args
+        assert refused.args[1] == self.FIRST
+        assert refused.kwargs["reason"] == OWNER_CONNECTORS_UNAVAILABLE
+        assert refused.kwargs["next_run_at"] > now
+        # ... and the second one ran.
+        db.advance_automation_after_fire.assert_awaited_once()
+        assert db.advance_automation_after_fire.await_args.args[1] == self.SECOND
+
+    @pytest.mark.asyncio
+    async def test_an_unexpected_error_is_recorded_too_and_logged_with_its_trace(
+        self, monkeypatch, caplog
+    ) -> None:
+        db, now = self._two_due_rows()
+        self._first_fire_raises(monkeypatch, RuntimeError("secret detail"))
+
+        with caplog.at_level("ERROR", logger=cron_dispatcher.logger.name):
+            drained = await _tick(db)
+
+        assert drained == 2
+        reason = db.refuse_automation_fire.await_args.kwargs["reason"]
+        assert reason == FIRE_FAILED_STATUS.format(error="RuntimeError")
+        # The owner reads the status; the message stays in the log.
+        assert "secret detail" not in reason
+        failure = [r for r in caplog.records if "fire failed" in r.getMessage()]
+        assert len(failure) == 1 and failure[0].exc_info is not None
+        db.advance_automation_after_fire.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_an_unresolvable_expert_is_a_refusal(self, monkeypatch) -> None:
+        from orchestrator.services.default_experts import ExpertSelectionError
+
+        db, _now = self._two_due_rows()
+        self._first_fire_raises(
+            monkeypatch, ExpertSelectionError("Expert is unavailable")
+        )
+
+        assert await _tick(db) == 2
+
+        reason = db.refuse_automation_fire.await_args.kwargs["reason"]
+        assert reason == "Not run: Expert is unavailable"
+
+    @pytest.mark.asyncio
+    async def test_a_workspace_refusal_keeps_its_own_words(self, monkeypatch) -> None:
+        from orchestrator.services.automations import AutomationWorkspaceRefused
+
+        db, _now = self._two_due_rows()
+        self._first_fire_raises(
+            monkeypatch, AutomationWorkspaceRefused(409, "VM workspaces are off")
+        )
+
+        assert await _tick(db) == 2
+
+        reason = db.refuse_automation_fire.await_args.kwargs["reason"]
+        assert reason == "VM workspaces are off"
+
+    @pytest.mark.asyncio
+    async def test_a_selection_race_still_waits_for_the_next_tick(
+        self, monkeypatch
+    ) -> None:
+        """Transient: nothing is recorded, and the slot is not lost."""
+        from orchestrator.services.manifest_workspace_selection import (
+            WorkspaceSelectionRace,
+        )
+
+        db, _now = self._two_due_rows()
+        self._first_fire_raises(monkeypatch, WorkspaceSelectionRace())
+
+        with pytest.raises(WorkspaceSelectionRace):
+            await _tick(db)
+
+        db.refuse_automation_fire.assert_not_awaited()
+        db.advance_automation_after_fire.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_recorded_failure_creates_no_job_and_provisions_nothing(
+        self, monkeypatch
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        db = _make_mock_db(due_row=_make_row(next_run_at=now))
+        db.refuse_automation_fire = AsyncMock()
+        monkeypatch.setattr(
+            cron_dispatcher,
+            "create_job_from_automation",
+            AsyncMock(side_effect=RuntimeError("boom")),
+        )
+        provision = AsyncMock()
+
+        assert await _process_one_due_automation(db, provision_repo=provision) is True
+
+        provision.assert_not_awaited()
+        db.auto_disable_automation.assert_not_awaited()
+        db.skip_automation_fire.assert_not_awaited()

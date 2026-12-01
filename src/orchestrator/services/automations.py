@@ -47,6 +47,56 @@ class AutomationWorkspaceRefused(HTTPException):
     """
 
 
+#: ``last_status`` of a cron fire that raised an error nobody chose. The
+#: owner cannot act on a traceback, so the text says where one is.
+FIRE_FAILED_STATUS = (
+    "Not run: an internal error stopped this run ({error}). "
+    "The orchestrator log has the details."
+)
+
+#: The connector policy answers with one generic sentence for every cause
+#: (an owner who left the project, an owner who is no longer approved, a
+#: default connector that is gone). The automation's owner needs the causes.
+OWNER_CONNECTORS_UNAVAILABLE = (
+    "Not run: the automation's owner cannot use their connectors in this "
+    "project. Check that the owner is still an approved member of the project "
+    "and that their default connectors still exist."
+)
+
+
+def classify_fire_error(exc: BaseException) -> tuple[str, str]:
+    """Sort an error of :func:`create_job_from_automation` for its two callers.
+
+    Returns ``(kind, text)``:
+
+    * ``("retry", "")``: transient, nothing is recorded. The cron tick rolls
+      back and claims the row again on its next pass.
+    * ``("refused", reason)``: the fire cannot run as the automation is set up
+      now, and the owner or an administrator can change that. The cron tick
+      records the reason as the automation's last status and moves on to the
+      next slot; Run now answers 409 with it.
+    * ``("failed", reason)``: anything else. The cron tick records it the same
+      way, because a row that raises on every tick would otherwise hold up
+      every other cron automation of the installation; Run now lets it
+      surface as the server error it is.
+    """
+    from orchestrator.services.datasource_policy import DatasourceUnavailableError
+    from orchestrator.services.manifest_workspace_selection import (
+        WorkspaceSelectionRace,
+    )
+
+    if isinstance(exc, WorkspaceSelectionRace):
+        return "retry", ""
+    if isinstance(exc, DatasourceUnavailableError):
+        return "refused", OWNER_CONNECTORS_UNAVAILABLE
+    if isinstance(exc, ExpertSelectionError):
+        return "refused", f"Not run: {exc}"
+    if isinstance(exc, HTTPException) and 400 <= exc.status_code < 500:
+        detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
+        return "refused", detail
+    return "failed", FIRE_FAILED_STATUS.format(error=type(exc).__name__)
+
+
 def _experts_db_enabled() -> bool:
     return os.getenv("EXPERTS_DB_ENABLED", "true").lower().strip() in {
         "true",
@@ -375,6 +425,9 @@ async def create_job_from_automation(
 
 __all__ = [
     "AutomationWorkspaceRefused",
+    "FIRE_FAILED_STATUS",
+    "OWNER_CONNECTORS_UNAVAILABLE",
+    "classify_fire_error",
     "create_job_from_automation",
     "validate_automation_expert_selection",
 ]
