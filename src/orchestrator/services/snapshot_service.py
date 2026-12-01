@@ -158,14 +158,45 @@ CREDENTIAL_EXCLUDE_PATTERNS = (
 )
 
 
+_warned_tmp_dirs: set[str] = set()
+
+
 def snapshot_tmp_dir() -> str | None:
     """The directory for archive temp files: ``SNAPSHOT_TMPDIR`` when it names
-    a writable directory, else ``None`` (the system default)."""
+    a writable directory, else ``None`` (the system default, with no bound).
+
+    A set but unusable value logs one warning per process and value.
+    """
 
     path = os.environ.get("SNAPSHOT_TMPDIR", "").strip()
-    if path and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK):
+    if not path:
+        return None
+    if os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK):
         return path
+    if path not in _warned_tmp_dirs:
+        _warned_tmp_dirs.add(path)
+        logger.warning(
+            "SNAPSHOT_TMPDIR %r is not a writable directory; snapshot archives "
+            "use the system temp directory, which has no size bound",
+            path,
+        )
     return None
+
+
+def _tool_error_lines(stderr_tail: bytes, *, limit: int = 2048) -> str:
+    """The lines of an SSH stderr tail that tar or zstd wrote, last ``limit`` bytes.
+
+    ssh's own lines (hosts, addresses, host-key warnings) are dropped: the
+    result is stored where job members can read it.
+    """
+
+    lines = [
+        line
+        for line in stderr_tail.decode(errors="replace").splitlines()
+        if line.lstrip().startswith(("tar:", "zstd:"))
+    ]
+    joined = "\n".join(lines).encode()[-limit:]
+    return joined.decode(errors="replace").replace("\x00", "")
 
 
 def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) -> str:
@@ -1221,10 +1252,10 @@ class SnapshotService:
                     stderr[:500],
                 )
                 failure = f"SSH tar/zstd failed (rc={process.returncode})"
-                # tar's own text, last 2,048 bytes (cut on bytes, not characters).
-                stderr_text = stderr_tail[-2048:].decode(errors="replace").strip()
-                if stderr_text:
-                    failure = f"{failure}: {stderr_text}"
+                # Strict mode only: tar's and zstd's own lines, never ssh's.
+                tool_text = _tool_error_lines(stderr_tail) if strict_terminal else ""
+                if tool_text:
+                    failure = f"{failure}: {tool_text}"
                 await self._record_capture_failure(
                     job_id,
                     failure,

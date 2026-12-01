@@ -17,6 +17,7 @@ from orchestrator.services.snapshot_service import (
     SnapshotService,
     _read_stream_tail,
     _snapshot_tar_pipeline,
+    _tool_error_lines,
     snapshot_tmp_dir,
 )
 
@@ -938,36 +939,101 @@ async def test_capture_archive_is_written_under_the_snapshot_tmp_dir(
     assert calls and calls[0]["dir"] == str(tmp_path)
 
 
-@pytest.mark.asyncio
-async def test_strict_capture_failure_stores_the_tail_of_tars_text() -> None:
+def test_tool_error_lines_keep_only_tar_and_zstd() -> None:
+    tail = (
+        b"Warning: Permanently added '10.42.0.7' (ED25519) to known hosts.\n"
+        b"ssh: connect to host 10.42.0.7 port 22: Connection refused\n"
+        b"tar: /home/agent-host/x: Cannot open: Permission denied\n"
+        b"  zstd: error 70 : Write error\n"
+    )
+    assert _tool_error_lines(tail) == (
+        "tar: /home/agent-host/x: Cannot open: Permission denied\n"
+        "  zstd: error 70 : Write error"
+    )
+
+
+def test_tool_error_lines_edge_cases() -> None:
+    assert _tool_error_lines(b"ssh: nope\nWarning: x\n") == ""
+    many = b"".join(b"tar: file%05d: Cannot open\n" % i for i in range(300))
+    out = _tool_error_lines(many)
+    expected = "\n".join(line for line in many.decode().splitlines()).encode()[-2048:]
+    assert out.encode() == expected
+    assert len(out.encode()) == 2048
+    assert _tool_error_lines(b"tar: a\x00b\n") == "tar: ab"
+
+
+async def _failed_capture(*, strict: bool, stderr: bytes) -> dict:
     service = SnapshotService()
     service._available = True
     service._snapshot_is_available = AsyncMock(return_value=False)
     service._set_snapshot_context = AsyncMock()
-    long_text = b"x" * 5000 + b"tar: /home/agent-host/secret: Cannot open: EACCES"
     failed = _capture_process(stdout=[b"partial"], returncode=2)
-    failed.stderr.read = AsyncMock(side_effect=[long_text, b""])
+    failed.stderr.read = AsyncMock(side_effect=[stderr, b""])
     scan, fingerprint = _host_key_scan_process()
-
     with patch(
         "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
-        new=AsyncMock(side_effect=[scan, failed]),
+        new=AsyncMock(side_effect=[scan, failed] if strict else [failed]),
     ):
-        captured = await service.capture_vm_snapshot(
-            job_id="terminal-thread",
-            ssh_host="10.0.0.5",
-            ssh_port=30022,
-            source_type="pod",
-            entity_type="threads",
-            expected_host_key_fingerprint=fingerprint,
-            strict_terminal=True,
+        kwargs = (
+            dict(
+                source_type="pod",
+                entity_type="threads",
+                expected_host_key_fingerprint=fingerprint,
+                strict_terminal=True,
+            )
+            if strict
+            else dict(source_type="vm")
         )
-
+        captured = await service.capture_vm_snapshot(
+            job_id="terminal-thread", ssh_host="10.0.0.5", ssh_port=22, **kwargs
+        )
     assert captured is False
-    stored = service._set_snapshot_context.await_args_list[-1].args[1]
+    return service._set_snapshot_context.await_args_list[-1].args[1]
+
+
+_MIXED_STDERR = (
+    b"ssh: connect to host 10.0.0.5 port 22: Connection reset\n"
+    b"tar: /home/agent-host/secret: Cannot open: EACCES\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_strict_capture_failure_stores_tars_lines_and_no_ssh_line() -> None:
+    stored = await _failed_capture(strict=True, stderr=_MIXED_STDERR)
     assert stored["status"] == "capture_failed"
-    prefix = "SSH tar/zstd failed (rc=2): "
-    assert stored["error"].startswith(prefix)
-    text = stored["error"][len(prefix) :]
-    assert len(text.encode()) == 2048
-    assert text.endswith("Cannot open: EACCES")
+    assert stored["error"] == (
+        "SSH tar/zstd failed (rc=2): tar: /home/agent-host/secret: Cannot open: EACCES"
+    )
+    assert "ssh:" not in stored["error"]
+
+
+@pytest.mark.asyncio
+async def test_strict_capture_failure_without_tool_lines_keeps_old_text() -> None:
+    stored = await _failed_capture(strict=True, stderr=b"ssh: broken\n")
+    assert stored["error"] == "SSH tar/zstd failed (rc=2)"
+
+
+@pytest.mark.asyncio
+async def test_non_strict_capture_failure_stores_the_old_text() -> None:
+    stored = await _failed_capture(strict=False, stderr=_MIXED_STDERR)
+    assert stored["error"] == "SSH tar/zstd failed (rc=2)"
+
+
+def test_unusable_snapshot_tmp_dir_warns_once(monkeypatch, tmp_path, caplog) -> None:
+    from orchestrator.services import snapshot_service
+
+    monkeypatch.setattr(snapshot_service, "_warned_tmp_dirs", set())
+    missing = str(tmp_path / "missing")
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", missing)
+    with caplog.at_level("WARNING", logger=snapshot_service.logger.name):
+        assert snapshot_tmp_dir() is None
+        assert snapshot_tmp_dir() is None
+    warnings = [r for r in caplog.records if missing in r.getMessage()]
+    assert len(warnings) == 1
+    caplog.clear()
+    monkeypatch.delenv("SNAPSHOT_TMPDIR")
+    with caplog.at_level("WARNING", logger=snapshot_service.logger.name):
+        assert snapshot_tmp_dir() is None
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", "")
+    assert snapshot_tmp_dir() is None
+    assert caplog.records == []

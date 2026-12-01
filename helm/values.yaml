@@ -624,17 +624,19 @@ orchestrator:
   # an image that cannot recognize them.
   vmIdleRelease:
     enabled: false
+  # -- Scratch space for snapshot archives: an emptyDir mounted in the
+  # orchestrator. It holds the archive of a workspace while it is saved or
+  # restored. All captures and restores running at the same time share it, and
+  # the kubelet restarts the orchestrator Pod when it grows past the limit, so
+  # raise the limit where workspaces are large.
+  snapshotTmp:
+    sizeLimit: 32Gi
   # -- Idle release for container workspaces without a volume. A job or Session
   # that has waited for a person longer than waitMinutes has its home folder
   # saved to the snapshot store, checked and its Pod released; Resume, a reply,
   # a message, the IDE or SSH bring it back. Off: nothing new is released;
   # workspaces already released still come back. In this version the switch
   # only starts the idle clock; nothing is released yet.
-  # -- Scratch space for snapshot archives: an emptyDir mounted in the
-  # orchestrator. A capture or restore writes the whole archive here, so the
-  # limit bounds the Pod's use of node disk.
-  snapshotTmp:
-    sizeLimit: 32Gi
   containerIdleRelease:
     enabled: false
     # -- Minutes a workspace stays warm after the wait starts, or after the
