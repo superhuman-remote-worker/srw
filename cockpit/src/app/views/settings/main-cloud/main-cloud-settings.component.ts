@@ -124,7 +124,9 @@ const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
         </p>
       }
 
-      @if (p.configuration.helm.state !== 'matches') {
+      <!-- No active installation: nothing to confirm a replacement of (the
+           first attested one is adopted); the authority alert says why. -->
+      @if (p.configuration.helm.state !== 'matches' && p.configuration.helm.detail !== 'no_active') {
         <p class="helm-note" [attr.data-helm]="p.configuration.helm.state">
           {{ 'settings.cloud.helmNote.' + p.configuration.helm.state | transloco: {instance: p.provider.backend_instance_id} }}
         </p>

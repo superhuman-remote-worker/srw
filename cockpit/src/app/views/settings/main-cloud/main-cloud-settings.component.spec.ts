@@ -187,6 +187,19 @@ describe('MainCloudSettingsComponent', () => {
     expect(text(note)).toContain(PAGE.provider.backend_instance_id!);
   });
 
+  it('asks for no replacement confirmation while no installation is active', () => {
+    // Nothing to replace: the first installation SRW can attest is adopted on
+    // its own, and the authority alert says why none is yet.
+    const page = structuredClone(PAGE);
+    page.provider.backend_instance_id = null;
+    page.authority = {established: false, reason: 'unreachable'};
+    page.configuration.helm = {state: 'differs', backend_id: 'nextcloud', detail: 'no_active'};
+    const {host} = mount(of(page));
+    expect(host.querySelector('[data-helm]')).toBeNull();
+    expect(text(host)).not.toContain('cloud.replaceInstallation');
+    expect(host.querySelector('[data-authority="unreachable"]')).not.toBeNull();
+  });
+
   it('labels a combination it does not know by its id', () => {
     const page = structuredClone(PAGE);
     page.matrix.rows = [{...page.matrix.rows[0], connector_type: 'cloud_drive'}];
