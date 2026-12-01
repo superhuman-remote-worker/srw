@@ -4,7 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="srw-chart-template" content="charts/templates/chart.html v2">
+<meta name="srw-chart-template" content="charts/templates/chart.html v3">
+<!-- A 16:9 card the Canvas scales to fit; fluid: on a small pane the page reflows instead. -->
+<meta name="srw-canvas-stage" content="960x540, fluid">
 <title>Chart</title>
 <style>
 /* House chart palette (skills/charts/scripts/chartkit.py COLORS and
@@ -62,12 +64,12 @@ html { scrollbar-gutter: stable; }
 html, body { margin: 0; background: var(--bg); color: var(--ink); }
 body {
   font: 14px/1.45 system-ui, -apple-system, "Segoe UI", "Noto Sans", Roboto, sans-serif;
-  padding: 16px 18px 20px;
+  padding: 18px 24px 14px;
   overflow-wrap: anywhere;
 }
 /* Centred: a wide, short pane gets a narrower figure (see fit()). */
 figure { margin: 0 auto; max-width: 100%; }
-figcaption h1 { font-size: 17px; line-height: 1.3; margin: 0 0 4px; font-weight: 600; }
+figcaption h1 { font-size: 20px; line-height: 1.25; margin: 0 0 4px; font-weight: 650; }
 figcaption p { margin: 0 0 10px; color: var(--muted); }
 .legend { list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--muted); }
 .legend li { display: inline-flex; align-items: center; gap: 6px; }
@@ -88,8 +90,14 @@ figcaption p { margin: 0 0 10px; color: var(--muted); }
 .live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .source { margin: 8px 0 0; font-size: 12px; color: var(--muted); }
 .error { margin: 8px 0; padding: 8px 10px; border-left: 3px solid var(--error); color: var(--ink); }
-details { margin-top: 10px; font-size: 13px; }
-summary { cursor: pointer; color: var(--muted); }
+.head { display: flex; align-items: flex-start; gap: 16px; }
+.head figcaption { flex: 1; min-width: 0; }
+.views { flex: none; display: inline-flex; margin-top: 2px; border: 1px solid var(--grid); border-radius: 6px; overflow: hidden; }
+.views button { font: inherit; font-size: 13px; line-height: 1.4; color: var(--muted); background: transparent; border: 0; padding: 4px 12px; cursor: pointer; }
+.views button + button { border-left: 1px solid var(--grid); }
+.views button[aria-pressed="true"] { color: var(--ink); background: var(--grid); }
+.views button:focus-visible { outline: 2px solid var(--s1); outline-offset: -2px; }
+.table-view { overflow: auto; font-size: 13px; }
 .table-scroll { overflow-x: auto; max-width: 100%; }
 table { border-collapse: collapse; margin-top: 6px; font-variant-numeric: tabular-nums; }
 th, td { padding: 3px 10px 3px 0; text-align: right; border-bottom: 1px solid var(--grid); white-space: nowrap; }
@@ -100,22 +108,27 @@ th { font-weight: 600; }
 </head>
 <body>
 <figure id="chart">
-  <figcaption>
-    <h1 id="title">Chart</h1>
-    <p id="summary" hidden></p>
-  </figcaption>
+  <div class="head">
+    <figcaption>
+      <h1 id="title">Chart</h1>
+      <p id="summary" hidden></p>
+    </figcaption>
+    <div id="views" class="views" role="group" aria-label="Show the chart or its numbers" hidden>
+      <button type="button" id="show-chart" aria-pressed="true">Chart</button>
+      <button type="button" id="show-table" aria-pressed="false">Table</button>
+    </div>
+  </div>
   <ul id="legend" class="legend" hidden></ul>
   <div class="plot-wrap">
     <div id="plot" class="plot" tabindex="0" role="graphics-document" aria-roledescription="chart"></div>
     <div id="tip" class="tip" hidden></div>
     <p id="live" class="live" aria-live="polite"></p>
   </div>
+  <div id="table-view" class="table-view" hidden>
+    <div id="table" class="table-scroll"></div>
+  </div>
   <p id="error" class="error" role="alert" hidden></p>
   <p id="source" class="source" hidden></p>
-  <details id="table-box">
-    <summary id="table-label">Show the numbers</summary>
-    <div id="table" class="table-scroll"></div>
-  </details>
 </figure>
 <script type="application/json" data-srw-data>null</script>
 <script>
@@ -136,20 +149,24 @@ th { font-weight: 600; }
   var layout = null;
   var active = -1;
 
-  // The Canvas is a shared screen: the title, the plot and the source fit the
-  // visible height, the plot stays between ASPECT_TALL and ASPECT_FLAT (width
-  // to height), and a wide, short pane gets a narrower, centred figure instead
-  // of a flat strip. The numbers follow below, like the table of a report page.
-  var ASPECT_FLAT = 2.2;
+  // The Canvas is a shared screen. The page is a 16:9 card (the stage in the
+  // head); on a pane too small for it, it reflows. Either way the title, the
+  // plot and the source fit the visible height, the plot stays between
+  // ASPECT_TALL and ASPECT_FLAT (width to height), a wide, short space gets a
+  // narrower, centred figure instead of a flat strip, and the numbers are one
+  // click away (Chart | Table) in the same space.
+  var ASPECT_FLAT = 2.5;
   var ASPECT_TALL = 1.6;
   var MIN_PLOT_HEIGHT = 220;
   var MIN_FIGURE_WIDTH = 480;
   var MAX_FIGURE_WIDTH = 1440;
-  var OPEN_TABLE_ROWS = 120;
   var MAX_DOTTED_POINTS = 24;
   var figure = doc.getElementById("chart");
-  var tableBox = doc.getElementById("table-box");
-  var tableLabel = doc.getElementById("table-label");
+  var views = doc.getElementById("views");
+  var showChart = doc.getElementById("show-chart");
+  var showTable = doc.getElementById("show-table");
+  var tableView = doc.getElementById("table-view");
+  var view = "chart";
 
   function el(name, attrs, parent) {
     var node = doc.createElementNS(SVG_NS, name);
@@ -357,11 +374,8 @@ th { font-weight: 600; }
         html("td", v === null || v === undefined ? "–" : m.fmt.number.format(v), row);
       });
     });
-    // Open under the chart like the table of a report page, unless it is long.
-    if (m.kind === "table" || m.fatal || m.x.length <= OPEN_TABLE_ROWS) {
-      doc.getElementById("table-box").open = true;
-      doc.getElementById("table-label").textContent = "The numbers";
-    }
+    // Only a page with a chart offers the switch; a table-only page shows the numbers.
+    views.hidden = m.kind === "table" || m.fatal;
   }
 
   // ---- scales -----------------------------------------------------------
@@ -435,13 +449,13 @@ th { font-weight: 600; }
     return Math.max(240, Math.floor(doc.documentElement.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight)));
   }
 
-  // Everything on the first screen but the plot: the body's padding, the
-  // caption, legend, error and source, and the line that opens the numbers.
+  // Everything on the screen but the plot or the table: the body's padding,
+  // the heading, legend, error and source.
   function chromeHeight() {
     var s = getComputedStyle(doc.body);
-    var table = tableBox.hidden ? 0 : tableBox.offsetHeight - tableLabel.offsetHeight;
+    var table = tableView.hidden ? 0 : tableView.offsetHeight;
     return parseFloat(s.paddingTop) + parseFloat(s.paddingBottom) +
-      figure.offsetHeight - plot.parentNode.offsetHeight - table + 4;
+      figure.offsetHeight - plot.parentNode.offsetHeight - table + 8;
   }
 
   // The figure's width and the plot's height for this pane (the plot is empty
@@ -527,9 +541,14 @@ th { font-weight: 600; }
     var m = model;
     plot.textContent = "";
     tip.hidden = true;
-    if (!m || m.fatal || m.kind === "table") {
-      plot.hidden = true;
+    var numbers = !m || m.fatal || m.kind === "table" || view === "table";
+    plot.parentNode.hidden = numbers;
+    tableView.hidden = !numbers;
+    if (numbers) {
+      // The numbers take the plot's place and scroll inside it.
       legend.hidden = true;
+      tableView.style.height = "";
+      tableView.style.height = Math.max(MIN_PLOT_HEIGHT, window.innerHeight - chromeHeight()) + "px";
       return;
     }
     plot.hidden = false;
@@ -813,19 +832,28 @@ th { font-weight: 600; }
     showIndex(i, true);
   });
 
+  function setView(next) {
+    view = next;
+    showChart.setAttribute("aria-pressed", String(next === "chart"));
+    showTable.setAttribute("aria-pressed", String(next === "table"));
+    draw();
+  }
+  showChart.addEventListener("click", function () { setView("chart"); });
+  showTable.addEventListener("click", function () { setView("table"); });
+
   // ---- start ------------------------------------------------------------
 
   var slot = readSlot();
   if (slot.empty) {
     showError("This chart page has no data yet.");
     plot.hidden = true;
-    doc.getElementById("table-box").hidden = true;
+    plot.parentNode.hidden = true;
     return;
   }
   if (slot.problem) {
     showError(slot.problem);
     plot.hidden = true;
-    doc.getElementById("table-box").hidden = true;
+    plot.parentNode.hidden = true;
     return;
   }
   model = normalize(slot.data);
@@ -833,7 +861,7 @@ th { font-weight: 600; }
   if (!model.x) {
     model = null;
     plot.hidden = true;
-    doc.getElementById("table-box").hidden = true;
+    plot.parentNode.hidden = true;
     return;
   }
   renderCaption(model);

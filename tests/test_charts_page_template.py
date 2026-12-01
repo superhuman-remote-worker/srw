@@ -176,7 +176,7 @@ def test_the_template_ships_with_an_empty_slot_and_a_version():
     start = TEMPLATE.index("data-srw-data>") + len("data-srw-data>")
     assert TEMPLATE[start : TEMPLATE.index("</script>", start)] == "null"
     assert (
-        '<meta name="srw-chart-template" content="charts/templates/chart.html v2">'
+        '<meta name="srw-chart-template" content="charts/templates/chart.html v3">'
         in TEMPLATE
     )
     assert '<meta name="color-scheme" content="light dark">' in TEMPLATE
@@ -186,7 +186,8 @@ def test_the_template_ships_with_an_empty_slot_and_a_version():
 def test_the_page_is_keyboard_and_screen_reader_readable():
     assert 'id="plot" class="plot" tabindex="0" role="graphics-document"' in TEMPLATE
     assert 'aria-live="polite"' in TEMPLATE
-    assert "<details" in TEMPLATE and "<table" not in TEMPLATE  # built from data
+    assert 'aria-pressed="true">Chart</button>' in TEMPLATE  # Chart | Table switch
+    assert "<table" not in TEMPLATE  # built from data
     assert '"ArrowRight"' in TEMPLATE and '"ArrowLeft"' in TEMPLATE
     font_sizes = [int(px) for px in re.findall(r"font(?:-size)?:\s*(\d+)px", TEMPLATE)]
     assert font_sizes and min(font_sizes) >= 12

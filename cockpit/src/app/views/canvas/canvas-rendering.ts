@@ -116,20 +116,25 @@ export interface CanvasRenderResult {
 /**
  * A fixed-size stage: the page is laid out at exactly this size and the
  * Canvas scales the whole frame to fit, like a slide. A page declares it with
- * `<meta name="srw-canvas-stage" content="1280x720">`.
+ * `<meta name="srw-canvas-stage" content="1280x720">`; `content="960x540,
+ * fluid"` says the page also works at any size, so on a pane too small for a
+ * readable scale it is shown unscaled instead.
  */
 export interface CanvasStage {
   readonly width: number;
   readonly height: number;
+  readonly fluid: boolean;
 }
 
 export const CANVAS_STAGE_META = 'srw-canvas-stage';
-const CANVAS_STAGE_PATTERN = /^\s*(\d{3,4})\s*[x\u00d7]\s*(\d{3,4})\s*$/i;
+const CANVAS_STAGE_PATTERN = /^\s*(\d{3,4})\s*[x\u00d7]\s*(\d{3,4})\s*(?:[,;]?\s*(fluid))?\s*$/i;
 const CANVAS_STAGE_MIN = {width: 320, height: 200};
 const CANVAS_STAGE_MAX = {width: 3840, height: 4000};
 /** Room kept around a stage, in CSS pixels, and the largest upscale. */
 export const CANVAS_STAGE_MARGIN = 12;
 export const CANVAS_STAGE_MAX_SCALE = 2;
+/** Below this scale a fluid stage is shown unscaled, at the pane's size. */
+export const CANVAS_STAGE_FLUID_MIN_SCALE = 0.5;
 
 /** The stage a parsed page declares, or null when it declares none or a bad one. */
 export function canvasStageOf(page: Document): CanvasStage | null {
@@ -146,7 +151,7 @@ export function canvasStageOf(page: Document): CanvasStage | null {
   ) {
     return null;
   }
-  return {width, height};
+  return {width, height, fluid: !!match[3]};
 }
 
 /**

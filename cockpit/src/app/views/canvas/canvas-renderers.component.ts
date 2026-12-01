@@ -21,6 +21,7 @@ import {
   CanvasImageZoom,
   buildCanvasFrameWrapper,
   canvasImageFitScale,
+  CANVAS_STAGE_FLUID_MIN_SCALE,
   canvasStageScale,
   nextCanvasImageZoom,
   renderCanvasInteractiveHtml,
@@ -325,7 +326,7 @@ export class CanvasHtmlRendererComponent {
     @if (rendered().errorCode) {
       <div class="canvas-render-limit" role="alert">{{ 'canvas.contentTooComplex' | transloco }}</div>
     } @else if (srcdoc(); as frameDocument) {
-      @if (stage(); as stage) {
+      @if (activeStage(); as stage) {
         <!-- A fixed stage: laid out at its own size, scaled to fit, centred. -->
         <div class="stage-room" data-canvas-stage>
           <div class="stage" [style.width.px]="stage.width * stageScale()"
@@ -359,7 +360,8 @@ export class CanvasHtmlRendererComponent {
     }
     .stage {
       position: relative; flex: none; overflow: hidden;
-      border-radius: var(--radius-md); box-shadow: 0 2px 16px rgba(0, 0, 0, 0.35);
+      border-radius: var(--radius-md);
+      box-shadow: 0 0 0 1px var(--border-hairline), 0 2px 16px rgba(0, 0, 0, 0.35);
     }
     iframe.stage-frame {
       position: absolute; top: 0; left: 0; min-height: 0; transform-origin: 0 0;
@@ -381,6 +383,12 @@ export class CanvasInteractiveHtmlRendererComponent {
   readonly stageScale = computed(() => {
     const stage = this.stage();
     return stage ? canvasStageScale(stage, this.room()) : 1;
+  });
+  /** The stage in use: a fluid one gives way to the plain frame on a small pane. */
+  readonly activeStage = computed(() => {
+    const stage = this.stage();
+    if (!stage) return null;
+    return stage.fluid && this.stageScale() < CANVAS_STAGE_FLUID_MIN_SCALE ? null : stage;
   });
   readonly rendered = computed(() => {
     const content = this.page();

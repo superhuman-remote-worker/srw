@@ -67,11 +67,11 @@ set_canvas(source_type="workspace_file",
 ```
 
 `set_canvas` copies the template to `path`, writes the data into the page and
-shows it. The page fits the Canvas like a page on a shared screen: the title,
-the chart and the source fit the visible height, a wide pane gets a centred
-chart instead of a flat strip, and the numbers follow in an open table below.
-It follows the Cockpit's light or dark theme, shows the values on hover and by
-keyboard, and loads nothing from the network.
+shows it. The page is a 16:9 card that the Canvas scales to fit, like a slide
+on a shared screen: the title, your summary, the chart and the source, with the
+numbers one click away (Chart | Table). On a pane too small for the card it
+reflows to the pane instead. It follows the Cockpit's light or dark theme,
+shows the values on hover and by keyboard, and loads nothing from the network.
 
 The data fields (`skills/charts/templates/chart.schema.json` has them all):
 

@@ -68,8 +68,10 @@ centred, like a slide on a shared screen: nothing scrolls and nothing reflows,
 whatever the Canvas's size. So place everything for that one size, fill it,
 keep body text at 18 px or more at 1280 wide, and nothing may overflow the
 stage. A deck can be one such page that shows one slide at a time, with its own
-previous and next buttons and the arrow keys. Pages without the tag stay
-ordinary scrolling pages.
+previous and next buttons and the arrow keys. A page that also lays itself out
+at any size can say so (`content="960x540, fluid"`): on a pane too small to
+read it scaled, it is then shown unscaled. Pages without the tag stay ordinary
+scrolling pages.
 
 For a chart, use the `charts` skill's page template instead of writing a page:
 one `set_canvas` call with `template` and `data` writes it under

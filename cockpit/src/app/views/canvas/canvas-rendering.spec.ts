@@ -557,9 +557,11 @@ describe('Canvas fixed stage', () => {
 
   it('reads the stage a page declares', () => {
     expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="1280x720">')))
-      .toEqual({width: 1280, height: 720});
+      .toEqual({width: 1280, height: 720, fluid: false});
     expect(canvasStageOf(page('<meta name="SRW-Canvas-Stage" content=" 794 × 1123 ">')))
-      .toEqual({width: 794, height: 1123});
+      .toEqual({width: 794, height: 1123, fluid: false});
+    expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="960x540, fluid">')))
+      .toEqual({width: 960, height: 540, fluid: true});
   });
 
   it('ignores a page without a stage or with a bad one', () => {
@@ -570,7 +572,7 @@ describe('Canvas fixed stage', () => {
   });
 
   it('fits the stage by the tighter side, with a margin, up to twice its size', () => {
-    const slide = {width: 1280, height: 720};
+    const slide = {width: 1280, height: 720, fluid: false};
     // A 60 % Canvas on a 2000 px screen: the width decides.
     expect(canvasStageScale(slide, {width: 1039, height: 940})).toBeCloseTo((1039 - 24) / 1280);
     // A wide, short pane: the height decides.
@@ -584,7 +586,7 @@ describe('Canvas fixed stage', () => {
       '<html><head><meta name="srw-canvas-stage" content="1280x720"></head><body>Slide</body></html>',
     );
     expect(result.errorCode).toBeNull();
-    expect(result.stage).toEqual({width: 1280, height: 720});
+    expect(result.stage).toEqual({width: 1280, height: 720, fluid: false});
     expect(renderCanvasInteractiveHtml('<p>no stage</p>').stage).toBeNull();
   });
 });

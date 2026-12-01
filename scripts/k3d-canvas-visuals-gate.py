@@ -861,11 +861,11 @@ class CanvasVisualsGate(cfc.CloudFolderConnectorGate):
         page.close()
 
     def _chart_frame(self, page: Any) -> Any:
-        outer = page.locator("app-canvas-interactive-html-renderer > iframe")
+        outer = page.locator("app-canvas-interactive-html-renderer iframe")
         outer.wait_for(state="visible", timeout=60_000)
-        page.frame_locator(
-            "app-canvas-interactive-html-renderer > iframe"
-        ).frame_locator("iframe").locator("#plot svg").wait_for(timeout=60_000)
+        page.frame_locator("app-canvas-interactive-html-renderer iframe").frame_locator(
+            "iframe"
+        ).locator("#plot svg").wait_for(timeout=60_000)
         outer_frame = outer.element_handle().content_frame()
         inner = outer_frame.locator("iframe").element_handle().content_frame()
         if inner is None:

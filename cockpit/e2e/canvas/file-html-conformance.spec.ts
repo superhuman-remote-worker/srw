@@ -4,7 +4,8 @@ const BASE_URL = 'http://127.0.0.1:4173';
 const THREAD_ID = '11111111-1111-4111-8111-111111111111';
 const WRAPPER_PATH = `/sessions/${THREAD_ID}/canvas`;
 const STATIC_OUTER_FRAME = 'app-canvas-html-renderer > iframe';
-const INTERACTIVE_OUTER_FRAME = 'app-canvas-interactive-html-renderer > iframe';
+// A descendant: on a fixed stage the frame sits inside the stage box.
+const INTERACTIVE_OUTER_FRAME = 'app-canvas-interactive-html-renderer iframe';
 
 interface FixtureState {
   requests: Array<{path: string}>;
@@ -229,9 +230,21 @@ test.describe('File-backed HTML Canvas production-browser conformance', () => {
       );
       expect(smallest).toBeGreaterThanOrEqual(12);
 
-      const box = await frame.locator('#plot svg').boundingBox();
-      expect(box).not.toBeNull();
-      await frame.locator('#plot svg').hover({position: {x: box!.width - 30, y: box!.height / 2}});
+      // A real pointer over the last bar. On a fixed stage the frame is scaled
+      // with a CSS transform, which locator.hover({position}) does not map in
+      // Chromium, so the point is computed from the frame's on-screen box.
+      const outer = await page.locator(INTERACTIVE_OUTER_FRAME).boundingBox();
+      expect(outer).not.toBeNull();
+      const plotBox = await frame.evaluate(() => {
+        const r = document.querySelector('#plot svg')!.getBoundingClientRect();
+        return {x: r.left, y: r.top, width: r.width, height: r.height, viewport: window.innerWidth};
+      });
+      const scale = outer!.width / plotBox.viewport;
+      const pointX = outer!.x + (plotBox.x + plotBox.width - 30) * scale;
+      const pointY = outer!.y + (plotBox.y + plotBox.height / 2) * scale;
+      // In steps, like a hand: one jump into the nested frame only sets :hover.
+      await page.mouse.move(pointX - 40, pointY, {steps: 4});
+      await page.mouse.move(pointX, pointY, {steps: 4});
       await expect(frame.locator('#tip')).toBeVisible();
       await expect(frame.locator('#tip')).toContainText('26.8 covers per day');
 
