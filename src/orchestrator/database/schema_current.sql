@@ -40623,6 +40623,13 @@ CREATE UNIQUE INDEX jobs_verification_uniq ON public.jobs USING btree (parent_jo
 
 
 --
+-- Name: jobs_workspace_idle_episode_holders_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX jobs_workspace_idle_episode_holders_idx ON public.jobs USING btree (id) WHERE (workspace_idle_episode IS NOT NULL);
+
+
+--
 -- Name: legacy_workspace_cutover_plans_pending_idx; Type: INDEX; Schema: public; Owner: -
 --
 

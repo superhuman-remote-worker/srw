@@ -179,3 +179,29 @@ async def test_a_locked_job_is_left_for_the_next_tick(db, caplog):
         (logging.INFO, None)
     ]
     assert str(locked) in records[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_the_holder_query_uses_the_partial_index(db):
+    from orchestrator.services.lifecycle.workspace_manager import (
+        _CONTAINER_EPISODE_HOLDERS,
+    )
+
+    name = "jobs_workspace_idle_episode_holders_idx"
+    async with db.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT i.indexdef, x.indisvalid FROM pg_indexes i "
+            "JOIN pg_class c ON c.relname = i.indexname "
+            "JOIN pg_index x ON x.indexrelid = c.oid "
+            "WHERE i.tablename = 'jobs' AND i.indexname = $1",
+            name,
+        )
+        assert row is not None
+        assert "WHERE (workspace_idle_episode IS NOT NULL)" in row["indexdef"]
+        assert row["indisvalid"] is True
+        async with conn.transaction():
+            await conn.execute("SET LOCAL enable_seqscan = off")
+            plan = "\n".join(
+                r[0] for r in await conn.fetch("EXPLAIN " + _CONTAINER_EPISODE_HOLDERS)
+            )
+    assert name in plan, plan

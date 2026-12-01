@@ -377,7 +377,7 @@ APP_INPUT_DELIVERY_CONSTRAINTS_NOT_VALID = (
 )
 APP_CURRENT_MIGRATION_HEAD = (
     ROOT
-    / "src/orchestrator/database/migrations/app/0584_job_suspended_workspace_terminal_projection.sql"
+    / "src/orchestrator/database/migrations/app/0585_jobs_idle_episode_holders_index.notx.sql"
 )
 AUDIT_EXPANSION = (
     ROOT
