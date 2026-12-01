@@ -26,6 +26,8 @@ import {
   selectCanvasChromeState,
   selectCanvasRenderer,
   shouldResetCanvasImageZoom,
+  canvasStageOf,
+  canvasStageScale,
 } from './canvas-rendering';
 
 function state(renderer: CanvasState['renderer'], sourceType = 'workspace_file'): CanvasState {
@@ -546,6 +548,44 @@ describe('declared renderer labelling', () => {
     expect(declaredCanvasRenderer({...state('markdown'), source: null})).toBe('unsupported');
     expect(declaredCanvasRenderer(state('mystery' as CanvasState['renderer'])))
       .toBe('unsupported');
+  });
+});
+
+describe('Canvas fixed stage', () => {
+  const page = (head: string) =>
+    new DOMParser().parseFromString(`<html><head>${head}</head><body></body></html>`, 'text/html');
+
+  it('reads the stage a page declares', () => {
+    expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="1280x720">')))
+      .toEqual({width: 1280, height: 720});
+    expect(canvasStageOf(page('<meta name="SRW-Canvas-Stage" content=" 794 × 1123 ">')))
+      .toEqual({width: 794, height: 1123});
+  });
+
+  it('ignores a page without a stage or with a bad one', () => {
+    expect(canvasStageOf(page(''))).toBeNull();
+    expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="wide">'))).toBeNull();
+    expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="100x100">'))).toBeNull();
+    expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="9999x720">'))).toBeNull();
+  });
+
+  it('fits the stage by the tighter side, with a margin, up to twice its size', () => {
+    const slide = {width: 1280, height: 720};
+    // A 60 % Canvas on a 2000 px screen: the width decides.
+    expect(canvasStageScale(slide, {width: 1039, height: 940})).toBeCloseTo((1039 - 24) / 1280);
+    // A wide, short pane: the height decides.
+    expect(canvasStageScale(slide, {width: 1800, height: 500})).toBeCloseTo((500 - 24) / 720);
+    expect(canvasStageScale(slide, {width: 6000, height: 4000})).toBe(2);
+    expect(canvasStageScale(slide, {width: 0, height: 0})).toBe(1);
+  });
+
+  it('hands the declared stage to the interactive renderer', () => {
+    const result = renderCanvasInteractiveHtml(
+      '<html><head><meta name="srw-canvas-stage" content="1280x720"></head><body>Slide</body></html>',
+    );
+    expect(result.errorCode).toBeNull();
+    expect(result.stage).toEqual({width: 1280, height: 720});
+    expect(renderCanvasInteractiveHtml('<p>no stage</p>').stage).toBeNull();
   });
 });
 

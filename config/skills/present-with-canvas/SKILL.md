@@ -59,6 +59,18 @@ give a chart or diagram a height that fits the visible screen (for example
 `height: min(60vh, 560px)`), so the heading and the visual are seen together.
 Use relative widths: the Canvas can be a phone screen or a whole monitor.
 
+For something meant to be seen whole, like a slide, a one-page summary or
+infographic, or a dashboard, design the page at one fixed size and declare it
+in its head: `<meta name="srw-canvas-stage" content="1280x720">` (a 16:9 slide;
+`1123x794` is a landscape A4 page, `794x1123` a portrait one). The Canvas then
+lays the page out at exactly that size and scales the whole page to fit,
+centred, like a slide on a shared screen: nothing scrolls and nothing reflows,
+whatever the Canvas's size. So place everything for that one size, fill it,
+keep body text at 18 px or more at 1280 wide, and nothing may overflow the
+stage. A deck can be one such page that shows one slide at a time, with its own
+previous and next buttons and the arrow keys. Pages without the tag stay
+ordinary scrolling pages.
+
 For a chart, use the `charts` skill's page template instead of writing a page:
 one `set_canvas` call with `template` and `data` writes it under
 `output/charts/` and shows it.

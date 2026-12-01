@@ -109,6 +109,59 @@ export type CanvasRenderErrorCode = 'canvas_content_too_complex';
 export interface CanvasRenderResult {
   html: string;
   errorCode: CanvasRenderErrorCode | null;
+  /** A fixed stage the page declared (interactive HTML only), else absent. */
+  stage?: CanvasStage | null;
+}
+
+/**
+ * A fixed-size stage: the page is laid out at exactly this size and the
+ * Canvas scales the whole frame to fit, like a slide. A page declares it with
+ * `<meta name="srw-canvas-stage" content="1280x720">`.
+ */
+export interface CanvasStage {
+  readonly width: number;
+  readonly height: number;
+}
+
+export const CANVAS_STAGE_META = 'srw-canvas-stage';
+const CANVAS_STAGE_PATTERN = /^\s*(\d{3,4})\s*[x\u00d7]\s*(\d{3,4})\s*$/i;
+const CANVAS_STAGE_MIN = {width: 320, height: 200};
+const CANVAS_STAGE_MAX = {width: 3840, height: 4000};
+/** Room kept around a stage, in CSS pixels, and the largest upscale. */
+export const CANVAS_STAGE_MARGIN = 12;
+export const CANVAS_STAGE_MAX_SCALE = 2;
+
+/** The stage a parsed page declares, or null when it declares none or a bad one. */
+export function canvasStageOf(page: Document): CanvasStage | null {
+  const meta = Array.from(page.querySelectorAll('meta[name]')).find(
+    node => node.getAttribute('name')?.trim().toLowerCase() === CANVAS_STAGE_META,
+  );
+  const match = CANVAS_STAGE_PATTERN.exec(meta?.getAttribute('content') ?? '');
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (
+    width < CANVAS_STAGE_MIN.width || width > CANVAS_STAGE_MAX.width ||
+    height < CANVAS_STAGE_MIN.height || height > CANVAS_STAGE_MAX.height
+  ) {
+    return null;
+  }
+  return {width, height};
+}
+
+/**
+ * The scale at which a stage fits a room with a margin around it: the tighter
+ * of width and height, up to {@link CANVAS_STAGE_MAX_SCALE}; 1 before the room
+ * is measured.
+ */
+export function canvasStageScale(stage: CanvasStage, room: {width: number; height: number}): number {
+  if (!(room.width > 0) || !(room.height > 0)) return 1;
+  const scale = Math.min(
+    (room.width - 2 * CANVAS_STAGE_MARGIN) / stage.width,
+    (room.height - 2 * CANVAS_STAGE_MARGIN) / stage.height,
+    CANVAS_STAGE_MAX_SCALE,
+  );
+  return Math.max(0.05, scale);
 }
 
 const CANVAS_CONTENT_TOO_COMPLEX: CanvasRenderResult = Object.freeze({
@@ -716,7 +769,7 @@ export function renderCanvasInteractiveHtml(source: string): CanvasRenderResult 
 
   const html = `<!doctype html>${parsed.documentElement.outerHTML}`;
   if (html.length > CANVAS_RENDER_MAX_OUTPUT_CHARS) return CANVAS_CONTENT_TOO_COMPLEX;
-  return {html, errorCode: null};
+  return {html, errorCode: null, stage: canvasStageOf(parsed)};
 }
 
 /**

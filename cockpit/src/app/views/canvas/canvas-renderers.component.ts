@@ -21,6 +21,7 @@ import {
   CanvasImageZoom,
   buildCanvasFrameWrapper,
   canvasImageFitScale,
+  canvasStageScale,
   nextCanvasImageZoom,
   renderCanvasInteractiveHtml,
   renderCanvasMarkdown,
@@ -324,32 +325,79 @@ export class CanvasHtmlRendererComponent {
     @if (rendered().errorCode) {
       <div class="canvas-render-limit" role="alert">{{ 'canvas.contentTooComplex' | transloco }}</div>
     } @else if (srcdoc(); as frameDocument) {
-      <iframe sandbox="allow-scripts" loading="lazy" referrerpolicy="no-referrer"
-              allow="camera 'none'; microphone 'none'; geolocation 'none';
-                     clipboard-read 'none'; clipboard-write 'none'"
-              [style.color-scheme]="colorScheme()"
-              [title]="title()" [srcdoc]="frameDocument"></iframe>
+      @if (stage(); as stage) {
+        <!-- A fixed stage: laid out at its own size, scaled to fit, centred. -->
+        <div class="stage-room" data-canvas-stage>
+          <div class="stage" [style.width.px]="stage.width * stageScale()"
+               [style.height.px]="stage.height * stageScale()">
+            <iframe sandbox="allow-scripts" loading="lazy" referrerpolicy="no-referrer"
+                    class="stage-frame"
+                    allow="camera 'none'; microphone 'none'; geolocation 'none';
+                           clipboard-read 'none'; clipboard-write 'none'"
+                    [style.color-scheme]="colorScheme()"
+                    [style.width.px]="stage.width" [style.height.px]="stage.height"
+                    [style.transform]="'scale(' + stageScale() + ')'"
+                    [title]="title()" [srcdoc]="frameDocument"></iframe>
+          </div>
+        </div>
+      } @else {
+        <iframe sandbox="allow-scripts" loading="lazy" referrerpolicy="no-referrer"
+                allow="camera 'none'; microphone 'none'; geolocation 'none';
+                       clipboard-read 'none'; clipboard-write 'none'"
+                [style.color-scheme]="colorScheme()"
+                [title]="title()" [srcdoc]="frameDocument"></iframe>
+      }
     }
   `,
   styles: `
     :host { display: block; width: 100%; height: 100%; min-height: 320px; }
     iframe { display: block; width: 100%; height: 100%; min-height: 320px; border: 0; }
     .canvas-render-limit { padding: 20px; color: var(--text-muted); }
+    .stage-room {
+      display: flex; align-items: center; justify-content: center;
+      width: 100%; height: 100%; min-height: 320px; overflow: hidden;
+    }
+    .stage {
+      position: relative; flex: none; overflow: hidden;
+      border-radius: 6px; box-shadow: 0 2px 16px rgba(0, 0, 0, 0.35);
+    }
+    iframe.stage-frame {
+      position: absolute; top: 0; left: 0; min-height: 0; transform-origin: 0 0;
+    }
   `,
 })
 export class CanvasInteractiveHtmlRendererComponent {
   readonly content = input('');
   readonly title = input('');
   private readonly sanitizer = inject(DomSanitizer);
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
   /** The page's prefers-color-scheme follows the Cockpit theme, live, without
    *  a reload (the srcdoc stays the same). Safari keeps the OS's scheme. */
   readonly colorScheme = canvasFrameColorScheme();
+  private readonly page = computed(() => renderCanvasInteractiveHtml(this.content()));
+  /** The fixed stage the page declares (`<meta name="srw-canvas-stage">`). */
+  readonly stage = computed(() => this.page().stage ?? null);
+  private readonly room = signal({width: 0, height: 0});
+  readonly stageScale = computed(() => {
+    const stage = this.stage();
+    return stage ? canvasStageScale(stage, this.room()) : 1;
+  });
   readonly rendered = computed(() => {
-    const content = renderCanvasInteractiveHtml(this.content());
+    const content = this.page();
     return content.errorCode
       ? content
       : buildCanvasFrameWrapper(content.html, this.title(), true);
   });
+
+  constructor() {
+    if (typeof ResizeObserver !== 'function') return;
+    const observer = new ResizeObserver(entries => {
+      const box = entries[entries.length - 1]?.contentRect;
+      if (box) this.room.set({width: box.width, height: box.height});
+    });
+    observer.observe(this.host.nativeElement);
+    inject(DestroyRef).onDestroy(() => observer.disconnect());
+  }
   readonly srcdoc = computed<SafeHtml | null>(() => {
     const rendered = this.rendered();
     return rendered.errorCode
