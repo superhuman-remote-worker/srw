@@ -2775,6 +2775,42 @@ async def test_automatic_cleanup_inventory_failure_precedes_cancellation():
     provisioner.request_workspace_creation_cancellation.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_refused_idle_cleanup_does_not_request_earlier_creation_cancellation():
+    from orchestrator.services.container_provisioner import ContainerProvisioner
+
+    class IdleRefusalDB:
+        idle_precondition = False
+
+        async def managed_repository_workspace_cleanup_activation_inventory(self):
+            return {"safe": True}
+
+        async def prepare_managed_repository_workspace_cleanup_intent(
+            self, _owner, **kwargs
+        ):
+            self.idle_precondition = kwargs.get("require_idle_owner", False)
+            return None
+
+    provisioner = ContainerProvisioner()
+    provisioner._db = IdleRefusalDB()
+    provisioner._k8s_available = True
+    provisioner._workspace_cleanup_reconciliation_enabled = True
+    provisioner.request_workspace_creation_cancellation = AsyncMock(return_value=None)
+    assert (
+        await provisioner.prepare_workspace_cleanup_intent(
+            WorkspaceOwner.job("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+            expected_runtime_incarnation="11111111-1111-4111-8111-111111111111",
+            target_disposition="deleted",
+            reclaim_shared_resources=False,
+            admission_source="automatic",
+            require_idle_owner=True,
+        )
+        is None
+    )
+    assert provisioner._db.idle_precondition is True
+    provisioner.request_workspace_creation_cancellation.assert_not_awaited()
+
+
 class _PerOwnerInventoryDB:
     """Inventory with legacy rows elsewhere plus the per-owner query."""
 

@@ -1366,6 +1366,12 @@ class WorkspaceInstanceManager:
                 snapshot_restore_required=(target_disposition == "suspended"),
                 allow_orphan=bool(inst.metadata.get("bound_row_missing")),
                 admission_source="automatic",
+                **(
+                    {"require_idle_owner": True}
+                    if owner.kind == "job"
+                    and inst.metadata.get("_lifecycle_action_source") == "reap"
+                    else {}
+                ),
             )
             if not isinstance(intent, dict):
                 logger.info(

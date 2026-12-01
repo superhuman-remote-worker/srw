@@ -4128,6 +4128,225 @@ async def test_0195_cancel_reconciliation_observes_issued_effect(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "require_idle", "assigned", "allowed"),
+    [
+        ("processing", True, False, False),
+        ("paused", True, False, False),
+        ("pending_review", True, False, True),
+        ("processing", False, False, True),
+        ("waiting_for_reply", True, True, False),
+    ],
+)
+async def test_idle_reap_rechecks_current_owner_before_cleanup_admission(
+    db, status, require_idle, assigned, allowed
+):
+    owner, runtime_uid, reservation, _ = await _create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    agent_id = uuid4() if assigned else None
+    if assigned:
+        await db.execute(
+            "INSERT INTO agents(id,config_name,hostname,status) "
+            "VALUES($1,'worker_base','newly-assigned-idle-owner','ready')",
+            agent_id,
+        )
+    await db.execute(
+        "UPDATE jobs SET status=$2,assigned_agent_id=$3 WHERE id=$1",
+        owner,
+        status,
+        agent_id,
+    )
+    before_owner = await db.fetchval(
+        "SELECT to_jsonb(j) FROM jobs j WHERE id=$1", owner
+    )
+    before_creation = await db.fetchval(
+        "SELECT to_jsonb(c) FROM managed_repository_workspace_creation_reservations c "
+        "WHERE id=$1",
+        reservation["id"],
+    )
+    prepared = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner),
+        owner_kind="job",
+        scope="workspace_container",
+        runtime_incarnation=runtime_uid,
+        target_disposition="deleted",
+        reclaim_shared_resources=False,
+        admission_source="automatic",
+        automatic_admission_enabled=True,
+        require_idle_owner=require_idle,
+    )
+    if allowed:
+        assert prepared is not None
+        return
+    assert prepared is None
+    assert (
+        await db.fetchval("SELECT to_jsonb(j) FROM jobs j WHERE id=$1", owner)
+        == before_owner
+    )
+    assert (
+        await db.fetchval(
+            "SELECT to_jsonb(c) FROM managed_repository_workspace_creation_reservations c "
+            "WHERE id=$1",
+            reservation["id"],
+        )
+        == before_creation
+    )
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents "
+        "WHERE owner_kind='job' AND owner_id=$1)",
+        owner,
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_reap_allows_a_durable_operator_pause(db):
+    owner, runtime_uid, _, _ = await _create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    await db.execute("UPDATE jobs SET status='processing' WHERE id=$1", owner)
+    assert await db.pause_job(str(owner), operator_hold=True)
+    prepared = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner),
+        owner_kind="job",
+        scope="workspace_container",
+        runtime_incarnation=runtime_uid,
+        target_disposition="deleted",
+        reclaim_shared_resources=False,
+        admission_source="automatic",
+        automatic_admission_enabled=True,
+        require_idle_owner=True,
+    )
+    assert prepared is not None and prepared["resource_policy"] == "preserve"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hold_kind", ["malformed", "recovery", "worker"])
+async def test_idle_reap_keeps_unknown_holds_ineligible(db, hold_kind):
+    owner, runtime_uid, _, _ = await _create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    await db.execute("UPDATE jobs SET status='processing' WHERE id=$1", owner)
+    assert await db.pause_job(str(owner), operator_hold=True)
+    extra = (
+        {WORKER_EXECUTION_HOLD_KEY: {}}
+        if hold_kind == "worker"
+        else {"_operator_pause_hold": {}}
+        if hold_kind == "malformed"
+        else {
+            "_operator_pause_hold": {
+                "version": 1,
+                "source": "workspace_recovery_unavailable",
+                "hold_id": str(uuid4()),
+            }
+        }
+    )
+    await db.execute(
+        "UPDATE jobs SET context=context||$2::jsonb WHERE id=$1",
+        owner,
+        json.dumps(extra),
+    )
+    assert (
+        await db.prepare_managed_repository_workspace_cleanup_intent(
+            str(owner),
+            owner_kind="job",
+            scope="workspace_container",
+            runtime_incarnation=runtime_uid,
+            target_disposition="deleted",
+            reclaim_shared_resources=False,
+            admission_source="automatic",
+            automatic_admission_enabled=True,
+            require_idle_owner=True,
+        )
+        is None
+    )
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents "
+        "WHERE owner_kind='job' AND owner_id=$1)",
+        owner,
+    )
+
+
+@pytest.mark.asyncio
+async def test_refused_idle_reap_preserves_an_active_restore_work_lease(db):
+    owner, runtime_uid, reservation = await _create_settled_restore_generation(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    claimed = await db.claim_current_managed_repository_workspace_restore_work(
+        owner, owner_kind="job", scope="workspace_container", claimant="live-restore"
+    )
+    assert claimed is not None
+    await db.execute("UPDATE jobs SET status='processing' WHERE id=$1", UUID(owner))
+    before = await db.fetchval(
+        "SELECT to_jsonb(c) FROM managed_repository_workspace_creation_reservations c "
+        "WHERE id=$1",
+        reservation["id"],
+    )
+    assert (
+        await db.prepare_managed_repository_workspace_cleanup_intent(
+            owner,
+            owner_kind="job",
+            scope="workspace_container",
+            runtime_incarnation=runtime_uid,
+            target_disposition="deleted",
+            reclaim_shared_resources=False,
+            admission_source="automatic",
+            automatic_admission_enabled=True,
+            require_idle_owner=True,
+        )
+        is None
+    )
+    assert (
+        await db.fetchval(
+            "SELECT to_jsonb(c) FROM managed_repository_workspace_creation_reservations c "
+            "WHERE id=$1",
+            reservation["id"],
+        )
+        == before
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_reap_can_replay_exact_committed_cleanup_after_owner_changes(db):
+    owner, runtime_uid, _, _ = await _create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    await db.execute("UPDATE jobs SET status='pending_review' WHERE id=$1", owner)
+    kwargs = {
+        "owner_kind": "job",
+        "scope": "workspace_container",
+        "runtime_incarnation": runtime_uid,
+        "target_disposition": "deleted",
+        "reclaim_shared_resources": False,
+        "admission_source": "automatic",
+        "automatic_admission_enabled": True,
+        "require_idle_owner": True,
+    }
+    original = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner), **kwargs
+    )
+    assert original is not None
+    await db.execute("UPDATE jobs SET status='processing' WHERE id=$1", owner)
+    before = await db.fetchval("SELECT to_jsonb(j) FROM jobs j WHERE id=$1", owner)
+    replay = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner), **kwargs
+    )
+    assert replay is not None and replay["id"] == original["id"]
+    assert replay["intent_generation"] == original["intent_generation"]
+    assert (
+        await db.fetchval("SELECT to_jsonb(j) FROM jobs j WHERE id=$1", owner) == before
+    )
+    assert (
+        await db.fetchval(
+            "SELECT count(*) FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='job' AND owner_id=$1",
+            owner,
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
 async def test_0195_default_dark_db_boundary_is_non_mutating_but_replays(db):
     job_id = uuid4()
     runtime_uid = uuid4()

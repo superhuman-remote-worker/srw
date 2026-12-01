@@ -357,22 +357,34 @@ class InstanceLifecycleReconciler:
         read-before-I/O window rather than merely checking twice.
         """
 
-        action = getattr(manager, "lifecycle_action", None)
-        if action is None or not bool(
-            getattr(manager, "completion_lifecycle_ownership_enabled", False)
-        ):
+        # Local call provenance is independent of completion enrollment. It
+        # lets a manager require idle admission without changing the authority
+        # of unhealthy, orphan or explicitly requested cleanup.
+        missing = object()
+        previous = inst.metadata.get("_lifecycle_action_source", missing)
+        inst.metadata["_lifecycle_action_source"] = source
+        try:
+            action = getattr(manager, "lifecycle_action", None)
+            if action is None or not bool(
+                getattr(manager, "completion_lifecycle_ownership_enabled", False)
+            ):
 
-            class _LegacyPermit:
-                local = True
+                class _LegacyPermit:
+                    local = True
 
-                @staticmethod
-                def complete() -> None:
-                    return None
+                    @staticmethod
+                    def complete() -> None:
+                        return None
 
-            yield _LegacyPermit()
-            return
-        async with action(inst, source=source) as permit:
-            yield permit
+                yield _LegacyPermit()
+                return
+            async with action(inst, source=source) as permit:
+                yield permit
+        finally:
+            if previous is missing:
+                inst.metadata.pop("_lifecycle_action_source", None)
+            else:
+                inst.metadata["_lifecycle_action_source"] = previous
 
     @staticmethod
     def is_stateful(manager: InstanceLifecycleManager) -> bool:

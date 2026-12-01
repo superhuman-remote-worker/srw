@@ -219,6 +219,7 @@ from shared.worker_execution_hold import (
 from shared.operator_pause_hold import (
     HELD_FEEDBACK_REASON,
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    OPERATOR_PAUSE_HOLD_VERSION,
     operator_pause_held_ancestor_sql,
     operator_pause_hold_jsonb_sql,
     operator_pause_hold_lift_sql,
@@ -22479,6 +22480,7 @@ class PostgresDB:
         allow_stale_predecessor: bool = False,
         admission_source: str = "explicit",
         automatic_admission_enabled: bool = False,
+        require_idle_owner: bool = False,
     ) -> dict[str, Any] | None:
         """Persist one immutable exact-resource cleanup intent.
 
@@ -22510,7 +22512,12 @@ class PostgresDB:
             or type(allow_orphan) is not bool
             or type(allow_stale_predecessor) is not bool
             or type(automatic_admission_enabled) is not bool
+            or type(require_idle_owner) is not bool
             or admission_source not in {"automatic", "explicit"}
+        ):
+            return None
+        if require_idle_owner and (
+            owner_kind != "job" or scope != "workspace_container"
         ):
             return None
         if allow_orphan and allow_stale_predecessor:
@@ -22568,9 +22575,11 @@ class PostgresDB:
                     f"SELECT status::text AS owner_status, {json_column} AS state, "
                     + (
                         "NULL::text AS execution_lane, "
-                        "NULL::uuid AS runtime_generation "
+                        "NULL::uuid AS runtime_generation, "
+                        "assigned_agent_id,freeze_data "
                         if owner_kind == "job"
-                        else "execution_lane, runtime_generation "
+                        else "execution_lane, runtime_generation, "
+                        "NULL::uuid AS assigned_agent_id,NULL::jsonb AS freeze_data "
                     )
                     + f"FROM {table} WHERE id = $1 FOR UPDATE",
                     owner_uuid,
@@ -22712,6 +22721,58 @@ class PostgresDB:
                     )
                     else "preserve"
                 )
+
+                if require_idle_owner and owner is not None and not stale_predecessor:
+                    status = str(owner["owner_status"])
+                    pause = state.get(OPERATOR_PAUSE_HOLD_CONTEXT_KEY)
+                    public_pause = (
+                        isinstance(pause, dict)
+                        and type(pause.get("version")) is int
+                        and pause["version"] == OPERATOR_PAUSE_HOLD_VERSION
+                        and pause.get("source") == "public_pause"
+                        and isinstance(pause.get("hold_id"), str)
+                        and bool(pause["hold_id"])
+                        and WORKER_EXECUTION_HOLD_KEY not in state
+                    )
+                    if (
+                        status
+                        not in {
+                            "paused",
+                            "pending_review",
+                            "reviewing",
+                            "waiting_for_reply",
+                            "completed",
+                            "failed",
+                            "cancelled",
+                        }
+                        or (
+                            status not in {"completed", "failed", "cancelled"}
+                            and owner["assigned_agent_id"] is not None
+                        )
+                        or (
+                            status == "paused"
+                            and owner["assigned_agent_id"] is None
+                            and owner["freeze_data"] is None
+                            and not public_pause
+                        )
+                    ):
+                        # Only replay an exact committed intent. A stale idle
+                        # selection cannot fence restore work, cancel creation,
+                        # classify ambiguity or publish a new retirement.
+                        replay = await conn.fetchrow(
+                            "SELECT * FROM managed_repository_workspace_cleanup_intents "
+                            "WHERE owner_kind=$1 AND owner_id=$2 AND scope=$3 "
+                            "AND runtime_incarnation=$4::uuid "
+                            "AND target_disposition=$5 AND resource_policy=$6 "
+                            "ORDER BY intent_generation DESC LIMIT 1 FOR UPDATE",
+                            owner_kind,
+                            owner_uuid,
+                            scope,
+                            expected_runtime,
+                            target_disposition,
+                            intent_resource_policy,
+                        )
+                        return dict(replay) if replay is not None else None
 
                 # Default-dark is a true admission boundary, not merely an
                 # INSERT guard.  An automatic caller may replay an already

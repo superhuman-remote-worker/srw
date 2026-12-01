@@ -7923,11 +7923,14 @@ class ContainerProvisioner:
         allow_orphan: bool = False,
         allow_stale_predecessor: bool = False,
         admission_source: Literal["automatic", "explicit"] = "explicit",
+        require_idle_owner: bool = False,
         _mutation_guard_held: bool = False,
     ) -> dict[str, Any] | None:
         """Capture and persist exact cleanup authority before Kubernetes I/O."""
 
         if self._db is None or not self._k8s_available:
+            return None
+        if type(require_idle_owner) is not bool:
             return None
         try:
             runtime = _canonical_runtime_uuid(
@@ -7964,7 +7967,10 @@ class ContainerProvisioner:
             )
             if not automatic_admission_enabled:
                 return None
-        if not allow_stale_predecessor:
+        # Idle admission must check the current owner before cancelling any
+        # creation. Its database transaction performs that check before the
+        # normal creation-settlement handoff; non-idle callers keep this path.
+        if not allow_stale_predecessor and not require_idle_owner:
             # Reconciliation, finalizer release and exact deletion already own
             # this physical mutation domain on a dedicated DB connection.
             # Re-entering the public wrapper would wait on that same owner.
@@ -8020,6 +8026,7 @@ class ContainerProvisioner:
             allow_stale_predecessor=allow_stale_predecessor,
             admission_source=admission_source,
             automatic_admission_enabled=automatic_admission_enabled,
+            **({"require_idle_owner": True} if require_idle_owner else {}),
         )
         if not isinstance(prepared, dict):
             return None

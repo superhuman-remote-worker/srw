@@ -714,6 +714,35 @@ class TestCompletionFinalizerTeardownOwnership:
     """Gate-3 S36 and the generic lifecycle reaper must never act in parallel."""
 
     @pytest.mark.asyncio
+    async def test_enabled_unhealthy_processing_job_keeps_non_idle_cleanup_authority(
+        self,
+    ):
+        mgr, container, _, _, _ = _make_manager()
+        instance = Instance(
+            kind="workspace",
+            id="workspace-failed-current",
+            bound_to="failed-current",
+            metadata={
+                "job_status": "processing",
+                "execution_lane": "stateless",
+                "pod_phase": "Failed",
+                "pod_uid": "11111111-1111-4111-8111-111111111111",
+                "labels": {"srw/job-id": "failed-current"},
+            },
+        )
+        mgr.list_instances = AsyncMock(return_value=[instance])
+        mgr.reap_orphans = AsyncMock(return_value=0)
+        result = await InstanceLifecycleReconciler([mgr]).tick()
+        assert result["workspace"]["unhealthy"] == 1
+        _assert_exact_workspace_delete(container, WorkspaceOwner.job("failed-current"))
+        assert (
+            container.prepare_workspace_cleanup_intent.await_args.kwargs.get(
+                "require_idle_owner", False
+            )
+            is False
+        )
+
+    @pytest.mark.asyncio
     async def test_flag_off_preserves_terminal_reap_without_command_table_read(self):
         pod = _make_pod(
             "workspace-jdone",
@@ -1564,6 +1593,7 @@ class TestIdlePodRelease:
         assert prepare.kwargs["target_disposition"] == "deleted"
         assert prepare.kwargs["reclaim_shared_resources"] is False
         assert prepare.kwargs["admission_source"] == "automatic"
+        assert prepare.kwargs.get("require_idle_owner", False) is True
         container.delete_workspace_pvc.assert_not_awaited()
         container.attest_workspace_runtime.assert_not_awaited()
         snapshot.capture_vm_snapshot.assert_not_awaited()

@@ -404,3 +404,30 @@ async def test_give_up_that_deleted_is_still_reported(caplog, result):
         report = await rec.tick()
     assert report["workspace"]["reap_forced"] == 1
     assert "force-deleted" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_action_source_is_restored_after_nested_failures(existing):
+    instance = _inst()
+    original = dict(instance.metadata)
+    if existing:
+        original["_lifecycle_action_source"] = "prior-source"
+    instance.metadata = dict(original)
+    manager = object()  # No completion hook: the default-off path is still scoped.
+    with pytest.raises(RuntimeError, match="outer failure"):
+        async with InstanceLifecycleReconciler._lifecycle_action(
+            manager, instance, source="reap"
+        ):
+            with pytest.raises(ValueError, match="inner failure"):
+                async with InstanceLifecycleReconciler._lifecycle_action(
+                    manager, instance, source="unhealthy_delete"
+                ):
+                    assert (
+                        instance.metadata["_lifecycle_action_source"]
+                        == "unhealthy_delete"
+                    )
+                    raise ValueError("inner failure")
+            assert instance.metadata["_lifecycle_action_source"] == "reap"
+            raise RuntimeError("outer failure")
+    assert instance.metadata == original
