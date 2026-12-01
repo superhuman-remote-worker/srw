@@ -359,7 +359,7 @@ export class CanvasHtmlRendererComponent {
     }
     .stage {
       position: relative; flex: none; overflow: hidden;
-      border-radius: 6px; box-shadow: 0 2px 16px rgba(0, 0, 0, 0.35);
+      border-radius: var(--radius-md); box-shadow: 0 2px 16px rgba(0, 0, 0, 0.35);
     }
     iframe.stage-frame {
       position: absolute; top: 0; left: 0; min-height: 0; transform-origin: 0 0;
