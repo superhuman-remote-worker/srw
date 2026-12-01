@@ -766,6 +766,50 @@ async def require_job_access(
     )
 
 
+#: The project role that may change a job: the one that may create a job in
+#: the project (``routers.job_lifecycle.admit_job_request``).
+JOB_CONTROL_MIN_ROLE: Role = "editor"
+
+
+async def require_job_control(
+    request: Request,
+    db,
+    job_id: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Require caller to be allowed to change ``job_id``. Returns ``(user, job)``.
+
+    Seeing a job is not enough to steer it. A project viewer reads the
+    project's jobs; cancel, pause, resume, approve, rename, reply and the
+    other routes that change a job or its workspace need the job's owner, an
+    admin, or a project member with ``editor`` or above.
+
+    Visibility is checked first (:func:`require_job_access`), so a caller who
+    cannot see the job gets that gate's answer, and an MCP ``project:`` scope
+    applies as it does there.
+    """
+    user, job = await require_job_access(request, db, job_id)
+    if user.get("is_admin"):
+        return user, job
+    if str(job.get("user_id") or "") == str(user["id"]):
+        return user, job
+    project_id = job.get("project_id")
+    if project_id:
+        role = await db.get_user_role_in_project(str(project_id), str(user["id"]))
+        if _role_satisfies(role, JOB_CONTROL_MIN_ROLE):
+            return user, job
+    raise await _denied(
+        request,
+        db,
+        user,
+        resource_type="job",
+        resource_id=job_id,
+        detail=(
+            f"Project role '{JOB_CONTROL_MIN_ROLE}' or higher required to "
+            "change this job"
+        ),
+    )
+
+
 async def user_can_access_any_job(
     user: dict[str, Any], db, job_ids: list[str] | list[UUID]
 ) -> bool:
@@ -1618,3 +1662,27 @@ async def require_internal_or_job_access(
     # Local import to avoid the forward-reference dance — require_job_access
     # is defined earlier in this module.
     return await require_job_access(request, db, job_id)
+
+
+async def require_internal_or_job_control(
+    request: Request,
+    db,
+    job_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """:func:`require_internal_or_job_access` for a route that changes a job.
+
+    The same three callers with the same return shape. A bare internal-key
+    call (the agent runtime) passes as before. A user, and the user a
+    delegated internal call names (MCP, session and officer tool calls), must
+    pass :func:`require_job_control`: a viewer's session or MCP client steers
+    a job no more than the viewer does in the Cockpit.
+    """
+    if is_internal_service_call(request):
+        job = await db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        return None, job
+    if is_internal_call(request):
+        _delegated_user, job = await require_job_control(request, db, job_id)
+        return None, job
+    return await require_job_control(request, db, job_id)

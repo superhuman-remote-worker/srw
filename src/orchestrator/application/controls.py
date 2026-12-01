@@ -537,7 +537,8 @@ def job_control_route_dependencies(
         store=resources.postgres_db,
         require_admin=functools.partial(access_composition.require_admin, resources),
         require_job_access=access.require_job_access,
-        require_internal_or_job_access=access.require_internal_or_job_access,
+        require_job_control=access.require_job_control,
+        require_internal_or_job_control=access.require_internal_or_job_control,
         require_approved_user=auth.require_approved_user,
         require_sudo_request_authority=access.require_sudo_request_authority,
         user_can_access_job_or_thread=access.user_can_access_job_or_thread,
@@ -552,7 +553,8 @@ def job_mutation_route_dependencies(
         operations=job_mutation_operations(resources),
         store=resources.postgres_db,
         require_job_access=access.require_job_access,
-        require_internal_or_job_access=access.require_internal_or_job_access,
+        require_job_control=access.require_job_control,
+        require_internal_or_job_control=access.require_internal_or_job_control,
         require_internal=access.require_internal,
     )
 

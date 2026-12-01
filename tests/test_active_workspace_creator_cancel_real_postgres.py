@@ -55,7 +55,7 @@ def _route_dependencies(db, provider, monkeypatch):
     return replace(
         dependencies,
         operations=operations,
-        require_internal_or_job_access=authorized_owner,
+        require_internal_or_job_control=authorized_owner,
     )
 
 

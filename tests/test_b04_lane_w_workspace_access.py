@@ -133,6 +133,7 @@ def wire(monkeypatch):
             require_admin=require_admin,
             require_approved_user=require_approved_user,
             require_job_access=require_job_access,
+            require_job_control=require_job_access,
             require_internal=require_internal,
         )
 
@@ -428,6 +429,7 @@ def _swap_gate(dependencies, approve):
         require_admin=dependencies.require_admin,
         require_approved_user=dependencies.require_approved_user,
         require_job_access=approve,
+        require_job_control=approve,
         require_internal=dependencies.require_internal,
     )
 

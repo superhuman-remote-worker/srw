@@ -66,7 +66,8 @@ def test_http_vm_cancel_serializes_boolean_cleanup_pending():
         operations=operation,
         store=store,
         require_job_access=access,
-        require_internal_or_job_access=access,
+        require_job_control=access,
+        require_internal_or_job_control=access,
         require_internal=AsyncMock(),
     )
     app = FastAPI()

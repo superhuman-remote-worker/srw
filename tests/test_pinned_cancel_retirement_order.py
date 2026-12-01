@@ -70,7 +70,7 @@ async def _cancel_client(main, monkeypatch, store):
     async def access(_request, _store, job_id):
         return None, await store.get_job(job_id)
 
-    monkeypatch.setattr(access_module, "require_internal_or_job_access", access)
+    monkeypatch.setattr(access_module, "require_internal_or_job_control", access)
     app = FastAPI()
     app.state.job_control_route_dependencies_factory = functools.partial(
         controls_composition.job_mutation_route_dependencies, main.app.state.resources
@@ -557,7 +557,7 @@ async def test_pinned_cancel_signals_original_assignment_after_cas(
     else:
         monkeypatch.setattr(
             access_module,
-            "require_internal_or_job_access",
+            "require_internal_or_job_control",
             AsyncMock(return_value=(None, dict(row))),
         )
         monkeypatch.setattr(

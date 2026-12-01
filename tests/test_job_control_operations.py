@@ -1058,7 +1058,8 @@ async def test_vm_delete_router_preserves_owner_or_project_owner_gate(
                 {"id": JOB_ID, "user_id": "owner", "project_id": "project"},
             )
         ),
-        require_internal_or_job_access=AsyncMock(),
+        require_job_control=AsyncMock(),
+        require_internal_or_job_control=AsyncMock(),
         require_approved_user=AsyncMock(),
         require_sudo_request_authority=AsyncMock(),
         user_can_access_job_or_thread=AsyncMock(),

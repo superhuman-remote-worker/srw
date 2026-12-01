@@ -81,7 +81,7 @@ function mountLogic(overrides: {
       {provide: ApiService, useValue: api},
       {provide: LiveSessionService, useValue: sessions},
       {provide: DataService, useValue: {setCurrentJob: vi.fn()}},
-      {provide: UserService, useValue: {currentUser: signal({id: 'user-1'})}},
+      {provide: UserService, useValue: {currentUser: signal({id: 'user-1'}), users: signal([])}},
       {provide: ViewportService, useValue: {isMobile: signal(false)}},
       {provide: Router, useValue: {navigate}},
       {
@@ -208,6 +208,72 @@ describe('phases badge on job rows', () => {
     expect(badgeFor('direct-job')).toBeNull();
     expect(badgeFor('unknown-job')).toBeNull();
     expect(badgeFor('older-job')).toBeNull();
+  });
+});
+
+describe('a project viewer on job rows', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  async function rows() {
+    const {fixture, component} = mountLogic({rendered: true, api: {
+      getProjects: vi.fn().mockReturnValue(of([
+        {id: 'p-view', name: 'Viewed', user_role: 'viewer'},
+        {id: 'p-edit', name: 'Edited', user_role: 'editor'},
+      ])),
+      getJobsPage: vi.fn().mockReturnValue(of(page([
+        job('viewed-job', {status: 'processing', project_id: 'p-view', user_id: 'someone-else'}),
+        job('edited-job', {status: 'processing', project_id: 'p-edit', user_id: 'someone-else'}),
+        job('own-job', {status: 'processing', project_id: 'p-view', user_id: 'user-1'}),
+      ]))),
+    }});
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    const byJob = new Map<string, HTMLElement>();
+    for (const row of (fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row)')) {
+      const id = row.querySelector('.job-id')?.textContent?.trim();
+      if (id) byJob.set(id, row as HTMLElement);
+    }
+    return {component, byJob};
+  }
+
+  function menu(row: HTMLElement): string {
+    return [...row.querySelectorAll('app-menu-item')].map((item) => item.textContent?.trim()).join(' | ');
+  }
+
+  it('offers no rename, pause or cancel on a job of a project they only view', async () => {
+    const {byJob} = await rows();
+    const viewed = byJob.get('viewed-job')!;
+
+    expect(viewed.querySelector('app-inline-editable-text')).toBeNull();
+    expect(viewed.querySelector('[data-testid="job-name"]')?.textContent).toContain('viewed-job');
+    expect(menu(viewed)).toContain('jobs.action.view');
+    expect(menu(viewed)).not.toContain('jobs.action.pause');
+    expect(menu(viewed)).not.toContain('jobs.action.cancel');
+  });
+
+  it('keeps them for an editor and for the job owner', async () => {
+    const {byJob} = await rows();
+
+    for (const id of ['edited-job', 'own-job']) {
+      const row = byJob.get(id)!;
+      expect(row.querySelector('app-inline-editable-text'), id).not.toBeNull();
+      expect(menu(row), id).toContain('jobs.action.pause');
+      expect(menu(row), id).toContain('jobs.action.cancel');
+    }
+  });
+
+  it('does not offer a viewer the resume or retry of a stopped job', async () => {
+    const {component} = await rows();
+    const stopped = {id: 'x', status: 'paused', project_id: 'p-view', user_id: 'someone-else'} as JobSummary;
+
+    expect(component.canChange(stopped)).toBe(false);
+    expect(component.canChange({...stopped, project_id: 'p-edit'})).toBe(true);
+    // A project the loaded list does not hold: offered, the server answers.
+    expect(component.canChange({...stopped, project_id: 'p-unknown'})).toBe(true);
   });
 });
 

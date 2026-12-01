@@ -810,7 +810,7 @@ def endpoint_collaborators(monkeypatch, fake_conn):
 
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     monkeypatch.setattr(
@@ -934,7 +934,7 @@ class TestResumeEndpointDelegation:
     async def test_stateless_resume_reenqueues_without_registered_agent(
         self, endpoint_collaborators, monkeypatch
     ):
-        access_module.require_internal_or_job_access.return_value = (
+        access_module.require_internal_or_job_control.return_value = (
             {"id": "00000000-0000-0000-0000-0000000000cc"},
             endpoint_collaborators.job,
         )
@@ -1102,7 +1102,7 @@ class TestRedispatchCircuitAcknowledgement:
         self, endpoint_collaborators
     ):
         self._trip(endpoint_collaborators.job)
-        access_module.require_internal_or_job_access.return_value = (
+        access_module.require_internal_or_job_control.return_value = (
             {"id": "00000000-0000-0000-0000-0000000000cc"},
             endpoint_collaborators.job,
         )
@@ -1199,7 +1199,7 @@ class TestRedispatchCircuitAcknowledgement:
         self, endpoint_collaborators
     ):
         self._trip(endpoint_collaborators.job)
-        access_module.require_internal_or_job_access.return_value = (
+        access_module.require_internal_or_job_control.return_value = (
             {"id": "00000000-0000-0000-0000-0000000000cc"},
             endpoint_collaborators.job,
         )
@@ -1307,7 +1307,7 @@ class TestResumeEndpointWorkspacelessJob:
     async def test_stateless_reprovision_resume_stamps_intent_without_enqueue(
         self, workspaceless
     ):
-        access_module.require_internal_or_job_access.return_value = (
+        access_module.require_internal_or_job_control.return_value = (
             {"id": "00000000-0000-0000-0000-0000000000cc"},
             workspaceless.job,
         )
@@ -1350,7 +1350,7 @@ class TestResumeEndpointWorkspacelessJob:
     ):
         actor_id = "00000000-0000-0000-0000-0000000000cc"
         workspaceless.job.update(execution_lane="stateless", status="cancelled")
-        access_module.require_internal_or_job_access.return_value = (
+        access_module.require_internal_or_job_control.return_value = (
             {"id": actor_id},
             workspaceless.job,
         )

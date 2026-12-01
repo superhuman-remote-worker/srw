@@ -34,7 +34,7 @@ from orchestrator.schemas.messaging import (
     OfficerMessageEscalateRequest,
     OfficerMessageReplyRequest,
 )
-from orchestrator.security.access import require_job_access
+from orchestrator.security.access import require_job_access, require_job_control
 from orchestrator.services import agent_messaging, job_guidance, message_thread_reads
 from orchestrator.services import officer_message_actions as officer_actions
 from orchestrator.services.inbound_reply import (
@@ -120,7 +120,7 @@ async def reply_to_agent_message(
     queued and injected at the next tactical→strategic phase boundary.
     """
     dependencies = get_inbound_reply_dependencies(request)
-    await require_job_access(request, dependencies.store, job_id)
+    await require_job_control(request, dependencies.store, job_id)
     try:
         delivery_strategy, sequence = await route_inbound_reply(
             job_id=job_id,

@@ -1690,7 +1690,7 @@ async def test_resume_retries_pinned_verb_after_vm_lane_repair(monkeypatch):
     pinned = {**job, "execution_lane": "pinned"}
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     monkeypatch.setattr(
@@ -1784,7 +1784,7 @@ async def test_cancel_retries_pinned_verb_after_vm_lane_repair(monkeypatch):
     pinned = {**job, "execution_lane": "pinned"}
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     monkeypatch.setattr(
@@ -1857,7 +1857,7 @@ async def test_pinned_cancel_linearizes_before_agent_post_and_prunes_after(
     )
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     linearize = AsyncMock(
@@ -1955,7 +1955,7 @@ async def test_flag_on_completed_pinned_cancel_stays_completed_without_cleanup(
     )
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     linearize = AsyncMock(return_value=False)
@@ -2092,7 +2092,7 @@ async def test_flag_on_cancel_returns_exact_409_for_active_control_claim(
     )
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     monkeypatch.setattr(
@@ -2148,7 +2148,7 @@ async def test_cancel_endpoint_closes_queued_stateless_unit_without_agent_post(
     }
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     cancel = AsyncMock(return_value=(True, True))
@@ -2347,7 +2347,7 @@ async def test_cancel_endpoint_waits_for_leased_owner_before_workspace_cleanup(
     }
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     monkeypatch.setattr(
@@ -2405,7 +2405,7 @@ async def test_cancel_keeps_root_workspace_when_stateless_child_did_not_settle(
     }
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     monkeypatch.setattr(
@@ -2813,7 +2813,7 @@ async def test_phase_approval_reenqueues_stateless_job(monkeypatch, tmp_path):
     }
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     monkeypatch.setattr(

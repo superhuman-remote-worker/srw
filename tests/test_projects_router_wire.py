@@ -163,6 +163,7 @@ def _wire(
         require_project_member=project_member or _member,
         require_project_owner=project_owner or _owner,
         require_job_access=job_access or _job,
+        require_job_control=job_access or _job,
     )
     app = mount_router(
         router, factories={"projects_dependencies_factory": lambda: deps}

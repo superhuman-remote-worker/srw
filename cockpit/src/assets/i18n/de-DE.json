@@ -4434,6 +4434,7 @@
       "feedbackPlaceholder": "Feedback oder zusätzliche Anweisungen für den Agenten eingeben …",
       "resuming": "Wird fortgesetzt …",
       "continueWithFeedback": "Mit Feedback fortsetzen",
+      "viewerHint": "Nur die Person, der der Job gehört, und Bearbeiter des Projekts können diesen Job genehmigen, fortsetzen oder Feedback senden.",
       "exportingToCloud": "Wird exportiert …",
       "exportToCloud": "In die Cloud exportieren",
       "resyncCloudFolder": "Cloud-Ordner neu synchronisieren",

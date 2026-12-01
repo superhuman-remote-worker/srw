@@ -43,6 +43,7 @@ from orchestrator.schemas.projects import (
 )
 from orchestrator.security.access import (
     require_job_access,
+    require_job_control,
     require_project_member,
     require_project_owner,
 )
@@ -68,6 +69,7 @@ class ProjectsDependencies:
     require_project_member: Callable[..., Awaitable[Any]] = require_project_member
     require_project_owner: Callable[..., Awaitable[Any]] = require_project_owner
     require_job_access: Callable[..., Awaitable[Any]] = require_job_access
+    require_job_control: Callable[..., Awaitable[Any]] = require_job_control
 
 
 def get_projects_dependencies(request: Request) -> ProjectsDependencies:
@@ -690,7 +692,7 @@ async def promote_job(
     P4c: ``body.user_id`` is forced to the caller (mirrors F2 — no cross-user
     promotion).
     """
-    caller, _ = await dependencies.require_job_access(
+    caller, _ = await dependencies.require_job_control(
         request, dependencies.store, job_id
     )
     return await projects.promote_job(

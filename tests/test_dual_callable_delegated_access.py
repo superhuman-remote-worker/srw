@@ -1,11 +1,15 @@
 """The dual-callable job routes authorize a delegated MCP user (N13).
 
 ``approve``, ``resume``, ``cancel`` and ``pause`` are dual-callable: an
-approved user with job access, or the agent runtime with ``X-Internal-Key``.
-The MCP server, and the session and officer tool lanes, send that key
-*together with* ``X-MCP-User-Id`` on every call, and the gate let any such
-call act on any job by id. A delegated call now passes ``require_job_access``
-as that user; only the bare key (the agent runtime) skips user auth.
+approved user who may change the job, or the agent runtime with
+``X-Internal-Key``. The MCP server, and the session and officer tool lanes,
+send that key *together with* ``X-MCP-User-Id`` on every call, and the gate
+let any such call act on any job by id. A delegated call now passes
+``require_job_control`` as that user; only the bare key (the agent runtime)
+skips user auth.
+
+Changing a job needs more than seeing it: the job's owner, an admin, or a
+project member with ``editor`` or above. A project viewer reads.
 
 Both routers are mounted with the real gates and real MCP-header auth; only
 the database and the operations behind the gate are fakes.
@@ -29,13 +33,17 @@ JOB_ID = "00000000-0000-0000-0000-00000000a001"
 PROJECT_ID = "00000000-0000-0000-0000-00000000b001"
 OTHER_PROJECT_ID = "00000000-0000-0000-0000-00000000b002"
 OWNER_ID = "00000000-0000-0000-0000-00000000c001"
-MEMBER_ID = "00000000-0000-0000-0000-00000000c002"
+VIEWER_ID = "00000000-0000-0000-0000-00000000c002"
+EDITOR_ID = "00000000-0000-0000-0000-00000000c005"
+PROJECT_OWNER_ID = "00000000-0000-0000-0000-00000000c006"
 STRANGER_ID = "00000000-0000-0000-0000-00000000c003"
 ADMIN_ID = "00000000-0000-0000-0000-00000000c004"
 
 USERS = {
     OWNER_ID: {"id": OWNER_ID, "is_admin": False, "is_approved": True},
-    MEMBER_ID: {"id": MEMBER_ID, "is_admin": False, "is_approved": True},
+    VIEWER_ID: {"id": VIEWER_ID, "is_admin": False, "is_approved": True},
+    EDITOR_ID: {"id": EDITOR_ID, "is_admin": False, "is_approved": True},
+    PROJECT_OWNER_ID: {"id": PROJECT_OWNER_ID, "is_admin": False, "is_approved": True},
     STRANGER_ID: {"id": STRANGER_ID, "is_admin": False, "is_approved": True},
     ADMIN_ID: {"id": ADMIN_ID, "is_admin": True, "is_approved": True},
 }
@@ -56,9 +64,11 @@ def _store():
         row = USERS.get(str(user_id))
         return dict(row) if row else None
 
+    roles = {VIEWER_ID: "viewer", EDITOR_ID: "editor", PROJECT_OWNER_ID: "owner"}
+
     async def role(project_id, user_id):
-        if str(project_id) == PROJECT_ID and str(user_id) == MEMBER_ID:
-            return "viewer"
+        if str(project_id) == PROJECT_ID:
+            return roles.get(str(user_id))
         return None
 
     return SimpleNamespace(
@@ -87,7 +97,8 @@ def wire(monkeypatch):
         store=store,
         require_admin=AsyncMock(side_effect=AssertionError("admin gate")),
         require_job_access=access.require_job_access,
-        require_internal_or_job_access=access.require_internal_or_job_access,
+        require_job_control=access.require_job_control,
+        require_internal_or_job_control=access.require_internal_or_job_control,
         require_approved_user=AsyncMock(side_effect=AssertionError("user gate")),
         require_sudo_request_authority=AsyncMock(),
         user_can_access_job_or_thread=AsyncMock(),
@@ -97,7 +108,8 @@ def wire(monkeypatch):
         operations=operations,
         store=store,
         require_job_access=access.require_job_access,
-        require_internal_or_job_access=access.require_internal_or_job_access,
+        require_job_control=access.require_job_control,
+        require_internal_or_job_control=access.require_internal_or_job_control,
         require_internal=access.require_internal,
     )
     app = mount_router(
@@ -162,13 +174,55 @@ def test_the_refusal_matches_the_no_key_user_path(wire, route):
 
 
 @pytest.mark.parametrize("route", sorted(ROUTES))
-@pytest.mark.parametrize("user_id", [OWNER_ID, MEMBER_ID, ADMIN_ID])
-def test_a_delegated_user_with_access_is_allowed(wire, route, user_id):
+@pytest.mark.parametrize("user_id", [OWNER_ID, EDITOR_ID, PROJECT_OWNER_ID, ADMIN_ID])
+def test_a_delegated_user_who_may_change_the_job_is_allowed(wire, route, user_id):
     response, operation = _call(wire, route, _delegated(user_id))
 
     assert response.status_code == 200
     wire.store.get_user.assert_awaited_with(user_id)
     operation.assert_awaited_once()
+
+
+VIEWER_REFUSAL = "Project role 'editor' or higher required to change this job"
+
+
+@pytest.mark.parametrize("route", sorted(ROUTES))
+def test_a_delegated_project_viewer_is_refused(wire, route):
+    """A viewer sees the project's jobs; their session or MCP client steers a
+    job no more than they do."""
+    response, operation = _call(wire, route, _delegated(VIEWER_ID))
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == VIEWER_REFUSAL
+    operation.assert_not_awaited()
+    wire.store.record_security_event.assert_awaited_once()
+    event = wire.store.record_security_event.await_args.kwargs
+    assert event["event_type"] == "access_denied"
+    assert event["resource_type"] == "job"
+    assert event["resource_id"] == JOB_ID
+    assert event["user_id"] == VIEWER_ID
+
+
+@pytest.mark.parametrize("route", sorted(ROUTES))
+@pytest.mark.parametrize(
+    ("user_id", "status"),
+    [(VIEWER_ID, 403), (EDITOR_ID, 200), (OWNER_ID, 200), (STRANGER_ID, 403)],
+)
+def test_a_signed_in_user_gets_the_same_answer_as_a_delegated_one(
+    wire, route, user_id, status
+):
+    """The Cockpit path (no internal key) runs the same gate."""
+    user = {**USERS[user_id], "real_is_admin": False, "scopes": []}
+    with patch.object(access, "require_approved_user", AsyncMock(return_value=user)):
+        response, operation = _call(wire, route, {})
+
+    assert response.status_code == status
+    if status == 200:
+        operation.assert_awaited_once()
+    else:
+        operation.assert_not_awaited()
+    if user_id == VIEWER_ID:
+        assert response.json()["detail"] == VIEWER_REFUSAL
 
 
 @pytest.mark.parametrize("route", ["approve", "resume", "pause"])

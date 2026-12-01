@@ -74,6 +74,8 @@ import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {JOB_TITLE_MAX_LENGTH, jobDisplayName, jobMayStillBeNamed, jobNameSuggestion} from '../../core/util/job-name';
 import {plansInPhases} from '../../core/util/phases';
 import {AppInlineEditableTextComponent} from '../../ui/inline-editable-text';
+import {mayChangeJob, projectRoles} from '../../core/util/job-control';
+import {ProjectMemberRole} from '../../core/models/api.model';
 
 /**
  * Angular's ParamMap keeps repeated keys, which is how multi-value filters
@@ -321,13 +323,18 @@ export type {JobCloudAction};
                            the task text. The pencil renames; the task text is
                            untouched and stays in the panel below. -->
                       <span class="prompt-text" data-testid="job-name">
-                        <app-inline-editable-text
-                          [value]="jobName(row.job)"
-                          [editValue]="jobNameSuggestion(row.job)"
-                          [maxLength]="jobTitleMaxLength"
-                          [ariaLabel]="'common.rename' | transloco"
-                          (save)="onRenameJob(row.job, $event)"
-                        />
+                        @if (canChange(row.job)) {
+                          <app-inline-editable-text
+                            [value]="jobName(row.job)"
+                            [editValue]="jobNameSuggestion(row.job)"
+                            [maxLength]="jobTitleMaxLength"
+                            [ariaLabel]="'common.rename' | transloco"
+                            (save)="onRenameJob(row.job, $event)"
+                          />
+                        } @else {
+                          <!-- A project viewer reads: no pencil. -->
+                          {{ jobName(row.job) }}
+                        }
                       </span>
                     </div>
                     <div class="job-id" [style.padding-left.px]="row.isChild ? 16 : 0">
@@ -475,7 +482,7 @@ export type {JobCloudAction};
                         >
                           {{ 'jobs.action.review' | transloco }}
                         </app-button>
-                      } @else if (row.job.workspace_recovery?.retryable) {
+                      } @else if (row.job.workspace_recovery?.retryable && canChange(row.job)) {
                         <app-button
                           variant="success"
                           size="sm"
@@ -484,7 +491,7 @@ export type {JobCloudAction};
                         >
                           {{ 'jobs.action.retryRecovery' | transloco }}
                         </app-button>
-                      } @else if (!row.job.workspace_recovery && (!row.job.vm_creation || row.job.vm_creation.resumable) && !isBlockedUndelivered(row.job) && (row.job.status === 'failed' || row.job.status === 'cancelled' || row.job.status === 'paused' || row.job.status === 'created')) {
+                      } @else if (canChange(row.job) && !row.job.workspace_recovery && (!row.job.vm_creation || row.job.vm_creation.resumable) && !isBlockedUndelivered(row.job) && (row.job.status === 'failed' || row.job.status === 'cancelled' || row.job.status === 'paused' || row.job.status === 'created')) {
                         <app-button
                           variant="success"
                           size="sm"
@@ -510,11 +517,11 @@ export type {JobCloudAction};
                         <app-menu-item (activated)="goToApproveRequest(row.job)">{{ 'jobs.action.approveRequest' | transloco }}</app-menu-item>
                       } @else if (row.job.status === 'pending_review') {
                         <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.review' | transloco }}</app-menu-item>
-                      } @else if (row.job.workspace_recovery?.retryable) {
+                      } @else if (row.job.workspace_recovery?.retryable && canChange(row.job)) {
                         <app-menu-item (activated)="retryWorkspaceRecovery(row.job)">{{ 'jobs.action.retryRecovery' | transloco }}</app-menu-item>
-                      } @else if (row.job.status === 'processing') {
+                      } @else if (row.job.status === 'processing' && canChange(row.job)) {
                         <app-menu-item (activated)="pauseJob(row.job.id)">{{ 'jobs.action.pause' | transloco }}</app-menu-item>
-                      } @else if (!row.job.workspace_recovery && (!row.job.vm_creation || row.job.vm_creation.resumable) && !isBlockedUndelivered(row.job) && (row.job.status === 'failed' || row.job.status === 'cancelled' || row.job.status === 'paused' || row.job.status === 'created')) {
+                      } @else if (canChange(row.job) && !row.job.workspace_recovery && (!row.job.vm_creation || row.job.vm_creation.resumable) && !isBlockedUndelivered(row.job) && (row.job.status === 'failed' || row.job.status === 'cancelled' || row.job.status === 'paused' || row.job.status === 'created')) {
                         <app-menu-item (activated)="resumeJob(row.job.id)">{{ 'jobs.action.resume' | transloco }}</app-menu-item>
                       }
                       @if (getWorkspaceUrl(row.job)) {
@@ -529,7 +536,7 @@ export type {JobCloudAction};
                           }
                         </app-menu-item>
                       }
-                      @if (row.job.status !== 'completed' && row.job.status !== 'cancelled') {
+                      @if (row.job.status !== 'completed' && row.job.status !== 'cancelled' && canChange(row.job)) {
                         <app-menu-item (activated)="askCancel(row.job)">{{ 'jobs.action.cancel' | transloco }}</app-menu-item>
                       }
                       @if (row.job.status === 'completed' && !row.job.project_id) {
@@ -1230,6 +1237,8 @@ export class JobListComponent implements OnInit, OnDestroy {
   readonly facetTotal = signal<number | null>(null);
 
   readonly projectOptions = signal<MultiSelectOption[]>([]);
+  /** The caller's role in each loaded project, for `canChange`. */
+  private readonly projectRoles = signal<ReadonlyMap<string, ProjectMemberRole>>(new Map());
 
   /** Live-refresh state (§7.5). */
   readonly livePaused = signal(false);
@@ -1553,7 +1562,14 @@ export class JobListComponent implements OnInit, OnDestroy {
       this.projectOptions.set(
         (projects ?? []).map((project) => ({value: project.id, label: project.name})),
       );
+      this.projectRoles.set(projectRoles(projects));
     });
+  }
+
+  /** Whether this row offers the controls that change the job (a project
+   *  viewer reads; the server refuses the rest, see `mayChangeJob`). */
+  canChange(job: JobSummary): boolean {
+    return mayChangeJob(job, this.userService.currentUser(), (id) => this.projectRoles().get(id));
   }
 
   /**

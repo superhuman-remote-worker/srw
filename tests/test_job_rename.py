@@ -109,7 +109,8 @@ def _client(store, require_job_access) -> httpx.AsyncClient:
         operations=None,
         store=store,
         require_job_access=require_job_access,
-        require_internal_or_job_access=AsyncMock(),
+        require_job_control=require_job_access,
+        require_internal_or_job_control=AsyncMock(),
         require_internal=AsyncMock(),
     )
     app = mount_router(

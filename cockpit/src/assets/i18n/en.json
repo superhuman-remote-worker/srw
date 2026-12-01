@@ -4434,6 +4434,7 @@
       "feedbackPlaceholder": "Write feedback or additional instructions for the agent...",
       "resuming": "Resuming...",
       "continueWithFeedback": "Continue with Feedback",
+      "viewerHint": "Only the job's owner and project editors can approve this job, continue it or send feedback.",
       "exportingToCloud": "Exporting...",
       "exportToCloud": "Export to cloud",
       "resyncCloudFolder": "Re-sync cloud folder",
