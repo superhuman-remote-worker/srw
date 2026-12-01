@@ -1,5 +1,7 @@
 """The container idle release switch and wait period reach the orchestrator."""
 
+import pytest
+
 from tests.test_helm_vm_workspace_recovery import _env, _orchestrator
 from tests.test_manifest_hosting_helm import render
 
@@ -42,3 +44,24 @@ def test_a_change_replaces_the_orchestrator_pod():
     default = render()
     changed = render("orchestrator.containerIdleRelease.waitMinutes=3")
     assert _checksum(default) != _checksum(changed)
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        (["orchestrator.containerIdleRelease.waitMinutes=0"], ("false", "15")),
+        (["orchestrator.containerIdleRelease=null"], ("false", "15")),
+        (
+            [
+                "orchestrator.containerIdleRelease.enabled=null",
+                "orchestrator.containerIdleRelease.waitMinutes=3",
+            ],
+            ("false", "3"),
+        ),
+    ],
+    ids=["wait_zero", "block_null", "enabled_unset"],
+)
+def test_missing_or_zero_values_render_the_defaults(settings, expected):
+    rendered = render(*settings)
+    env = _env(rendered, _orchestrator(rendered))
+    assert (env[ENABLED], env[WAIT]) == expected

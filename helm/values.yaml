@@ -628,7 +628,8 @@ orchestrator:
   # that has waited for a person longer than waitMinutes has its home folder
   # saved to the snapshot store, checked and its Pod released; Resume, a reply,
   # a message, the IDE or SSH bring it back. Off: nothing new is released;
-  # workspaces already released still come back.
+  # workspaces already released still come back. In this version the switch
+  # only starts the idle clock; nothing is released yet.
   containerIdleRelease:
     enabled: false
     # -- Minutes a workspace stays warm after the wait starts, or after the

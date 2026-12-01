@@ -300,11 +300,18 @@ async def released_job(db, monkeypatch, *, volume, episode=False):
     return released, owner, runtime, provider, resources
 
 
-async def cancel_and_settle(db, released, owner, runtime, provider):
-    assert await db.cancel_job(owner.id)
-    cancelled = await recovery.current_job(db, released["id"])
-    assert cancelled["status"] == "cancelled"
-    workspace = cancelled["context"]["workspace_container"]
+async def end_and_settle(db, released, owner, runtime, provider, *, status):
+    """End the released job with ``status`` as the system does; settle its storage."""
+    if status == "cancelled":
+        assert await db.cancel_job(owner.id)
+    else:
+        # The failure write of the dispatcher and the workspace runtime.
+        assert await db.update_job_status(
+            owner.id, status=status, error_message="the workspace could not be restored"
+        )
+    ended = await recovery.current_job(db, released["id"])
+    assert ended["status"] == status
+    workspace = ended["context"]["workspace_container"]
     assert workspace["status"] == "deleted"
     assert workspace["_runtime_incarnation"] == runtime
     unsettled = await db.fetch(
@@ -344,7 +351,7 @@ async def test_cancel_of_a_released_job_settles_without_a_pod(db, monkeypatch, e
         db, monkeypatch, volume=False, episode=episode
     )
 
-    await cancel_and_settle(db, released, owner, runtime, provider)
+    await end_and_settle(db, released, owner, runtime, provider, status="cancelled")
 
     provider._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
 
@@ -356,13 +363,24 @@ async def test_cancel_of_a_released_job_with_a_volume_purges_it(db, monkeypatch)
     )
     pvc_uid = resources["pvc"].metadata.uid
 
-    await cancel_and_settle(db, released, owner, runtime, provider)
+    await end_and_settle(db, released, owner, runtime, provider, status="cancelled")
 
     assert "pvc" not in resources
     deletes = provider._core_api.delete_namespaced_persistent_volume_claim
     assert [
         call.kwargs["body"]["preconditions"]["uid"] for call in deletes.call_args_list
     ] == [pvc_uid]
+
+
+@pytest.mark.asyncio
+async def test_a_released_job_that_fails_settles_without_a_pod(db, monkeypatch):
+    released, owner, runtime, provider, _ = await released_job(
+        db, monkeypatch, volume=False
+    )
+
+    await end_and_settle(db, released, owner, runtime, provider, status="failed")
+
+    provider._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
 
 
 @pytest.mark.asyncio

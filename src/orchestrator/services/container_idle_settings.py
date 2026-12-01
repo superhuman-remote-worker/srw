@@ -13,10 +13,23 @@ DEFAULT_RESTORE_MAX_ATTEMPTS = 5
 
 
 def _int_at_least(name: str, default: int, floor: int = 1) -> int:
+    """The whole number in ``name``, in any notation; ``default`` otherwise.
+
+    Helm renders a large number as ``1e+06``, so an integral value in float
+    notation counts. A fraction, text, an empty value, infinity, NaN or a
+    value below ``floor`` gives ``default``.
+    """
+    raw = os.environ.get(name, "").strip()
     try:
-        value = int(os.environ.get(name, "").strip())
+        value = int(raw)
     except ValueError:
-        return default
+        try:
+            number = float(raw)
+        except ValueError:
+            return default
+        if not number.is_integer():
+            return default
+        value = int(number)
     return value if value >= floor else default
 
 
