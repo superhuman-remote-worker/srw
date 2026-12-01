@@ -297,7 +297,10 @@ class TestStreamExtractSnapshot:
         assert extract_body.startswith("set -o pipefail; zstd -dc | python3 -c ")
         assert "limit=42949672960" in extract_body
         assert "| tar --no-same-owner --no-same-permissions" in extract_body
-        assert '--xattrs-include="*" --acls -xf - -C /' in extract_body
+        assert (
+            '--xattrs-include="*" --xattrs-exclude="security.*" --acls -xf - -C /'
+            in extract_body
+        )
 
     @pytest.mark.asyncio
     async def test_returns_rc_and_stderr_on_failure(self, tar_file):
@@ -986,3 +989,53 @@ class TestCaptureVmSnapshotAcceptGate:
         ):
             assert any(m.endswith(f"agent-host/{kept}") for m in listing), kept
         assert any(m.endswith("agent-host/workspace/notes.md") for m in listing)
+
+
+def test_xattr_exclude_wins_over_include(tmp_path) -> None:
+    source = tmp_path / "src"
+    source.mkdir()
+    victim = source / "file"
+    victim.write_text("data")
+    try:
+        os.setxattr(victim, "user.keep", b"1")
+        os.setxattr(victim, "user.skip", b"1")
+    except OSError:
+        pytest.skip("filesystem refuses user xattrs")
+    archive = tmp_path / "a.tar"
+    subprocess.run(
+        [
+            "tar",
+            "--xattrs",
+            "--xattrs-include=*",
+            "-cf",
+            str(archive),
+            "-C",
+            str(source),
+            "file",
+        ],
+        check=True,
+    )
+    target = tmp_path / "dst"
+    target.mkdir()
+    completed = subprocess.run(
+        [
+            "tar",
+            "--xattrs",
+            "--xattrs-include=*",
+            "--xattrs-exclude=user.skip",
+            "-xf",
+            str(archive),
+            "-C",
+            str(target),
+        ],
+        capture_output=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    names = os.listxattr(target / "file")
+    assert "user.keep" in names
+    assert "user.skip" not in names
+
+
+def test_home_extract_skips_security_xattrs() -> None:
+    for command in (EXTRACT_HOME_REMOTE_CMD, EXTRACT_REMOTE_CMD):
+        assert '--xattrs-exclude="security.*"' in command

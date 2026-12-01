@@ -2483,6 +2483,8 @@ class IdeSessionService:
         """Download S3 snapshot and extract into the IDE pod via SSH."""
         import tempfile
 
+        from orchestrator.services.snapshot_service import snapshot_tmp_dir
+
         async def fail(error: str) -> None:
             updates = {"status": "failed", "error": error}
             if expected_runtime_incarnation is None:
@@ -2503,7 +2505,10 @@ class IdeSessionService:
             return False
 
         with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst", delete=True, prefix=f"restore_{job_id[:8]}_"
+            suffix=".tar.zst",
+            delete=True,
+            prefix=f"restore_{job_id[:8]}_",
+            dir=snapshot_tmp_dir(),
         ) as tmp:
             tar_path = tmp.name
 
@@ -2774,6 +2779,8 @@ class IdeSessionService:
         """
         import tempfile
 
+        from orchestrator.services.snapshot_service import snapshot_tmp_dir
+
         if not self._snapshot_service:
             return False
         if expected_host_key_fingerprint is None or mutation_authority is None:
@@ -2795,7 +2802,10 @@ class IdeSessionService:
             return False
 
         with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst", delete=True, prefix=f"restore_{job_id[:8]}_"
+            suffix=".tar.zst",
+            delete=True,
+            prefix=f"restore_{job_id[:8]}_",
+            dir=snapshot_tmp_dir(),
         ) as tmp:
             tar_path = tmp.name
 

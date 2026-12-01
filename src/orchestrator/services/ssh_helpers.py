@@ -160,7 +160,8 @@ def _bounded_extract_command(*, scoped_home: bool) -> str:
         "set -o pipefail; zstd -dc | python3 -c "
         + shlex.quote(limiter)
         + " | tar --no-same-owner --no-same-permissions --no-overwrite-dir "
-        '--xattrs --xattrs-include="*" --acls -xf - -C /' + members
+        '--xattrs --xattrs-include="*" --xattrs-exclude="security.*" '
+        "--acls -xf - -C /" + members
     )
     return "bash -c " + shlex.quote(pipeline)
 

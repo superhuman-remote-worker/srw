@@ -707,6 +707,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: CONTAINER_IDLE_RELEASE_WAIT_MINUTES
+            - name: SNAPSHOT_TMPDIR
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: SNAPSHOT_TMPDIR
             # Gitea
             - name: GITEA_URL
               valueFrom:
@@ -2358,6 +2363,8 @@ spec:
           volumeMounts:
             - name: workspace
               mountPath: /workspace
+            - name: snapshot-tmp
+              mountPath: /var/lib/srw-snapshot-tmp
             - name: vm-ssh-key
               mountPath: /run/secrets/vm-ssh-key
               subPath: ssh-privatekey
@@ -2408,6 +2415,9 @@ spec:
         - name: workspace
           persistentVolumeClaim:
             claimName: {{ include "srw.fullname" . }}-workspace
+        - name: snapshot-tmp
+          emptyDir:
+            sizeLimit: {{ (.Values.orchestrator.snapshotTmp | default dict).sizeLimit | default "32Gi" | quote }}
         - name: vm-ssh-key
           secret:
             secretName: {{ include "srw.vmSshKeySecretName" . }}

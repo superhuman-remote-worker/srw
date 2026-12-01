@@ -158,6 +158,16 @@ CREDENTIAL_EXCLUDE_PATTERNS = (
 )
 
 
+def snapshot_tmp_dir() -> str | None:
+    """The directory for archive temp files: ``SNAPSHOT_TMPDIR`` when it names
+    a writable directory, else ``None`` (the system default)."""
+
+    path = os.environ.get("SNAPSHOT_TMPDIR", "").strip()
+    if path and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK):
+        return path
+    return None
+
+
 def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) -> str:
     """Build the remote archive pipeline used by workspace snapshots.
 
@@ -185,10 +195,12 @@ def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) ->
             ]
         )
     stable_order = "--sort=name " if strict_terminal else ""
+    # Strict capture keeps tar's own error text: the capture stores its tail.
+    stderr_sink = "" if strict_terminal else "2>/dev/null "
     pipeline = (
         f"tar {stable_order}--xattrs --xattrs-include='*' --acls -cf - "
         f"{' '.join(exclude_patterns)} {' '.join(shlex.quote(path) for path in include_dirs)} "
-        "2>/dev/null | zstd -1 -T0"
+        f"{stderr_sink}| zstd -1 -T0"
     )
     return (
         f"bash -o pipefail -c {shlex.quote(pipeline)}" if strict_terminal else pipeline
@@ -956,7 +968,10 @@ class SnapshotService:
         try:
             # Create temp file for the tarball
             with tempfile.NamedTemporaryFile(
-                suffix=".tar.zst", delete=False, prefix=f"snapshot_{job_id[:8]}_"
+                suffix=".tar.zst",
+                delete=False,
+                prefix=f"snapshot_{job_id[:8]}_",
+                dir=snapshot_tmp_dir(),
             ) as tmp:
                 tar_path = tmp.name
 
@@ -1099,7 +1114,10 @@ class SnapshotService:
                         "workspace SSH host identity changed before snapshot"
                     )
                 with tempfile.NamedTemporaryFile(
-                    mode="wb", delete=False, prefix="snapshot_known_hosts_"
+                    mode="wb",
+                    delete=False,
+                    prefix="snapshot_known_hosts_",
+                    dir=snapshot_tmp_dir(),
                 ) as known_hosts:
                     known_hosts.write(b"\n".join(matching_lines) + b"\n")
                     known_hosts_path = known_hosts.name
@@ -1202,9 +1220,14 @@ class SnapshotService:
                     total_bytes,
                     stderr[:500],
                 )
+                failure = f"SSH tar/zstd failed (rc={process.returncode})"
+                # tar's own text, last 2,048 bytes (cut on bytes, not characters).
+                stderr_text = stderr_tail[-2048:].decode(errors="replace").strip()
+                if stderr_text:
+                    failure = f"{failure}: {stderr_text}"
                 await self._record_capture_failure(
                     job_id,
-                    f"SSH tar/zstd failed (rc={process.returncode})",
+                    failure,
                     entity_type=entity_type,
                     previously_available=had_available_snapshot,
                 )

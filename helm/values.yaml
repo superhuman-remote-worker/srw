@@ -630,6 +630,11 @@ orchestrator:
   # a message, the IDE or SSH bring it back. Off: nothing new is released;
   # workspaces already released still come back. In this version the switch
   # only starts the idle clock; nothing is released yet.
+  # -- Scratch space for snapshot archives: an emptyDir mounted in the
+  # orchestrator. A capture or restore writes the whole archive here, so the
+  # limit bounds the Pod's use of node disk.
+  snapshotTmp:
+    sizeLimit: 32Gi
   containerIdleRelease:
     enabled: false
     # -- Minutes a workspace stays warm after the wait starts, or after the

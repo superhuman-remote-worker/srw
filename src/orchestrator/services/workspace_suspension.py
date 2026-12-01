@@ -28,6 +28,7 @@ from orchestrator.services.container_provisioner import (
     WorkspaceRuntimeAuthorityError,
     WorkspaceTeardownIdentity,
 )
+from orchestrator.services.snapshot_service import snapshot_tmp_dir
 from orchestrator.services.ssh_helpers import (
     EXTRACT_HOME_REMOTE_CMD,
     EXTRACT_REMOTE_CMD,
@@ -1692,7 +1693,10 @@ class WorkspaceSuspensionService:
             half-populated tree.
         """
         with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst", delete=True, prefix="restore_"
+            suffix=".tar.zst",
+            delete=True,
+            prefix="restore_",
+            dir=snapshot_tmp_dir(),
         ) as tmp:
             tar_path = tmp.name
 

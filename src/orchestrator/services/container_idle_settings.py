@@ -10,6 +10,8 @@ import os
 DEFAULT_WAIT_MINUTES = 15
 DEFAULT_MAX_PER_TICK = 3
 DEFAULT_RESTORE_MAX_ATTEMPTS = 5
+# Ten years. A larger wait would overflow where it becomes a duration.
+CONTAINER_IDLE_WAIT_MAX_MINUTES = 5_256_000
 
 
 def _int_at_least(name: str, default: int, floor: int = 1) -> int:
@@ -40,9 +42,8 @@ def container_idle_release_enabled() -> bool:
 
 
 def container_idle_wait_seconds() -> int:
-    return (
-        _int_at_least("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", DEFAULT_WAIT_MINUTES) * 60
-    )
+    minutes = _int_at_least("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", DEFAULT_WAIT_MINUTES)
+    return min(minutes, CONTAINER_IDLE_WAIT_MAX_MINUTES) * 60
 
 
 def container_idle_release_max_per_tick() -> int:

@@ -474,6 +474,10 @@ data:
   CONTAINER_IDLE_RELEASE_ENABLED: {{ (.Values.orchestrator.containerIdleRelease | default dict).enabled | default false | quote }}
   CONTAINER_IDLE_RELEASE_WAIT_MINUTES: {{ (.Values.orchestrator.containerIdleRelease | default dict).waitMinutes | default 15 | quote }}
 
+  # Directory for snapshot archive temp files; the emptyDir mounted in the
+  # orchestrator (a fixed path, so no checksum annotation is needed).
+  SNAPSHOT_TMPDIR: "/var/lib/srw-snapshot-tmp"
+
   # Agent
   AGENT_CONFIG: {{ .Values.agent.config | quote }}
   AGENT_PORT: {{ .Values.agent.port | quote }}

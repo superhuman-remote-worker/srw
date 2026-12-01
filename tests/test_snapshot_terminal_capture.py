@@ -17,6 +17,7 @@ from orchestrator.services.snapshot_service import (
     SnapshotService,
     _read_stream_tail,
     _snapshot_tar_pipeline,
+    snapshot_tmp_dir,
 )
 
 
@@ -877,3 +878,96 @@ def test_every_mount_start_rewrites_the_excluded_rclone_files(auth_type) -> None
     if auth_type != "basic":
         token = script.index(f"cat > {state.token_path} <<")
         assert mkdir < token < create
+
+
+def test_strict_pipeline_reports_the_file_tar_could_not_read() -> None:
+    command = _snapshot_tar_pipeline(["/nonexistent-srw-path"], strict_terminal=True)
+    completed = subprocess.run(
+        ["bash", "-c", command], capture_output=True, check=False, timeout=30
+    )
+    # The capture accepts a strict archive only when the pipeline as a whole
+    # exits 0 (pipefail); tar's text now reaches the SSH stderr tail.
+    assert completed.returncode != 0
+    assert b"nonexistent-srw-path" in completed.stderr
+
+
+def test_non_strict_pipeline_is_unchanged() -> None:
+    command = _snapshot_tar_pipeline(["/home/agent-host/"], strict_terminal=False)
+    assert "2>/dev/null | zstd -1 -T0" in command
+    assert "--exclude=.git/objects" in command
+    assert not command.startswith("bash")
+
+
+def test_snapshot_tmp_dir(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("SNAPSHOT_TMPDIR", raising=False)
+    assert snapshot_tmp_dir() is None
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", str(tmp_path))
+    assert snapshot_tmp_dir() == str(tmp_path)
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", str(tmp_path / "missing"))
+    assert snapshot_tmp_dir() is None
+
+
+@pytest.mark.asyncio
+async def test_capture_archive_is_written_under_the_snapshot_tmp_dir(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", str(tmp_path))
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    calls: list[dict] = []
+    real = tempfile.NamedTemporaryFile
+
+    def recorder(*args, **kwargs):
+        calls.append(kwargs)
+        return real(*args, **kwargs)
+
+    failed = _capture_process(stdout=[], returncode=255)
+    with (
+        patch("tempfile.NamedTemporaryFile", new=recorder),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=failed),
+        ),
+    ):
+        await service.capture_vm_snapshot(
+            job_id="job-tmpdir", ssh_host="10.0.0.5", ssh_port=22, source_type="vm"
+        )
+
+    assert calls and calls[0]["dir"] == str(tmp_path)
+
+
+@pytest.mark.asyncio
+async def test_strict_capture_failure_stores_the_tail_of_tars_text() -> None:
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    long_text = b"x" * 5000 + b"tar: /home/agent-host/secret: Cannot open: EACCES"
+    failed = _capture_process(stdout=[b"partial"], returncode=2)
+    failed.stderr.read = AsyncMock(side_effect=[long_text, b""])
+    scan, fingerprint = _host_key_scan_process()
+
+    with patch(
+        "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+        new=AsyncMock(side_effect=[scan, failed]),
+    ):
+        captured = await service.capture_vm_snapshot(
+            job_id="terminal-thread",
+            ssh_host="10.0.0.5",
+            ssh_port=30022,
+            source_type="pod",
+            entity_type="threads",
+            expected_host_key_fingerprint=fingerprint,
+            strict_terminal=True,
+        )
+
+    assert captured is False
+    stored = service._set_snapshot_context.await_args_list[-1].args[1]
+    assert stored["status"] == "capture_failed"
+    prefix = "SSH tar/zstd failed (rc=2): "
+    assert stored["error"].startswith(prefix)
+    text = stored["error"][len(prefix) :]
+    assert len(text.encode()) == 2048
+    assert text.endswith("Cannot open: EACCES")

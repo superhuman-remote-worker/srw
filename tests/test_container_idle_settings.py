@@ -1,6 +1,7 @@
 import pytest
 
 from orchestrator.services.container_idle_settings import (
+    CONTAINER_IDLE_WAIT_MAX_MINUTES,
     container_idle_release_enabled,
     container_idle_release_max_per_tick,
     container_idle_wait_seconds,
@@ -65,3 +66,12 @@ def test_the_other_integer_settings_read_the_same_way(monkeypatch):
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "0.0")
     assert container_idle_release_max_per_tick() == 3
     assert container_restore_max_attempts() == 5
+
+
+def test_a_huge_wait_is_capped(monkeypatch):
+    assert CONTAINER_IDLE_WAIT_MAX_MINUTES == 5_256_000
+    for value in ("1e30", "99999999", "5256001", "5256000"):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", value)
+        assert container_idle_wait_seconds() == 5_256_000 * 60
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", "3")
+    assert container_idle_wait_seconds() == 180
