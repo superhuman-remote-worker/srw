@@ -3,6 +3,7 @@
 import json
 import logging
 from datetime import datetime
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -15,6 +16,7 @@ from shared.workspace_idle_store import apply_idle_transition_on_conn
 from tests.test_non_pinned_workspace_lifecycle_real_postgres import (
     _create_settled_authoritative_runtime,
 )
+from tests.test_vm_idle_terminal_review_real_postgres import controls_for
 from tests.test_workspace_idle_store_real_postgres import (
     db as _db_fixture,
     postgres_db_fixture,  # noqa: F401
@@ -369,3 +371,64 @@ async def test_a_refused_transition_is_logged(db, caplog):
     ]
     assert len(refused) == 1
     assert str(job_id) in refused[0] and "invalid_idle_state" in refused[0]
+
+
+async def approve(db, monkeypatch, tmp_path, job_id, *, commands):
+    """Approve through the real job controls and completion control."""
+    controls = await controls_for(db, monkeypatch, tmp_path)
+    runtime = controls.dependencies.completion_control.runtime
+    runtime.dependencies.commands_enabled = lambda: commands
+    controls.dependencies.forge.is_initialized = False
+    monkeypatch.setattr(
+        "orchestrator.services.completion.apply_terminal_job_side_effects",
+        AsyncMock(return_value={}),
+    )
+    return await controls.approve_job(
+        str(job_id),
+        user={"id": "reviewer"},
+        job=await db.get_job(str(job_id)),
+        request=None,
+    )
+
+
+async def review_job(db, freeze_type):
+    """A waiting job in `pending_review` with the given freeze."""
+    job_id = await waiting_job(db, "pending_review")
+    await db.execute(
+        "UPDATE jobs SET freeze_data=$2::jsonb WHERE id=$1",
+        job_id,
+        json.dumps(
+            {
+                "freeze_type": freeze_type,
+                "summary": "done",
+                "phase_type": "build",
+                "phase_number": 1,
+            }
+        ),
+    )
+    return job_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands", [True, False], ids=["commands_on", "commands_off"])
+@pytest.mark.parametrize(
+    ("freeze_type", "approved"),
+    [("job_complete", "approved"), ("phase_boundary", "approved_continue")],
+)
+async def test_approve_ignores_a_container_episode(
+    db, monkeypatch, tmp_path, freeze_type, approved, commands
+):
+    # The terminal-review and phase-approval protocols belong to VM episodes;
+    # a container job with a `kubernetes` episode is approved exactly as the
+    # same job without one.
+    plain = await review_job(db, freeze_type)
+    timed = await review_job(db, freeze_type)
+    assert await reconcile(db, timed) == "entered"
+    episode = (await job_row(db, timed))["workspace_idle_episode"]
+    assert episode["wait_kind"] == "human_review"
+    assert episode["runtime_identity"]["backend"] == "kubernetes"
+
+    expected = await approve(db, monkeypatch, tmp_path, plain, commands=commands)
+    result = await approve(db, monkeypatch, tmp_path, timed, commands=commands)
+    assert expected["status"] == result["status"] == approved
+    assert (await job_row(db, timed))["status"] == (await job_row(db, plain))["status"]

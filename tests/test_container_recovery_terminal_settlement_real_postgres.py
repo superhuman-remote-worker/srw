@@ -1,7 +1,7 @@
 """0292: real PG terminal admission after modeled exact preserve cleanup."""
 
 import json
-from uuid import UUID
+from uuid import UUID, uuid4
 from unittest.mock import AsyncMock, Mock
 
 import asyncpg
@@ -9,6 +9,9 @@ import pytest
 
 from orchestrator.services.completion import handle_pod_workspace_recovery
 from orchestrator.services.completion_finalizer import CompletionFinalizer
+from orchestrator.services.container_idle_source_events import (
+    reconcile_container_job_wait_on_conn,
+)
 from tests import test_container_recovery_cleanup_real_postgres as recovery
 from tests.test_non_pinned_workspace_lifecycle_real_postgres import (
     _create_settled_authoritative_runtime,
@@ -228,6 +231,16 @@ async def test_predecessor_process_zero_does_not_skip_successor_runtime_retireme
     assert (await recovery.intent_for(db, original))["result_kind"] == "settled"
 
 
+def _remote_binding():
+    """The remote workspace binding the provisioner's ready path writes."""
+    return {
+        "kind": "remote",
+        "generation": str(uuid4()),
+        "backing_id": "k8s-emptydir:agent-workspaces:released",
+        "ssh_host_key_fingerprint": "SHA256:released",
+    }
+
+
 # What an idle release recorded in S3 before it deleted the Pod.
 _RELEASE_SNAPSHOT = {
     "status": "available",
@@ -239,12 +252,24 @@ _RELEASE_SNAPSHOT = {
 }
 
 
-async def released_job(db, monkeypatch, *, volume):
+async def released_job(db, monkeypatch, *, volume, episode=False):
     """``recovery.settled_suspension``, keeping the fake cluster it released.
 
     The job waits for review; its Pod is gone and its workspace is in S3. With
     ``volume`` the job also keeps its PVC; without, the install has none.
+
+    With ``episode`` the idle switch is on: the tick's idle hook opened the
+    job's ``kubernetes`` episode on the ready Pod before the reaper of the
+    same tick released it, so the episode is still open on the released job.
     """
+
+    async def idle_hook_enters(job_id):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        async with db.acquire() as conn, conn.transaction():
+            assert (
+                await reconcile_container_job_wait_on_conn(conn, job_id=job_id)
+                == "entered"
+            )
 
     clusters = []
     build = recovery.terminal_pod_api
@@ -257,11 +282,21 @@ async def released_job(db, monkeypatch, *, volume):
         return provider, resources
 
     monkeypatch.setattr(recovery, "terminal_pod_api", cluster)
-    released, owner, runtime = await recovery.settled_suspension(db)
+    released, owner, runtime = await recovery.settled_suspension(
+        db,
+        binding=_remote_binding() if episode else None,
+        before_release=idle_hook_enters if episode else None,
+    )
     [(provider, resources)] = clusters
     assert ("pvc" in resources) is volume
     assert await db.merge_snapshot_context(owner.id, _RELEASE_SNAPSHOT)
     released = await recovery.current_job(db, released["id"])
+    idle = await db.fetchval(
+        "SELECT workspace_idle_episode#>>'{runtime_identity,backend}' "
+        "FROM jobs WHERE id=$1",
+        released["id"],
+    )
+    assert idle == ("kubernetes" if episode else None)
     return released, owner, runtime, provider, resources
 
 
@@ -303,9 +338,10 @@ async def cancel_and_settle(db, released, owner, runtime, provider):
 
 
 @pytest.mark.asyncio
-async def test_cancel_of_a_released_job_settles_without_a_pod(db, monkeypatch):
+@pytest.mark.parametrize("episode", [False, True], ids=["no_episode", "idle_episode"])
+async def test_cancel_of_a_released_job_settles_without_a_pod(db, monkeypatch, episode):
     released, owner, runtime, provider, _ = await released_job(
-        db, monkeypatch, volume=False
+        db, monkeypatch, volume=False, episode=episode
     )
 
     await cancel_and_settle(db, released, owner, runtime, provider)
@@ -330,8 +366,17 @@ async def test_cancel_of_a_released_job_with_a_volume_purges_it(db, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_approve_of_a_released_job_succeeds(db, monkeypatch, tmp_path):
-    released, owner, runtime, _, _ = await released_job(db, monkeypatch, volume=True)
+@pytest.mark.parametrize(
+    ("volume", "episode"),
+    [(True, False), (False, True)],
+    ids=["volume", "no_volume_idle_episode"],
+)
+async def test_approve_of_a_released_job_succeeds(
+    db, monkeypatch, tmp_path, volume, episode
+):
+    released, owner, runtime, _, _ = await released_job(
+        db, monkeypatch, volume=volume, episode=episode
+    )
     await db.execute(
         "UPDATE jobs SET freeze_data=$2::jsonb WHERE id=$1",
         released["id"],

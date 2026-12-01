@@ -690,14 +690,21 @@ async def test_resume_keeps_a_settled_preserve_teardown_for_the_dispatcher(db):
     assert queued["context"]["workspace_container"] == workspace
 
 
-async def settled_suspension(db):
-    """A job paused for review whose workspace an idle release put to sleep."""
+async def settled_suspension(db, *, binding=None, before_release=None):
+    """A job paused for review whose workspace an idle release put to sleep.
 
-    original, owner, runtime = await cleanup_job(db)
+    ``before_release(job_id)`` runs while the job waits for review on its
+    ready Pod, where the lifecycle tick's idle hook runs before the reaper
+    of the same tick.
+    """
+
+    original, owner, runtime = await cleanup_job(db, binding=binding)
     await db.execute(
         "UPDATE jobs SET status='pending_review', assigned_agent_id=NULL WHERE id=$1",
         original["id"],
     )
+    if before_release is not None:
+        await before_release(original["id"])
     p, resources = terminal_pod_api(db, owner, runtime)
     intent = await p.prepare_workspace_cleanup_intent(
         owner,

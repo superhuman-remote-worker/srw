@@ -2057,17 +2057,21 @@ class JobControlOperations:
                 idle_episode = json.loads(idle_episode)
             except (TypeError, ValueError):
                 idle_episode = None
-        vm_phase_wait = bool(
-            isinstance(idle_episode, dict)
-            and idle_episode.get("wait_kind") == "human_approval"
-            and isinstance(idle_episode.get("runtime_identity"), dict)
-            and idle_episode["runtime_identity"].get("backend") == "vm"
+        # The terminal-review and phase-approval protocols belong to VM
+        # episodes. A container job's `kubernetes` episode only times its
+        # wait, so it is approved as a job without an episode.
+        idle_runtime = (
+            idle_episode.get("runtime_identity")
+            if isinstance(idle_episode, dict)
+            else None
         )
-        if (
-            isinstance(idle_episode, dict)
-            and idle_episode.get("wait_kind") == "human_review"
-            and review_snapshot is None
-        ):
+        vm_wait_kind = (
+            idle_episode.get("wait_kind")
+            if isinstance(idle_runtime, dict) and idle_runtime.get("backend") == "vm"
+            else None
+        )
+        vm_phase_wait = vm_wait_kind == "human_approval"
+        if vm_wait_kind == "human_review" and review_snapshot is None:
             raise HTTPException(
                 status_code=409, detail="terminal review source changed"
             )

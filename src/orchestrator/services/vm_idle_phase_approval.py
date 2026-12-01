@@ -155,7 +155,11 @@ async def _source_runtime_continuity(
 
 
 def approval_source_snapshot(job):
-    """Freeze the route-loaded phase A identity before any control await."""
+    """Freeze the route-loaded phase A identity before any control await.
+
+    Only an episode on a ``vm`` runtime enters the phase-approval protocol; a
+    container job's ``kubernetes`` episode only times its wait.
+    """
     if (
         not isinstance(job, dict)
         or job.get("status") != "pending_review"
@@ -170,7 +174,11 @@ def approval_source_snapshot(job):
             _object(job.get("workspace_idle_episode")),
             revision=job.get("workspace_idle_revision"),
         )
-        if episode is None or episode.wait_kind != "human_approval":
+        if (
+            episode is None
+            or episode.runtime_identity.backend != "vm"
+            or episode.wait_kind != "human_approval"
+        ):
             return None
         command_id = str(UUID(episode.wait_key))
     except (IdlePolicyError, TypeError, ValueError):
@@ -188,7 +196,11 @@ def approval_source_snapshot(job):
 
 
 def review_source_snapshot(job):
-    """Freeze the route-loaded final-review source before any asynchronous gate."""
+    """Freeze the route-loaded final-review source before any asynchronous gate.
+
+    Only an episode on a ``vm`` runtime enters the terminal-review protocol; a
+    container job's ``kubernetes`` episode only times its wait.
+    """
     if (
         not isinstance(job, dict)
         or job.get("status") != "pending_review"
@@ -203,7 +215,11 @@ def review_source_snapshot(job):
             _object(job.get("workspace_idle_episode")),
             revision=job.get("workspace_idle_revision"),
         )
-        if episode is None or episode.wait_kind != "human_review":
+        if (
+            episode is None
+            or episode.runtime_identity.backend != "vm"
+            or episode.wait_kind != "human_review"
+        ):
             return None
         command_id = str(UUID(episode.wait_key))
     except (IdlePolicyError, TypeError, ValueError):
