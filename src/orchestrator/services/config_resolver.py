@@ -498,6 +498,9 @@ def _attach_resolved_skills(
     * ``blob["skills"]`` = ``{menu, files}``, plus ``unrendered`` naming the
       bound skills whose body is user-authored (DB or inline): the agent
       writes those verbatim and never through the Jinja renderer.
+    * ``templates`` names the listed (not bound) skills whose ``SKILL.md`` is
+      framework text with template blocks: ``use_skill`` renders those when
+      it loads them, and nothing else.
     * A bound DB / inline / ``file:`` skill's ``SKILL.md`` is frozen into
       ``blob["instructions"]`` (``serialize_resolved_config`` only reads the
       bundled folder, and would read the bundled skill of the same name).
@@ -506,7 +509,11 @@ def _attach_resolved_skills(
       them. ``filter_bound_skills`` later drops the bound ``SKILL.md`` copies
       from ``files`` and the bound names from ``menu``.
     """
-    from shared.runtime.core.expert_skills import bound_skill_disk_files
+    from shared.runtime.core.expert_skills import (
+        TEMPLATES_KEY,
+        bound_skill_disk_files,
+        templated_skill_names,
+    )
 
     bound = [entry.skill for entry in config.instruction_files if entry.skill]
     instructions = blob.setdefault("instructions", {})
@@ -523,6 +530,11 @@ def _attach_resolved_skills(
     unrendered = [name for name in resolved.unrendered if name in bound]
     if unrendered:
         payload["unrendered"] = unrendered
+    # The listed skills use_skill may render at load: framework text with
+    # template blocks. Bound ones are rendered when they are deployed.
+    templates = [name for name in templated_skill_names(resolved) if name not in bound]
+    if templates:
+        payload[TEMPLATES_KEY] = templates
     if payload["menu"] or payload["files"]:
         blob["skills"] = payload
     return blob

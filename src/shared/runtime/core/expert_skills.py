@@ -77,6 +77,13 @@ SOURCE_DB = "db"
 SOURCE_INLINE = "inline"
 SOURCE_FILE = "file"
 UNRENDERED_SOURCES = frozenset({SOURCE_DB, SOURCE_INLINE})
+#: Sources whose text is the framework's own (shipped with SRW or read from a
+#: bundled expert's folder): only these may be rendered as a template.
+TEMPLATE_SOURCES = frozenset({SOURCE_BUNDLED, SOURCE_FILE})
+#: Key of the skills payload that names the listed skills whose ``SKILL.md``
+#: is a framework template: ``use_skill`` renders these against the tools
+#: bound at the time of the call, and no other skill.
+TEMPLATES_KEY = "templates"
 
 _UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -855,6 +862,27 @@ def resolve_declared_skills(
     return result
 
 
+def templated_skill_names(resolved: ResolvedSkills) -> list[str]:
+    """The listed skills whose ``SKILL.md`` is a framework template.
+
+    A bundled skill may hold ``{% if has_tool("...") %}`` blocks. One loaded
+    on demand is read from the workspace by ``use_skill``, which has to know
+    which bodies it may render: user-authored text (a DB or inline skill)
+    never reaches the renderer (expert_skills.md D5), and a skill of unknown
+    source counts as user-authored. A body without a ``{%`` tag is left out,
+    so a skill that only quotes ``{{PLACEHOLDER}}`` as literal text is never
+    rendered (and never loses that text).
+    """
+    names = []
+    for name, files in resolved.files.items():
+        if resolved.sources.get(name) not in TEMPLATE_SOURCES:
+            continue
+        body = files.get(SKILL_MD) if isinstance(files, Mapping) else None
+        if isinstance(body, str) and "{%" in body:
+            names.append(name)
+    return sorted(names)
+
+
 def bound_skill_disk_files(name: str, deployment_dir: Optional[str]) -> dict[str, str]:
     """Every file of a bundled (or expert-local) bound skill, for writing its
     references next to the ``SKILL.md`` the freeze delivers. ``{}`` when the
@@ -918,6 +946,9 @@ def resolve_roster_skills(
         except SkillsResolutionError as exc:
             raise SkillsResolutionError(f"subagents.roster.{name}.{exc}") from exc
         entry[ROSTER_SKILLS_KEY] = {"menu": resolved.menu, "files": resolved.files}
+        templates = templated_skill_names(resolved)
+        if templates:
+            entry[ROSTER_SKILLS_KEY][TEMPLATES_KEY] = templates
         if resolved.bindings:
             existing = entry.get("instruction_files")
             entry["instruction_files"] = [

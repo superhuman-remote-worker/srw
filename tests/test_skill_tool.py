@@ -325,3 +325,196 @@ def test_bound_use_skill_read_expires_on_phase_change(tmp_path):
     out = use_skill.invoke({"skill_name": "verify-before-done"})
     assert "PHASED-BODY" in out
     assert ctx.check_tool_enforcement("todo_complete") is None
+
+
+# =============================================================================
+# Template blocks of a framework skill are resolved when the skill is loaded
+# =============================================================================
+#
+# Seen on k3d 2026-11-27: use_skill("image") returned the skill's raw
+# ``{% if has_tool(...) %}`` lines with the text of both branches.
+
+TEMPLATE_BODY = (
+    "---\nname: tool-aware\n---\n"
+    "Always.\n"
+    '{% if has_tool("generate_image") %}Call generate_image.{% else %}'
+    "Describe the image in words.{% endif %}\n"
+    "{% if has_shell %}Run the script.{% else %}No shell here.{% endif %}\n"
+)
+
+
+def _templated(tmp_path, *, body=TEMPLATE_BODY, templates=("tool-aware",), tools=()):
+    ws = WorkspaceManager(
+        job_id="t", base_path=tmp_path, backend=FilesystemTestBackend(tmp_path)
+    )
+    ctx = ToolContext(
+        workspace_manager=ws,
+        config={
+            "_resolved_skills": {
+                "menu": [{"name": "tool-aware"}],
+                "files": {"tool-aware": {"SKILL.md": body}},
+                "templates": list(templates),
+            }
+        },
+    )
+    ctx._resolved_tool_names = list(tools)
+    ws.backend.mkdir("skills/tool-aware")
+    ws.write_file("skills/tool-aware/SKILL.md", body)
+    use_skill = {t.name: t for t in create_skill_tools(ctx)}["use_skill"]
+    return ws, ctx, use_skill
+
+
+def test_a_framework_skill_is_shown_with_its_blocks_resolved(tmp_path):
+    _ws, _ctx, use_skill = _templated(tmp_path, tools=["generate_image"])
+
+    out = use_skill.invoke({"skill_name": "tool-aware"})
+
+    assert "Call generate_image." in out
+    assert "Describe the image in words." not in out
+    assert "No shell here." in out and "Run the script." not in out
+    assert "{%" not in out and "%}" not in out
+
+
+def test_the_rendering_follows_the_tools_bound_at_the_time_of_the_call(tmp_path):
+    """A session's tools change between turns: a workspace upgrade adds the
+    shell, a connector adds a tool. The same skill then reads differently."""
+    _ws, ctx, use_skill = _templated(tmp_path, tools=[])
+
+    before = use_skill.invoke({"skill_name": "tool-aware"})
+    ctx._resolved_tool_names = ["generate_image", "run_command"]
+    after = use_skill.invoke({"skill_name": "tool-aware"})
+
+    assert "Describe the image in words." in before and "No shell here." in before
+    assert "Call generate_image." in after and "Run the script." in after
+
+
+def test_the_recorded_read_is_the_files_own_text(tmp_path):
+    _ws, _ctx, use_skill = _templated(tmp_path, tools=[])
+
+    with patch.object(ToolContext, "record_file_read", autospec=True) as record:
+        use_skill.invoke({"skill_name": "tool-aware"})
+
+    assert record.call_args.args[1:] == ("skills/tool-aware/SKILL.md", TEMPLATE_BODY)
+
+
+def _never_render(*_args, **_kwargs):
+    raise AssertionError("this text must not reach the template renderer")
+
+
+def test_a_users_own_skill_never_reaches_the_renderer(tmp_path):
+    """expert_skills.md D5: a DB or inline skill is user text. It is not on
+    the frozen list of framework templates, so it is returned as written."""
+    _ws, _ctx, use_skill = _templated(tmp_path, templates=())
+
+    with patch("shared.runtime.core.loader.render_instruction_content", _never_render):
+        out = use_skill.invoke({"skill_name": "tool-aware"})
+
+    assert '{% if has_tool("generate_image") %}' in out
+
+
+def test_a_skill_file_edited_in_the_workspace_is_returned_as_it_is(tmp_path):
+    """Once the workspace copy differs from the frozen framework text it is
+    somebody's edit: shown, never rendered."""
+    ws, _ctx, use_skill = _templated(tmp_path)
+    edited = TEMPLATE_BODY + "{% if has_tool('x') %}added in the workspace{% endif %}\n"
+    ws.write_file("skills/tool-aware/SKILL.md", edited)
+
+    with patch("shared.runtime.core.loader.render_instruction_content", _never_render):
+        out = use_skill.invoke({"skill_name": "tool-aware"})
+
+    assert "added in the workspace" in out and "{% if has_tool('x') %}" in out
+
+
+def test_a_configuration_frozen_before_the_list_existed_loads_as_before(tmp_path):
+    ws = WorkspaceManager(
+        job_id="t", base_path=tmp_path, backend=FilesystemTestBackend(tmp_path)
+    )
+    ctx = ToolContext(
+        workspace_manager=ws,
+        config={"_resolved_skills": {"menu": [{"name": "tool-aware"}], "files": {}}},
+    )
+    ws.backend.mkdir("skills/tool-aware")
+    ws.write_file("skills/tool-aware/SKILL.md", TEMPLATE_BODY)
+    use_skill = {t.name: t for t in create_skill_tools(ctx)}["use_skill"]
+
+    with patch("shared.runtime.core.loader.render_instruction_content", _never_render):
+        out = use_skill.invoke({"skill_name": "tool-aware"})
+
+    assert "{% if has_shell %}" in out
+
+
+def _bundled_skills() -> dict[str, str]:
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1] / "config" / "skills"
+    return {
+        folder.name: (folder / "SKILL.md").read_text(encoding="utf-8")
+        for folder in sorted(root.iterdir())
+        if (folder / "SKILL.md").is_file()
+    }
+
+
+def test_every_bundled_skill_loads_without_template_syntax(tmp_path):
+    """Each skill SRW ships, loaded on demand with three different tool sets,
+    leaves no ``{%`` in what the model reads, and keeps the curly text a skill
+    quotes on purpose (the document skill's ``{{PLACEHOLDER}}``)."""
+    from shared.runtime.core.expert_skills import ResolvedSkills, templated_skill_names
+
+    bodies = _bundled_skills()
+    assert {"image", "verify-before-done", "document"} <= set(bodies)
+    resolved = ResolvedSkills(
+        files={name: {"SKILL.md": body} for name, body in bodies.items()},
+        sources={name: "bundled" for name in bodies},
+    )
+    templates = templated_skill_names(resolved)
+    assert "image" in templates and "document" not in templates
+
+    ws = WorkspaceManager(
+        job_id="t", base_path=tmp_path, backend=FilesystemTestBackend(tmp_path)
+    )
+    ctx = ToolContext(
+        workspace_manager=ws,
+        config={
+            "_resolved_skills": {
+                "menu": [{"name": name} for name in bodies if name != "app-guide"],
+                "files": resolved.files,
+                "templates": templates,
+            }
+        },
+    )
+    for name, body in bodies.items():
+        ws.backend.mkdir(f"skills/{name}")
+        ws.write_file(f"skills/{name}/SKILL.md", body)
+    use_skill = {t.name: t for t in create_skill_tools(ctx)}["use_skill"]
+
+    tool_sets = (
+        [],
+        ["run_command", "write_file", "read_file"],
+        ["generate_image", "set_canvas", "kb_write", "run_command", "web_search"],
+    )
+    for tools in tool_sets:
+        ctx._resolved_tool_names = list(tools)
+        for name, body in bodies.items():
+            if name == "app-guide":
+                continue
+            out = use_skill.invoke({"skill_name": name})
+            assert not out.startswith("Error loading skill"), (name, out[:200])
+            assert "{%" not in out and "%}" not in out, (name, tools)
+            if name not in templates:
+                # Not a template: every character of the body is still there.
+                assert body in out, name
+    assert "{{PLACEHOLDER}}" in use_skill.invoke({"skill_name": "document"})
+
+
+def test_a_bundled_template_writes_curly_text_only_as_an_expression():
+    """A skill that has blocks is rendered whole, so a literal ``{{x}}`` in it
+    would be evaluated and vanish. It has to stand in ``{% raw %}``."""
+    import re
+
+    for name, body in _bundled_skills().items():
+        if "{%" not in body:
+            continue
+        outside_raw = re.sub(
+            r"{%-?\s*raw\s*-?%}.*?{%-?\s*endraw\s*-?%}", "", body, flags=re.S
+        )
+        assert re.findall(r"{{.*?}}", outside_raw) == [], name
