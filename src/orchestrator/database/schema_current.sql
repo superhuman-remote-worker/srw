@@ -909,6 +909,31 @@ BEGIN
         RETURNING id INTO inserted_cleanup;
         END IF;
 
+        -- A Job workspace an idle release put to sleep (0584) already
+        -- reached process zero: its Pod is gone and its workspace is in S3.
+        -- Admit its terminal storage intent above and project it `deleted`
+        -- with the same UID; it never comes back, so the restore marker and
+        -- the release time go. context.snapshot is not touched.
+        IF source_kind = 'job'
+           AND scope_name = 'workspace_container'
+           AND runtime_state ->> 'status' = 'suspended'
+           AND public.managed_repository_workspace_has_process_zero_receipt(
+               source_kind, NEW.id, scope_name, runtime_uid
+           )
+           AND public.managed_repository_workspace_cleanup_projection_is_settled(
+               source_kind, NEW.id, scope_name, runtime_uid,
+               runtime_uid, 'suspended'
+           ) THEN
+            runtime_state := jsonb_set(
+                runtime_state - ARRAY['_snapshot_restore_required', 'suspended_at'],
+                ARRAY['status'], to_jsonb('deleted'::TEXT), TRUE
+            );
+            source_state := jsonb_set(
+                source_state, ARRAY[state_key], runtime_state, TRUE
+            );
+            CONTINUE;
+        END IF;
+
         IF EXISTS (
             SELECT 1
               FROM public.managed_repository_workspace_cleanup_intents AS intent
@@ -16327,6 +16352,7 @@ DECLARE
     terminal_cancel_projection_authorized BOOLEAN;
     safe_retirement_projection BOOLEAN;
     terminal_snapshot_projection_authorized BOOLEAN;
+    suspended_terminal_projection_authorized BOOLEAN;
     managed_k8s_envelope BOOLEAN;
     uidless_k8s_candidate BOOLEAN;
     initial_uidless_precreate BOOLEAN;
@@ -16525,6 +16551,39 @@ BEGIN
             AND new_runtime = old_runtime
             AND new_status = 'retiring_process_zero'
             AND (old_envelope - 'status') = (new_envelope - 'status');
+        -- A terminal Job retires the workspace an idle release put to sleep
+        -- (0584): its settled `suspended` projection becomes `deleted` with
+        -- the same UID while the terminal storage intent for that UID is
+        -- pending. Only the status and the dropped restore marker change.
+        suspended_terminal_projection_authorized :=
+            source_kind = 'job'
+            AND scope_name = 'workspace_container'
+            AND old_status = 'suspended'
+            AND new_status = 'deleted'
+            AND old_runtime IS NOT NULL
+            AND new_runtime = old_runtime
+            AND new_envelope = old_envelope || jsonb_build_object(
+                'status', 'deleted',
+                '_snapshot_restore_required', NULL
+            )
+            AND NEW.status::TEXT IN ('completed', 'failed', 'cancelled')
+            AND public.managed_repository_workspace_has_process_zero_receipt(
+                source_kind, source_id, scope_name, old_runtime
+            )
+            AND public.managed_repository_workspace_cleanup_projection_is_settled(
+                source_kind, source_id, scope_name, old_runtime,
+                old_runtime, 'suspended'
+            )
+            AND EXISTS (
+                SELECT 1
+                  FROM public.managed_repository_workspace_cleanup_intents AS intent
+                 WHERE intent.owner_kind = source_kind
+                   AND intent.owner_id = source_id
+                   AND intent.scope = scope_name
+                   AND intent.runtime_incarnation::TEXT = old_runtime
+                   AND intent.target_disposition = 'deleted'
+                   AND intent.settled_at IS NULL
+            );
         terminal_snapshot_projection_authorized := FALSE;
         IF source_kind = 'thread' AND scope_name = 'workspace_container'
            AND TG_OP = 'UPDATE'
@@ -16672,6 +16731,9 @@ BEGIN
                    AND new_runtime = old_runtime
                    AND new_status = 'retiring_process_zero'
                )
+               -- 0584: the pending terminal storage intent for this UID is
+               -- the one this `deleted` projection moves toward.
+               AND NOT suspended_terminal_projection_authorized
                AND NOT new_settled THEN
                 RAISE EXCEPTION USING
                     ERRCODE = '23514',
@@ -16683,7 +16745,8 @@ BEGIN
 
             IF has_receipt AND old_settled
                AND new_runtime = old_runtime
-               AND new_status IS DISTINCT FROM old_status THEN
+               AND new_status IS DISTINCT FROM old_status
+               AND NOT suspended_terminal_projection_authorized THEN
                 RAISE EXCEPTION USING
                     ERRCODE = '23514',
                     CONSTRAINT = CASE WHEN scope_name = 'ide'
@@ -16728,6 +16791,7 @@ BEGIN
            AND NOT terminal_cancel_projection_authorized
            AND NOT safe_retirement_projection
            AND NOT terminal_snapshot_projection_authorized
+           AND NOT suspended_terminal_projection_authorized
            AND NOT adoption_reversal_authorized
            AND NOT initial_uidless_precreate
            AND NOT uidless_precreate_progress THEN

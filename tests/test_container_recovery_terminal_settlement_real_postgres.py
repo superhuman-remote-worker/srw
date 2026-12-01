@@ -1,5 +1,6 @@
 """0292: real PG terminal admission after modeled exact preserve cleanup."""
 
+import json
 from uuid import UUID
 from unittest.mock import AsyncMock, Mock
 
@@ -10,6 +11,10 @@ from orchestrator.services.completion_finalizer import CompletionFinalizer
 from tests import test_container_recovery_cleanup_real_postgres as recovery
 from tests.test_non_pinned_workspace_lifecycle_real_postgres import (
     _create_settled_authoritative_runtime,
+)
+from tests.test_vm_idle_terminal_review_real_postgres import controls_for
+from tests.test_workspace_report_after_automatic_cleanup_real_postgres import (
+    _without_a_volume,
 )
 
 pg_dsn = recovery.pg_dsn
@@ -219,3 +224,131 @@ async def test_predecessor_process_zero_does_not_skip_successor_runtime_retireme
     assert latest["result_kind"] is None
     assert str(latest["runtime_incarnation"]) == successor_uid
     assert (await recovery.intent_for(db, original))["result_kind"] == "settled"
+
+
+# What an idle release recorded in S3 before it deleted the Pod.
+_RELEASE_SNAPSHOT = {
+    "status": "available",
+    "source_type": "pod",
+    "created_at": "2026-12-01T12:00:00+00:00",
+    "size_compressed_bytes": 2048,
+    "phase_number": None,
+    "checksum_sha256": "0" * 64,
+}
+
+
+async def released_job(db, monkeypatch, *, volume):
+    """``recovery.settled_suspension``, keeping the fake cluster it released.
+
+    The job waits for review; its Pod is gone and its workspace is in S3. With
+    ``volume`` the job also keeps its PVC; without, the install has none.
+    """
+
+    clusters = []
+    build = recovery.terminal_pod_api
+
+    def cluster(*args):
+        provider, resources = build(*args)
+        if not volume:
+            _without_a_volume(provider, resources)
+        clusters.append((provider, resources))
+        return provider, resources
+
+    monkeypatch.setattr(recovery, "terminal_pod_api", cluster)
+    released, owner, runtime = await recovery.settled_suspension(db)
+    [(provider, resources)] = clusters
+    assert ("pvc" in resources) is volume
+    assert await db.merge_snapshot_context(owner.id, _RELEASE_SNAPSHOT)
+    released = await recovery.current_job(db, released["id"])
+    return released, owner, runtime, provider, resources
+
+
+async def cancel_and_settle(db, released, owner, runtime, provider):
+    assert await db.cancel_job(owner.id)
+    cancelled = await recovery.current_job(db, released["id"])
+    assert cancelled["status"] == "cancelled"
+    workspace = cancelled["context"]["workspace_container"]
+    assert workspace["status"] == "deleted"
+    assert workspace["_runtime_incarnation"] == runtime
+    unsettled = await db.fetch(
+        "SELECT * FROM managed_repository_workspace_cleanup_intents "
+        "WHERE owner_kind='job' AND owner_id=$1 AND scope='workspace_container' "
+        "AND runtime_incarnation=$2 AND settled_at IS NULL",
+        released["id"],
+        UUID(runtime),
+    )
+    assert [row["target_disposition"] for row in unsettled] == ["deleted"]
+    terminal = unsettled[0]
+    # Delete waits until the terminal storage intent has settled.
+    assert await db.job_workspace_delete_blocker(owner.id) == "releasing"
+    assert (
+        await provider.reconcile_workspace_cleanup_intent(
+            owner,
+            expected_runtime_incarnation=runtime,
+            intent_generation=terminal["intent_generation"],
+        )
+    ).settled
+    settled = await db.fetchrow(
+        "SELECT * FROM managed_repository_workspace_cleanup_intents WHERE id=$1",
+        terminal["id"],
+    )
+    assert settled["result_kind"] == "settled"
+    assert settled["settled_at"] is not None
+    assert await db.job_workspace_delete_blocker(owner.id) is None
+    final = await recovery.current_job(db, released["id"])
+    assert final["context"]["snapshot"] == released["context"]["snapshot"]
+    provider._core_api.create_namespaced_pod.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_released_job_settles_without_a_pod(db, monkeypatch):
+    released, owner, runtime, provider, _ = await released_job(
+        db, monkeypatch, volume=False
+    )
+
+    await cancel_and_settle(db, released, owner, runtime, provider)
+
+    provider._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_cancel_of_a_released_job_with_a_volume_purges_it(db, monkeypatch):
+    released, owner, runtime, provider, resources = await released_job(
+        db, monkeypatch, volume=True
+    )
+    pvc_uid = resources["pvc"].metadata.uid
+
+    await cancel_and_settle(db, released, owner, runtime, provider)
+
+    assert "pvc" not in resources
+    deletes = provider._core_api.delete_namespaced_persistent_volume_claim
+    assert [
+        call.kwargs["body"]["preconditions"]["uid"] for call in deletes.call_args_list
+    ] == [pvc_uid]
+
+
+@pytest.mark.asyncio
+async def test_approve_of_a_released_job_succeeds(db, monkeypatch, tmp_path):
+    released, owner, runtime, _, _ = await released_job(db, monkeypatch, volume=True)
+    await db.execute(
+        "UPDATE jobs SET freeze_data=$2::jsonb WHERE id=$1",
+        released["id"],
+        json.dumps({"freeze_type": "job_complete", "summary": "approved"}),
+    )
+    controls = await controls_for(db, monkeypatch, tmp_path)
+    controls.dependencies.forge.is_initialized = False
+    monkeypatch.setattr(
+        "orchestrator.services.completion.apply_terminal_job_side_effects",
+        AsyncMock(return_value={}),
+    )
+
+    result = await controls.approve_job(
+        owner.id, user={"id": "reviewer"}, job=await db.get_job(owner.id), request=None
+    )
+
+    assert result["status"] == "approved"
+    approved = await recovery.current_job(db, released["id"])
+    assert approved["status"] == "completed"
+    workspace = approved["context"]["workspace_container"]
+    assert workspace["status"] == "deleted"
+    assert workspace["_runtime_incarnation"] == runtime
