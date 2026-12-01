@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from orchestrator.services.completion_lifecycle import LifecycleActionPermit
 from orchestrator.services.lifecycle import (
     Instance,
     InstanceLifecycleReconciler,
@@ -2082,6 +2083,34 @@ class TestGiveUpUnfinishedWithoutVolume:
 
         _assert_exact_workspace_delete(container, WorkspaceOwner.job("j1"))
         container.create_workspace.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_refused_give_up_leaves_no_claim_behind(self, caplog):
+        mgr, container = _give_up_manager(True, "pending_review")
+        inst = _give_up_inst("pending_review", volume_ephemeral=True)
+
+        with caplog.at_level("WARNING"):
+            assert await mgr.give_up(inst, grace_s=0) is False
+
+        assert "retaining bounded claim" not in caplog.text
+        assert "did not settle conclusively" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_refused_give_up_completes_the_reapers_own_permit(self):
+        mgr, container = _give_up_manager(True, "pending_review")
+        permit = LifecycleActionPermit(MagicMock(local=True))
+        inst = _give_up_inst(
+            "pending_review",
+            volume_ephemeral=True,
+            _completion_lifecycle_permit=permit,
+        )
+
+        assert await mgr.give_up(inst, grace_s=0) is False
+
+        assert permit.completed is True
+        # Still local, so the reaper logs "deleted nothing" and counts no force.
+        assert permit.local is True
+        container.prepare_workspace_cleanup_intent.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_legacy_give_up_returns_false_when_the_delete_is_refused(self):

@@ -1147,6 +1147,10 @@ class WorkspaceInstanceManager:
                     "nothing deleted",
                     inst.id,
                 )
+                # No I/O ran and the decision came from the listing's metadata,
+                # so the claim is settled: release it rather than hold the job's
+                # controls until the lease expires.
+                permit.complete()
                 return False
             if not await self._permit_external(permit):
                 return False
