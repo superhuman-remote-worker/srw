@@ -232,20 +232,23 @@ test.describe('File-backed HTML Canvas production-browser conformance', () => {
 
       // A real pointer over the last bar. On a fixed stage the frame is scaled
       // with a CSS transform, which locator.hover({position}) does not map in
-      // Chromium, so the point is computed from the frame's on-screen box.
-      const outer = await page.locator(INTERACTIVE_OUTER_FRAME).boundingBox();
-      expect(outer).not.toBeNull();
-      const plotBox = await frame.evaluate(() => {
-        const r = document.querySelector('#plot svg')!.getBoundingClientRect();
-        return {x: r.left, y: r.top, width: r.width, height: r.height, viewport: window.innerWidth};
-      });
-      const scale = outer!.width / plotBox.viewport;
-      const pointX = outer!.x + (plotBox.x + plotBox.width - 30) * scale;
-      const pointY = outer!.y + (plotBox.y + plotBox.height / 2) * scale;
-      // In steps, like a hand: one jump into the nested frame only sets :hover.
-      await page.mouse.move(pointX - 40, pointY, {steps: 4});
-      await page.mouse.move(pointX, pointY, {steps: 4});
-      await expect(frame.locator('#tip')).toBeVisible();
+      // Chromium, so the point is computed from the frame's on-screen box, and
+      // retried while the stage settles on its scale.
+      await expect(async () => {
+        const outer = await page.locator(INTERACTIVE_OUTER_FRAME).boundingBox();
+        expect(outer).not.toBeNull();
+        const plotBox = await frame.evaluate(() => {
+          const r = document.querySelector('#plot svg')!.getBoundingClientRect();
+          return {x: r.left, y: r.top, width: r.width, height: r.height, viewport: window.innerWidth};
+        });
+        const scale = outer!.width / plotBox.viewport;
+        const pointX = outer!.x + (plotBox.x + plotBox.width - 30) * scale;
+        const pointY = outer!.y + (plotBox.y + plotBox.height / 2) * scale;
+        // In steps, like a hand: one jump into the nested frame only sets :hover.
+        await page.mouse.move(pointX - 40, pointY, {steps: 4});
+        await page.mouse.move(pointX, pointY, {steps: 4});
+        await expect(frame.locator('#tip')).toBeVisible({timeout: 1_000});
+      }).toPass({timeout: 15_000});
       await expect(frame.locator('#tip')).toContainText('26.8 covers per day');
 
       await frame.locator('#plot').focus();
