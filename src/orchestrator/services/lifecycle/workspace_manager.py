@@ -1060,14 +1060,28 @@ class WorkspaceInstanceManager:
         if isinstance(permit, LifecycleActionPermit):
             permit.complete()
 
-    async def give_up(self, inst: Instance, grace_s: int) -> bool | None:
+    def _unfinished_without_volume(self, inst: Instance) -> bool:
+        """The pod holds the only copy of work that is not finished.
+
+        True when the owner is not terminal, the pod's storage is ephemeral
+        (``emptyDir``) and the owner's row still exists. Deleting such a pod
+        destroys unsaved work, so ``give_up`` refuses it."""
+        return (
+            not self._is_terminal(inst)
+            and bool(inst.metadata.get("volume_ephemeral", True))
+            and not inst.metadata.get("bound_row_missing")
+        )
+
+    async def give_up(self, inst: Instance, grace_s: int) -> bool:
         """Escape hatch: dirty + unreachable + attempts exhausted.
 
         Returns False when nothing was deleted (no claim, refused admission, an
-        unsettled cleanup), True once the exact runtime was deleted, and None
-        on the flag-off legacy path, which does not report.
+        unsettled cleanup, or an unfinished workspace without a volume) and
+        True once the exact runtime was deleted.
 
-        Ephemeral storage → delete the pod (state already unrecoverable).
+        Ephemeral storage → delete the pod only when its owner is finished or
+        gone. An unfinished owner on ephemeral storage is kept: the pod is the
+        only copy of the work, so nothing is deleted and False is returned.
         PVC-backed + non-terminal → recreate the pod against the same PVC so the
         volume reattaches; the PVC is NOT deleted. PVC-backed + terminal → do
         NOT recreate: for a finished job the ``delete`` call below reclaimed the
@@ -1082,17 +1096,25 @@ class WorkspaceInstanceManager:
         """
         if self._completion_lifecycle is None:
             if _is_stateless_thread_instance(inst):
-                return None
+                return False
             bound = inst.bound_to
             if not bound:
-                return None
+                return False
             labels = inst.metadata.get("labels") or {}
             owner = (
                 WorkspaceOwner.session(bound)
                 if "srw/thread-id" in labels
                 else WorkspaceOwner.job(bound)
             )
-            await self.delete(inst, grace_s)
+            if self._unfinished_without_volume(inst):
+                logger.info(
+                    "give_up for %s: unfinished workspace without a volume; "
+                    "nothing deleted",
+                    inst.id,
+                )
+                return False
+            if not await self._delete_owned(inst, grace_s):
+                return False
             if not self._is_terminal(inst) and not inst.metadata.get(
                 "volume_ephemeral", True
             ):
@@ -1102,10 +1124,10 @@ class WorkspaceInstanceManager:
                     else:
                         await self._provisioner.create_workspace(owner)
                 except SessionWorkspaceObservationYielded:
-                    return None
+                    return True
                 except Exception:
                     logger.exception("PVC give_up recreate failed for %s", inst.id)
-            return None
+            return True
 
         async with self._action_scope(inst, source="give_up") as (permit, _owns):
             if not permit.local or _is_stateless_thread_instance(inst):
@@ -1119,6 +1141,13 @@ class WorkspaceInstanceManager:
                 if "srw/thread-id" in labels
                 else WorkspaceOwner.job(bound)
             )
+            if self._unfinished_without_volume(inst):
+                logger.info(
+                    "give_up for %s: unfinished workspace without a volume; "
+                    "nothing deleted",
+                    inst.id,
+                )
+                return False
             if not await self._permit_external(permit):
                 return False
             if not await self._delete_owned(inst, grace_s):

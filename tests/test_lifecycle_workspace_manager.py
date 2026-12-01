@@ -1996,6 +1996,105 @@ class TestAttemptCounter:
         assert await mgr.attempts_exhausted(inst) is False
 
 
+_GIVE_UP_MODES = pytest.mark.parametrize(
+    "completion_lifecycle", [False, True], ids=["legacy", "completion_lifecycle"]
+)
+
+
+def _give_up_manager(completion_lifecycle: bool, status: str):
+    mgr, container, *_ = _make_manager(
+        job_rows={"j1": {"status": status, "context": {}}},
+        completion_commands_enabled=completion_lifecycle,
+    )
+    assert (mgr._completion_lifecycle is not None) is completion_lifecycle
+    container.create_workspace = AsyncMock(return_value=True)
+    return mgr, container
+
+
+def _give_up_inst(status: str, **metadata) -> Instance:
+    return Instance(
+        kind="workspace",
+        id="workspace-j1",
+        bound_to="j1",
+        metadata={
+            "labels": {"srw/job-id": "j1"},
+            "job_status": status,
+            "pod_uid": "11111111-1111-4111-8111-111111111111",
+            **metadata,
+        },
+    )
+
+
+class TestGiveUpUnfinishedWithoutVolume:
+    @_GIVE_UP_MODES
+    @pytest.mark.asyncio
+    async def test_give_up_keeps_an_unfinished_pod_without_a_volume(
+        self, completion_lifecycle
+    ):
+        mgr, container = _give_up_manager(completion_lifecycle, "pending_review")
+        inst = _give_up_inst("pending_review", volume_ephemeral=True)
+
+        assert await mgr.give_up(inst, grace_s=0) is False
+
+        container.prepare_workspace_cleanup_intent.assert_not_awaited()
+        container.reconcile_workspace_cleanup_intent.assert_not_awaited()
+        container.delete_workspace.assert_not_awaited()
+        container.delete_workspace_with_outcome.assert_not_awaited()
+        container.create_workspace.assert_not_awaited()
+
+    @_GIVE_UP_MODES
+    @pytest.mark.asyncio
+    async def test_give_up_deletes_a_finished_pod_without_a_volume(
+        self, completion_lifecycle
+    ):
+        mgr, container = _give_up_manager(completion_lifecycle, "failed")
+        inst = _give_up_inst("failed", volume_ephemeral=True)
+
+        assert await mgr.give_up(inst, grace_s=0) is True
+
+        _assert_exact_workspace_delete(container, WorkspaceOwner.job("j1"))
+        container.create_workspace.assert_not_awaited()
+
+    @_GIVE_UP_MODES
+    @pytest.mark.asyncio
+    async def test_give_up_recreates_an_unfinished_pod_on_its_volume(
+        self, completion_lifecycle
+    ):
+        mgr, container = _give_up_manager(completion_lifecycle, "paused")
+        inst = _give_up_inst("paused", volume_ephemeral=False)
+
+        assert await mgr.give_up(inst, grace_s=0) is True
+
+        _assert_exact_workspace_delete(container, WorkspaceOwner.job("j1"))
+        container.create_workspace.assert_awaited_once_with(WorkspaceOwner.job("j1"))
+
+    @_GIVE_UP_MODES
+    @pytest.mark.asyncio
+    async def test_give_up_deletes_an_orphan_without_a_volume(
+        self, completion_lifecycle
+    ):
+        mgr, container = _give_up_manager(completion_lifecycle, "pending_review")
+        inst = _give_up_inst(
+            "pending_review", volume_ephemeral=True, bound_row_missing=True
+        )
+
+        assert await mgr.give_up(inst, grace_s=0) is True
+
+        _assert_exact_workspace_delete(container, WorkspaceOwner.job("j1"))
+        container.create_workspace.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_legacy_give_up_returns_false_when_the_delete_is_refused(self):
+        mgr, container = _give_up_manager(False, "paused")
+        container.prepare_workspace_cleanup_intent = AsyncMock(
+            side_effect=RuntimeError("admission refused")
+        )
+        inst = _give_up_inst("paused", volume_ephemeral=False)
+
+        assert await mgr.give_up(inst, grace_s=0) is False
+        container.create_workspace.assert_not_awaited()
+
+
 class TestGiveUp:
     @pytest.mark.asyncio
     async def test_ephemeral_give_up_deletes(self):
@@ -2006,6 +2105,7 @@ class TestGiveUp:
             bound_to="j1",
             metadata={
                 "labels": {"srw/job-id": "j1"},
+                "job_status": "failed",  # finished: nothing left to lose
                 "pod_uid": "11111111-1111-4111-8111-111111111111",
                 "volume_ephemeral": True,
             },
