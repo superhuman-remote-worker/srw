@@ -36,9 +36,10 @@ Turns per Session, and what each checks:
             offers the chart
   browser   (container, after chart) the Canvas pop-out in Firefox and
             Chromium at 1,400 and 400 px: no request leaves the Canvas frames,
-            no CSP refusal, the value on hover and by keyboard, no horizontal
-            scroll, no text under 12 px; the senate theme makes the page dark
-            and travertine light
+            no CSP refusal, a card on the stage at 1,400 px that does not
+            scroll and a reflowing page at 400 px, the value on hover and by
+            keyboard, no horizontal scroll, no text under 12 px; the senate
+            theme makes the page dark and travertine light
 
 Every HTTP call runs inside the orchestrator Pod as the gate user
 (scripts/k3d-cloud-mount-sidecar-gate.py's ``Api``); model requests are read
@@ -163,7 +164,8 @@ PLAN = [
     "no error result; words with a number; the Canvas shows the page as "
     "html-interactive with the stamp; calls and seconds noted",
     "browser (container): the Canvas pop-out in Firefox and Chromium at 1,400 "
-    "and 400 px: no request leaves the frames, no CSP refusal, hover and "
+    "and 400 px: no request leaves the frames, no CSP refusal, a card that "
+    "does not scroll at 1,400 px and a reflowing page at 400 px, hover and "
     "keyboard values, no horizontal scroll, no text under 12 px; senate dark, "
     "travertine light",
     "number / define: no set_canvas call; July's 27.1 in the answer",
@@ -792,14 +794,53 @@ class CanvasVisualsGate(cfc.CloudFolderConnectorGate):
                     smallest >= 12,
                     str(smallest),
                 )
-                plot = frame.locator("#plot svg")
-                box = plot.bounding_box()
-                if box is None:
-                    raise GateError("the chart has no box")
-                plot.hover(position={"x": box["width"] - 30, "y": box["height"] / 2})
+                # The chart is a 16:9 card on the Canvas stage where there is
+                # room; on a narrow pane (below half size) it reflows instead.
+                staged = page.locator("[data-canvas-stage]").count() > 0
+                self.report.check(
+                    f"browser {engine} {width}px: "
+                    + ("a card on the stage" if width >= 1000 else "reflows, no stage"),
+                    staged == (width >= 1000),
+                    "stage" if staged else "plain frame",
+                )
+                if staged:
+                    self.report.check(
+                        f"browser {engine} {width}px: the card does not scroll",
+                        frame.evaluate(
+                            "() => document.documentElement.scrollHeight <= innerHeight"
+                        ),
+                    )
+                # A real pointer over the last bar, moved in steps and retried
+                # while the stage settles: the stage scales the frame with a
+                # CSS transform, which locator.hover(position=...) does not map
+                # in Chromium.
+                outer = page.locator("app-canvas-interactive-html-renderer iframe")
                 tip = frame.locator("#tip")
-                tip.wait_for(state="visible", timeout=10_000)
-                tip_text = tip.inner_text()
+                deadline = time.monotonic() + 15
+                while True:
+                    outer_box = outer.bounding_box()
+                    if outer_box is None:
+                        raise GateError("the chart frame has no box")
+                    plot_box = frame.evaluate(
+                        "() => { const r = document.querySelector('#plot svg')"
+                        ".getBoundingClientRect(); return {x: r.left, y: r.top,"
+                        " width: r.width, height: r.height, viewport: innerWidth}; }"
+                    )
+                    scale = outer_box["width"] / plot_box["viewport"]
+                    x = (
+                        outer_box["x"]
+                        + (plot_box["x"] + plot_box["width"] - 30) * scale
+                    )
+                    y = (
+                        outer_box["y"]
+                        + (plot_box["y"] + plot_box["height"] / 2) * scale
+                    )
+                    page.mouse.move(x - 40, y, steps=4)
+                    page.mouse.move(x, y, steps=4)
+                    page.wait_for_timeout(300)
+                    if tip.is_visible() or time.monotonic() > deadline:
+                        break
+                tip_text = tip.inner_text() if tip.is_visible() else ""
                 self.report.check(
                     f"browser {engine} {width}px: August's value on hover",
                     mentions_number(tip_text, "26.8"),
