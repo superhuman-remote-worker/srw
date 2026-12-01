@@ -440,6 +440,9 @@ class TestReconcilerTick:
             "reap_attempts": 0,
             "reap_forced": 0,
             "orphans_reaped": 0,
+            "idle_entered": 0,
+            "idle_rebound": 0,
+            "idle_exited": 0,
         }
 
     @pytest.mark.asyncio

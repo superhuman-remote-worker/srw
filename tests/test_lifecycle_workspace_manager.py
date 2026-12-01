@@ -3283,3 +3283,79 @@ class TestDeleteNoopWhenK8sUnavailable:
         )
         await mgr.delete(inst, grace_s=10)
         container.delete_workspace_with_outcome.assert_not_called()
+
+
+class TestReconcileIdleWaits:
+    _JOB_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    _JOB_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    _TARGET = (
+        "orchestrator.services.lifecycle.workspace_manager."
+        "reconcile_container_job_wait_on_conn"
+    )
+
+    @staticmethod
+    def _inst(bound_to, labels, **metadata):
+        return Instance(
+            kind="workspace",
+            id=f"pod-{bound_to}",
+            bound_to=bound_to,
+            metadata={"labels": labels, **metadata},
+        )
+
+    @pytest.mark.asyncio
+    async def test_switch_off_touches_no_row(self, monkeypatch):
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        mgr, *_ = _make_manager()
+        recorder = AsyncMock(return_value="entered")
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [self._inst(self._JOB_A, {"srw/job-id": self._JOB_A})]
+            )
+        recorder.assert_not_called()
+        mgr._db.acquire.assert_not_called()
+        assert result == {"entered": 0, "rebound": 0, "exited": 0}
+
+    @pytest.mark.asyncio
+    async def test_only_bound_job_workspaces_are_considered(self, monkeypatch):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        mgr, *_ = _make_manager()
+        recorder = AsyncMock(return_value="kept")
+        instances = [
+            self._inst(self._JOB_A, {"srw/job-id": self._JOB_A}),
+            self._inst(
+                self._JOB_B,
+                {"srw/thread-id": self._JOB_B},
+                execution_lane="stateless",
+            ),
+            self._inst(
+                "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                {"srw/job-id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc"},
+                bound_row_missing=True,
+            ),
+            self._inst(
+                "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                {"srw/thread-id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd"},
+                execution_lane="pinned",
+            ),
+            self._inst("not-a-uuid", {"srw/job-id": "not-a-uuid"}),
+        ]
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(instances)
+        assert recorder.await_count == 1
+        assert str(recorder.await_args.kwargs["job_id"]) == self._JOB_A
+        assert result == {"entered": 0, "rebound": 0, "exited": 0}
+
+    @pytest.mark.asyncio
+    async def test_one_failure_does_not_stop_the_rest(self, monkeypatch):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        mgr, *_ = _make_manager()
+        recorder = AsyncMock(side_effect=[RuntimeError("boom"), "entered"])
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [
+                    self._inst(self._JOB_A, {"srw/job-id": self._JOB_A}),
+                    self._inst(self._JOB_B, {"srw/job-id": self._JOB_B}),
+                ]
+            )
+        assert recorder.await_count == 2
+        assert result == {"entered": 1, "rebound": 0, "exited": 0}

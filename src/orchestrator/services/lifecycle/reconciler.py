@@ -128,6 +128,9 @@ class InstanceLifecycleReconciler:
                 "reap_attempts": 0,
                 "reap_forced": 0,
                 "orphans_reaped": 0,
+                "idle_entered": 0,
+                "idle_rebound": 0,
+                "idle_exited": 0,
             }
             try:
                 expected = await manager.expected_versions()
@@ -137,6 +140,15 @@ class InstanceLifecycleReconciler:
                 report[kind] = stats
                 continue
             stats["listed"] = len(instances)
+            idle_hook = getattr(manager, "reconcile_idle_waits", None)
+            if idle_hook is not None:
+                try:
+                    idle = await idle_hook(instances)
+                    stats["idle_entered"] = idle.get("entered", 0)
+                    stats["idle_rebound"] = idle.get("rebound", 0)
+                    stats["idle_exited"] = idle.get("exited", 0)
+                except Exception:
+                    logger.exception("Idle wait reconcile failed for kind=%s", kind)
             cap = self._budget.cap_for(kind, len(instances))
             drained = 0
             for inst in instances:

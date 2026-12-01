@@ -24,7 +24,14 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, AsyncIterator
+from uuid import UUID
 
+from orchestrator.services.container_idle_settings import (
+    container_idle_release_enabled,
+)
+from orchestrator.services.container_idle_source_events import (
+    reconcile_container_job_wait_on_conn,
+)
 from orchestrator.services.lifecycle.types import Instance
 from orchestrator.services.container_provisioner import (
     WorkspaceCleanupOutcome,
@@ -361,6 +368,45 @@ class WorkspaceInstanceManager:
 
     async def expected_versions(self) -> set[str]:
         return expected_workspace_shas()
+
+    async def reconcile_idle_waits(self, instances: list[Instance]) -> dict[str, int]:
+        """Keep the idle episode of each bound job workspace Pod current.
+
+        Called once per tick with the full instance list. Each instance gets
+        its own transaction; one failure is logged and does not stop the rest.
+        Does nothing, and opens no connection, with the switch off.
+        """
+        counts = {"entered": 0, "rebound": 0, "exited": 0}
+        if self._db is None or not container_idle_release_enabled():
+            return counts
+        for inst in instances:
+            labels = inst.metadata.get("labels")
+            if (
+                not isinstance(labels, dict)
+                or not labels.get("srw/job-id")
+                or "srw/thread-id" in labels
+                or _is_stateless_thread_instance(inst)
+                or not inst.bound_to
+                or inst.metadata.get("bound_row_missing")
+            ):
+                continue
+            try:
+                job_id = UUID(str(inst.bound_to))
+            except ValueError:
+                logger.debug("Idle wait: bound id %r is not a UUID", inst.bound_to)
+                continue
+            try:
+                async with self._db.acquire() as conn:
+                    async with conn.transaction():
+                        outcome = await reconcile_container_job_wait_on_conn(
+                            conn, job_id=job_id
+                        )
+            except Exception:
+                logger.exception("Idle wait reconcile failed for job %s", job_id)
+                continue
+            if outcome in counts:
+                counts[outcome] += 1
+        return counts
 
     async def list_instances(self) -> list[Instance]:
         if not self._provisioner_ready():

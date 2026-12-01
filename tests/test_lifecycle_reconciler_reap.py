@@ -431,3 +431,30 @@ async def test_action_source_is_restored_after_nested_failures(existing):
             assert instance.metadata["_lifecycle_action_source"] == "reap"
             raise RuntimeError("outer failure")
     assert instance.metadata == original
+
+
+@pytest.mark.asyncio
+async def test_tick_reconciles_idle_waits_before_reaping():
+    mgr = _stateful_mgr(_inst(), dirty=False)
+    order = []
+    mgr.reconcile_idle_waits = AsyncMock(
+        side_effect=lambda _i: order.append("idle")
+        or {"entered": 2, "rebound": 0, "exited": 1}
+    )
+    mgr.is_healthy = AsyncMock(side_effect=lambda _i: order.append("healthy") or True)
+    report = await InstanceLifecycleReconciler([mgr]).tick()
+    assert order[0] == "idle"
+    assert report["workspace"]["idle_entered"] == 2
+    assert report["workspace"]["idle_rebound"] == 0
+    assert report["workspace"]["idle_exited"] == 1
+
+
+@pytest.mark.asyncio
+async def test_tick_survives_a_manager_without_the_hook():
+    mgr = _stateful_mgr(_inst(), dirty=False)
+    assert not hasattr(mgr, "reconcile_idle_waits")
+    report = await InstanceLifecycleReconciler([mgr]).tick()
+    assert report["workspace"]["idle_entered"] == 0
+    assert report["workspace"]["idle_rebound"] == 0
+    assert report["workspace"]["idle_exited"] == 0
+    assert report["workspace"]["reaped"] == 1
