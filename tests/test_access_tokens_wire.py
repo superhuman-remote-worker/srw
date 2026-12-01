@@ -851,6 +851,190 @@ async def test_rotating_an_unknown_or_foreign_token_is_a_404(harness):
 
 
 # =============================================================================
+# Tokens never manage tokens
+# =============================================================================
+#
+# Only a signed-in session creates, lists, rotates or revokes a token. A token
+# minted with a token is a separate row: it outlives the revocation of the
+# token that minted it and does not carry that token's restriction, so a
+# project-restricted MCP token could mint a personal access token and read
+# every project of its owner with it (seen on k3d, 2026-11-16).
+
+TOKEN_CALLERS = {
+    "project-restricted MCP token": {
+        "auth_method": "mcp",
+        "scopes": [f"project:{PROJECT_ID}"],
+    },
+    "user-scope MCP token": {"auth_method": "mcp", "scopes": ["user"]},
+    "full-access MCP token of an admin": {
+        "auth_method": "mcp",
+        "scopes": ["all"],
+        "is_admin": True,
+        "real_is_admin": True,
+    },
+    "personal access token": {"auth_method": "pat", "scopes": ["admin"]},
+    # No token mark, but a project restriction: the scope check is the second
+    # line behind the mark.
+    "project-restricted caller without the token mark": {
+        "scopes": [f"project:{PROJECT_ID}"],
+    },
+}
+
+
+async def _call_credential_route(route, harness):
+    handlers = {
+        "create_mcp_token": lambda: access_token_routes.create_mcp_token(
+            request=object(),
+            body=McpTokenCreate(name="t", scope="user"),
+            dependencies=harness.dependencies,
+        ),
+        "list_mcp_tokens": lambda: access_token_routes.list_mcp_tokens(
+            request=object(), dependencies=harness.dependencies
+        ),
+        "revoke_mcp_token": lambda: access_token_routes.revoke_mcp_token(
+            request=object(), token_id="t1", dependencies=harness.dependencies
+        ),
+        "create_api_key": lambda: access_token_routes.create_api_key(
+            request=object(),
+            body=ApiKeyCreate(name="k", scopes=["jobs:read"]),
+            dependencies=harness.dependencies,
+        ),
+        "list_api_keys": lambda: access_token_routes.list_api_keys(
+            request=object(), dependencies=harness.dependencies
+        ),
+        "revoke_api_key": lambda: access_token_routes.revoke_api_key(
+            request=object(), token_id="t1", dependencies=harness.dependencies
+        ),
+        "rotate_api_key": lambda: access_token_routes.rotate_api_key(
+            request=object(), token_id="t1", dependencies=harness.dependencies
+        ),
+    }
+    return await handlers[route]()
+
+
+CREDENTIAL_ROUTES = {
+    "create_mcp_token": ("mcp_token", None),
+    "list_mcp_tokens": ("mcp_token", None),
+    "revoke_mcp_token": ("mcp_token", "t1"),
+    "create_api_key": ("api_key", None),
+    "list_api_keys": ("api_key", None),
+    "revoke_api_key": ("api_key", "t1"),
+    "rotate_api_key": ("api_key", "t1"),
+}
+
+
+def test_the_seven_credential_routes_are_all_listed():
+    """A token route added later has to be put behind the gate (or named here
+    as one that needs no session), not left out of the test by accident."""
+    public = {
+        route.endpoint.__name__
+        for route in access_token_routes.router.routes
+        if not route.path.startswith("/api/internal/")
+    }
+    assert public == set(CREDENTIAL_ROUTES)
+
+
+@pytest.mark.asyncio
+async def test_the_resolvers_mark_a_token_the_way_the_gate_reads_it(monkeypatch):
+    """Guards the fixture, not the endpoint: if a resolver marked its caller
+    with a value the gate does not know, the refusals below would pass for
+    token dicts no request ever produces."""
+    from orchestrator.security import access, auth, token_scopes
+
+    class _Request:
+        headers = {
+            "X-MCP-User-Id": str(USER_ID),
+            "X-Internal-Key": "internal",
+            "X-MCP-Scope": "user",
+        }
+        client = None
+
+    class _Db:
+        async def get_auth_token_by_hash(self, digest):
+            return {"id": USER_ID, "kind": "mcp", "user_id": USER_ID, "scope": "user"}
+
+        async def get_user(self, user_id):
+            return {"id": USER_ID, "is_approved": True}
+
+        async def touch_auth_token(self, token_id, ip):
+            return None
+
+    monkeypatch.setenv("MCP_INTERNAL_KEY", "internal")
+    bearer = await auth._resolve_legacy_mcp_token("srw_x", _Request(), _Db())
+    forwarded = await auth._get_user_from_mcp_headers(_Request(), _Db())
+
+    assert bearer["auth_method"] in access._TOKEN_AUTH_METHODS
+    assert forwarded["auth_method"] in access._TOKEN_AUTH_METHODS
+    assert token_scopes.PAT_AUTH_METHOD in access._TOKEN_AUTH_METHODS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", sorted(CREDENTIAL_ROUTES))
+@pytest.mark.parametrize("caller", sorted(TOKEN_CALLERS))
+async def test_a_token_cannot_create_list_rotate_or_revoke_tokens(
+    harness, caller, route
+):
+    """Refused before the service runs: the store answers the audit write and
+    nothing else (every other store call is an AssertionError)."""
+    events = []
+
+    async def _audit(**kwargs):
+        events.append(kwargs)
+
+    harness.user = {"id": USER_ID, "real_is_admin": False, **TOKEN_CALLERS[caller]}
+    harness.store.set("record_security_event", _audit)
+
+    with pytest.raises(HTTPException) as excinfo:
+        await _call_credential_route(route, harness)
+
+    assert excinfo.value.status_code == 403
+    assert "cannot create, list, rotate or revoke" in excinfo.value.detail
+    resource_type, resource_id = CREDENTIAL_ROUTES[route]
+    assert len(events) == 1
+    assert events[0]["event_type"] == "access_denied"
+    assert events[0]["resource_type"] == resource_type
+    assert events[0]["resource_id"] == resource_id
+    assert events[0]["user_id"] == str(USER_ID)
+
+
+@pytest.mark.asyncio
+async def test_a_token_is_refused_over_http_and_a_session_is_not(harness):
+    """The same request through real routing: a signed-in session mints, an
+    MCP token of the same owner gets a 403 and no row."""
+    created = []
+
+    async def _create(**kwargs):
+        created.append(kwargs)
+        return _pat_row(
+            token_prefix=kwargs["token_prefix"], last_four=kwargs["last_four"]
+        )
+
+    async def _audit(**kwargs):
+        return None
+
+    harness.store.set("create_api_key", _create)
+    harness.store.set("record_security_event", _audit)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=harness.app()), base_url="http://test"
+    ) as client:
+        as_session = await client.post(
+            "/api/api-keys", json={"name": "k", "scopes": ["jobs:read"]}
+        )
+        harness.user = {**harness.user, **TOKEN_CALLERS["user-scope MCP token"]}
+        as_token = await client.post(
+            "/api/api-keys", json={"name": "k", "scopes": ["jobs:read"]}
+        )
+        listed = await client.get("/api/mcp-tokens")
+
+    assert as_session.status_code == 200, as_session.text
+    assert as_token.status_code == 403, as_token.text
+    assert "Sign in to the Cockpit" in as_token.json()["detail"]
+    assert listed.status_code == 403, listed.text
+    assert len(created) == 1
+
+
+# =============================================================================
 # Wire
 # =============================================================================
 

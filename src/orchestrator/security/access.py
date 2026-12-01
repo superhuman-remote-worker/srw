@@ -504,6 +504,55 @@ async def require_personal_scope(
     )
 
 
+# How the resolvers in ``security.auth`` mark a caller that came with an access
+# token: a personal access token (``ak_…``), or an MCP token (``srw_…``) sent as
+# a bearer token or forwarded by the MCP server. A signed-in session (cookie or
+# Keycloak token) carries no ``auth_method``.
+_TOKEN_AUTH_METHODS = frozenset({token_scopes.PAT_AUTH_METHOD, "mcp"})
+
+TOKENS_CANNOT_MANAGE_TOKENS = (
+    "Access tokens cannot create, list, rotate or revoke access tokens. "
+    "Sign in to the Cockpit to manage them."
+)
+
+
+async def require_signed_in_session(
+    request: Any,
+    db,
+    user: dict[str, Any],
+    *,
+    resource_type: str,
+    resource_id: str | None = None,
+) -> None:
+    """Refuse every access token on a route that manages access tokens.
+
+    Tokens never create tokens: only a signed-in session creates, lists,
+    rotates or revokes one. A token minted with a token is a separate row that
+    outlives the revocation of the token that minted it, and it does not carry
+    the first token's restriction: a ``project:<uuid>`` MCP token could mint a
+    personal access token (action scopes, no project) and read every project
+    of its owner with it.
+
+    The route table already refuses a personal access token on these routes
+    (``security.token_scopes``); that table runs only in the personal access
+    token resolver, so an MCP token needs this gate. The scope check stays as
+    a second line for a caller that carries a project restriction without the
+    token mark.
+    """
+    if user.get("auth_method") not in _TOKEN_AUTH_METHODS and _scope_permits_personal(
+        user
+    ):
+        return
+    raise await _denied(
+        request,
+        db,
+        user,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        detail=TOKENS_CANNOT_MANAGE_TOKENS,
+    )
+
+
 # =============================================================================
 # Visibility — set-shaped + SQL-shaped
 # =============================================================================
