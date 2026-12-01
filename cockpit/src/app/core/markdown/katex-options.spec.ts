@@ -8,21 +8,15 @@ describe('KATEX_OPTIONS', () => {
         expect(KATEX_OPTIONS.throwOnError).toBe(false);
     });
 
-    it('enables inline $…$, which KaTeX auto-render omits by default', () => {
-        const inline = KATEX_OPTIONS.delimiters?.find(d => d.left === '$' && d.right === '$');
-        expect(inline).toBeDefined();
-        expect(inline?.display).toBe(false);
-    });
-
-    it('matches $$ display math before $ inline so the longer delimiter wins', () => {
+    it('has no bare $ delimiter, so a price in the text is never typeset', () => {
+        // Inline $…$ math arrives as \\(…\\) from math-extension.ts.
         const lefts = (KATEX_OPTIONS.delimiters ?? []).map(d => d.left);
-        expect(lefts).toContain('$$');
-        expect(lefts.indexOf('$$')).toBeLessThan(lefts.indexOf('$'));
+        expect(lefts).not.toContain('$');
     });
 
-    it('covers both display ($$, \\[) and inline (\\(, $) delimiters', () => {
+    it('covers display ($$, \\[) and inline (\\() delimiters', () => {
         const lefts = new Set((KATEX_OPTIONS.delimiters ?? []).map(d => d.left));
-        expect(lefts).toEqual(new Set(['$$', '\\[', '\\(', '$']));
+        expect(lefts).toEqual(new Set(['$$', '\\[', '\\(']));
     });
 
     it('flags block delimiters as display and inline delimiters as inline', () => {
@@ -30,6 +24,5 @@ describe('KATEX_OPTIONS', () => {
         expect(display.get('$$')).toBe(true);
         expect(display.get('\\[')).toBe(true);
         expect(display.get('\\(')).toBe(false);
-        expect(display.get('$')).toBe(false);
     });
 });

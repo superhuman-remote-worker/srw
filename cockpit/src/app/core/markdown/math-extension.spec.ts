@@ -16,9 +16,27 @@ describe('mathExtension', () => {
         expect(html).toContain('$$E = \\frac{a}{b}$$');
     });
 
-    it('normalizes \\(…\\) to inline $…$', () => {
-        const html = render('Euler: \\(e^{i\\pi} + 1 = 0\\).');
-        expect(html).toContain('$e^{i\\pi} + 1 = 0$');
+    it('hands inline math to KaTeX as \\(…\\), from either spelling', () => {
+        expect(render('Euler: \\(e^{i\\pi} + 1 = 0\\).')).toContain('\\(e^{i\\pi} + 1 = 0\\)');
+        expect(render('Euler: $e^{i\\pi} + 1 = 0$.')).toContain('\\(e^{i\\pi} + 1 = 0\\)');
+    });
+
+    it('leaves prices as text: "$754, fell to $320" is not math', () => {
+        const html = render('It ended 2013 at about $754, fell to $320 by the end of 2014.');
+        expect(html).toContain('about $754, fell to $320 by');
+        expect(html).not.toContain('\\(');
+    });
+
+    it('follows pandoc: no space inside the dollars, no digit after the closing one', () => {
+        expect(render('between $5 and $10')).not.toContain('\\(');
+        expect(render('from $5-$10 a day')).not.toContain('\\(');
+        expect(render('$ x$ and $x $')).not.toContain('\\(');
+        expect(render('so $x$ and $y_1$ hold')).toContain('\\(x\\) and \\(y_1\\)');
+    });
+
+    it('keeps a price and a formula apart in one line', () => {
+        const html = render('It cost $20, and $a^2 + b^2 = c^2$ still holds.');
+        expect(html).toContain('It cost $20, and \\(a^2 + b^2 = c^2\\) still holds.');
     });
 
     it('collapses a multi-line $$ block to one line — no <br>, & escaped, \\\\ kept', () => {
@@ -40,7 +58,7 @@ describe('mathExtension', () => {
 
     it('protects the inline body from markdown emphasis', () => {
         const html = render('$a*b*c$');
-        expect(html).toContain('$a*b*c$');
+        expect(html).toContain('\\(a*b*c\\)');
         expect(html).not.toContain('<em>');
     });
 

@@ -548,3 +548,13 @@ describe('declared renderer labelling', () => {
       .toBe('unsupported');
   });
 });
+
+describe('Canvas Markdown math and prices', () => {
+  it('keeps prices as text and still typesets a formula on the same line', () => {
+    const html = renderCanvasMarkdown(
+      'It ended 2013 at about $754, fell to $320, and $a^2 + b^2 = c^2$ holds.',
+    ).html;
+    expect(html).toContain('about $754, fell to $320, and ');
+    expect((html.match(/class="katex"/g) ?? []).length).toBe(1);
+  });
+});

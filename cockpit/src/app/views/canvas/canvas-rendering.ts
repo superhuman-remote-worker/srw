@@ -2,6 +2,7 @@ import DOMPurify from 'dompurify';
 import katex from 'katex';
 import {Marked, MarkedExtension, Renderer} from 'marked';
 import {CanvasState} from '../../core/models/canvas.model';
+import {INLINE_DOLLAR_MATH} from '../../core/markdown/math-extension';
 import {environment} from '../../core/environment';
 import {isCanonicalCanvasUuid} from './canvas-viewer-protocol';
 
@@ -414,7 +415,8 @@ function mathExtension(budget: CanvasMathBudget): MarkedExtension {
           if (display) {
             return {type: 'canvasMath', raw: display[0], body: display[1], display: true};
           }
-          const inline = /^\\\(([^\n]+?)\\\)/.exec(source) ?? /^\$([^$\n]+?)\$/.exec(source);
+          // Pandoc's rule, as in the chat: a price is not math.
+          const inline = /^\\\(([^\n]+?)\\\)/.exec(source) ?? INLINE_DOLLAR_MATH.exec(source);
           if (inline) {
             return {type: 'canvasMath', raw: inline[0], body: inline[1], display: false};
           }
