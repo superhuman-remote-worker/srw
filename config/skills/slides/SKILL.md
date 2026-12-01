@@ -31,6 +31,14 @@ Templates and helpers are in `skills/slides/`.
      an HTML deck printed with Chromium. Best typography, exact layout.
    - **PowerPoint** when the user asks for .pptx or will edit the deck in
      Office: python-pptx with `scripts/pptx_kit.py`.
+   - **On the Canvas** in a Session, when the user wants to see the slides
+     there (or there is no shell for the PDF): one self-contained HTML page at
+     1280×720 with `<meta name="srw-canvas-stage" content="1280x720">` in its
+     head, presented with `set_canvas(..., renderer="html-interactive")`. The
+     Canvas lays the page out at that size and scales it to fit, centred, like
+     a shared screen, so write no scaling script of your own. A deck shows one
+     slide at a time on that page, with previous and next buttons and the
+     arrow keys. Everything inline: the Canvas has no network.
 3. **Build it.**
 
    PDF: start from the template,
