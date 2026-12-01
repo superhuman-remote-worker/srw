@@ -466,6 +466,39 @@ def test_enabled_false_renders_false_in_both_model_blocks(tmp_path: Path) -> Non
     assert system_models["gpt-unset"]["enabled"] is True
 
 
+@pytest.mark.parametrize("written", ["false", "False", "FALSE", "no", "off"])
+def test_a_switch_written_as_text_still_switches_the_model_off(
+    tmp_path: Path, written: str
+) -> None:
+    """``--set …enabled=False`` and a quoted "no" arrive as strings. They used
+    to render unquoted, which the seeder's YAML read as false."""
+    payload = _render_seed_payload(
+        tmp_path,
+        {
+            "systemApiKeys": {"openai": {"secretName": "s", "key": "k"}},
+            "systemEndpoints": [
+                {
+                    "label": "Gemma",
+                    "baseUrl": "http://g/v1",
+                    "models": [
+                        {"id": "gemma", "capability": "chat", "enabled": written}
+                    ],
+                }
+            ],
+            "systemModels": [
+                {
+                    "provider": "openai",
+                    "id": "gpt",
+                    "capability": "chat",
+                    "enabled": written,
+                }
+            ],
+        },
+    )
+    assert payload["systemEndpoints"][0]["models"][0]["enabled"] is False
+    assert payload["systemModels"][0]["enabled"] is False
+
+
 def test_defaults_mapping_form_without_model_is_dropped(tmp_path: Path) -> None:
     payload = _render_seed_payload(
         tmp_path, {"defaults": {"chat": {"reconcile": True}, "vision": {"model": ""}}}

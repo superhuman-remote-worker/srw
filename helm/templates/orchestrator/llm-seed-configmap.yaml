@@ -91,7 +91,7 @@ data:
             {{- if hasKey . "reconcile" }}
             reconcile: {{ .reconcile }}
             {{- end }}
-            enabled: {{ ne (toString .enabled) "false" }}
+            enabled: {{ not (has (lower (toString .enabled)) (list "false" "no" "off")) }}
           {{- end }}
       {{- end }}
       {{- if $voice }}
@@ -157,7 +157,7 @@ data:
         {{- if hasKey . "reconcile" }}
         reconcile: {{ .reconcile }}
         {{- end }}
-        enabled: {{ ne (toString .enabled) "false" }}
+        enabled: {{ not (has (lower (toString .enabled)) (list "false" "no" "off")) }}
       {{- end }}
     {{- /*
     Default-model pins: `llm.seed.defaults` is a kind -> catalog model_id map.
