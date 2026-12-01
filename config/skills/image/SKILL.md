@@ -1,6 +1,6 @@
 ---
 name: image
-description: Use when the work needs pictures made or changed — an image, a picture, a photo, an illustration, a drawing, a poster, a cover, character art, a character sheet, a storyboard, pictures for a deck or a web page, or a training set for a LoRA. Choose the way in (the pinned image model, an API key in a connector, or a Civitai connector for open models), draft cheaply, look at every result, change one thing at a time, and look at the final file before delivering. Charts and diagrams come from `charts`, not from an image model.
+description: Use when the work needs pictures made or changed — an image, a picture, a photo, an illustration, a drawing, a poster, a cover, character art, a character sheet, a storyboard, pictures for a deck or a web page, or a training set for a LoRA. Choose the way in (the pinned image model, an API key in a connector, or a Civitai connector for open models), draft cheaply, look once at each result, change one thing at a time, stop when it does what was asked, and look at the final file before delivering. Charts and diagrams come from `charts`, not from an image model.
 display_name: Image
 icon: image
 color: "#f5c2e7"
@@ -69,7 +69,8 @@ pays). Business work defaults to the pinned model or the user's API key.
    faces, hands and small text at full resolution.
 4. **Change one thing** and run again. To keep a character, an object or a
    style, pass the approved image as `reference_images` instead of
-   describing it again.
+   describing it again. Stop as soon as a draft does what the user asked;
+   don't keep polishing what nobody asked about.
 5. **Final:** high quality, with the approved draft itself in
    `reference_images` and its prompt, so the composition you approved is
    kept (a new generation from the prompt alone draws a different picture).

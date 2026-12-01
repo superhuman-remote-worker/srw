@@ -144,4 +144,10 @@ export class CapabilitiesService {
   readonly datasourceScopeAutoAttachAvailable = computed(
     () => this.features().datasource_scope_auto_attach_v1 === true,
   );
+
+  /** Whether sessions keep a personal memory note on this installation
+   * (personalMemory.enabled). Fails closed while loading and on error: the
+   * Memory page and the project switch stay hidden until a successful fetch
+   * says so. The orchestrator enforces the switch either way. */
+  readonly personalMemoryAvailable = computed(() => this.features().personal_memory === true);
 }

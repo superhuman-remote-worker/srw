@@ -596,6 +596,19 @@ class WorkspaceBackend(ABC):
         """
         ...
 
+    def path_has_symlink(self, path: str) -> bool:
+        """Whether an existing component of ``path`` is a symbolic link.
+
+        Checked by a tool that writes without asking (``set_canvas`` filling
+        a chart page), so a linked folder cannot carry the write somewhere
+        else. Components that do not exist yet end the walk. Backends whose
+        storage cannot hold links (object stores) keep this default.
+
+        Args:
+            path: Relative path within workspace.
+        """
+        return False
+
     @abstractmethod
     def resolve_path(self, relative_path: str) -> str:
         """Resolve a relative path to its canonical form and validate boundaries.

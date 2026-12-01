@@ -16,7 +16,8 @@ import (
 // request, all files together.
 const maxManifestBytes = 1 << 20
 
-// manifestFile is one manifest text as it was read. It is sent unparsed.
+// manifestFile is one manifest text as it was read. It is sent unparsed,
+// unless it names skill folders (see skillfiles.go).
 type manifestFile struct {
 	Name   string `json:"name"`
 	Source string `json:"source"`
@@ -30,6 +31,9 @@ type manifestFile struct {
 // The files are not joined as text. A second file that starts with "---", a
 // trailing "---" or a comment-only file would each turn into an empty
 // document that the server refuses with an error that names no file.
+//
+// A skills entry {file: PATH} is read from PATH relative to the manifest's
+// folder and sent inline (skillfiles.go).
 func (a *App) readManifests(arguments []string, format string) ([]manifestFile, error) {
 	if len(arguments) == 0 {
 		return nil, exit.Usagef("give at least one manifest with -f FILE (or -f - for standard input)")
@@ -80,6 +84,7 @@ func (a *App) readManifests(arguments []string, format string) ([]manifestFile, 
 	seen := map[string]bool{}
 	total := 0
 	files := make([]manifestFile, 0, len(paths))
+	dirs := make([]string, 0, len(paths))
 	for _, path := range paths {
 		name := path
 		var data []byte
@@ -117,8 +122,13 @@ func (a *App) readManifests(arguments []string, format string) ([]manifestFile, 
 			}
 		}
 		files = append(files, manifestFile{Name: name, Source: string(data), Format: chosen})
+		dir := ""
+		if path != "-" {
+			dir = filepath.Dir(path)
+		}
+		dirs = append(dirs, dir)
 	}
-	return files, nil
+	return inlineSkillFolders(files, dirs)
 }
 
 func readLimited(path string) ([]byte, error) {

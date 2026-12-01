@@ -25,7 +25,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel
 
 from orchestrator.schemas.datasources import ProjectDatasourceSettings
 from orchestrator.schemas.projects import (
@@ -230,6 +231,35 @@ async def update_project(
         escalate_admin=escalate_admin,
         dependencies=dependencies.operations,
     )
+
+
+class ProjectPersonalMemory(BaseModel):
+    enabled: bool
+
+
+@router.put("/api/projects/{project_id}/personal-memory")
+async def set_project_personal_memory(
+    project_id: str,
+    body: ProjectPersonalMemory,
+    request: Request,
+    *,
+    dependencies: ProjectsDependencies = Depends(get_projects_dependencies),
+) -> dict[str, Any]:
+    """Turn personal memory on or off for the sessions of this project.
+
+    A project owner; a token needs ``memory:write``. Off: new sessions here
+    get no note and no memory tools, and running ones have their saves
+    refused. Nothing is deleted."""
+    # Design: knowledge-base/knowledge/features/personal_memory.md §4.10.
+    await dependencies.require_project_owner(
+        request, dependencies.store, project_id, allow_archived=False
+    )
+    enabled = await dependencies.store.set_project_personal_memory(
+        project_id, body.enabled
+    )
+    if enabled is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")
+    return {"enabled": enabled}
 
 
 @router.get("/api/projects/{project_id}/workspace-defaults")

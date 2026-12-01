@@ -172,6 +172,11 @@ async def open_stores(resources: ApplicationResources) -> tuple[bool, Any]:
             resources
         ).gather_in_scope_skills(*args, **kwargs)
     )
+    resources.postgres_db.manifest_skill_refs_provider = (
+        lambda *args, **kwargs: catalogue_composition.expert_catalog_service(
+            resources
+        ).prefetch_skill_refs(*args, **kwargs)
+    )
     await migrate_stored_experts(resources.postgres_db)
     managed_defaults = await default_experts.seed_managed_default_experts(
         resources.postgres_db, catalogue_composition.get_config_dir()
@@ -507,9 +512,20 @@ async def bind_services(resources: ApplicationResources) -> None:
             "background): %s",
             _e,
         )
+        # The admin Main cloud page reports why until a retry succeeds.
+        resources.main_cloud_authority_unavailable = (
+            instance_registry.authority_unavailable_reason(_e)
+        )
 
         async def _retry_authority(overlay: Any = _legacy_overlay) -> None:
-            await establish_main_cloud_authority(resources, overlay)
+            try:
+                await establish_main_cloud_authority(resources, overlay)
+            except Exception as exc:
+                resources.main_cloud_authority_unavailable = (
+                    instance_registry.authority_unavailable_reason(exc)
+                )
+                raise
+            resources.main_cloud_authority_unavailable = None
 
         resources.main_cloud_authority_retry = _retry_authority
 
@@ -861,6 +877,7 @@ async def stop_application(
     await resources.postgres_db.disconnect()
     resources.completion_runtime.reset()
     resources.session_memory_runtime.reset()
+    resources.memory_review_runtime = None
     if first_failure is not None:
         raise first_failure
 

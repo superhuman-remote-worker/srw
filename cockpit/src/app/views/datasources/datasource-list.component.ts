@@ -439,6 +439,15 @@ export function storedServerQuestions(
                   [disabled]="isSaving()"
                 />
               </app-form-field>
+              @if (showsSqlLoginNotice()) {
+                <div class="trust-notice" data-testid="sql-login-notice">
+                  <app-icon size="sm">shield</app-icon>
+                  <div>
+                    <strong>{{ 'datasources.form.sqlLoginNoticeTitle' | transloco }}.</strong>
+                    {{ 'datasources.form.sqlLoginNotice' | transloco }}
+                  </div>
+                </div>
+              }
             }
 
             <!-- Generic: optional connection URL -->
@@ -3184,6 +3193,15 @@ export class DatasourceListComponent implements OnInit {
     return Array.isArray(writeTools) && writeTools.length === 0
       ? 'datasources.form.accessAdvisoryHint'
       : 'datasources.form.accessReadOnlyHint';
+  }
+
+  /** Whether the form warns, under a SQL connector's connection URL, that
+   *  read-only is a help and not a guarantee: the SQL tools refuse
+   *  statements that write, but the database login decides what the server
+   *  allows (a superuser can still read server files through functions).
+   *  Shown at either access level, since the login is chosen here. */
+  showsSqlLoginNotice(): boolean {
+    return this.formData.type === 'postgresql';
   }
 
   /** Whether the form edits a GitHub App repository connector that keeps

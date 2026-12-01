@@ -128,7 +128,11 @@ The superuser creates the extensions the migrations need, before they run:
 is not a trusted extension, so `srw` could not create it itself. A future
 migration that needs another untrusted extension must add it to
 `srw.postgresRolesDatabases` in `templates/databases/_postgres-roles.tpl`
-(a chart test fails until it does).
+(a chart test fails until it does). On the `cnpg` engine a new Cluster creates
+the same extensions from the same list, as the superuser right after initdb
+(`bootstrap.initdb.postInitApplicationSQL`); a `migrating` Cluster gets them
+with the imported data. Before 0.3.1 a fresh `cnpg` vector database had no
+`vector` extension and the orchestrator crash-looped on its first migration.
 
 **How the passwords are set.** The chart generates each superuser password
 once and keeps it, like its other generated credentials. A value in
@@ -485,6 +489,9 @@ Edit at minimum:
 - `keycloak.externalIssuerUrl` → your IdP issuer URL
 - `gitea.internal: false` + `*.externalUrl` → your git server URLs
 - `cloud.externalBackend` + `cloud.externalUrl` → your cloud storage endpoint
+  (an external Nextcloud needs no SRW app; see
+  [Cloud folders](../docs/cloud-folders.md#for-operators) for what SRW reads
+  from it)
 - `ingress.className` and `ingress.tls.issuerName` → your cluster's ingress + cert-manager issuer
 
 A published chart version pins every component image to its release commit's
@@ -930,10 +937,42 @@ The chart also mounts two server settings into the Nextcloud containers: an
 APCu cache of 128M (`apc.shm_size`, in Apache, cron and the protected-effect
 PHP-FPM pool) and an Apache prefork cap of
 `nextcloud.apache.maxRequestWorkers` workers (default 32, sized for the 2-core
-CPU limit; the image allows 150). A change to either rolls the Pod. With S3
-primary storage the setup hook sets the objectstore's `verify_bucket_exists`
-to `false` once Nextcloud is installed, which drops a bucket check from every
-request; install still creates a missing bucket.
+CPU limit; the image allows 150). The same file turns HTTP keep-alive off. A
+prefork worker stays bound to a kept-alive connection for 5 s after its
+response, and a gateway opens one connection per concurrent request, so a
+single page load (about 170 requests) took every worker while the requests
+still queued waited those 5 s out, and Apache logged `server reached
+MaxRequestWorkers`. Without keep-alive a worker takes the next queued
+connection as soon as it has answered. A change to either setting rolls the
+Pod. With S3 primary storage the setup hook sets the objectstore's
+`verify_bucket_exists` to `false` once Nextcloud is installed, which drops a
+bucket check from every request; install still creates a missing bucket.
+
+### Bundled Nextcloud sign-in and new accounts
+
+A browser that opens the bundled Nextcloud without a Nextcloud session goes
+straight to Keycloak, and on to the page it asked for when Keycloak already
+knows the user: someone signed in to the Cockpit who follows a link to a cloud
+folder sees the folder, not a login page. The setup hook sets `user_oidc`'s
+`allow_multiple_user_backends` to `0` on every start for this. A local
+Nextcloud account, such as `admin`, signs in at `/login?direct=1`, which still
+shows Nextcloud's own form. Basic auth and app passwords (WebDAV, OCS) do not
+pass the login page and are not affected. `nextcloud.skipLoginPage=false`
+brings back Nextcloud's login page with its **Login with Keycloak** button;
+an `occ` change alone does not last, because the hook sets the value again.
+
+New accounts start with an empty home. Nextcloud otherwise copies its sample
+files (37 MB of manuals, pictures, a video and office templates) into every
+new home when the account first signs in, or when SRW creates it for a project
+member; that copy was most of a first login's time. The hook sets
+`skeletondirectory` and `templatedirectory` to an empty string on every start.
+Homes that already hold the sample files keep them.
+
+The first-run wizard is off. Nextcloud otherwise opens its introduction dialog
+over the Files list on an account's first login, and the dialog needs a click
+to close. The hook disables the `firstrunwizard` app on every start, so an
+`occ app:enable` alone does not last. The user menu's **About & What's new**
+entry belongs to that app and goes with it.
 
 ### Nextcloud share-create rate limit
 
@@ -1969,6 +2008,35 @@ databases:
 Its credentials stay where they are (`NEO4J_USERNAME`, `NEO4J_PASSWORD` in
 the Secret). Installs written by the installer generator set
 `databases.neo4j.enabled` explicitly and are not affected.
+
+### The bundled Nextcloud skips its login page (0.4.0)
+
+Since 0.4.0 the bundled Nextcloud sends a browser without a Nextcloud session
+straight to Keycloak. Nextcloud's own login page, with its username form and
+the **Login with Keycloak** button, is no longer shown. The change arrives
+with the upgrade: the Nextcloud pod restarts once and its setup hook writes
+the setting.
+
+What to do:
+
+- **If someone signs in with a local Nextcloud account** (the `admin` account,
+  or one you created by hand), tell them the new address: `/login?direct=1`
+  still shows Nextcloud's form.
+- **To keep the login page**, set this in your values before upgrading:
+
+  ```yaml
+  nextcloud:
+    skipLoginPage: false
+  ```
+
+Nothing to do for WebDAV and OCS clients that use basic auth or an app
+password; they never passed the login page.
+
+Two more defaults change in the same release and need no action. New accounts
+start with an empty home instead of Nextcloud's sample files, and the
+first-run wizard is off, so the user menu has no **About & What's new** entry.
+Homes that already hold the sample files keep them. Details:
+[Bundled Nextcloud sign-in and new accounts](#bundled-nextcloud-sign-in-and-new-accounts).
 
 ### What an upgrade leaves alone in the bundled Keycloak realm
 

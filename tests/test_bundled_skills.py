@@ -317,7 +317,7 @@ def test_office_skill_paths_named_in_any_skill_exist():
     """Every skills/<name>/<path> a SKILL.md names must ship, so the agent
     never runs a script that is not there."""
     pattern = re.compile(
-        r"skills/([a-z0-9-]+)/((?:scripts|assets|references)/[\w./-]+\.\w+)"
+        r"skills/([a-z0-9-]+)/((?:scripts|assets|references|templates)/[\w./-]+\.\w+)"
     )
     for skill in OFFICE_SKILLS:
         text = (_SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
@@ -362,3 +362,63 @@ def test_image_skill_offers_only_the_ways_in_that_are_bound():
     assert "these need a shell" in virtual
     for rendered in (full, virtual):
         assert "{%" not in rendered and "region=[left, top, right, bottom]" in rendered
+
+
+def test_bundled_refine_design_skill_is_srw_native():
+    """refine-design (vault features/refine_design_skill.md WP3) is the SRW copy of
+    the owner's Claude Code skill: same procedure, SRW's delegation mechanics."""
+    from shared.tool_catalog import get_available_tools
+
+    root = _SKILLS / "refine-design"
+    md = (root / "SKILL.md").read_text(encoding="utf-8")
+    fm, body = parse_skill_md(md)
+    name, desc = skill_identity(fm)
+    assert name == "refine-design"
+    # Trigger: an existing note to make implementation-ready; the siblings
+    # that cover a single decision and a single question are named.
+    assert "already exists" in desc and "implement" in desc
+    assert "brainstorming" in desc and "research-guide" in desc
+    assert "delegate_agent" in desc
+    assert len(body.splitlines()) < 500
+
+    # SRW's delegation, not another harness's tools or arguments.
+    for foreign in (
+        "$ARGUMENTS",
+        "Agent tool",
+        "general-purpose",
+        '"opus"',
+        "WebSearch",
+    ):
+        assert foreign not in body, foreign
+    assert "## Fan out here (SRW)" in body
+    assert ".subagents/<handle>/report.md" in body
+    assert "Agent Settings → Tools → Delegation" in " ".join(body.split())
+
+    # Every tool the body names in backticks exists in the catalog.
+    catalog = get_available_tools()
+    named_tools = {
+        t
+        for t in re.findall(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`", body)
+        if t not in {"run_in_background", "subagent_type"}  # delegate_agent arguments
+    }
+    assert {"delegate_agent", "kb_update", "git_status"} <= named_tools
+    assert named_tools <= set(catalog), named_tools - set(catalog)
+
+    # The research child it names is read-only, as the body claims.
+    explorer = yaml.safe_load(
+        (_SKILLS.parent / "subagents" / "explorer" / "config.yaml").read_text()
+    )["spec"]["runtime"]["config"]["config"]
+    assert explorer["write_policy"] == "none"
+    assert "write_file" not in explorer["tools"]["workspace"]
+    assert "explorer" in body and "`reader`" in body
+
+    # The body and the reference files agree in both directions.
+    on_disk = {
+        f"skills/refine-design/references/{p.name}"
+        for p in (root / "references").glob("*.md")
+    }
+    named = set(re.findall(r"skills/refine-design/references/[a-z_]+\.md", body))
+    assert on_disk and named == on_disk
+    brief = (root / "references" / "brief.md").read_text(encoding="utf-8")
+    assert "skills/refine-design/references/report.md" in brief
+    assert "final message is your report" in brief

@@ -242,6 +242,29 @@ def test_server_config_sizes_apcu_and_caps_apache_workers() -> None:
     assert "MaxRequestWorkers 48" in raised
 
 
+def test_apache_frees_a_worker_as_soon_as_it_has_answered() -> None:
+    """A prefork worker stays bound to a kept-alive connection for 5 s after
+    its response. Behind the gateway, which opens a connection per concurrent
+    request, one page load took every worker and the queued requests waited
+    those 5 s out, so keep-alive is off for the whole server."""
+    documents = _documents(*BUNDLED)
+    mpm = _named(documents, "ConfigMap", "-nextcloud-server-config")["data"][
+        "apache-mpm-prefork.conf"
+    ]
+
+    directives = [
+        line.strip()
+        for line in mpm.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert directives == [
+        "<IfModule mpm_prefork_module>",
+        "MaxRequestWorkers 32",
+        "</IfModule>",
+        "KeepAlive Off",
+    ]
+
+
 @pytest.mark.parametrize("workers", ["0", "257"])
 def test_schema_bounds_apache_workers(workers: str) -> None:
     result = _render(
@@ -309,6 +332,61 @@ def test_sso_logins_leave_project_groups_to_srw() -> None:
     provider_calls = re.findall(r"occ user_oidc:provider .*?2>&1", hook, re.DOTALL)
     assert len(provider_calls) == 2
     assert all("--group-provisioning=0" in call for call in provider_calls)
+
+
+SKIP_LOGIN_PAGE = re.compile(
+    r"^\s*occ config:app:set --type=string --value=([01]) "
+    r"user_oidc allow_multiple_user_backends 2>&1 \|\| true$",
+    re.MULTILINE,
+)
+
+
+def test_browsers_go_straight_to_keycloak_unless_the_operator_keeps_the_login_page() -> (
+    None
+):
+    """With one OIDC provider and allow_multiple_user_backends=0, user_oidc
+    sends /login to the provider; /login?direct=1 keeps Nextcloud's form for
+    a local account. The hook sets the value on every start, in both
+    directions, and only where it registers the provider. The command takes
+    no --lazy option: a lazy key is invisible to the user_oidc releases that
+    read it plainly."""
+    hook = _hook(_documents(*BUNDLED))
+
+    assert SKIP_LOGIN_PAGE.findall(hook) == ["0"]
+    registered = hook.index('occ user_oidc:provider "$PROVIDER_NAME"')
+    oidc_block_end = hook.index("# 2. Group Folders app")
+    assert registered < SKIP_LOGIN_PAGE.search(hook).start() < oidc_block_end
+
+    kept = _hook(_documents(*BUNDLED, "--set", "nextcloud.skipLoginPage=false"))
+    assert SKIP_LOGIN_PAGE.findall(kept) == ["1"]
+
+
+def test_schema_requires_a_boolean_skip_login_page() -> None:
+    result = _render(*BUNDLED, "--set", "nextcloud.skipLoginPage=maybe", check=False)
+    assert result.returncode != 0
+    assert "skipLoginPage" in result.stderr
+
+
+def test_new_accounts_get_no_sample_files() -> None:
+    """Nextcloud copies 37 MB of sample files into every new home, which was
+    most of a first login's time. An empty string is its "copy nothing" for
+    both the skeleton and the template directory; the hook runs only on an
+    installed Nextcloud and pins both on every start."""
+    hook = _hook(_documents(*BUNDLED))
+
+    for key in ("skeletondirectory", "templatedirectory"):
+        assert f"occ config:system:set {key} --value='' 2>&1 || true" in hook
+    assert hook.index("skeletondirectory") > hook.index('"installed":true')
+
+
+def test_the_first_run_wizard_is_off() -> None:
+    """Nextcloud opens its introduction dialog over the Files list on an
+    account's first login, and the dialog needs a click to close. The hook
+    disables the app on every start of an installed Nextcloud."""
+    hook = _hook(_documents(*BUNDLED))
+
+    assert "occ app:disable firstrunwizard 2>&1 || true" in hook
+    assert hook.index("app:disable firstrunwizard") > hook.index('"installed":true')
 
 
 def test_a_setup_hook_change_restarts_nextcloud() -> None:

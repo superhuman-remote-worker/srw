@@ -81,6 +81,17 @@ class FilesystemTestBackend(WorkspaceBackend):
         full_path = self._resolve(path)
         return full_path.exists() and full_path.is_dir()
 
+    def path_has_symlink(self, path: str) -> bool:
+        self._resolve(path)  # boundary check
+        current = self._root_path
+        for part in Path(path).parts:
+            current = current / part
+            if current.is_symlink():
+                return True
+            if not current.exists():
+                return False
+        return False
+
     def list_dir(self, path: str = "", pattern: str = "*") -> list[str]:
         dir_path = self._resolve(path)
 

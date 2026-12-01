@@ -101,7 +101,7 @@ class Fakes:
             "store.resolve_datasources_for_thread": [
                 {"type": "postgresql", "name": "PG"}
             ],
-            "store.resolve_api_keys_for_job": dict(RESOLVED_KEYS),
+            "store.resolve_system_api_keys": dict(RESOLVED_KEYS),
             "store.merge_thread_config_override": True,
             "store.set_thread_datasource_ids": True,
             "store.refresh_session_execution": {"delivery_override": {}},
@@ -201,8 +201,8 @@ class _Store:
     async def resolve_datasources_for_thread(self, *args: Any, **kwargs: Any) -> Any:
         return self._fakes.invoke("store.resolve_datasources_for_thread", args, kwargs)
 
-    async def resolve_api_keys_for_job(self, *args: Any, **kwargs: Any) -> Any:
-        return self._fakes.invoke("store.resolve_api_keys_for_job", args, kwargs)
+    async def resolve_system_api_keys(self, *args: Any, **kwargs: Any) -> Any:
+        return self._fakes.invoke("store.resolve_system_api_keys", args, kwargs)
 
     async def merge_thread_config_override(self, *args: Any, **kwargs: Any) -> Any:
         return self._fakes.invoke("store.merge_thread_config_override", args, kwargs)
@@ -1342,7 +1342,7 @@ class TestGrantEnforcement:
         assert exc.value is denial
         assert fakes.names()[-1] == "enforce_session_create_grants"
         for effect in (
-            "store.resolve_api_keys_for_job",
+            "store.resolve_system_api_keys",
             "inject_model_credentials",
             "store.merge_thread_config_override",
             "store.set_thread_datasource_ids",
@@ -1401,7 +1401,7 @@ class TestModelEnrichment:
         )
         assert fakes.names() == [
             "enforce_session_create_grants",
-            "store.resolve_api_keys_for_job",
+            "store.resolve_system_api_keys",
             "inject_model_credentials",
             *PERSIST_AND_AUDIT,
         ]
@@ -1409,10 +1409,7 @@ class TestModelEnrichment:
         assert fakes.only("enforce_session_create_grants")[0] == (
             {"llm": {"model": "m-1", "temperature": 0.2}},
         )
-        assert fakes.only("store.resolve_api_keys_for_job") == (
-            (),
-            {"user_id": OWNER, "project_id": PROJECT},
-        )
+        assert fakes.only("store.resolve_system_api_keys") == ((), {})
         assert fakes.only("inject_model_credentials") == (
             (),
             {
@@ -1482,10 +1479,7 @@ class TestModelEnrichment:
             request=REQUEST,
             actor=None,
         )
-        assert fakes.only("store.resolve_api_keys_for_job") == (
-            (),
-            {"user_id": None, "project_id": None},
-        )
+        assert fakes.only("store.resolve_system_api_keys") == ((), {})
         assert fakes.only("inject_model_credentials")[1]["user_id"] is None
 
     @pytest.mark.parametrize(

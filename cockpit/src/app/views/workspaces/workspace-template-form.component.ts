@@ -2,10 +2,11 @@ import {Component, computed, inject, input, model} from '@angular/core';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AppFormFieldComponent} from '../../ui/form-field';
 import {AppInputComponent} from '../../ui/input';
+import {AppPresetChipsComponent, PresetOption} from '../../ui/preset-chips';
 import {AppSelectComponent} from '../../ui/select';
 import {AppTextareaComponent} from '../../ui/textarea';
 import {ACCOUNT_ME, ResourceScope, WorkspaceBackend} from '../../core/models/workspace-template.model';
-import {FormField, TemplateFormValue, emptyFormValue, isSrwImage, validateTemplateForm} from './workspace-template-utils';
+import {FormField, TemplateFormValue, emptyFormValue, isSrwImage, shortImage, validateTemplateForm} from './workspace-template-utils';
 
 export interface ScopeOption {
   key: string;
@@ -22,7 +23,7 @@ export const WORKSPACE_IMAGE_GUIDE_URL = 'https://docs.superhuman-remote-worker.
 @Component({
   selector: 'app-workspace-template-form',
   standalone: true,
-  imports: [TranslocoPipe, AppFormFieldComponent, AppInputComponent, AppSelectComponent, AppTextareaComponent],
+  imports: [TranslocoPipe, AppFormFieldComponent, AppInputComponent, AppPresetChipsComponent, AppSelectComponent, AppTextareaComponent],
   template: `
     <div class="form">
       @if (preservedNotice()) {
@@ -63,12 +64,11 @@ export const WORKSPACE_IMAGE_GUIDE_URL = 'https://docs.superhuman-remote-worker.
       @if (value().backend !== 'virtual') {
         <app-form-field [forId]="id('image')" [label]="'workspaces.form.image' | transloco" [required]="true"
           [hint]="'workspaces.form.imageHint' | transloco" [error]="fieldError('image')">
-          <app-input [inputId]="id('image')" [value]="value().image" [list]="listId" [disabled]="readOnly()" (valueChange)="patch({image: $event})" />
-          <datalist [id]="listId">
-            @for (i of suggestedImages(); track i) {
-              <option [value]="i"></option>
-            }
-          </datalist>
+          <app-input [inputId]="id('image')" [value]="value().image" [disabled]="readOnly()" (valueChange)="patch({image: $event})" />
+          @if (!readOnly() && imagePresets().length > 0) {
+            <app-preset-chips class="presets" [options]="imagePresets()" [value]="value().image.trim()"
+              [ariaLabel]="'workspaces.form.imagePresets' | transloco" (picked)="patch({image: $event})" />
+          }
         </app-form-field>
         @if (customImage()) {
           <div class="notice custom" role="note">
@@ -127,6 +127,7 @@ export const WORKSPACE_IMAGE_GUIDE_URL = 'https://docs.superhuman-remote-worker.
     .form { display: flex; flex-direction: column; gap: 0.75rem; }
     .row { display: flex; gap: 1rem; align-items: flex-start; }
     .row > * { flex: 1; min-width: 0; }
+    .presets { margin-top: 6px; }
     .notice { margin: 0; padding: 0.5rem 0.75rem; border-radius: var(--radius-control); background: var(--info-tint); color: var(--text-primary); font-size: 0.85rem; }
     .notice.custom ul { margin: 0.25rem 0 0; padding-left: 1.25rem; }
     .advanced summary { cursor: pointer; color: var(--text-secondary); font-size: 0.85rem; margin-bottom: 0.5rem; }
@@ -150,14 +151,21 @@ export class WorkspaceTemplateFormComponent {
 
   /** One id per field, unique per form instance, so each label can point at its control. */
   protected id(field: string): string {
-    return `${this.listId}-${field}`;
+    return `${this.formId}-${field}`;
   }
 
-  protected readonly listId = `srw-workspace-images-${nextFormId++}`;
+  protected readonly formId = `srw-workspace-template-${nextFormId++}`;
   readonly imageGuideUrl = WORKSPACE_IMAGE_GUIDE_URL;
   readonly errors = computed(() => validateTemplateForm(this.value()));
   readonly valid = computed(() => Object.keys(this.errors()).length === 0);
   readonly suggestedImages = computed(() => this.srwImages()[this.value().backend] ?? []);
+  /** SRW's images as chips under the field: the short name on the chip, the full reference as its hint and value. */
+  readonly imagePresets = computed<PresetOption[]>(() =>
+    this.suggestedImages().map((image) => {
+      const label = shortImage(image);
+      return label === image ? {value: image, label} : {value: image, label, hint: image};
+    }),
+  );
   readonly customImage = computed(() => {
     const v = this.value();
     return v.backend !== 'virtual' && v.image.trim() !== '' && this.suggestedImages().length > 0 && !isSrwImage(v.image, this.suggestedImages());

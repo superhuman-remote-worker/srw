@@ -1,5 +1,5 @@
 import {describe, it, expect} from 'vitest';
-import {hasGrant, allowedEnumOptions, isModelAllowed} from './capability-gates';
+import {hasGrant, allowedEnumOptions, hasModelSelectionList, isModelAllowed} from './capability-gates';
 import type {GrantCatalog} from '../../core/models/api.model';
 
 const CAT: GrantCatalog = {
@@ -48,10 +48,19 @@ describe('capability-gates', () => {
       .toEqual(['read_only', 'auto_accept']);
   });
 
-  it('isModelAllowed: null/admin ⇒ all; list restricts', () => {
+  it('isModelAllowed: the id is in the user model list; no list loaded yet ⇒ all', () => {
     expect(isModelAllowed(null, 'gpt-x')).toBe(true);
-    expect(isModelAllowed({model_selection: null}, 'gpt-x')).toBe(true);
-    expect(isModelAllowed({model_selection: ['a', 'b']}, 'a')).toBe(true);
-    expect(isModelAllowed({model_selection: ['a', 'b']}, 'c')).toBe(false);
+    expect(isModelAllowed(new Set(['a', 'b']), 'a')).toBe(true);
+    expect(isModelAllowed(new Set(['a', 'b']), 'c')).toBe(false);
+    expect(isModelAllowed(new Set(), 'a')).toBe(false);
+  });
+
+  it('hasModelSelectionList: only a set list counts (admin, loading, null ⇒ false)', () => {
+    expect(hasModelSelectionList(null)).toBe(false);
+    expect(hasModelSelectionList(undefined)).toBe(false);
+    expect(hasModelSelectionList({model_selection: null})).toBe(false);
+    expect(hasModelSelectionList({})).toBe(false);
+    expect(hasModelSelectionList({model_selection: []})).toBe(true);
+    expect(hasModelSelectionList({model_selection: ['a']})).toBe(true);
   });
 });

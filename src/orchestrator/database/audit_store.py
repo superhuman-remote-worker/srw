@@ -13,7 +13,8 @@ load-bearing translations:
   cockpit needs no collapse logic.
 - **step_number (D10):** synthesized with ``ROW_NUMBER()`` over ALL pre rows of
   the job, *then* filtered — the wire contract exposes a global step_number
-  under a ``FilterCategory``, so numbering the filtered subset would be wrong.
+  under a filter (a set of ``AuditKind``, or one ``FilterCategory``), so
+  numbering the filtered subset would be wrong.
 
 Degraded behavior: ``is_available`` is startup-latched (connect/disconnect
 only); runtime DB loss surfaces as exceptions -> 500s; the per-endpoint degraded
@@ -76,7 +77,18 @@ def _normalize_token_usage(token_usage: Any, usage_metadata: Any) -> Dict[str, A
     return {}
 
 
-# Filter category -> step_types.
+# The kinds a job's audit rows are read by. A row's step type gives it one of
+# them, and a tool call that failed is an "error" as well as a "tool":
+#   llm     model calls
+#   tool    tool calls
+#   memory  what memory and the knowledge base did around a model call
+#           (memory_* steps, knowledge_inject, kb_unavailable)
+#   error   error and warning steps, and tool calls whose result says they failed
+#   system  every other step: start, phase changes, checks, receipts
+AuditKind = Literal["llm", "tool", "memory", "system", "error"]
+AUDIT_KINDS: tuple[str, ...] = ("llm", "tool", "memory", "system", "error")
+
+# The one-category filter of older callers (the MCP tools), as kinds.
 FILTER_MAPPINGS: Dict[str, List[str]] = {
     "all": [],
     "messages": ["llm"],
@@ -84,6 +96,71 @@ FILTER_MAPPINGS: Dict[str, List[str]] = {
     "errors": ["error"],
 }
 FilterCategory = Literal["all", "messages", "tools", "errors"]
+
+# Step types by kind, as SQL over the pre row ``f``.
+_MEMORY_STEP_SQL = (
+    "(starts_with(f.step_type, 'memory_')"
+    " OR f.step_type IN ('knowledge_inject', 'kb_unavailable'))"
+)
+_ERROR_STEP_SQL = "f.step_type IN ('error', 'warning')"
+# A tool call writes its outcome in its post row; the newest one is the row
+# the stitch shows. A call that still runs has none and has not failed.
+_FAILED_TOOL_SQL = """(f.step_type = 'tool' AND (
+    SELECT post.payload->'tool'->>'success' FROM agent_audit post
+    WHERE post.pre_id = f.id AND post.event_phase = 'post'
+    ORDER BY post.id DESC LIMIT 1) = 'false')"""
+_SYSTEM_STEP_SQL = (
+    "NOT (f.step_type IN ('llm', 'tool', 'error', 'warning') OR "
+    + _MEMORY_STEP_SQL
+    + ")"
+)
+
+
+def _audit_filter(
+    args: List[Any],
+    kinds: Optional[Sequence[str]],
+    tool_names: Optional[Sequence[str]] = None,
+    tool_names_except: Optional[Sequence[str]] = None,
+) -> Optional[str]:
+    """The WHERE term for a set of kinds; appends its values to ``args``.
+
+    A row passes when it is of one of ``kinds`` (``None``: every kind).
+    ``tool_names`` and ``tool_names_except`` narrow the ``tool`` kind to calls
+    of the named tools, or of every tool but those. They do not narrow
+    ``error``: a failed call is listed with the errors whatever its tool.
+    Returns ``None`` when every row passes, so an unfiltered read stays the
+    plain one.
+    """
+    wanted = set(AUDIT_KINDS if kinds is None else kinds)
+    only = [str(name) for name in tool_names or []]
+    never = [str(name) for name in tool_names_except or []]
+    narrowed = tool_names is not None or bool(never)
+    if wanted.issuperset(AUDIT_KINDS) and not narrowed:
+        return None
+
+    terms: List[str] = []
+    if "llm" in wanted:
+        terms.append("f.step_type = 'llm'")
+    if "tool" in wanted:
+        tool = "f.step_type = 'tool'"
+        if tool_names is not None:
+            args.append(only)
+            tool += f" AND f.payload->'tool'->>'name' = ANY(${len(args)})"
+        if never:
+            args.append(never)
+            tool += f" AND NOT (COALESCE(f.payload->'tool'->>'name', '') = ANY(${len(args)}))"
+        terms.append(f"({tool})")
+    if "memory" in wanted:
+        terms.append(_MEMORY_STEP_SQL)
+    if "error" in wanted:
+        terms.append(_ERROR_STEP_SQL)
+        # Every tool call is already in: no need to look at its outcome.
+        if "tool" not in wanted or narrowed:
+            terms.append(_FAILED_TOOL_SQL)
+    if "system" in wanted:
+        terms.append(_SYSTEM_STEP_SQL)
+    return "(" + " OR ".join(terms) + ")" if terms else "FALSE"
+
 
 # Cypher tool names that produce graph deltas (current + legacy).
 GRAPH_TOOL_NAMES = ["cypher_query", "cypher_execute", "execute_cypher_query"]
@@ -180,6 +257,12 @@ def _audit_row_to_doc(r: asyncpg.Record) -> Dict[str, Any]:
     including the documented ``phase_complete`` quirk where ``payload.phase``
     (an object) shadows the ``phase`` column.
     ``event_phase`` / ``pre_id`` / the hard ``request_id`` are never on the wire.
+
+    One key the payload may not replace: ``id``. It is the row's id, an
+    integer, which the id cursor (``after_id`` / ``before_id``) and
+    ``get_audit_step`` are asked with. A ``memory_store`` step writes the
+    stored memory's id under that name; such a row keeps its own id and
+    carries the memory's as ``memory_id``.
     """
     doc: Dict[str, Any] = {
         "id": r["id"],
@@ -202,6 +285,9 @@ def _audit_row_to_doc(r: asyncpg.Record) -> Dict[str, Any]:
     payload = r["payload"]
     if isinstance(payload, dict):
         doc.update(payload)
+        if "id" in payload:
+            doc["id"] = r["id"]
+            doc.setdefault("memory_id", payload["id"])
     # Keep payload-shadow precedence, then redact the final metadata projection.
     if "metadata" in doc:
         doc["metadata"] = audit_metadata_payload(doc["metadata"])
@@ -257,6 +343,23 @@ def _lean_chat_doc(doc: Dict[str, Any]) -> Dict[str, Any]:
     if isinstance(reasoning, dict):
         doc["reasoning"] = _lean_chat_element(reasoning)
     return doc
+
+
+def _keyset_bounds(
+    column: str,
+    args: List[Any],
+    after_id: Optional[int],
+    before_id: Optional[int],
+) -> List[str]:
+    """WHERE terms for the exclusive id bounds; appends their values to ``args``."""
+    terms: List[str] = []
+    if after_id is not None:
+        args.append(int(after_id))
+        terms.append(f"{column} > ${len(args)}")
+    if before_id is not None:
+        args.append(int(before_id))
+        terms.append(f"{column} < ${len(args)}")
+    return terms
 
 
 class AuditStore:
@@ -326,7 +429,30 @@ class AuditStore:
         limit: Optional[int] = None,
         order: Literal["asc", "desc"] = "asc",
         lean: bool = False,
+        after_id: Optional[int] = None,
+        before_id: Optional[int] = None,
+        kinds: Optional[Sequence[str]] = None,
+        tool_names: Optional[Sequence[str]] = None,
+        tool_names_except: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
+        """One page of a job's logical audit rows.
+
+        ``kinds`` is the set of row kinds to read (see ``AuditKind``), with
+        ``tool_names`` / ``tool_names_except`` narrowing the tool calls among
+        them; without ``kinds`` the one category of ``filter_category``
+        applies. ``total``, the pages and ``hasMore`` are all of the filtered
+        list, and ``step_number`` stays the row's number in the whole job.
+
+        ``after_id`` / ``before_id`` are exclusive bounds on the row id and
+        switch the read to keyset paging: the page is the next ``limit`` rows
+        inside the bounds in ``order``, and ``offset`` / ``page`` are ignored.
+        A list that grows while it is read (a running job) cannot shift under
+        a keyset page the way it shifts under an offset, so pages never repeat
+        or skip a row. ``after_id=0`` reads from the start; with
+        ``order="desc"`` that is the newest page. ``hasMore`` then says
+        whether rows remain inside the bounds past this page, and ``total``
+        is still the job's count for the filter.
+        """
         effective_size = limit if limit is not None else page_size
         empty = {
             "entries": [],
@@ -339,23 +465,54 @@ class AuditStore:
         }
         if not self._available or self._pool is None:
             return empty
+        keyset = after_id is not None or before_id is not None
+        if kinds is None:
+            # The one-category filter; "all" is no filter.
+            kinds = FILTER_MAPPINGS.get(filter_category) or None
+
+        def row_filter(args: List[Any]) -> Optional[str]:
+            return _audit_filter(args, kinds, tool_names, tool_names_except)
+
         try:
-            step_types = FILTER_MAPPINGS.get(filter_category, [])
             async with self._pool.acquire() as conn:
-                if step_types:
-                    total = await conn.fetchval(
-                        "SELECT count(*) FROM agent_audit WHERE job_id=$1::uuid "
-                        "AND event_phase='pre' AND step_type = ANY($2)",
-                        job_id,
-                        step_types,
-                    )
-                else:
-                    total = await conn.fetchval(
-                        "SELECT count(*) FROM agent_audit WHERE job_id=$1::uuid "
-                        "AND event_phase='pre'",
-                        job_id,
-                    )
+                count_args: List[Any] = [job_id]
+                counted = row_filter(count_args)
+                total = await conn.fetchval(
+                    "SELECT count(*) FROM agent_audit f WHERE f.job_id=$1::uuid "
+                    "AND f.event_phase='pre'" + (f" AND {counted}" if counted else ""),
+                    *count_args,
+                )
                 total = total or 0
+
+                if keyset:
+                    order_sql = "ASC" if order == "asc" else "DESC"
+                    core = _STITCH_LEAN if lean else _STITCH_CORE
+                    args: List[Any] = [job_id]
+                    where: List[str] = []
+                    filtered = row_filter(args)
+                    if filtered:
+                        where.append(filtered)
+                    where.extend(_keyset_bounds("f.id", args, after_id, before_id))
+                    # One row past the page answers hasMore without a count.
+                    args.append(effective_size + 1)
+                    rows = await conn.fetch(
+                        core
+                        + " WHERE "
+                        + " AND ".join(where)
+                        + f" ORDER BY f.id {order_sql} LIMIT ${len(args)}",
+                        *args,
+                    )
+                    return {
+                        "entries": [
+                            _audit_row_to_doc(r) for r in rows[:effective_size]
+                        ],
+                        "total": total,
+                        "page": 1,
+                        "pageSize": effective_size,
+                        "offset": 0,
+                        "limit": effective_size,
+                        "hasMore": len(rows) > effective_size,
+                    }
 
                 if offset is not None:
                     effective_skip = offset
@@ -373,18 +530,16 @@ class AuditStore:
                 order_sql = "ASC" if order == "asc" else "DESC"
                 core = _STITCH_LEAN if lean else _STITCH_CORE
 
-                if step_types:
-                    sql = (
-                        core
-                        + f" WHERE f.step_type = ANY($2) ORDER BY f.id {order_sql} "
-                        "OFFSET $3 LIMIT $4"
-                    )
-                    rows = await conn.fetch(
-                        sql, job_id, step_types, effective_skip, effective_size
-                    )
-                else:
-                    sql = core + f" ORDER BY f.id {order_sql} OFFSET $2 LIMIT $3"
-                    rows = await conn.fetch(sql, job_id, effective_skip, effective_size)
+                page_args: List[Any] = [job_id]
+                filtered = row_filter(page_args)
+                page_args.extend([effective_skip, effective_size])
+                rows = await conn.fetch(
+                    core
+                    + (f" WHERE {filtered}" if filtered else "")
+                    + f" ORDER BY f.id {order_sql}"
+                    + f" OFFSET ${len(page_args) - 1} LIMIT ${len(page_args)}",
+                    *page_args,
+                )
 
             entries = [_audit_row_to_doc(r) for r in rows]
             response_page = (
@@ -562,12 +717,22 @@ class AuditStore:
         offset: Optional[int] = None,
         limit: Optional[int] = None,
         lean: bool = False,
+        order: Literal["asc", "desc"] = "asc",
+        after_id: Optional[int] = None,
+        before_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Paginated chat turns.
 
         Supports offset/limit (REST-style) or page/pageSize (legacy); offset/limit
         wins when both are provided. Mirrors ``get_job_audit`` so a single endpoint
         can serve both styles and the response echoes both.
+
+        ``after_id`` / ``before_id`` switch to keyset paging exactly as in
+        :meth:`get_job_audit` (exclusive id bounds, ``after_id=0`` reads from
+        the start, ``hasMore`` is about the bounds). Keyset pages are in id
+        order, the order turns were written in, and each turn carries its
+        ``turn_number`` in the job (1 = first), which a newest-first or a
+        partly loaded list cannot work out from its own position.
 
         ``lean=True`` strips full message bodies from each entry (keeping the
         previews plus ``truncated``/``chars`` markers) so the debug chat panel
@@ -593,6 +758,45 @@ class AuditStore:
                     "SELECT count(*) FROM chat_history WHERE job_id=$1::uuid", job_id
                 )
                 total = total or 0
+                order_sql = "ASC" if order == "asc" else "DESC"
+                if after_id is not None or before_id is not None:
+                    args: List[Any] = [job_id]
+                    where = ["job_id=$1::uuid"]
+                    where.extend(_keyset_bounds("id", args, after_id, before_id))
+                    args.append(effective_size + 1)
+                    rows = await conn.fetch(
+                        "SELECT * FROM chat_history WHERE "
+                        + " AND ".join(where)
+                        + f" ORDER BY id {order_sql} LIMIT ${len(args)}",
+                        *args,
+                    )
+                    has_more = len(rows) > effective_size
+                    rows = rows[:effective_size]
+                    entries = [self._chat_row_to_doc(r) for r in rows]
+                    if entries:
+                        # A page is a run of consecutive turns, so the number
+                        # of its oldest turn numbers them all.
+                        oldest = min(r["id"] for r in rows)
+                        first_number = await conn.fetchval(
+                            "SELECT count(*) FROM chat_history "
+                            "WHERE job_id=$1::uuid AND id <= $2",
+                            job_id,
+                            oldest,
+                        )
+                        by_age = sorted(entries, key=lambda d: d["id"])
+                        for position, doc in enumerate(by_age):
+                            doc["turn_number"] = (first_number or 1) + position
+                    if lean:
+                        entries = [_lean_chat_doc(d) for d in entries]
+                    return {
+                        "entries": entries,
+                        "total": total,
+                        "page": 1,
+                        "pageSize": effective_size,
+                        "offset": 0,
+                        "limit": effective_size,
+                        "hasMore": has_more,
+                    }
                 if offset is not None:
                     effective_skip = offset
                 else:
@@ -605,7 +809,8 @@ class AuditStore:
                     effective_skip = (page - 1) * effective_size
                 rows = await conn.fetch(
                     "SELECT * FROM chat_history WHERE job_id=$1::uuid "
-                    "ORDER BY timestamp, id OFFSET $2 LIMIT $3",
+                    f"ORDER BY timestamp {order_sql}, id {order_sql} "
+                    "OFFSET $2 LIMIT $3",
                     job_id,
                     effective_skip,
                     effective_size,
@@ -893,4 +1098,10 @@ class AuditStore:
             return None
 
 
-__all__ = ["AuditStore", "FILTER_MAPPINGS", "FilterCategory"]
+__all__ = [
+    "AUDIT_KINDS",
+    "AuditKind",
+    "AuditStore",
+    "FILTER_MAPPINGS",
+    "FilterCategory",
+]

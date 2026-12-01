@@ -44,6 +44,9 @@ from orchestrator.services.officer_admission import OfficerAdmissionPreparation
 from orchestrator.services.officer_slots import validate_slots_spec
 from orchestrator.services.work_categories import EXECUTOR, default_expert
 
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
+
 USER = "11111111-1111-4111-8111-111111111111"
 PROJECT = "22222222-2222-4222-8222-222222222222"
 THREAD = "33333333-3333-4333-8333-333333333333"
@@ -102,6 +105,7 @@ def _grant_store(grants, restricted=()) -> SimpleNamespace:
                 "global": [{"key": key, "value_json": False} for key in restricted],
             }
         ),
+        list_denied_model_ids=AsyncMock(return_value=[]),
     )
 
 

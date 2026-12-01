@@ -17,7 +17,13 @@ import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {firstValueFrom} from 'rxjs';
 import {environment} from '../../core/environment';
 import type {Thread} from '../../core/models/api.model';
+import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
+import {
+  MEMORY_REVIEW_REFUSALS,
+  type MemoryReviewRequest,
+  PersonalMemoryService,
+} from '../../core/services/personal-memory.service';
 import {PersistentChatService} from '../../core/services/persistent-chat.service';
 import {classifyResumeError} from '../../core/services/resume-error';
 import {SessionListService} from '../../core/services/session-list.service';
@@ -95,6 +101,11 @@ interface ForceRequest {
       <app-menu-item class="menu-divider" (activated)="rename()">
         <app-icon size="sm">edit</app-icon>{{ 'common.rename' | transloco }}
       </app-menu-item>
+      @if (memoryAvailable()) {
+        <app-menu-item (activated)="saveToMemory()">
+          <app-icon size="sm">bookmark_add</app-icon>{{ 'nav.sessionMenu.saveToMemory' | transloco }}
+        </app-menu-item>
+      }
       @if (hasFiles()) {
         <app-menu-item (activated)="openFiles()">
           <app-icon size="sm">cloud</app-icon>{{ 'nav.sessionMenu.sessionFiles' | transloco }}
@@ -179,6 +190,17 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
   private readonly toast = inject(AppToastService);
   private readonly errors = inject(ErrorMessageService);
   private readonly transloco = inject(TranslocoService);
+  private readonly capabilities = inject(CapabilitiesService);
+  private readonly memory = inject(PersonalMemoryService);
+
+  /** How often, and how long, "Save to memory" waits for its review. */
+  static readonly REVIEW_POLL_MS = 3000;
+  static readonly REVIEW_POLLS = 60;
+
+  /** "Save to memory" where the installation keeps personal memory. A
+   *  session that cannot be saved (a project with the switch off, a paused
+   *  user, an officer's thread) is refused by the server with the reason. */
+  readonly memoryAvailable = computed(() => this.capabilities.personalMemoryAvailable());
 
   /** The row's own inline rename. */
   readonly renameRequested = output<Thread>();
@@ -316,6 +338,62 @@ export class RailSessionMenuComponent implements AfterViewInit, OnDestroy {
       this.toast.info(this.transloco.translate('sessions.configDrift.attentionNeeded'));
     }
     await this.router.navigate(['/sessions', thread.id]);
+  }
+
+  /** Queue a memory review of the session and say what it changed. */
+  async saveToMemory(): Promise<void> {
+    const thread = this.target();
+    if (!thread) return;
+    let request: MemoryReviewRequest;
+    try {
+      request = await this.memory.requestReview(thread.id);
+    } catch (e) {
+      const code = (e as {error?: {detail?: {code?: string}}})?.error?.detail?.code;
+      const known = (MEMORY_REVIEW_REFUSALS as readonly string[]).includes(code ?? '');
+      this.toast.warning(
+        this.transloco.translate(
+          known ? `nav.sessionMenu.memoryRefused.${code}` : 'nav.sessionMenu.memoryFailed',
+        ),
+      );
+      return;
+    }
+    this.toast.info(this.transloco.translate('nav.sessionMenu.memorySaving'));
+    this.announceReview(await this.waitForReview(thread.id, request));
+  }
+
+  private async waitForReview(
+    threadId: string,
+    request: MemoryReviewRequest,
+  ): Promise<MemoryReviewRequest> {
+    let current = request;
+    for (let poll = 0; poll < RailSessionMenuComponent.REVIEW_POLLS && current.state === 'pending'; poll++) {
+      await new Promise((resolve) => setTimeout(resolve, RailSessionMenuComponent.REVIEW_POLL_MS));
+      try {
+        current = await this.memory.reviewStatus(threadId, current.request_id);
+      } catch {
+        break;
+      }
+    }
+    return current;
+  }
+
+  private announceReview(review: MemoryReviewRequest): void {
+    const t = (key: string, params?: Record<string, unknown>) => this.transloco.translate(key, params);
+    if (review.state === 'pending') {
+      this.toast.info(t('nav.sessionMenu.memoryStillRunning'));
+    } else if (review.state === 'dead') {
+      this.toast.danger(t('nav.sessionMenu.memoryFailed'));
+    } else if (review.result === 'nothing_new') {
+      this.toast.info(t('nav.sessionMenu.memoryNothingNew'));
+    } else if (review.result !== 'reviewed') {
+      this.toast.warning(t('nav.sessionMenu.memoryRefused.not_available'));
+    } else if (!review.added && !review.removed) {
+      this.toast.info(t('nav.sessionMenu.memoryNoChange'));
+    } else {
+      this.toast.success(
+        t('nav.sessionMenu.memorySaved', {added: review.added ?? 0, removed: review.removed ?? 0}),
+      );
+    }
   }
 
   requestDelete(): void {

@@ -3,6 +3,8 @@ import {HttpClient} from '@angular/common/http';
 import {catchError, Observable, of, tap} from 'rxjs';
 import {
   CatalogModel,
+  CatalogModelAccess,
+  CatalogModelAccessSetRequest,
   CatalogModelCreateRequest,
   CatalogModelDeleteResult,
   CatalogModelTestResult,
@@ -20,6 +22,12 @@ import {ReadinessService} from './readiness.service';
 export function catalogErrorDetail(err: unknown, fallback: string): string {
   const detail = (err as {error?: {detail?: unknown}} | null)?.error?.detail;
   if (typeof detail === 'string' && detail) return detail;
+  // A coded refusal ({code, message, …}), e.g. the access switch's 409
+  // `model.default_pinned` naming the defaults that pin the model.
+  const message = (detail as {message?: unknown} | null)?.message;
+  if (detail && typeof detail === 'object' && !Array.isArray(detail) && typeof message === 'string' && message) {
+    return message;
+  }
   if (Array.isArray(detail)) {
     const messages = detail
       .map((item) => (typeof item === 'string' ? item : (item as {msg?: unknown})?.msg))
@@ -133,6 +141,28 @@ export class AdminModelsService {
           this.loadModels();
           this.readiness.load();
           this.modelService.load(undefined, true);
+        }),
+      );
+  }
+
+  /** Who may use one row: the flag and the users and projects it lists. */
+  getModelAccess(id: string): Observable<CatalogModelAccess> {
+    return this.http.get<CatalogModelAccess>(`${this.baseUrl}/admin/providers/models/${id}/access`);
+  }
+
+  /**
+   * Write a row's flag and whole access list in one request. The list is kept
+   * while the flag is `everyone`. The admin's own lists reload afterwards; other
+   * users see the change on their next load.
+   */
+  setModelAccess(id: string, body: CatalogModelAccessSetRequest): Observable<CatalogModelAccess> {
+    return this.http
+      .put<CatalogModelAccess>(`${this.baseUrl}/admin/providers/models/${id}/access`, body)
+      .pipe(
+        tap(() => {
+          this.loadModels();
+          this.readiness.load();
+          this.modelService.reload();
         }),
       );
   }

@@ -59,6 +59,7 @@ def _store(**over: Any) -> SimpleNamespace:
             return_value=[{"user_id": OWNER_ID, "role": "owner"}]
         ),
         get_user_role_in_project=AsyncMock(return_value="editor"),
+        is_personal_project_owner=AsyncMock(return_value=False),
         remove_project_member=AsyncMock(return_value=True),
         get_user=AsyncMock(return_value=dict(MEMBER)),
         get_project_repositories=AsyncMock(
@@ -1131,6 +1132,7 @@ def test_the_router_carries_exactly_the_expected_route_identities():
         ("GET", "/api/projects"),
         ("GET", "/api/projects/{project_id}"),
         ("PATCH", "/api/projects/{project_id}"),
+        ("PUT", "/api/projects/{project_id}/personal-memory"),
         ("GET", "/api/projects/{project_id}/workspace-defaults"),
         ("PUT", "/api/projects/{project_id}/workspace-defaults"),
         ("GET", "/api/projects/{project_id}/connector-defaults"),

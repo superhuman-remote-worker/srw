@@ -70,6 +70,12 @@ export interface ResolvedToolRow {
     toolCount: number;
     /** True while the row still reflects the server's answer rather than an edit. */
     pristine: boolean;
+    /**
+     * Set when the HOST says this category follows another setting (the
+     * expert editor's `skills` follows its Skills section): the row shows the
+     * server's on/off, cannot be changed, and this i18n key says why.
+     */
+    derivedReasonKey?: string;
 }
 
 const TRUST_BY_ORIGIN: Record<string, ToolsetTrust> = {

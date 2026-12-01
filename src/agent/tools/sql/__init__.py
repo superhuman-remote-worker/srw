@@ -2,8 +2,12 @@
 
 Provides PostgreSQL tools when a PostgreSQL datasource is attached to a job:
 - SQL query execution (read-only)
+- Export of a query's rows into a workspace file (read-only)
 - Schema inspection
 - SQL statement execution (write)
+
+PostgreSQL is the only SQL driver. ``agent.tools.sql.export`` holds the part of
+the export that does not depend on it (encoding, caps, the workspace write).
 
 See knowledge-base/knowledge/datasources.md for the datasource connector system.
 """

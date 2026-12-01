@@ -18,6 +18,9 @@ from orchestrator.services import (
 )
 from orchestrator.services import session_tool_policy as session_tool_policy_module
 
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -33,6 +36,9 @@ class SelectionDB:
 
     async def list_grants_for_scopes(self, *, user_id, project_ids):
         return {"user": [], "project": [], "global": self.global_grants}
+
+    async def list_denied_model_ids(self, *, user_id, project_ids):
+        return []
 
     async def get_expert_visible_by_id(self, expert_id, **_kwargs):
         return self.explicit if expert_id == self.explicit["id"] else None
@@ -169,7 +175,14 @@ class SeedDB:
                 }
         if expected_persona is not None:
             prompts = dict(row.get("prompts") or {})
-            if str(prompts.get("persona") or "").strip() == expected_persona.strip():
+            shipped = (
+                (expected_persona,)
+                if isinstance(expected_persona, str)
+                else tuple(expected_persona)
+            )
+            if str(prompts.get("persona") or "").strip() in {
+                t.strip() for t in shipped
+            }:
                 row["prompts"] = {**prompts, "persona": replacement_persona}
         row["seed_version"] = seed_version
         return row
@@ -373,7 +386,7 @@ async def test_v1_general_worker_gains_the_shell_and_the_new_description():
 
     await seed_managed_default_experts(db, ROOT / "config")
 
-    assert row["seed_version"] == 3
+    assert row["seed_version"] == 4
     assert row["config"]["tools"] == {
         "shell": ["run_command", "cancel_command", "shell_read"]
     }
@@ -395,7 +408,7 @@ async def test_v1_general_worker_keeps_an_operators_tools_and_description():
 
     await seed_managed_default_experts(db, ROOT / "config")
 
-    assert row["seed_version"] == 3
+    assert row["seed_version"] == 4
     assert row["prompts"]["persona"] == "Our house persona."
     assert row["config"]["tools"] == {"shell": []}
     assert row["description"] == "Our house worker."
@@ -404,8 +417,8 @@ async def test_v1_general_worker_keeps_an_operators_tools_and_description():
 
 @pytest.mark.asyncio
 async def test_v2_general_worker_gets_the_outcome_first_persona_only():
-    """A seed-2 row (shell already granted) still holds the v1 persona; seed 3
-    replaces exactly that persona and touches nothing else."""
+    """A seed-2 row (shell already granted) still holds the v1 persona; the
+    upgrade replaces exactly that persona and touches nothing else."""
     from orchestrator.services.default_experts import _GENERAL_WORKER_V1_PERSONA
 
     db = SeedDB()
@@ -421,11 +434,80 @@ async def test_v2_general_worker_gets_the_outcome_first_persona_only():
 
     await seed_managed_default_experts(db, ROOT / "config")
 
-    assert row["seed_version"] == 3
+    assert row["seed_version"] == 4
     assert row["prompts"]["persona"] == bundle["prompts"]["persona"]
     assert "pdf-report" in row["prompts"]["persona"]
     assert row["description"] == "Our house worker."
     assert row["config"] == config_before
+
+
+FIXTURES = ROOT / "tests" / "fixtures"
+
+
+def test_the_seed_3_texts_are_the_shipped_ones():
+    """Seed 3 shipped two personas (680b70cf4, then 9608389a2 without a
+    bump); the later one is the fixture, both are what seed 4 heals."""
+    from orchestrator.services.default_experts import (
+        _GENERAL_WORKER_V3A_PERSONA,
+        _GENERAL_WORKER_V3B_PERSONA,
+        _GENERAL_WORKER_V3_PERSONAS,
+    )
+
+    fixture = (FIXTURES / "general_worker_persona_v3.txt").read_text(encoding="utf-8")
+    assert _GENERAL_WORKER_V3B_PERSONA.strip() == fixture.strip()
+    assert _GENERAL_WORKER_V3_PERSONAS == (
+        _GENERAL_WORKER_V3A_PERSONA,
+        _GENERAL_WORKER_V3B_PERSONA,
+    )
+    assert (
+        "Render documents, slides and charts to images" in _GENERAL_WORKER_V3A_PERSONA
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", ["first", "second"])
+async def test_an_unedited_seed_3_general_worker_gets_the_look_once_persona_only(which):
+    from orchestrator.services.default_experts import _GENERAL_WORKER_V3_PERSONAS
+
+    db = SeedDB()
+    await seed_managed_default_experts(db, ROOT / "config")
+    bundle = load_seed_bundle(
+        ROOT / "config", directory="general-worker", expert_type="worker"
+    )
+    row = db.rows["application-default-worker-seed"]
+    row["seed_version"] = 3
+    text = _GENERAL_WORKER_V3_PERSONAS[0 if which == "first" else 1]
+    row["prompts"] = {**row["prompts"], "persona": text + "\n"}
+    row["description"] = "Our house worker."
+    config_before = deepcopy(row["config"])
+
+    await seed_managed_default_experts(db, ROOT / "config")
+
+    assert row["seed_version"] == 4
+    assert row["prompts"]["persona"] == bundle["prompts"]["persona"]
+    assert "look only at what you changed" in row["prompts"]["persona"]
+    assert (
+        "Render documents, slides and charts to images" not in row["prompts"]["persona"]
+    )
+    assert row["description"] == "Our house worker."
+    assert row["config"] == config_before
+
+
+@pytest.mark.asyncio
+async def test_an_edited_seed_3_persona_stays():
+    db = SeedDB()
+    await seed_managed_default_experts(db, ROOT / "config")
+    row = db.rows["application-default-worker-seed"]
+    row["seed_version"] = 3
+    edited = (
+        FIXTURES / "general_worker_persona_v3.txt"
+    ).read_text() + "\n7. Our rule.\n"
+    row["prompts"] = {**row["prompts"], "persona": edited}
+
+    await seed_managed_default_experts(db, ROOT / "config")
+
+    assert row["seed_version"] == 4
+    assert row["prompts"]["persona"] == edited
 
 
 def test_default_expert_migration_shape():

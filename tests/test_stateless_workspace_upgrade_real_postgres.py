@@ -849,6 +849,9 @@ def upgrade_claimant(database, monkeypatch, *, attach=None):
         "orchestrator.services.virtual_workspace.virtual_workspace_rclone_spec",
         lambda: OBJECT_STORE,
     )
+    # These cases are about what a pre-Ready claim leaves behind, not about
+    # how long the bundle waits for the container: it answers at once.
+    monkeypatch.setattr(unit_claim_bundle, "WORKSPACE_UPGRADE_CLAIM_WAIT_SECONDS", 0.0)
     inject = AsyncMock(side_effect=lambda co, **_: co)
     monkeypatch.setattr(
         dispatch_credentials, "inject_thread_dispatch_credentials", inject

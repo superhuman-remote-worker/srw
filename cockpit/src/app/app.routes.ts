@@ -3,6 +3,7 @@ import {ChatPageComponent} from './views/chat/chat-page.component';
 import {authGuard} from './core/guards/auth.guard';
 import {adminGuard} from './core/guards/admin.guard';
 import {projectAccessGuard} from './core/guards/project-access.guard';
+import {workbenchJobGuard} from './workbench/workbench-job';
 
 const loadSettings = () =>
   import('./views/settings/settings.component').then((m) => m.SettingsComponent);
@@ -155,7 +156,6 @@ export const routes: Routes = [
   {path: 'settings', pathMatch: 'full', redirectTo: 'settings/general'},
   {path: 'settings/general', loadComponent: loadSettings, canActivate: [authGuard], data: {section: 'general'}},
   {path: 'settings/defaults', loadComponent: loadSettings, canActivate: [authGuard], data: {section: 'defaults'}},
-  {path: 'settings/provider-keys', loadComponent: loadSettings, canActivate: [authGuard], data: {section: 'provider-keys'}},
   {path: 'settings/notifications', loadComponent: loadSettings, canActivate: [authGuard], data: {section: 'notifications'}},
   {path: 'settings/mcp', loadComponent: loadSettings, canActivate: [authGuard], data: {section: 'mcp'}},
   {
@@ -163,6 +163,16 @@ export const routes: Routes = [
     loadComponent: () =>
       import('./views/settings/api-keys/api-keys-page.component').then(
         (m) => m.ApiKeysPageComponent,
+      ),
+    canActivate: [authGuard],
+  },
+  // The user's personal memory note (personal_memory.md §4.11), loaded on
+  // demand like the other account pages.
+  {
+    path: 'settings/memory',
+    loadComponent: () =>
+      import('./views/settings/memory/memory-page.component').then(
+        (m) => m.MemoryPageComponent,
       ),
     canActivate: [authGuard],
   },
@@ -250,7 +260,9 @@ export const routes: Routes = [
     path: 'workbench',
     loadComponent: () =>
       import('./workbench/pages/workbench.component').then(m => m.WorkbenchPageComponent),
-    canActivate: [authGuard],
+    // The job is in the URL (`?job=<id>`); opened without one, the guard
+    // sends the page to the job it should show.
+    canActivate: [authGuard, workbenchJobGuard],
   },
 
   // Redirects for old bookmarks. Jobs absorbed the standalone Create + Review

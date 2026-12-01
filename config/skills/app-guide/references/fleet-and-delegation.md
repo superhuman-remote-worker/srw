@@ -130,7 +130,9 @@ result. Background delegation first creates a durable child record, returns
 its handle in an immediate receipt, and pushes the completion report into a
 later parent turn automatically. Which subagent types exist, their tools,
 write access and turn/token budgets are set by the expert's configuration,
-not by the parent at call time. Subagents cannot delegate further, and the
+not by the parent at call time. By default a subagent has no token budget and
+at most 150 turns, and it runs under its parent's run: the same web search,
+proxy, browser settings and sudo policy. Subagents cannot delegate further, and the
 full report of every child is kept under `.subagents/<handle>/report.md` in
 the job workspace.
 

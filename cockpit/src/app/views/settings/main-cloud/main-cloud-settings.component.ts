@@ -118,7 +118,15 @@ const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
         </dd>
       </dl>
 
-      @if (p.configuration.helm.state !== 'matches') {
+      @if (p.authority && !p.authority.established) {
+        <p class="helm-note" role="alert" [attr.data-authority]="p.authority.reason ?? 'other'">
+          {{ 'settings.cloud.authority.' + (p.authority.reason ?? 'other') | transloco }}
+        </p>
+      }
+
+      <!-- No active installation: nothing to confirm a replacement of (the
+           first attested one is adopted); the authority alert says why. -->
+      @if (p.configuration.helm.state !== 'matches' && p.configuration.helm.detail !== 'no_active') {
         <p class="helm-note" [attr.data-helm]="p.configuration.helm.state">
           {{ 'settings.cloud.helmNote.' + p.configuration.helm.state | transloco: {instance: p.provider.backend_instance_id} }}
         </p>

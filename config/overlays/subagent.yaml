@@ -61,6 +61,13 @@ $ignore_keys:
   # Deliberately NOT ignored: `instruction_files` (bounded guidance can apply
   # to a child; a trigger for a tool the child lacks simply never fires) and
   # `interactive` (set below to what a child needs rather than dropped).
+  #
+  # Not listed, but never the child's own: `research`, `shell` and `browser`.
+  # A child runs under its parent's run (web providers, proxy, sudo and
+  # browser policy), so its tool config takes those blocks from the parent
+  # (agent/subagents/child.py::child_tool_config). They stay in the child's
+  # resolved config because `shell.mode` decides its executor names; an entry
+  # that sets them gets a roster warning.
 
 agent_id: subagent_base
 display_name: Framework Subagent Base

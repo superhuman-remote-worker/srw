@@ -6267,3 +6267,154 @@ class TestConnectionHardening:
         mock_sftp.open.side_effect = socket.timeout("timed out")
         with pytest.raises(RemoteCommandTimeoutError, match="timed out reading"):
             backend.read_file("some/file.md")
+
+
+class _ArchiveChannel(_WindowedChannel):
+    """An exec channel whose input half is written and then shut."""
+
+    def __init__(self, *, exit_code=0, exited_early=False):
+        super().__init__(exit_code=exit_code)
+        self.write_shut = False
+        self._exited_early = exited_early
+
+    def shutdown_write(self):
+        self.write_shut = True
+
+    def exit_status_ready(self):
+        return self._exited_early or self.write_shut
+
+
+class _ArchiveStdin:
+    def __init__(self, error=None):
+        self.data = bytearray()
+        self.flushed = False
+        self._error = error
+
+    def write(self, chunk):
+        if self._error is not None:
+            raise self._error
+        self.data.extend(chunk)
+
+    def flush(self):
+        self.flushed = True
+
+
+def _wire_archive_exec(mock_ssh, channel, stdin):
+    stdout = MagicMock()
+    stdout.channel = channel
+    commands = []
+
+    def exec_command(command, *args, **kwargs):
+        commands.append((command, kwargs))
+        return stdin, stdout, MagicMock()
+
+    mock_ssh.exec_command.side_effect = exec_command
+    return commands
+
+
+class TestRemoteBackendExtractTar:
+    """One tar stream into the workspace root over one exec channel."""
+
+    def _write(self, files):
+        import tarfile
+
+        def write_archive(sink):
+            with tarfile.open(fileobj=sink, mode="w|") as archive:
+                for name, body in files.items():
+                    info = tarfile.TarInfo(name)
+                    info.size = len(body)
+                    archive.addfile(info, io.BytesIO(body))
+
+        return write_archive
+
+    def test_streams_the_archive_to_tar_in_the_workspace_root(self, remote_backend):
+        import tarfile
+
+        backend, mock_ssh, _ = remote_backend
+        backend.connect()
+        channel, stdin = _ArchiveChannel(), _ArchiveStdin()
+        commands = _wire_archive_exec(mock_ssh, channel, stdin)
+
+        backend.extract_tar(
+            self._write({"a.txt": b"one", "d/it's.txt": b"two"}), timeout=77
+        )
+
+        ((command, kwargs),) = commands
+        assert command == (
+            "tar -x -f - -C /home/agent-host/workspace "
+            "--no-same-owner --no-same-permissions"
+        )
+        assert kwargs == {"timeout": 77}
+        assert stdin.flushed and channel.write_shut and channel.closed
+        with tarfile.open(fileobj=io.BytesIO(bytes(stdin.data)), mode="r|") as archive:
+            assert [member.name for member in archive] == ["a.txt", "d/it's.txt"]
+
+    def test_a_workspace_path_with_shell_characters_is_quoted(self):
+        mock_ssh = MagicMock()
+        mock_ssh.get_transport.return_value.is_active.return_value = True
+        with patch("paramiko.SSHClient", return_value=mock_ssh):
+            backend = RemoteBackend(
+                host="10.0.0.42",
+                port=22,
+                username="agent-host",
+                key_path="/run/secrets/test-workspace-key",
+                workspace_path="/home/agent-host/work space; rm -rf x",
+                job_id="aaaa-bbbb-cccc-dddd",
+                max_retries=2,
+                connect_timeout=5,
+            )
+            backend.connect()
+            commands = _wire_archive_exec(mock_ssh, _ArchiveChannel(), _ArchiveStdin())
+
+            backend.extract_tar(self._write({"a.txt": b"one"}))
+
+        assert "-C '/home/agent-host/work space; rm -rf x' " in commands[0][0]
+
+    def test_a_failing_tar_is_an_error_the_caller_can_fall_back_from(
+        self, remote_backend
+    ):
+        backend, mock_ssh, _ = remote_backend
+        backend.connect()
+        channel = _ArchiveChannel(exit_code=2)
+        _wire_archive_exec(mock_ssh, channel, _ArchiveStdin())
+
+        with pytest.raises(RuntimeError, match="status 2"):
+            backend.extract_tar(self._write({"a.txt": b"one"}))
+        assert channel.closed
+
+    def test_a_tar_that_is_not_installed_is_the_command_failing(self, remote_backend):
+        """The shell exits 127 and closes the channel under the writer: that
+        is not the workspace going away."""
+        backend, mock_ssh, _ = remote_backend
+        backend.connect()
+        channel = _ArchiveChannel(exit_code=127, exited_early=True)
+        _wire_archive_exec(
+            mock_ssh, channel, _ArchiveStdin(error=OSError("Socket is closed"))
+        )
+
+        with pytest.raises(RuntimeError, match="status 127"):
+            backend.extract_tar(self._write({"a.txt": b"one"}))
+
+    def test_a_dead_transport_is_the_workspace_being_unavailable(self, remote_backend):
+        backend, mock_ssh, _ = remote_backend
+        backend.connect()
+        channel = _ArchiveChannel()
+        _wire_archive_exec(
+            mock_ssh, channel, _ArchiveStdin(error=OSError("Socket is closed"))
+        )
+
+        with pytest.raises(WorkspaceUnavailableError, match="archive transfer failed"):
+            backend.extract_tar(self._write({"a.txt": b"one"}))
+        assert channel.closed
+
+    def test_a_stalled_channel_times_out(self, remote_backend):
+        backend, mock_ssh, _ = remote_backend
+        backend.connect()
+        _wire_archive_exec(
+            mock_ssh,
+            _ArchiveChannel(),
+            _ArchiveStdin(error=socket.timeout("timed out")),
+        )
+
+        with pytest.raises(RemoteCommandTimeoutError, match="archive transfer"):
+            backend.extract_tar(self._write({"a.txt": b"one"}))

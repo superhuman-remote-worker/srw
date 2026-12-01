@@ -43,11 +43,12 @@ $travertine-theme: (
   // Derived (2026-09-10 refresh) — mixes of existing tokens, never new hex.
   'border-hairline': 'color-mix(in srgb, var(--border-color) 55%, var(--panel-bg))', // cards, dividers, panel edges
   'ring':            'color-mix(in srgb, var(--accent-color) 28%, transparent)',    // focus halo
+  'surface-sunken':  'var(--panel-bg)', // a well inside a raised surface: code, JSON and quoted output; pair with a --border-hairline edge
 
   // Text
   'text-primary':   #2a1d12,
   'text-secondary': #5a4632,
-  'text-muted':     #8a7b66,
+  'text-muted':     #6e6252, // 4.7:1 on surface-0, 5.5:1 on panel-bg; #8a7b66 was 3.3 to 3.8:1
 
   // Track / gutter
   'track-bg':      #ede4d2,
@@ -117,11 +118,12 @@ $senate-theme: (
   // Derived (2026-09-10 refresh) — mixes of existing tokens, never new hex.
   'border-hairline': 'color-mix(in srgb, var(--border-color) 55%, var(--panel-bg))', // cards, dividers, panel edges
   'ring':            'color-mix(in srgb, var(--accent-color) 28%, transparent)',    // focus halo
+  'surface-sunken':  'var(--panel-bg)', // a well inside a raised surface: code, JSON and quoted output; pair with a --border-hairline edge
 
   // Text — body lifted to F4 for ~13:1 contrast, muted lifted to ~5.5:1
   'text-primary':   #f4f2ee,
   'text-secondary': #c9c5be,
-  'text-muted':     #8c8a87,
+  'text-muted':     #939190, // 4.9:1 on surface-0, 5.4:1 on panel-bg; #8c8a87 was 4.47 on surface-0
 
   // Track / gutter
   'track-bg':      #24242c,

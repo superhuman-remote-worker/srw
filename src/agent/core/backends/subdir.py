@@ -99,6 +99,10 @@ class SubdirBackend:
     def stat(self, path: str) -> int:
         return self._parent.stat(self._p(path))
 
+    def path_has_symlink(self, path: str) -> bool:
+        checker = getattr(self._parent, "path_has_symlink", None)
+        return bool(checker(self._p(path))) if checker is not None else False
+
     def resolve_path(self, relative_path: str) -> str:
         # Returns an absolute path on the parent — no reader-relative stripping.
         return self._parent.resolve_path(self._p(relative_path))

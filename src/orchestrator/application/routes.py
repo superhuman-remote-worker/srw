@@ -25,6 +25,7 @@ from orchestrator.application import (
     connectors as connectors_composition,
     controls as controls_composition,
     jobs as jobs_composition,
+    personal_memory as personal_memory_composition,
     preparation as preparation_composition,
     projects as projects_composition,
     sessions as sessions_composition,
@@ -52,6 +53,9 @@ from orchestrator.routers import (
     citations as citations_routes,
     cloud_remote_token as cloud_remote_token_routes,
     cloud_user_root as cloud_user_root_routes,
+    me_memory as me_memory_routes,
+    memory_review as memory_review_routes,
+    session_runtime_memory as session_runtime_memory_routes,
     config_catalog as config_catalog_routes,
     connector_drivers as connector_drivers_routes,
     datasources as datasources_routes,
@@ -88,7 +92,6 @@ from orchestrator.routers import (
     project_loops_router,
     projects as projects_routes,
     provider_catalog as provider_catalog_routes,
-    provider_credentials as provider_credentials_routes,
     run_queue_admin as run_queue_admin_routes,
     shared_browser_router,
     ssh_access as ssh_access_routes,
@@ -138,6 +141,14 @@ from orchestrator.services import (
 )
 from orchestrator.services.vm_creation_retry_store import VMCreationRetryStore
 from orchestrator.uploads import router as uploads_router
+
+
+async def _save_scope_model_grants(resources, user):
+    """Restricted models: the grants a Preferences save is checked against
+    (the user's save scope; ``None`` for an admin)."""
+    from orchestrator.services.model_grants import save_scope_model_grants
+
+    return await save_scope_model_grants(resources.postgres_db, user)
 
 
 def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> None:
@@ -195,9 +206,6 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     )
     app.state.infrastructure_admin_dependencies_factory = (
         lambda: administration_composition.infrastructure_admin_dependencies(resources)
-    )
-    app.state.provider_credentials_dependencies_factory = (
-        lambda: administration_composition.provider_credentials_dependencies(resources)
     )
     app.state.subscription_management_dependencies_factory = (
         lambda: administration_composition.subscription_management_dependencies(
@@ -376,12 +384,31 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
         db=resources.postgres_db,
         role_base=lambda role: expert_catalog.role_base_or_empty(role),
         environ=os.environ,
+        resolve_save_grants=lambda user: _save_scope_model_grants(resources, user),
     )
     app.state.cloud_user_root_dependencies_factory = lambda: (
         cloud_user_root_routes.CloudUserRootDependencies(
             store=resources.postgres_db,
             cloud_router=resources.main_cloud_router,
             flows=resources.cloud_root_connect_flows,
+        )
+    )
+    app.state.me_memory_dependencies_factory = lambda: (
+        me_memory_routes.MeMemoryDependencies(
+            store=resources.postgres_db,
+            memory=personal_memory_composition.personal_memory_dependencies(resources),
+        )
+    )
+    app.state.memory_review_dependencies_factory = lambda: (
+        memory_review_routes.MemoryReviewRouteDependencies(
+            store=resources.postgres_db,
+            memory=personal_memory_composition.personal_memory_dependencies(resources),
+        )
+    )
+    app.state.session_runtime_memory_dependencies_factory = lambda: (
+        session_runtime_memory_routes.SessionRuntimeMemoryDependencies(
+            store=resources.postgres_db,
+            memory=personal_memory_composition.personal_memory_dependencies(resources),
         )
     )
     app.state.bench_dependencies_factory = lambda: jobs_composition.bench_dependencies(
@@ -462,7 +489,6 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(ssh_access_routes.router)
     app.include_router(usage_reporting_routes.router)
     app.include_router(infrastructure_admin_routes.router)
-    app.include_router(provider_credentials_routes.router)
     app.include_router(subscription_management_routes.router)
     app.include_router(voice_routes.router)
     app.include_router(system_settings_routes.router)
@@ -489,6 +515,9 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(thread_cloud_diff_routes.router)
     app.include_router(main_cloud_settings_routes.router)
     app.include_router(cloud_user_root_routes.router)
+    app.include_router(me_memory_routes.router)
+    app.include_router(memory_review_routes.router)
+    app.include_router(session_runtime_memory_routes.router)
     app.include_router(agent_thread_workspace_routes.router)
     app.include_router(agent_git_swap_routes.router)
     app.include_router(job_assignment_routes.router)

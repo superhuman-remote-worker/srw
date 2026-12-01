@@ -34,7 +34,7 @@ TRAVERTINE: dict[str, str] = {
     "border-color": "#dccfb6",
     "text-primary": "#2a1d12",  # deep umber
     "text-secondary": "#5a4632",
-    "text-muted": "#8a7b66",
+    "text-muted": "#6e6252",  # 4.7:1 on surface-0; footers still use text-secondary
     "accent-color": "#5f499c",  # tyrian (default accent) -- links, primary action
     "success": "#446b3e",  # laurel -- approve
     "danger": "#9c2832",  # blood -- deny

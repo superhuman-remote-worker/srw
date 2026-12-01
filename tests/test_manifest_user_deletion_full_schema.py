@@ -40,6 +40,18 @@ async def owner(database, name):
     return {**user, "is_approved": True, "is_admin": True}, project
 
 
+async def pre_lock_member(database, project_id, user_id, role):
+    """A member of someone's personal project, as a share from before the
+    lock left it: the store refuses to add one now (personal_memory §4.8)."""
+    await database.execute(
+        "INSERT INTO project_members (project_id, user_id, role) "
+        "VALUES ($1::uuid, $2::uuid, $3)",
+        str(project_id),
+        str(user_id),
+        role,
+    )
+
+
 async def workspace(
     database, user_id, *, status="Released", execution_id=None, pod_uid=None
 ):
@@ -657,9 +669,7 @@ async def test_personal_expert_retirement_cannot_cascade_external_defaults(
 async def test_shared_project_and_expert_keep_their_existing_owner_authority(database):
     departing, legacy_project = await owner(database, "Project creator")
     remaining, remaining_project = await owner(database, "Remaining owner")
-    await database.add_project_member(
-        str(legacy_project["id"]), str(remaining["id"]), "owner"
-    )
+    await pre_lock_member(database, legacy_project["id"], remaining["id"], "owner")
     legacy_resource = await ManifestStore(database).by_link(
         "Project", legacy_project["id"]
     )
@@ -762,7 +772,7 @@ async def test_shared_expert_without_successor_does_not_grant_a_viewer_ownership
 ):
     departing, project = await owner(database, "Sole owner")
     viewer, _ = await owner(database, "Viewer")
-    await database.add_project_member(str(project["id"]), str(viewer["id"]), "viewer")
+    await pre_lock_member(database, project["id"], viewer["id"], "viewer")
     document = {
         "apiVersion": "srw/v1alpha1",
         "kind": "Expert",

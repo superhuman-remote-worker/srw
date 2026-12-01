@@ -1637,6 +1637,104 @@
             }
           ]
         },
+        "personal_memory": {
+          "description": "The session's notes about its user (src/agent/tools/personal_memory.py). Machine-owned: every tool here is code-granted and bound only from the session's stored personal memory grant; a config that lists them binds nothing. Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "only": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true,
+                  "minItems": 1
+                },
+                "except": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true,
+                  "minItems": 1
+                }
+              },
+              "oneOf": [
+                {
+                  "required": [
+                    "only"
+                  ]
+                },
+                {
+                  "required": [
+                    "except"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        "past_sessions": {
+          "description": "A session's search over its user's earlier sessions in the same project (src/agent/tools/past_sessions.py). Machine-owned: every tool here is code-granted and bound only from the session's stored grant; a config that lists them binds nothing. Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "uniqueItems": true
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "only": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true,
+                  "minItems": 1
+                },
+                "except": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true,
+                  "minItems": 1
+                }
+              },
+              "oneOf": [
+                {
+                  "required": [
+                    "only"
+                  ]
+                },
+                {
+                  "required": [
+                    "except"
+                  ]
+                }
+              ]
+            }
+          ]
+        },
         "shell": {
           "description": "Shell tools: command execution (src/agent/tools/shell/). shell must enumerate its tools: only `{only: [...]}` (or a bare list, the same thing) and `false` (or []) are accepted. `true` and `except` both auto-track the registry, so a tool added to the shell category later would land here with no diff to review; for a code-execution category that is the wrong default.",
           "examples": [
@@ -1741,6 +1839,7 @@
           "examples": [
             [
               "sql_query",
+              "sql_export",
               "sql_schema",
               "sql_execute"
             ]
@@ -2014,6 +2113,66 @@
           {"file": "todo_guide.md", "trigger": "before_tool:next_phase_todos", "enforce": true},
           {"skill": "research-guide", "trigger": "phase_start:tactical", "enforce": false}
         ]
+      ]
+    },
+    "skills": {
+      "description": "The skills this expert gets. Absent: the default list (bundled skills plus the person's own and the global ones). [] or null: none. A list: only these. use_skill follows: it is bound when the list offers a skill or a skill must be read before a held tool.",
+      "oneOf": [
+        {"type": "null"},
+        {"type": "string", "enum": ["None", "none"]},
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "oneOf": [
+              {"required": ["$ref"]},
+              {"required": ["inline"]},
+              {"required": ["file"]}
+            ],
+            "properties": {
+              "$ref": {
+                "type": "string",
+                "description": "A skill in SRW: a name (the person's own skill, then a global one, then the bundled one) or a DB skill id."
+              },
+              "inline": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["files"],
+                "description": "The skill written out: its files, with a SKILL.md whose frontmatter names it.",
+                "properties": {
+                  "files": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 100,
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["path", "content"],
+                      "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                      }
+                    }
+                  }
+                }
+              },
+              "file": {
+                "type": "string",
+                "description": "A skill folder relative to the expert's own folder. The srw CLI sends it inline on apply; on the server only an installed expert's folder is read."
+              },
+              "trigger": {
+                "type": "string",
+                "pattern": "^(before_tool:[a-z][a-z0-9_]*|phase_start:(strategic|tactical))$",
+                "description": "Bind the skill instead of listing it: phase_start:<phase> injects it once per phase; before_tool:<tool> requires a read before the tool runs."
+              },
+              "enforce": {"type": "boolean", "default": true},
+              "phases": {"type": "array", "items": {"enum": ["strategic", "tactical"]}, "uniqueItems": true},
+              "read_scope": {"enum": ["job", "phase"]},
+              "max_read_age_turns": {"type": "integer", "minimum": 1}
+            }
+          }
+        }
       ]
     },
     "connections": {

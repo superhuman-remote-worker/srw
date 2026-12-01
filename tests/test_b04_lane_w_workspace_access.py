@@ -404,7 +404,7 @@ class TestEnsureWorkspaceAccess:
 
         assert response.json() == {"granted": True, "reason": "ok"}
         wire.holder.forge.grant_user_repo_access.assert_awaited_once_with(
-            USER["email"], "srw-job"
+            USER["email"], "srw-job", sub=None
         )
 
     @pytest.mark.asyncio

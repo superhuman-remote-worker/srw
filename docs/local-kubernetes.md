@@ -320,8 +320,11 @@ claim a worker runtime, and eventually reach a terminal or review state.
   **Sign in with Keycloak**. It should land on the `test` dashboard without
   another password.
 - Open <https://cloud.localhost/> in multi-host mode or
-  <https://localhost:8443/cloud/> in single-origin mode and use the Keycloak
-  login. A cheaper service check is
+  <https://localhost:8443/cloud/> in single-origin mode. Signed in to the
+  Cockpit, it should land in Nextcloud's Files without a login page or another
+  password; otherwise it shows the Keycloak login. Nextcloud's own login form,
+  for its local `admin` account, is at `/login?direct=1`. A cheaper service
+  check is
   `curl -sk https://cloud.localhost/status.php` for multi-host or
   `curl -sk https://localhost:8443/cloud/status.php` for single-origin; it
   should report `"installed": true`.

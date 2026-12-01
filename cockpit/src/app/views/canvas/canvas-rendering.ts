@@ -2,6 +2,7 @@ import DOMPurify from 'dompurify';
 import katex from 'katex';
 import {Marked, MarkedExtension, Renderer} from 'marked';
 import {CanvasState} from '../../core/models/canvas.model';
+import {INLINE_DOLLAR_MATH} from '../../core/markdown/math-extension';
 import {environment} from '../../core/environment';
 import {isCanonicalCanvasUuid} from './canvas-viewer-protocol';
 
@@ -108,6 +109,64 @@ export type CanvasRenderErrorCode = 'canvas_content_too_complex';
 export interface CanvasRenderResult {
   html: string;
   errorCode: CanvasRenderErrorCode | null;
+  /** A fixed stage the page declared (interactive HTML only), else absent. */
+  stage?: CanvasStage | null;
+}
+
+/**
+ * A fixed-size stage: the page is laid out at exactly this size and the
+ * Canvas scales the whole frame to fit, like a slide. A page declares it with
+ * `<meta name="srw-canvas-stage" content="1280x720">`; `content="960x540,
+ * fluid"` says the page also works at any size, so on a pane too small for a
+ * readable scale it is shown unscaled instead.
+ */
+export interface CanvasStage {
+  readonly width: number;
+  readonly height: number;
+  readonly fluid: boolean;
+}
+
+export const CANVAS_STAGE_META = 'srw-canvas-stage';
+const CANVAS_STAGE_PATTERN = /^\s*(\d{3,4})\s*[x\u00d7]\s*(\d{3,4})\s*(?:[,;]?\s*(fluid))?\s*$/i;
+const CANVAS_STAGE_MIN = {width: 320, height: 200};
+const CANVAS_STAGE_MAX = {width: 3840, height: 4000};
+/** Room kept around a stage, in CSS pixels, and the largest upscale. */
+export const CANVAS_STAGE_MARGIN = 12;
+export const CANVAS_STAGE_MAX_SCALE = 2;
+/** Below this scale a fluid stage is shown unscaled, at the pane's size. */
+export const CANVAS_STAGE_FLUID_MIN_SCALE = 0.5;
+
+/** The stage a parsed page declares, or null when it declares none or a bad one. */
+export function canvasStageOf(page: Document): CanvasStage | null {
+  const meta = Array.from(page.querySelectorAll('meta[name]')).find(
+    node => node.getAttribute('name')?.trim().toLowerCase() === CANVAS_STAGE_META,
+  );
+  const match = CANVAS_STAGE_PATTERN.exec(meta?.getAttribute('content') ?? '');
+  if (!match) return null;
+  const width = Number(match[1]);
+  const height = Number(match[2]);
+  if (
+    width < CANVAS_STAGE_MIN.width || width > CANVAS_STAGE_MAX.width ||
+    height < CANVAS_STAGE_MIN.height || height > CANVAS_STAGE_MAX.height
+  ) {
+    return null;
+  }
+  return {width, height, fluid: !!match[3]};
+}
+
+/**
+ * The scale at which a stage fits a room with a margin around it: the tighter
+ * of width and height, up to {@link CANVAS_STAGE_MAX_SCALE}; 1 before the room
+ * is measured.
+ */
+export function canvasStageScale(stage: CanvasStage, room: {width: number; height: number}): number {
+  if (!(room.width > 0) || !(room.height > 0)) return 1;
+  const scale = Math.min(
+    (room.width - 2 * CANVAS_STAGE_MARGIN) / stage.width,
+    (room.height - 2 * CANVAS_STAGE_MARGIN) / stage.height,
+    CANVAS_STAGE_MAX_SCALE,
+  );
+  return Math.max(0.05, scale);
 }
 
 const CANVAS_CONTENT_TOO_COMPLEX: CanvasRenderResult = Object.freeze({
@@ -340,6 +399,50 @@ export function shouldResetCanvasImageZoom(
   return previousSourceKey !== null && previousSourceKey !== currentSourceKey;
 }
 
+/** Fitted to the pane, or a fraction of the image's natural size (1 is actual size). */
+export type CanvasImageZoom = 'fit' | number;
+
+export interface CanvasImageSize {
+  readonly width: number;
+  readonly height: number;
+}
+
+export const CANVAS_IMAGE_ZOOM_STEP = 0.25;
+export const CANVAS_IMAGE_ZOOM_MIN = 0.25;
+export const CANVAS_IMAGE_ZOOM_MAX = 4;
+
+/**
+ * The scale at which an image fits a stage: the tighter of width and height
+ * decides, and it never exceeds 1, so a small image keeps its natural size.
+ * Null while either size is unknown (image not loaded, pane hidden).
+ */
+export function canvasImageFitScale(
+  natural: CanvasImageSize,
+  stage: CanvasImageSize,
+): number | null {
+  if (!(natural.width > 0) || !(natural.height > 0)) return null;
+  if (!(stage.width > 0) || !(stage.height > 0)) return null;
+  return Math.min(1, stage.width / natural.width, stage.height / natural.height);
+}
+
+/**
+ * The next zoom stop above or below a scale, null when there is none. Stops are
+ * multiples of the step, so stepping from a fitted scale such as 0.43 lands on
+ * 0.5 or 0.25 and 100 % stays reachable. A stop that shows the same whole
+ * percent as the scale counts as already reached: every press changes the
+ * readout.
+ */
+export function nextCanvasImageZoom(scale: number, direction: 1 | -1): number | null {
+  if (!Number.isFinite(scale) || scale <= 0) return null;
+  const sameReadout = 0.005 / CANVAS_IMAGE_ZOOM_STEP;
+  const steps = scale / CANVAS_IMAGE_ZOOM_STEP;
+  const stop = direction > 0
+    ? Math.floor(steps + sameReadout) + 1
+    : Math.ceil(steps - sameReadout) - 1;
+  const zoom = stop * CANVAS_IMAGE_ZOOM_STEP;
+  return zoom < CANVAS_IMAGE_ZOOM_MIN || zoom > CANVAS_IMAGE_ZOOM_MAX ? null : zoom;
+}
+
 function escapeHtml(value: string): string {
   return value
     .replace(/&/g, '&amp;')
@@ -370,7 +473,8 @@ function mathExtension(budget: CanvasMathBudget): MarkedExtension {
           if (display) {
             return {type: 'canvasMath', raw: display[0], body: display[1], display: true};
           }
-          const inline = /^\\\(([^\n]+?)\\\)/.exec(source) ?? /^\$([^$\n]+?)\$/.exec(source);
+          // Pandoc's rule, as in the chat: a price is not math.
+          const inline = /^\\\(([^\n]+?)\\\)/.exec(source) ?? INLINE_DOLLAR_MATH.exec(source);
           if (inline) {
             return {type: 'canvasMath', raw: inline[0], body: inline[1], display: false};
           }
@@ -670,7 +774,7 @@ export function renderCanvasInteractiveHtml(source: string): CanvasRenderResult 
 
   const html = `<!doctype html>${parsed.documentElement.outerHTML}`;
   if (html.length > CANVAS_RENDER_MAX_OUTPUT_CHARS) return CANVAS_CONTENT_TOO_COMPLEX;
-  return {html, errorCode: null};
+  return {html, errorCode: null, stage: canvasStageOf(parsed)};
 }
 
 /**
@@ -699,9 +803,13 @@ export function buildCanvasFrameWrapper(
   referrer.name = 'referrer';
   referrer.content = 'no-referrer';
   const style = wrapper.createElement('style');
+  // The wrapper follows the scheme the Cockpit sets on its iframe and paints
+  // the system canvas colour, so a dark page never sits on a white frame.
+  // Constant text: a theme switch never changes the srcdoc or reloads a page.
   style.textContent =
-    'html,body{width:100%;height:100%;margin:0;overflow:hidden;background:#fff}' +
-    'iframe{display:block;width:100%;height:100%;border:0;background:#fff}';
+    ':root{color-scheme:light dark}' +
+    'html,body{width:100%;height:100%;margin:0;overflow:hidden;background:Canvas}' +
+    'iframe{display:block;width:100%;height:100%;border:0;background:Canvas}';
   wrapper.head.replaceChildren(csp, referrer, style);
 
   const frame = wrapper.createElement('iframe');

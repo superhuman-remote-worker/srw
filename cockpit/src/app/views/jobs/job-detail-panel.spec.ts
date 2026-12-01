@@ -13,6 +13,8 @@ import {
   pausedReason,
   jobExpertLabel,
   jobModelLabel,
+  jobModelNotices,
+  jobModelSource,
   jobPhasesFactKey,
   liveSubjobCount,
   JobDetailPanelComponent,
@@ -505,11 +507,92 @@ describe('formatUsd', () => {
   });
 });
 
+/** Mount the panel on a list row and, optionally, the loaded lazy state. */
+function mountPanel(
+  job: Partial<JobSummary>,
+  data: Partial<JobDetailState> | null = null,
+): HTMLElement {
+  TestBed.configureTestingModule({
+    imports: [
+      JobDetailPanelComponent,
+      TranslocoTestingModule.forRoot({
+        langs: {en},
+        translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+      }),
+    ],
+    providers: [provideRouter([])],
+  });
+  const transloco = TestBed.inject(TranslocoService);
+  transloco.setTranslation(en, 'en');
+  transloco.setActiveLang('en');
+  const fixture = TestBed.createComponent(JobDetailPanelComponent);
+  Object.defineProperty(fixture.componentInstance, 'job', {
+    value: signal({
+      id: 'job-9',
+      description: 'A small task',
+      status: 'completed',
+      origin: 'user',
+      created_at: '2026-11-27T08:00:00Z',
+      ...job,
+    } as unknown as JobSummary),
+  });
+  Object.defineProperty(fixture.componentInstance, 'data', {
+    value: signal(
+      data === null
+        ? null
+        : ({
+            loading: false,
+            error: false,
+            detail: null,
+            usage: null,
+            progress: null,
+            usageSubtree: null,
+            loadingSubtree: false,
+            subtreeAttempted: false,
+            subjobs: [],
+            subagents: [],
+            ...data,
+          } as JobDetailState),
+    ),
+  });
+  fixture.detectChanges();
+  return fixture.nativeElement as HTMLElement;
+}
+
+function factText(root: HTMLElement, testId: string): string | undefined {
+  return root
+    .querySelector(`[data-testid="${testId}"] .fact-value`)
+    ?.textContent?.replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** The quieter line under the model: where it came from. */
+function modelNote(root: HTMLElement): string | undefined {
+  return root.querySelector('[data-testid="job-model-source"]')?.textContent?.trim();
+}
+
 describe('jobModelLabel', () => {
-  it('reads the override the job actually ran with', () => {
+  it('names the model the server read from the frozen configuration', () => {
+    // The job ran on the account default: nothing is in its own override.
+    expect(
+      jobModelLabel({
+        model: 'DeepSeek-V4.1-Flash',
+        config_override: {phases: false},
+      } as unknown as Job),
+    ).toBe('DeepSeek-V4.1-Flash');
+    // The frozen model wins over what the override asked for.
+    expect(
+      jobModelLabel({model: 'frozen', config_override: {llm: {model: 'asked'}}} as unknown as Job),
+    ).toBe('frozen');
+  });
+
+  it('reads the override when the read carries no model', () => {
     expect(jobModelLabel({config_override: {llm: {model: 'MiniMax-M3'}}} as unknown as Job)).toBe(
       'MiniMax-M3',
     );
+    expect(
+      jobModelLabel({model: null, config_override: {llm: {model: 'MiniMax-M3'}}} as unknown as Job),
+    ).toBe('MiniMax-M3');
   });
 
   it('survives config_override arriving as a JSON string', () => {
@@ -520,12 +603,129 @@ describe('jobModelLabel', () => {
     ).toBe('gemma-4-moe');
   });
 
-  it('returns null rather than inventing a model when none is pinned', () => {
-    // resolved_config comes back empty for ordinary jobs, so the client cannot
-    // know what the expert default resolved to. The panel says so.
+  it('returns null rather than inventing a model when nothing names one', () => {
     expect(jobModelLabel({config_override: {autonomy: 'full'}} as unknown as Job)).toBeNull();
+    expect(jobModelLabel({model: '  ', config_override: null} as unknown as Job)).toBeNull();
     expect(jobModelLabel(null)).toBeNull();
     expect(jobModelLabel({config_override: 'not json'} as unknown as Job)).toBeNull();
+  });
+});
+
+describe('jobModelSource', () => {
+  it('says where a model came from when it was not set on the job', () => {
+    for (const source of ['expert', 'account_default', 'system_default'] as const) {
+      expect(jobModelSource({model: 'm', model_source: source} as unknown as Job)).toBe(source);
+    }
+  });
+
+  it('says nothing for a model set on the job, an unknown source or no model', () => {
+    expect(jobModelSource({model: 'm', model_source: 'job'} as unknown as Job)).toBeNull();
+    // A job admitted before the source was recorded.
+    expect(jobModelSource({model: 'm', model_source: null} as unknown as Job)).toBeNull();
+    expect(jobModelSource({model: 'm'} as unknown as Job)).toBeNull();
+    expect(jobModelSource({model: 'm', model_source: 'made-up'} as unknown as Job)).toBeNull();
+    expect(jobModelSource({model: null, model_source: 'expert'} as unknown as Job)).toBeNull();
+    expect(jobModelSource(null)).toBeNull();
+  });
+
+  describe('rendered', () => {
+    beforeAll(async () => {
+      await ɵresolveComponentResources(() => Promise.resolve(''));
+    });
+    afterEach(() => TestBed.resetTestingModule());
+
+    it('names the model and the account default it came from, with the reason on hover', () => {
+      const root = mountPanel(
+        {config_name: 'worker_base'},
+        {detail: {model: 'DeepSeek-V4.1-Flash', model_source: 'account_default'} as unknown as Job},
+      );
+      expect(factText(root, 'job-model-fact')).toBe('DeepSeek-V4.1-Flash');
+      expect(modelNote(root)).toBe('account default');
+      expect(root.querySelector('[data-testid="job-model-source"]')?.getAttribute('title')).toBe(
+        en.jobs.detail.modelSourceHint.account_default,
+      );
+      expect(root.textContent).not.toContain('Expert default');
+    });
+
+    it('words every other source', () => {
+      const cases = [
+        ['system_default', 'system default'],
+        ['expert', 'from the Expert'],
+      ] as const;
+      for (const [source, words] of cases) {
+        const root = mountPanel({}, {detail: {model: 'm', model_source: source} as unknown as Job});
+        expect(factText(root, 'job-model-fact')).toBe('m');
+        expect(modelNote(root)).toBe(words);
+        TestBed.resetTestingModule();
+      }
+    });
+
+    it('shows a model set on the job without a note', () => {
+      const root = mountPanel({}, {detail: {model: 'gpt-5-mini', model_source: 'job'} as unknown as Job});
+      expect(factText(root, 'job-model-fact')).toBe('gpt-5-mini');
+      expect(modelNote(root)).toBeUndefined();
+    });
+
+    it('shows a dash while the read is pending and "Unknown" once it named no model', () => {
+      expect(factText(mountPanel({}), 'job-model-fact')).toBe('—');
+      TestBed.resetTestingModule();
+      expect(factText(mountPanel({}, {loading: true}), 'job-model-fact')).toBe('—');
+      TestBed.resetTestingModule();
+      const loaded = mountPanel({}, {detail: {model: null, model_source: null} as unknown as Job});
+      expect(factText(loaded, 'job-model-fact')).toBe(en.jobs.detail.unknown);
+    });
+  });
+});
+
+describe('jobModelNotices', () => {
+  const restricted = {slot: 'llm', skipped: 'gpt-restricted', reason: 'not_allowed', used: 'gpt-open', source: 'account.default_model'};
+  const auxOff = {slot: 'auxiliary', skipped: 'aux-restricted', reason: 'not_allowed', used: null, source: 'dispatch'};
+
+  it('reads admission notices from the frozen config and dispatch notices from the context', () => {
+    const detail = {
+      resolved_config: JSON.stringify({agent: {_model_notices: [restricted]}}),
+      context: {model_notices: [auxOff]},
+    } as unknown as Job;
+    expect(jobModelNotices(detail)).toEqual([restricted, auxOff]);
+  });
+
+  it('shows one skip recorded by both once, and ignores malformed entries', () => {
+    const detail = {
+      resolved_config: {agent: {_model_notices: [restricted, {slot: 'x'}, 'junk']}},
+      context: JSON.stringify({model_notices: [restricted]}),
+    } as unknown as Job;
+    expect(jobModelNotices(detail)).toEqual([restricted]);
+    expect(jobModelNotices(null)).toEqual([]);
+    expect(jobModelNotices({} as Job)).toEqual([]);
+  });
+
+  describe('rendered', () => {
+    beforeAll(async () => {
+      await ɵresolveComponentResources(() => Promise.resolve(''));
+    });
+    afterEach(() => TestBed.resetTestingModule());
+
+    it('lists what was replaced and what was turned off', () => {
+      const root = mountPanel({}, {
+        detail: {
+          model: 'gpt-open',
+          resolved_config: {agent: {_model_notices: [restricted]}},
+          context: {model_notices: [auxOff]},
+        } as unknown as Job,
+      });
+      const items = Array.from(root.querySelectorAll('[data-testid="job-model-notices"] li')).map(
+        (li) => li.textContent?.trim(),
+      );
+      expect(items).toEqual([
+        'Your default main model gpt-restricted is not available to you, so this job uses gpt-open.',
+        'The auxiliary model aux-restricted is not available to you, so the auxiliary model was turned off.',
+      ]);
+    });
+
+    it('shows no notice section without notices', () => {
+      const root = mountPanel({}, {detail: {model: 'm'} as unknown as Job});
+      expect(root.querySelector('[data-testid="job-model-notices"]')).toBeNull();
+    });
   });
 });
 
@@ -541,12 +741,35 @@ describe('jobExpertLabel', () => {
     ).toBe('Küppelsmühle Empfang (Demo)');
   });
 
-  it('keeps the config name for bundled experts and rows without an expert id', () => {
+  it('falls back to a config name only when it is an expert, never the framework root', () => {
     expect(jobExpertLabel({config_name: 'scholar', expert_display_name: null})).toBe('scholar');
-    // Rows from before the list carried the field.
-    expect(jobExpertLabel({config_name: 'worker_base'})).toBe('worker_base');
     expect(jobExpertLabel({config_name: 'scholar', expert_display_name: '  '})).toBe('scholar');
     expect(jobExpertLabel({config_name: null, expert_display_name: null})).toBeNull();
+    // What an inline Expert's job stores: the root names nothing.
+    for (const root of ['worker_base', 'session_base', 'expert_base', 'default']) {
+      expect(jobExpertLabel({config_name: root})).toBeNull();
+      expect(jobExpertLabel({config_name: root, expert_display_name: null})).toBeNull();
+    }
+  });
+
+  it('takes the name from the loaded job when the row has none', () => {
+    // An inline Expert that only names itself: the list cannot name it, the
+    // single-job read can.
+    expect(
+      jobExpertLabel({config_name: 'worker_base', expert_display_name: null}, {
+        expert_display_name: 'Graph builder',
+      }),
+    ).toBe('Graph builder');
+    // The loaded job wins over the row, and an unnamed one changes nothing.
+    expect(
+      jobExpertLabel({config_name: 'phone-desk'}, {expert_display_name: 'Phone Desk'}),
+    ).toBe('Phone Desk');
+    expect(
+      jobExpertLabel({config_name: 'worker_base', expert_display_name: 'General Worker'}, {
+        expert_display_name: null,
+      }),
+    ).toBe('General Worker');
+    expect(jobExpertLabel({config_name: 'worker_base'}, {expert_display_name: null})).toBeNull();
   });
 
   describe('rendered', () => {
@@ -595,6 +818,22 @@ describe('jobExpertLabel', () => {
       expect(expert?.querySelector('.fact-value')?.textContent?.trim()).toBe(
         'Küppelsmühle Empfang (Demo)',
       );
+    });
+
+    it('never prints the framework root for a job on an inline expert', () => {
+      // The demo row: General Worker changed in the create form, so the job
+      // has no expert id and stores worker_base.
+      const row = {config_name: 'worker_base', expert_id: null, expert_display_name: null};
+      const pending = mountPanel(row);
+      expect(factText(pending, 'job-expert-fact')).toBe('—');
+      expect(pending.textContent).not.toContain('worker_base');
+      TestBed.resetTestingModule();
+
+      const loaded = mountPanel(row, {
+        detail: {expert_display_name: 'General Worker'} as unknown as Job,
+      });
+      expect(factText(loaded, 'job-expert-fact')).toBe('General Worker');
+      expect(loaded.textContent).not.toContain('worker_base');
     });
   });
 });
@@ -668,6 +907,46 @@ describe('jobPhasesFactKey', () => {
         TestBed.resetTestingModule();
       }
     });
+  });
+});
+
+describe('the WORKSPACE fact', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  it('says "Container" for a sandbox, with requested, assigned and in use on hover', () => {
+    const root = mountPanel({
+      status: 'processing',
+      workspace_contract: {
+        requested_backend: null,
+        assigned_backend: 'sandbox',
+        effective_backend: 'sandbox',
+        state: 'ready',
+      },
+    });
+    expect(factText(root, 'job-workspace-fact')).toBe('Container');
+    expect(root.textContent).not.toContain('sandbox');
+    expect(
+      root.querySelector('[data-testid="job-workspace-fact"] .fact-value')?.getAttribute('title'),
+    ).toBe(
+      'Requested: default · assigned: Container · in use: Container\n' +
+        'Workspace state: ready · detail: none',
+    );
+  });
+
+  it('names the other kinds, shows an unknown id as it is and says "Unknown" without one', () => {
+    const fact = (contract: JobSummary['workspace_contract']) => {
+      const text = factText(mountPanel({workspace_contract: contract}), 'job-workspace-fact');
+      TestBed.resetTestingModule();
+      return text;
+    };
+    expect(fact({assigned_backend: 'vm', state: 'ready'})).toBe('VM');
+    expect(fact({assigned_backend: 'virtual', state: 'ready'})).toBe('Virtual');
+    expect(fact({assigned_backend: 'none', state: 'ready'})).toBe('No workspace');
+    expect(fact({assigned_backend: 'pod' as never, state: 'ready'})).toBe('pod');
+    expect(fact(null)).toBe(en.jobs.detail.unknown);
   });
 });
 

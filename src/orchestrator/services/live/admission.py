@@ -221,6 +221,30 @@ async def prepare_live_session(
             f"execution.session.connector {alias!r} is not a live connector "
             "(a phone line)",
         )
+    # The line's live voice model must be one the live job's user may use in
+    # its project (restricted models, decision 4): a line whose model was
+    # restricted after it was set up refuses the call here.
+    line_model = ((connector.get("config") or {}) if connector else {}).get("model")
+    if isinstance(line_model, str) and line_model:
+        from orchestrator.services.model_grants import resolve_model_grants
+        from shared.runtime.core.model_access import model_allowed
+
+        grants = await resolve_model_grants(
+            dependencies.db,
+            user_id=str(effective_user_id) if effective_user_id else None,
+            project_ids=[str(project_id)] if project_id else [],
+        )
+        if not model_allowed(line_model, grants):
+            raise HTTPException(
+                403,
+                detail={
+                    "code": "model.not_allowed",
+                    "message": (
+                        f"The phone line's live voice model {line_model!r} is "
+                        "not available to this job's user"
+                    ),
+                },
+            )
     try:
         voice = await resolve_live_voice(
             dependencies.db,

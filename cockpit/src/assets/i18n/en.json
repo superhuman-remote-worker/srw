@@ -119,6 +119,7 @@
       "cypher_execute": "Write to graph",
       "get_database_schema": "Inspect graph schema",
       "sql_query": "Query database",
+      "sql_export": "Export query to file",
       "sql_schema": "Inspect database schema",
       "sql_execute": "Write to database",
       "mongo_query": "Query collection",
@@ -162,6 +163,13 @@
       "kb_lint": "Check knowledge base",
       "kb_index": "Rebuild knowledge index",
       "memory_search": "Search memory",
+      "memory_add": "Save to memory",
+      "memory_replace": "Change memory",
+      "memory_remove": "Remove from memory",
+      "memory_edit": "Edit memory",
+      "chat_search": "Search past sessions",
+      "chat_list": "List past sessions",
+      "chat_read": "Read a past session",
       "get_session_context": "Inspect session",
       "get_current_project": "View project",
       "list_project_jobs": "List project jobs",
@@ -341,6 +349,9 @@
     "image": {
       "zoomIn": "Zoom in",
       "zoomOut": "Zoom out",
+      "fit": "Fit to pane",
+      "fitValue": "Fit ({{percent}}%)",
+      "fitPending": "Fit",
       "missingAlt": "Image with no description provided"
     },
     "html": {
@@ -540,7 +551,8 @@
     "copyFailed": "Couldn't copy to clipboard",
     "never": "Never",
     "default": "default",
-    "noKey": "(no key)"
+    "noKey": "(no key)",
+    "modelNotAvailable": "{{model}} — not available to you"
   },
   "externalImage": {
     "title": "External image blocked",
@@ -602,10 +614,34 @@
       "end": "End session",
       "resume": "Resume session",
       "endRetryable": "Ending has started, but cleanup hasn't finished yet. Choose End session again in a moment to retry.",
-      "deleteRetryable": "This session is still shutting down, so it couldn't be deleted yet. Retry from See all sessions in a moment."
+      "deleteRetryable": "This session is still shutting down, so it couldn't be deleted yet. Retry from See all sessions in a moment.",
+      "saveToMemory": "Save to memory",
+      "memorySaving": "Saving this session to your memory…",
+      "memorySaved": "Saved to memory: {{added}} line(s) added, {{removed}} removed.",
+      "memoryNoChange": "Reviewed: nothing in this session needed to change your notes.",
+      "memoryNothingNew": "Nothing new since this session was last saved to memory.",
+      "memoryStillRunning": "Still saving to memory. Your notes update when it is done.",
+      "memoryFailed": "Saving to memory failed. Try again later.",
+      "memoryRefused": {
+        "not_yours": "Only the session's own user can save it to their memory.",
+        "not_a_session": "Officer, conference and subagent threads are not saved to memory.",
+        "no_grant": "This session does not use personal memory.",
+        "switched_off": "Personal memory is turned off for this project.",
+        "paused": "Your memory is paused.",
+        "not_available": "Personal memory is not available right now."
+      }
     }
   },
   "grants": {
+    "modelSelection": {
+      "none": "No list: every model",
+      "filter": "Filter models",
+      "stale": "{{id}} — no longer in the catalog",
+      "save": "Save list",
+      "allowAll": "Allow all models",
+      "unsaved": "Unsaved changes",
+      "hint": "Only the ticked models may be used here. Save an empty list, or choose Allow all models, to remove the list."
+    },
     "lockedShort": "Requires a capability grant",
     "locked": {
       "vm_workspace": "VM workspaces require the vm_workspace grant.",
@@ -776,6 +812,7 @@
     "emptyCta": "Start chatting",
     "emptyFilterActive": "No active sessions.",
     "emptyFilterEnded": "No ended sessions.",
+    "endedTag": "ended",
     "untitledSession": "Untitled Session",
     "confirmDelete": "Delete this session permanently?",
     "confirmForceDelete": "The agent is still working on a turn in this session. Delete anyway? The in-flight turn will be lost.",
@@ -968,8 +1005,15 @@
     "projectUnknown": "Unknown project",
     "failureReason": "Reason",
     "workspace": {
-      "summary": "Workspace: requested {{requested}} · assigned {{assigned}} · effective {{effective}}",
-      "summaryStopped": "Workspace: requested {{requested}} · assigned {{assigned}}",
+      "summary": "Workspace: {{tier}}",
+      "summaryNotReady": "Workspace: {{tier}} · {{note}}",
+      "notReady": {
+        "waiting": "not ready",
+        "failed": "failed",
+        "mismatch": "a different one is running",
+        "invalid": "invalid"
+      },
+      "detail": "Requested: {{requested}} · assigned: {{assigned}} · in use: {{effective}}",
       "state": "Workspace state: {{state}} · detail: {{failure}}",
       "terminalUnavailable": "VM workspace unavailable",
       "terminalUnavailableWithPending": "VM workspace unavailable · {{message}}",
@@ -1177,7 +1221,34 @@
       "pausedReason": "Why it is paused",
       "loading": "Loading details…",
       "model": "Model",
-      "modelDefault": "Expert default",
+      "modelSource": {
+        "expert": "from the Expert",
+        "account_default": "account default",
+        "system_default": "system default"
+      },
+      "modelSourceHint": {
+        "expert": "No model was set on the job. Its Expert names this one.",
+        "account_default": "No model was set on the job or its Expert. This is the default model of the account that started the job.",
+        "system_default": "No model was set on the job, its Expert or the account that started it. This is the installation's default model."
+      },
+      "modelNotices": {
+        "title": "Models changed for this job",
+        "usedYours": "Your default {{slot}} model {{skipped}} is not available to you, so this job uses {{used}}.",
+        "used": "The {{slot}} model {{skipped}} is not available to you, so this job uses {{used}}.",
+        "offYours": "Your default {{slot}} model {{skipped}} is not available to you, so the {{slot}} model was turned off.",
+        "off": "The {{slot}} model {{skipped}} is not available to you, so the {{slot}} model was turned off.",
+        "slot": {
+          "llm": "main",
+          "auxiliary": "auxiliary",
+          "summarization": "summarization",
+          "vision": "vision",
+          "whisper": "transcription",
+          "tts": "read-aloud",
+          "search": "search",
+          "fetch": "fetch",
+          "image_generation": "image generation"
+        }
+      },
       "origin": "Origin",
       "scopeCovers": "Summed across {{count}} jobs — this job and every sub-job beneath it, whether or not the current filter shows them.",
       "scopeJob": "This job",
@@ -1375,7 +1446,7 @@
       "desc": "System-scoped LLM providers, custom endpoints, and default models. Changes apply to every user.",
       "keys": {
         "title": "Provider API Keys",
-        "desc": "System-wide API keys used when a user hasn't supplied their own. Stored encrypted at rest.",
+        "desc": "The deployment's API keys: every model of a provider runs on its key, for every user. Stored encrypted at rest.",
         "empty": "No system keys configured. Add one below, or seed via helm.llm.seed.systemApiKeys.",
         "colProvider": "Provider",
         "colKey": "Key",
@@ -1459,6 +1530,7 @@
           "saveFailed": "Could not save the image settings."
         },
         "autoPinned": "Picked automatically because no default was set. Choose another model to change it.",
+        "saveFailed": "The default could not be saved.",
         "emptyCatalog": "No models in the catalog yet. Add a provider key or endpoint above, then pick a default.",
         "auxiliaryGroup": "Auxiliary (helper)",
         "kind": {
@@ -1500,11 +1572,42 @@
         "adapter": "Image adapter",
         "hint": "The agent gets the generate_image tool only after this model is pinned in Defaults (or by a user). Each call spends money or subscription quota.",
         "onlyCapability": "Image generation must be the only capability."
+      },
+      "presets": {
+        "contextWindow": "Context window presets",
+        "contextCap": "Context cap presets",
+        "familyDefault": "Family default",
+        "modelMaximum": "Model maximum"
+      },
+      "deleteConfirm": "Delete \"{{label}}\" from the catalog?",
+      "access": {
+        "title": "Who can use it",
+        "intro": "Who may pick {{label}} and run on it. Administrators always may.",
+        "openLabel": "Who can use {{label}}: {{access}}. Edit.",
+        "loading": "Loading the access list…",
+        "everyone": "Everyone",
+        "everyoneShort": "Everyone",
+        "restricted": "Only selected users and projects",
+        "restrictedCount": "Restricted · {{count}}",
+        "users": "Users",
+        "projects": "Projects",
+        "noUsers": "No users",
+        "noProjects": "No projects",
+        "filterUsers": "Filter users",
+        "filterProjects": "Filter projects",
+        "userLabel": "{{name}} ({{email}})",
+        "personalProject": "{{name}} (personal)",
+        "hint": "A listed user may use the model anywhere; a listed project opens it for work in that project. A model selection limit still applies. The list is kept while the model is open to everyone.",
+        "twinWarning": "Another model serves the same upstream model and is open to everyone: {{label}} ({{model}}).",
+        "loadFailed": "The access list could not be read.",
+        "saveFailed": "The access setting could not be saved.",
+        "deleteConfirmRestricted": "Delete \"{{label}}\" from the catalog? Its list of users and projects is lost, and a model added again under this id is open to everyone."
       }
     }
   },
   "emptyCatalog": {
-    "bannerUser": "No LLMs configured yet — add an API key in Settings → Provider keys, or register a custom LLM, to use the app.",
+    "bannerUser": "No models are available yet — ask an administrator to add one under Settings → Models.",
+    "bannerNoneAllowed": "No models are available to you — ask an administrator.",
     "bannerAdmin": "No LLMs configured yet — configure a provider in Settings → Models → Providers to use the app.",
     "pickerCta": "Configure a provider to enable this picker.",
     "dismiss": "Dismiss"
@@ -1517,12 +1620,12 @@
       "groupAdmin": "Administration",
       "general": "General",
       "defaults": "Defaults",
-      "providerKeys": "Provider keys",
       "notifications": "Notifications",
       "connectorDrivers": "Connector drivers",
       "apiKeys": "API keys",
       "mcp": "MCP tokens",
       "sshKeys": "SSH keys",
+      "memory": "Memory",
       "subscriptions": "Subscriptions",
       "cloud": "Main cloud"
     },
@@ -1611,19 +1714,6 @@
       "optionAll": "All data",
       "optionMe": "Only my data"
     },
-    "providerKeys": {
-      "title": "LLM Provider Keys",
-      "desc": "Set your own API keys for LLM providers and tools. These take priority over system-wide keys when running jobs.",
-      "empty": "No API keys configured. Add one to use your own provider keys.",
-      "colProvider": "Provider",
-      "colKey": "Key",
-      "colLabel": "Label",
-      "colUpdated": "Updated",
-      "addTitle": "Add / Update Key",
-      "labelPlaceholder": "Label (optional)",
-      "keyPlaceholder": "API key (e.g. sk-...)",
-      "saveButton": "Save Key"
-    },
     "apiKeys": {
       "title": "Personal Access Tokens",
       "desc": "Bearer tokens for automation tools that talk to the orchestrator API directly. Each token has its own action scopes and expiry. Lost tokens cannot be recovered — generate a new one.",
@@ -1650,6 +1740,8 @@
         "knowledgeWrite": "Create, update, delete knowledge notes and citations.",
         "resourcesWrite": "Apply and delete manifests: change the configuration of your account and of projects you can edit. This changes what later jobs run.",
         "projectsWrite": "With the scope above: create, change and delete your projects through manifests, including what a project's officer may spend.",
+        "memoryRead": "Read your personal memory note and its history.",
+        "memoryWrite": "Change, restore, pause and delete your personal memory note.",
         "admin": "Sudo approvals, user/project admin, connector admin."
       },
       "expiryLabel": "Expiry",
@@ -1687,6 +1779,68 @@
       "submit": "Register key",
       "submitting": "Registering…"
     },
+    "memory": {
+      "title": "Memory",
+      "loading": "Loading your notes…",
+      "whereLives": "This note is kept in your personal vault, in memory/MEMORY.md.",
+      "openVault": "Open the vault",
+      "whoReads": "Who else can read it: the people who operate this installation, and administrators when they open one of your sessions.",
+      "removing": "Removing a line takes it out of future sessions. Earlier versions stay in your vault's history.",
+      "unavailable": "Memory is not available: {{reason}}.",
+      "reasons": {
+        "switched_off": "personal memory is switched off for this installation",
+        "no_personal_project": "you have no personal project",
+        "other_members": "your personal project has other members",
+        "shared_default_project": "another account shares your personal project",
+        "no_vault": "your personal vault is still being created",
+        "legacy_vault": "your vault is in a legacy repository",
+        "foreign_vault": "your vault is on another Git server",
+        "file_missing": "the memory file is missing from your vault",
+        "file_unreadable": "the memory file in your vault cannot be read"
+      },
+      "writeBack": "Write the saved copy back to the vault",
+      "writeBackConfirm": "Write the copy SRW keeps back into your vault as memory/MEMORY.md?",
+      "pauseLabel": "Use memory in my sessions",
+      "paused": "Memory is paused. Your sessions neither see nor change this note until you turn it back on.",
+      "noteTitle": "Your note",
+      "usage": "{{used}} of {{max}} lines",
+      "overLimits": "The note is longer than its limit. Sessions see only the first part; new lines are refused until it is shorter.",
+      "conflict": "Your notes changed while you were editing. The current version is shown now; your text is kept below, so you can save it again.",
+      "saved": "Saved. Your notes have {{used}} of {{max}} lines.",
+      "added": "Added:",
+      "removed": "Removed:",
+      "empty": "Nothing is in your notes yet. Your sessions add lines as you work, and you can add your own.",
+      "editLabel": "Change this line",
+      "addPlaceholder": "Something your sessions should know about you",
+      "add": "Add",
+      "historyTitle": "History",
+      "showHistory": "Show history",
+      "noHistory": "No changes yet.",
+      "older": "Older changes",
+      "view": "View",
+      "restore": "Restore",
+      "restoreConfirm": "Make this version your note? The current version stays in the history.",
+      "session": "Session",
+      "writer": {
+        "agent": "A session",
+        "review": "The memory review",
+        "user": "You",
+        "system": "SRW"
+      },
+      "writerOutside": "Changed outside SRW",
+      "action": {
+        "add": "added a line",
+        "replace": "changed a line",
+        "remove": "removed a line",
+        "edit": "changed lines",
+        "clear": "deleted the note",
+        "restore": "restored a version"
+      },
+      "deleteAllTitle": "Delete all",
+      "deleteAllDesc": "Removes the note. Your sessions start without it; earlier versions stay in your vault's history.",
+      "deleteAll": "Delete all",
+      "deleteAllConfirm": "Delete your whole note? Earlier versions stay in your vault's history."
+    },
     "preferences": {
       "title": "Preferences",
       "desc": "Default settings applied when creating new jobs. Can be overridden per-job.",
@@ -1717,6 +1871,7 @@
       "save": "Save Preferences",
       "unavailable": "unavailable",
       "modelUnavailable": "{{model}} is no longer available. New work uses the system default until you choose another model and save.",
+      "modelNotAllowed": "{{model}} is not available to you. New work uses the next model you may use until you choose another model and save.",
       "unsaved": "Unsaved changes",
       "saveFailed": "Preferences could not be saved."
     },
@@ -1908,6 +2063,12 @@
         "matches": "match the active installation",
         "differs": "differ from the active installation",
         "invalid": "incomplete"
+      },
+      "authority": {
+        "no_installation_identity": "SRW cannot tell which installation this cloud is, so every cloud feature is off: no project folders, shares, deliverable export or session mounts. For Nextcloud, SRW reads the installation's instance id from status.php or from the session cookie of its login page, and got neither. SRW tries again every minute.",
+        "unreachable": "SRW cannot reach this cloud, or its Group Folders app is missing, so every cloud feature is off: no project folders, shares, deliverable export or session mounts. SRW tries again every minute.",
+        "not_configured": "No main cloud is configured, so cloud features are off.",
+        "other": "SRW has not established which installation this cloud is, so every cloud feature is off. The orchestrator log names the reason. SRW tries again every minute."
       },
       "helmNote": {
         "differs": "Helm's cloud values describe something other than the active installation. At its next start the orchestrator adopts only what attesting the installation proves (its internal URL or admin account); for anything else, or a different installation, set cloud.replaceInstallation to {{instance}} to confirm.",
@@ -2133,7 +2294,8 @@
       "colRole": "Role",
       "colJoined": "Joined",
       "colActions": "Actions",
-      "remove": "Remove"
+      "remove": "Remove",
+      "personalNotShareable": "A personal project can't be shared. Create a project to work with others."
     },
     "settings": {
       "general": "General",
@@ -2144,6 +2306,8 @@
       "memory": "Memory",
       "shareMemories": "Share memories across jobs",
       "shareMemoriesDesc": "When enabled, automatic memories from any job in this project are visible to all other jobs.",
+      "personalMemory": "Personal memory in this project",
+      "personalMemoryDesc": "When this is off, new sessions in this project neither see nor change anyone's personal notes. A session that is already running keeps what it was shown. The notes themselves are kept.",
       "cloudStorage": "Cloud Storage",
       "folder": "Folder",
       "cloudAccessHint": "Agents get this folder through its connector, at the level set under Connectors → Kept by SRW (or chosen for a session).",
@@ -2152,6 +2316,7 @@
         "nameTaken": "This project has no cloud folder: the cloud already has folders with its name and its fallback name. Rename the project; SRW retries when it is opened, at most once an hour.",
         "refused": "This project has no cloud folder: the cloud refused SRW's administrator account. SRW retries when the project is opened, at most once an hour.",
         "unreachable": "This project has no cloud folder: the cloud could not be reached. SRW retries when the project is opened, at most once an hour.",
+        "notConnected": "This project has no cloud folder: SRW is not connected to the cloud yet (an administrator sees why under Settings → Main cloud). SRW creates the folder when the project is opened after that, at most once an hour.",
         "other": "This project has no cloud folder: creating it failed. SRW retries when the project is opened, at most once an hour."
       },
       "workspaceNetwork": "Workspace Network",
@@ -2217,6 +2382,7 @@
     }
   },
   "chat": {
+    "personalMemoryOff": "Personal memory is off in this project.",
     "defaultTitle": "Persistent Agent",
     "attachment": {
       "openPreview": "Open {{name}}"
@@ -3001,6 +3167,8 @@
       "mongodb": "queries",
       "orchestrator": "fleet ops",
       "other": "steps",
+      "past_sessions": "past-session searches",
+      "personal_memory": "memory saves",
       "product_help": "guide lookups",
       "repo": "repo ops",
       "research": "searches",
@@ -3036,6 +3204,8 @@
       "mongodb": "query",
       "orchestrator": "fleet op",
       "other": "step",
+      "past_sessions": "past-session search",
+      "personal_memory": "memory save",
       "product_help": "guide lookup",
       "repo": "repo op",
       "research": "search",
@@ -3116,7 +3286,7 @@
       "deprecated": "Deprecated",
       "instructionsDeprecated": "Expert instructions will be removed in a later release. Write the expert's method as a skill instead.",
       "instructionsDeprecatedSession": "Sessions don't read these instructions, and the field will be removed in a later release. Write the expert's method as a skill instead.",
-      "instructionsDeprecatedLink": "Open Skills",
+      "instructionsDeprecatedLink": "Go to Skills",
       "more": "More",
       "moreSet": "{{n}} set",
       "summarization": "Summarization prompt",
@@ -3141,6 +3311,76 @@
         },
         "advanced": {
           "title": "Advanced"
+        },
+        "skills": {
+          "title": "Skills",
+          "hint": "Skills are written methods the agent loads when a task calls for one. Choose which skills this expert gets, and whether one is put in front of the agent at a set moment.",
+          "choiceDefault": "Default skills",
+          "choiceDefaultHint": "The bundled skills, plus the person's own and the global ones.",
+          "choiceNone": "No skills",
+          "choiceNoneHint": "The agent gets no skill list.",
+          "choiceList": "Only these skills",
+          "choiceListHint": "The agent gets exactly the skills listed here.",
+          "empty": "No skills listed yet: add skills from SRW, or write one here.",
+          "unnamed": "Unnamed skill",
+          "needsAttention": "Needs attention",
+          "remove": "Remove skill",
+          "kind": "Kind",
+          "kindSrw": "Skill in SRW",
+          "kindInline": "Written here",
+          "kindFile": "From a file",
+          "kindShort": {
+            "srw": "In SRW",
+            "inline": "Written here",
+            "file": "From a file"
+          },
+          "loads": "Loads",
+          "loadsChoose": "When the agent chooses",
+          "loadsStrategic": "At the start of each planning phase",
+          "loadsTactical": "At the start of each work phase",
+          "loadsBeforeTool": "Must be read before a tool…",
+          "loadsShort": {
+            "choose": "when the agent chooses",
+            "strategic": "each planning phase",
+            "tactical": "each work phase",
+            "beforeTool": "before {{tool}}",
+            "other": "{{trigger}}"
+          },
+          "jobsOnly": "jobs only",
+          "skill": "Skill",
+          "skillHint": "A bundled skill is saved by its name; your own and global skills by their id.",
+          "skillNone": "— pick a skill —",
+          "skillLoading": "Loading skills…",
+          "group": {
+            "user": "Yours",
+            "global": "Global",
+            "bundled": "Bundled"
+          },
+          "files": "Files",
+          "filesHint": "SKILL.md is required; the name in its frontmatter is the skill's name.",
+          "fromFile": "From a file: {{path}}",
+          "fromFileHint": "A skill folder next to the installed expert. It is kept as it is; change it in that folder.",
+          "tool": "Tool",
+          "toolHint": "The tool the agent must read this skill before, for example job_complete.",
+          "enforce": "Refuse the tool until the skill is read",
+          "extra": "Other keys (JSON)",
+          "extraHint": "phases, read_scope, max_read_age_turns and any other entry key, kept as written.",
+          "pick": "Add skills from SRW…",
+          "pickFilter": "Filter skills",
+          "addPicked": "Add selected ({{n}})",
+          "writeHere": "Write a skill here",
+          "refRequired": "Pick the skill this entry uses",
+          "inlineNeedsSkillMd": "A skill needs a SKILL.md file",
+          "inlineNameMissing": "SKILL.md needs a name in its frontmatter: lowercase letters, digits, - and _, starting with a letter",
+          "toolInvalid": "Name the tool: lowercase letters, digits and _, starting with a letter",
+          "extraInvalid": "Invalid JSON",
+          "extraNotObject": "Must be a JSON object",
+          "extraSource": "Other keys may not name a second source ($ref, inline or file)",
+          "bindingNeedsTrigger": "phases, read_scope and max_read_age_turns only apply to a skill that loads at a set moment: pick one under Loads, or remove them",
+          "duplicateName": "There is already a skill with this name in the list",
+          "duplicateRepeat": "This skill is already in the list. List it again only to load it at a set moment",
+          "invalid": "The skills list has errors — fix them before saving.",
+          "toolDerived": "Follows the Skills section"
         }
       },
       "summary": {
@@ -3161,7 +3401,12 @@
         "critic": "critic on",
         "phases": "plans in phases",
         "advancedSet": "{{n}} set by this expert",
-        "advancedDefaults": "Framework defaults"
+        "advancedDefaults": "Framework defaults",
+        "skillsDefault": "Default list",
+        "skillsNone": "No skills",
+        "skillsList": "Only {{names}}",
+        "skillsListMore": "Only {{names}} and {{n}} more",
+        "skillsListCount": "Only the {{n}} listed"
       }
     },
     "model": {
@@ -3241,6 +3486,9 @@
     "removeFile": "Remove file",
     "newFilePath": "New file path (e.g. references/guide.md)",
     "needSkillMd": "A skill must contain a SKILL.md file",
+    "addFileConfirm": "Add",
+    "filePathInvalid": "Write a relative path, for example references/guide.md",
+    "filePathTaken": "A file with this path already exists",
     "edit": "Edit",
     "duplicate": "Duplicate",
     "export": "Export",
@@ -3271,6 +3519,7 @@
       "tier": "Tier",
       "image": "Image",
       "imageHint": "Use one of SRW's images, or your own image built FROM an SRW base image.",
+      "imagePresets": "SRW's images",
       "cpu": "CPU",
       "memory": "Memory",
       "storage": "Disk",
@@ -3625,6 +3874,8 @@
       "accessReadWriteOnlyHint": "SRW has no read-only mode for this connector type: agents get every tool it offers. Its credential decides what is allowed, for everyone who uses the connector.",
       "accessKbHint": "Knowledge bases are always read-only, for everyone who uses them: SRW indexes the repository, and agents get search tools but never its credentials.",
       "accessGithubAppHint": "Read-only means SRW gives agents no write tools for this connector, for everyone who uses it. For a GitHub App connector SRW also mints each run's token with contents: read, so pushes made with that token are refused by GitHub.",
+      "sqlLoginNoticeTitle": "Read-only is a help, not a guarantee",
+      "sqlLoginNotice": "With Read-only, agents get only query tools, and those refuse statements that write. The database login still decides what is possible: a superuser, for example, can read files on the database server. If nothing may change, use a login that can only read, with SELECT on the tables agents need.",
       "serverQuestionsLabel": "When the server asks a question mid-call",
       "serverQuestionsInherit": "Follow the installation default",
       "serverQuestionsInheritDecline": "Follow the default (Decline)",
@@ -4380,7 +4631,6 @@
       "noJob": "Select a job to view chat history",
       "noJobHint": "Use the job dropdown at the top to select a job"
     },
-    "phaseUnknown": "unknown",
     "iter": "iter {{n}}",
     "human": "Human",
     "assistant": "Assistant",
@@ -4395,9 +4645,15 @@
     "resultInLaterTurn": "Result is stored in the next turn, which isn't loaded yet.",
     "resultLoadNext": "Load it",
     "resultLoading": "Loading the next turn…",
+    "resultPending": "Waiting for the result…",
     "viewRequest": "View full request",
     "showingTurns": "Showing {{n}} chat turns",
-    "turnsCount": "{{n}} turns"
+    "turnsCount": "{{n}} turns",
+    "newTurns": "{{n}} new",
+    "sortOldest": "↑ Oldest",
+    "sortNewest": "↓ Newest",
+    "sortOldestHint": "Oldest first. Click to show newest first",
+    "sortNewestHint": "Newest first. Click to show oldest first"
   },
   "configEditor": {
     "loading": "Loading schema...",
@@ -4618,7 +4874,7 @@
     "permissionModes": {
       "read_only": {
         "label": "Read-only",
-        "description": "Reads, searches and browses freely. Asks before changing anything, acting outside the workspace, or running commands."
+        "description": "Reads, searches and browses freely, and draws its own charts on the Canvas. Asks before changing anything else, acting outside the workspace, or running commands."
       },
       "auto_accept": {
         "label": "Auto-accept",
@@ -4993,6 +5249,8 @@
       "workspace_start_failed": "The job's workspace could not start, and resuming again would fail the same way. Ask an administrator to check the workspace image and settings.",
       "workspace_retirement_refused": "The workspace that did not start could not be replaced yet. Try Resume again in a minute.",
       "workspace_retirement_unavailable": "This deployment cannot replace the job's workspace.",
+      "job_workspace_kept": "This job still keeps its workspace. Cancel the job first; it can be deleted once its workspace is released, about a minute later.",
+      "job_workspace_releasing": "The job's workspace is still being released. Try deleting the job again in a minute.",
       "staging_missing": "The staged content is no longer available in storage, so it cannot be applied. Re-stage the changes and review them again.",
       "invalid_epoch": "This review is out of date. Reload it and decide again.",
       "completion_parked": "This job's last report could not be processed and is waiting for an administrator. It can be resumed once an administrator unparks or resolves the report."

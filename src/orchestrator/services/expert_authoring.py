@@ -287,6 +287,7 @@ class ExpertAuthoringService:
             body.config = self.catalog.validate_expert_fragment(body.config)
             _refuse_contradicting_extends(body.config, {}, expert_type=body.expert_type)
             await self.catalog.require_visible_roster_refs(body.config, user=user)
+            await self.catalog.require_visible_skill_refs(body.config, user=user)
         await write_policy.enforce_save(body.config or {}, user=user)
         try:
             return await self.store.create_expert(
@@ -341,6 +342,7 @@ class ExpertAuthoringService:
                 expert_type=existing.get("expert_type"),
             )
             await self.catalog.require_visible_roster_refs(body.config, user=user)
+            await self.catalog.require_visible_skill_refs(body.config, user=user)
         await write_policy.enforce_save(body.config or {}, user=user)
         fields = body.model_dump(exclude_unset=True)
         if "tags" in fields:
@@ -430,6 +432,8 @@ class ExpertAuthoringService:
         _refuse_contradicting_extends(
             src["config"], src, expert_type=src.get("expert_type")
         )
+        # The copier must see the skills the copy names (expert_skills.md D3).
+        await self.catalog.require_visible_skill_refs(src["config"], user=user)
         # Fifth of five expert-write routes. The other four call
         # _enforce_expert_save right after validating theirs — the kill-switch
         # half of that is NOT optional here just because the row already existed:
@@ -494,6 +498,7 @@ class ExpertAuthoringService:
             body.config = self.catalog.validate_expert_fragment(body.config)
             _refuse_contradicting_extends(body.config, {}, expert_type=body.expert_type)
             await self.catalog.require_visible_roster_refs(body.config, user=user)
+            await self.catalog.require_visible_skill_refs(body.config, user=user)
         await write_policy.enforce_save(body.config or {}, user=user)
         name = body.name
         for attempt in range(6):

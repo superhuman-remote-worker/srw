@@ -236,6 +236,7 @@ class TestCreateJobFromAutomation:
         db.list_grants_for_scopes = AsyncMock(
             return_value={"user": [], "project": [], "global": []}
         )
+        db.list_denied_model_ids = AsyncMock(return_value=[])
         db.get_user_expert_default = AsyncMock(return_value=None)
         db.get_application_expert_default = AsyncMock(
             return_value={

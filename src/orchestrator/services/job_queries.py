@@ -87,6 +87,9 @@ class JobQueryDependencies:
     now: Callable[[], datetime]
     status_filter_values: tuple[str, ...]
     known_origins: frozenset[str]
+    #: The name of the Expert a row runs as, for a row the query left unnamed
+    #: (``job_projection.job_expert_display_name``); ``None`` when unknown.
+    expert_name: Callable[[dict[str, Any]], str | None] = lambda job: None
 
 
 @dataclass(frozen=True)
@@ -333,6 +336,16 @@ async def list_jobs(
         else:
             for job in jobs:
                 job["audit_count"] = None
+
+        # The query names a stored Expert; a bundled one is named by its slug
+        # from the catalogue, so a row says "General Worker" either way. An
+        # inline Expert that only names itself is named by the single-job
+        # read, which has the job's frozen configuration.
+        for job in jobs:
+            if not job.get("expert_display_name"):
+                name = dependencies.expert_name(job)
+                if name:
+                    job["expert_display_name"] = name
 
         return {
             "jobs": [dependencies.project_job(job) for job in jobs],

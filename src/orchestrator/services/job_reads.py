@@ -7,14 +7,25 @@ and bare-array result; it is not the display-root query used by the jobs list.
 
 from __future__ import annotations
 
+import functools
+import logging
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
+from uuid import UUID
 
 from fastapi import HTTPException
 
-from orchestrator.services.job_projection import effective_phases
+from orchestrator.services.job_projection import (
+    effective_phases,
+    expert_template_reference,
+    is_expert_id,
+    job_expert_display_name,
+    job_model,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class JobReadConnection(Protocol):
@@ -43,6 +54,63 @@ class JobReadDependencies:
     redact_job: Callable[[dict[str, Any]], dict[str, Any]]
     with_cloud_review_mode: Callable[[dict[str, Any]], dict[str, Any]]
     status_filter_values: Sequence[str]
+    #: A bundled Expert's display name by slug; ``None`` for an unknown slug.
+    bundled_expert_name: Callable[[str], str | None] = lambda slug: None
+
+
+@functools.lru_cache(maxsize=1)
+def role_base_names() -> frozenset[str]:
+    """The role bases' own display names ("Framework Worker Base", ...).
+
+    An Expert definition that sets no name inherits its role base's, so a
+    frozen configuration carrying one of these names no Expert.
+    """
+    from shared.runtime.core.loader import ROLE_ROOTS, load_role_base
+
+    names: set[str] = set()
+    for role in ROLE_ROOTS:
+        try:
+            name = load_role_base(role).get("display_name")
+        except Exception as exc:  # a broken base must not fail a job read
+            logger.warning("Could not read the %s base's name: %s", role, exc)
+            continue
+        if isinstance(name, str) and name:
+            names.add(name)
+    return frozenset(names)
+
+
+async def _stored_expert_names(
+    store: JobReadStore, expert_ids: Sequence[UUID | None]
+) -> dict[UUID, str]:
+    """``{expert id: display name}`` for the stored Experts among ``expert_ids``."""
+    ids = [value for value in expert_ids if value is not None]
+    if not ids:
+        return {}
+    async with store.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT id, display_name FROM experts WHERE id = ANY($1::uuid[])", ids
+        )
+    return {UUID(str(row["id"])): row["display_name"] for row in rows}
+
+
+def _expert_id(value: Any) -> UUID | None:
+    return UUID(str(value)) if is_expert_id(value) else None
+
+
+async def read_job_expert_name(
+    job: Mapping[str, Any], dependencies: JobReadDependencies
+) -> str | None:
+    """The name of the Expert one job runs as (``job_expert_display_name``)."""
+    saved = _expert_id(job.get("expert_id"))
+    template = _expert_id(expert_template_reference(job))
+    names = await _stored_expert_names(dependencies.store, [saved, template])
+    return job_expert_display_name(
+        job,
+        saved_name=names.get(saved) if saved else None,
+        template_name=names.get(template) if template else None,
+        bundled_name=dependencies.bundled_expert_name,
+        base_names=role_base_names(),
+    )
 
 
 async def read_job(
@@ -61,8 +129,14 @@ async def read_job(
         # Read from the unredacted row: the frozen configuration says whether
         # the job plans in phases, the value admission wrote is the fallback.
         phases = effective_phases(job)
+        # Likewise what the job runs as: its Expert's name and its model.
+        expert_name = await read_job_expert_name(job, dependencies)
+        model, model_source = job_model(job)
         result = dependencies.with_cloud_review_mode(dependencies.redact_job(job))
         result["phases"] = phases
+        result["expert_display_name"] = expert_name
+        result["model"] = model
+        result["model_source"] = model_source
         return result
     except HTTPException:
         raise

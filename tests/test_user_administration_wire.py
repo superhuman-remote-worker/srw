@@ -69,6 +69,7 @@ def _wire(
     admin_gate=None,
     backend=None,
     features=None,
+    retire_account=None,
 ):
     from orchestrator.routers.user_administration import (
         UserAdministrationDependencies as RouteDeps,
@@ -109,6 +110,8 @@ def _wire(
         is_protected_cloud_mode_enabled=lambda: flags.get("protected_cloud", False),
         datasource_scope_auto_attach_v1_enabled=lambda: flags.get("auto_attach", False),
         datasource_defaults_on_omission=lambda: flags.get("defaults", False),
+        personal_memory_enabled=lambda: flags.get("personal_memory", False),
+        retire_account=retire_account,
     )
     deps = RouteDeps(
         store=db,
@@ -254,14 +257,60 @@ def test_a_list_grant_rejects_a_scalar():
     assert resp.json()["detail"] == f"{key}: value_json must be a list or null"
 
 
+def _with_catalog(wire, *, model_ids=("a", "b"), held=None):
+    """The catalog and the stored row a model_selection write is checked
+    against (restricted_models.md WP6)."""
+    wire.store.list_models = AsyncMock(
+        return_value=[{"model_id": m} for m in model_ids]
+    )
+    wire.store.list_grants = AsyncMock(
+        return_value=[{"key": "model_selection", "value_json": held}]
+        if held is not None
+        else []
+    )
+    return wire
+
+
 @pytest.mark.parametrize("value", [None, [], ["a", "b"]])
 def test_a_list_grant_accepts_a_list_or_null(value):
     key, _ = _catalog_key("list")
-    wire = _wire()
+    wire = _with_catalog(_wire())
     resp = wire.client.put(
         f"/api/admin/grants/user/{USER_ID}/{key}", json={"value_json": value}
     )
     assert resp.status_code == 200
+
+
+def test_a_model_selection_entry_must_be_a_catalog_model():
+    wire = _with_catalog(_wire())
+    resp = wire.client.put(
+        f"/api/admin/grants/user/{USER_ID}/model_selection",
+        json={"value_json": ["a", "typo-model"]},
+    )
+    assert resp.status_code == 400
+    assert resp.json()["detail"] == (
+        "model_selection: not in the model catalog: typo-model"
+    )
+    wire.store.set_grant.assert_not_awaited()
+
+
+def test_a_stale_entry_the_row_already_holds_may_stay():
+    """A deleted model must not block every other edit of the list."""
+    wire = _with_catalog(_wire(), held=["a", "deleted-model"])
+    resp = wire.client.put(
+        f"/api/admin/grants/user/{USER_ID}/model_selection",
+        json={"value_json": ["a", "b", "deleted-model"]},
+    )
+    assert resp.status_code == 200
+
+
+def test_a_list_entry_must_be_a_string():
+    wire = _with_catalog(_wire())
+    resp = wire.client.put(
+        f"/api/admin/grants/user/{USER_ID}/model_selection",
+        json={"value_json": ["a", 7]},
+    )
+    assert resp.status_code == 400
 
 
 def test_delete_grant_refuses_a_bad_scope_kind():
@@ -293,13 +342,19 @@ def test_admins_are_unrestricted_and_no_grants_are_resolved():
 def test_features_are_reported_for_admins_too():
     wire = _wire(
         user={"id": USER_ID, "is_admin": True},
-        features={"protected_cloud": True, "auto_attach": True, "defaults": True},
+        features={
+            "protected_cloud": True,
+            "auto_attach": True,
+            "defaults": True,
+            "personal_memory": True,
+        },
     )
     body = wire.client.get("/api/users/me/capabilities").json()
     assert body["features"] == {
         "protected_cloud": True,
         "datasource_scope_auto_attach_v1": True,
         "datasource_defaults_on_omission": True,
+        "personal_memory": True,
     }
 
 
@@ -315,6 +370,21 @@ def test_a_normal_user_gets_resolved_grants(monkeypatch):
     assert body["is_admin"] is False
     assert body["grants"] == {"shell_tools": False}
     assert resolve.await_args.kwargs["project_ids"] == [PROJECT_ID]
+
+
+def test_a_normal_user_never_receives_the_restricted_model_deny_set(monkeypatch):
+    """The deny set names exactly the models hidden from the caller
+    (restricted_models.md § What users see, A16)."""
+    from orchestrator.services import grants_service
+
+    resolve = AsyncMock(
+        return_value={"shell_tools": False, "model_denied": ["secret-model"]}
+    )
+    monkeypatch.setattr(grants_service, "resolve_grants_for", resolve)
+    body = _wire().client.get("/api/users/me/capabilities").json()
+
+    assert body["grants"] == {"shell_tools": False}
+    assert "secret-model" not in str(body)
 
 
 # =============================================================================
@@ -626,3 +696,27 @@ def test_each_application_resolves_its_own_store():
     first.client.get("/api/users")
     first.store.list_users.assert_awaited_once()
     second.store.list_users.assert_not_awaited()
+
+
+def test_the_admin_delete_answers_the_retirement_status():
+    """Found on k3d (2026-11-23): the route was typed ``dict[str, str]`` and
+    the retirement's answer carries a count and a null error, so every
+    answer was a 500 while the retirement itself went through."""
+    retire = AsyncMock(
+        return_value={
+            "status": "retiring",
+            "step": "forge_account",
+            "attempts": 2,
+            "last_error": None,
+        }
+    )
+    wired = _wire(retire_account=retire)
+    answer = wired.client.delete("/api/users/u-1")
+    assert answer.status_code == 200
+    assert answer.json() == {
+        "status": "retiring",
+        "step": "forge_account",
+        "attempts": 2,
+        "last_error": None,
+    }
+    retire.assert_awaited_once_with("u-1", str(ADMIN["id"]))

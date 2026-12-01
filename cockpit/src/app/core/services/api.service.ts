@@ -138,6 +138,8 @@ import {
 import {LLMRequest} from '../../workbench/request.model';
 import {GraphChangeResponse} from '../../workbench/graph.model';
 import {ChatEntry, ChatHistoryResponse} from '../models/chat.model';
+import type {KeysetQuery} from './keyset-trace';
+import type {AuditKindQuery} from './audit-kinds';
 import {ThreadDetail} from '../models/action.model';
 import {
   TtsVoicesResponse,
@@ -163,6 +165,17 @@ import {environment} from '../environment';
  * at ingestion keeps every downstream consumer (track keys, IndexedDB primary
  * key, `.slice()` display, the 24-hex regex) working unchanged on both backends.
  */
+/** Query string of a lean keyset page (`/audit` and `/chat` take the same). */
+function keysetParams(query: KeysetQuery): HttpParams {
+  let params = new HttpParams()
+    .set('order', query.order)
+    .set('limit', query.limit.toString())
+    .set('lean', 'true');
+  if (query.afterId !== undefined) params = params.set('after_id', query.afterId.toString());
+  if (query.beforeId !== undefined) params = params.set('before_id', query.beforeId.toString());
+  return params;
+}
+
 function normalizeAuditEntry(e: AuditEntry): AuditEntry {
   e._id = String(e.id ?? e._id ?? '');
   if (e.llm && e.llm.request_id != null) {
@@ -505,26 +518,30 @@ export class ApiService {
   }
 
   /**
-   * Lean, offset-paged audit page for the virtual-scroll trace view.
+   * One lean page of a job's audit rows, bounded by row id (keyset paging).
    *
    * Hits the same `/audit` endpoint as {@link getJobAudit} but with `lean=true`
    * (server drops per-row metadata + heavy expand-only payload sub-keys) and
-   * offset/limit paging. Heavy detail is fetched on demand via
-   * {@link getAuditStep}. `limit` is capped server-side at 200.
+   * the id bounds of {@link KeysetQuery} instead of an offset, so a job that
+   * writes while it is read never repeats or skips a row. Heavy detail is
+   * fetched on demand via {@link getAuditStep}. `limit` is capped server-side
+   * at 200. A failed read comes back as an empty page with `error` set.
+   *
+   * `filter` narrows the read to a set of row kinds (`?kinds=`, with `tool` /
+   * `tool_except` for the tool calls among them); the page, `total` and
+   * `hasMore` are then of the filtered list.
    */
   getAuditPage(
     jobId: string,
-    offset: number,
-    limit: number,
-    filter: AuditFilterCategory = 'all',
-    order: 'asc' | 'desc' = 'asc',
+    query: KeysetQuery,
+    filter: AuditKindQuery | null = null,
   ): Observable<AuditResponse> {
-    const params = new HttpParams()
-      .set('offset', offset.toString())
-      .set('limit', limit.toString())
-      .set('filter', filter)
-      .set('order', order)
-      .set('lean', 'true');
+    // The row kinds to read, and for the tool calls among them the only
+    // tools to read or the tools to leave out. No filter: every row.
+    let params = keysetParams(query);
+    for (const kind of filter?.kinds ?? []) params = params.append('kinds', kind);
+    for (const name of filter?.tool ?? []) params = params.append('tool', name);
+    for (const name of filter?.toolExcept ?? []) params = params.append('tool_except', name);
 
     return this.http
       .get<AuditResponse>(`${this.baseUrl}/jobs/${jobId}/audit`, { params })
@@ -539,7 +556,7 @@ export class ApiService {
             entries: [],
             total: 0,
             page: 1,
-            pageSize: limit,
+            pageSize: query.limit,
             hasMore: false,
             error: error.message || 'Failed to fetch audit page',
           });
@@ -646,6 +663,35 @@ export class ApiService {
             total: 0,
             page: 1,
             pageSize: 50,
+            hasMore: false,
+            error: error.message || 'Failed to fetch chat history',
+          });
+        }),
+      );
+  }
+
+  /**
+   * One lean page of a job's chat turns, bounded by turn id (keyset paging,
+   * see {@link getAuditPage}). Each turn carries its `turn_number` in the job.
+   * A failed read comes back as an empty page with `error` set.
+   */
+  getChatPage(jobId: string, query: KeysetQuery): Observable<ChatHistoryResponse> {
+    return this.http
+      .get<ChatHistoryResponse>(`${this.baseUrl}/jobs/${jobId}/chat`, {
+        params: keysetParams(query),
+      })
+      .pipe(
+        map((response) => {
+          response.entries?.forEach(normalizeChatEntry);
+          return response;
+        }),
+        catchError((error) => {
+          console.error(`Failed to fetch chat page for job ${jobId}:`, error);
+          return of({
+            entries: [],
+            total: 0,
+            page: 1,
+            pageSize: query.limit,
             hasMore: false,
             error: error.message || 'Failed to fetch chat history',
           });

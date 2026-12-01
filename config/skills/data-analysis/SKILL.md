@@ -30,6 +30,9 @@ up (German CSVs, Excel dates, months, weekdays).
    and types, the first rows, missing values per column, the date range,
    obvious units and currencies, duplicate rows. Note anything odd (a month
    with half the rows, negative quantities, a total row inside the data).
+   Data in a connected SQL database comes into a file first: for more than
+   about 100 rows, one `sql_export` call (`work/sales.csv`), then analyse
+   that file in the shell. Never retype query results into `write_file`.
 3. **Clean on purpose and write it down.** Parse dates, fix decimal commas,
    drop exact duplicates, exclude test or cancelled rows if the data marks
    them. Keep a short list of every decision; it goes into the method note.
@@ -45,8 +48,11 @@ up (German CSVs, Excel dates, months, weekdays).
    a unit error: find it before you report it.
 6. **Answer.** Lead with the answer in one or two sentences, with the size
    of the effect and since when. Then the evidence: a small table, a chart if
-   it helps (`charts`), the months or groups that stand out and why. Then a
-   short method note: source, period, definitions, cleaning decisions.
+   it helps (`charts`), the months or groups that stand out and why. In a
+   Session with the Canvas, show a trend or a larger comparison there, after
+   the answer, with the `charts` page template (one `set_canvas` call with
+   `template` and `data`). Then a short method note: source, period,
+   definitions, cleaning decisions.
 7. **Say what the data cannot tell.** Correlation is not cause; name what
    would confirm one (a menu change, a closed street, a competitor). If the
    sample is small or a period is incomplete, say so next to the number.

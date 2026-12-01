@@ -90,7 +90,7 @@ spec:
         write_policy: owned_paths
         limits:
           max_turns: 150
-          max_tokens: 600000
+          max_tokens: 0  # no token cap
           return_budget_tokens: 3000
           stale_idle_s: 450
           stale_in_tool_s: 1200

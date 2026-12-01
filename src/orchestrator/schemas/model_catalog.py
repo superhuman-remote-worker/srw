@@ -100,6 +100,20 @@ def live_voice_capability_problem(capabilities: list[str] | None) -> str | None:
     return exclusive_capability_problem(capabilities)
 
 
+#: ``models.access`` (restricted_models.md): who may use a catalog row.
+ModelAccessLiteral = Literal["everyone", "restricted"]
+
+
+class ModelAccessSet(BaseModel):
+    """``PUT /api/admin/providers/models/{id}/access``: the flag and the whole
+    list in one write. The list replaces the stored one; it is kept while the
+    flag says ``everyone`` and applies again when the row is restricted."""
+
+    access: ModelAccessLiteral
+    user_ids: list[str] = Field(default_factory=list, max_length=1000)
+    project_ids: list[str] = Field(default_factory=list, max_length=1000)
+
+
 class CatalogModelCreate(BaseModel):
     """Request body for inserting a catalog row (Admin → Models).
 
@@ -167,6 +181,13 @@ class CatalogModelCreate(BaseModel):
     )
     enabled: bool = True
     notes: str | None = None
+    access: ModelAccessLiteral = Field(
+        "everyone",
+        description=(
+            "Who may use the model: 'everyone', or 'restricted' to the users and "
+            "projects listed for it (PUT …/access). Admins always may."
+        ),
+    )
 
     @field_validator("capabilities")
     @classmethod
@@ -199,6 +220,7 @@ class CatalogModelUpdate(BaseModel):
     params_json: dict[str, Any] | None = None
     enabled: bool | None = None
     notes: str | None = None
+    access: ModelAccessLiteral | None = None
 
     @field_validator("capabilities")
     @classmethod

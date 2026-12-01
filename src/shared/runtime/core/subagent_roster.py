@@ -530,6 +530,39 @@ def _load_target(
     return _load_disk_target(ctx, name, ref)
 
 
+#: Blocks a child takes from its parent's run and never from its own config
+#: (``agent.subagents.child.child_tool_config``): the run's web providers and
+#: proxy, its shell and sudo policy, its browser policy.
+PARENT_RUN_BLOCKS = ("research", "shell", "browser")
+
+
+def _set_values(block: Any) -> Any:
+    """``block`` without ``None`` leaves: a merge clears a key set to ``None``,
+    so ``host: null`` in the base and a missing ``host`` mean the same."""
+    if not isinstance(block, dict):
+        return block
+    return {k: _set_values(v) for k, v in block.items() if v is not None}
+
+
+def _authored_view(key: str, block: Any) -> Any:
+    view = _set_values(block)
+    if key == "shell" and isinstance(view, dict):
+        # `shell.mode` follows the entry's own model family (the matrix).
+        view.pop("mode", None)
+    return view or None
+
+
+def _ignored_child_settings(base: Dict[str, Any], merged: Dict[str, Any]) -> List[str]:
+    """The ``PARENT_RUN_BLOCKS`` the entry (or the expert it references) sets
+    to something other than the subagent base: they apply when that expert
+    runs on its own, never while it runs as a child."""
+    return [
+        key
+        for key in PARENT_RUN_BLOCKS
+        if _authored_view(key, merged.get(key)) != _authored_view(key, base.get(key))
+    ]
+
+
 def _resolve_entry(ctx: _Context, name: str, raw: Any) -> Dict[str, Any]:
     if not isinstance(raw, dict):
         raise RosterResolutionError(
@@ -570,6 +603,13 @@ def _resolve_entry(ctx: _Context, name: str, raw: Any) -> Dict[str, Any]:
     if ctx.roster_llm:
         merged = deep_merge(merged, {"llm": ctx.roster_llm})
     merged = deep_merge(merged, overrides)
+
+    ignored = _ignored_child_settings(ctx.base, merged)
+    if ignored:
+        ctx.warnings.append(
+            f"subagents.roster.{name}: its own {', '.join(ignored)} settings do not "
+            "apply while it runs as a subagent; a child runs under its parent's"
+        )
 
     # The live voice contract holds for the merged entry: the authored layers
     # were checked one at a time, and a layer may override part of a live
@@ -619,7 +659,11 @@ def _resolve_entry(ctx: _Context, name: str, raw: Any) -> Dict[str, Any]:
     prune_ignored_keys(merged)
     merged.pop(IGNORE_KEYS_DIRECTIVE, None)
     merged.update(meta)
-    return merged
+    # The child's `use_skill` follows its own skills like any config
+    # (expert_skills.md D4); its list is resolved by the orchestrator.
+    from shared.runtime.core.expert_skills import imply_skill_tool
+
+    return imply_skill_tool(merged)
 
 
 def resolve_subagent_roster(

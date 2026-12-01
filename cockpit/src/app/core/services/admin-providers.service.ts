@@ -22,7 +22,7 @@ import {ModelService} from './model.service';
 import {ReadinessService} from './readiness.service';
 
 /**
- * A system-scoped provider API key row. Mirrors `user_api_keys` but with a
+ * A system-scoped provider API key row (`system_api_keys`), with a
  * `seeded_from` breadcrumb identifying rows created by `helm.llm.seed`.
  */
 export interface SystemApiKeyEntry {

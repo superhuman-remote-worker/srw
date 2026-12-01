@@ -132,13 +132,19 @@ def main(argv: list[str]) -> int:
         print("no slide warnings")
     if "--no-pages" not in argv:
         sys.path.insert(0, str(HERE.parent.parent / "pdf-report" / "scripts"))
+        flagged = ["slide warning"] * problems + errors  # one per printed line
         try:
             from render_pages import look_hint, render
 
-            print(look_hint(render(dst)))
+            images = render(dst)
+            for p in images:
+                print(p)
+            print(look_hint(images, flagged))
         except ImportError:
             print(
-                f"LOOK NOW: pdftoppm -png -r 60 {dst} .render/deck, then read_file the PNGs"
+                f"Render the slides with pdftoppm -png -r 60 {dst} .render/deck, "
+                "fix any WARNING or ERROR line first, then look once at the PNGs. "
+                "After a fix, look only at the slides you changed, then deliver."
             )
     return 1 if errors else 0
 

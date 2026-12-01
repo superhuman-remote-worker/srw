@@ -101,6 +101,26 @@ VALID_DEFAULT_MODEL_KINDS = {
 }
 
 
+#: The catalog capability a default pin of each kind must name (``citation``
+#: and ``browser`` are chat models; the search fallback is a search row).
+DEFAULT_PIN_CAPABILITY_BY_KIND: dict[str, str] = {
+    "chat": "chat",
+    "auxiliary": "auxiliary",
+    "browser": "chat",
+    "citation": "chat",
+    "embedding": "embedding",
+    "vision": "vision",
+    "whisper": "whisper",
+    "tts": "tts",
+    "search": "search",
+    "fetch": "fetch",
+    "search_fallback": "search",
+    "rerank": "rerank",
+    "live_voice": "live_voice",
+    "image_generation": "image_generation",
+}
+
+
 # System-scoped API keys only cover shared providers. Codex auth is
 # user-bound through the proxy and isn't appropriate for a system key.
 VALID_SYSTEM_API_KEY_PROVIDERS = {

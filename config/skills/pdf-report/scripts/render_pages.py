@@ -136,14 +136,27 @@ def render(
     return renamed
 
 
-def look_hint(paths: list[Path]) -> str:
+def look_hint(paths: list[Path], warnings: list[str] | None = None) -> str:
+    """What to look at, and when to stop.
+
+    ``warnings`` are the layout warnings the caller printed: any of them come
+    first. None means nothing was checked (a file rendered on its own)."""
+    if warnings:
+        return (
+            f"Fix the {len(warnings)} WARNING line(s) above first and render "
+            "again; look at the pages once the warnings are gone."
+        )
+    lead = "No layout warnings. " if warnings is not None else ""
     if paths and paths[-1].name == "sheet.png":
         return (
-            f"LOOK NOW: read_file {paths[-1]} (all pages side by side), then the "
-            "single pages you need to check closely. Fix what a careful reader "
-            "would notice."
+            f"{lead}Look once at {paths[-1]} (all pages side by side); open a "
+            "single page only to read what the sheet shows too small. After a "
+            "fix, look only at the pages you changed, then deliver."
         )
-    return f"LOOK NOW: read_file {paths[0]}. Fix what a careful reader would notice."
+    return (
+        f"{lead}Look once at {paths[0]}. After a fix, look only at what you "
+        "changed, then deliver."
+    )
 
 
 def main() -> int:

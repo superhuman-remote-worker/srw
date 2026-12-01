@@ -457,7 +457,14 @@ async def test_default_project_cleanup_refuses_other_members_and_forged_receipt(
     uid = str(user["id"])
     receipt = await smoke_module.owned_default_project(database, uid)
     outsider, _ = await database.create_user_with_default_project("Unrelated account")
-    await database.add_project_member(str(project["id"]), str(outsider["id"]), "viewer")
+    # A share from before the lock (personal_memory §4.8): the store refuses
+    # to add this member now, so the row is written directly.
+    await database.execute(
+        "INSERT INTO project_members (project_id, user_id, role) "
+        "VALUES ($1, $2, 'viewer')",
+        project["id"],
+        outsider["id"],
+    )
     with pytest.raises(RuntimeError, match="exclusively own"):
         await smoke_module.owned_default_project(database, uid)
     await database.delete_user(uid)

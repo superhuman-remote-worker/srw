@@ -828,7 +828,6 @@
   "tests/test_protected_cloud_engage_wiring.py": 0.045,
   "tests/test_protected_cloud_flag.py": 0.0,
   "tests/test_protected_workspace_delivery.py": 0.034,
-  "tests/test_provider_credentials_wire.py": 0.111,
   "tests/test_provision_or_assign_lifecycle.py": 0.044,
   "tests/test_public_datasources.py": 0.025,
   "tests/test_pytest_shard.py": 5.35,

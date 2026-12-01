@@ -34,6 +34,7 @@ import yaml
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from orchestrator.services.capability_credentials import (
+    UNCHECKED,
     resolve_capability_credentials as _resolve_capability_credentials,
 )
 from orchestrator.services.family_matcher import detect_family
@@ -857,7 +858,7 @@ async def invalidate_account_voices_cache() -> None:
 
 
 async def _resolve_elevenlabs_context(
-    *, user_id: str, postgres_db
+    *, user_id: str, postgres_db, grants: Any = UNCHECKED
 ) -> tuple[Optional[str], Optional[str]]:
     """Resolve the caller's configured TTS backend and — for ElevenLabs — the
     deployment api key. Returns ``(backend, key)``:
@@ -871,10 +872,9 @@ async def _resolve_elevenlabs_context(
     Shared by the account-voice list and the Voice Library proxies so all three
     agree on which ElevenLabs account (and key) they're talking to."""
     user_settings = await postgres_db.get_user_settings(user_id) or {}
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
     tts_creds = await _resolve_capability_credentials(
+        grants=grants,
         capability="tts",
         user_settings=user_settings,
         user_id=user_id,
@@ -1206,6 +1206,7 @@ async def generate_message_tts(
     ledger: Optional[UsageLedger] = None,
     ref_id: Optional[str] = None,
     project_id: Optional[str] = None,
+    grants: Any = UNCHECKED,
 ) -> Optional[tuple[str, bytes]]:
     """End-to-end: formulate (optional) → synthesize → ``(spoken_text, mp3)``.
 
@@ -1225,11 +1226,10 @@ async def generate_message_tts(
     # Resolve user settings + API keys once. Both auxiliary and TTS draw
     # from the same pools.
     user_settings = await postgres_db.get_user_settings(user_id) or {}
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
 
     tts_creds = await _resolve_capability_credentials(
+        grants=grants,
         capability="tts",
         user_settings=user_settings,
         user_id=user_id,
@@ -1253,6 +1253,7 @@ async def generate_message_tts(
     speech_input = content
     if reformulate and _needs_formulation(content):
         aux_creds = await _resolve_capability_credentials(
+            grants=grants,
             capability="auxiliary",
             user_settings=user_settings,
             user_id=user_id,
@@ -1351,6 +1352,7 @@ async def synthesize_voice_preview(
     postgres_db,
     text: Optional[str] = None,
     ledger: Optional[UsageLedger] = None,
+    grants: Any = UNCHECKED,
 ) -> Optional[bytes]:
     """Synthesize a short canned phrase in ``voice`` so the settings voice
     picker can preview how it sounds before the user commits to it.
@@ -1374,10 +1376,9 @@ async def synthesize_voice_preview(
     :func:`generate_message_tts`.
     """
     user_settings = await postgres_db.get_user_settings(user_id) or {}
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
     tts_creds = await _resolve_capability_credentials(
+        grants=grants,
         capability="tts",
         user_settings=user_settings,
         user_id=user_id,
@@ -1815,6 +1816,7 @@ async def plan_tts_chunks(
     ref_id: Optional[str] = None,
     project_id: Optional[str] = None,
     reformulate: bool = True,
+    grants: Any = UNCHECKED,
 ) -> Optional[dict]:
     """Clean ``content`` for speech and split it into ordered ``<=4096``-char
     chunks at natural breakpoints, for sequential synthesis + playback.
@@ -1851,13 +1853,12 @@ async def plan_tts_chunks(
         logger.debug("TTS chunk-plan cache hit")
         return {"chunks": list(cached["chunks"]), "rewritten": cached["rewritten"]}
 
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
 
     # A TTS model must be configured at all, so the endpoint can 204 cleanly
     # (the chunks are useless without something to synthesize them).
     tts_creds = await _resolve_capability_credentials(
+        grants=grants,
         capability="tts",
         user_settings=user_settings,
         user_id=user_id,
@@ -1872,6 +1873,7 @@ async def plan_tts_chunks(
     rewritten = False
     if reformulate:
         aux_creds = await _resolve_capability_credentials(
+            grants=grants,
             capability="auxiliary",
             user_settings=user_settings,
             user_id=user_id,
@@ -1939,6 +1941,7 @@ async def stream_tts_chunks(
     ledger: Optional[UsageLedger] = None,
     ref_id: Optional[str] = None,
     project_id: Optional[str] = None,
+    grants: Any = UNCHECKED,
 ):
     """Streaming counterpart of :func:`plan_tts_chunks`: an async generator that
     yields each speakable chunk the *moment* it's ready, so the client can
@@ -1963,11 +1966,10 @@ async def stream_tts_chunks(
         return
 
     user_settings = await postgres_db.get_user_settings(user_id) or {}
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id, project_id=None
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
 
     tts_creds = await _resolve_capability_credentials(
+        grants=grants,
         capability="tts",
         user_settings=user_settings,
         user_id=user_id,
@@ -1982,6 +1984,7 @@ async def stream_tts_chunks(
         return
 
     aux_creds = await _resolve_capability_credentials(
+        grants=grants,
         capability="auxiliary",
         user_settings=user_settings,
         user_id=user_id,

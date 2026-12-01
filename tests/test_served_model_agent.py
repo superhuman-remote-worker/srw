@@ -510,7 +510,10 @@ class TestHelpersReadTheServedEnv:
         monkeypatch.delenv("VISION_MODEL", raising=False)
         monkeypatch.setenv("VISION_API_KEY", "k")
         monkeypatch.setenv("VISION_SERVED_MODEL", "orphan")
-        assert VisionHelper().model == "gpt-4o"
+        # No catalog model: vision is off (no literal default model).
+        helper = VisionHelper()
+        assert helper.model == ""
+        assert helper.client is None
 
     def test_whisper(self, monkeypatch):
         from agent.services.audio_helper import AudioHelper

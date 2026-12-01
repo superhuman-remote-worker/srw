@@ -3,7 +3,7 @@ import {deepMergeConfig, omitKeys, pickKeys} from '../agent-settings/config-merg
 /**
  * Top-level config keys owned by the structured editor controls
  * (execution-group, the model select, tools-group, advanced-accordion, the
- * subagents editor). Everything else (e.g. `instruction_files`, leftover
+ * subagents editor, the skills editor). Everything else (e.g. `instruction_files`, leftover
  * `agent_id`/`display_name` from a duplicated bundled expert) is surfaced in
  * the raw-JSON "Advanced (other keys)" flap. Keep in sync with the controls'
  * `getOverrides()` keys.
@@ -13,6 +13,7 @@ export const MANAGED_CONFIG_KEYS: ReadonlySet<string> = new Set([
   'delegation', // tools-group
   'llm', // model select + advanced-accordion
   'subagents', // model select (roster-wide llm) + subagents editor
+  'skills', // the Skills section (expert-skills-editor)
   'autonomy',
   'scholar',
   'verification', // execution-group (worker)
@@ -34,7 +35,7 @@ export const MANAGED_CONFIG_KEYS: ReadonlySet<string> = new Set([
  * author deleted would survive through the managed base — so these keys are
  * replaced by the control's value instead of merged with it.
  */
-export const REPLACED_CONFIG_KEYS: readonly string[] = ['subagents'];
+export const REPLACED_CONFIG_KEYS: readonly string[] = ['subagents', 'skills'];
 
 export interface ExpertConfigSplit {
   /** The expert's own values for managed keys — kept as the save baseline so
@@ -82,6 +83,57 @@ export function assembleExpertConfig(
   const replaced = REPLACED_CONFIG_KEYS.filter((k) => k in groupOverrides);
   const mergeBase = replaced.length ? omitKeys(managedBase, replaced) : managedBase;
   return deepMergeConfig(deepMergeConfig(mergeBase, groupOverrides), rawFlap);
+}
+
+// ---- Skills ----------------------------------------------------------------
+
+/** The expert's skills (vault features/expert_skills.md): absent = the
+ *  default list, `[]` = none, a list = only those. */
+export const SKILLS_KEY = 'skills';
+
+/**
+ * A fragment that switches skills off the old way: `tools.skills: []` and no
+ * `skills` key. The server treats that as an off switch (no list, no
+ * `use_skill`), so the editor shows "No skills" and saves it in the new
+ * shape, `skills: []`.
+ */
+export function legacySkillsOff(fragment: Record<string, unknown>): boolean {
+  if (SKILLS_KEY in fragment) return false;
+  const tools = fragment['tools'];
+  if (!isPlainObject(tools)) return false;
+  const skills = tools['skills'];
+  return Array.isArray(skills) && skills.length === 0;
+}
+
+/**
+ * Settle the skills keys of an assembled config.
+ *
+ *  - "Default skills" is the ABSENT key. The managed base still carries a
+ *    stored `skills` value (a removal cannot be merged), and the PUT stores
+ *    the config as sent, so the key is deleted here. `null` would not do: the
+ *    server reads `skills: null` as `[]`, no skills. A `skills` typed into the
+ *    JSON field still wins, as the field does for every key.
+ *  - `tools.skills` is derived from `skills` on the server (`use_skill` is
+ *    bound when the skills offer a list or must be read before a tool), so it
+ *    is never saved; a `tools` left empty by that goes too.
+ *
+ * Never mutates its input.
+ */
+export function settleSkillsKeys(
+  config: Record<string, unknown>,
+  skillsPresent: boolean,
+  rawFlap: Record<string, unknown>,
+): Record<string, unknown> {
+  const out = {...config};
+  if (!skillsPresent && !(SKILLS_KEY in rawFlap)) delete out[SKILLS_KEY];
+  const tools = out['tools'];
+  if (isPlainObject(tools) && SKILLS_KEY in tools) {
+    const rest = {...tools};
+    delete rest[SKILLS_KEY];
+    if (Object.keys(rest).length) out['tools'] = rest;
+    else delete out['tools'];
+  }
+  return out;
 }
 
 // ---- Legacy per-phase LLM tiers -------------------------------------------

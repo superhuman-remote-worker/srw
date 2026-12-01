@@ -1,13 +1,19 @@
-import { Component, inject, computed, effect, signal, untracked } from '@angular/core';
+import { Component, DestroyRef, inject, computed, effect, signal, untracked } from '@angular/core';
 import { TranslocoPipe, TranslocoService } from '@jsverse/transloco';
 import { DataService } from '../../core/services/data.service';
 import { ChatTraceService } from '../../core/services/chat-trace.service';
+import { JobContextService } from '../../core/services/job-context.service';
+import { LiveTailService } from '../../core/services/live-tail.service';
+import { TraceViewService } from '../../core/services/trace-view.service';
 import { RequestService } from '../../workbench/services/request.service';
+import { LiveEndDirective } from '../../workbench/components/live-end/live-end.directive';
+import { NewRowsPillComponent } from '../../workbench/components/new-rows-pill/new-rows-pill.component';
 import { ChatEntry, ChatInput, ChatToolCall } from '../../core/models/chat.model';
 import { AppButtonComponent } from '../../ui/button';
 import { AppIconButtonComponent } from '../../ui/icon-button';
 import { AppBadgeComponent, type BadgeTone } from '../../ui/badge';
 import { AppSpinnerComponent } from '../../ui/spinner';
+import { AppIdComponent } from '../../ui/id';
 
 /** Transient-injection tool_call_id prefixes
  * (src/shared/runtime/core/injection_markers.py). Legacy chat rows stored the
@@ -57,6 +63,11 @@ interface Body {
  * truncated message, tool result, or context block hydrates the owning turn
  * via `/chat/entry/{id}` and swaps it into the list in place.
  *
+ * While the job runs and AUTO is on, the list follows it: the panel hands its
+ * trace to LiveTailService, `appLiveEnd` keeps a reader who is at the live end
+ * there, and a reader who scrolled away keeps their place and gets the
+ * "N new" pill.
+ *
  * The transient injection frame (todos, memory, knowledge, instruction files —
  * re-injected on every request for prompt-cache reasons) is collapsed into a
  * single context strip per turn instead of rendering as conversation, for both
@@ -71,12 +82,25 @@ interface Body {
     AppIconButtonComponent,
     AppBadgeComponent,
     AppSpinnerComponent,
+    AppIdComponent,
+    LiveEndDirective,
+    NewRowsPillComponent,
   ],
   template: `
     <div class="chat-container">
       <!-- Header -->
       <div class="chat-header">
         <span class="header-title">{{ 'chatHistory.title' | transloco }}</span>
+        <!-- One order for the workbench's lists: this button and Agent
+             Activity's set the same one (TraceViewService). -->
+        <button
+          type="button"
+          class="sort-btn"
+          (click)="view.toggleOrder()"
+          [title]="(view.order() === 'asc' ? 'chatHistory.sortOldestHint' : 'chatHistory.sortNewestHint') | transloco"
+        >
+          {{ (view.order() === 'asc' ? 'chatHistory.sortOldest' : 'chatHistory.sortNewest') | transloco }}
+        </button>
         @if (data.currentJobId()) {
           <span class="entry-count">{{ entryCount() }}</span>
           <app-icon-button
@@ -84,6 +108,7 @@ interface Body {
             size="sm"
             [ariaLabel]="'chatHistory.refresh' | transloco"
             [tooltip]="'chatHistory.refresh' | transloco"
+            [loading]="chat.refreshing()"
             (clicked)="chat.refresh()"
           >
             ↻
@@ -128,15 +153,17 @@ interface Body {
 
       <!-- Chat Messages -->
       @if (turns().length > 0) {
-        <div class="chat-list" (scroll)="onScroll($event)">
+        <div class="chat-list" [appLiveEnd]="chat" #live="liveEnd" (scroll)="onScroll($event)">
           @for (t of turns(); track t.entry._id; let idx = $index) {
             <div class="chat-turn">
               <!-- Turn Header -->
               <div class="turn-header">
-                <span class="turn-number">#{{ idx + 1 }}</span>
-                <app-badge [tone]="phaseTone(t.entry.phase)" size="xs" [uppercase]="true">
-                  {{ t.entry.phase || ('chatHistory.phaseUnknown' | transloco) }}
-                </app-badge>
+                <span class="turn-number">#{{ t.entry.turn_number ?? idx + 1 }}</span>
+                @if (showPhase() && t.entry.phase) {
+                  <app-badge [tone]="phaseTone(t.entry.phase)" size="xs" [uppercase]="true">
+                    {{ t.entry.phase }}
+                  </app-badge>
+                }
                 <span class="iteration">{{ 'chatHistory.iter' | transloco: {n: t.entry.iteration} }}</span>
                 @if (t.entry.latency_ms) {
                   <span class="latency">{{ formatLatency(t.entry.latency_ms) }}</span>
@@ -224,13 +251,12 @@ interface Body {
                   <div class="message-header">
                     <span class="message-type assistant">&#x1F916; {{ 'chatHistory.assistant' | transloco }}</span>
                     @if (t.entry.request_id) {
-                      <span
-                        class="request-link"
-                        (click)="onRequestIdClick(t.entry.request_id)"
-                        [title]="'chatHistory.viewRequest' | transloco"
-                      >
-                        {{ t.entry.request_id.slice(0, 8) }}...
-                      </span>
+                      <app-id
+                        [value]="t.entry.request_id"
+                        [link]="true"
+                        [hint]="'chatHistory.viewRequest' | transloco"
+                        (opened)="onRequestIdClick($event)"
+                      />
                     }
                   </div>
                   @if (t.entry.response.content_preview || t.entry.response.content) {
@@ -263,6 +289,11 @@ interface Body {
                           <div class="tool-call-result" [class.expanded]="isExpanded('res:' + tc.id)">
                             @if (toolResultIndex().get(tc.id); as res) {
                               {{ bodyText(res.input, 'res:' + tc.id) }}
+                            } @else if (toolResultState(t.entry._id) === 'pending') {
+                              <span class="no-result">
+                                <app-spinner size="sm" tone="accent" />
+                                {{ 'chatHistory.resultPending' | transloco }}
+                              </span>
                             } @else if (toolResultState(t.entry._id) === 'unloaded') {
                               @if (chat.loadingMore()) {
                                 <span class="no-result">
@@ -272,7 +303,7 @@ interface Body {
                               } @else {
                                 <span class="no-result">
                                   {{ 'chatHistory.resultInLaterTurn' | transloco }}
-                                  <button class="expand-btn" (click)="chat.loadMore()">
+                                  <button class="expand-btn" (click)="loadNewerTurns()">
                                     {{ 'chatHistory.resultLoadNext' | transloco }}
                                   </button>
                                 </span>
@@ -297,6 +328,15 @@ interface Body {
             </div>
           }
         </div>
+
+        <!-- Turns that arrived while the reader was away from the live end -->
+        @if (chat.newCount() > 0) {
+          <app-new-rows-pill
+            [edge]="chat.liveEdge()"
+            [label]="'chatHistory.newTurns' | transloco: {n: chat.newCount()}"
+            (clicked)="live.jump()"
+          />
+        }
       }
 
       <!-- Position indicator + load more -->
@@ -348,11 +388,36 @@ interface Body {
         color: var(--text-primary, var(--text-primary));
       }
 
-      .entry-count {
+      /* The same button as Agent Activity's. */
+      .sort-btn {
         margin-left: auto;
+        padding: 5px 10px;
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-control);
+        background: transparent;
+        color: var(--text-secondary);
+        font-size: 11px;
+        font-family: inherit;
+        cursor: pointer;
+        transition: all 0.15s ease;
+        white-space: nowrap;
+      }
+
+      .sort-btn:hover {
+        background: var(--surface-0);
+        color: var(--text-primary);
+      }
+
+      .entry-count {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
+      }
+
+      /* The pill sits just under the header or just above the position bar. */
+      app-new-rows-pill {
+        --new-rows-pill-top: 52px;
+        --new-rows-pill-bottom: 56px;
       }
 
       /* Loading Overlay */
@@ -362,7 +427,7 @@ interface Body {
         left: 0;
         right: 0;
         bottom: 0;
-        background: rgba(17, 17, 27, 0.8);
+        background: color-mix(in srgb, var(--panel-bg) 80%, transparent);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -377,8 +442,16 @@ interface Body {
         justify-content: center;
         gap: 12px;
         padding: 40px;
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
         flex: 1;
+      }
+
+      /* The message is often a request URL, which has no place to break:
+         it wraps anywhere instead of running out of a narrow panel. */
+      .error-state span {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+        text-align: center;
       }
 
       /* Empty State */
@@ -401,7 +474,6 @@ interface Body {
       .empty-hint {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        opacity: 0.6;
         margin-top: 8px;
       }
 
@@ -460,14 +532,17 @@ interface Body {
         overflow: hidden;
       }
 
+      /* Every bubble is the raised theme surface; its role is the colour of
+         the left rule and of the label. A semantic tint as the fill turns
+         grey on the light theme (lapis over cream). */
       .input-message {
-        background: var(--info-tint);
+        background: var(--surface-0);
         border-left: 3px solid var(--info);
         margin-right: 40px;
       }
 
       .response-message {
-        background: var(--success-tint);
+        background: var(--surface-0);
         border-left: 3px solid var(--success);
         margin-left: 40px;
       }
@@ -476,25 +551,31 @@ interface Body {
         display: flex;
         align-items: center;
         justify-content: space-between;
+        gap: 8px;
         padding: 6px 10px;
-        background: rgba(0, 0, 0, 0.15);
+        border-bottom: 1px solid var(--border-hairline);
         font-size: 11px;
       }
 
+      /* The label keeps its width; a long request ID beside it gives way. */
       .message-type {
         font-weight: 600;
+        flex-shrink: 0;
+        white-space: nowrap;
       }
 
+      /* Role colours as text are mixed toward the text colour: on their own
+         tint the plain semantic colour falls below 4.5:1. */
       .message-type.human {
-        color: var(--info);
+        color: color-mix(in srgb, var(--info) 60%, var(--text-primary));
       }
 
       .message-type.tool {
-        color: var(--accent-color);
+        color: color-mix(in srgb, var(--accent-color) 60%, var(--text-primary));
       }
 
       .message-type.assistant {
-        color: var(--success);
+        color: color-mix(in srgb, var(--success) 60%, var(--text-primary));
       }
 
       .message-content {
@@ -518,8 +599,8 @@ interface Body {
         width: 100%;
         padding: 4px 10px;
         border: none;
-        background: rgba(0, 0, 0, 0.12);
-        color: var(--text-muted, var(--text-muted));
+        background: var(--hover);
+        color: var(--text-secondary);
         font-size: 10px;
         font-family: 'JetBrains Mono', monospace;
         text-align: left;
@@ -527,7 +608,7 @@ interface Body {
       }
 
       .expand-btn:hover {
-        background: rgba(0, 0, 0, 0.25);
+        background: var(--active);
         color: var(--text-primary, var(--text-primary));
       }
 
@@ -538,7 +619,6 @@ interface Body {
         border-left: 3px solid var(--text-muted, var(--text-muted));
         border-radius: var(--radius-surface);
         overflow: hidden;
-        opacity: 0.85;
       }
 
       .context-header {
@@ -548,14 +628,13 @@ interface Body {
         padding: 5px 10px;
         font-size: 10px;
         font-weight: 600;
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
         cursor: pointer;
         user-select: none;
-        background: rgba(0, 0, 0, 0.1);
       }
 
       .context-header:hover {
-        background: rgba(0, 0, 0, 0.2);
+        background: var(--hover);
       }
 
       .context-icon {
@@ -590,7 +669,7 @@ interface Body {
       }
 
       .context-item + .context-item {
-        border-top: 1px solid rgba(255, 255, 255, 0.05);
+        border-top: 1px solid var(--border-hairline);
       }
 
       .context-item-header {
@@ -599,7 +678,7 @@ interface Body {
         gap: 8px;
         padding: 6px 10px 0;
         font-size: 10px;
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
       }
 
       .context-item-kind {
@@ -609,7 +688,6 @@ interface Body {
 
       .context-item-meta {
         font-family: 'JetBrains Mono', monospace;
-        opacity: 0.7;
       }
 
       .context-item-content {
@@ -618,7 +696,7 @@ interface Body {
         font-size: 11px;
         line-height: 1.5;
         font-family: inherit;
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
         white-space: pre-wrap;
         word-break: break-word;
         max-height: 200px;
@@ -632,17 +710,16 @@ interface Body {
 
       /* Tool Calls Section */
       .tool-calls-section {
-        border-top: 1px solid rgba(255, 255, 255, 0.05);
+        border-top: 1px solid var(--border-hairline);
       }
 
       .tool-call-item {
-        background: color-mix(in srgb, var(--accent-color) 20%, transparent);
         border-left: 3px solid var(--accent-color);
         margin: 0;
       }
 
       .tool-call-item + .tool-call-item {
-        border-top: 1px solid rgba(255, 255, 255, 0.05);
+        border-top: 1px solid var(--border-hairline);
       }
 
       .tool-call-header {
@@ -651,14 +728,13 @@ interface Body {
         gap: 8px;
         padding: 8px 10px;
         font-size: 11px;
-        color: var(--accent-color);
+        color: var(--text-primary);
         cursor: pointer;
         user-select: none;
-        background: rgba(0, 0, 0, 0.1);
       }
 
       .tool-call-header:hover {
-        background: rgba(0, 0, 0, 0.2);
+        background: var(--hover);
       }
 
       .tool-icon {
@@ -673,7 +749,7 @@ interface Body {
       }
 
       .tool-args-preview {
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
         font-family: 'JetBrains Mono', monospace;
         font-size: 10px;
         overflow: hidden;
@@ -684,8 +760,8 @@ interface Body {
       }
 
       .tool-call-args {
-        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-        background: rgba(0, 0, 0, 0.12);
+        border-top: 1px solid var(--border-hairline);
+        background: var(--surface-sunken);
       }
 
       .tool-args-content {
@@ -694,7 +770,7 @@ interface Body {
         font-size: 11px;
         line-height: 1.5;
         font-family: 'JetBrains Mono', monospace;
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
         white-space: pre-wrap;
         word-break: break-word;
         max-height: 200px;
@@ -715,7 +791,8 @@ interface Body {
         word-break: break-word;
         max-height: 300px;
         overflow-y: auto;
-        background: rgba(0, 0, 0, 0.05);
+        border-top: 1px solid var(--border-hairline);
+        background: var(--surface-sunken);
       }
 
       .tool-call-result.expanded {
@@ -723,7 +800,7 @@ interface Body {
       }
 
       .no-result {
-        color: var(--text-muted, var(--text-muted));
+        color: var(--text-secondary);
         font-style: italic;
         display: inline-flex;
         align-items: center;
@@ -741,7 +818,7 @@ interface Body {
       /* Reasoning */
       .reasoning-section {
         margin: 8px 40px 8px 0;
-        background: var(--warning-tint);
+        background: var(--surface-0);
         border-left: 3px solid var(--warning);
         border-radius: var(--radius-surface);
         overflow: hidden;
@@ -754,14 +831,13 @@ interface Body {
         padding: 8px 10px;
         font-size: 11px;
         font-weight: 600;
-        color: var(--warning);
+        color: color-mix(in srgb, var(--warning) 60%, var(--text-primary));
         cursor: pointer;
         user-select: none;
-        background: rgba(0, 0, 0, 0.1);
       }
 
       .reasoning-header:hover {
-        background: rgba(0, 0, 0, 0.2);
+        background: var(--hover);
       }
 
       .reasoning-icon {
@@ -781,21 +857,6 @@ interface Body {
 
       .reasoning-content.expanded {
         max-height: none;
-      }
-
-      /* Request Link */
-      .request-link {
-        color: var(--info);
-        font-family: 'JetBrains Mono', monospace;
-        cursor: pointer;
-        text-decoration: underline;
-        text-decoration-style: dotted;
-        text-underline-offset: 2px;
-      }
-
-      .request-link:hover {
-        color: var(--accent-hover);
-        text-decoration-style: solid;
       }
 
       /* Position Bar */
@@ -818,8 +879,19 @@ interface Body {
 export class ChatHistoryComponent {
   readonly data = inject(DataService);
   readonly chat = inject(ChatTraceService);
+  /** The reader's sort order, shared with Agent Activity and remembered per job. */
+  readonly view = inject(TraceViewService);
   private readonly requestService = inject(RequestService);
   private readonly transloco = inject(TranslocoService);
+  private readonly liveTail = inject(LiveTailService);
+  private readonly jobContext = inject(JobContextService);
+
+  /**
+   * False for a job without phases: its turns carry no phase badge, whatever
+   * label an older agent stored on them. A turn without a stored phase has
+   * no badge either.
+   */
+  readonly showPhase = computed(() => this.jobContext.plansInPhases(this.data.currentJobId()));
 
   /** Expanded body keys (entry-scoped, see key helpers in the template). */
   private readonly expanded = signal<Set<string>>(new Set());
@@ -838,27 +910,40 @@ export class ChatHistoryComponent {
   readonly toolResultIndex = computed(() => buildToolResultIndex(this.chat.rows()));
 
   /**
-   * Entry id of the last loaded turn — the only turn whose unresolved tool
-   * calls may still be waiting on data. See {@link toolResultState}.
+   * Entry id of the newest loaded turn — the only turn whose unresolved tool
+   * calls may still be waiting on data. See {@link toolResultState}. It is
+   * the last row oldest-first and the first row newest-first.
    */
-  private readonly lastLoadedEntryId = computed(() => {
+  private readonly newestLoadedEntryId = computed(() => {
     const rows = this.chat.rows();
-    return rows.length > 0 ? rows[rows.length - 1]._id : null;
+    if (rows.length === 0) return null;
+    return this.chat.order() === 'asc' ? rows[rows.length - 1]._id : rows[0]._id;
   });
 
-  // Entry count display
+  /** Turns newer than the newest loaded one exist and were not fetched. */
+  private readonly newerTurnsUnloaded = computed(() =>
+    this.chat.order() === 'asc' ? this.chat.hasMore() : this.chat.newCount() > 0,
+  );
+
+  // The job's turn count; it rises while the job runs.
   readonly entryCount = computed(() => {
-    return this.transloco.translate('chatHistory.turnsCount', {n: this.turns().length});
+    return this.transloco.translate('chatHistory.turnsCount', {n: this.chat.total()});
   });
 
   constructor() {
     // Drive the chat panel off the loaded job — the same signal the workbench
     // dashboard sets on selection (DataService.currentJobId). See
     // knowledge-base/knowledge/features/debug_audit_view_refactor.md (Phase 2c / P3).
+    // The order is the reader's view of that job; the view is derived from
+    // the job, so the two change in one turn and the list is read once.
     effect(() => {
       const jobId = this.data.currentJobId();
-      untracked(() => this.chat.setJob(jobId));
+      const order = this.view.order();
+      untracked(() => void this.chat.show({ jobId, order }));
     });
+    // While this panel is on screen its trace follows a running job (AUTO)
+    // and answers the picker's refresh.
+    inject(DestroyRef).onDestroy(this.liveTail.attach(this.chat));
   }
 
   /**
@@ -869,8 +954,10 @@ export class ChatHistoryComponent {
    * unresolved call means one of two very different things, and only one of
    * them is a loading state:
    *
-   * - `unloaded` — this is the last loaded turn and the job has more, so the
+   * - `unloaded` — this is the newest loaded turn and the job has more, so the
    *   result lives in a turn we simply haven't fetched. Resolvable.
+   * - `pending` — this is the job's newest turn and the job still runs: the
+   *   tool is at work, and its result comes with the next turn.
    * - `missing` — the following turn IS loaded (or there is no following turn),
    *   so the result was never recorded. Nothing to wait for. Jobs that ran
    *   before the archiver delta fix lost every tool result this way; see
@@ -881,7 +968,18 @@ export class ChatHistoryComponent {
    * "arrives in a later turn".
    */
   toolResultState(entryId: string): ToolResultState {
-    return resolveToolResultState(entryId, this.lastLoadedEntryId(), this.chat.hasMore());
+    return resolveToolResultState(
+      entryId,
+      this.newestLoadedEntryId(),
+      this.newerTurnsUnloaded(),
+      this.liveTail.jobIsRunning(),
+    );
+  }
+
+  /** Fetch the turn after the newest loaded one (it holds a tool result). */
+  loadNewerTurns(): void {
+    if (this.chat.order() === 'asc') void this.chat.loadMore();
+    else this.chat.showNew();
   }
 
   /** Near the bottom → fetch the next page (infinite scroll). */
@@ -1100,22 +1198,26 @@ export function splitTurn(entry: ChatEntry): TurnVM {
  * peeking at entry idx+1) survives empty-delta turns and page boundaries.
  */
 /** Why a tool call has no result — see {@link resolveToolResultState}. */
-export type ToolResultState = 'unloaded' | 'missing';
+export type ToolResultState = 'unloaded' | 'pending' | 'missing';
 
 /**
  * Classify an unresolved tool call: waiting on data, or never recorded.
  *
- * Only the last loaded turn can still be waiting, because results are stored
+ * Only the newest loaded turn can still be waiting, because results are stored
  * as the *following* turn's inputs. If the following turn is already loaded
- * (i.e. this isn't the last row) or the job has no further turns, the result
- * was never written and no amount of paging will produce it.
+ * (i.e. this isn't the newest row) or the job has no further turns, the result
+ * was never written and no amount of paging will produce it. While the job
+ * still runs, its newest turn's result has simply not been written yet.
  */
 export function resolveToolResultState(
   entryId: string,
-  lastLoadedEntryId: string | null,
+  newestLoadedEntryId: string | null,
   hasMore: boolean,
+  jobIsRunning = false,
 ): ToolResultState {
-  return entryId === lastLoadedEntryId && hasMore ? 'unloaded' : 'missing';
+  if (entryId !== newestLoadedEntryId) return 'missing';
+  if (hasMore) return 'unloaded';
+  return jobIsRunning ? 'pending' : 'missing';
 }
 
 export function buildToolResultIndex(

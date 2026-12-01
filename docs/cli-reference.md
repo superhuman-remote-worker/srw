@@ -644,6 +644,154 @@ Examples:
   srw logs 0b5c2f6e -f --filter tools
 ```
 
+## srw memory
+
+Read and change your personal memory note.
+
+```text
+Your sessions keep a short note about you: who you are, how you want things
+done, what is at stake now, and where things are. It lives in your personal
+vault as memory/MEMORY.md, and these commands change it line by line, the same
+way your sessions do. A line is named by a few words that occur in it.
+
+The token needs memory:read to read and memory:write to change.
+```
+
+## srw memory add
+
+Add a line; the date is added for you.
+
+```text
+srw memory add TEXT [flags]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--section string` | The heading: about, how, stakes or where (default how) |
+
+## srw memory clear
+
+Delete your whole note.
+
+```text
+srw memory clear [flags]
+```
+
+```text
+Delete your whole note. Your sessions start without it; earlier versions stay
+in the history of your vault.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--yes` | Confirm the deletion |
+
+## srw memory edit
+
+Replace the line that contains WORDS with TEXT.
+
+```text
+srw memory edit WORDS TEXT
+```
+
+## srw memory history
+
+List the changes of your note, or show it at one commit.
+
+```text
+srw memory history [COMMIT] [flags]
+```
+
+| Flag | Meaning |
+|---|---|
+| `--page int` | Page of 20 changes, newest first (default 1) |
+
+## srw memory list
+
+Show your note.
+
+```text
+srw memory list
+```
+
+## srw memory pause
+
+Stop your sessions from seeing or changing the note.
+
+```text
+srw memory pause
+```
+
+## srw memory project
+
+Turn personal memory on or off for the sessions of a project.
+
+```text
+srw memory project PROJECT on|off
+```
+
+```text
+Turn personal memory on or off for the sessions of a project you own. Off: new
+sessions there neither see nor change anyone's personal notes, and running ones
+have their saves refused. The notes themselves are kept.
+
+Naming the project by its id needs only memory:write; naming it by name also
+needs jobs:read, to look the name up.
+```
+
+## srw memory restore
+
+Make a version your note, or write the saved copy back.
+
+```text
+srw memory restore [COMMIT]
+```
+
+```text
+With COMMIT, that version of the note becomes your note. Without it, the copy
+SRW keeps is written back to your vault, for a memory file that went missing.
+```
+
+## srw memory review
+
+Save what was said in a session to your note.
+
+```text
+srw memory review SESSION [flags]
+```
+
+```text
+A model reads what was said in one of your sessions since its last review and
+keeps your note up to date, as "Save to memory" in the Cockpit does. The
+command waits for the review unless --no-wait is given. SESSION is the
+session's id.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--no-wait` | Queue the review and return |
+
+## srw memory rm
+
+Remove the line that contains WORDS.
+
+```text
+srw memory rm WORDS
+```
+
+```text
+Remove the line that contains WORDS. It is gone from future sessions; earlier
+versions stay in the history of your vault.
+```
+
+## srw memory unpause
+
+Let your sessions use the note again.
+
+```text
+srw memory unpause
+```
+
 ## srw pause
 
 Pause a running job.

@@ -1,16 +1,10 @@
 """Model registry — single source of truth for model routing metadata.
 
 Resolves a model ID to a ModelMeta (provider, family, base_url, api_key_ref,
-etc.) via three DB-backed sources:
-
-1. The per-user ``user_llm_endpoint_models`` table, queried through a
-   callable installed by ``register_custom_lookup`` at orchestrator startup
-   (``origin='custom'``).
-2. System-scoped rows in the same table (``user_id IS NULL``), queried
-   through a callable installed by ``register_system_lookup``
-   (``origin='system'``).
-3. The admin-curated ``models`` catalog table, queried through a callable
-   installed by ``register_catalog_lookup`` (``origin='catalog'``).
+etc.) from one DB-backed source: the admin-curated ``models`` catalog table,
+queried through a callable installed by ``register_catalog_lookup`` at
+orchestrator startup (``origin='catalog'``). Every model that can run is a
+catalog row; users' own endpoints and endpoint models were retired.
 
 Unknown IDs raise ``UnknownModelError``. Dispatch code consumes the
 ModelMeta to decide which LLM factory to invoke and whether to inject a
@@ -252,53 +246,20 @@ def _cap_context_window(
     return min(effective, cap) if effective else cap
 
 
-# Dependency injection: the orchestrator registers DB-backed lookups at
-# startup so src/core/ stays import-free of orchestrator/database/. In
-# contexts without a DB (agent process, tests), the hooks stay None and
-# resolve_model() skips straight to the built-in catalog.
-CustomLookup = Callable[..., Awaitable[Optional[dict[str, Any]]]]
-SystemLookup = Callable[..., Awaitable[Optional[dict[str, Any]]]]
+# Dependency injection: the orchestrator registers the DB-backed lookup at
+# startup so shared code stays import-free of orchestrator/database/. In
+# contexts without a DB (agent process, tests), the hook stays None and
+# resolve_model() raises UnknownModelError for every id.
 CatalogLookup = Callable[..., Awaitable[Optional[dict[str, Any]]]]
-_custom_lookup: Optional[CustomLookup] = None
-_system_lookup: Optional[SystemLookup] = None
 _catalog_lookup: Optional[CatalogLookup] = None
 
 
-def register_custom_lookup(fn: Optional[CustomLookup]) -> None:
-    """Install (or clear) the per-user custom-endpoint lookup callable.
-
-    The callable takes (user_id, model_id, capability) and returns either
-    None or a row dict with keys: endpoint_id, base_url, api_key, model_id,
-    display_name, family, context_window, reasoning_level, capability.
-    Typically wired to ``postgres_db.resolve_user_llm_model`` at orchestrator
-    startup, whose ``capability`` parameter defaults to ``'chat'``.
-    """
-    global _custom_lookup
-    _custom_lookup = fn
-
-
-def register_system_lookup(fn: Optional[SystemLookup]) -> None:
-    """Install (or clear) the system-scope endpoint lookup callable.
-
-    The callable takes (model_id, capability) and returns either None or a
-    row dict with the same shape as the custom lookup (minus user_id).
-    Wired to ``postgres_db.resolve_system_llm_model`` at orchestrator
-    startup, whose ``capability`` parameter defaults to ``'chat'``.
-    """
-    global _system_lookup
-    _system_lookup = fn
-
-
 def lookups_registered() -> bool:
-    """Whether any registry source is installed — i.e. whether
+    """Whether the catalog source is installed — i.e. whether
     :func:`resolve_model` can answer at all. ``False`` before orchestrator
-    startup registers them (and in unit tests that never do): a caller judging
+    startup registers it (and in unit tests that never do): a caller judging
     a stored preference must not read "no source" as "unavailable"."""
-    return (
-        _custom_lookup is not None
-        or _system_lookup is not None
-        or _catalog_lookup is not None
-    )
+    return _catalog_lookup is not None
 
 
 def register_catalog_lookup(fn: Optional[CatalogLookup]) -> None:
@@ -544,57 +505,6 @@ def _params_max_output_tokens(row: dict[str, Any]) -> Optional[int]:
     return ival if ival > 0 else None
 
 
-def _endpoint_row_to_meta(row: dict[str, Any], *, origin: str) -> ModelMeta:
-    """Build a ModelMeta from a user/system endpoint lookup row.
-
-    Endpoint-backed models route through the openai factory (the wire
-    protocol is OpenAI-compatible) — except rows carrying an explicit
-    ``openai-responses`` client protocol and rows on the shared subscription
-    proxy with no explicit protocol, which need the codex factory's
-    Responses-API + reasoning-summary path (see ``_endpoint_factory_provider``).
-    api_key_ref is None because the key travels inline on the endpoint row —
-    the dispatcher fetches it via get_user_llm_endpoint(endpoint_id), not
-    through resolve_api_keys_for_job.
-    """
-    routing = routing_from_params(row.get("params_json"))
-    transport_kind = row.get("transport_kind") or row.get("endpoint_transport_kind")
-    provider = _endpoint_factory_provider(
-        row.get("base_url"),
-        row.get("label"),
-        transport_kind=transport_kind,
-        routing=routing,
-    )
-    return ModelMeta(
-        model_id=row["model_id"],
-        provider=provider,
-        family=row.get("family") or "default",
-        display_name=row.get("display_name") or row["model_id"],
-        base_url=row["base_url"],
-        api_key_ref=None,
-        context_window=_cap_context_window(
-            provider,
-            row.get("context_window"),
-            row["model_id"],
-            routing.subscription_sources,
-        ),
-        max_output_tokens=_params_max_output_tokens(row),
-        reasoning_level=row.get("reasoning_level"),
-        origin=origin,
-        endpoint_id=str(row["endpoint_id"]),
-        capability=row.get("capability") or "chat",
-        transport_kind=transport_kind,
-        client_protocol=routing.client_protocol
-        or protocol_for_factory_provider(provider),
-        subscription_sources=routing.subscription_sources,
-    )
-
-
-# Kept for backwards-compat with any external imports. Prefer
-# ``_endpoint_row_to_meta`` in new code.
-def _custom_row_to_meta(row: dict[str, Any]) -> ModelMeta:
-    return _endpoint_row_to_meta(row, origin="custom")
-
-
 def _catalog_row_to_meta(row: dict[str, Any]) -> ModelMeta:
     """Build a ModelMeta from a ``models`` catalog row joined to its transport.
 
@@ -684,29 +594,19 @@ def effective_client_protocol(meta: ModelMeta) -> str:
 
 async def resolve_model(
     model_id: str,
-    user_id: Optional[str] = None,
     capability: str = "chat",
 ) -> ModelMeta:
     """Resolve a model ID to its routing metadata.
 
-    Resolution order:
-        1. Per-user custom endpoints (when user_id is set and the custom
-           lookup hook has been registered).
-        2. System-scoped endpoints (when the system lookup hook has been
-           registered). Shared across all users; seeded by helm or
-           managed via Admin → Providers.
-        3. DB-backed catalog (``models`` table) — admin-curated offerings
-           anchored to a transport (system_api_keys or system endpoint).
-           When matched, the row's transport is joined inline so the
-           returned ModelMeta carries either ``base_url`` (endpoint) or
-           ``api_key_ref`` (system provider).
-        4. Miss → UnknownModelError.
+    The DB-backed catalog (``models`` table) holds admin-curated offerings
+    anchored to a transport (a system API key or a system endpoint). The
+    row's transport is joined inline, so the returned ModelMeta carries
+    either ``base_url`` (endpoint) or ``api_key_ref`` (system provider). A
+    miss raises UnknownModelError.
 
     Args:
         model_id: Model identifier (e.g., "claude-opus-4-6",
             "RedHatAI/gemma-4-31B-it-FP8-Dynamic").
-        user_id: Optional user UUID. Used for custom-endpoint lookup when
-            a hook is registered; ignored otherwise.
         capability: Which capability slot to resolve ('chat', 'vision',
             'embedding', 'auxiliary', 'whisper'). Defaults to 'chat' so
             existing callers resolving chat-completion models keep working
@@ -718,16 +618,6 @@ async def resolve_model(
     Raises:
         UnknownModelError: Model ID not found in any source.
     """
-    if user_id and _custom_lookup is not None:
-        row = await _custom_lookup(user_id, model_id, capability)
-        if row is not None:
-            return _endpoint_row_to_meta(row, origin="custom")
-
-    if _system_lookup is not None:
-        row = await _system_lookup(model_id, capability)
-        if row is not None:
-            return _endpoint_row_to_meta(row, origin="system")
-
     if _catalog_lookup is not None:
         row = await _catalog_lookup(model_id, capability=capability)
         if row is not None:

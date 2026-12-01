@@ -1125,3 +1125,56 @@ def test_the_merged_live_entry_is_checked_whole(entry, message):
             expert_row=_receptionist_row(config),
             expert_type="worker",
         )
+
+
+# ---------------------------------------------------------------------------
+# A child runs under its parent's research, shell and browser settings
+# ---------------------------------------------------------------------------
+
+_IGNORED_SETTINGS = "a child runs under its parent's"
+
+
+def test_an_entry_that_sets_its_own_shell_settings_is_warned():
+    """The child's tool config takes these blocks from the parent
+    (child.py::child_tool_config), so an entry's own value would be silently
+    ignored; the roster says so instead."""
+    out = _resolve(
+        {
+            "roster": {
+                "tight": {
+                    "$ref": "subagents/explorer",
+                    "shell": {"blocked_commands": ["rm"]},
+                    "browser": {"security": {"blocked_domains": ["example.com"]}},
+                }
+            }
+        }
+    )
+    warned = [w for w in out[ROSTER_WARNINGS_KEY] if _IGNORED_SETTINGS in w]
+    assert warned == [
+        "subagents.roster.tight: its own shell, browser settings do not apply "
+        "while it runs as a subagent; a child runs under its parent's"
+    ]
+
+
+def test_an_entrys_model_family_shell_mode_is_not_its_own_setting():
+    """``shell.mode`` comes from the entry's model family (the matrix)."""
+    out = _resolve({"roster": {"plain": {"$ref": "subagents/implementer"}}})
+    assert not [w for w in out.get(ROSTER_WARNINGS_KEY, []) if _IGNORED_SETTINGS in w]
+
+
+@pytest.mark.parametrize("role", ["worker", "session"])
+@pytest.mark.parametrize(
+    "expert", sorted(p.parent.name for p in (_CONFIG / "experts").glob("*/config.yaml"))
+)
+def test_bundled_rosters_set_no_research_shell_or_browser_of_their_own(expert, role):
+    from shared.runtime.core.loader import load_and_merge_config
+
+    path = _CONFIG / "experts" / expert / "config.yaml"
+    data = load_and_merge_config(str(path), role=role)
+    if not (data.get("subagents") or {}).get("roster"):
+        pytest.skip(f"{expert} has no roster")
+    data["llm"] = {**(data.get("llm") or {}), **_PARENT_LLM}
+    out = resolve_subagent_roster(
+        data, db_refs={}, deployment_dir=str(path.parent), on_missing="drop"
+    )
+    assert not [w for w in out.get(ROSTER_WARNINGS_KEY, []) if _IGNORED_SETTINGS in w]

@@ -497,7 +497,7 @@ async def test_v1_general_worker_gains_shell_and_description_once(db):
     shipped = load_seed_bundle(
         ROOT / "config", directory="general-worker", expert_type="worker"
     )
-    assert after["seed_version"] == 3
+    assert after["seed_version"] == 4
     assert _config(after)["tools"] == {
         "shell": ["run_command", "cancel_command", "shell_read"]
     }
@@ -524,10 +524,101 @@ async def test_v1_general_worker_keeps_operator_description_and_tools(db):
     await seed_managed_default_experts(db, ROOT / "config")
 
     after = await db.get_expert_by_managed_key(WORKER_KEY)
-    assert after["seed_version"] == 3
+    assert after["seed_version"] == 4
     assert after["prompts"]["persona"] == "Our house persona."
     assert _config(after) == _config(before)
     assert after["description"] == "Our house worker."
+
+
+# Seed 4 (2026-11-29, canvas_native_visuals WP6): either unedited seed-3
+# persona becomes the look-once one; an edit, even a concurrent one, stays.
+WORKER_SPEC = next(spec for spec in MANAGED_SEEDS if spec["managed_key"] == WORKER_KEY)
+
+
+def _worker_bundle():
+    return load_seed_bundle(
+        ROOT / "config", directory="general-worker", expert_type="worker"
+    )
+
+
+async def _v3_worker(db, persona):
+    bundle = _worker_bundle()
+    bundle["prompts"]["persona"] = persona
+    row, created = await db.upsert_managed_expert(
+        managed_key=WORKER_KEY, seed_version=3, **bundle
+    )
+    assert created
+    return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("which", [0, 1])
+async def test_seed_3_general_worker_gets_the_look_once_persona_once(db, which):
+    from orchestrator.services.default_experts import _GENERAL_WORKER_V3_PERSONAS
+
+    before = await _v3_worker(db, _GENERAL_WORKER_V3_PERSONAS[which] + "\n")
+
+    await seed_managed_default_experts(db, ROOT / "config")
+
+    after = await db.get_expert_by_managed_key(WORKER_KEY)
+    assert after["seed_version"] == 4
+    assert after["prompts"]["persona"] == _worker_bundle()["prompts"]["persona"]
+    assert _config(after) == _config(before)
+    assert after["description"] == before["description"]
+    assert after["version"] == before["version"] + 1
+
+    await seed_managed_default_experts(db, ROOT / "config")
+    assert await db.get_expert_by_managed_key(WORKER_KEY) == after
+
+
+@pytest.mark.asyncio
+async def test_a_concurrent_persona_edit_wins_over_the_seed_4_repair(db):
+    from orchestrator.services.default_experts import _GENERAL_WORKER_V3_PERSONAS
+    from orchestrator.services.manifest_experts import persist_expert_resource
+
+    stale_row = await _v3_worker(db, _GENERAL_WORKER_V3_PERSONAS[1])
+    task = None
+    async with db.acquire() as editor:
+        blocker = await editor.fetchval("SELECT pg_backend_pid()")
+        async with editor.transaction():
+            async with db.using_connection(editor):
+                await db._lock_expert_catalog()
+                raw = await editor.fetchrow(
+                    "UPDATE experts SET version=version+1 WHERE managed_key=$1 RETURNING *",
+                    WORKER_KEY,
+                )
+                operator_row = await persist_expert_resource(
+                    db,
+                    {
+                        **dict(raw),
+                        "config": _config(stale_row),
+                        "prompts": {"persona": "Concurrent operator persona"},
+                    },
+                )
+            task = asyncio.create_task(
+                upgrade_managed_seed(
+                    db, spec=WORKER_SPEC, bundle=_worker_bundle(), row=stale_row
+                )
+            )
+            try:
+                async with asyncio.timeout(10):
+                    while not await db.fetchval(
+                        """SELECT EXISTS (
+                               SELECT 1 FROM pg_stat_activity
+                               WHERE $1 = ANY(pg_blocking_pids(pid))
+                           )""",
+                        blocker,
+                    ):
+                        await asyncio.sleep(0.01)
+            except BaseException:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise
+
+    await asyncio.wait_for(task, timeout=10)
+    after = await db.get_expert_by_managed_key(WORKER_KEY)
+    assert after["seed_version"] == 4
+    assert after["prompts"] == operator_row["prompts"]
 
 
 async def _v3_assistant(db, *, description=None, tools=None):

@@ -108,6 +108,7 @@
     "immutable": "^5.1.9",
     "postcss": "^8.5.18",
     "dompurify": "$dompurify",
-    "zod": "^4.6.6"
+    "zod": "^4.6.6",
+    "cross-spawn": "^7.1.2"
   }
 }

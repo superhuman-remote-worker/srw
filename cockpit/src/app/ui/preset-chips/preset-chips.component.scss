@@ -1,0 +1,11 @@
+@use '../../../styles/variables' as v;
+
+// A wrapping row. The caller owns the space around it (under a field, or
+// inline next to one).
+:host {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: v.$space-xs;
+  min-width: 0;
+}

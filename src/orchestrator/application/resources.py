@@ -148,6 +148,9 @@ class ApplicationResources:
     completion_runtime: CompletionRuntime = field(init=False)
     completion_control_boundary: CompletionControlBoundary = field(init=False)
     session_memory_runtime: SessionMemoryRuntime = field(init=False)
+    #: The personal memory review's drain and scan, built on first use by
+    #: ``orchestrator.application.personal_memory.memory_review_runtime``.
+    memory_review_runtime: Any = None
 
     # -- assigned during startup; every factory reads them per call, so a
     # value built later in startup (or never, without the audit tier) is seen
@@ -157,6 +160,10 @@ class ApplicationResources:
     #: Set at startup when the main cloud's installation authority could not
     #: be established; ``main_cloud_authority_retry`` calls it until it can.
     main_cloud_authority_retry: Callable[[], Awaitable[None]] | None = None
+    #: Why that authority is not established, while it is not (a reason of
+    #: ``instance_registry.AuthorityUnavailableReason``); the admin Main
+    #: cloud page shows it. ``None`` once established.
+    main_cloud_authority_unavailable: str | None = None
     persistent_thread_recycler: PersistentThreadRecycler | None = None
     usage_ledger: UsageLedger | None = None
     usage_rollup: UsageRollup | None = None

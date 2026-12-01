@@ -9,6 +9,8 @@ defaults and the system continues without workspace delivery.
 """
 
 import asyncio
+import base64
+import binascii
 import logging
 import os
 import re
@@ -16,7 +18,9 @@ import secrets
 import shlex
 import tempfile
 from pathlib import Path
-from typing import Optional
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
 from uuid import UUID
 
@@ -130,6 +134,75 @@ def repository_owner_name() -> str:
     return os.environ.get("GITEA_ADMIN_USER", "srw")
 
 
+_SCP_REMOTE_RE = re.compile(
+    r"^[A-Za-z0-9_][A-Za-z0-9._-]*@(?P<host>[^:/]+):(?P<path>.+)$"
+)
+
+
+def _forge_hosts() -> tuple[set[str], list[str]]:
+    """The installation forge's host names, and its public path prefixes."""
+    hosts: set[str] = set()
+    prefixes: list[str] = []
+    for name in ("GITEA_URL", "GITEA_INTERNAL_URL"):
+        value = os.environ.get(name, "").strip()
+        if not value:
+            continue
+        parsed = urlparse(value)
+        if parsed.hostname:
+            hosts.add(parsed.hostname.lower().rstrip("."))
+        prefix = parsed.path.strip("/")
+        if prefix:
+            prefixes.append(prefix.lower())
+    for name in ("GITEA_SSH_INTERNAL_HOST", "GITEA_SSH_EXTERNAL_HOST"):
+        value = os.environ.get(name, "").strip().lower().rstrip(".")
+        if value:
+            hosts.add(value)
+    return hosts, prefixes
+
+
+def names_managed_forge_repository(url: Optional[str]) -> bool:
+    """Whether a Git URL names a repository SRW manages on its own forge.
+
+    Every managed repository lives under the service account
+    (:func:`repository_owner_name`) on the installation's Gitea. A connector
+    on one would index it a second time, and on a personal vault it would
+    put its owner's personal memory into a search index (personal_memory
+    §4.8). Matches the forge's public and in-cluster hosts, the cluster's DNS
+    spellings of a short service host, a public path prefix, and the HTTP(S),
+    SSH and ``user@host:path`` forms. A user's own repository on the same
+    forge is not managed and stays allowed.
+    """
+    value = (url or "").strip()
+    if not value:
+        return False
+    hosts, prefixes = _forge_hosts()
+    if not hosts:
+        return False
+    scp = _SCP_REMOTE_RE.fullmatch(value)
+    if scp and "://" not in value:
+        host = scp.group("host").strip("[]").lower().rstrip(".")
+        path = scp.group("path")
+    else:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        path = parsed.path
+    if not host:
+        return False
+    if host not in hosts and not any(
+        "." not in known and host.startswith(known + ".") for known in hosts
+    ):
+        return False
+    segments = [unquote(part) for part in path.strip("/").split("/") if part]
+    lowered = "/".join(segments).lower()
+    for prefix in prefixes:
+        if lowered.startswith(prefix + "/"):
+            segments = segments[len(prefix.split("/")) :]
+            break
+    if not segments:
+        return False
+    return segments[0].lower() == repository_owner_name().lower()
+
+
 def repo_web_url(repo_name: Optional[str]) -> Optional[str]:
     """Browser URL of a managed repository: ``GITEA_URL/<owner>/<repo>``.
 
@@ -151,6 +224,39 @@ def repo_web_url(repo_name: Optional[str]) -> Optional[str]:
     return f"{base}/{owner}/{repo}"
 
 
+@dataclass(frozen=True)
+class FileRead:
+    """One file read from a repository, with what the forge said about it.
+
+    ``status`` is ``found``, ``missing`` (the forge answered 404),
+    ``unreadable`` (not a file, or not UTF-8 text) or ``unavailable`` (no
+    answer, a timeout, any other status). The existing read helpers return
+    None for all four; personal memory must tell them apart, because a
+    missing file with a non-empty mirror is "unavailable", never "empty".
+    """
+
+    status: str
+    text: str = ""
+    blob_sha: Optional[str] = None
+    last_commit_sha: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class FileCommit:
+    """The outcome of one commit of one file.
+
+    ``committed`` (with the forge's commit id and the file's new blob id),
+    ``refused`` (422/409: the blob id is stale, or a create met an existing
+    path; nothing landed) or ``unknown`` (a 5xx, a timeout or no answer: the
+    commit may or may not have landed, so the caller reads again).
+    """
+
+    status: str
+    commit_sha: Optional[str] = None
+    blob_sha: Optional[str] = None
+    detail: str = ""
+
+
 class GiteaClient:
     """Async HTTP client for Gitea API.
 
@@ -167,7 +273,18 @@ class GiteaClient:
             of any install that forgets to set one.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        subject_directory: Optional[
+            Callable[[str], Awaitable[Optional[Mapping[str, Any]]]]
+        ] = None,
+    ) -> None:
+        # Who holds a Keycloak subject among SRW's current users: the store's
+        # ``get_user_by_keycloak_sub``. Without it the client cannot tell a
+        # stale subject from a colleague's, so it never re-links an account
+        # to another subject (see _resolve_account).
+        self._subject_directory = subject_directory
         # Server-to-server API base: prefer the in-cluster URL so the
         # orchestrator can always reach Gitea from inside the pod. GITEA_URL
         # (browser-facing, e.g. https://git.localhost) may resolve to
@@ -1197,6 +1314,144 @@ class GiteaClient:
             logger.warning(f"Failed to list {path or '/'} in {repo_name}: {e}")
             return None
 
+    # -- One text file with a verdict (personal memory, §4.1) ----------------
+
+    async def read_text_file(
+        self,
+        repo_name: str,
+        path: str,
+        *,
+        ref: str | None = None,
+        timeout: float = 10.0,
+    ) -> FileRead:
+        """Read one UTF-8 text file with its blob id and last commit id."""
+        if not self._initialized:
+            return FileRead("unavailable")
+        client = self._get_client()
+        url = self._repo_api_url(repo_name, "contents", encode_repo_path(path))
+        try:
+            resp = await client.get(
+                url,
+                params={"ref": ref} if ref else None,
+                timeout=httpx.Timeout(timeout),
+            )
+        except httpx.HTTPError as e:
+            logger.warning(f"read_text_file failed for {repo_name}:{path}: {e}")
+            return FileRead("unavailable")
+        if resp.status_code == 404:
+            return FileRead("missing")
+        if resp.status_code != 200:
+            logger.warning(
+                f"read_text_file for {repo_name}:{path} answered {resp.status_code}"
+            )
+            return FileRead("unavailable")
+        try:
+            body = resp.json()
+        except ValueError:
+            return FileRead("unavailable")
+        if not isinstance(body, dict) or body.get("type") != "file":
+            return FileRead("unreadable")
+        blob_sha = str(body.get("sha") or "") or None
+        last_commit = str(body.get("last_commit_sha") or "") or None
+        encoded = body.get("content")
+        if body.get("encoding") != "base64" or not isinstance(encoded, str):
+            return FileRead(
+                "unreadable", blob_sha=blob_sha, last_commit_sha=last_commit
+            )
+        try:
+            text = base64.b64decode(encoded).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError):
+            return FileRead(
+                "unreadable", blob_sha=blob_sha, last_commit_sha=last_commit
+            )
+        return FileRead(
+            "found", text=text, blob_sha=blob_sha, last_commit_sha=last_commit
+        )
+
+    async def commit_text_file(
+        self,
+        repo_name: str,
+        branch: str,
+        path: str,
+        text: str | None,
+        *,
+        message: str,
+        blob_sha: str | None = None,
+        timeout: float = 10.0,
+    ) -> FileCommit:
+        """Commit one file with compare-and-swap on its blob id.
+
+        ``blob_sha`` None creates the file (the forge refuses a create over an
+        existing path with 422); a blob id updates it, or deletes it when
+        ``text`` is None, and the forge refuses with 422 when the file has
+        moved. The caller chooses create or update from its own read: an
+        update of a missing path is answered 500, which is never read as
+        "missing". Unlike :meth:`change_files` the forge's answer is kept.
+        """
+        if not self._initialized:
+            return FileCommit("unknown", detail="forge not initialised")
+        if text is None and not blob_sha:
+            raise ValueError("a delete needs the blob id it removes")
+        entry: dict[str, Any] = {
+            "operation": "delete"
+            if text is None
+            else ("update" if blob_sha else "create"),
+            "path": path,
+        }
+        if text is not None:
+            entry["content"] = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        if blob_sha:
+            entry["sha"] = blob_sha
+        client = self._get_client()
+        url = self._repo_api_url(repo_name, "contents")
+        try:
+            resp = await client.post(
+                url,
+                json={"branch": branch, "message": message, "files": [entry]},
+                timeout=httpx.Timeout(timeout),
+            )
+        except httpx.HTTPError as e:
+            return FileCommit("unknown", detail=type(e).__name__)
+        if resp.status_code in (200, 201):
+            try:
+                body = resp.json()
+            except ValueError:
+                body = {}
+            files = body.get("files") or [] if isinstance(body, dict) else []
+            first = files[0] if files and isinstance(files[0], dict) else {}
+            commit = body.get("commit") or {} if isinstance(body, dict) else {}
+            return FileCommit(
+                "committed",
+                commit_sha=str(commit.get("sha") or "") or None,
+                blob_sha=str(first.get("sha") or "") or None,
+            )
+        if resp.status_code in (409, 422):
+            return FileCommit("refused", detail=resp.text[:200])
+        return FileCommit("unknown", detail=f"status {resp.status_code}")
+
+    async def commit_exists(
+        self, repo_name: str, sha: str, *, timeout: float = 10.0
+    ) -> bool | None:
+        """Whether a commit is in the repository; None when the forge does not
+        answer. A repository that lost history answers 404 for it."""
+        if not self._initialized:
+            return None
+        client = self._get_client()
+        url = self._repo_api_url(repo_name, "git", "commits", encode_repo_ref(sha))
+        try:
+            resp = await client.get(
+                url,
+                params={"stat": "false", "verification": "false", "files": "false"},
+                timeout=httpx.Timeout(timeout),
+            )
+        except httpx.HTTPError:
+            return None
+        if resp.status_code == 200:
+            return True
+        if resp.status_code in (404, 422):
+            return False
+        return None
+
     async def get_file_content(
         self, repo_name: str, file_path: str, ref: str | None = None
     ) -> str | None:
@@ -1303,6 +1558,7 @@ class GiteaClient:
         sha: str = "main",
         page: int = 1,
         limit: int = 20,
+        path: str | None = None,
     ) -> list[dict] | None:
         """List commits from a branch, tag, or SHA.
 
@@ -1311,6 +1567,7 @@ class GiteaClient:
             sha: Branch, tag, or commit SHA to list from
             page: Page number (1-indexed)
             limit: Max commits per page
+            path: Only the commits that changed this file
 
         Returns:
             List of commit dicts with sha, message, author, date, or None on failure.
@@ -1335,6 +1592,7 @@ class GiteaClient:
                     "stat": "false",
                     "verification": "false",
                     "files": "false",
+                    **({"path": path} if path else {}),
                 },
             )
             if resp.status_code == 404:
@@ -2146,12 +2404,106 @@ class GiteaClient:
     # Collaborator / Access Control
     # =========================================================================
 
+    async def _admin_users(self, **filters: Any) -> Optional[list[dict]]:
+        """Every forge account matching ``filters``, or None when the forge
+        does not answer.
+
+        The admin list carries each account's ``login_name`` (the Keycloak
+        subject for an account on the Keycloak source), ``source_id``,
+        ``is_admin`` and primary ``email``; the public search matches only
+        names.
+        """
+        client = self._get_client()
+        found: list[dict] = []
+        page = 1
+        try:
+            while True:
+                resp = await client.get(
+                    f"{self._url}/api/v1/admin/users",
+                    params={**filters, "page": page, "limit": 50},
+                )
+                if resp.status_code != 200:
+                    logger.debug(
+                        f"Gitea admin user list failed (status {resp.status_code})"
+                    )
+                    return None
+                users = resp.json()
+                if not users:
+                    break
+                found.extend(users)
+                if len(users) < 50:
+                    break
+                page += 1
+        except httpx.HTTPError as e:
+            logger.warning(f"Failed to list Gitea users: {e}")
+            return None
+        return found
+
+    async def _find_account_by_email(self, email: str) -> Optional[dict]:
+        users = await self._admin_users()
+        for user in users or ():
+            if str(user.get("email") or "").lower() == email.lower():
+                return user
+        return None
+
+    async def delete_user(self, login: str, *, purge: bool = True) -> bool | str:
+        """Delete a forge account with the admin API; ``purge`` also removes
+        what it owns (repositories such as a fork of a vault, tokens, keys).
+
+        Returns True when the account is gone (also when it was never there),
+        False when the forge did not delete it, and ``"protected"`` for the
+        service account or a forge admin, which are never deleted
+        (account retirement, personal_memory.md §4.9).
+        """
+        if not self._initialized or not login:
+            return False
+        client = self._get_client()
+        url = f"{self._url}/api/v1/users/{quote(login, safe='')}"
+        try:
+            found = await client.get(url)
+            if found.status_code == 404:
+                return True
+            if found.status_code != 200:
+                return False
+            if self._is_protected_account(found.json()):
+                return "protected"
+            resp = await client.delete(
+                f"{self._url}/api/v1/admin/users/{quote(login, safe='')}",
+                params={"purge": "true" if purge else "false"},
+            )
+        except httpx.HTTPError as e:
+            logger.warning(f"Failed to delete Gitea account '{login}': {e}")
+            return False
+        if resp.status_code in (204, 404):
+            logger.info(f"Deleted Gitea account '{login}' (purge={purge})")
+            return True
+        logger.warning(
+            f"Failed to delete Gitea account '{login}' (status {resp.status_code})"
+        )
+        return False
+
+    async def find_user_by_subject(self, sub: str) -> Optional[str]:
+        """The forge login whose ``login_name`` is this Keycloak subject."""
+        if not self._initialized or not sub:
+            return None
+        users = await self._admin_users(login_name=sub)
+        matches = [u for u in users or () if u.get("login_name") == sub]
+        # On the Keycloak source first: that is the account an OIDC login
+        # reaches. A local account with the subject as login_name is one
+        # ensure_user made before the source existed.
+        matches.sort(key=lambda u: 0 if u.get("source_id") else 1)
+        return matches[0]["login"] if matches else None
+
     async def find_user_by_email(self, email: str) -> Optional[str]:
         """Find a Gitea username by email address.
 
         Searches Gitea's user list and filters by exact email match.
         Returns None if the user hasn't logged into Gitea yet (e.g. no
         OIDC auto-registration has occurred).
+
+        An address alone does not say whose account it is: a forge user can
+        add an address nobody holds yet. Grants resolve through
+        :meth:`resolve_user_account`, which checks the subject.
 
         Args:
             email: Email address to search for.
@@ -2161,41 +2513,93 @@ class GiteaClient:
         """
         if not self._initialized or not email:
             return None
+        account = await self._find_account_by_email(email)
+        return account["login"] if account else None
 
-        client = self._get_client()
+    def _is_protected_account(self, account: Mapping[str, Any]) -> bool:
+        """The service account and forge admins are never anyone's account."""
+        login = str(account.get("login") or "")
+        return bool(account.get("is_admin")) or login.lower() == self._user.lower()
 
+    async def _subject_holder(self, subject: str) -> tuple[bool, Optional[Mapping]]:
+        """``(known, user)``: whether the directory could answer, and the
+        current SRW user holding ``subject`` (None for nobody)."""
+        if self._subject_directory is None:
+            return False, None
         try:
-            # Admin API lists all users with full email — the public /users/search
-            # endpoint only matches on username/full-name, not email.
-            page = 1
-            while True:
-                resp = await client.get(
-                    f"{self._url}/api/v1/admin/users",
-                    params={"page": page, "limit": 50},
-                )
-                if resp.status_code != 200:
-                    logger.debug(
-                        f"Gitea admin user list failed (status {resp.status_code})"
+            return True, await self._subject_directory(subject)
+        except Exception as e:
+            logger.warning(
+                f"Subject lookup failed while resolving a forge account: {e}"
+            )
+            return False, None
+
+    async def _resolve_account(
+        self, email: Optional[str], sub: Optional[str], *, heal: bool
+    ) -> tuple[Optional[str], bool]:
+        """``(login, refused)``: the forge account of the person with this
+        subject and email.
+
+        By subject first: the account whose ``login_name`` is the subject is
+        theirs. Otherwise the account that carries the email, but only when
+        it is nobody else's (personal_memory §4.8): an account linked to the
+        subject of another current SRW user, the service account and a forge
+        admin are refused, so an address added to a colleague's account never
+        receives this person's grants. An account linked to a subject no
+        current user holds (a Keycloak change) or to none is theirs, and with
+        ``heal`` it is re-linked to their subject, as before.
+        """
+        if sub:
+            by_subject = await self.find_user_by_subject(sub)
+            if by_subject:
+                return by_subject, False
+        if not email:
+            return None, False
+        account = await self._find_account_by_email(email)
+        if account is None:
+            return None, False
+        login = str(account["login"])
+        if self._is_protected_account(account):
+            logger.warning(
+                f"Gitea account '{login}' carries the address of an SRW user but "
+                "is the service account or a forge admin; not used for grants"
+            )
+            return None, True
+        holder = str(account.get("login_name") or "")
+        if holder and holder != login and holder != sub:
+            known, holder_user = await self._subject_holder(holder)
+            if not known:
+                if sub:
+                    logger.warning(
+                        f"Gitea account '{login}' is linked to another subject and "
+                        "the subject directory is unavailable; not re-linked"
                     )
-                    return None
+                    return None, True
+                return login, False
+            if holder_user is not None:
+                holder_email = str(holder_user.get("email") or "").lower()
+                if sub or holder_email != email.lower():
+                    logger.warning(
+                        f"Gitea account '{login}' carries this user's address but "
+                        "belongs to another SRW user; refused"
+                    )
+                    return None, True
+                return login, False
+        if heal and sub:
+            source_id = await self._get_oidc_source_id()
+            if source_id and (account.get("source_id") != source_id or holder != sub):
+                await self._repair_user_source(login, source_id, sub)
+        return login, False
 
-                users = resp.json()
-                if not users:
-                    break
-
-                for user in users:
-                    if user.get("email", "").lower() == email.lower():
-                        return user["login"]
-
-                if len(users) < 50:
-                    break
-                page += 1
-
+    async def resolve_user_account(
+        self, email: Optional[str], sub: Optional[str] = None
+    ) -> Optional[str]:
+        """The forge login of this person, healing a stale link; None when
+        they have none or the account found is someone else's."""
+        if not self._initialized:
             return None
-
-        except httpx.HTTPError as e:
-            logger.warning(f"Failed to search Gitea user by email: {e}")
-            return None
+        login, _refused = await self._resolve_account(email, sub, heal=True)
+        return login
 
     async def add_collaborator(
         self, repo_name: str, username: str, permission: str = "read"
@@ -2417,28 +2821,24 @@ class GiteaClient:
         if not self._initialized or not email or not username:
             return None
 
-        source_id = await self._get_oidc_source_id(provider_name)
         # Gitea's OIDC login matches existing users by login_name == sub.
         # Use sub when provided, fall back to username (creates duplicate
         # risk, but better than nothing for non-OIDC providers).
         login_name = sub or username
 
-        existing_login = await self.find_user_by_email(email)
+        # The account found by subject, or by address when it is nobody
+        # else's. Resolving heals users created before the OIDC source was
+        # registered (source_id=0) or pointing at a stale sub, so Gitea's
+        # OIDC login links silently instead of showing "Link to Existing
+        # Account". An address held by someone else's account is refused,
+        # and no second account is made for it.
+        existing_login, refused = await self._resolve_account(email, sub, heal=True)
         if existing_login:
-            # Heal users created before the OIDC source was registered
-            # (source_id=0) OR pointing at a stale sub (login_name mismatch).
-            # Without this, Gitea's OIDC login shows "Link to Existing
-            # Account" instead of linking silently.
-            if source_id:
-                detail = await self._find_user_by_login(existing_login)
-                if detail and (
-                    detail.get("source_id") != source_id
-                    or detail.get("login_name") != login_name
-                ):
-                    await self._repair_user_source(
-                        existing_login, source_id, login_name
-                    )
             return existing_login
+        if refused:
+            return None
+
+        source_id = await self._get_oidc_source_id(provider_name)
 
         if not source_id:
             # OIDC source not yet registered in Gitea (likely the compose
@@ -2531,8 +2931,8 @@ class GiteaClient:
         if not self._initialized:
             return False
 
-        resolved = await self.find_user_by_email(email)
-        if not resolved and username:
+        resolved, refused = await self._resolve_account(email, sub, heal=True)
+        if not resolved and not refused and username:
             resolved = await self.ensure_user(email, username, full_name, sub=sub)
         if not resolved:
             logger.warning(
@@ -2543,15 +2943,19 @@ class GiteaClient:
 
         return await self.add_collaborator(repo_name, resolved, permission)
 
-    async def revoke_user_repo_access(self, email: str, repo_name: str) -> bool:
-        """Revoke a user's access to a repository by email.
+    async def revoke_user_repo_access(
+        self, email: str, repo_name: str, sub: Optional[str] = None
+    ) -> bool:
+        """Revoke a user's access to a repository.
 
-        Resolves the user's Gitea account by email, then removes them as
-        a collaborator. Skips gracefully if user has no Gitea account.
+        Resolves the user's Gitea account like a grant does (subject first,
+        an address only when the account is nobody else's), then removes them
+        as a collaborator. Skips gracefully if user has no Gitea account.
 
         Args:
             email: User's email address.
             repo_name: Repository name.
+            sub: The user's Keycloak subject.
 
         Returns:
             True if revoked, False if user not found or operation failed.
@@ -2559,9 +2963,9 @@ class GiteaClient:
         if not self._initialized:
             return False
 
-        username = await self.find_user_by_email(email)
+        username, _refused = await self._resolve_account(email, sub, heal=False)
         if not username:
-            return True  # No account = no access to revoke
+            return True  # No account of theirs = no access to revoke
 
         return await self.remove_collaborator(repo_name, username)
 

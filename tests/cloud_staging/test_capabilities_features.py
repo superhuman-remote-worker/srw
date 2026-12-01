@@ -88,6 +88,7 @@ class TestCapabilitiesFeatures:
             "protected_cloud": True,
             "datasource_scope_auto_attach_v1": False,
             "datasource_defaults_on_omission": False,
+            "personal_memory": False,
         }
 
     @pytest.mark.asyncio
@@ -105,6 +106,7 @@ class TestCapabilitiesFeatures:
             "protected_cloud": False,
             "datasource_scope_auto_attach_v1": False,
             "datasource_defaults_on_omission": False,
+            "personal_memory": False,
         }
 
     @pytest.mark.asyncio
@@ -122,6 +124,7 @@ class TestCapabilitiesFeatures:
             "protected_cloud": True,
             "datasource_scope_auto_attach_v1": False,
             "datasource_defaults_on_omission": False,
+            "personal_memory": False,
         }
 
     @pytest.mark.asyncio
@@ -139,6 +142,7 @@ class TestCapabilitiesFeatures:
             "protected_cloud": False,
             "datasource_scope_auto_attach_v1": False,
             "datasource_defaults_on_omission": False,
+            "personal_memory": False,
         }
 
     @pytest.mark.asyncio

@@ -149,4 +149,18 @@ describe('resolveToolResultState', () => {
   it('treats an empty window as missing rather than perpetually loading', () => {
     expect(resolveToolResultState('9', null, true)).toBe('missing');
   });
+
+  // A running job: the newest turn's tools are at work, and their results
+  // come with the next turn, which the live tail brings in.
+  it('marks the newest turn of a running job as pending', () => {
+    expect(resolveToolResultState('69', '69', false, true)).toBe('pending');
+  });
+
+  it('keeps earlier turns of a running job missing', () => {
+    expect(resolveToolResultState('9', '69', false, true)).toBe('missing');
+  });
+
+  it('prefers loading over waiting while newer turns are not loaded', () => {
+    expect(resolveToolResultState('9', '9', true, true)).toBe('unloaded');
+  });
 });

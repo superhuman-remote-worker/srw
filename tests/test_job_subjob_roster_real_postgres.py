@@ -510,4 +510,80 @@ class TestListNamesTheExpert:
         assert rows[db_job]["expert_display_name"] == "Küppelsmühle Empfang (Demo)"
         assert rows[bundled]["config_name"] == "scholar"
         assert rows[bundled]["expert_id"] is None
-        assert rows[bundled]["expert_display_name"] is None
+        # A bundled Expert is named from the catalogue, by its slug.
+        assert rows[bundled]["expert_display_name"] == "Scholar"
+
+    @pytest.mark.asyncio
+    async def test_an_inline_copy_is_named_by_the_expert_it_started_from(
+        self, db, list_client
+    ):
+        """The create form sends a changed Expert as an inline copy: the job
+        has no ``expert_id`` and stores ``config_name='worker_base'``. Its
+        context names the Expert the copy started from, a stored Expert's id
+        or a bundled Expert's slug; only an id can be joined."""
+        expert_id = uuid.uuid4()
+        async with db.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO experts (id, name, display_name, expert_type,
+                                     managed_key, is_global)
+                VALUES ($1, $2, 'General Worker', 'worker', $2, TRUE)
+                """,
+                expert_id,
+                f"general-worker-{expert_id.hex[:8]}",
+            )
+        stamp = datetime(2026, 11, 27, 8, tzinfo=timezone.utc)
+        jobs = {}
+        for minute, (key, based_on) in enumerate(
+            [
+                ("stored", str(expert_id)),
+                ("stored_upper", str(expert_id).upper()),
+                ("bundled", "developer"),
+                ("gone", str(uuid.uuid4())),
+                ("not_an_id", "not-an-expert-id-0000-0000-000000000000"),
+                ("none", None),
+            ]
+        ):
+            jobs[key] = await _job(
+                db,
+                description=f"inline copy: {key}",
+                config_name="worker_base",
+                created_at=stamp + timedelta(minutes=minute),
+            )
+            context = {"expert_selection": {"source": "inline"}}
+            if based_on is not None:
+                context["expert_based_on"] = based_on
+            async with db.acquire() as conn:
+                await conn.execute(
+                    "UPDATE jobs SET context = $1::jsonb WHERE id = $2",
+                    json.dumps(context),
+                    uuid.UUID(jobs[key]),
+                )
+
+        response = await list_client.get("/api/jobs")
+        assert response.status_code == 200, response.text
+        rows = {row["id"]: row for row in response.json()["jobs"]}
+        names = {key: rows[job]["expert_display_name"] for key, job in jobs.items()}
+        assert names == {
+            "stored": "General Worker",
+            "stored_upper": "General Worker",
+            # The list has only the join; the single-job read names this one.
+            "bundled": None,
+            "gone": None,
+            "not_an_id": None,
+            "none": None,
+        }
+        assert all(rows[job]["expert_id"] is None for job in jobs.values())
+
+        # The single-job read, on the row its access check loads.
+        from orchestrator import main
+        from orchestrator.services import job_reads
+
+        reads = jobs_composition.job_reads_dependencies(main.app.state.resources).reads
+        detail = {}
+        for key, job in jobs.items():
+            one = await job_reads.read_job(
+                job_id=job, authorized_job=await db.get_job(job), dependencies=reads
+            )
+            detail[key] = one["expert_display_name"]
+        assert detail == {**names, "bundled": "Developer"}

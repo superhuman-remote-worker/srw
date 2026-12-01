@@ -1,8 +1,8 @@
-import {Component, computed, inject, input, output, signal} from '@angular/core';
+import {Component, computed, inject, input, linkedSignal, output, signal} from '@angular/core';
 import {FormsModule} from '@angular/forms';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AppIconComponent} from '../../ui/icon';
-import {chatModelLabel, ModelService} from '../../core/services/model.service';
+import {chatModelLabel, listedChatModelIds, ModelService} from '../../core/services/model.service';
 import {EffectiveModels, EffectiveModelSlot, SUBAGENT_INHERIT_MODEL} from '../../core/models/api.model';
 import {pinResolvedValue, readConfigPath, SettingsMode} from './agent-settings.types';
 import {PinOnInteractDirective} from './pin-on-interact.directive';
@@ -53,6 +53,9 @@ type StorageKey = keyof typeof STORAGE_KEYS;
             (ngModelChange)="onModelChange($event)"
             [disabled]="disabled()"
           >
+            @if (unlisted(model()); as pinned) {
+              <option [value]="pinned">{{ 'common.modelNotAvailable' | transloco: {model: pinned} }}</option>
+            }
             <option [ngValue]="null">{{ defaultLabel(effectiveModel(), resolvedModel()) }}</option>
             @for (group of availableModels(); track group.group) {
               <optgroup [label]="providerLabel(group)">
@@ -82,6 +85,9 @@ type StorageKey = keyof typeof STORAGE_KEYS;
               (ngModelChange)="onSubagentModelChange($event)"
               [disabled]="disabled()"
             >
+              @if (unlisted(subagentModel()); as pinned) {
+                <option [value]="pinned">{{ 'common.modelNotAvailable' | transloco: {model: pinned} }}</option>
+              }
               <option [ngValue]="null">{{ defaultLabel(effectiveSubagent(), resolvedSubagentModel()) }}</option>
               @for (group of availableModels(); track group.group) {
                 <optgroup [label]="providerLabel(group)">
@@ -296,12 +302,54 @@ export class ModelGroupComponent {
   readonly availableModels = this.modelService.models;
   /** Option text: the catalog label; the value stays the model id. */
   readonly modelLabel = chatModelLabel;
+  /** Every chat model id this user may use in the current scope. */
+  private readonly listedIds = computed(() => listedChatModelIds(this.availableModels()));
 
-  // The one model override (llm.model) — job and session alike.
-  readonly model = signal<string | null>(null);
+  /** `id` when it is set but not in this user's list (once a list has
+   *  loaded): the select then shows it as "— not available to you" instead
+   *  of rendering blank. */
+  unlisted(id: string | null | undefined): string | null {
+    if (!id || !this.modelService.loaded()) return null;
+    return this.listedIds().has(id) ? null : id;
+  }
+
+  // True while `model()` / `subagentModel()` hold the pick remembered from an
+  // earlier form (localStorage), not one made in this form.
+  private modelRemembered = false;
+  private subagentRemembered = false;
+
+  /** The list as far as a remembered pick is concerned: known only once it
+   *  has loaded and no other scope is being fetched. */
+  private readonly listState = computed(() => ({
+    ready: this.modelService.loaded() && !this.modelService.loading(),
+    listed: this.listedIds(),
+  }));
+
+  /** A remembered pick the user may not use (or not in this scope) is dropped
+   *  when the list arrives or changes, so it never rides into the request as
+   *  an override the server refuses. A pick made in this form stays. */
+  private keepPick(
+    value: string | null,
+    state: {ready: boolean; listed: Set<string>},
+    remembered: boolean,
+  ): string | null {
+    return remembered && value && state.ready && !state.listed.has(value) ? null : value;
+  }
+
+  // The one model override (llm.model) — job and session alike. Linked to the
+  // list so a remembered pick drops out when the list leaves it out.
+  readonly model = linkedSignal<{ready: boolean; listed: Set<string>}, string | null>({
+    source: () => this.listState(),
+    computation: (state, previous) =>
+      this.keepPick(previous?.value ?? null, state, this.modelRemembered),
+  });
 
   // Job mode: roster-wide subagent model override (subagents.llm.model).
-  readonly subagentModel = signal<string | null>(null);
+  readonly subagentModel = linkedSignal<{ready: boolean; listed: Set<string>}, string | null>({
+    source: () => this.listState(),
+    computation: (state, previous) =>
+      this.keepPick(previous?.value ?? null, state, this.subagentRemembered),
+  });
 
   // Live mode: temperature override (creation forms don't render this row)
   readonly temperature = signal<number | null>(null);
@@ -393,8 +441,11 @@ export class ModelGroupComponent {
    * `fallback` the config-derived model used when the server didn't resolve one.
    */
   defaultLabel(eff: EffectiveModelSlot | null, fallback: string | null): string {
-    const model = eff?.model ?? fallback;
-    if (!model) return this.transloco.translate('agentSettings.model.default');
+    const id = eff?.model ?? fallback;
+    if (!id) return this.transloco.translate('agentSettings.model.default');
+    const model = this.unlisted(id)
+      ? this.transloco.translate('common.modelNotAvailable', {model: id})
+      : id;
     if (eff?.source) {
       const src = this.transloco.translate('agentSettings.model.source.' + eff.source);
       return this.transloco.translate('agentSettings.model.defaultResolved', {model, source: src});
@@ -423,6 +474,7 @@ export class ModelGroupComponent {
   }
 
   onModelChange(value: string | null): void {
+    this.modelRemembered = false;
     this.model.set(value);
     // A reasoning pick is model-specific intent — drop it with the model so a
     // stale level never leaks into another family's option set. Only raise
@@ -434,6 +486,7 @@ export class ModelGroupComponent {
   }
 
   onSubagentModelChange(value: string | null): void {
+    this.subagentRemembered = false;
     this.subagentModel.set(value);
     this.persistModel('subagent', value);
     this.settingsChange.emit();
@@ -486,6 +539,8 @@ export class ModelGroupComponent {
   }
 
   resetAll(): void {
+    this.modelRemembered = false;
+    this.subagentRemembered = false;
     this.model.set(null);
     this.subagentModel.set(null);
     this.sessionReasoning.set(null);
@@ -507,10 +562,16 @@ export class ModelGroupComponent {
     const rosterModel = (rosterLlm?.['model'] as string) ?? null;
 
     const remember = this.rememberLastModel();
-    this.model.set(baseModel || !remember ? null : this.loadSavedModel(this.modelStorageKey()));
+    // A remembered pick is set only while the list (once loaded) holds it;
+    // `model` drops it later should a list arriving after this leave it out.
+    this.modelRemembered = true;
+    this.model.set(baseModel || !remember ? null : this.usableSavedModel(this.modelStorageKey()));
     // Subagents inherit the model, so a pinned model is also "already
     // resolved" for them — don't preselect a saved subagent model then.
-    this.subagentModel.set(rosterModel || baseModel || !remember ? null : this.loadSavedModel('subagent'));
+    this.subagentRemembered = true;
+    this.subagentModel.set(
+      rosterModel || baseModel || !remember ? null : this.usableSavedModel('subagent'),
+    );
     // Reasoning picks don't survive a config prefill — the new expert's
     // config (and possibly family) makes the old level meaningless. This
     // fires on more than a deliberate expert switch: SessionCreateComponent
@@ -525,6 +586,12 @@ export class ModelGroupComponent {
   /** The job form and the session form remember their last pick separately. */
   private modelStorageKey(): StorageKey {
     return this.mode() === 'job' ? 'job' : 'session';
+  }
+
+  /** The pick remembered on this surface, unless the loaded list leaves it out. */
+  private usableSavedModel(key: StorageKey): string | null {
+    const saved = this.loadSavedModel(key);
+    return saved && !this.unlisted(saved) ? saved : null;
   }
 
   private loadSavedModel(key: StorageKey): string | null {

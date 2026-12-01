@@ -10,12 +10,26 @@ export type AuditStepType =
   | 'check'
   | 'routing'
   | 'phase_complete'
-  | 'error';
+  | 'error'
+  // The agent writes more step types than these, and adds new ones without
+  // the Cockpit knowing: memory_retrieve, memory_inject, memory_verdict,
+  // memory_store, memory_dedup, memory_prefetch, knowledge_inject,
+  // phase_transition, claim_timing, audit_receipt, warning, feedback_resume.
+  | (string & {});
 
 /**
- * Filter categories for audit entries.
+ * Filter categories for audit entries: the one-category filter of the
+ * offset-paged audit read (`?filter=`).
  */
 export type AuditFilterCategory = 'all' | 'messages' | 'tools' | 'errors';
+
+/**
+ * The row types Agent Activity shows or hides, one filter chip each: model
+ * calls, the tool calls by badge (file tools, citation tools, the rest),
+ * memory steps, the steps that keep the job's books, and errors. Which row
+ * is which: core/services/audit-kinds.ts.
+ */
+export type AuditRowKind = 'llm' | 'file' | 'tool' | 'cite' | 'memory' | 'system' | 'error';
 
 /**
  * Tool execution details within an audit entry.
@@ -115,8 +129,11 @@ export interface JobSummary {
   /** The account/global Expert the job ran; null for a bundled expert. */
   expert_id?: string | null;
   /**
-   * That Expert's display name. A DB expert's job stores `config_name`
-   * `worker_base` (the framework root), so this is what names the expert.
+   * The display name of the Expert the job runs as, where the list can name
+   * it: a stored Expert, the Expert an inline copy started from, or a bundled
+   * one. Such a job often stores `config_name` `worker_base` (the framework
+   * root), so this is what names the expert. Null for an inline Expert that
+   * only names itself: the single-job read names that one.
    */
   expert_display_name?: string | null;
   user_id?: string | null;

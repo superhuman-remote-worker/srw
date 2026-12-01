@@ -12,6 +12,35 @@ from fastapi import HTTPException
 from orchestrator.database.audit_store import FilterCategory
 
 
+def _keyset_arguments(after_id: int | None, before_id: int | None) -> dict[str, int]:
+    """The id bounds a caller sent, and nothing for a caller that sent none.
+
+    A read without bounds reaches the reader with the arguments it always had.
+    """
+    bounds: dict[str, int] = {}
+    if after_id is not None:
+        bounds["after_id"] = after_id
+    if before_id is not None:
+        bounds["before_id"] = before_id
+    return bounds
+
+
+def _filter_arguments(
+    kinds: list[str] | None,
+    tool: list[str] | None,
+    tool_except: list[str] | None,
+) -> dict[str, list[str]]:
+    """The kinds and tool names a caller sent, and nothing for one that sent none."""
+    sent: dict[str, list[str]] = {}
+    if kinds is not None:
+        sent["kinds"] = kinds
+    if tool is not None:
+        sent["tool_names"] = tool
+    if tool_except is not None:
+        sent["tool_names_except"] = tool_except
+    return sent
+
+
 class JobAuditReader(Protocol):
     @property
     def is_available(self) -> bool: ...
@@ -25,6 +54,11 @@ class JobAuditReader(Protocol):
         limit: int | None = None,
         order: Literal["asc", "desc"] = "asc",
         lean: bool = False,
+        after_id: int | None = None,
+        before_id: int | None = None,
+        kinds: list[str] | None = None,
+        tool_names: list[str] | None = None,
+        tool_names_except: list[str] | None = None,
     ) -> dict[str, Any]: ...
     async def get_audit_step(
         self, job_id: str, step_id: int
@@ -39,6 +73,9 @@ class JobAuditReader(Protocol):
         offset: int | None = None,
         limit: int | None = None,
         lean: bool = False,
+        order: Literal["asc", "desc"] = "asc",
+        after_id: int | None = None,
+        before_id: int | None = None,
     ) -> dict[str, Any]: ...
     async def get_chat_entry(
         self, job_id: str, entry_id: int
@@ -57,6 +94,11 @@ async def get_job_audit(
     filter: FilterCategory,
     lean: bool,
     audit_reader: JobAuditReader,
+    after_id: int | None = None,
+    before_id: int | None = None,
+    kinds: list[str] | None = None,
+    tool: list[str] | None = None,
+    tool_except: list[str] | None = None,
 ) -> dict[str, Any]:
     """Preserve the reader's existing result and outage contract."""
     effective_size = limit if limit is not None else page_size
@@ -82,6 +124,8 @@ async def get_job_audit(
             limit=limit,
             order=order,
             lean=lean,
+            **_keyset_arguments(after_id, before_id),
+            **_filter_arguments(kinds, tool, tool_except),
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -124,6 +168,9 @@ async def get_job_chat_history(
     limit: int | None,
     lean: bool,
     audit_reader: JobAuditReader,
+    order: Literal["asc", "desc"] = "asc",
+    after_id: int | None = None,
+    before_id: int | None = None,
 ) -> dict[str, Any]:
     """Preserve the reader's existing result and outage contract."""
     effective_size = limit if limit is not None else page_size
@@ -140,6 +187,9 @@ async def get_job_chat_history(
         }
 
     try:
+        # ``order`` joins the call only when it is not the default, and the id
+        # bounds only when sent: a plain read reaches the reader unchanged.
+        ordering: dict[str, Any] = {"order": order} if order != "asc" else {}
         return await audit_reader.get_chat_history(
             job_id=job_id,
             page=page,
@@ -147,6 +197,8 @@ async def get_job_chat_history(
             offset=offset,
             limit=limit,
             lean=lean,
+            **ordering,
+            **_keyset_arguments(after_id, before_id),
         )
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e

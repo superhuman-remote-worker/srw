@@ -80,6 +80,9 @@ ENTRY_SEPARATOR = "\n\n"
 # sits right before the pushed memories it introduces.
 INJECTION_KINDS = (
     "charter",
+    # The session's notes about its user (features/personal_memory.md §4.4):
+    # a snapshot of the note once, then the lines added and removed.
+    "personal_memory",
     "memory_summary",
     "memory",
     "knowledge",
@@ -94,6 +97,9 @@ INJECTION_KINDS = (
 ITEM_KINDS = ("memory", "knowledge", "guidance")
 # The up-front memory summary (D35): its kind and its presence section.
 MEMORY_SUMMARY_KIND = "memory_summary"
+# Personal memory: one kind, two presence sections (the snapshot, the diffs).
+PERSONAL_MEMORY_KIND = "personal_memory"
+PERSONAL_MEMORY_DIFF_SECTION = "personal_memory_diff"
 
 # --- Text helpers (spec §A.3-§A.5) --------------------------------------------
 
@@ -472,6 +478,8 @@ __all__ = [
     "ENTRY_SEPARATOR",
     "FOLDED_KEY",
     "INJECTION_KINDS",
+    "PERSONAL_MEMORY_DIFF_SECTION",
+    "PERSONAL_MEMORY_KIND",
     "ITEM_KINDS",
     "MEMORY_SUMMARY_KIND",
     "PERSIST_ROLE_CONTEXT",

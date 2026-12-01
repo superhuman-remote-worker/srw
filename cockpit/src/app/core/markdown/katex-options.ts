@@ -11,10 +11,11 @@ import type {KatexOptions} from 'ngx-markdown';
  * selectors), and KaTeX skips `<code>`/`<pre>` via its default `ignoredTags`.
  *
  * Two deliberate choices:
- *   - `delimiters` lists inline `$…$` explicitly. KaTeX auto-render's defaults
- *     cover `$$…$$`, `\[…\]`, and `\(…\)` but NOT inline `$…$`, which LLMs use
- *     constantly (and which markdown would otherwise mangle into emphasis).
- *     `$$` is listed before `$` so the longer display delimiter matches first.
+ *   - `delimiters` has no bare `$`. LLMs write inline `$…$` constantly, but a
+ *     price ("$754, fell to $320") would then be typeset as math. The markdown
+ *     extension (math-extension.ts) picks real `$…$` math by pandoc's rule and
+ *     hands it over as `\(…\)`, so KaTeX needs only `$$` and the backslash
+ *     delimiters.
  *   - `throwOnError: false` so a half-arrived formula mid-stream renders as a red
  *     partial instead of throwing, then settles once the token completes.
  */
@@ -24,6 +25,5 @@ export const KATEX_OPTIONS: KatexOptions = {
         {left: '$$', right: '$$', display: true},
         {left: '\\[', right: '\\]', display: true},
         {left: '\\(', right: '\\)', display: false},
-        {left: '$', right: '$', display: false},
     ],
 };

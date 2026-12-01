@@ -793,6 +793,34 @@ class TestBudgets:
         ]
 
     @pytest.mark.asyncio
+    async def test_no_token_cap_lets_the_child_finish(self, parent):
+        """``max_tokens`` 0 (the default since the token cap went off): the
+        same spend that capped the child above now runs to its own answer."""
+        parent_ctx, _ = parent
+        driver, fake, _ = await make_driver(
+            parent_ctx,
+            [
+                tool_turn("read_file", {"path": "notes/hello.md"}, "c1"),
+                tool_turn("list_files", {"path": "notes"}, "c2"),
+                text_turn("Done on my own."),
+            ],
+            budgets=ChildBudgets(50, 0, 2000, 300, 900),
+        )
+        try:
+            result = await driver.run("read then list")
+        finally:
+            await driver.close()
+        assert result.status == "completed"
+        assert result.text == "Done on my own."
+        assert result.tokens == 108 + 108 + 132
+        assert not any(
+            "budget" in str(m.content)
+            for call in fake.calls
+            for m in call
+            if isinstance(m, HumanMessage) and m.content != "read then list"
+        )
+
+    @pytest.mark.asyncio
     async def test_stale_idle_escalates_to_a_hard_interrupt(self, parent):
         parent_ctx, _ = parent
         clock = FakeClock()

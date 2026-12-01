@@ -6,7 +6,10 @@ _deploy_instruction_files. The L1 menu (name + description) is already in the
 system prompt; this tool brings the body into context on demand. References
 (skills/<name>/references/) are read with read_file; scripts are executed with
 run_command on a shell-capable tier. On a lite (virtual) tier use_skill notes
-that the scripts need a workspace upgrade first (Slice 4).
+that the scripts need a workspace upgrade first (Slice 4), unless the skill's
+frontmatter declares what it does without a shell (``without_shell``), as
+``charts`` does for its Canvas route; then the note says the scripts need a
+shell and that route does not.
 
 Design: knowledge-base/knowledge/features/agent_skills.md (Slice 2).
 """
@@ -24,6 +27,22 @@ from shared.tool_catalog.definitions import (
 
 logger = logging.getLogger(__name__)
 
+#: Frontmatter key: what a script-bearing skill does without a shell, in a
+#: short phrase ("a chart on the Canvas: one set_canvas call with ...").
+WITHOUT_SHELL_KEY = "without_shell"
+
+
+def _declared_without_shell_route(skill_md: str) -> str:
+    """The skill's ``without_shell`` phrase, or "" (never raises)."""
+    try:
+        from shared.runtime.core.skill_format import parse_skill_md
+
+        frontmatter, _ = parse_skill_md(skill_md)
+    except Exception:
+        return ""
+    value = frontmatter.get(WITHOUT_SHELL_KEY)
+    return " ".join(value.split()) if isinstance(value, str) else ""
+
 
 def create_skill_tools(context: ToolContext) -> List[Any]:
     """Create skill tools with injected context."""
@@ -32,14 +51,16 @@ def create_skill_tools(context: ToolContext) -> List[Any]:
 
     workspace = context.workspace_manager
 
-    def _script_availability_note(skill_name: str) -> str:
+    def _script_availability_note(skill_name: str, skill_md: str = "") -> str:
         """When a skill bundles scripts but this tier has no shell, tell the
         agent the scripts can't run here and how to unlock them (Slice 4).
 
         A skill is script-bearing iff it has a ``scripts/`` directory — a single
         dir-aware ``exists`` probe. The note fires only on a shell-less tier
         (``virtual``); on a sandbox/vm the agent just runs the scripts via
-        run_command, so no note. Detection must never break use_skill.
+        run_command, so no note. A skill that declares a route without a shell
+        (``without_shell``) gets a note that sends the agent down that route
+        instead of to an upgrade. Detection must never break use_skill.
         """
         try:
             if getattr(workspace.backend, "supports_shell", True):
@@ -48,6 +69,16 @@ def create_skill_tools(context: ToolContext) -> List[Any]:
                 return ""  # prompt-only skill → nothing to gate
         except Exception:
             return ""
+        route = _declared_without_shell_route(skill_md)
+        if route:
+            return (
+                "\n\n---\n"
+                "[no shell here] The scripts under "
+                f"`skills/{skill_name}/scripts/` need a shell, which this virtual "
+                "workspace does not have, so skip the steps that run them. This "
+                f"skill also works without them: {route.rstrip('.')}. That route "
+                "needs no shell and works here."
+            )
         return (
             "\n\n---\n"
             "[scripts need a workspace] This skill bundles runnable scripts under "
@@ -144,7 +175,7 @@ def create_skill_tools(context: ToolContext) -> List[Any]:
                     )
                 body = workspace.read_file(skill_md)
                 context.record_file_read(skill_md, body)
-                return f"{_skill_header(skill_name)}\n\n{body}{_script_availability_note(skill_name)}"
+                return f"{_skill_header(skill_name)}\n\n{body}{_script_availability_note(skill_name, body)}"
             except Exception as e:  # never raise to the model
                 logger.warning("use_skill(%s) failed: %s", skill_name, e)
                 return f"Error loading skill '{skill_name}': {e}"
@@ -170,7 +201,7 @@ def create_skill_tools(context: ToolContext) -> List[Any]:
                 )
             body = workspace.read_file(skill_md)
             context.record_file_read(skill_md, body)
-            return f"{_skill_header(skill_name)}\n\n{body}{_script_availability_note(skill_name)}"
+            return f"{_skill_header(skill_name)}\n\n{body}{_script_availability_note(skill_name, body)}"
         except Exception as e:  # never raise to the model
             logger.warning("use_skill(%s) failed: %s", skill_name, e)
             return f"Error loading skill '{skill_name}': {e}"

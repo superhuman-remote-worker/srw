@@ -7,6 +7,7 @@ import {SidebarService} from '../../core/services/sidebar.service';
 import {ViewportService} from '../../core/services/viewport.service';
 import {SessionListService} from '../../core/services/session-list.service';
 import {UserService} from '../../core/services/user.service';
+import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {ActionCenterService} from '../../core/services/action-center.service';
 import {RailTakeoverService} from '../../core/services/rail-takeover.service';
 import {NotificationBellComponent} from '../notification-bell/notification-bell.component';
@@ -755,6 +756,7 @@ export class SidebarComponent {
   readonly viewport = inject(ViewportService);
   private readonly sessions = inject(SessionListService);
   private readonly userService = inject(UserService);
+  private readonly capabilities = inject(CapabilitiesService);
   private readonly actionCenter = inject(ActionCenterService);
   private readonly toast = inject(AppToastService);
   private readonly errors = inject(ErrorMessageService);
@@ -816,7 +818,10 @@ export class SidebarComponent {
         items: [
           {path: '/settings/general', labelKey: 'settings.nav.general'},
           {path: '/settings/defaults', labelKey: 'settings.nav.defaults'},
-          {path: '/settings/provider-keys', labelKey: 'settings.nav.providerKeys'},
+          // Only where the installation keeps personal memory.
+          ...(this.capabilities.personalMemoryAvailable()
+            ? [{path: '/settings/memory', labelKey: 'settings.nav.memory'}]
+            : []),
           {path: '/settings/notifications', labelKey: 'settings.nav.notifications'},
           {path: '/settings/connector-drivers', labelKey: 'settings.nav.connectorDrivers'},
         ],

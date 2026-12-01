@@ -9,6 +9,7 @@ import {effectiveJobStatus} from '../../core/util/job-status';
 import {jobDisplayName} from '../../core/util/job-name';
 import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
+import {PersonalMemoryService} from '../../core/services/personal-memory.service';
 import {ConnectorDriversService} from '../../core/services/connector-drivers.service';
 import {
   ConnectorAccessLevel,
@@ -979,10 +980,10 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                         <td>{{ (repo.read_only ? 'projectDetail.repos.yes' : 'projectDetail.repos.no') | transloco }}</td>
                         <td>{{ (repo.is_managed ? 'projectDetail.repos.yes' : 'projectDetail.repos.no') | transloco }}</td>
                         <td>
-                          <!-- The jobs repo is the project's own repo; the API
-                               rejects removing it (400). Don't offer a button
-                               that can only fail. -->
-                          @if (repo.role !== 'jobs') {
+                          <!-- The API refuses removing the jobs repo (400) and a
+                               personal project's vault (409). Don't offer a
+                               button that can only fail. -->
+                          @if (canRemoveRepo(proj, repo)) {
                             <app-button variant="danger" size="sm" (clicked)="removeRepo(repo.id)">
                               {{ 'projectDetail.repos.remove' | transloco }}
                             </app-button>
@@ -1038,37 +1039,45 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
           <!-- MEMBERS TAB -->
           @if (activeTab() === 'members') {
             <div class="table-section">
-              <!-- Add Member Form -->
-              <div class="inline-form">
-                <app-select
-                  size="sm"
-                  [value]="memberUserId()"
-                  (changed)="memberUserId.set($event ?? '')"
-                >
-                  <option value="">{{ 'projectDetail.members.selectUser' | transloco }}</option>
-                  @for (user of availableUsers(); track user.id) {
-                    <option [value]="user.id">{{ user.display_name }}</option>
-                  }
-                </app-select>
-                <app-select
-                  size="sm"
-                  [fullWidth]="false"
-                  [value]="memberRole()"
-                  (changed)="onMemberRoleSelectChange($event)"
-                >
-                  <option value="editor">{{ 'projectDetail.members.roleEditor' | transloco }}</option>
-                  <option value="viewer">{{ 'projectDetail.members.roleViewer' | transloco }}</option>
-                  <option value="owner">{{ 'projectDetail.members.roleOwner' | transloco }}</option>
-                </app-select>
-                <app-button
-                  variant="primary"
-                  size="sm"
-                  [disabled]="!memberUserId()"
-                  (clicked)="addMember()"
-                >
-                  {{ 'projectDetail.members.add' | transloco }}
-                </app-button>
-              </div>
+              <!-- A personal project has one member, its owner (the API
+                   answers 409 to anyone else), so it offers no Add. -->
+              @if (proj.is_default) {
+                <p class="text-muted setting-desc">
+                  {{ 'projectDetail.members.personalNotShareable' | transloco }}
+                </p>
+              } @else {
+                <!-- Add Member Form -->
+                <div class="inline-form">
+                  <app-select
+                    size="sm"
+                    [value]="memberUserId()"
+                    (changed)="memberUserId.set($event ?? '')"
+                  >
+                    <option value="">{{ 'projectDetail.members.selectUser' | transloco }}</option>
+                    @for (user of availableUsers(); track user.id) {
+                      <option [value]="user.id">{{ user.display_name }}</option>
+                    }
+                  </app-select>
+                  <app-select
+                    size="sm"
+                    [fullWidth]="false"
+                    [value]="memberRole()"
+                    (changed)="onMemberRoleSelectChange($event)"
+                  >
+                    <option value="editor">{{ 'projectDetail.members.roleEditor' | transloco }}</option>
+                    <option value="viewer">{{ 'projectDetail.members.roleViewer' | transloco }}</option>
+                    <option value="owner">{{ 'projectDetail.members.roleOwner' | transloco }}</option>
+                  </app-select>
+                  <app-button
+                    variant="primary"
+                    size="sm"
+                    [disabled]="!memberUserId()"
+                    (clicked)="addMember()"
+                  >
+                    {{ 'projectDetail.members.add' | transloco }}
+                  </app-button>
+                </div>
+              }
 
               @if (members().length === 0) {
                 <div class="empty-inline">{{ 'projectDetail.members.empty' | transloco }}</div>
@@ -1100,6 +1109,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                             size="sm"
                             [fullWidth]="false"
                             [value]="member.role"
+                            [disabled]="isPersonalOwner(proj, member)"
                             (changed)="onRowMemberRoleChange(member.user_id, $event)"
                           >
                             <option value="owner">{{ 'projectDetail.members.roleOwnerLower' | transloco }}</option>
@@ -1112,7 +1122,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                           <app-button
                             variant="danger"
                             size="sm"
-                            [disabled]="member.role === 'owner' && ownerCount() <= 1"
+                            [disabled]="(member.role === 'owner' && ownerCount() <= 1) || isPersonalOwner(proj, member)"
                             (clicked)="removeMember(member.user_id)"
                           >
                             {{ 'projectDetail.members.remove' | transloco }}
@@ -1206,6 +1216,20 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                 <p class="text-muted setting-desc">
                   {{ 'projectDetail.settings.shareMemoriesDesc' | transloco }}
                 </p>
+                <!-- Personal memory (the note a session keeps about its user):
+                     a project owner can turn it off for sessions here. -->
+                @if (personalMemoryAvailable()) {
+                  <app-checkbox
+                    [checked]="proj.personal_memory_enabled !== false"
+                    [disabled]="isArchived() || !canSetPersonalMemory()"
+                    (changed)="togglePersonalMemory($event)"
+                  >
+                    {{ 'projectDetail.settings.personalMemory' | transloco }}
+                  </app-checkbox>
+                  <p class="text-muted setting-desc">
+                    {{ 'projectDetail.settings.personalMemoryDesc' | transloco }}
+                  </p>
+                }
               </div>
 
               <!-- Workspace Network (admin-only) -->
@@ -2627,6 +2651,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   private readonly router = inject(Router);
   private readonly api = inject(ApiService);
   private readonly capabilities = inject(CapabilitiesService);
+  private readonly personalMemory = inject(PersonalMemoryService);
   private readonly userService = inject(UserService);
   private readonly transloco = inject(TranslocoService);
   private readonly errors = inject(ErrorMessageService);
@@ -3089,6 +3114,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       unavailable: 'unreachable',
       timeout: 'unreachable',
       throttled: 'unreachable',
+      main_cloud_unavailable: 'notConnected',
     };
     return `projectDetail.settings.cloudFolderFailed.${known[kind] ?? 'other'}`;
   }
@@ -3538,6 +3564,20 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     });
   }
 
+  /** Whether the API lets this repository go: not the jobs repo (400), and not
+   *  a personal project's managed vault, which holds its owner's notes and
+   *  personal memory (409, personal_memory §4.8). */
+  canRemoveRepo(project: {is_default?: boolean}, repo: ProjectRepository): boolean {
+    if (repo.role === 'jobs') return false;
+    return !(project.is_default && repo.role === 'knowledge' && repo.is_managed);
+  }
+
+  /** The owner of a personal project can't be removed or given another role
+   *  (409). A pre-lock co-owner shows as owner too; the API decides. */
+  isPersonalOwner(project: {is_default?: boolean}, member: ProjectMember): boolean {
+    return !!project.is_default && member.role === 'owner';
+  }
+
   removeRepo(repoId: string): void {
     this.api.removeProjectRepository(this.projectId, repoId).subscribe(() => {
       this.loadRepos();
@@ -3632,6 +3672,22 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
         this.renameError.set(this.errors.translate(err, 'errors.projects.renameFailed'));
       },
     });
+  }
+
+  /** The installation keeps personal memory (fails closed while loading). */
+  readonly personalMemoryAvailable = computed(() => this.capabilities.personalMemoryAvailable());
+  /** Mirrors the server: the project's owners set the switch; admins pass. */
+  readonly canSetPersonalMemory = computed(
+    () => this.isAdmin() || this.myProjectRole() === 'owner',
+  );
+
+  togglePersonalMemory(checked: boolean): void {
+    if (this.isArchived() || !this.canSetPersonalMemory()) return;
+    this.editError.set(null);
+    this.personalMemory
+      .setProjectSwitch(this.projectId, checked)
+      .then(() => this.api.getProject(this.projectId).subscribe((proj) => this.project.set(proj)))
+      .catch((err: unknown) => this.reportEditFailure(err));
   }
 
   toggleProjectMemory(checked: boolean): void {

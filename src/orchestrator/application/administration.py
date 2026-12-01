@@ -15,6 +15,7 @@ import os
 
 from orchestrator.application import (
     access as access_composition,
+    account_retirement as account_retirement_composition,
     controls as controls_composition,
     preparation as preparation_composition,
     projects as projects_composition,
@@ -28,7 +29,6 @@ from orchestrator.routers import (
     identity as identity_routes,
     infrastructure_admin as infrastructure_admin_routes,
     job_diagnostics as job_diagnostics_routes,
-    provider_credentials as provider_credentials_routes,
     ssh_access as ssh_access_routes,
     subscription_management as subscription_management_routes,
     system_settings as system_settings_routes,
@@ -49,7 +49,6 @@ from orchestrator.services import (
     job_diagnostics as job_diagnostics_operations,
     notification_service as notification_service_module,
     project_provisioning as project_provisioning_operations,
-    provider_credentials as provider_credentials_operations,
     snapshot_service as snapshot_service_module,
     ssh_access as ssh_access_operations,
     subscription_management as subscription_management_operations,
@@ -63,23 +62,6 @@ from orchestrator.services import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def provider_credentials_dependencies(
-    resources: ApplicationResources,
-) -> provider_credentials_routes.ProviderCredentialsDependencies:
-    """Resolve the credential store per invocation.
-
-    ``postgres_db`` is rebound during ``lifespan``; a factory that captured it
-    at import would bind the unconnected instance forever.
-    """
-    return provider_credentials_routes.ProviderCredentialsDependencies(
-        store=resources.postgres_db,
-        operations=provider_credentials_operations.ProviderCredentialDependencies(
-            store=resources.postgres_db
-        ),
-        require_approved_user=auth.require_approved_user,
-    )
 
 
 def subscription_management_dependencies(
@@ -96,6 +78,12 @@ def subscription_management_dependencies(
     )
 
 
+async def _account_model_grants(resources: ApplicationResources, user_id: str):
+    from orchestrator.services.model_grants import account_model_grants
+
+    return await account_model_grants(resources.postgres_db, user_id)
+
+
 def voice_dependencies(
     resources: ApplicationResources,
 ) -> voice_routes.VoiceDependencies:
@@ -107,6 +95,9 @@ def voice_dependencies(
             store=resources.postgres_db,
             logger=logger,
             ledger=resources.usage_ledger,
+            resolve_account_model_grants=lambda user_id: _account_model_grants(
+                resources, user_id
+            ),
         ),
         require_approved_user=auth.require_approved_user,
         require_thread_owner=access.require_thread_owner,
@@ -176,6 +167,12 @@ def user_administration_dependencies(
                 deployment_gates.datasource_scope_auto_attach_v1_enabled
             ),
             datasource_defaults_on_omission=deployment_gates.datasource_defaults_on_omission,
+            personal_memory_enabled=deployment_gates.personal_memory_enabled,
+            retire_account=lambda user_id, requested_by: (
+                account_retirement_composition.retire_account(
+                    resources, user_id, requested_by
+                )
+            ),
         ),
         require_admin=functools.partial(access_composition.require_admin, resources),
         require_approved_user=auth.require_approved_user,

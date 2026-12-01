@@ -793,14 +793,15 @@ async def reload_skills() -> str:
 
 @mcp_tool
 async def list_models() -> str:
-    """List available AI models grouped by provider.
+    """List the AI models you may use, grouped by provider.
 
     Returns model IDs for use in create_job's config_override parameter,
-    e.g. config_override={"llm": {"model": "<model_id>"}}.
-    Also includes preset pairs (strategic + tactical models).
+    e.g. config_override={"llm": {"model": "<model_id>"}}. Models an
+    administrator restricted to other people, or that your model list leaves
+    out, are not listed; a token scoped to one project lists that project's.
 
     Returns:
-        Models grouped by provider with availability status, plus presets
+        Models grouped by provider
     """
     client = _get_client()
     try:

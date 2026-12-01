@@ -15,14 +15,13 @@ import { UserService } from '../../core/services/user.service';
 import { ViewModeService } from '../../core/services/view-mode.service';
 import { ApiService } from '../../core/services/api.service';
 import { SettingsService } from '../../core/services/settings.service';
-import { chatModelLabel, ModelService } from '../../core/services/model.service';
+import { chatModelLabel, listedChatModelIds, ModelService } from '../../core/services/model.service';
 import { CapabilitiesService } from '../../core/services/capabilities.service';
 import { normalizePermissionMode } from '../../core/models/permission-mode';
 import { I18nService, SupportedLang } from '../../core/services/i18n.service';
 import { ChatPreferencesService } from '../../core/services/chat-preferences.service';
 import type { ExpertEditorNavigationState } from '../experts/expert-editor.component';
 import {
-  ApiKeyProvider,
   SubscriptionLogin,
   SubscriptionsStatus,
   SubscriptionUsage,
@@ -56,34 +55,29 @@ import { AppBadgeComponent } from '../../ui/badge';
 import { AppIconComponent } from '../../ui/icon';
 import { MainCloudSettingsComponent } from './main-cloud/main-cloud-settings.component';
 
-const PROVIDERS: { value: ApiKeyProvider; label: string }[] = [
-  { value: 'openai', label: 'OpenAI' },
-  { value: 'anthropic', label: 'Anthropic' },
-  { value: 'google', label: 'Google' },
-  { value: 'groq', label: 'Groq' },
-  { value: 'openrouter', label: 'OpenRouter' },
-  { value: 'mistral', label: 'Mistral' },
-  { value: 'codex', label: 'Codex' },
-  { value: 'vision', label: 'Vision' },
-];
-
 /** One page per section, chosen by the route's `section` data
  * (navigation_fixed_rail.md §5). `subscriptions` and `cloud` are routed under
  * /admin so they inherit its adminGuard. */
 export type SettingsSection =
   | 'general'
   | 'defaults'
-  | 'provider-keys'
   | 'notifications'
   | 'mcp'
   | 'subscriptions'
   | 'cloud';
 
+/** The model preferences whose picker shows a stored value that can't be used. */
+type ModelPreferencePath =
+  | 'default_model'
+  | 'default_auxiliary_model'
+  | 'default_vision_model'
+  | 'default_whisper_model'
+  | 'default_tts_model';
+
 /** Page title per section — the same keys the settings rail labels its entries with. */
 const SECTION_TITLE_KEYS: Record<SettingsSection, string> = {
   general: 'settings.nav.general',
   defaults: 'settings.nav.defaults',
-  'provider-keys': 'settings.nav.providerKeys',
   notifications: 'settings.nav.notifications',
   mcp: 'settings.nav.mcp',
   subscriptions: 'settings.nav.subscriptions',
@@ -222,8 +216,14 @@ const EXPIRY_OPTIONS = [
                   <app-form-field
                     [label]="'settings.voice.provider' | transloco"
                     [hint]="'settings.voice.providerHint' | transloco"
+                    [error]="unavailableHint('default_tts_model', ttsModel())"
                   >
                     <app-select [value]="ttsModel()" (changed)="setTtsModel($any($event))">
+                      @if (storedUnavailable('default_tts_model'); as stale) {
+                        <option [value]="stale" data-testid="pref-tts-unavailable-option">
+                          {{ storedUnavailableLabel('default_tts_model', stale) }}
+                        </option>
+                      }
                       @for (m of modelService.ttsModels(); track m.id) {
                         <option [value]="m.id">
                           {{ m.label
@@ -592,7 +592,7 @@ const EXPIRY_OPTIONS = [
                     >
                       @if (storedUnavailable('default_model'); as stale) {
                         <option [value]="stale" data-testid="pref-model-unavailable-option">
-                          {{ stale }} ({{ 'settings.preferences.unavailable' | transloco }})
+                          {{ storedUnavailableLabel('default_model', stale) }}
                         </option>
                       }
                       @for (group of modelService.models(); track group.group) {
@@ -627,7 +627,7 @@ const EXPIRY_OPTIONS = [
                     >
                       @if (storedUnavailable('default_auxiliary_model'); as stale) {
                         <option [value]="stale">
-                          {{ stale }} ({{ 'settings.preferences.unavailable' | transloco }})
+                          {{ storedUnavailableLabel('default_auxiliary_model', stale) }}
                         </option>
                       }
                       @for (m of modelService.auxiliaryModels(); track m.id) {
@@ -731,11 +731,17 @@ const EXPIRY_OPTIONS = [
                   <app-form-field
                     [label]="'settings.preferences.visionModel' | transloco"
                     [hint]="'settings.preferences.visionHint' | transloco"
+                    [error]="unavailableHint('default_vision_model', prefVisionModel())"
                   >
                     <app-select
                       [value]="prefVisionModel() ?? resolved().default_vision_model ?? ''"
                       (changed)="onPrefChange(prefVisionModel, resolved().default_vision_model, $event)"
                     >
+                      @if (storedUnavailable('default_vision_model'); as stale) {
+                        <option [value]="stale" data-testid="pref-vision-unavailable-option">
+                          {{ storedUnavailableLabel('default_vision_model', stale) }}
+                        </option>
+                      }
                       @for (m of modelService.visionModels(); track m.id) {
                         <option [value]="m.id">
                           {{ m.label
@@ -751,6 +757,7 @@ const EXPIRY_OPTIONS = [
                   <app-form-field
                     [label]="'settings.preferences.whisperModel' | transloco"
                     [hint]="'settings.preferences.whisperHint' | transloco"
+                    [error]="unavailableHint('default_whisper_model', prefWhisperModel())"
                   >
                     <app-select
                       [value]="prefWhisperModel() ?? resolved().default_whisper_model ?? ''"
@@ -758,6 +765,11 @@ const EXPIRY_OPTIONS = [
                         onPrefChange(prefWhisperModel, resolved().default_whisper_model, $event)
                       "
                     >
+                      @if (storedUnavailable('default_whisper_model'); as stale) {
+                        <option [value]="stale" data-testid="pref-whisper-unavailable-option">
+                          {{ storedUnavailableLabel('default_whisper_model', stale) }}
+                        </option>
+                      }
                       @for (m of modelService.whisperModels(); track m.id) {
                         <option [value]="m.id">
                           {{ m.label
@@ -984,86 +996,6 @@ const EXPIRY_OPTIONS = [
                     <app-badge tone="success" size="sm">{{ 'common.saved' | transloco }}</app-badge>
                   }
                 </div>
-              </div>
-            </section>
-          }
-          @case ('provider-keys') {
-            <!-- LLM provider keys: the user's own, used ahead of the system keys.
-                 Not the PAT page (settings.apiKeys.*, linked further down). -->
-            <section class="settings-section">
-              <h2 class="section-title">{{ 'settings.providerKeys.title' | transloco }}</h2>
-              <p class="section-desc">{{ 'settings.providerKeys.desc' | transloco }}</p>
-
-              <!-- Key List -->
-              @if (settingsService.apiKeys().length > 0) {
-                <div class="key-table">
-                  <div class="key-header">
-                    <span class="col-provider">{{ 'settings.providerKeys.colProvider' | transloco }}</span>
-                    <span class="col-prefix">{{ 'settings.providerKeys.colKey' | transloco }}</span>
-                    <span class="col-label">{{ 'settings.providerKeys.colLabel' | transloco }}</span>
-                    <span class="col-updated">{{ 'settings.providerKeys.colUpdated' | transloco }}</span>
-                    <span class="col-action"></span>
-                  </div>
-                  @for (key of settingsService.apiKeys(); track key.id) {
-                    <div class="key-row">
-                      <span class="col-provider">{{ providerLabel(key.provider) }}</span>
-                      <span class="col-prefix mono">{{ key.key_prefix }}...</span>
-                      <span class="col-label">{{ key.label || '-' }}</span>
-                      <span class="col-updated">{{ formatDate(key.updated_at) }}</span>
-                      <span class="col-action">
-                        <app-button variant="danger" size="sm" (clicked)="deleteApiKey(key.provider)">
-                          {{ 'common.delete' | transloco }}
-                        </app-button>
-                      </span>
-                    </div>
-                  }
-                </div>
-              } @else {
-                <p class="empty-state">{{ 'settings.providerKeys.empty' | transloco }}</p>
-              }
-
-              <!-- Set Key Form -->
-              <div class="create-form">
-                <h3 class="form-title">{{ 'settings.providerKeys.addTitle' | transloco }}</h3>
-                <div class="form-row two-col">
-                  <app-select
-                    [value]="keyProvider()"
-                    [disabled]="settingKey()"
-                    (changed)="onKeyProviderChange($event)"
-                  >
-                    @for (p of providers; track p.value) {
-                      <option [value]="p.value">{{ p.label }}</option>
-                    }
-                  </app-select>
-                  <app-input
-                    [value]="keyLabel()"
-                    [placeholder]="'settings.providerKeys.labelPlaceholder' | transloco"
-                    [disabled]="settingKey()"
-                    (changed)="keyLabel.set($event)"
-                  />
-                </div>
-                <div class="form-row">
-                  <app-input
-                    type="password"
-                    [value]="keyValue()"
-                    [placeholder]="'settings.providerKeys.keyPlaceholder' | transloco"
-                    [disabled]="settingKey()"
-                    (changed)="keyValue.set($event)"
-                  />
-                </div>
-                <app-button
-                  variant="primary"
-                  size="md"
-                  [loading]="settingKey()"
-                  [disabled]="settingKey() || !keyValue().trim()"
-                  (clicked)="saveApiKey()"
-                >
-                  {{
-                    settingKey()
-                      ? ('common.saving' | transloco)
-                      : ('settings.providerKeys.saveButton' | transloco)
-                  }}
-                </app-button>
               </div>
             </section>
           }
@@ -1731,23 +1663,12 @@ const EXPIRY_OPTIONS = [
         font-size: 12px;
       }
 
-      /* Key + Token tables */
-      .key-table,
+      /* Token table */
       .token-table {
         margin-bottom: 20px;
         border: 1px solid var(--border-color);
         border-radius: var(--radius-surface);
         overflow: hidden;
-      }
-
-      .key-header,
-      .key-row {
-        display: grid;
-        grid-template-columns: 1.5fr 1.2fr 1.2fr 1fr 90px;
-        padding: 10px 14px;
-        gap: 8px;
-        align-items: center;
-        font-size: 13px;
       }
 
       .token-header,
@@ -1760,7 +1681,6 @@ const EXPIRY_OPTIONS = [
         font-size: 13px;
       }
 
-      .key-header,
       .token-header {
         background: var(--surface-0);
         font-weight: 600;
@@ -1770,7 +1690,6 @@ const EXPIRY_OPTIONS = [
         letter-spacing: 0.06em;
       }
 
-      .key-row,
       .token-row {
         border-top: 1px solid var(--border-color);
       }
@@ -2279,21 +2198,18 @@ const EXPIRY_OPTIONS = [
           grid-template-columns: 1fr;
         }
 
-        /* API-key & MCP-token grids -> one card per row. A fixed 5-/7-column grid
+        /* MCP-token grid -> one card per row. A fixed 7-column grid
          can't fit a phone, and the table wrapper is overflow:hidden, so the
          right-most column (the Delete / Revoke button) was clipped and
          UNREACHABLE. Cards restore every field + a full-width action button. */
-        .key-table,
         .token-table {
           border: none;
           border-radius: 0;
           overflow: visible;
         }
-        .key-header,
         .token-header {
           display: none;
         }
-        .key-row,
         .token-row {
           display: block;
           border: 1px solid var(--border-color);
@@ -2301,13 +2217,11 @@ const EXPIRY_OPTIONS = [
           padding: 12px 14px;
           margin-bottom: 10px;
         }
-        .key-row > span,
         .token-row > span {
           display: block;
           padding: 1px 0;
         }
         /* First cell = card title. */
-        .key-row .col-provider,
         .token-row .col-name {
           font-weight: 600;
           font-size: 14px;
@@ -2317,15 +2231,6 @@ const EXPIRY_OPTIONS = [
         /* Re-label the now-headerless value cells. CSS content: is not scanned by
          the i18n hardcoded-string check and matches the admin-users card
          precedent. */
-        .key-row .col-prefix::before {
-          content: 'Key: ';
-        }
-        .key-row .col-label::before {
-          content: 'Label: ';
-        }
-        .key-row .col-updated::before {
-          content: 'Updated: ';
-        }
         .token-row .col-prefix::before {
           content: 'Token: ';
         }
@@ -2341,22 +2246,18 @@ const EXPIRY_OPTIONS = [
         .token-row .col-expires::before {
           content: 'Expires: ';
         }
-        .key-row span::before,
         .token-row span::before {
           color: var(--text-muted);
           font-weight: 600;
         }
         /* Action cell -> full-width button at the foot of the card. */
-        .key-row .col-action,
         .token-row .col-action {
           margin-top: 12px;
         }
-        .key-row .col-action app-button,
         .token-row .col-action app-button {
           display: block;
           width: 100%;
         }
-        .key-row .col-action ::ng-deep .app-button__btn,
         .token-row .col-action ::ng-deep .app-button__btn {
           width: 100%;
         }
@@ -2516,7 +2417,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
   readonly titleKey = SECTION_TITLE_KEYS[this.section];
 
   // Provider list for dropdown
-  readonly providers = PROVIDERS;
 
   // ── Read-aloud voice ──────────────────────────────────────────────
   /** The TTS model in effect (user override or system default). The resolved
@@ -2867,12 +2767,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
   readonly connectorCopied = signal(false);
   readonly projects = signal<Project[]>([]);
 
-  // API key form state
-  readonly keyProvider = signal<ApiKeyProvider>('openai');
-  readonly keyValue = signal('');
-  readonly keyLabel = signal('');
-  readonly settingKey = signal(false);
-
   // Preferences form state — null = user hasn't overridden, use resolved default
   readonly prefModel = signal<string | null>(null);
   readonly prefAuxModel = signal<string | null>(null);
@@ -3094,7 +2988,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
     this.modelService.load();
     this.settingsService.loadPreferences();
     if (this.section === 'mcp') this.tokenService.loadTokens();
-    if (this.section === 'provider-keys') this.settingsService.loadApiKeys();
     if (this.section === 'defaults') this.loadExpertDefaults();
     // Admin-only loaders (subscriptions) are triggered
     // by the effect in the constructor — that path waits for currentUser()
@@ -3104,10 +2997,6 @@ export class SettingsComponent implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     // A login poll started here must not outlive the view.
     this.stopLoginPoll();
-  }
-
-  providerLabel(provider: string): string {
-    return PROVIDERS.find((p) => p.value === provider)?.label || provider;
   }
 
   formatScope(scope: string): string {
@@ -3206,56 +3095,63 @@ export class SettingsComponent implements OnInit, OnDestroy {
     target.set(next === resolvedValue ? null : next);
   }
 
-  // ── API Keys ──────────────────────────────────────────────────────
-
-  onKeyProviderChange(value: string | null): void {
-    if (value) this.keyProvider.set(value as ApiKeyProvider);
-  }
-
-  saveApiKey(): void {
-    const value = this.keyValue().trim();
-    if (!value) return;
-    this.settingKey.set(true);
-
-    this.settingsService
-      .setApiKey(this.keyProvider(), {
-        api_key: value,
-        label: this.keyLabel().trim() || undefined,
-      })
-      .subscribe({
-        next: () => {
-          this.keyValue.set('');
-          this.keyLabel.set('');
-          this.settingKey.set(false);
-        },
-        error: () => this.settingKey.set(false),
-      });
-  }
-
-  deleteApiKey(provider: string): void {
-    this.settingsService.deleteApiKey(provider).subscribe();
-  }
-
   // ── Preferences ───────────────────────────────────────────────────
 
-  /** The stored value of an unavailable model preference, so the select can
-   * show it instead of going blank; null when the stored value is fine. */
-  storedUnavailable(path: 'default_model' | 'default_auxiliary_model'): string | null {
-    if (!this.unavailablePrefs()[path]) return null;
-    return this.settingsService.preferences()[path] ?? null;
+  /** The ids each model preference's picker offers: this user's list. */
+  private listedPreferenceIds(path: ModelPreferencePath): Set<string> {
+    switch (path) {
+      case 'default_model':
+        return listedChatModelIds(this.modelService.models());
+      case 'default_auxiliary_model':
+        return new Set(this.modelService.auxiliaryModels().map((m) => m.id));
+      case 'default_vision_model':
+        return new Set(this.modelService.visionModels().map((m) => m.id));
+      case 'default_whisper_model':
+        return new Set(this.modelService.whisperModels().map((m) => m.id));
+      case 'default_tts_model':
+        return new Set(this.modelService.ttsModels().map((m) => m.id));
+    }
+  }
+
+  /** The stored value of a model preference that can't be used — the server
+   * flags it (`_unavailable`: it can no longer run, or `not_allowed`) or it is
+   * missing from this user's list — so the select can show it instead of
+   * going blank; null when the stored value is fine. */
+  storedUnavailable(path: ModelPreferencePath): string | null {
+    const stored = this.settingsService.preferences()[path] ?? null;
+    if (!stored) return null;
+    if (this.unavailablePrefs()[path]) return stored;
+    if (this.modelService.loaded() && !this.listedPreferenceIds(path).has(stored)) return stored;
+    return null;
+  }
+
+  /** Option text for {@link storedUnavailable}: "<id> — not available to you"
+   * when the user may not use it (or it is just missing from their list),
+   * "<id> (unavailable)" when it can no longer run. */
+  storedUnavailableLabel(path: ModelPreferencePath, stale: string): string {
+    const reason = this.unavailablePrefs()[path];
+    if (!reason || reason === 'not_allowed') {
+      return this.transloco.translate('common.modelNotAvailable', { model: stale });
+    }
+    return `${stale} (${this.transloco.translate('settings.preferences.unavailable')})`;
   }
 
   /** Warning under a model field while it still shows a stored preference
-   * that can no longer run. */
+   * that can no longer run, or that this user may not use. */
   unavailableHint(path: string, current: string | null): string {
-    if (!this.unavailablePrefs()[path] || !current) return '';
+    const reason = this.unavailablePrefs()[path];
+    if (!reason || !current) return '';
     const prefs = this.settingsService.preferences();
     const stored =
       path === 'persistent_agent.model'
         ? prefs.persistent_agent?.model
         : (prefs as Record<string, unknown>)[path];
     if (current !== stored) return '';
-    return this.transloco.translate('settings.preferences.modelUnavailable', { model: current });
+    const key =
+      reason === 'not_allowed'
+        ? 'settings.preferences.modelNotAllowed'
+        : 'settings.preferences.modelUnavailable';
+    return this.transloco.translate(key, { model: current });
   }
 
   /** The server's refusal (it names the model) or a generic failure line. */

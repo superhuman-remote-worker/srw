@@ -37,8 +37,10 @@ todos:
       - Hard rules (things explicitly forbidden or required) → notes/task_rules.md under "## Hard Rules"
       - Delivery expectations (what "done" looks like) → notes/task_rules.md under "## Acceptance Criteria"
 
+      {% if has_tool("memory_search") -%}
       The memory system also recalls key context automatically across compaction.
 
+      {% endif -%}
       COMPLETION CRITERIA: Critical rules recorded in notes/task_rules.md under the four
       categories above. The brief and instructions in the opening message have been read in full.
       {%- endif %}

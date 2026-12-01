@@ -74,6 +74,7 @@ from shared.runtime.core.loader import (
 from shared.runtime.core.tool_policy import normalize_tool_policy
 from shared.runtime_actor import RuntimeActorContext
 from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
+from shared.personal_memory import GRANT_KEY as PERSONAL_MEMORY_GRANT_KEY
 from shared.session_subagent_batch import (
     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT,
     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY,
@@ -993,6 +994,7 @@ class SessionAttachCoordinator:
         workspace_runtime_incarnation: Any = ATTACH_WORKSPACE_IDENTITY_UNSET,
         session_subagent_batch_settle_contract: Any = None,
         session_subagent_fanout: Any = None,
+        personal_memory_grant: Any = None,
     ) -> None:
         """Exception-safe attach transaction around the full construction tail."""
 
@@ -1020,6 +1022,7 @@ class SessionAttachCoordinator:
                     session_subagent_batch_settle_contract
                 ),
                 session_subagent_fanout=session_subagent_fanout,
+                personal_memory_grant=personal_memory_grant,
             )
         except BaseException as exc:
             context = self._cleanup_context
@@ -1096,6 +1099,7 @@ class SessionAttachCoordinator:
         workspace_runtime_incarnation: Any = ATTACH_WORKSPACE_IDENTITY_UNSET,
         session_subagent_batch_settle_contract: Any = None,
         session_subagent_fanout: Any = None,
+        personal_memory_grant: Any = None,
     ) -> None:
         """Create and attach a PersistentSession for the given thread.
 
@@ -1774,6 +1778,13 @@ class SessionAttachCoordinator:
             datasources=datasources_dict,
             knowledge_bindings=knowledge_bindings,
             runtime_actor=runtime_actor_context,
+            # Decided once by the orchestrator (personal_memory.md §4.2); only
+            # a human session's credential can use it.
+            personal_memory_grant=(
+                dict(personal_memory_grant)
+                if isinstance(personal_memory_grant, dict)
+                else None
+            ),
             _datasource_clients=datasource_clients,
             # Raw payload kept as the live-change diff baseline (Slice B).
             datasource_configs=list(datasources or []),
@@ -2865,6 +2876,7 @@ class SessionAttachCoordinator:
                     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY
                 ),
                 "session_subagent_fanout": request.get(SESSION_SUBAGENT_FANOUT_KEY),
+                "personal_memory_grant": request.get(PERSONAL_MEMORY_GRANT_KEY),
                 "session_runtime_generation": runtime_generation,
                 "session_runtime_attach_token": attach_token,
             }

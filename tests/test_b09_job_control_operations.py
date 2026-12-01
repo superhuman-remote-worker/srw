@@ -351,6 +351,118 @@ async def test_delete_still_answers_503_when_the_teardown_never_settles():
     store.delete_job.assert_not_awaited()
 
 
+def _repository_job(status):
+    """A job with its own repository, as every Delete of a real job has."""
+    return {
+        **_DELETE_JOB,
+        "status": status,
+        "repo_name": f"job-{_JOB_ID[:8]}",
+    }
+
+
+@pytest.mark.asyncio
+async def test_delete_of_a_job_in_review_refuses_before_anything_is_deleted():
+    # 2026-11-28 on k3d: 29 of 29 jobs in review answered 500 and had lost
+    # their repository by then. The row-delete guard refuses a kept
+    # workspace; Delete now asks its question before the first effect.
+    store = _delete_store(_job_row("pending_review", "released"))
+    store.job_workspace_delete_blocker = AsyncMock(return_value="kept")
+    cleanup = AsyncMock()
+    repository = AsyncMock(return_value=True)
+    operations = _controls(
+        store,
+        archive_and_cleanup_workspace=cleanup,
+        revoke_and_delete_managed_repository=repository,
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(
+            _JOB_ID, caller=_OWNER, job=_repository_job("pending_review")
+        )
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail["code"] == "job_workspace_kept"
+    assert "Cancel the job first" in raised.value.detail["message"]
+    store.job_workspace_delete_blocker.assert_awaited_once_with(_JOB_ID)
+    cleanup.assert_not_awaited()
+    repository.assert_not_awaited()
+    store.delete_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delete_of_a_finished_job_asks_after_its_teardown_and_before_the_repository():
+    # A finished job's own teardown may still be settling: the workspace step
+    # runs (and may wait), then the question is asked before the repository.
+    events: list[str] = []
+    store = _delete_store(_job_row("completed", "deleted"))
+    store.job_workspace_delete_blocker = AsyncMock(
+        side_effect=lambda *_a: events.append("ask") or "releasing"
+    )
+    cleanup = AsyncMock(side_effect=lambda *_a: events.append("workspace"))
+    repository = AsyncMock(return_value=True)
+    operations = _controls(
+        store,
+        archive_and_cleanup_workspace=cleanup,
+        revoke_and_delete_managed_repository=repository,
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(
+            _JOB_ID, caller=_OWNER, job=_repository_job("completed")
+        )
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail["code"] == "job_workspace_releasing"
+    assert events == ["workspace", "ask"]
+    repository.assert_not_awaited()
+    store.delete_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delete_goes_through_when_nothing_keeps_the_workspace():
+    store = _delete_store(_job_row("completed", "deleted"))
+    store.job_workspace_delete_blocker = AsyncMock(return_value=None)
+    repository = AsyncMock(return_value=True)
+    operations = _controls(store, revoke_and_delete_managed_repository=repository)
+
+    result = await operations.delete(
+        _JOB_ID, caller=_OWNER, job=_repository_job("completed")
+    )
+
+    assert result["status"] == "deleted"
+    repository.assert_awaited_once()
+    store.delete_job.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "constraint",
+    (
+        "managed_repository_terminal_workspace_cleanup_required_before_owner_delete",
+        "managed_repository_legacy_workspace_cleanup_required_before_owner_delete",
+    ),
+)
+async def test_the_guards_own_workspace_refusal_is_a_409_not_a_500(constraint):
+    # The read covers the plain case; whatever it does not cover still reaches
+    # the guard, and its answer is a known state, not an internal error.
+    import asyncpg
+
+    refusal = asyncpg.CheckViolationError("workspace cleanup required")
+    refusal.constraint_name = constraint
+    store = _delete_store(_job_row("completed", "deleted"))
+    store.job_workspace_delete_blocker = AsyncMock(return_value=None)
+    store.delete_job = AsyncMock(side_effect=refusal)
+    operations = _controls(store)
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(
+            _JOB_ID, caller=_OWNER, job=_repository_job("completed")
+        )
+
+    assert raised.value.status_code == 409
+    assert raised.value.detail["code"] == "job_workspace_kept"
+
+
 @pytest.mark.asyncio
 async def test_delete_answers_503_when_the_retry_fails_too():
     store = _delete_store(_job_row("completed", "deleted"))

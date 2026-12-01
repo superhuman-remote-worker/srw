@@ -266,6 +266,7 @@ describe('JobCreateComponent project picker', () => {
       createJob: vi.fn().mockReturnValue(of({id: 'job-1'})),
     };
     const router = {navigate: vi.fn().mockResolvedValue(true)};
+    const models = {load: vi.fn()};
     TestBed.resetTestingModule();
     TestBed.configureTestingModule({
       providers: [
@@ -279,7 +280,7 @@ describe('JobCreateComponent project picker', () => {
         {provide: Router, useValue: router},
         {provide: UserService, useValue: {currentUserId: signal('user-1'), currentUser: signal(null)}},
         {provide: ErrorMessageService, useValue: errors},
-        {provide: ModelService, useValue: {load: vi.fn()}},
+        {provide: ModelService, useValue: models},
         {provide: ViewportService, useValue: {isMobile: signal(false)}},
         {
           provide: CapabilitiesService,
@@ -293,7 +294,7 @@ describe('JobCreateComponent project picker', () => {
     TestBed.overrideComponent(JobCreateComponent, {set: {imports: [], template: ''}});
     const fixture = TestBed.createComponent(JobCreateComponent);
     fixture.detectChanges();
-    return {fixture, component: fixture.componentInstance, api, errors, router};
+    return {fixture, component: fixture.componentInstance, api, errors, router, models};
   }
 
   const ACTIVE_PROJECT = {
@@ -354,6 +355,23 @@ describe('JobCreateComponent project picker', () => {
     expect(component.selectedProjectId()).toBe('proj-archived');
     expect(component.selectedProjectIsArchived()).toBe(true);
     expect(component.projects().map((p) => p.id)).toEqual(['proj-1', 'proj-archived']);
+  });
+
+  it('loads the models the user may use in the preselected default project, then in a picked one', () => {
+    const {component, fixture, models} = setup(null);
+    fixture.detectChanges();
+    expect(models.load).toHaveBeenLastCalledWith('proj-1');
+
+    component.onProjectIdChange('');
+    fixture.detectChanges();
+    expect(component.selectedProjectId()).toBeNull();
+    expect(models.load).toHaveBeenLastCalledWith(null);
+  });
+
+  it('loads the models for a deep-linked project', () => {
+    const {fixture, models} = setup('proj-archived', ARCHIVED_PROJECT);
+    fixture.detectChanges();
+    expect(models.load).toHaveBeenLastCalledWith('proj-archived');
   });
 
   it('falls back to the default project when the deep link is gone for good', () => {

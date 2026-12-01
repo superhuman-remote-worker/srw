@@ -66,7 +66,6 @@ function createMocks() {
     };
 
     const mockSettings: any = {
-        apiKeys: signal([]),
         preferences: signal({}),
         updatePreferences: vi.fn().mockReturnValue(of({status: 'ok'})),
     };
@@ -1125,6 +1124,21 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(sessionCard.textContent).toContain('Waiting for scheduling');
         expect(sessionCard.querySelectorAll('app-icon-button').length).toBeGreaterThanOrEqual(2);
         expect(deleteButton(fixture.nativeElement as HTMLElement, 't-startup').disabled).not.toBe(true);
+    });
+
+    it('says an ended session ended with a tag instead of dimming its card', async () => {
+        serveThreadLists(mocks.mockHttp, [
+            makeThread({id: 't-ended', status: 'ended'}),
+            makeThread({id: 't-active', status: 'active'}),
+        ]);
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        fixture.detectChanges();
+        await settle(fixture);
+        const host = fixture.nativeElement as HTMLElement;
+
+        const tag = card(host, 't-ended').querySelector('[data-testid="session-ended-tag"]');
+        expect(tag).not.toBeNull();
+        expect(card(host, 't-active').querySelector('[data-testid="session-ended-tag"]')).toBeNull();
     });
 
     it('shows the reworded readiness deadline copy on a Session', async () => {

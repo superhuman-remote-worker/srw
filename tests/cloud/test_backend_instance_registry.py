@@ -10,6 +10,7 @@ from orchestrator.services.cloud.backend_instance_authority import (
     main_cloud_installation_proof_sha256,
 )
 from orchestrator.services.cloud.instance_registry import (
+    MainCloudAuthorityUnavailable,
     activate_main_cloud_config,
     build_attested_main_cloud_candidate,
     initialize_main_cloud_instance_authority,
@@ -128,6 +129,93 @@ async def test_candidate_prepares_provisional_instance_before_remote_attestation
     assert candidate.backend_instance_id == _A
     assert backend.backend_instance_id is None
     assert events == [("prepare", _A), ("initialize", None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("configured", "initialized", "proof", "reason"),
+    [
+        (True, True, None, "no_installation_identity"),
+        (True, False, None, "unreachable"),
+        (False, False, None, "not_configured"),
+    ],
+)
+async def test_a_candidate_that_does_not_attest_says_why(
+    monkeypatch: pytest.MonkeyPatch,
+    configured: bool,
+    initialized: bool,
+    proof: str | None,
+    reason: str,
+) -> None:
+    """The admin Main cloud page words the reason
+    (external_nextcloud_gives_srw_no_installation_proof)."""
+    import orchestrator.services.cloud.instance_registry as registry
+
+    class _Backend(FakeMainCloudBackend):
+        backend_id = "nextcloud"
+
+        @property
+        def is_configured(self) -> bool:
+            return configured
+
+        async def ensure_initialized(self) -> bool:
+            self._installation_proof_sha256 = proof
+            return initialized
+
+    backend = _Backend(start_initialized=False)
+    authority = _authority()
+    settings = type("Settings", (), {"backend_id": "nextcloud"})()
+    monkeypatch.setattr(registry, "load_main_cloud_config", lambda **_kwargs: settings)
+    monkeypatch.setattr(registry, "main_cloud_selected", lambda: True)
+    monkeypatch.setattr(
+        registry, "main_cloud_secret_references", lambda *_a: authority.secret_refs
+    )
+    monkeypatch.setattr(
+        registry, "main_cloud_routing_snapshot", lambda _s: authority.routing
+    )
+    monkeypatch.setattr(registry, "build_backend_from_config", lambda _s: backend)
+
+    with pytest.raises(registry.MainCloudAuthorityUnavailable) as raised:
+        await build_attested_main_cloud_candidate(backend_instance_id=_A)
+
+    assert raised.value.reason == reason
+    assert registry.authority_unavailable_reason(raised.value) == reason
+    assert registry.authority_unavailable_reason(RuntimeError("x")) == "other"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(RuntimeError("connection refused"), id="any-error"),
+        pytest.param(
+            MainCloudAuthorityUnavailable("unreachable", "did not initialize"),
+            id="unreachable",
+        ),
+    ],
+)
+def test_a_deployment_without_a_main_cloud_is_not_configured(
+    monkeypatch: pytest.MonkeyPatch, exc: BaseException
+) -> None:
+    """Its fallback (a development OpenCloud at localhost) looks configured
+    and only ever fails to answer; the page must not call that unreachable."""
+    import orchestrator.services.cloud.instance_registry as registry
+
+    monkeypatch.setattr(registry, "main_cloud_selected", lambda: False)
+    assert registry.authority_unavailable_reason(exc) == "not_configured"
+
+
+@pytest.mark.parametrize("reason", ["unreachable", "no_installation_identity", "other"])
+def test_a_retained_installation_keeps_its_reason(
+    monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """After a restart the active installation is re-attested by the router,
+    which raises its own refusal; the page still says why."""
+    import orchestrator.services.cloud.instance_registry as registry
+    from orchestrator.services.cloud import RetainedInstallationNotAttested
+
+    monkeypatch.setattr(registry, "main_cloud_selected", lambda: True)
+    exc = RetainedInstallationNotAttested(reason, backend="nextcloud")
+    assert registry.authority_unavailable_reason(exc) == reason
 
 
 @pytest.mark.asyncio
@@ -1022,6 +1110,10 @@ def test_startup_hands_a_failed_authority_to_the_retry_task():
     source = inspect.getsource(lifecycle.bind_services)
     assert "await establish_main_cloud_authority(resources, _legacy_overlay)" in source
     assert "resources.main_cloud_authority_retry = _retry_authority" in source
+    # The admin page's reason is recorded at the failure and kept current by
+    # every retry, and cleared by the one that succeeds.
+    assert source.count("resources.main_cloud_authority_unavailable = (") == 2
+    assert "resources.main_cloud_authority_unavailable = None" in source
     started = inspect.getsource(background_tasks.start_background_tasks)
     assert '"main_cloud_authority_retry"' in started
     assert "resources.main_cloud_authority_retry" in started

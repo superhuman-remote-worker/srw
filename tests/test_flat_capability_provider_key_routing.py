@@ -88,7 +88,7 @@ class _Store:
         self.defaults = DEFAULTS if defaults is None else defaults
         self.keys = {"openrouter": OR_KEY} if keys is None else keys
 
-    async def resolve_api_keys_for_job(self, *, user_id=None, project_id=None):
+    async def resolve_system_api_keys(self):
         return dict(self.keys)
 
     async def get_user_settings(self, user_id):

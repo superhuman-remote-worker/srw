@@ -42,7 +42,10 @@ from shared.runtime.core.srw_manifest_config import (
 )
 
 from orchestrator.services.expert_catalog_contracts import ExpertCatalogDependencies
-from orchestrator.services.model_availability import stale_account_model_reason
+from orchestrator.services.model_availability import (
+    REASON_NOT_ALLOWED,
+    stale_account_model_reason,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -524,12 +527,23 @@ class ExpertCatalogService:
     ) -> dict[str, dict[str, Any]]:
         """Combine the expert's own pins with the user's account default_model and
         the system registry chat default (``resolve_default_for_capability`` — the
-        same source dispatch uses)."""
+        same source dispatch uses).
+
+        Both defaults go through the user's model grants (save scope, ``None``
+        for an admin), as at admission: a personal default the user may no
+        longer use is skipped, and a system default their list leaves out
+        shows the model their run falls back to (restricted_models.md § The
+        default order)."""
+        from orchestrator.services import model_grants
+        from shared.runtime.core.model_access import model_allowed
+
         account_default = None
+        grants = None
         if user_id:
             settings = await self.store.get_user_settings(str(user_id)) or {}
             account_default = settings.get("default_model")
-        system_default = await self.store.resolve_default_for_capability("chat")
+            grants = await model_grants.account_model_grants(self.store, str(user_id))
+        system_default = await model_grants.allowed_default(self.store, "chat", grants)
         # Same rule as dispatch (resolve_default_models): a stored default that
         # can no longer run gives way to the system default, so the form shows
         # what will actually run — and which preference was skipped.
@@ -541,6 +555,8 @@ class ExpertCatalogService:
                 capability="chat",
                 store=self.store,
             )
+            if reason is None and not model_allowed(str(account_default), grants):
+                reason = REASON_NOT_ALLOWED
             if reason is not None:
                 skipped = {"model": str(account_default), "reason": reason}
                 account_default = None
@@ -1169,6 +1185,93 @@ class ExpertCatalogService:
                     ),
                 )
 
+    async def require_visible_skill_refs(
+        self, config: dict[str, Any] | None, *, user: dict[str, Any]
+    ) -> None:
+        """Every skill a ``skills:`` list names by ``$ref`` must exist for the
+        AUTHOR: a name in their default list (their own, a global or a bundled
+        skill, hidden bundled ones included) or the id of a DB skill they own
+        or that is global -- 422 otherwise, so a typo shows at save and not as
+        a refused job later (expert_skills.md D3/R4). Admins get no extra
+        reach: a skill someone else keeps private would refuse every other
+        runner anyway. Checks the fragment's own list and each roster entry's.
+        """
+        from shared.runtime.core.expert_skills import (
+            SKILLS_KEY,
+            declared_skill_ids,
+            is_uuid_ref,
+        )
+        from shared.runtime.core.skill_format import SKILL_MD, skill_dir_under
+
+        fragment = config or {}
+        lists: list[Any] = [fragment.get(SKILLS_KEY)]
+        subagents = fragment.get("subagents")
+        roster = subagents.get("roster") if isinstance(subagents, dict) else None
+        for entry in (roster or {}).values() if isinstance(roster, dict) else []:
+            if isinstance(entry, dict):
+                lists.append(entry.get(SKILLS_KEY))
+        names = {
+            str(entry["$ref"])
+            for value in lists
+            if isinstance(value, list)
+            for entry in value
+            if isinstance(entry, dict)
+            and isinstance(entry.get("$ref"), str)
+            and not is_uuid_ref(entry["$ref"])
+        }
+        # A name defined inline in the same list is a repeat, not a lookup.
+        for value in lists:
+            for entry in value if isinstance(value, list) else []:
+                inline = entry.get("inline") if isinstance(entry, dict) else None
+                for item in (inline or {}).get("files") or []:
+                    if isinstance(item, dict) and item.get("path") == SKILL_MD:
+                        from shared.runtime.core.skill_format import (
+                            SkillFormatError,
+                            parse_skill_md,
+                            skill_identity,
+                        )
+
+                        try:
+                            names.discard(
+                                skill_identity(parse_skill_md(item["content"])[0])[0]
+                            )
+                        except (SkillFormatError, KeyError, TypeError):
+                            pass
+        user_id = str(user["id"])
+        if names:
+            if self.state.skills is None:
+                self.state.skills = self.scan_skills()
+            known = {s.name for s in self.state.skills}
+            known |= {
+                str(r.get("name"))
+                for r in await self.store.list_skills_visible(user_id=user_id)
+            }
+            root = self.deps.get_config_dir() / "skills"
+            for name in sorted(names - known):
+                try:
+                    exists = (skill_dir_under(root, name) / SKILL_MD).is_file()
+                except ValueError:
+                    exists = False
+                if not exists:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            f"skills: $ref {name!r} names no skill you can see "
+                            "(your own, a global one or a bundled one)"
+                        ),
+                    )
+        ids = declared_skill_ids([fragment])
+        if ids:
+            found = await self.prefetch_skill_refs([fragment], user_id=user_id)
+            for skill_id in sorted(ids - set(found)):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"skills: $ref {skill_id!r} is not a skill visible to you "
+                        "(own it, or pick a global one)"
+                    ),
+                )
+
     def scan_skills(self) -> list[SkillInfo]:
         """Scan config/skills/<name>/SKILL.md for bundled skills.
 
@@ -1314,7 +1417,12 @@ class ExpertCatalogService:
 
         menu: list[dict[str, Any]] = []
         files: dict[str, dict[str, str]] = {}
+        # Which side won each name: a declared ``$ref`` that resolves to a DB
+        # skill delivers a bound body verbatim (expert_skills.md D5). Dropped
+        # from the frozen payload by resolve_config.
+        sources: dict[str, str] = {}
         for row in menu_rows:
+            sources[row["name"]] = "bundled" if row["_source"] == "bundled" else "db"
             menu.append(
                 {
                     "id": row.get("id"),
@@ -1333,7 +1441,42 @@ class ExpertCatalogService:
             else:
                 files[row["name"]] = await self.store.get_skill_files(row["_ref"])
 
-        return {"menu": menu, "files": files}
+        return {"menu": menu, "files": files, "sources": sources}
+
+    async def prefetch_skill_refs(
+        self, fragments: list[Any], *, user_id: str | None
+    ) -> dict[str, dict[str, Any]]:
+        """The DB skills a ``skills:`` declaration names by id, as the runner
+        may see them (owned or global, like the default list; admins get no
+        extra reach here). ``{id: {name, description, ..., files, source}}``.
+
+        Names are resolved from the default list itself (``gather_in_scope_skills``)
+        and from the bundled folder, so only ids need a database read. An id
+        the runner cannot see is simply absent; resolution refuses it with a
+        message naming the entry (expert_skills.md D3).
+        """
+        from shared.runtime.core.expert_skills import declared_skill_ids
+
+        ids = declared_skill_ids(fragments)
+        if not ids or not user_id:
+            return {}
+        found: dict[str, dict[str, Any]] = {}
+        for skill_id in sorted(ids):
+            try:
+                row = await self.store.get_skill_by_id(skill_id)
+            except Exception:  # noqa: BLE001 - a malformed id is just unseen
+                row = None
+            if not row or not (
+                row.get("is_global") is True
+                or str(row.get("owner_id") or "") == str(user_id)
+            ):
+                continue
+            found[skill_id] = {
+                **skill_row_to_meta(row),
+                "files": await self.store.get_skill_files(str(row["id"])),
+                "source": "db",
+            }
+        return found
 
     def bundled_expert_bundle(self, expert_id: str) -> dict[str, Any] | None:
         """Portable bundle from a bundled (disk) expert: raw config.yaml fragment

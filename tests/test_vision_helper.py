@@ -270,6 +270,8 @@ def vision_env(monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OPENAI_API_KEY", "sk-openai")
+    # Dispatch always names the model; without one vision is off.
+    monkeypatch.setenv("VISION_MODEL", "gpt-4o")
     return monkeypatch
 
 

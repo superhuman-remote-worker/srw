@@ -3338,11 +3338,21 @@ nextcloud:
       limits:
         memory: "256Mi"
         cpu: "500m"
+  # Browsers that open the cloud without a Nextcloud session go straight to
+  # Keycloak, and on to the page they asked for when Keycloak already knows
+  # them (user_oidc's allow_multiple_user_backends=0, set by the setup hook
+  # on every start). false shows Nextcloud's own login page with its "Login
+  # with Keycloak" button instead. Either way a local Nextcloud account
+  # (admin) can sign in at /login?direct=1, and basic auth and app passwords
+  # are not affected.
+  skipLoginPage: true
   apache:
     # Apache prefork workers, one PHP process each (the image's default is
     # 150). Sized for the 2-core limit below: a burst queues in Apache rather
     # than starting more PHP processes than the CPU and memory limits serve.
-    # Raise it with the CPU limit; prefork caps it at 256.
+    # Raise it with the CPU limit; prefork caps it at 256. The chart also
+    # turns HTTP keep-alive off, so a worker is free for the next queued
+    # request as soon as it has answered.
     maxRequestWorkers: 32
   rateLimits:
     # Nextcloud's per-user share-creation limit. agent-service creates every
@@ -4478,6 +4488,27 @@ llm:
     #           reconcile: true             # this catalog row's fields
     #   defaults:
     #     chat: {model: "RedHatAI/gemma-4-31B-it-FP8-Dynamic", reconcile: true}
+    #
+    # -- Who may use a catalog model: any model entry (systemModels[] or
+    # systemEndpoints[].models[]) may say `access: restricted`, or
+    # `access: everyone` (the default). A restricted model is open only to the
+    # users and projects an admin lists for it in Admin → Models → Access;
+    # Helm never names them, so the list survives every upgrade. A new row
+    # takes the value when it is inserted; an existing row only when its entry
+    # has `reconcile: true` (then switching it back in the UI is reverted on
+    # the next upgrade, and an entry WITHOUT `access` leaves a UI restriction
+    # alone). Refused, logged and recorded under `refused` in the
+    # `helm.reconcile` row — never a failed upgrade: an invalid value (the
+    # whole entry is skipped, so a typo never adds the model open to
+    # everyone), `restricted` on an embedding- or rerank-only row, and
+    # `restricted` on a row a system default names (a restricted model can't
+    # be a default; the rest of the entry still applies).
+    #
+    #   systemModels:
+    #     - provider: anthropic
+    #       id: claude-opus-5-5
+    #       access: restricted
+    #       reconcile: true
 
     # -- Resource requests for the short-lived seed Job pod.
     resources:
@@ -4496,6 +4527,19 @@ llm:
 # for embeddings — no separate citation DB, role, or embedding config.
 # `llmUrl` / `llmModel` / `reasoningLevel` for the verifier are passed via job
 # `config_override` at dispatch (default set in Admin → Models).
+
+# =============================================================================
+# Personal memory
+# =============================================================================
+# A note the session agent keeps about its user, stored as memory/MEMORY.md
+# at the root of the user's personal vault (git is its source of truth; the
+# orchestrator mirrors it for reading). Off while the feature is built; a
+# project's switch and each user's pause turn it off further.
+personalMemory:
+  enabled: false
+  # The memory review after a quiet session runs on request only; the
+  # automatic run stays off until the evals say it helps.
+  autoReview: false
 
 # =============================================================================
 # Email / Notifications

@@ -4,6 +4,7 @@ import {TestBed} from '@angular/core/testing';
 import {of} from 'rxjs';
 import {UserService} from './user.service';
 import {SettingsService} from './settings.service';
+import {ModelService} from './model.service';
 import {ViewModeService} from './view-mode.service';
 import {User, UserSettings} from '../models/api.model';
 
@@ -59,10 +60,13 @@ function configure(
       ViewModeService,
       {provide: UserService, useValue: userMock},
       {provide: SettingsService, useValue: settingsMock},
+      {provide: ModelService, useValue: modelServiceMock},
     ],
   });
   return settingsMock;
 }
+
+const modelServiceMock = {reload: vi.fn()};
 
 describe('ViewModeService', () => {
   beforeEach(() => {
@@ -170,6 +174,19 @@ describe('ViewModeService', () => {
       service.setMode('me');
 
       expect(settingsMock.updatePreferences).toHaveBeenCalledWith({admin_view_mode: 'me'});
+    });
+
+    it('reloads the model list when the mode changes, not when it stays', () => {
+      const userMock = buildUserServiceMock(ADMIN_USER);
+      configure(userMock);
+      const service = TestBed.inject(ViewModeService);
+      TestBed.tick();
+      modelServiceMock.reload.mockClear();
+
+      service.setMode('me');
+      service.setMode('me');
+
+      expect(modelServiceMock.reload).toHaveBeenCalledTimes(1);
     });
 
     it('adopts the server value once preferences load and refreshes the mirror', () => {

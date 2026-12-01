@@ -1,0 +1,222 @@
+"""An in-memory forge for personal memory tests.
+
+It stands in for the ``GiteaClient`` calls the memory service makes
+(``read_text_file``, ``commit_text_file``, ``commit_exists``, ``get_commits``)
+and answers as Gitea 1.22.6 did in the k3d probe of 2026-11-21
+(knowledge-base/knowledge/features/personal_memory.md §4.1, "Measured on
+k3d"):
+
+* a stale blob id is refused (422), and so is a create over an existing path;
+* an update of a missing path is answered 500 and changes nothing;
+* a commit that collides with another commit to the same repository is
+  answered 500 and changes nothing (``collide``);
+* a commit can land and lose its answer (``lose_answer``);
+* an unknown commit and a missing file are each answered 404.
+
+Outcomes are scripted per commit with :meth:`ForgeFake.script`; anything not
+scripted behaves like a healthy forge.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import itertools
+from collections import deque
+from dataclasses import dataclass, field
+
+from orchestrator.services.gitea import FileCommit, FileRead
+
+
+def blob_id(text: str) -> str:
+    data = text.encode("utf-8")
+    return hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest()
+
+
+@dataclass
+class _Commit:
+    sha: str
+    message: str
+    files: dict[str, str]
+    date: str
+
+
+@dataclass
+class _Repo:
+    branch: str
+    commits: list[_Commit] = field(default_factory=list)
+
+    @property
+    def files(self) -> dict[str, str]:
+        return dict(self.commits[-1].files) if self.commits else {}
+
+
+class ForgeFake:
+    def __init__(self) -> None:
+        self.repos: dict[str, _Repo] = {}
+        self.is_initialized = True
+        self.down = False
+        self._outcomes: deque[str] = deque()
+        self._counter = itertools.count(1)
+        self.commit_calls: list[dict] = []
+        self.reads = 0
+
+    # -- setup ------------------------------------------------------------
+
+    def add_repo(self, name: str, branch: str = "main") -> None:
+        self.repos[name] = _Repo(branch=branch)
+        self._land(name, "initial", {"knowledge/index.md": "# Vault\n"})
+
+    def recreate(self, name: str) -> None:
+        """Deleted and created again: same name, new history."""
+        self.add_repo(name, self.repos[name].branch)
+
+    def write_outside(self, name: str, path: str, text: str | None) -> str:
+        """A commit made in the forge, not by SRW."""
+        files = self.repos[name].files
+        if text is None:
+            files.pop(path, None)
+        else:
+            files[path] = text
+        return self._land(name, "Update MEMORY.md", files)
+
+    def script(self, *outcomes: str) -> None:
+        """Outcomes of the next commits, in order: ``ok``, ``collide`` (500,
+        nothing changes), ``lose_answer`` (lands, answered 500) or ``down``
+        (no answer, nothing changes)."""
+        self._outcomes.extend(outcomes)
+
+    def text(self, name: str, path: str) -> str | None:
+        return self.repos[name].files.get(path)
+
+    def log(self, name: str, path: str | None = None) -> list[str]:
+        """Commit messages, newest first, of the commits that changed ``path``."""
+        return [c["message"] for c in self._history(name, path)]
+
+    # -- internals --------------------------------------------------------
+
+    def _land(self, name: str, message: str, files: dict[str, str]) -> str:
+        sha = hashlib.sha1(f"commit {next(self._counter)}".encode()).hexdigest()
+        self.repos[name].commits.append(
+            _Commit(
+                sha,
+                message,
+                dict(files),
+                f"2026-11-23T10:{len(self.repos[name].commits):02d}:00Z",
+            )
+        )
+        return sha
+
+    def _history(self, name: str, path: str | None) -> list[dict]:
+        out = []
+        previous: dict[str, str] = {}
+        for commit in self.repos[name].commits:
+            if path is None or commit.files.get(path) != previous.get(path):
+                out.append(
+                    {"sha": commit.sha, "message": commit.message, "date": commit.date}
+                )
+            previous = commit.files
+        return list(reversed(out))
+
+    def _last_commit_of(self, name: str, path: str) -> str | None:
+        history = self._history(name, path)
+        return history[0]["sha"] if history else None
+
+    # -- the GiteaClient calls ------------------------------------------------
+
+    async def ensure_initialized(self) -> bool:
+        return not self.down
+
+    async def read_text_file(
+        self, repo_name, path, *, ref=None, timeout=10.0
+    ) -> FileRead:
+        self.reads += 1
+        if self.down:
+            return FileRead("unavailable")
+        repo = self.repos.get(repo_name)
+        if repo is None:
+            return FileRead("missing")
+        if ref in (None, repo.branch):
+            files = repo.files
+        else:
+            commit = next((c for c in repo.commits if c.sha == ref), None)
+            if commit is None:
+                return FileRead("missing")
+            files = commit.files
+        if path not in files:
+            return FileRead("missing")
+        text = files[path]
+        if text.startswith("\x00BINARY"):
+            return FileRead("unreadable", blob_sha=blob_id(text))
+        return FileRead(
+            "found",
+            text=text,
+            blob_sha=blob_id(text),
+            last_commit_sha=self._last_commit_of(repo_name, path),
+        )
+
+    async def commit_text_file(
+        self, repo_name, branch, path, text, *, message, blob_sha=None, timeout=10.0
+    ) -> FileCommit:
+        self.commit_calls.append(
+            {
+                "repo": repo_name,
+                "branch": branch,
+                "text": text,
+                "sha": blob_sha,
+                "message": message,
+            }
+        )
+        outcome = self._outcomes.popleft() if self._outcomes else "ok"
+        if self.down or outcome == "down":
+            return FileCommit("unknown", detail="no answer")
+        repo = self.repos.get(repo_name)
+        if repo is None or branch != repo.branch:
+            return FileCommit("unknown", detail="status 404")
+        if outcome == "collide":
+            return FileCommit("unknown", detail="status 500")
+        files = repo.files
+        exists = path in files
+        if blob_sha is None:
+            if exists:
+                return FileCommit("refused", detail="422 file already exists")
+        elif not exists:
+            return FileCommit("unknown", detail="status 500")
+        elif blob_id(files[path]) != blob_sha:
+            return FileCommit("refused", detail="422 sha does not match")
+        if text is None:
+            files.pop(path)
+        else:
+            files[path] = text
+        sha = self._land(repo_name, message, files)
+        if outcome == "lose_answer":
+            return FileCommit("unknown", detail="status 500")
+        return FileCommit(
+            "committed",
+            commit_sha=sha,
+            blob_sha=None if text is None else blob_id(text),
+        )
+
+    async def commit_exists(self, repo_name, sha, *, timeout=10.0):
+        if self.down:
+            return None
+        repo = self.repos.get(repo_name)
+        if repo is None:
+            return False
+        return any(c.sha == sha for c in repo.commits)
+
+    async def get_commits(self, repo_name, sha="main", page=1, limit=20, path=None):
+        if self.down:
+            return None
+        if repo_name not in self.repos:
+            return None
+        history = self._history(repo_name, path)
+        start = (page - 1) * limit
+        return [
+            {
+                "sha": c["sha"],
+                "message": c["message"],
+                "author": "srw-admin",
+                "date": c["date"],
+            }
+            for c in history[start : start + limit]
+        ]

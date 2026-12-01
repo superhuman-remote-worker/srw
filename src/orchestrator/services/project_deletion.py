@@ -100,8 +100,13 @@ async def begin_project_deletion(
     *,
     requested_by: str | None = None,
     expected_resource: tuple[str, int] | None = None,
+    account_retirement: bool = False,
 ) -> dict | None:
     """Decide the delete in the caller's transaction.
+
+    ``account_retirement`` lifts the default-project refusal, for the
+    personal project of an account being retired and for nothing else
+    (``services.account_retirement``, personal_memory.md §4.9).
 
     Returns the new ``project_deletions`` row when this call decided it; the
     caller then holds its lease and drives the teardown. Returns None when an
@@ -122,7 +127,7 @@ async def begin_project_deletion(
         raise HTTPException(404, f"Project '{project_id}' not found")
     if row["deletion_requested_at"] is not None:
         return None
-    if row["is_default"]:
+    if row["is_default"] and not account_retirement:
         raise HTTPException(400, "Cannot delete a default project")
     await assert_project_retirable(conn, project_id)
     if expected_resource is not None:

@@ -1,6 +1,6 @@
 ---
 name: document
-description: Use when the deliverable is a Word document (.docx) — a letter, memo, contract or policy draft, CV, minutes, a manual or any text the user will edit further — or when an existing .docx or Word template must be read, filled in or changed. Write the text, build the file with pandoc and a house style template or with python-docx, render it with LibreOffice and look at the pages before delivering. A finished document only to read or print is usually better as `pdf-report`.
+description: Use when the deliverable is a Word document (.docx) — a letter, memo, contract or policy draft, CV, minutes, a manual or any text the user will edit further — or when an existing .docx or Word template must be read, filled in or changed. Write the text, build the file with pandoc and a house style template or with python-docx, render it with LibreOffice and look at the pages once before delivering. A finished document only to read or print is usually better as `pdf-report`.
 display_name: Word Document
 icon: description
 color: "#89dceb"
@@ -47,13 +47,15 @@ Word). Helpers are in `skills/document/scripts/`.
      headers and footers, keeping the formatting, and lists keys it did not
      find. Templates without placeholders: open with python-docx and edit
      the paragraphs and table cells in place.
-3. **Look at it:**
+3. **Look once:**
 
        python skills/pdf-report/scripts/render_pages.py output/memo.docx
 
-   and `read_file` the sheet and pages. Check headings, page breaks, table
-   widths, the letterhead area, and that no style fell back to a default
-   font.
+   and `read_file` the sheet; open a single page only to read what the sheet
+   shows too small. Check headings, page breaks, table widths, the
+   letterhead area, and that no style fell back to a default font. Your
+   first render usually has a few real issues: fix what is wrong, render
+   again, look only at what you changed.
 4. **Deliver** the `.docx` in `output/`. Add a PDF next to it when the user
    will send it on: `soffice --headless --convert-to pdf --outdir output/ output/memo.docx`.
 

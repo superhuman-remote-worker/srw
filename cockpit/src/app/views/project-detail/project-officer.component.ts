@@ -692,6 +692,9 @@ export function nextWakeLabel(
                     [value]="fBrainModel()"
                     (changed)="fBrainModel.set($event ?? '')"
                   >
+                    @if (unlistedModel(fBrainModel()); as pinned) {
+                      <option [value]="pinned">{{ 'common.modelNotAvailable' | transloco: { model: pinned } }}</option>
+                    }
                     <option value="">{{ 'officerCard.defaults.session' | transloco }}</option>
                     @for (m of modelOptions(); track m) {
                       <option [value]="m">{{ modelLabels()[m] }}</option>
@@ -772,6 +775,9 @@ export function nextWakeLabel(
                       [value]="row.model"
                       (changed)="patchSlot(i, { model: $event ?? '' })"
                     >
+                      @if (unlistedModel(row.model); as pinned) {
+                        <option [value]="pinned">{{ 'common.modelNotAvailable' | transloco: { model: pinned } }}</option>
+                      }
                       <option value="">{{ 'officerCard.defaults.worker' | transloco }}</option>
                       @for (m of modelOptions(); track m) {
                         <option [value]="m">{{ modelLabels()[m] }}</option>
@@ -1539,6 +1545,13 @@ export class ProjectOfficerComponent implements OnInit, OnDestroy {
   readonly modelOptions = computed(() => this.modelService.models().flatMap((g) => g.models));
   /** Option text per model id: the catalog label; the value stays the id. */
   readonly modelLabels = computed(() => chatModelLabels(this.modelService.models()));
+  private readonly listedModelIds = computed(() => new Set(this.modelOptions()));
+  /** A pinned model the user may not use in this project, once the list has
+   *  loaded: shown as "— not available to you" instead of a blank select. */
+  unlistedModel(id: string | null | undefined): string | null {
+    if (!id || !this.modelService.loaded()) return null;
+    return this.listedModelIds().has(id) ? null : id;
+  }
   readonly postState = computed<OfficerPostState>(() => postStateOf(this.post()));
   readonly canManage = computed(() => this.post()?.can_manage === true);
   readonly autoPullEnableAvailable = computed(

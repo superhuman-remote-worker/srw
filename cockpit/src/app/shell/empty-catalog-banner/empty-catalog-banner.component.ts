@@ -7,8 +7,10 @@ import {UserService} from '../../core/services/user.service';
 /**
  * Persistent top banner shown when the model catalog (`GET /api/models`) is
  * empty. Copy is role-aware: admins are pointed at Settings → Models → Providers, regular
- * users at Settings → Provider keys. Dismiss is session-local and resets on reload
- * — deliberately not stored, so the nag returns until the catalog is populated.
+ * users at an administrator. When the server left out models this user may not
+ * use (`filtered`), the catalog is not empty, so the copy says none is
+ * available to them. Dismiss is session-local and resets on reload —
+ * deliberately not stored, so the nag returns until the catalog is populated.
  */
 @Component({
   selector: 'app-empty-catalog-banner',
@@ -18,16 +20,15 @@ import {UserService} from '../../core/services/user.service';
     @if (shouldShow()) {
       <div class="empty-catalog-banner" role="status" aria-live="polite">
         <span class="banner-text">
-          @if (isAdmin()) {
+          @if (filtered()) {
+            {{ 'emptyCatalog.bannerNoneAllowed' | transloco }}
+          } @else if (isAdmin()) {
             {{ 'emptyCatalog.bannerAdmin' | transloco }}
             <a routerLink="/admin/models" class="banner-link">
               {{ 'admin.providers.title' | transloco }} →
             </a>
           } @else {
             {{ 'emptyCatalog.bannerUser' | transloco }}
-            <a routerLink="/settings/provider-keys" class="banner-link">
-              {{ 'nav.settings' | transloco }} →
-            </a>
           }
         </span>
         <button
@@ -81,6 +82,8 @@ export class EmptyCatalogBannerComponent implements OnInit {
   readonly isAdmin = computed(
     () => this.userService.currentUser()?.is_admin === true,
   );
+
+  readonly filtered = computed(() => this.modelService.filtered());
 
   readonly shouldShow = computed(() => {
     if (this.dismissed()) return false;

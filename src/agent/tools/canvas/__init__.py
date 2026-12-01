@@ -7,7 +7,9 @@ post-commit invalidation.
 
 from __future__ import annotations
 
+import asyncio
 import inspect
+import json
 import logging
 import os
 from typing import Any, Dict, Literal
@@ -15,6 +17,11 @@ from typing import Any, Dict, Literal
 from langchain_core.tools import tool
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from agent.core.redaction_write_guard import (
+    adds_redaction_marker,
+    redaction_marker_refusal,
+)
+from agent.tools.canvas import data_slot
 from agent.tools.context import ToolContext
 
 from shared.tool_catalog.definitions import (
@@ -34,6 +41,38 @@ _LOGICAL_STATE_FIELDS = (
     "status",
     "updated_at",
 )
+
+
+_RENDERER_DESCRIPTION = (
+    "How the Cockpit shows a file. 'auto' picks by the file; for an .html "
+    "with its own scripts, styles or SVG it asks you to choose. Name "
+    "'html-interactive' for a chart, a diagram or any page with its own CSS or "
+    "script; it runs in a sandbox with no network, so everything must be "
+    "inline. 'html' shows a page stripped of its scripts, styles and SVG. A "
+    "fill with data uses 'html-interactive' by itself."
+)
+_TEMPLATE_DESCRIPTION = (
+    "workspace_file only, with data: a page template from a skill, under "
+    "skills/ (for a chart: 'skills/charts/templates/chart.html'). set_canvas "
+    "copies it to path, which must be under output/charts/, fills its data "
+    "slot and presents the page. Leave it out to refill the chart page "
+    "set_canvas already drew at path."
+)
+_DATA_DESCRIPTION = (
+    "workspace_file only: the JSON object for the page's data slot, in the "
+    "fields the skill documents. For the charts template: title (the message "
+    "as a sentence), kind ('line', 'bar', 'area' or 'table'), x (the "
+    "categories or dates, in order), series ([{name, values}], one number or "
+    "null per x); optional summary, stacked, x_kind ('category' or 'date'), "
+    "highlight_x, unit, locale, source, and highlight on a series. The page "
+    "is written and shown with 'html-interactive' unless renderer names "
+    "another."
+)
+
+
+def _template_needs_data(template: str | None, data: Any) -> None:
+    if template is not None and data is None:
+        raise ValueError("template needs data: pass the data to fill it with")
 
 
 class _NoCanvasArguments(BaseModel):
@@ -63,11 +102,7 @@ class _SetFileCanvasArguments(BaseModel):
         "auto", "markdown", "text", "html", "html-interactive", "image", "office"
     ] = Field(
         default="auto",
-        description=(
-            "Trusted installed renderer. 'auto' detects strict HTML, which strips "
-            "style blocks and scripts; explicitly choose 'html-interactive' for a "
-            "self-contained HTML artifact needing full CSS or inline JavaScript."
-        ),
+        description=_RENDERER_DESCRIPTION,
     )
     editable: bool = Field(
         default=False,
@@ -87,6 +122,21 @@ class _SetFileCanvasArguments(BaseModel):
             "used for Office documents."
         ),
     )
+    template: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4096,
+        description=_TEMPLATE_DESCRIPTION,
+    )
+    data: dict[str, Any] | None = Field(
+        default=None,
+        description=_DATA_DESCRIPTION,
+    )
+
+    @model_validator(mode="after")
+    def _template_comes_with_data(self) -> "_SetFileCanvasArguments":
+        _template_needs_data(self.template, self.data)
+        return self
 
 
 class _SetLiveCanvasArguments(BaseModel):
@@ -125,11 +175,7 @@ class _SetLiveCanvasArguments(BaseModel):
         "auto", "markdown", "text", "html", "html-interactive", "image", "office"
     ] = Field(
         default="auto",
-        description=(
-            "File renderer. 'html' is strict and inert; 'html-interactive' preserves "
-            "self-contained CSS and inline scripts in a no-network sandbox. Live "
-            "applications require 'auto'."
-        ),
+        description=_RENDERER_DESCRIPTION + " A live application requires 'auto'.",
     )
     editable: bool = Field(
         default=False,
@@ -147,6 +193,16 @@ class _SetLiveCanvasArguments(BaseModel):
             "Meaningful image description; workspace_file only and unused for Office."
         ),
     )
+    template: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4096,
+        description=_TEMPLATE_DESCRIPTION,
+    )
+    data: dict[str, Any] | None = Field(
+        default=None,
+        description=_DATA_DESCRIPTION,
+    )
     new_app: bool = Field(
         default=False,
         description=(
@@ -162,12 +218,21 @@ class _SetLiveCanvasArguments(BaseModel):
                 raise ValueError("workspace_file requires path")
             if self.port is not None or self.entry_path is not None or self.new_app:
                 raise ValueError("workspace_file does not accept live-app fields")
+            _template_needs_data(self.template, self.data)
             return self
 
         if self.port is None:
             raise ValueError("workspace_port requires port")
-        if self.path is not None or self.alt_text is not None:
-            raise ValueError("workspace_port does not accept file fields")
+        if (
+            self.path is not None
+            or self.alt_text is not None
+            or self.template is not None
+            or self.data is not None
+        ):
+            raise ValueError(
+                "workspace_port does not accept file fields (path, alt_text, "
+                "template, data)"
+            )
         if self.renderer != "auto" or self.editable:
             raise ValueError(
                 "workspace_port requires renderer='auto' and editable=false"
@@ -205,11 +270,7 @@ class _SetBrowserCanvasArguments(BaseModel):
         "auto", "markdown", "text", "html", "html-interactive", "image", "office"
     ] = Field(
         default="auto",
-        description=(
-            "File renderer. 'html' is strict and inert; 'html-interactive' preserves "
-            "self-contained CSS and inline scripts in a no-network sandbox. Browser "
-            "presentation requires 'auto'."
-        ),
+        description=_RENDERER_DESCRIPTION + " The browser requires 'auto'.",
     )
     editable: bool = Field(
         default=False,
@@ -227,6 +288,16 @@ class _SetBrowserCanvasArguments(BaseModel):
             "Meaningful image description; workspace_file only and unused for Office."
         ),
     )
+    template: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4096,
+        description=_TEMPLATE_DESCRIPTION,
+    )
+    data: dict[str, Any] | None = Field(
+        default=None,
+        description=_DATA_DESCRIPTION,
+    )
 
     @model_validator(mode="after")
     def _source_fields_do_not_mix(self) -> "_SetBrowserCanvasArguments":
@@ -235,12 +306,20 @@ class _SetBrowserCanvasArguments(BaseModel):
                 raise ValueError("workspace_file requires path")
             if self.browser_id is not None:
                 raise ValueError("workspace_file does not accept browser fields")
+            _template_needs_data(self.template, self.data)
             return self
 
         if self.browser_id != "current":
             raise ValueError("browser requires browser_id='current'")
-        if self.path is not None or self.alt_text is not None:
-            raise ValueError("browser does not accept file fields")
+        if (
+            self.path is not None
+            or self.alt_text is not None
+            or self.template is not None
+            or self.data is not None
+        ):
+            raise ValueError(
+                "browser does not accept file fields (path, alt_text, template, data)"
+            )
         if self.renderer != "auto" or self.editable:
             raise ValueError("browser requires renderer='auto' and editable=false")
         return self
@@ -290,11 +369,8 @@ class _SetLiveBrowserCanvasArguments(BaseModel):
         "auto", "markdown", "text", "html", "html-interactive", "image", "office"
     ] = Field(
         default="auto",
-        description=(
-            "File renderer. 'html' is strict and inert; 'html-interactive' preserves "
-            "self-contained CSS and inline scripts in a no-network sandbox. Live "
-            "applications and browser require 'auto'."
-        ),
+        description=_RENDERER_DESCRIPTION
+        + " A live application and the browser require 'auto'.",
     )
     editable: bool = Field(
         default=False,
@@ -311,6 +387,16 @@ class _SetLiveBrowserCanvasArguments(BaseModel):
         description=(
             "Meaningful image description; workspace_file only and unused for Office."
         ),
+    )
+    template: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=4096,
+        description=_TEMPLATE_DESCRIPTION,
+    )
+    data: dict[str, Any] | None = Field(
+        default=None,
+        description=_DATA_DESCRIPTION,
     )
     new_app: bool = Field(
         default=False,
@@ -332,6 +418,7 @@ class _SetLiveBrowserCanvasArguments(BaseModel):
                 or self.new_app
             ):
                 raise ValueError("workspace_file does not accept app or browser fields")
+            _template_needs_data(self.template, self.data)
             return self
 
         if self.source_type == "workspace_port":
@@ -340,6 +427,8 @@ class _SetLiveBrowserCanvasArguments(BaseModel):
             if (
                 self.path is not None
                 or self.alt_text is not None
+                or self.template is not None
+                or self.data is not None
                 or self.browser_id is not None
             ):
                 raise ValueError(
@@ -358,12 +447,32 @@ class _SetLiveBrowserCanvasArguments(BaseModel):
             or self.port is not None
             or self.entry_path is not None
             or self.alt_text is not None
+            or self.template is not None
+            or self.data is not None
             or self.new_app
         ):
             raise ValueError("browser does not accept file or live-app fields")
         if self.renderer != "auto" or self.editable:
             raise ValueError("browser requires renderer='auto' and editable=false")
         return self
+
+
+def _strict_note(renderer: Any, removed: tuple[str, ...]) -> str | None:
+    """One fixed sentence from the strict-renderer advisory (part 3)."""
+    if not removed:
+        return None
+    tags = ", ".join(f"<{name}>" for name in removed)
+    if renderer == "markdown":
+        return (
+            f"The Canvas removed {tags} from this Markdown. For a chart or a "
+            "designed page, write an .html file and present it with renderer "
+            "'html-interactive'."
+        )
+    return (
+        f"The Canvas shows this page as strict HTML, which removed its {tags}. "
+        "To show the page as written, call set_canvas again with renderer "
+        "'html-interactive' (it has no network, so everything must be inline)."
+    )
 
 
 def get_canvas_metadata() -> Dict[str, Dict[str, Any]]:
@@ -476,6 +585,114 @@ async def _emit_after_commit(
         logger.warning("Canvas event callback failed after commit: %s", exc)
 
 
+def _refuse_linked(backend: Any, path: str) -> None:
+    checker = getattr(backend, "path_has_symlink", None)
+    if checker is not None and checker(path):
+        raise data_slot.PageFillRefused(
+            f"'{path}' goes through a symbolic link; set_canvas does not write "
+            "through links. Nothing was written."
+        )
+
+
+def _write_filled_page(
+    context: ToolContext,
+    path: str,
+    template: str | None,
+    data: dict[str, Any],
+) -> None:
+    """Write ``template`` (or the stamped page already at ``path``) filled
+    with ``data`` to ``path``; raise :class:`data_slot.PageFillRefused` with
+    the model-facing reason, before anything is written, when it may not.
+
+    Runs without asking in every permission mode (canvas_native_visuals D6),
+    so it writes only ``.html`` pages under ``output/charts/`` that do not
+    exist yet or that are still exactly as ``set_canvas`` wrote them.
+    """
+    if not context.has_workspace():
+        raise data_slot.PageFillRefused(
+            "This session has no workspace to write the chart page into."
+        )
+    workspace = context.workspace_manager
+    backend = workspace.backend
+    data_slot.check_page_path(path)
+    if template is not None:
+        data_slot.check_template_path(template)
+    _refuse_linked(backend, path)
+
+    existing: str | None = None
+    if workspace.exists(path):
+        existing = workspace.read_file(path)
+        stamp = data_slot.read_stamp(existing)
+        if stamp is None:
+            raise data_slot.PageFillRefused(
+                f"'{path}' was not drawn by set_canvas (it has no chart-page "
+                "stamp), so set_canvas will not write over it. Draw the chart "
+                "under a new path, or change the file with edit_file."
+            )
+        if not data_slot.stamp_is_intact(existing):
+            raise data_slot.PageFillRefused(
+                f"'{path}' was changed since it was drawn, so set_canvas will "
+                "not write over it. Draw the new chart under a new path, or "
+                "change the file with edit_file."
+            )
+        source_template = template or stamp.template
+    elif template is None:
+        raise data_slot.PageFillRefused(
+            f"There is no chart page at '{path}' yet. Pass template (for a "
+            "chart: 'skills/charts/templates/chart.html') to draw it."
+        )
+    else:
+        source_template = template
+    data_slot.check_template_path(source_template)
+    _refuse_linked(backend, source_template)
+
+    if template is not None:
+        if not workspace.exists(template):
+            raise data_slot.PageFillRefused(
+                f"The template '{template}' is not in this workspace. Use the "
+                "path the skill names. Nothing was written."
+            )
+        base = workspace.read_file(template)
+    else:
+        base = existing or ""
+
+    schema_path = data_slot.schema_path_for(source_template)
+    if workspace.exists(schema_path):
+        _refuse_linked(backend, schema_path)
+        try:
+            schema = json.loads(workspace.read_file(schema_path))
+        except ValueError as exc:
+            raise data_slot.PageFillRefused(
+                f"The template's schema {schema_path} is not valid JSON."
+            ) from exc
+        errors = data_slot.validate_data(
+            data, data_slot.check_schema(schema, schema_path)
+        )
+        if errors:
+            raise data_slot.PageFillRefused(
+                "data does not fit the page template; nothing was written. "
+                "Fix these and call set_canvas again:\n- " + "\n- ".join(errors)
+            )
+
+    page = data_slot.stamp_page(data_slot.fill_slot(base, data), source_template)
+    size = len(page.encode("utf-8"))
+    if size > data_slot.MAX_PAGE_BYTES:
+        raise data_slot.PageFillRefused(
+            f"The filled page would be {size:,} bytes, more than the Canvas "
+            f"shows ({data_slot.MAX_PAGE_BYTES:,}). Aggregate the data first "
+            "(fewer points, totals per period). Nothing was written."
+        )
+    if adds_redaction_marker(existing, page):
+        raise data_slot.PageFillRefused(redaction_marker_refusal(path, "set_canvas"))
+
+    snapshot = getattr(context, "_snapshot_callback", None)
+    if snapshot:
+        snapshot(path)
+    workspace.write_file(path, page)
+    # The agent authored every byte, so a later edit_file needs no fresh read.
+    context.record_own_write(path, page)
+
+
 def create_canvas_tools(context: ToolContext) -> list[Any]:
     """Create capability-scoped Canvas tools for a persistent context."""
 
@@ -500,7 +717,13 @@ def create_canvas_tools(context: ToolContext) -> list[Any]:
 
     @tool(args_schema=_NoCanvasArguments)
     async def get_canvas() -> dict[str, Any] | None:
-        """Inspect the current shared Canvas presentation, if one exists."""
+        """See what the user's Canvas shows now: its source, renderer and
+        whether the user can edit it, or nothing when it is empty.
+
+        Call it before you replace a presentation you did not put there in
+        this conversation, or when you are not sure what the user is looking
+        at (after a long break, or when they may have closed or changed it).
+        """
         thread_id, user_id = _require_persistent_identity(context)
         client = _client_for(context, user_id)
         try:
@@ -529,18 +752,49 @@ def create_canvas_tools(context: ToolContext) -> list[Any]:
         entry_path: str | None = None,
         browser_id: Literal["current"] | None = None,
         new_app: bool = False,
-    ) -> dict[str, Any]:
-        """Present a file, attested app, or current browser when advertised.
+        template: str | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | str:
+        """Show something on the user's Canvas, the pane beside the chat: a
+        workspace file, or where advertised a workspace app or the shared
+        browser.
 
-        ``browser_id='current'`` resolves at call time. Presenting it does not
-        take the control baton away from a user who already holds it. Strict
-        ``html`` strips style blocks and scripts; ``html-interactive`` runs a
-        self-contained document in an opaque, no-network sandbox.
+        Use it for something the user should look at or work on: a document,
+        an image, a page, a chart. A short answer belongs in the chat, not
+        here. It replaces whatever the Canvas shows; when you are not sure
+        what that is, call get_canvas first. After you change a presented
+        file, call set_canvas again with the same path, or the Canvas keeps
+        showing the old version.
+
+        A chart is one call: template, the charts skill's page
+        ('skills/charts/templates/chart.html'), and data, the chart's fields;
+        set_canvas writes the page under output/charts/ and shows it. To
+        change the chart, call again with the same path and new data, without
+        template.
+
+        ``browser_id='current'`` resolves at call time; presenting it does
+        not take the control baton from a user who already holds it.
         """
         thread_id, user_id = _require_persistent_identity(context)
+        page_written = False
         if source_type == "workspace_file":
             if path is None:  # Defensive for direct calls bypassing args_schema.
                 raise ValueError("workspace_file requires path")
+            if template is not None and data is None:
+                return "Error: template needs data: pass the data to fill it with."
+            if data is not None:
+                try:
+                    await asyncio.to_thread(
+                        _write_filled_page, context, path, template, data
+                    )
+                except data_slot.PageFillRefused as refusal:
+                    text = str(refusal)
+                    return text if text.startswith("Error:") else f"Error: {text}"
+                page_written = True
+                # Filling a data slot is the explicit request for the page's
+                # own script; ``auto`` alone never picks html-interactive.
+                if renderer == "auto":
+                    renderer = "html-interactive"
             payload: dict[str, Any] = {
                 "source_type": source_type,
                 "path": path,
@@ -580,6 +834,14 @@ def create_canvas_tools(context: ToolContext) -> list[Any]:
         state = _logical_canvas_state(result.state)
         if result.changed:
             await _emit_after_commit(context, "canvas.updated", state)
+        if page_written:
+            # Also the transport's cue that a file changed (file.checkpoint).
+            state["page_written"] = path
+        note = _strict_note(
+            state.get("renderer"), getattr(result, "strict_removed", ())
+        )
+        if note:
+            state["note"] = note
         return state
 
     @tool(args_schema=_NoCanvasArguments)

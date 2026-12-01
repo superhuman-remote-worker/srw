@@ -119,6 +119,7 @@
       "cypher_execute": "In Graph schreiben",
       "get_database_schema": "Graph-Schema prüfen",
       "sql_query": "Datenbank abfragen",
+      "sql_export": "Abfrage in Datei exportieren",
       "sql_schema": "Datenbankschema prüfen",
       "sql_execute": "In Datenbank schreiben",
       "mongo_query": "Collection abfragen",
@@ -162,6 +163,13 @@
       "kb_lint": "Wissensdatenbank prüfen",
       "kb_index": "Wissensindex neu erstellen",
       "memory_search": "Gedächtnis durchsuchen",
+      "memory_add": "Im Gedächtnis speichern",
+      "memory_replace": "Gedächtnis ändern",
+      "memory_remove": "Aus dem Gedächtnis entfernen",
+      "memory_edit": "Gedächtnis bearbeiten",
+      "chat_search": "Frühere Sitzungen durchsuchen",
+      "chat_list": "Frühere Sitzungen auflisten",
+      "chat_read": "Frühere Sitzung lesen",
       "get_session_context": "Sitzung prüfen",
       "get_current_project": "Projekt anzeigen",
       "list_project_jobs": "Projekt-Jobs auflisten",
@@ -341,6 +349,9 @@
     "image": {
       "zoomIn": "Vergrößern",
       "zoomOut": "Verkleinern",
+      "fit": "An Bereich anpassen",
+      "fitValue": "Angepasst ({{percent}}%)",
+      "fitPending": "Angepasst",
       "missingAlt": "Bild ohne bereitgestellte Beschreibung"
     },
     "html": {
@@ -540,7 +551,8 @@
     "copyFailed": "Kopieren in die Zwischenablage fehlgeschlagen",
     "never": "Nie",
     "default": "Standard",
-    "noKey": "(kein Schlüssel)"
+    "noKey": "(kein Schlüssel)",
+    "modelNotAvailable": "{{model}} — für dich nicht verfügbar"
   },
   "externalImage": {
     "title": "Externes Bild blockiert",
@@ -602,10 +614,34 @@
       "end": "Sitzung beenden",
       "resume": "Sitzung fortsetzen",
       "endRetryable": "Das Beenden hat begonnen, die Bereinigung ist aber noch nicht abgeschlossen. Wähle gleich noch einmal „Sitzung beenden“, um es erneut zu versuchen.",
-      "deleteRetryable": "Diese Sitzung wird noch heruntergefahren und konnte noch nicht gelöscht werden. Versuche es gleich unter „Alle Sitzungen anzeigen“ erneut."
+      "deleteRetryable": "Diese Sitzung wird noch heruntergefahren und konnte noch nicht gelöscht werden. Versuche es gleich unter „Alle Sitzungen anzeigen“ erneut.",
+      "saveToMemory": "Ins Gedächtnis übernehmen",
+      "memorySaving": "Diese Sitzung wird in dein Gedächtnis übernommen …",
+      "memorySaved": "Ins Gedächtnis übernommen: {{added}} Zeile(n) hinzugefügt, {{removed}} entfernt.",
+      "memoryNoChange": "Geprüft: Aus dieser Sitzung musste nichts in deine Notizen.",
+      "memoryNothingNew": "Seit der letzten Übernahme ist in dieser Sitzung nichts Neues dazugekommen.",
+      "memoryStillRunning": "Die Übernahme läuft noch. Deine Notizen ändern sich, sobald sie fertig ist.",
+      "memoryFailed": "Die Übernahme ins Gedächtnis ist fehlgeschlagen. Versuch es später noch einmal.",
+      "memoryRefused": {
+        "not_yours": "Nur die Person, der die Sitzung gehört, kann sie in ihr Gedächtnis übernehmen.",
+        "not_a_session": "Threads von Officers, Konferenzen und Subagenten werden nicht ins Gedächtnis übernommen.",
+        "no_grant": "Diese Sitzung nutzt kein persönliches Gedächtnis.",
+        "switched_off": "Das persönliche Gedächtnis ist in diesem Projekt ausgeschaltet.",
+        "paused": "Dein Gedächtnis ist pausiert.",
+        "not_available": "Das persönliche Gedächtnis ist gerade nicht verfügbar."
+      }
     }
   },
   "grants": {
+    "modelSelection": {
+      "none": "Keine Liste: jedes Modell",
+      "filter": "Modelle filtern",
+      "stale": "{{id}} — nicht mehr im Katalog",
+      "save": "Liste speichern",
+      "allowAll": "Alle Modelle erlauben",
+      "unsaved": "Nicht gespeicherte Änderungen",
+      "hint": "Hier dürfen nur die angehakten Modelle genutzt werden. Speichere eine leere Liste oder wähle „Alle Modelle erlauben“, um die Liste zu entfernen."
+    },
     "lockedShort": "Erfordert eine Freigabe",
     "locked": {
       "vm_workspace": "VM-Workspaces erfordern die Freigabe „vm_workspace“.",
@@ -776,6 +812,7 @@
     "emptyCta": "Einfach loschatten",
     "emptyFilterActive": "Keine aktiven Sitzungen.",
     "emptyFilterEnded": "Keine beendeten Sitzungen.",
+    "endedTag": "beendet",
     "untitledSession": "Unbenannte Sitzung",
     "confirmDelete": "Diese Sitzung dauerhaft löschen?",
     "confirmForceDelete": "Der Agent arbeitet in dieser Sitzung noch an einem Zug. Trotzdem löschen? Der laufende Zug geht verloren.",
@@ -968,8 +1005,15 @@
     "projectUnknown": "Unbekanntes Projekt",
     "failureReason": "Grund",
     "workspace": {
-      "summary": "Arbeitsbereich: angefordert {{requested}} · zugewiesen {{assigned}} · wirksam {{effective}}",
-      "summaryStopped": "Arbeitsbereich: angefordert {{requested}} · zugewiesen {{assigned}}",
+      "summary": "Arbeitsbereich: {{tier}}",
+      "summaryNotReady": "Arbeitsbereich: {{tier}} · {{note}}",
+      "notReady": {
+        "waiting": "nicht bereit",
+        "failed": "fehlgeschlagen",
+        "mismatch": "ein anderer läuft",
+        "invalid": "ungültig"
+      },
+      "detail": "Angefordert: {{requested}} · zugewiesen: {{assigned}} · in Verwendung: {{effective}}",
       "state": "Arbeitsbereichsstatus: {{state}} · Detail: {{failure}}",
       "terminalUnavailable": "VM-Arbeitsbereich nicht verfügbar",
       "terminalUnavailableWithPending": "VM-Arbeitsbereich nicht verfügbar · {{message}}",
@@ -1177,7 +1221,34 @@
       "pausedReason": "Warum er pausiert ist",
       "loading": "Details werden geladen…",
       "model": "Modell",
-      "modelDefault": "Experten-Standard",
+      "modelSource": {
+        "expert": "vom Experten",
+        "account_default": "Konto-Standard",
+        "system_default": "System-Standard"
+      },
+      "modelSourceHint": {
+        "expert": "Für den Job wurde kein Modell festgelegt. Sein Experte gibt dieses vor.",
+        "account_default": "Weder für den Job noch für seinen Experten wurde ein Modell festgelegt. Dies ist das Standardmodell des Kontos, das den Job gestartet hat.",
+        "system_default": "Weder für den Job noch für seinen Experten noch für das Konto, das ihn gestartet hat, wurde ein Modell festgelegt. Dies ist das Standardmodell der Installation."
+      },
+      "modelNotices": {
+        "title": "Für diesen Job geänderte Modelle",
+        "usedYours": "Dein Standardmodell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb nutzt dieser Job {{used}}.",
+        "used": "Das Modell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb nutzt dieser Job {{used}}.",
+        "offYours": "Dein Standardmodell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb ist das Modell ({{slot}}) ausgeschaltet.",
+        "off": "Das Modell ({{slot}}) {{skipped}} ist für dich nicht verfügbar, deshalb ist das Modell ({{slot}}) ausgeschaltet.",
+        "slot": {
+          "llm": "Hauptmodell",
+          "auxiliary": "Hilfsmodell",
+          "summarization": "Zusammenfassung",
+          "vision": "Bilderkennung",
+          "whisper": "Transkription",
+          "tts": "Vorlesen",
+          "search": "Suche",
+          "fetch": "Abruf",
+          "image_generation": "Bilderzeugung"
+        }
+      },
       "origin": "Herkunft",
       "scopeCovers": "Summiert über {{count}} Jobs — diesen Job und alle darunter liegenden Teil-Jobs, unabhängig vom aktuellen Filter.",
       "scopeJob": "Dieser Job",
@@ -1375,7 +1446,7 @@
       "desc": "Systemweite LLM-Anbieter, eigene Endpunkte und Standardmodelle. Änderungen gelten für alle Nutzer.",
       "keys": {
         "title": "Anbieter-API-Keys",
-        "desc": "Systemweite API-Keys, die verwendet werden, wenn Nutzer keinen eigenen Key hinterlegt haben. Verschlüsselt gespeichert.",
+        "desc": "Die API-Keys der Installation: Jedes Modell eines Anbieters läuft für alle Nutzer mit dessen Key. Verschlüsselt gespeichert.",
         "empty": "Keine Systemkeys konfiguriert. Unten hinzufügen oder über helm.llm.seed.systemApiKeys einspielen.",
         "colProvider": "Anbieter",
         "colKey": "Key",
@@ -1459,6 +1530,7 @@
           "saveFailed": "Die Bildeinstellungen konnten nicht gespeichert werden."
         },
         "autoPinned": "Automatisch gewählt, weil kein Standard gesetzt war. Wähle ein anderes Modell, um ihn zu ändern.",
+        "saveFailed": "Der Standard konnte nicht gespeichert werden.",
         "emptyCatalog": "Der Modellkatalog ist leer. Füge oben einen Anbieter-Key oder Endpunkt hinzu, danach einen Standard auswählen.",
         "auxiliaryGroup": "Hilfsmodelle",
         "kind": {
@@ -1500,11 +1572,42 @@
         "adapter": "Bild-Adapter",
         "hint": "Der Agent bekommt das Tool generate_image erst, wenn dieses Modell unter Standards festgelegt ist (oder von einem Benutzer). Jeder Aufruf kostet Geld oder Abo-Kontingent.",
         "onlyCapability": "Bildgenerierung muss die einzige Capability sein."
+      },
+      "presets": {
+        "contextWindow": "Vorgaben für das Kontextfenster",
+        "contextCap": "Vorgaben für die Kontextobergrenze",
+        "familyDefault": "Familien-Standard",
+        "modelMaximum": "Modell-Maximum"
+      },
+      "deleteConfirm": "„{{label}}“ aus dem Katalog löschen?",
+      "access": {
+        "title": "Wer es nutzen darf",
+        "intro": "Wer {{label}} wählen und damit arbeiten darf. Administratorinnen und Administratoren dürfen es immer.",
+        "openLabel": "Wer {{label}} nutzen darf: {{access}}. Bearbeiten.",
+        "loading": "Zugriffsliste wird geladen…",
+        "everyone": "Alle",
+        "everyoneShort": "Alle",
+        "restricted": "Nur ausgewählte Nutzer und Projekte",
+        "restrictedCount": "Eingeschränkt · {{count}}",
+        "users": "Nutzer",
+        "projects": "Projekte",
+        "noUsers": "Keine Nutzer",
+        "noProjects": "Keine Projekte",
+        "filterUsers": "Nutzer filtern",
+        "filterProjects": "Projekte filtern",
+        "userLabel": "{{name}} ({{email}})",
+        "personalProject": "{{name}} (persönlich)",
+        "hint": "Ein gelisteter Nutzer darf das Modell überall nutzen; ein gelistetes Projekt öffnet es für die Arbeit in diesem Projekt. Eine Modellauswahl-Grenze gilt weiterhin. Die Liste bleibt erhalten, solange das Modell für alle offen ist.",
+        "twinWarning": "Ein anderes Modell bedient dasselbe Upstream-Modell und ist für alle offen: {{label}} ({{model}}).",
+        "loadFailed": "Die Zugriffsliste konnte nicht gelesen werden.",
+        "saveFailed": "Die Zugriffseinstellung konnte nicht gespeichert werden.",
+        "deleteConfirmRestricted": "„{{label}}“ aus dem Katalog löschen? Die Liste der Nutzer und Projekte geht verloren, und ein unter dieser ID neu angelegtes Modell ist für alle offen."
       }
     }
   },
   "emptyCatalog": {
-    "bannerUser": "Noch keine LLMs konfiguriert — füge in Einstellungen → Anbieter-Schlüssel einen Key hinzu oder registriere ein eigenes LLM.",
+    "bannerUser": "Noch keine Modelle verfügbar — bitte eine Administratorin oder einen Administrator, unter Einstellungen → Modelle eines hinzuzufügen.",
+    "bannerNoneAllowed": "Für dich sind keine Modelle verfügbar — wende dich an eine Administratorin oder einen Administrator.",
     "bannerAdmin": "Noch keine LLMs konfiguriert — konfiguriere unter Einstellungen → Modelle → Anbieter einen Anbieter, um die App zu nutzen.",
     "pickerCta": "Konfiguriere einen Anbieter, um diese Auswahl zu aktivieren.",
     "dismiss": "Schließen"
@@ -1517,12 +1620,12 @@
       "groupAdmin": "Administration",
       "general": "Allgemein",
       "defaults": "Standardwerte",
-      "providerKeys": "Anbieter-Schlüssel",
       "notifications": "Benachrichtigungen",
       "connectorDrivers": "Konnektortreiber",
       "apiKeys": "API-Schlüssel",
       "mcp": "MCP-Tokens",
       "sshKeys": "SSH-Schlüssel",
+      "memory": "Gedächtnis",
       "subscriptions": "KI-Abos",
       "cloud": "Main Cloud"
     },
@@ -1611,19 +1714,6 @@
       "optionAll": "Alle Daten",
       "optionMe": "Nur eigene Daten"
     },
-    "providerKeys": {
-      "title": "API-Keys für LLM-Anbieter",
-      "desc": "Hinterlege eigene API-Keys für LLM-Anbieter und Tools. Diese haben bei der Ausführung von Aufträgen Vorrang vor den systemweiten Keys.",
-      "empty": "Keine API-Keys hinterlegt. Füge einen hinzu, um eigene Anbieter-Keys zu verwenden.",
-      "colProvider": "Anbieter",
-      "colKey": "Key",
-      "colLabel": "Label",
-      "colUpdated": "Aktualisiert",
-      "addTitle": "Key hinzufügen / aktualisieren",
-      "labelPlaceholder": "Label (optional)",
-      "keyPlaceholder": "API-Key (z. B. sk-...)",
-      "saveButton": "Key speichern"
-    },
     "apiKeys": {
       "title": "Personal Access Tokens",
       "desc": "Bearer-Tokens für Automatisierungs-Tools, die direkt mit der Orchestrator-API kommunizieren. Jedes Token hat eigene Action-Scopes und ein eigenes Ablaufdatum. Verlorene Tokens können nicht wiederhergestellt werden — erstelle einfach ein neues.",
@@ -1650,6 +1740,8 @@
         "knowledgeWrite": "Wissensnotizen und Zitate erstellen, ändern, löschen.",
         "resourcesWrite": "Manifeste anwenden und löschen: die Konfiguration deines Kontos und der Projekte ändern, die du bearbeiten darfst. Das ändert, was spätere Jobs ausführen.",
         "projectsWrite": "Zusammen mit dem Scope darüber: deine Projekte über Manifeste erstellen, ändern und löschen, einschließlich dessen, was der Officer eines Projekts ausgeben darf.",
+        "memoryRead": "Deine persönliche Gedächtnisnotiz und ihren Verlauf lesen.",
+        "memoryWrite": "Deine persönliche Gedächtnisnotiz ändern, wiederherstellen, pausieren und löschen.",
         "admin": "Sudo-Freigaben, Benutzer-/Projekt-Verwaltung, Konnektor-Verwaltung."
       },
       "expiryLabel": "Ablaufdatum",
@@ -1687,6 +1779,68 @@
       "submit": "Schlüssel registrieren",
       "submitting": "Wird registriert…"
     },
+    "memory": {
+      "title": "Gedächtnis",
+      "loading": "Deine Notizen werden geladen…",
+      "whereLives": "Diese Notiz liegt in deinem persönlichen Vault, in memory/MEMORY.md.",
+      "openVault": "Vault öffnen",
+      "whoReads": "Wer sie sonst lesen kann: die Leute, die diese Installation betreiben, und Administratoren, wenn sie eine deiner Sitzungen öffnen.",
+      "removing": "Eine entfernte Zeile fehlt in künftigen Sitzungen. Frühere Fassungen bleiben im Verlauf deines Vaults.",
+      "unavailable": "Das Gedächtnis ist nicht verfügbar: {{reason}}.",
+      "reasons": {
+        "switched_off": "das persönliche Gedächtnis ist für diese Installation ausgeschaltet",
+        "no_personal_project": "du hast kein persönliches Projekt",
+        "other_members": "dein persönliches Projekt hat weitere Mitglieder",
+        "shared_default_project": "ein anderes Konto teilt dein persönliches Projekt",
+        "no_vault": "dein persönlicher Vault wird noch angelegt",
+        "legacy_vault": "dein Vault liegt in einem älteren Repository",
+        "foreign_vault": "dein Vault liegt auf einem anderen Git-Server",
+        "file_missing": "die Gedächtnisdatei fehlt in deinem Vault",
+        "file_unreadable": "die Gedächtnisdatei in deinem Vault ist nicht lesbar"
+      },
+      "writeBack": "Gespeicherte Kopie in den Vault zurückschreiben",
+      "writeBackConfirm": "Die Kopie, die SRW aufbewahrt, als memory/MEMORY.md in deinen Vault zurückschreiben?",
+      "pauseLabel": "Gedächtnis in meinen Sitzungen nutzen",
+      "paused": "Das Gedächtnis ist pausiert. Deine Sitzungen sehen und ändern diese Notiz nicht, bis du es wieder einschaltest.",
+      "noteTitle": "Deine Notiz",
+      "usage": "{{used}} von {{max}} Zeilen",
+      "overLimits": "Die Notiz ist länger als erlaubt. Sitzungen sehen nur den ersten Teil; neue Zeilen werden abgelehnt, bis sie kürzer ist.",
+      "conflict": "Deine Notizen haben sich geändert, während du sie bearbeitet hast. Jetzt steht hier die aktuelle Fassung; dein Text bleibt unten stehen, damit du ihn noch einmal speichern kannst.",
+      "saved": "Gespeichert. Deine Notizen haben {{used}} von {{max}} Zeilen.",
+      "added": "Hinzugefügt:",
+      "removed": "Entfernt:",
+      "empty": "Deine Notizen sind noch leer. Deine Sitzungen ergänzen Zeilen, während du arbeitest, und du kannst eigene hinzufügen.",
+      "editLabel": "Diese Zeile ändern",
+      "addPlaceholder": "Etwas, das deine Sitzungen über dich wissen sollen",
+      "add": "Hinzufügen",
+      "historyTitle": "Verlauf",
+      "showHistory": "Verlauf anzeigen",
+      "noHistory": "Noch keine Änderungen.",
+      "older": "Ältere Änderungen",
+      "view": "Ansehen",
+      "restore": "Wiederherstellen",
+      "restoreConfirm": "Diese Fassung zu deiner Notiz machen? Die aktuelle Fassung bleibt im Verlauf.",
+      "session": "Sitzung",
+      "writer": {
+        "agent": "Eine Sitzung",
+        "review": "Die Gedächtnis-Prüfung",
+        "user": "Du",
+        "system": "SRW"
+      },
+      "writerOutside": "Außerhalb von SRW geändert",
+      "action": {
+        "add": "hat eine Zeile hinzugefügt",
+        "replace": "hat eine Zeile geändert",
+        "remove": "hat eine Zeile entfernt",
+        "edit": "hat Zeilen geändert",
+        "clear": "hat die Notiz gelöscht",
+        "restore": "hat eine Fassung wiederhergestellt"
+      },
+      "deleteAllTitle": "Alles löschen",
+      "deleteAllDesc": "Entfernt die Notiz. Deine Sitzungen beginnen ohne sie; frühere Fassungen bleiben im Verlauf deines Vaults.",
+      "deleteAll": "Alles löschen",
+      "deleteAllConfirm": "Deine ganze Notiz löschen? Frühere Fassungen bleiben im Verlauf deines Vaults."
+    },
     "preferences": {
       "title": "Voreinstellungen",
       "desc": "Standardwerte für neue Aufträge. Können pro Auftrag überschrieben werden.",
@@ -1717,6 +1871,7 @@
       "save": "Voreinstellungen speichern",
       "unavailable": "nicht verfügbar",
       "modelUnavailable": "{{model}} ist nicht mehr verfügbar. Neue Arbeit verwendet den Systemstandard, bis Sie ein anderes Modell wählen und speichern.",
+      "modelNotAllowed": "{{model}} ist für dich nicht verfügbar. Neue Arbeit verwendet das nächste Modell, das du nutzen darfst, bis du ein anderes Modell wählst und speicherst.",
       "unsaved": "Ungespeicherte Änderungen",
       "saveFailed": "Die Voreinstellungen konnten nicht gespeichert werden."
     },
@@ -1908,6 +2063,12 @@
         "matches": "entsprechen der aktiven Installation",
         "differs": "weichen von der aktiven Installation ab",
         "invalid": "unvollständig"
+      },
+      "authority": {
+        "no_installation_identity": "SRW kann nicht feststellen, welche Installation diese Cloud ist, daher sind alle Cloud-Funktionen aus: keine Projektordner, Freigaben, Ergebnis-Exporte oder Sitzungs-Mounts. Bei Nextcloud liest SRW die Instanz-ID der Installation aus status.php oder aus dem Sitzungs-Cookie ihrer Anmeldeseite und hat keine von beiden erhalten. SRW versucht es jede Minute erneut.",
+        "unreachable": "SRW erreicht diese Cloud nicht, oder ihr fehlt die App Group Folders, daher sind alle Cloud-Funktionen aus: keine Projektordner, Freigaben, Ergebnis-Exporte oder Sitzungs-Mounts. SRW versucht es jede Minute erneut.",
+        "not_configured": "Es ist keine Haupt-Cloud konfiguriert, daher sind die Cloud-Funktionen aus.",
+        "other": "SRW hat noch nicht festgestellt, welche Installation diese Cloud ist, daher sind alle Cloud-Funktionen aus. Den Grund nennt das Orchestrator-Log. SRW versucht es jede Minute erneut."
       },
       "helmNote": {
         "differs": "Die cloud-Werte in Helm beschreiben etwas anderes als die aktive Installation. Beim nächsten Start übernimmt der Orchestrator nur, was die Attestierung der Installation belegt (interne URL oder Admin-Account); für alles andere oder eine andere Installation bestätigen Sie mit cloud.replaceInstallation = {{instance}}.",
@@ -2133,7 +2294,8 @@
       "colRole": "Rolle",
       "colJoined": "Beigetreten",
       "colActions": "Aktionen",
-      "remove": "Entfernen"
+      "remove": "Entfernen",
+      "personalNotShareable": "Ein persönliches Projekt kann nicht geteilt werden. Lege ein Projekt an, um mit anderen zusammenzuarbeiten."
     },
     "settings": {
       "general": "Allgemein",
@@ -2144,6 +2306,8 @@
       "memory": "Gedächtnis",
       "shareMemories": "Erinnerungen zwischen Aufträgen teilen",
       "shareMemoriesDesc": "Wenn aktiviert, sind automatische Erinnerungen aus beliebigen Aufträgen dieses Projekts für alle anderen Aufträge sichtbar.",
+      "personalMemory": "Persönliches Gedächtnis in diesem Projekt",
+      "personalMemoryDesc": "Ist dies aus, sehen und ändern neue Sitzungen in diesem Projekt keine persönlichen Notizen. Eine laufende Sitzung behält, was ihr gezeigt wurde. Die Notizen selbst bleiben erhalten.",
       "cloudStorage": "Cloud-Speicher",
       "folder": "Ordner",
       "cloudAccessHint": "Agenten erhalten diesen Ordner über seinen Konnektor, mit der Stufe aus Konnektoren → Von SRW verwaltet (oder der für eine Session gewählten).",
@@ -2152,6 +2316,7 @@
         "nameTaken": "Dieses Projekt hat keinen Cloud-Ordner: In der Cloud gibt es schon Ordner mit seinem Namen und seinem Ausweichnamen. Benennen Sie das Projekt um; SRW versucht es erneut, wenn es geöffnet wird, höchstens einmal pro Stunde.",
         "refused": "Dieses Projekt hat keinen Cloud-Ordner: Die Cloud hat SRWs Administratorkonto abgewiesen. SRW versucht es erneut, wenn das Projekt geöffnet wird, höchstens einmal pro Stunde.",
         "unreachable": "Dieses Projekt hat keinen Cloud-Ordner: Die Cloud war nicht erreichbar. SRW versucht es erneut, wenn das Projekt geöffnet wird, höchstens einmal pro Stunde.",
+        "notConnected": "Dieses Projekt hat keinen Cloud-Ordner: SRW ist noch nicht mit der Cloud verbunden (warum, sieht ein Administrator unter Einstellungen → Main Cloud). SRW legt den Ordner danach an, wenn das Projekt geöffnet wird, höchstens einmal pro Stunde.",
         "other": "Dieses Projekt hat keinen Cloud-Ordner: Das Anlegen ist fehlgeschlagen. SRW versucht es erneut, wenn das Projekt geöffnet wird, höchstens einmal pro Stunde."
       },
       "workspaceNetwork": "Workspace-Netzwerk",
@@ -2217,6 +2382,7 @@
     }
   },
   "chat": {
+    "personalMemoryOff": "Das persönliche Gedächtnis ist in diesem Projekt ausgeschaltet.",
     "defaultTitle": "Persistenter Agent",
     "attachment": {
       "openPreview": "{{name}} öffnen"
@@ -3001,6 +3167,8 @@
       "mongodb": "Abfragen",
       "orchestrator": "Flotten-Aktionen",
       "other": "Schritte",
+      "past_sessions": "Sitzungssuchen",
+      "personal_memory": "Gedächtnis-Einträge",
       "product_help": "Handbuch-Abfragen",
       "repo": "Repo-Aktionen",
       "research": "Suchen",
@@ -3036,6 +3204,8 @@
       "mongodb": "Abfrage",
       "orchestrator": "Flotten-Aktion",
       "other": "Schritt",
+      "past_sessions": "Sitzungssuche",
+      "personal_memory": "Gedächtnis-Eintrag",
       "product_help": "Handbuch-Abfrage",
       "repo": "Repo-Aktion",
       "research": "Suche",
@@ -3116,7 +3286,7 @@
       "deprecated": "Veraltet",
       "instructionsDeprecated": "Experten-Anweisungen werden in einer späteren Version entfernt. Die Arbeitsweise des Experten gehört stattdessen in einen Skill.",
       "instructionsDeprecatedSession": "Sessions lesen diese Anweisungen nicht, und das Feld wird in einer späteren Version entfernt. Die Arbeitsweise des Experten gehört stattdessen in einen Skill.",
-      "instructionsDeprecatedLink": "Skills öffnen",
+      "instructionsDeprecatedLink": "Zu den Skills",
       "more": "Mehr",
       "moreSet": "{{n}} gesetzt",
       "summarization": "Prompt für Zusammenfassungen",
@@ -3141,6 +3311,76 @@
         },
         "advanced": {
           "title": "Erweitert"
+        },
+        "skills": {
+          "title": "Skills",
+          "hint": "Skills sind aufgeschriebene Arbeitsweisen, die der Agent lädt, wenn eine Aufgabe danach verlangt. Hier legst du fest, welche Skills dieser Experte erhält und ob einer zu einem festen Zeitpunkt vorgelegt wird.",
+          "choiceDefault": "Standard-Skills",
+          "choiceDefaultHint": "Die mitgelieferten Skills sowie die eigenen und die globalen.",
+          "choiceNone": "Keine Skills",
+          "choiceNoneHint": "Der Agent erhält keine Skill-Liste.",
+          "choiceList": "Nur diese Skills",
+          "choiceListHint": "Der Agent erhält genau die hier aufgeführten Skills.",
+          "empty": "Noch keine Skills aufgeführt: Füge Skills aus SRW hinzu oder schreibe hier einen.",
+          "unnamed": "Skill ohne Namen",
+          "needsAttention": "Braucht Aufmerksamkeit",
+          "remove": "Skill entfernen",
+          "kind": "Art",
+          "kindSrw": "Skill in SRW",
+          "kindInline": "Hier geschrieben",
+          "kindFile": "Aus einer Datei",
+          "kindShort": {
+            "srw": "In SRW",
+            "inline": "Hier geschrieben",
+            "file": "Aus einer Datei"
+          },
+          "loads": "Lädt",
+          "loadsChoose": "Wenn der Agent ihn wählt",
+          "loadsStrategic": "Zu Beginn jeder Planungsphase",
+          "loadsTactical": "Zu Beginn jeder Arbeitsphase",
+          "loadsBeforeTool": "Muss vor einem Tool gelesen werden…",
+          "loadsShort": {
+            "choose": "nach Wahl des Agenten",
+            "strategic": "jede Planungsphase",
+            "tactical": "jede Arbeitsphase",
+            "beforeTool": "vor {{tool}}",
+            "other": "{{trigger}}"
+          },
+          "jobsOnly": "nur Jobs",
+          "skill": "Skill",
+          "skillHint": "Ein mitgelieferter Skill wird mit seinem Namen gespeichert, eigene und globale Skills mit ihrer ID.",
+          "skillNone": "— Skill wählen —",
+          "skillLoading": "Skills werden geladen…",
+          "group": {
+            "user": "Eigene",
+            "global": "Global",
+            "bundled": "Mitgeliefert"
+          },
+          "files": "Dateien",
+          "filesHint": "SKILL.md ist erforderlich; der Name im Frontmatter ist der Name des Skills.",
+          "fromFile": "Aus einer Datei: {{path}}",
+          "fromFileHint": "Ein Skill-Ordner neben dem installierten Experten. Er bleibt, wie er ist; ändern lässt er sich nur in diesem Ordner.",
+          "tool": "Tool",
+          "toolHint": "Das Tool, vor dem der Agent diesen Skill lesen muss, zum Beispiel job_complete.",
+          "enforce": "Tool verweigern, bis der Skill gelesen ist",
+          "extra": "Weitere Schlüssel (JSON)",
+          "extraHint": "phases, read_scope, max_read_age_turns und alle anderen Schlüssel des Eintrags, unverändert übernommen.",
+          "pick": "Skills aus SRW hinzufügen…",
+          "pickFilter": "Skills filtern",
+          "addPicked": "Auswahl hinzufügen ({{n}})",
+          "writeHere": "Hier einen Skill schreiben",
+          "refRequired": "Wähle den Skill für diesen Eintrag",
+          "inlineNeedsSkillMd": "Ein Skill braucht eine SKILL.md-Datei",
+          "inlineNameMissing": "SKILL.md braucht einen Namen im Frontmatter: Kleinbuchstaben, Ziffern, - und _, beginnend mit einem Buchstaben",
+          "toolInvalid": "Gib das Tool an: Kleinbuchstaben, Ziffern und _, beginnend mit einem Buchstaben",
+          "extraInvalid": "Ungültiges JSON",
+          "extraNotObject": "Muss ein JSON-Objekt sein",
+          "extraSource": "Weitere Schlüssel dürfen keine zweite Quelle nennen ($ref, inline oder file)",
+          "bindingNeedsTrigger": "phases, read_scope und max_read_age_turns gelten nur für einen Skill, der zu einem festen Zeitpunkt lädt: Wähle einen unter „Lädt“ oder entferne sie",
+          "duplicateName": "Ein Skill mit diesem Namen steht schon in der Liste",
+          "duplicateRepeat": "Dieser Skill steht schon in der Liste. Ein zweites Mal nur, um ihn zu einem festen Zeitpunkt zu laden",
+          "invalid": "Die Skill-Liste enthält Fehler — bitte vor dem Speichern beheben.",
+          "toolDerived": "Folgt dem Abschnitt Skills"
         }
       },
       "summary": {
@@ -3161,7 +3401,12 @@
         "critic": "Critic aktiv",
         "phases": "plant in Phasen",
         "advancedSet": "{{n}} von diesem Experten gesetzt",
-        "advancedDefaults": "Framework-Standards"
+        "advancedDefaults": "Framework-Standards",
+        "skillsDefault": "Standardliste",
+        "skillsNone": "Keine Skills",
+        "skillsList": "Nur {{names}}",
+        "skillsListMore": "Nur {{names}} und {{n}} weitere",
+        "skillsListCount": "Nur die {{n}} aufgeführten"
       }
     },
     "model": {
@@ -3241,6 +3486,9 @@
     "removeFile": "Datei entfernen",
     "newFilePath": "Neuer Dateipfad (z. B. references/guide.md)",
     "needSkillMd": "Ein Skill muss eine SKILL.md-Datei enthalten",
+    "addFileConfirm": "Hinzufügen",
+    "filePathInvalid": "Geben Sie einen relativen Pfad an, z. B. references/guide.md",
+    "filePathTaken": "Eine Datei mit diesem Pfad gibt es schon",
     "edit": "Bearbeiten",
     "duplicate": "Duplizieren",
     "export": "Exportieren",
@@ -3271,6 +3519,7 @@
       "tier": "Stufe",
       "image": "Image",
       "imageHint": "Verwenden Sie ein SRW-Image oder ein eigenes Image, das FROM einem SRW-Basis-Image gebaut ist.",
+      "imagePresets": "SRW-Images",
       "cpu": "CPU",
       "memory": "Arbeitsspeicher",
       "storage": "Speicherplatz",
@@ -3625,6 +3874,8 @@
       "accessReadWriteOnlyHint": "Für diesen Konnektortyp hat SRW keinen Nur-Lese-Modus: Agenten erhalten alle Werkzeuge, die er anbietet. Was erlaubt ist, entscheiden seine Zugangsdaten, für alle, die den Konnektor nutzen.",
       "accessKbHint": "Wissensdatenbanken sind für alle, die sie nutzen, immer nur lesbar: SRW indexiert das Repository, und Agenten erhalten Suchwerkzeuge, aber nie seine Zugangsdaten.",
       "accessGithubAppHint": "Nur Lesen heißt: SRW gibt Agenten für diesen Konnektor keine Schreibwerkzeuge, für alle, die ihn nutzen. Bei einem GitHub-App-Konnektor erzeugt SRW das Token jeder Ausführung zusätzlich mit contents: read, sodass GitHub Pushes mit diesem Token ablehnt.",
+      "sqlLoginNoticeTitle": "Nur Lesen ist eine Hilfe, keine Garantie",
+      "sqlLoginNotice": "Mit „Nur Lesen“ erhalten Agenten nur Abfragewerkzeuge, und diese lehnen schreibende Anweisungen ab. Was möglich ist, entscheidet trotzdem der Datenbank-Login: Ein Superuser etwa kann Dateien auf dem Datenbankserver lesen. Wenn nichts geändert werden darf, verwenden Sie einen Login, der nur lesen kann, mit SELECT auf den Tabellen, die die Agenten brauchen.",
       "serverQuestionsLabel": "Wenn der Server während eines Aufrufs eine Frage stellt",
       "serverQuestionsInherit": "Der Voreinstellung der Installation folgen",
       "serverQuestionsInheritDecline": "Der Voreinstellung folgen (Ablehnen)",
@@ -4380,7 +4631,6 @@
       "noJob": "Wählen Sie einen Job, um den Chatverlauf anzuzeigen",
       "noJobHint": "Nutzen Sie das Job-Auswahlmenü oben, um einen Job auszuwählen"
     },
-    "phaseUnknown": "unbekannt",
     "iter": "Iter. {{n}}",
     "human": "Benutzer",
     "assistant": "Assistent",
@@ -4395,9 +4645,15 @@
     "resultInLaterTurn": "Das Ergebnis steht in der nächsten Runde, die noch nicht geladen ist.",
     "resultLoadNext": "Laden",
     "resultLoading": "Nächste Runde wird geladen…",
+    "resultPending": "Das Ergebnis steht noch aus…",
     "viewRequest": "Vollständige Anfrage anzeigen",
     "showingTurns": "{{n}} Chat-Runden angezeigt",
-    "turnsCount": "{{n}} Runden"
+    "turnsCount": "{{n}} Runden",
+    "newTurns": "{{n}} neu",
+    "sortOldest": "↑ Älteste",
+    "sortNewest": "↓ Neueste",
+    "sortOldestHint": "Älteste zuerst. Klicken, um die neuesten zuerst anzuzeigen",
+    "sortNewestHint": "Neueste zuerst. Klicken, um die ältesten zuerst anzuzeigen"
   },
   "configEditor": {
     "loading": "Schema wird geladen …",
@@ -4609,7 +4865,7 @@
     "permissionModes": {
       "read_only": {
         "label": "Nur lesen",
-        "description": "Liest, sucht und browst frei. Fragt vor Änderungen, Aktionen außerhalb des Workspace und Befehlen."
+        "description": "Liest, sucht und browst frei und zeichnet eigene Diagramme auf dem Canvas. Fragt vor anderen Änderungen, Aktionen außerhalb des Workspace und Befehlen."
       },
       "auto_accept": {
         "label": "Automatisch",
@@ -4993,6 +5249,8 @@
       "workspace_start_failed": "Der Arbeitsbereich des Jobs konnte nicht starten, und ein erneutes Fortsetzen würde genauso scheitern. Bitte eine Administratorin oder einen Administrator, Image und Einstellungen des Arbeitsbereichs zu prüfen.",
       "workspace_retirement_refused": "Der Arbeitsbereich, der nicht gestartet ist, konnte noch nicht ersetzt werden. Versuche „Fortsetzen“ in einer Minute noch einmal.",
       "workspace_retirement_unavailable": "Diese Installation kann den Arbeitsbereich des Jobs nicht ersetzen.",
+      "job_workspace_kept": "Dieser Job hält seinen Arbeitsbereich noch. Brich den Job zuerst ab; gelöscht werden kann er, sobald sein Arbeitsbereich freigegeben ist, etwa eine Minute später.",
+      "job_workspace_releasing": "Der Arbeitsbereich des Jobs wird noch freigegeben. Versuche das Löschen in einer Minute noch einmal.",
       "staging_missing": "Der bereitgestellte Inhalt ist im Speicher nicht mehr vorhanden und kann daher nicht übernommen werden. Stelle die Änderungen erneut bereit und prüfe sie noch einmal.",
       "invalid_epoch": "Diese Prüfung ist veraltet. Lade sie neu und entscheide erneut.",
       "completion_parked": "Der letzte Bericht dieses Jobs konnte nicht verarbeitet werden und wartet auf einen Administrator. Der Job lässt sich fortsetzen, sobald ein Administrator den Bericht wieder freigibt oder auflöst."

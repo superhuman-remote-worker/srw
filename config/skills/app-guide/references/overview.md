@@ -61,10 +61,11 @@ providers and models, users, configuration, capability grants, usage and cost).
 
 ## Your first fifteen minutes
 
-1. **Check Settings first** — agents need language-model access. If your
-   deployment doesn't provide it centrally, add a provider key under
-   **Settings → Provider keys**, and pick default models under
-   **Settings → Defaults**.
+1. **Check Settings first** — agents need language-model access, which your
+   administrator sets up for the whole deployment (models and provider keys
+   live under the Administration group). Pick your default models under
+   **Settings → Defaults**; if no model is offered, ask an administrator to
+   add one.
 2. **Start a session** (Sessions → New Session). The initial application
    default is Assistant, but project, personal, or operator defaults may
    replace it. Ask for something real—research a question or draft a document.

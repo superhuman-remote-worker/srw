@@ -61,13 +61,21 @@ path, by design:
 
 import fnmatch
 import logging
+import os
 import posixpath
+import shutil
+import tempfile
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Sequence
 
-from shared.runtime.core.workspace_backend import WorkspaceBackend, search_excludes
+from shared.runtime.core.workspace_backend import (
+    SEARCH_RESULT_HARD_CAP,
+    WorkspaceBackend,
+    search_excludes,
+)
 from shared.runtime.core.backends.object_store import (
     InMemoryObjectStore,
+    ObjectInfo,
     ObjectStat,
     ObjectStore,
     ObjectVersionMismatch,
@@ -87,6 +95,13 @@ DEFAULT_MAX_READ_BYTES = 50 * 1024 * 1024  # 50 MiB
 # search_files bounds (the hydration guard). Files larger than this are skipped
 # for content search; name/path matching is unaffected.
 DEFAULT_SEARCH_FILE_BYTES = 1 * 1024 * 1024  # 1 MiB
+
+# A folder search fetches its files in batches of at most this many bytes and
+# files, staged in a private temp directory that is deleted before the next
+# batch. On a stateless executor that directory is a memory-backed tmpfs
+# (256 Mi), so six children searching at once stage at most 96 MiB.
+SEARCH_BATCH_MAX_BYTES = 16 * 1024 * 1024
+SEARCH_BATCH_MAX_FILES = 2000
 
 # The folder under the file-tools root that holds every bound cloud folder:
 # ``cloud/<name>``, the same path a Container's mount has.
@@ -214,6 +229,56 @@ class CloudRemote:
 # The route target for the ``cloud`` directory itself (and an unknown name
 # under it): a virtual, read-only directory that lists the bound folders.
 _CLOUD_DIR = object()
+
+
+def _plan_search_batches(
+    candidates: Sequence[ObjectInfo], file_cap: int
+) -> list[list[str]]:
+    """Split listed search candidates, in listing order, into batches within
+    :data:`SEARCH_BATCH_MAX_BYTES` and :data:`SEARCH_BATCH_MAX_FILES`. A size
+    the listing did not know counts as the per-file cap."""
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_bytes = 0
+    for info in candidates:
+        size = info.size if 0 <= info.size <= file_cap else file_cap
+        if current and (
+            current_bytes + size > SEARCH_BATCH_MAX_BYTES
+            or len(current) >= SEARCH_BATCH_MAX_FILES
+        ):
+            batches.append(current)
+            current, current_bytes = [], 0
+        current.append(info.key)
+        current_bytes += size
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _batch_name_ok(name: str) -> bool:
+    """Whether a name can go through ``ObjectStore.download_files`` as it is:
+    a plain relative path (no empty, ``.`` or ``..`` segment, no control
+    character) that means the same in the store's list and on local disk."""
+    if not name or name.startswith("/") or len(name) > 1024:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return False
+    return all(part not in ("", ".", "..") for part in name.split("/"))
+
+
+def _staged_bytes(staging: str, name: str, file_cap: int) -> bytes | None:
+    """A staged file's bytes, at most ``file_cap + 1`` of them, or None when
+    the name did not arrive (or would resolve outside ``staging``)."""
+    if not _batch_name_ok(name):
+        return None
+    path = os.path.join(staging, *name.split("/"))
+    if not os.path.realpath(path).startswith(os.path.realpath(staging) + os.sep):
+        return None
+    try:
+        with open(path, "rb") as handle:
+            return handle.read(file_cap + 1)
+    except (FileNotFoundError, IsADirectoryError, NotADirectoryError):
+        return None
 
 
 class VirtualWorkspaceBackend(WorkspaceBackend):
@@ -853,40 +918,121 @@ class VirtualWorkspaceBackend(WorkspaceBackend):
             )
         # Bounded literal content search (hydration guard): binary extensions
         # skipped, per-file byte cap. Name/path search is implicit via list_dir.
-        if self.is_file(path):
-            keys = [self._object_key(path)]
-        else:
-            keys = [info.key for info in self._store.list(self._dir_prefix(path))]
         root = self._normalize_rel(path)
-
         needle = query if case_sensitive else query.lower()
         results: list[dict] = []
-        for key in keys:
-            name = posixpath.basename(key)
-            if name == _DIR_MARKER:
-                continue
-            ext = posixpath.splitext(name)[1].lower()
-            if ext in _BINARY_SEARCH_EXTS:
-                continue
-            rel = self._strip_prefix(key)
-            # Keys were listed under root + "/"; a single-file root has nothing below.
-            below = rel[len(root) + 1 :] if root and rel.startswith(root + "/") else ""
-            if search_excludes(below if root else rel, exclude_dirs):
-                continue
-            size = self._store.head(key)
-            if size is None or size > self._search_file_bytes:
-                continue
-            try:
-                content = self._store.get(key).decode("utf-8")
-            except (UnicodeDecodeError, FileNotFoundError):
-                continue
-            for i, line in enumerate(content.splitlines(), 1):
-                hay = line if case_sensitive else line.lower()
-                if needle in hay:
-                    results.append(
-                        {"path": rel, "line_number": i, "line": line.strip()}
+        if self.is_file(path):
+            key = self._object_key(path)
+            if self._search_candidate(key, root, exclude_dirs):
+                size = self._store.head(key)
+                if size is not None and size <= self._search_file_bytes:
+                    self._scan_for_search(
+                        key,
+                        self._fetch_for_search(key),
+                        needle,
+                        case_sensitive,
+                        results,
                     )
+            return results
+        # A folder: the one listing already carries every size, so the filters
+        # run on it alone, and the files that pass arrive in bounded batches of
+        # ONE store transfer each (one ``rclone copy`` on the production
+        # transport). Reading them one by one was three process spawns a file,
+        # which pinned a stateless executor on its own (fan-out issue note).
+        dir_prefix = self._dir_prefix(path)
+        candidates = [
+            info
+            for info in self._store.list(dir_prefix)
+            if self._search_candidate(info.key, root, exclude_dirs)
+            and info.size <= self._search_file_bytes
+        ]
+        for batch in _plan_search_batches(candidates, self._search_file_bytes):
+            if self._search_batch(batch, dir_prefix, needle, case_sensitive, results):
+                break
         return results
+
+    def _search_candidate(
+        self, key: str, root: str, exclude_dirs: list[str] | None
+    ) -> bool:
+        """Whether a key is searched at all, decided from its name alone."""
+        name = posixpath.basename(key)
+        if name == _DIR_MARKER:
+            return False
+        if posixpath.splitext(name)[1].lower() in _BINARY_SEARCH_EXTS:
+            return False
+        rel = self._strip_prefix(key)
+        # Keys were listed under root + "/"; a single-file root has nothing below.
+        below = rel[len(root) + 1 :] if root and rel.startswith(root + "/") else ""
+        return not search_excludes(below if root else rel, exclude_dirs)
+
+    def _fetch_for_search(self, key: str) -> bytes | None:
+        """One object's bytes for search, or None when it is gone. A transport
+        failure raises, as every read does."""
+        try:
+            return self._store.get(key)
+        except FileNotFoundError:
+            return None
+
+    def _search_batch(
+        self,
+        keys: list[str],
+        dir_prefix: str,
+        needle: str,
+        case_sensitive: bool,
+        results: list[dict],
+    ) -> bool:
+        """Search one batch of keys under ``dir_prefix`` in listing order.
+
+        The keys with a plain relative name arrive in one ``download_files``
+        call into a private staging directory, deleted before the next batch.
+        A key that did not arrive (a vanished object, or a name a batch cannot
+        carry) is read on its own, which keeps the missing-file rule and lets a
+        transport failure raise. Returns True once the results reach
+        :data:`SEARCH_RESULT_HARD_CAP`.
+        """
+        names = {key: key[len(dir_prefix) :] for key in keys}
+        batchable = [name for name in names.values() if _batch_name_ok(name)]
+        staging = tempfile.mkdtemp(prefix="srw-search-")
+        try:
+            if batchable:
+                self._store.download_files(dir_prefix, batchable, staging)
+            for key in keys:
+                data = _staged_bytes(staging, names[key], self._search_file_bytes)
+                if data is None:
+                    data = self._fetch_for_search(key)
+                if self._scan_for_search(key, data, needle, case_sensitive, results):
+                    return True
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        return False
+
+    def _scan_for_search(
+        self,
+        key: str,
+        data: bytes | None,
+        needle: str,
+        case_sensitive: bool,
+        results: list[dict],
+    ) -> bool:
+        """Append one file's matching lines; True once the hard cap is reached.
+
+        A file that is gone, over the byte cap (it may have grown since the
+        listing) or not UTF-8 is skipped.
+        """
+        if data is None or len(data) > self._search_file_bytes:
+            return False
+        try:
+            content = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+        rel = self._strip_prefix(key)
+        for i, line in enumerate(content.splitlines(), 1):
+            hay = line if case_sensitive else line.lower()
+            if needle in hay:
+                results.append({"path": rel, "line_number": i, "line": line.strip()})
+                if len(results) >= SEARCH_RESULT_HARD_CAP:
+                    return True
+        return False
 
     def _cloud_search(
         self,
@@ -1273,6 +1419,33 @@ class VirtualWorkspaceBackend(WorkspaceBackend):
     # =========================================================================
     # Lifecycle
     # =========================================================================
+
+    def file_sizes(self) -> dict[str, int]:
+        """The size of every workspace file by its root-relative path, from
+        the scoped index when it is open, else one store listing. The cloud
+        folders are not the workspace's files and are not included."""
+        return {
+            self._strip_prefix(key): size
+            for key, size in self._list_keys(self._prefix)
+            if posixpath.basename(key) != _DIR_MARKER
+        }
+
+    def export_files(self, paths: Sequence[str], dest_dir: str) -> None:
+        """Copy workspace files to ``dest_dir`` on local disk in one store
+        batch, each at its root-relative path (a workspace upgrade's copy).
+
+        One batch is one process spawn where reading the files one by one is
+        three a file. Workspace files only: a path under ``cloud/`` is
+        refused. A file the store could not fetch is left out; the caller
+        compares what arrived.
+        """
+        names: list[str] = []
+        for path in paths:
+            target, rest = self._route(path)
+            if target is not None or rest == "":
+                raise ValueError(f"Not a workspace file: {path}")
+            names.append(rest)
+        self._store.download_files(self._prefix, names, dest_dir)
 
     def with_max_read_bytes(self, max_read_bytes: int) -> "VirtualWorkspaceBackend":
         """A reader over the same store and prefix with another read ceiling.

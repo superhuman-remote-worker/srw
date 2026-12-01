@@ -28,6 +28,7 @@ from langchain_core.messages import BaseMessage
 from agent.core.context import ContextConfig, ContextManager
 from agent.core.summarizer import load_summarizer_prompt
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
+from shared.personal_memory import past_sessions_granted, personal_memory_granted
 from shared.runtime.core.loader import (
     AgentConfig,
     FileResolver,
@@ -510,6 +511,11 @@ class PersistentSession:
     knowledge_bindings: List[Any] = field(default_factory=list)
     # Hidden server-derived identity used by job-surface and knowledge PEPs.
     runtime_actor: Optional[Any] = None
+    # The session's personal memory grant, ``{"memory": bool, "past_sessions":
+    # bool}``, decided once by the orchestrator and stored there, so the tool
+    # list and the save-rule floor never change within the session
+    # (features/personal_memory.md §4.2). None: nothing granted.
+    personal_memory_grant: Optional[Dict[str, Any]] = None
     # Parent clients for cleanup (e.g. MongoClient)
     _datasource_clients: Dict[str, Any] = field(default_factory=dict)
     # Raw datasource payloads (orchestrator-shaped dicts) currently attached —
@@ -2234,9 +2240,16 @@ class PersistentSession:
                         if entry.skill not in missing_bound_skills:
                             missing_bound_skills.append(entry.skill)
                         continue
-                    content = render_instruction_content(
-                        content, [], origin=f"bound skill {entry.skill!r}"
-                    )
+                    # A DB or inline skill from the expert's `skills:` list is
+                    # user-authored: written verbatim, never rendered
+                    # (expert_skills.md D5).
+                    unrendered = (self.config.extra.get("_resolved_skills") or {}).get(
+                        "unrendered"
+                    ) or ()
+                    if entry.skill not in unrendered:
+                        content = render_instruction_content(
+                            content, [], origin=f"bound skill {entry.skill!r}"
+                        )
                     parent_dir = str(Path(entry.path).parent)
                     if parent_dir and parent_dir != ".":
                         self.workspace_manager.backend.mkdir(parent_dir)
@@ -3188,6 +3201,29 @@ class PersistentSession:
             tool_names = [
                 name for name in tool_names if name != PRODUCT_CAPABILITIES_TOOL_NAME
             ]
+
+        # Personal memory is a code grant: the four tools are bound exactly when
+        # the session's stored grant says so, and removed otherwise, even from
+        # a config that names them (personal_memory.md §4.3, F26).
+        from shared.tool_catalog.definitions import (
+            PAST_SESSIONS_TOOL_NAMES,
+            PERSONAL_MEMORY_TOOL_NAMES,
+        )
+
+        for granted, names in (
+            (
+                personal_memory_granted(self.personal_memory_grant),
+                PERSONAL_MEMORY_TOOL_NAMES,
+            ),
+            (
+                past_sessions_granted(self.personal_memory_grant),
+                PAST_SESSIONS_TOOL_NAMES,
+            ),
+        ):
+            if granted:
+                tool_names.extend(name for name in names if name not in tool_names)
+            else:
+                tool_names = [name for name in tool_names if name not in names]
 
         # Fleet Management is the UI-facing group for SRW control-plane tools.
         # Experts & Skills and Automations & Loops are separate groups keyed by

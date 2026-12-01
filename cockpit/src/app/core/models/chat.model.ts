@@ -90,6 +90,11 @@ export interface ChatEntry {
   iteration: number;
   phase?: string;
   phase_number?: number;
+  /**
+   * The turn's number in the job (1 = first). Sent with keyset pages, where a
+   * newest-first or partly loaded list cannot count it from its own position.
+   */
+  turn_number?: number;
   model: string;
   latency_ms?: number;
   inputs: ChatInput[];

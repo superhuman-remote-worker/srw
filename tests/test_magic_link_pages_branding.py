@@ -107,10 +107,10 @@ def test_pages_use_the_brand_palette() -> None:
 
 
 def test_no_text_muted_anywhere() -> None:
-    """text-muted fails WCAG AA on every Travertine surface (see
-    tests/test_brand_palette.py). Both pages are short enough that a
-    document-wide absence check is meaningful -- footer/legal text on these
-    pages must use text-secondary instead, so its hex should never appear.
+    """Footer/legal text on these pages uses text-secondary (ruled 2026-08-16,
+    when text-muted failed WCAG AA; see tests/test_brand_palette.py for the
+    history). Both pages are short enough that a document-wide absence check
+    is meaningful, so the text-muted hex should never appear.
     """
     for page in _pages():
         assert brand.TRAVERTINE["text-muted"] not in page

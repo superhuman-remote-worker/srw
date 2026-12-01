@@ -253,6 +253,22 @@ describe('SessionCreateComponent submit flow', () => {
     return {fixture, http, navigate};
   }
 
+  it('loads the models the user may use in the selected projects, however they were set', () => {
+    const {fixture} = setup();
+    const models = TestBed.inject(ModelService) as unknown as {load: ReturnType<typeof vi.fn>};
+    fixture.detectChanges();
+    expect(models.load).toHaveBeenLastCalledWith([]);
+
+    fixture.componentInstance.selectProject('p-1');
+    fixture.detectChanges();
+    expect(models.load).toHaveBeenLastCalledWith(['p-1']);
+
+    // A prefill (or a default project) writes the selection without a pick.
+    fixture.componentInstance.selectedProjectIds.set(new Set(['p-2', 'p-3']));
+    fixture.detectChanges();
+    expect(models.load).toHaveBeenLastCalledWith(['p-2', 'p-3']);
+  });
+
   // The form used to hand its body to a `_creating` route and unmount, so a
   // rejected config destroyed every selection and dropped the user on
   // /sessions with a toast. It now creates first and only navigates on success.
@@ -466,7 +482,8 @@ describe('SessionCreateComponent — reasoning pick lost to an involuntary prefi
    *  not a stand-in that only proves a call happened. */
   function setupWithRealModelGroup() {
     const modelServiceMock = {
-      models: signal([]),
+      // The remembered pick is in the user's list, so the prefill keeps it.
+      models: signal([{group: 'OpenAI', provider: 'openai', configured: true, models: ['gpt-5.6-sol']}]),
       auxiliaryModels: signal([]),
       visionModels: signal([]),
       whisperModels: signal([]),

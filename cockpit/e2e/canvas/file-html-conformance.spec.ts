@@ -4,7 +4,8 @@ const BASE_URL = 'http://127.0.0.1:4173';
 const THREAD_ID = '11111111-1111-4111-8111-111111111111';
 const WRAPPER_PATH = `/sessions/${THREAD_ID}/canvas`;
 const STATIC_OUTER_FRAME = 'app-canvas-html-renderer > iframe';
-const INTERACTIVE_OUTER_FRAME = 'app-canvas-interactive-html-renderer > iframe';
+// A descendant: on a fixed stage the frame sits inside the stage box.
+const INTERACTIVE_OUTER_FRAME = 'app-canvas-interactive-html-renderer iframe';
 
 interface FixtureState {
   requests: Array<{path: string}>;
@@ -167,6 +168,136 @@ test.describe('File-backed HTML Canvas production-browser conformance', () => {
     expect(
       (await fixtureState(request)).requests.filter(entry => entry.path === '/trusted-target'),
     ).toEqual([]);
+  });
+
+  test('draws the charts skill page: SVG, values on hover and by keyboard, no egress', async ({
+    context,
+    request,
+  }) => {
+    await resetFixture(request, 'file-chart');
+    // Actual refusals only; Chromium also notes the CSP's own `webrtc`
+    // directive as unrecognized, which blocks nothing.
+    const violations: string[] = [];
+    context.on('console', message => {
+      if (/refused to|settings blocked/i.test(message.text())) violations.push(message.text());
+    });
+    // Any request a Canvas frame makes is an escape; the Cockpit shell's own
+    // assets (its web fonts) come from the top-level page and do not count.
+    const escapedRequests: string[] = [];
+    await context.route(
+      url => !url.href.startsWith(BASE_URL),
+      async route => {
+        let fromCanvas = false;
+        try {
+          const frame = route.request().frame();
+          fromCanvas = frame.parentFrame() !== null;
+        } catch {
+          fromCanvas = false;
+        }
+        if (fromCanvas) escapedRequests.push(route.request().url());
+        await route.abort('blockedbyclient');
+      },
+    );
+
+    for (const width of [1400, 400]) {
+      const page = await context.newPage();
+      await page.setViewportSize({width, height: 900});
+      await openFileCanvas(page, INTERACTIVE_OUTER_FRAME, '#plot svg');
+      const frame = await nestedCanvasFrame(page, INTERACTIVE_OUTER_FRAME);
+
+      await expect(frame.locator('#title')).toHaveText('Weekday lunch fell by a quarter from June');
+      await expect(frame.locator('#plot svg rect')).toHaveCount(8);
+      expect(await frame.evaluate(() => document.body.dataset['injected'] ?? null)).toBeNull();
+      await expect(frame.locator('#source')).toContainText('</script>');
+      expect(
+        await frame.evaluate(
+          () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
+        ),
+      ).toBe(true);
+      // The page fits the pane like a shared screen: title, plot and source
+      // are on the first screen; the numbers follow below.
+      expect(
+        await frame.evaluate(
+          () => document.querySelector('#source')!.getBoundingClientRect().bottom <= window.innerHeight,
+        ),
+      ).toBe(true);
+      const smallest = await frame.evaluate(() =>
+        Math.min(
+          ...Array.from(document.querySelectorAll('text, p, li, h1, summary')).map(node =>
+            parseFloat(getComputedStyle(node).fontSize),
+          ),
+        ),
+      );
+      expect(smallest).toBeGreaterThanOrEqual(12);
+
+      // A real pointer over the last bar. On a fixed stage the frame is scaled
+      // with a CSS transform, which locator.hover({position}) does not map in
+      // Chromium, so the point is computed from the frame's on-screen box, and
+      // retried while the stage settles on its scale.
+      await expect(async () => {
+        const outer = await page.locator(INTERACTIVE_OUTER_FRAME).boundingBox();
+        expect(outer).not.toBeNull();
+        const plotBox = await frame.evaluate(() => {
+          const r = document.querySelector('#plot svg')!.getBoundingClientRect();
+          return {x: r.left, y: r.top, width: r.width, height: r.height, viewport: window.innerWidth};
+        });
+        const scale = outer!.width / plotBox.viewport;
+        const pointX = outer!.x + (plotBox.x + plotBox.width - 30) * scale;
+        const pointY = outer!.y + (plotBox.y + plotBox.height / 2) * scale;
+        // In steps, like a hand: one jump into the nested frame only sets :hover.
+        await page.mouse.move(pointX - 40, pointY, {steps: 4});
+        await page.mouse.move(pointX, pointY, {steps: 4});
+        await expect(frame.locator('#tip')).toBeVisible({timeout: 1_000});
+      }).toPass({timeout: 15_000});
+      await expect(frame.locator('#tip')).toContainText('26.8 covers per day');
+
+      await frame.locator('#plot').focus();
+      await frame.locator('#plot').press('Home');
+      await expect(frame.locator('#live')).toHaveText('Jan: Lunch 38.1 covers per day');
+      await frame.locator('#plot').press('ArrowRight');
+      await expect(frame.locator('#live')).toHaveText('Feb: Lunch 37.2 covers per day');
+      await page.close();
+    }
+
+    expect(escapedRequests).toEqual([]);
+    expect(violations).toEqual([]);
+  });
+
+  test('the chart page follows the Cockpit theme, not the operating system', async ({
+    browserName,
+    context,
+    request,
+  }) => {
+    test.skip(
+      browserName === 'webkit',
+      'Safari resolves prefers-color-scheme to the system setting inside iframes',
+    );
+    // Playwright emulates a light scheme by default, and in Chromium that
+    // emulation overrides prefers-color-scheme in every frame, masking the
+    // iframe's own value: reset it, so the headless browser's light setting
+    // stays and only the Cockpit theme can make the page dark.
+    await resetFixture(request, 'file-chart');
+    for (const [theme, dark] of [
+      ['senate', true],
+      ['travertine', false],
+    ] as const) {
+      const page = await context.newPage();
+      await page.emulateMedia({colorScheme: null});
+      await page.addInitScript(value => localStorage.setItem('cockpit:theme', value), theme);
+      await openFileCanvas(page, INTERACTIVE_OUTER_FRAME, '#plot svg');
+      await expect(page.locator(INTERACTIVE_OUTER_FRAME)).toHaveCSS(
+        'color-scheme',
+        dark ? 'dark' : 'light',
+      );
+      const frame = await nestedCanvasFrame(page, INTERACTIVE_OUTER_FRAME);
+      expect(
+        await frame.evaluate(() => matchMedia('(prefers-color-scheme: dark)').matches),
+      ).toBe(dark);
+      expect(
+        await frame.locator('body').evaluate(element => getComputedStyle(element).backgroundColor),
+      ).toBe(dark ? 'rgb(28, 28, 34)' : 'rgb(255, 255, 255)');
+      await page.close();
+    }
   });
 
   test('blocks meta refresh after hostile content removes the fragment base', async ({

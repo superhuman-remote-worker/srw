@@ -452,10 +452,24 @@ class TestFront:
         assert parent.memory_service is not None
 
 
+def _worker_config_with_memory():
+    """A job that turned memory back on (``memory.enabled: true``)."""
+    cfg = _worker_config()
+    cfg.memory.enabled = True
+    return cfg
+
+
 class TestBinding:
-    def test_bound_for_workers_and_sessions(self):
-        for cfg in (_worker_config(), _session_config()):
+    def test_bound_for_sessions_and_jobs_that_turn_memory_on(self):
+        for cfg in (_worker_config_with_memory(), _session_config()):
             assert MEMORY_SEARCH_TOOL_NAME in get_all_tool_names(cfg)
+
+    def test_not_bound_for_a_job_by_default(self):
+        # Memory is off for jobs (worker overlay, 2026-11-29).
+        cfg = _worker_config()
+        assert cfg.memory.enabled is False
+        assert memory_tool_names_bindable(cfg) == frozenset()
+        assert MEMORY_SEARCH_TOOL_NAME not in get_all_tool_names(cfg)
 
     def test_not_bound_for_subagents(self):
         cfg = _subagent_config()
@@ -467,7 +481,8 @@ class TestBinding:
         ["memory", "manager", "extension"],
     )
     def test_not_bound_when_memory_cannot_serve_it(self, switch_off):
-        cfg = _worker_config()
+        cfg = _worker_config_with_memory()
+        assert MEMORY_SEARCH_TOOL_NAME in get_all_tool_names(cfg)
         if switch_off == "memory":
             cfg.memory.enabled = False
         elif switch_off == "manager":

@@ -658,10 +658,14 @@ def test_email_wrapper_never_uses_text_muted() -> None:
 
     `text-muted` is a member of brand.TRAVERTINE (the dict mirrors the SCSS
     token map, and the drift guard checks every key), so a footer painted
-    #8a7b66 is perfectly "managed" -- and measures 3.82:1 on panel-bg, under
-    the 4.5:1 AA floor for the 12px text it was used on. That is precisely the
-    defect this branch shipped and then had to remove again. Membership
-    catches drift; only an explicit ban catches a wrong-but-managed token.
+    with it is perfectly "managed". When this was written the token was
+    #8a7b66 and measured 3.82:1 on panel-bg, under the 4.5:1 AA floor for the
+    12px text it was used on. That is precisely the defect this branch shipped
+    and then had to remove again. Membership catches drift; only an explicit
+    ban catches a wrong-but-managed token.
+
+    The token passes AA since 2026-11-28 (#6e6252). The ruling that footer
+    copy uses text-secondary was not reopened, so the ban stands.
 
     See tests/test_brand_palette.py for the contrast arithmetic and
     tests/test_email_layout.py::test_footer_note_uses_text_secondary for the
@@ -672,9 +676,8 @@ def test_email_wrapper_never_uses_text_muted() -> None:
     ftl = _ftl_directives((THEME / "email/html/template.ftl").read_text())
     used = {brand.normalize_hex(h) for h in re.findall(r"#[0-9a-fA-F]{3,6}\b", ftl)}
     assert brand.TRAVERTINE["text-muted"] not in used, (
-        "template.ftl paints text with text-muted, which fails WCAG AA on every "
-        "Travertine surface -- footer/legal copy uses text-secondary (ruled "
-        "2026-08-16)"
+        "template.ftl paints text with text-muted -- footer/legal copy uses "
+        "text-secondary (ruled 2026-08-16)"
     )
 
 

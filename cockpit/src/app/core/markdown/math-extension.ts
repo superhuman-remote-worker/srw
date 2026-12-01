@@ -36,6 +36,9 @@ import {MarkedExtension} from 'marked';
  * (this extension normalizes them to `$$`/`$` first); the live delimiters are the
  * dollar forms.
  */
+/** Pandoc's `tex_math_dollars` rule for inline `$…$`. */
+export const INLINE_DOLLAR_MATH = /^\$(?=\S)([^$\n]*?\S)\$(?!\d)/;
+
 export function mathExtension(): MarkedExtension {
     return {
         extensions: [
@@ -54,8 +57,11 @@ export function mathExtension(): MarkedExtension {
                     if (display) {
                         return {type: 'math', raw: display[0], body: display[1], display: true};
                     }
+                    // `$…$` only under pandoc's rule, so prices stay text: no
+                    // space just inside either `$`, no digit right after the
+                    // closing one ("$754, fell to $320" is not math).
                     const inline =
-                        /^\\\(([\s\S]+?)\\\)/.exec(src) ?? /^\$([^$\n]+?)\$/.exec(src);
+                        /^\\\(([\s\S]+?)\\\)/.exec(src) ?? INLINE_DOLLAR_MATH.exec(src);
                     if (inline) {
                         return {type: 'math', raw: inline[0], body: inline[1], display: false};
                     }
@@ -66,8 +72,10 @@ export function mathExtension(): MarkedExtension {
                     // and escape HTML so the re-emitted text is valid (and `&`
                     // alignment survives as `&amp;` → `&` in textContent).
                     const body = escapeHtml(token.body).replace(/[\r\n]+/g, ' ').trim();
-                    const fence = token.display ? '$$' : '$';
-                    return `${fence}${body}${fence}`;
+                    // Inline math reaches KaTeX as `\(…\)`: its DOM pass has no
+                    // bare `$` delimiter (katex-options.ts), so a lone dollar
+                    // sign in the text is never typeset.
+                    return token.display ? `$$${body}$$` : `\\(${body}\\)`;
                 },
             },
         ],

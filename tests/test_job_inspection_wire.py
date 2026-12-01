@@ -348,6 +348,109 @@ async def test_audit_reader_receives_both_pagination_styles_and_raw_extensions(
 
 
 @pytest.mark.asyncio
+async def test_id_bounds_reach_the_readers_and_only_when_sent(inspection_wire):
+    """`after_id` / `before_id` (and the chat list's `order`) are optional:
+    a caller that sends none reaches the reader with the arguments it always
+    had, which the test above pins for the audit list."""
+    inspection_wire.audit.is_available = True
+    response = await get(
+        inspection_wire,
+        f"{JOB_PATH}/audit",
+        params={"order": "desc", "limit": 9, "after_id": 0, "before_id": 41},
+    )
+    assert response.status_code == 200
+    inspection_wire.audit.get_job_audit.assert_awaited_once_with(
+        job_id=JOB,
+        page=1,
+        page_size=50,
+        offset=None,
+        limit=9,
+        order="desc",
+        filter_category="all",
+        lean=False,
+        after_id=0,
+        before_id=41,
+    )
+
+    response = await get(
+        inspection_wire,
+        f"{JOB_PATH}/chat",
+        params={"order": "desc", "limit": 9, "before_id": 41, "lean": "true"},
+    )
+    assert response.status_code == 200
+    inspection_wire.audit.get_chat_history.assert_awaited_once_with(
+        job_id=JOB,
+        page=1,
+        page_size=50,
+        offset=None,
+        limit=9,
+        lean=True,
+        order="desc",
+        before_id=41,
+    )
+
+    inspection_wire.audit.get_chat_history.reset_mock()
+    response = await get(inspection_wire, f"{JOB_PATH}/chat")
+    assert response.status_code == 200
+    inspection_wire.audit.get_chat_history.assert_awaited_once_with(
+        job_id=JOB, page=1, page_size=50, offset=None, limit=None, lean=False
+    )
+
+    for bad in ({"after_id": -1}, {"before_id": 0}, {"after_id": "x"}):
+        response = await get(inspection_wire, f"{JOB_PATH}/audit", params=bad)
+        assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_row_kinds_reach_the_audit_reader_and_only_when_sent(inspection_wire):
+    """`kinds`, `tool` and `tool_except` are optional and repeatable: a caller
+    that sends none reaches the reader with the arguments it always had
+    (pinned above), so the MCP tools' one-category `filter` is untouched."""
+    inspection_wire.audit.is_available = True
+    response = await get(
+        inspection_wire,
+        f"{JOB_PATH}/audit",
+        params=[
+            ("kinds", "llm"),
+            ("kinds", "tool"),
+            ("kinds", "error"),
+            ("tool_except", "read_file"),
+            ("tool_except", "write_file"),
+            ("after_id", "0"),
+            ("lean", "true"),
+        ],
+    )
+    assert response.status_code == 200
+    inspection_wire.audit.get_job_audit.assert_awaited_once_with(
+        job_id=JOB,
+        page=1,
+        page_size=50,
+        offset=None,
+        limit=None,
+        order="asc",
+        filter_category="all",
+        lean=True,
+        after_id=0,
+        kinds=["llm", "tool", "error"],
+        tool_names_except=["read_file", "write_file"],
+    )
+
+    inspection_wire.audit.get_job_audit.reset_mock()
+    response = await get(
+        inspection_wire, f"{JOB_PATH}/audit", params=[("tool", "cite_web")]
+    )
+    assert response.status_code == 200
+    assert inspection_wire.audit.get_job_audit.await_args.kwargs["tool_names"] == [
+        "cite_web"
+    ]
+    assert "kinds" not in inspection_wire.audit.get_job_audit.await_args.kwargs
+
+    for bad in ([("kinds", "everything")], [("kinds", "")]):
+        response = await get(inspection_wire, f"{JOB_PATH}/audit", params=bad)
+        assert response.status_code == 422
+
+
+@pytest.mark.asyncio
 async def test_request_outage_is_reported_before_any_authorization(inspection_wire):
     inspection_wire.denied = True
     response = await get(inspection_wire, "/api/requests/opaque")

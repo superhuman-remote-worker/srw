@@ -179,6 +179,53 @@ SRW tunes prompts, context limits and reasoning settings per model family
 (`config/model_config_matrix.yaml`). A model from a family SRW does not know
 gets the `default` settings.
 
+## Who can use a model
+
+Every model in the catalog is open to everyone by default. To give a model to
+some people only, open its **Access** on the Catalog tab and choose **Only
+selected users and projects**, then pick the users and projects. A restricted
+model is listed and runs only:
+
+- for the users on its list,
+- for jobs and sessions in a project on its list, for the project's owners and
+  editors (a viewer cannot start work there), and
+- for administrators.
+
+Removing the last entry leaves the model to administrators. The list is kept
+while the model is open to everyone, so switching back restores it.
+
+- **Both limits apply.** The `model_selection` grant (**Settings → Grants**)
+  still narrows what a user may use. A user needs both: a model their list
+  leaves out stays closed even when its Access names them, and the reverse.
+  Neither setting widens the other.
+- **Pickers hide what a user may not use.** New Job, New Session, the session
+  settings, Preferences and the expert editors list only the allowed models for
+  the chosen project. A value set earlier that is no longer allowed shows as
+  "not available to you". A "Default" label names the model the user's run
+  gets: for a user whose list leaves out the deployment default, the first
+  model their list allows.
+- **Defaults fall back.** A personal default, a helper model (auxiliary,
+  vision, speech, read-aloud, search, fetch, image) or a deployment default
+  that a user may not use is skipped for the next one they may use, and the
+  job records a notice. A job or session whose own configuration names such a
+  model as its main model is refused when it starts.
+- **Not a deployment default.** A restricted model cannot be a default on the
+  **Defaults** tab, and a model that is a default cannot be restricted until
+  you choose another default.
+- **Embedding and rerank** are never restricted: every job needs them.
+- **Removing someone** takes effect when their job next starts or resumes,
+  their session next connects, or their next voice request. Work that is
+  already running continues.
+
+With Helm, a model entry may say `access: restricted`. Helm never names the
+users and projects: you pick them in the Cockpit, and they survive every
+upgrade. A new model takes the value when it is inserted; an existing one only
+when its entry has `reconcile: true`. A value Helm cannot apply (for example
+`restricted` on the current chat default) is skipped and logged, and the
+upgrade still succeeds. An entry whose `access` is neither `everyone` nor
+`restricted` is skipped as a whole, so a misspelt value never adds the model
+open to everyone.
+
 ## What other providers can supply
 
 | Source | `chat` and `auxiliary` | 4096-dim `embedding` | `rerank` |

@@ -8,6 +8,7 @@ import {
   signal,
 } from '@angular/core';
 import {DatePipe} from '@angular/common';
+import {TranslocoPipe} from '@jsverse/transloco';
 
 import {ApiService} from '../../core/services/api.service';
 import {chatModelLabels, ModelService} from '../../core/services/model.service';
@@ -204,6 +205,7 @@ export function buildRoleSequence(
     AppTextareaComponent,
     AppFormFieldComponent,
     AppSpinnerComponent,
+    TranslocoPipe,
   ],
   template: `
     <div class="loop-tab">
@@ -348,6 +350,9 @@ export function buildRoleSequence(
               hint="Optional — overrides every role's model. Leave blank to use each expert's own model."
             >
               <app-select [value]="fModel()" (changed)="fModel.set($event ?? '')">
+                @if (unlistedModel(fModel()); as pinned) {
+                  <option [value]="pinned">{{ 'common.modelNotAvailable' | transloco: {model: pinned} }}</option>
+                }
                 <option value="">Don't overwrite expert defaults</option>
                 @for (m of modelOptions(); track m) {
                   <option [value]="m">{{ modelLabels()[m] }}</option>
@@ -684,6 +689,13 @@ export class ProjectLoopComponent implements OnInit, OnDestroy {
   );
   /** Option text per model id: the catalog label; the value stays the id. */
   readonly modelLabels = computed(() => chatModelLabels(this.modelService.models()));
+  private readonly listedModelIds = computed(() => new Set(this.modelOptions()));
+  /** A picked model this user may no longer use in this project (the list
+   *  reloaded): shown as "— not available to you" instead of a blank select. */
+  unlistedModel(id: string): string | null {
+    if (!id || !this.modelService.loaded()) return null;
+    return this.listedModelIds().has(id) ? null : id;
+  }
   // Effective rotation sent to the API: the preset list, or the custom stages
   // with blanks trimmed (so an unfilled custom slot can never ship).
   readonly roleSequence = computed(() =>

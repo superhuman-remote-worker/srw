@@ -559,6 +559,14 @@ export class SessionCreateComponent implements OnInit {
         }
       });
     });
+    // The model list holds what this user may use in the session's projects,
+    // so it follows the selection however it was set: a pick, the preselected
+    // default project or a prefill. ModelService drops an answer for a scope
+    // that is no longer asked for.
+    effect(() => {
+      const projectIds = [...this.selectedProjectIds()];
+      untracked(() => this.modelService.load(projectIds));
+    });
   }
 
   ngOnInit(): void {
@@ -577,7 +585,6 @@ export class SessionCreateComponent implements OnInit {
       // takes its original, unprefilled branch with zero added latency.
       this.threadPrefill = null;
     }
-    this.modelService.load();
     this.loadExperts();
     this.loadDatasourcesList();
     // account_defaults: the session account layer (notably workspace.backend,

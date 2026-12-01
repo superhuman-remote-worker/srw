@@ -112,6 +112,11 @@ def session_config_dependencies(
                 resources
             ).gather_in_scope_skills(*args, **kwargs)
         ),
+        prefetch_skill_refs=(
+            lambda *args, **kwargs: catalogue_composition.expert_catalog_service(
+                resources
+            ).prefetch_skill_refs(*args, **kwargs)
+        ),
         seed_registry_model_overrides=bound(
             dispatch_credentials.seed_registry_model_overrides,
             dispatch_credential_dependencies,
@@ -130,6 +135,7 @@ def session_config_dependencies(
             sessions_composition.thread_project_authorization_dependencies,
             resources,
         ),
+        resolve_model_grants=_model_grants_resolver(resources),
     )
 
 
@@ -150,7 +156,22 @@ def dispatch_credential_dependencies(
         store=resources.postgres_db,
         logger=logger,
         resolve_model=model_registry.resolve_model,
+        resolve_model_grants=_model_grants_resolver(resources),
     )
+
+
+def _model_grants_resolver(resources: ApplicationResources):
+    """``(user_id, project_ids) -> grants | None`` over the current store: the
+    restricted-models check of every credential injector (Layers 2 and 3),
+    never gated by the user_experts switch (owner D9)."""
+    from orchestrator.services.model_grants import resolve_model_grants
+
+    async def resolve(user_id, project_ids):
+        return await resolve_model_grants(
+            resources.postgres_db, user_id=user_id, project_ids=list(project_ids or [])
+        )
+
+    return resolve
 
 
 def job_dispatch_credential_dependencies(
@@ -190,6 +211,7 @@ def job_dispatch_credential_dependencies(
         ),
         dispatch_llm_provider_fallback=dispatch_credentials.dispatch_llm_provider_fallback,
         nested_model_slots=dispatch_credentials.nested_model_slots,
+        resolve_model_grants=_model_grants_resolver(resources),
     )
 
 
@@ -345,6 +367,26 @@ def session_attach_payload_dependencies(
             thread_mount_rows.thread_project_ids, thread_mount_dependencies, resources
         ),
         capture_session_config=functools.partial(capture_session_delivery, resources),
+        personal_memory_grant=functools.partial(_personal_memory_grant, resources),
+    )
+
+
+async def _personal_memory_grant(
+    resources: ApplicationResources,
+    thread: dict,
+    caller_kind: str | None,
+    project_ids: list[str],
+) -> dict[str, bool]:
+    from orchestrator.application.personal_memory import (
+        personal_memory_dependencies,
+    )
+    from orchestrator.services import personal_memory
+
+    return await personal_memory.session_grant(
+        thread,
+        caller_kind=caller_kind,
+        project_ids=project_ids or [],
+        deps=personal_memory_dependencies(resources),
     )
 
 

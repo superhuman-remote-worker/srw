@@ -23,15 +23,11 @@ import { AppToastService } from '../../ui/toast';
 
 function makeSettingsService() {
   return {
-    apiKeys: signal([]),
     preferences: signal({}),
     resolvedDefaults: signal({}),
     unavailablePreferences: signal({}),
-    loadApiKeys: vi.fn(),
     loadPreferences: vi.fn(),
     updatePreferences: vi.fn(() => of({ status: 'ok' })),
-    setApiKey: vi.fn(() => of({})),
-    deleteApiKey: vi.fn(() => of({ status: 'ok' })),
     getSubscriptionsStatus: vi.fn(() => of({ reachable: false, connected: false, proxy_url: '', error: null, accounts: [], model_count: 0, providers: [] })),
     getSubscriptionAccounts: vi.fn(() => of({ accounts: [] })),
     getSubscriptionUsage: vi.fn(() => of({ available: false, reason: 'unsupported_provider' })),
@@ -80,6 +76,7 @@ function setup(
           groups: signal([]),
           load: vi.fn(),
           loading: signal(false),
+          loaded: signal(true),
         },
       },
       {
@@ -240,6 +237,39 @@ describe('SettingsComponent — unavailable model preferences', () => {
     );
     expect(option?.textContent).toContain('MiniMax-M3');
     expect(option?.textContent).toContain('settings.preferences.unavailable');
+  });
+
+  it('shows a helper model the user may not use as "— not available to you"', () => {
+    const service = makeSettingsService();
+    service.preferences.set({ default_vision_model: 'gpt-vision-restricted' } as never);
+    service.unavailablePreferences.set({ default_vision_model: 'not_allowed' } as never);
+    const fixture = setup(service, true);
+    const component = fixture.componentInstance;
+
+    expect(component.storedUnavailable('default_vision_model')).toBe('gpt-vision-restricted');
+    expect(component.storedUnavailableLabel('default_vision_model', 'gpt-vision-restricted')).toBe(
+      'common.modelNotAvailable',
+    );
+    expect(component.unavailableHint('default_vision_model', component.prefVisionModel() ?? 'gpt-vision-restricted'))
+      .toBe('settings.preferences.modelNotAllowed');
+    const option = (fixture.nativeElement as HTMLElement).querySelector(
+      '[data-testid="pref-vision-unavailable-option"]',
+    );
+    expect(option).not.toBeNull();
+  });
+
+  it('a stored helper pick missing from the list shows too, even unflagged', () => {
+    const service = makeSettingsService();
+    service.preferences.set({ default_whisper_model: 'whisper-gone' } as never);
+    const fixture = setup(service);
+    const component = fixture.componentInstance;
+
+    expect(component.storedUnavailable('default_whisper_model')).toBe('whisper-gone');
+    expect(component.storedUnavailableLabel('default_whisper_model', 'whisper-gone')).toBe(
+      'common.modelNotAvailable',
+    );
+    // Not flagged by the server: no warning under the field.
+    expect(component.unavailableHint('default_whisper_model', 'whisper-gone')).toBe('');
   });
 
   it('marks an unsaved pick', () => {

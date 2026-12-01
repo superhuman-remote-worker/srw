@@ -6,7 +6,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 
-from orchestrator.database.audit_store import FilterCategory
+from orchestrator.database.audit_store import AuditKind, FilterCategory
 from orchestrator.security.access import require_job_access
 from orchestrator.security.auth import require_approved_user
 from orchestrator.services import job_audit
@@ -38,6 +38,11 @@ async def get_job_audit(
     order: Literal["asc", "desc"] = Query(default="asc"),
     filter: FilterCategory = Query(default="all"),
     lean: bool = Query(default=False),
+    after_id: Optional[int] = Query(default=None, ge=0),
+    before_id: Optional[int] = Query(default=None, ge=1),
+    kinds: Optional[list[AuditKind]] = Query(default=None),
+    tool: Optional[list[str]] = Query(default=None, max_length=200),
+    tool_except: Optional[list[str]] = Query(default=None, max_length=200),
     *,
     dependencies: JobAuditDependencies = Depends(get_job_audit_dependencies),
 ) -> dict[str, Any]:
@@ -48,13 +53,42 @@ async def get_job_audit(
         - page/pageSize (legacy):    ?page=2&pageSize=50
     If both are provided, offset/limit wins. The response echoes both styles.
 
+    A third style follows a job that is still running: ``after_id`` and
+    ``before_id`` are exclusive bounds on the entry id (keyset paging). With
+    either one set, offset and page are ignored, the page is the next
+    ``limit`` entries inside the bounds in ``order``, and ``hasMore`` says
+    whether entries remain inside the bounds. Entries written while a reader
+    pages cannot repeat or hide a row, which they do under an offset:
+        - newest page:            ?order=desc&after_id=0
+        - the page of older rows: ?order=desc&before_id=<oldest id shown>
+        - rows written since:     ?order=asc&after_id=<newest id shown>
+
+    Which entries are read is a set of kinds, each repeatable:
+        - ``kinds``: llm (model calls), tool (tool calls), memory (memory and
+          knowledge steps), error (error and warning steps, and tool calls
+          that failed), system (every other step: start, phase changes,
+          checks, receipts). An entry is read when it is of one of them:
+          ``?kinds=llm&kinds=tool`` is everything except memory, system steps
+          and errors.
+        - ``tool`` / ``tool_except`` narrow the tool calls among them to the
+          named tools, or to every tool but the named ones. A failed call
+          still counts as an error whatever its tool.
+    ``total``, the pages and ``hasMore`` are of the filtered list;
+    ``step_number`` stays the entry's number in the whole job. Without
+    ``kinds``, ``filter`` (one category) applies as before.
+
     Query params:
         offset: Entries to skip (overrides page if set)
         limit: Max entries to return, max 200 (overrides pageSize if set)
         page: 1-indexed page number; -1 = last page
         pageSize: Entries per page, max 200
         order: asc (oldest first, default) or desc (newest first)
-        filter: all, messages, tools, or errors
+        filter: all, messages (llm), tools (tool), or errors (error)
+        kinds: llm, tool, memory, error, system (repeatable; overrides filter)
+        tool: With the tool kind, only calls of these tools (repeatable)
+        tool_except: With the tool kind, no calls of these tools (repeatable)
+        after_id: Only entries with a larger id (0 = from the start)
+        before_id: Only entries with a smaller id
     """
     await dependencies.require_job_access(request, dependencies.store, job_id)
     return await job_audit.get_job_audit(
@@ -66,6 +100,11 @@ async def get_job_audit(
         order=order,
         filter=filter,
         lean=lean,
+        after_id=after_id,
+        before_id=before_id,
+        kinds=kinds,
+        tool=tool,
+        tool_except=tool_except,
         audit_reader=dependencies.audit_reader,
     )
 
@@ -156,6 +195,9 @@ async def get_job_chat_history(
     offset: Optional[int] = Query(default=None, ge=0),
     limit: Optional[int] = Query(default=None, ge=1, le=200),
     lean: bool = Query(default=False),
+    order: Literal["asc", "desc"] = Query(default="asc"),
+    after_id: Optional[int] = Query(default=None, ge=0),
+    before_id: Optional[int] = Query(default=None, ge=1),
     *,
     dependencies: JobAuditDependencies = Depends(get_job_audit_dependencies),
 ) -> dict[str, Any]:
@@ -177,6 +219,13 @@ async def get_job_chat_history(
         pageSize: Number of entries per page (max 200)
         lean: Strip full message bodies (previews + truncated markers only);
             hydrate single turns via ``/chat/entry/{entry_id}``.
+        order: asc (oldest first, default) or desc (newest first)
+        after_id: Only turns with a larger id (0 = from the start)
+        before_id: Only turns with a smaller id
+
+    ``after_id`` / ``before_id`` page by id exactly as on ``/audit`` (see
+    there), for a job that is still running; each turn then carries its
+    ``turn_number`` in the job.
     """
     await dependencies.require_job_access(request, dependencies.store, job_id)
     return await job_audit.get_job_chat_history(
@@ -186,6 +235,9 @@ async def get_job_chat_history(
         offset=offset,
         limit=limit,
         lean=lean,
+        order=order,
+        after_id=after_id,
+        before_id=before_id,
         audit_reader=dependencies.audit_reader,
     )
 

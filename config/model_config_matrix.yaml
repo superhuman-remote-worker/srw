@@ -240,7 +240,7 @@ deepseek:
     temperature: 0.0
     top_p: 0.95
     multimodal: false  # V4 Pro and the April/July V4 Flash are text-only
-    parallel_tool_calls: false  # DeepSeek parallel tool calls remain unreliable
+    parallel_tool_calls: true  # was off since 2026-06 as unreliable; re-tested on k3d 2026-11-30
     # Send each assistant turn's `reasoning_content` back on every later
     # request. DeepSeek's thinking-mode guide asks for it whenever the request
     # carries `tools` ("must be fully passed back ... the API will return a 400

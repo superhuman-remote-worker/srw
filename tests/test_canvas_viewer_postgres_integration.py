@@ -197,7 +197,7 @@ async def test_restricted_gateway_role_script_and_runtime_attestation() -> None:
 
         forbidden_statements = (
             "SELECT access_token FROM srw_sessions LIMIT 1",
-            "SELECT * FROM user_api_keys LIMIT 1",
+            "SELECT * FROM system_api_keys LIMIT 1",
             "UPDATE canvases SET updated_at = updated_at WHERE false",
             "DELETE FROM canvas_origin_sessions WHERE false",
             "SELECT nextval('thread_messages_seq_seq')",

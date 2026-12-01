@@ -113,7 +113,7 @@ The fields most integrations use:
 | Field | Meaning |
 |---|---|
 | `description` | Required. What the agent should do. It is also how the job is listed until it has a name. A job you start with a longer task is named by your auxiliary model a few seconds after it is created; `PATCH /api/jobs/{id}` sets a name of your own. |
-| `expert` | The expert that runs the job: a bundled expert name such as `scholar` or `developer`, or the ID of an expert from the Cockpit. `GET /api/experts` lists what you can use. Leave it out to use the installation's default worker expert. |
+| `expert` | The expert that runs the job: a bundled expert name such as `scholar` or `developer`, or the ID of an expert from the Cockpit. `GET /api/experts` lists what you can use. Leave it out to use the installation's default worker expert. An expert that names a skill you cannot see (another user's private skill) is refused with `422`, naming the skill. |
 | `project_id` | Run the job in a project. You need at least the editor role on it. |
 | `priority` | 0 to 10, default 5. |
 | `phases` | `true` or `false`: whether the job plans in phases. Without phases the job does its task directly and ends with `job_complete`; with phases it plans, works through todos in phases and reviews its result, for long work. Leave it out to use what the project default or the expert says, which is `false` unless one of them sets `phases`. A job that starts inside a live session (`live_session`) always plans in phases, so `false` is refused there. `GET /api/jobs` and `GET /api/jobs/{id}` return `phases` for each job (`null` for a job from before this setting and for one on a custom harness). |
@@ -138,7 +138,7 @@ then moves to `processing` and ends as `completed`, `failed`, `cancelled`, or
 | `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. |
 | `POST /api/jobs/{id}/approve` | Approves a job in `pending_review`. Optional body: `{"notes": "…"}`. |
 | `PUT /api/jobs/{id}/cancel` | Cancels the job. |
-| `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. |
+| `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. |
 
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.

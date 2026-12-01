@@ -36,7 +36,7 @@ subagents:
       prompts: {system: implementer.txt}
       isolation: shared
       write_policy: owned_paths
-      limits: {max_turns: 150, max_tokens: 600000, return_budget_tokens: 3000}
+      limits: {max_turns: 150, max_tokens: 0, return_budget_tokens: 3000}
       return: diff
 ```
 

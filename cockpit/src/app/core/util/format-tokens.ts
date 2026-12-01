@@ -6,7 +6,7 @@
  * binary / ×1024 (131072 → "128k", 262144 → "256k", 1_048_576 → "1M"). Falls
  * back to decimal-rounded ("123k") for anything irregular; sub-1000 as-is.
  *
- * Shared by the Admin → Models "Context" column + preset combobox and the
+ * Shared by the Admin → Models "Context" column + preset chips and the
  * agent-settings model picker so every surface formats windows identically.
  */
 export function formatTokens(n: number): string {
@@ -25,7 +25,7 @@ export function formatTokens(n: number): string {
 
 /**
  * Parse a context-window entry into an integer token count. Accepts the
- * compact forms the preset combobox offers — "128k"/"1M" are ×1024 (binary),
+ * compact forms the preset chips show — "128k"/"1M" are ×1024 (binary),
  * matching how context windows are actually sized (128k = 131072) — plus a raw
  * number typed directly. Returns null for empty/invalid input.
  */

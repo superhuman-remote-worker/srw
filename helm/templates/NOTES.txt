@@ -49,7 +49,7 @@ Set one of:
 
 Encryption key
 ==============
-API keys and LLM endpoint credentials (user_api_keys, system_api_keys,
+Provider API keys and LLM endpoint credentials (system_api_keys,
 llm_endpoints.api_key) are encrypted at rest using APP_ENCRYPTION_KEY
 in Secret `{{ include "srw.secretName" . }}`. If this key is lost, all
 stored credentials become unrecoverable.

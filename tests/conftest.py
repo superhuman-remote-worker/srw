@@ -641,3 +641,27 @@ def fake_request():
     auth resolver in tests. A bare MagicMock with no spec is enough.
     """
     return MagicMock()
+
+
+@pytest.fixture
+def admin_model_grants(monkeypatch):
+    """Resolve every restricted-models grant lookup as an admin's (``None``).
+
+    For suites that predate restricted models and drive the credential
+    injectors, the default order or the voice routes through a store that only
+    fakes the methods they were written for. An admin's run checks nothing,
+    which is exactly the behaviour those suites pin. Opt in per module with
+    ``pytestmark = pytest.mark.usefixtures("admin_model_grants")``; the
+    restricted-models suites resolve real grants instead.
+    """
+    from orchestrator.services import model_grants
+
+    async def _admin(*_args, **_kwargs):
+        return None
+
+    for name in (
+        "resolve_model_grants",
+        "account_model_grants",
+        "save_scope_model_grants",
+    ):
+        monkeypatch.setattr(model_grants, name, _admin)

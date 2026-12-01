@@ -119,6 +119,17 @@ from orchestrator.services.datasource_policy_errors import (
     DatasourceMaterializationAuthorizationError as DatasourceMaterializationAuthorizationError,
 )
 
+from orchestrator.database.repositories.personal_memory import (
+    PersonalMemoryRepository,
+)
+from orchestrator.database.repositories.past_sessions import (
+    PastSessionScope,
+    PastSessionsRepository,
+)
+from orchestrator.database.repositories.memory_review import MemoryReviewRepository
+from orchestrator.database.repositories.account_retirement import (
+    AccountRetirementRepository,
+)
 from orchestrator.database.repositories.contacts import (
     CONTACT_OPT_IN_DEFAULT as CONTACT_OPT_IN_DEFAULT,
     _CONTACT_SELECT as _CONTACT_SELECT,
@@ -1302,6 +1313,28 @@ class OfficerPostLifecycleConflict(RuntimeError):
 MAX_SSH_KEYS_PER_USER = 10
 
 
+#: What a person reads when a second member is refused on a personal project.
+PERSONAL_PROJECT_NOT_SHAREABLE = (
+    "A personal project can't be shared. Create a project to work with others."
+)
+
+#: What a person reads when the owner of a personal project would be removed
+#: or given another role.
+PERSONAL_PROJECT_OWNER_FIXED = (
+    "The owner of a personal project can't be removed or given another role."
+)
+
+
+class PersonalProjectLocked(Exception):
+    """A change that would open a personal project to someone else.
+
+    A personal project (``projects.is_default``) belongs to one person: their
+    personal memory lives in its vault (personal_memory §4.8), so the store
+    refuses a second member whatever path asks for one. The message is the
+    sentence the API answers with.
+    """
+
+
 class SshKeyAlreadyRegistered(Exception):
     """The fingerprint is already claimed. Globally unique by design — see
     migration 0201."""
@@ -2080,8 +2113,6 @@ REQUIRED_TABLES = [
     "jobs",
     "agents",
     "datasources",
-    "user_api_keys",
-    "project_api_keys",
     "models",
     "experts",
     "application_expert_defaults",
@@ -3612,6 +3643,10 @@ class PostgresDB:
 
         self._pool: Optional[asyncpg.Pool] = None
         self._contacts = ContactsRepository(lambda: self.acquire())
+        self._personal_memory = PersonalMemoryRepository(lambda: self.acquire())
+        self._past_sessions = PastSessionsRepository(lambda: self.acquire())
+        self._memory_review = MemoryReviewRepository(lambda: self.acquire())
+        self._account_retirement = AccountRetirementRepository(lambda: self.acquire())
         self._queries: Dict[str, str] = {}  # Cache for loaded queries
         self._migrations_dir: Path = migrations_dir or MIGRATIONS_APP_DIR
         # Long lifecycle owners need a dedicated PostgreSQL session because
@@ -4292,6 +4327,11 @@ class PostgresDB:
             )
         """
 
+        # The text form of a UUID, as a pattern literal for the query below.
+        expert_id_pattern = (
+            "'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'"
+        )
+
         async with self.acquire() as conn:
             fetched = await conn.fetch(
                 f"""
@@ -4343,7 +4383,11 @@ class PostgresDB:
                        -- A DB expert's job stores config_name='worker_base'
                        -- (the framework root) and names the expert only by
                        -- id, so the list carries the display name to label it.
-                       j.expert_id, ex.display_name AS expert_display_name,
+                       -- A job whose Expert was sent inline has no id either:
+                       -- it is named by the Expert the copy started from.
+                       j.expert_id,
+                       COALESCE(ex.display_name, template.display_name)
+                           AS expert_display_name,
                        j.assigned_agent_id, j.user_id,
                        j.project_id, j.parent_job_id, j.priority,
                        j.repo_name, j.branch_name, j.merge_status,
@@ -4400,6 +4444,13 @@ class PostgresDB:
                       AND j.id IN (SELECT id FROM matched))
                 LEFT JOIN projects p ON p.id = j.project_id
                 LEFT JOIN experts ex ON ex.id = j.expert_id
+                -- context.expert_based_on is a stored Expert's id or a
+                -- bundled Expert's slug; only an id can be cast and joined.
+                LEFT JOIN experts template
+                  ON j.expert_id IS NULL
+                 AND template.id = CASE
+                         WHEN j.context->>'expert_based_on' ~* {expert_id_pattern}
+                         THEN (j.context->>'expert_based_on')::uuid END
                 LEFT JOIN subtree_counts sc ON sc.root_id = j.id
                 LEFT JOIN LATERAL (
                     SELECT s.id FROM sudo_approval_requests s
@@ -5628,6 +5679,77 @@ class PostgresDB:
                     uuid_val,
                 )
             )
+
+    async def job_workspace_delete_blocker(self, job_id: str) -> str | None:
+        """Ask the row-delete guard's workspace question before Delete deletes.
+
+        ``prevent_workspace_owner_delete_before_cleanup`` (migration 0198)
+        refuses to delete a job row whose Kubernetes workspace or IDE
+        projection has no settled ``terminal_reclaim`` cleanup for its
+        runtime. It fires at the row delete, after Delete has removed the
+        snapshot, the log archives, the repository and the vector scope. This
+        read asks the same question first, for the plain case only: a ``k8s``
+        projection with a runtime incarnation, no creation in flight, not
+        inherited from a parent job. What it does not cover is left to the
+        trigger, so it never refuses a Delete the trigger would let through.
+
+        Returns ``None`` when nothing here blocks, ``"releasing"`` when a
+        terminal reclaim is admitted and not settled yet, and ``"kept"`` when
+        none is admitted (a job waiting for review keeps its workspace).
+        """
+        try:
+            uuid_val = UUID(job_id)
+        except ValueError:
+            return None
+
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT "
+                "  EXISTS (SELECT 1 "
+                "    FROM managed_repository_workspace_cleanup_intents i "
+                "   WHERE i.owner_kind = 'job' AND i.owner_id = j.id "
+                "     AND i.scope = s.scope "
+                "     AND i.runtime_incarnation::TEXT "
+                "         = j.context -> s.state_key ->> '_runtime_incarnation' "
+                "     AND i.resource_policy = 'terminal_reclaim' "
+                "     AND i.target_disposition = 'deleted' "
+                "     AND i.result_kind = 'settled' "
+                "     AND i.cleanup_completed_at IS NOT NULL "
+                "     AND i.settled_at IS NOT NULL) AS settled, "
+                "  EXISTS (SELECT 1 "
+                "    FROM managed_repository_workspace_cleanup_intents i "
+                "   WHERE i.owner_kind = 'job' AND i.owner_id = j.id "
+                "     AND i.scope = s.scope "
+                "     AND i.runtime_incarnation::TEXT "
+                "         = j.context -> s.state_key ->> '_runtime_incarnation' "
+                "     AND i.resource_policy = 'terminal_reclaim' "
+                "     AND i.target_disposition = 'deleted' "
+                "     AND i.settled_at IS NULL) AS admitted "
+                "FROM jobs j "
+                "CROSS JOIN (VALUES "
+                "  ('workspace_container', 'workspace_container', "
+                "   'provisioner', 'k8s'), "
+                "  ('ide', 'ide_session', 'restore_type', 'k8s_container')"
+                ") AS s(scope, state_key, kind_key, kind_value) "
+                "WHERE j.id = $1 "
+                "  AND jsonb_typeof(j.context -> s.state_key) = 'object' "
+                "  AND j.context -> s.state_key ->> s.kind_key = s.kind_value "
+                "  AND j.context -> s.state_key ->> '_runtime_incarnation' "
+                "      ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' "
+                "  AND NOT (j.parent_job_id IS NOT NULL "
+                "           AND j.context ->> 'inherits_parent_workspace' = 'true') "
+                "  AND NOT EXISTS (SELECT 1 "
+                "    FROM managed_repository_workspace_creation_reservations r "
+                "   WHERE r.owner_kind = 'job' AND r.owner_id = j.id "
+                "     AND r.scope = s.scope AND r.settled_at IS NULL)",
+                uuid_val,
+            )
+        unsettled = [row for row in rows if not row["settled"]]
+        if not unsettled:
+            return None
+        if all(row["admitted"] for row in unsettled):
+            return "releasing"
+        return "kept"
 
     async def has_child_jobs(self, job_id: str) -> bool:
         """True if any job row (any status) has this job as its parent.
@@ -56376,73 +56498,6 @@ class PostgresDB:
             )
 
     # =========================================================================
-    # USER API KEY OPERATIONS
-    # =========================================================================
-
-    async def upsert_user_api_key(
-        self,
-        user_id: str,
-        provider: str,
-        api_key: str,
-        key_prefix: str,
-        label: str | None = None,
-    ) -> Dict[str, Any]:
-        """Create or replace a user's API key for a provider."""
-        async with self.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO user_api_keys (user_id, provider, api_key, key_prefix, label)
-                VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (user_id, provider) DO UPDATE
-                SET api_key = EXCLUDED.api_key,
-                    key_prefix = EXCLUDED.key_prefix,
-                    label = EXCLUDED.label,
-                    updated_at = CURRENT_TIMESTAMP
-                RETURNING id, user_id, provider, key_prefix, label, created_at, updated_at
-                """,
-                UUID(user_id),
-                provider,
-                encrypt(api_key),
-                key_prefix,
-                label,
-            )
-            return dict(row)
-
-    async def list_user_api_keys(self, user_id: str) -> List[Dict[str, Any]]:
-        """List all API keys for a user (key_prefix only, no full key)."""
-        async with self.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, provider, key_prefix, label, created_at, updated_at
-                FROM user_api_keys
-                WHERE user_id = $1
-                ORDER BY provider
-                """,
-                UUID(user_id),
-            )
-            return [dict(r) for r in rows]
-
-    async def get_user_api_key(self, user_id: str, provider: str) -> str | None:
-        """Get the full API key for a user+provider (for dispatch only)."""
-        async with self.acquire() as conn:
-            stored = await conn.fetchval(
-                "SELECT api_key FROM user_api_keys WHERE user_id = $1 AND provider = $2",
-                UUID(user_id),
-                provider,
-            )
-        return _decrypt_stored(stored, field=f"user_api_keys[{provider}]")
-
-    async def delete_user_api_key(self, user_id: str, provider: str) -> bool:
-        """Delete a user's API key for a provider."""
-        async with self.acquire() as conn:
-            result = await conn.execute(
-                "DELETE FROM user_api_keys WHERE user_id = $1 AND provider = $2",
-                UUID(user_id),
-                provider,
-            )
-            return result == "DELETE 1"
-
-    # =========================================================================
     # USER SSH KEY OPERATIONS
     # =========================================================================
 
@@ -56793,128 +56848,26 @@ class PostgresDB:
         return int(count or 0)
 
     # =========================================================================
-    # PROJECT API KEY OPERATIONS
+    # API KEY RESOLUTION (for dispatch)
     # =========================================================================
 
-    async def upsert_project_api_key(
-        self,
-        project_id: str,
-        provider: str,
-        api_key: str,
-        key_prefix: str,
-        label: str | None = None,
-    ) -> Dict[str, Any]:
-        """Create or replace a project's API key for a provider."""
-        async with self.acquire() as conn:
-            row = await conn.fetchrow(
-                """
-                INSERT INTO project_api_keys (project_id, provider, api_key, key_prefix, label)
-                VALUES ($1, $2, $3, $4, $5)
-                ON CONFLICT (project_id, provider) DO UPDATE
-                SET api_key = EXCLUDED.api_key,
-                    key_prefix = EXCLUDED.key_prefix,
-                    label = EXCLUDED.label,
-                    updated_at = CURRENT_TIMESTAMP
-                RETURNING id, project_id, provider, key_prefix, label, created_at, updated_at
-                """,
-                UUID(project_id),
-                provider,
-                encrypt(api_key),
-                key_prefix,
-                label,
-            )
-            return dict(row)
+    async def resolve_system_api_keys(self) -> Dict[str, str]:
+        """The deployment's provider keys, ``provider -> api_key``.
 
-    async def list_project_api_keys(self, project_id: str) -> List[Dict[str, Any]]:
-        """List all API keys for a project (key_prefix only, no full key)."""
-        async with self.acquire() as conn:
-            rows = await conn.fetch(
-                """
-                SELECT id, provider, key_prefix, label, created_at, updated_at
-                FROM project_api_keys
-                WHERE project_id = $1
-                ORDER BY provider
-                """,
-                UUID(project_id),
-            )
-            return [dict(r) for r in rows]
-
-    async def get_project_api_key(self, project_id: str, provider: str) -> str | None:
-        """Get the full API key for a project+provider (for dispatch only)."""
-        async with self.acquire() as conn:
-            stored = await conn.fetchval(
-                "SELECT api_key FROM project_api_keys WHERE project_id = $1 AND provider = $2",
-                UUID(project_id),
-                provider,
-            )
-        return _decrypt_stored(stored, field=f"project_api_keys[{provider}]")
-
-    async def delete_project_api_key(self, project_id: str, provider: str) -> bool:
-        """Delete a project's API key for a provider."""
-        async with self.acquire() as conn:
-            result = await conn.execute(
-                "DELETE FROM project_api_keys WHERE project_id = $1 AND provider = $2",
-                UUID(project_id),
-                provider,
-            )
-            return result == "DELETE 1"
-
-    # =========================================================================
-    # API KEY RESOLUTION (for job dispatch)
-    # =========================================================================
-
-    async def resolve_api_keys_for_job(
-        self,
-        user_id: str | None,
-        project_id: str | None,
-    ) -> Dict[str, str]:
-        """Resolve all API keys for a job.
-
-        Precedence (lowest → highest): system → project → user. Higher-
-        precedence values overwrite lower ones in the returned dict.
-        Returns a dict mapping provider -> api_key for every provider
-        where at least one key is configured.
+        One key per provider, from ``system_api_keys`` (Admin → Providers or
+        the Helm seed). Users and projects hold no provider keys: every
+        catalog row runs on its provider's system key or on its endpoint's
+        own key. A key that fails to decrypt is left out.
         """
         resolved: Dict[str, str] = {}
-
-        # System-level keys (lowest precedence; replaces env-var fallback)
         async with self.acquire() as conn:
             rows = await conn.fetch("SELECT provider, api_key FROM system_api_keys")
-            for row in rows:
-                plain = _decrypt_stored(
-                    row["api_key"], field=f"system_api_keys[{row['provider']}]"
-                )
-                if plain is not None:
-                    resolved[row["provider"]] = plain
-
-        # Project keys override system
-        if project_id:
-            async with self.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT provider, api_key FROM project_api_keys WHERE project_id = $1",
-                    UUID(project_id),
-                )
-                for row in rows:
-                    plain = _decrypt_stored(
-                        row["api_key"], field=f"project_api_keys[{row['provider']}]"
-                    )
-                    if plain is not None:
-                        resolved[row["provider"]] = plain
-
-        # User keys override project and system
-        if user_id:
-            async with self.acquire() as conn:
-                rows = await conn.fetch(
-                    "SELECT provider, api_key FROM user_api_keys WHERE user_id = $1",
-                    UUID(user_id),
-                )
-                for row in rows:
-                    plain = _decrypt_stored(
-                        row["api_key"], field=f"user_api_keys[{row['provider']}]"
-                    )
-                    if plain is not None:
-                        resolved[row["provider"]] = plain
-
+        for row in rows:
+            plain = _decrypt_stored(
+                row["api_key"], field=f"system_api_keys[{row['provider']}]"
+            )
+            if plain is not None:
+                resolved[row["provider"]] = plain
         return resolved
 
     # =========================================================================
@@ -56970,8 +56923,7 @@ class PostgresDB:
     # =========================================================================
     # SYSTEM API KEY OPERATIONS
     # Provider-level keys shared across users, seeded by helm or managed via
-    # Admin → Providers. Consulted by resolve_api_keys_for_job after user/
-    # project keys; replaces the legacy env-var fallback.
+    # Admin → Providers. Read at dispatch by resolve_system_api_keys.
     # =========================================================================
 
     async def list_system_api_keys(self) -> List[Dict[str, Any]]:
@@ -57290,7 +57242,7 @@ class PostgresDB:
         replacement_subagents: Dict[str, Any] | None = None,
         expected_description: str | None = None,
         replacement_description: str | None = None,
-        expected_persona: str | None = None,
+        expected_persona: str | Sequence[str] | None = None,
         replacement_persona: str | None = None,
     ) -> Dict[str, Any] | None:
         """Additive seed upgrade (services.default_experts.upgrade_managed_seed).
@@ -57305,7 +57257,8 @@ class PostgresDB:
         The optional description pair replaces the description (column and
         ``config.description``) only where it still equals the expected text,
         compared after stripping; any other description is the operator's.
-        The persona pair does the same for ``prompts.persona``.
+        The persona pair does the same for ``prompts.persona``; the expected
+        side may name several shipped texts (a seed that shipped two).
         """
         repair = (expected_seed_version, expected_subagents, replacement_subagents)
         if any(value is not None for value in repair) and any(
@@ -57344,10 +57297,16 @@ class PostgresDB:
                 if str(config.get("description") or "").strip() == expected:
                     config["description"] = replacement_description
             prompts = dict(current.get("prompts") or {})
-            if expected_persona is not None and (
-                str(prompts.get("persona") or "").strip() == expected_persona.strip()
-            ):
-                prompts["persona"] = replacement_persona
+            if expected_persona is not None:
+                shipped = (
+                    (expected_persona,)
+                    if isinstance(expected_persona, str)
+                    else tuple(expected_persona)
+                )
+                if str(prompts.get("persona") or "").strip() in {
+                    text.strip() for text in shipped
+                }:
+                    prompts["persona"] = replacement_persona
             row = await self.fetchrow(
                 "UPDATE experts SET seed_version=$2,description=COALESCE($3,description),version=version+1,updated_at=now() WHERE id=$1 RETURNING *",
                 current["id"],
@@ -58684,9 +58643,14 @@ class PostgresDB:
     _MODEL_FIELDS = (
         "id, provider_kind, provider_ref, model_id, served_model_id, "
         "display_label, capabilities, family, context_window, reasoning_level, "
-        "params_json, enabled, seeded_from, notes, "
+        "params_json, enabled, seeded_from, notes, access, "
         "source, helm_value_hash, source_updated_at, created_at, updated_at"
     )
+
+    #: ``models.access`` values (0581): who may use a catalog row. A
+    #: ``restricted`` row is open only to the users and projects listed for it
+    #: in ``model_access``; admins always may (restricted_models.md).
+    MODEL_ACCESS_VALUES = ("everyone", "restricted")
 
     @staticmethod
     def _row_to_model(row: Any) -> Dict[str, Any]:
@@ -58835,8 +58799,13 @@ class PostgresDB:
         source: str | None = None,
         helm_value_hash: str | None = None,
         served_model_id: str | None = None,
+        access: str | None = None,
     ) -> Dict[str, Any] | None:
         """Insert a catalog row.
+
+        ``access`` is ``everyone`` (the default, also for ``None``) or
+        ``restricted``; who a restricted row is open to is ``model_access``
+        (:meth:`set_model_access`).
 
         ``served_model_id`` is the name sent to the provider when it differs
         from ``model_id``; ``None`` sends ``model_id``.
@@ -58870,9 +58839,10 @@ class PostgresDB:
                     (provider_kind, provider_ref, model_id, display_label,
                      capabilities, family, context_window,
                      reasoning_level, params_json, enabled, seeded_from, notes,
-                     source, helm_value_hash, served_model_id, source_updated_at)
+                     source, helm_value_hash, served_model_id, access,
+                     source_updated_at)
                 VALUES ($1, $2, $3, $4, $5::TEXT[], $6, $7, $8, $9, $10, $11, $12,
-                        $13, $14, $15, CURRENT_TIMESTAMP)
+                        $13, $14, $15, COALESCE($16, 'everyone'), CURRENT_TIMESTAMP)
                 {on_conflict}
                 RETURNING {self._MODEL_FIELDS}
                 """,
@@ -58891,6 +58861,7 @@ class PostgresDB:
                 source,
                 helm_value_hash,
                 served_model_id,
+                access,
             )
         return self._row_to_model(row) if row else None
 
@@ -58919,6 +58890,7 @@ class PostgresDB:
             "params_json",
             "enabled",
             "notes",
+            "access",
             # Provenance (shared.helm_provenance): ``source`` stamps who is
             # writing and bumps source_updated_at; ``helm_value_hash`` is set
             # by the seed Job only.
@@ -59001,6 +58973,7 @@ class PostgresDB:
                     m.reasoning_level,
                     m.params_json,
                     m.enabled,
+                    m.access,
                     ska.api_key  AS system_api_key,
                     ule.id       AS endpoint_id,
                     ule.label    AS endpoint_label,
@@ -59059,21 +59032,30 @@ class PostgresDB:
         ]
 
     async def list_models_by_capability_alphabetical(
-        self, capability: str
+        self, capability: str, *, include_restricted: bool = False
     ) -> List[Dict[str, Any]]:
         """Enabled catalog rows that include ``capability`` in their
         ``capabilities[]`` array, sorted by display_label.
 
         Powers the "first-enabled-alphabetical" fallback used by the default-
-        model resolver when no admin pin (or a dangling pin) is set. Under
-        the array model, one chat row with ``['chat', 'auxiliary']`` is
-        considered for both the chat and the auxiliary fallback — the
-        operator's intent ("this model serves both roles") is honored.
+        model resolver when no admin pin (or a dangling pin) is set, and the
+        readiness auto-pin. Under the array model, one chat row with
+        ``['chat', 'auxiliary']`` is considered for both the chat and the
+        auxiliary fallback — the operator's intent ("this model serves both
+        roles") is honored.
+
+        Restricted rows are left out unless ``include_restricted``: a
+        restricted model is never a system default (restricted_models.md
+        decision 6). A per-user fallback passes ``include_restricted=True``
+        and filters with ``model_allowed`` itself, so a user a restricted row
+        is open to can still fall back to it.
         """
+        access_clause = "" if include_restricted else "AND access = 'everyone' "
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"SELECT {self._MODEL_FIELDS} FROM models "
                 "WHERE $1 = ANY(capabilities) AND enabled = TRUE "
+                f"{access_clause}"
                 "ORDER BY display_label ASC, created_at ASC",
                 capability,
             )
@@ -59293,6 +59275,9 @@ class PostgresDB:
           row is available.
         - A pin-only capability (``image_generation``) never falls back: no
           valid pin means ``None``.
+        - A pin naming a restricted row is treated as absent, like a disabled
+          one, and the fallback skips restricted rows: a restricted model is
+          never a system default (restricted_models.md decision 6).
         """
         pinned = await self.get_default_llm_model(capability)
         if capability not in self._CATALOG_CAPABILITIES:
@@ -59301,7 +59286,11 @@ class PostgresDB:
             catalog_row = await self.resolve_catalog_model(
                 pinned, capability=capability
             )
-            if catalog_row is not None and catalog_row.get("enabled"):
+            if (
+                catalog_row is not None
+                and catalog_row.get("enabled")
+                and catalog_row.get("access", "everyone") != "restricted"
+            ):
                 return pinned
         if capability in self._PIN_ONLY_CAPABILITIES:
             return None
@@ -59309,6 +59298,236 @@ class PostgresDB:
         if candidates:
             return candidates[0]["model_id"]
         return None
+
+    # =========================================================================
+    # MODEL ACCESS (restricted models, 0581)
+    # Who may use a restricted catalog row: one model_access row per (model,
+    # user) or (model, project). The deny set a principal resolves to rides in
+    # the grants dict as ``model_denied`` (services/grants_service.py) and is
+    # never sent to a client. Design: restricted_models.md.
+    # =========================================================================
+
+    async def list_denied_model_ids(
+        self, *, user_id: str | None, project_ids: List[str]
+    ) -> List[str]:
+        """The ``model_id`` of every restricted row neither ``user_id`` nor
+        any of ``project_ids`` is listed for. Enabled or not: a disabled row
+        that is enabled later must not open to everyone in between."""
+        rows = await self.fetch(
+            """
+            SELECT m.model_id
+              FROM models m
+             WHERE m.access = 'restricted'
+               AND NOT EXISTS (
+                   SELECT 1 FROM model_access a
+                    WHERE a.model_row_id = m.id
+                      AND (a.user_id = $1 OR a.project_id = ANY($2::uuid[]))
+               )
+             ORDER BY m.model_id
+            """,
+            UUID(user_id) if user_id else None,
+            [UUID(str(p)) for p in project_ids or []],
+        )
+        return [r["model_id"] for r in rows]
+
+    async def list_model_access_project_ids(self, user_id: str) -> List[str]:
+        """The projects that count for a user's *save scope* on restricted
+        models: active projects where the user is an owner or editor. A viewer
+        can't start a run in the project, so its listing would show models the
+        user could never run. No row limit and no hydration, unlike
+        ``get_projects_for_user``."""
+        rows = await self.fetch(
+            """
+            SELECT pm.project_id
+              FROM project_members pm
+              JOIN projects p ON p.id = pm.project_id
+             WHERE pm.user_id = $1
+               AND pm.role IN ('owner', 'editor')
+               AND COALESCE(p.status, 'active') = 'active'
+               AND p.deletion_requested_at IS NULL
+             ORDER BY pm.project_id
+            """,
+            UUID(user_id),
+        )
+        return [str(r["project_id"]) for r in rows]
+
+    async def get_model_access(self, model_row_id: str) -> Dict[str, Any] | None:
+        """``{access, users: [...], projects: [...]}`` for one catalog row
+        (``models.id``), or ``None`` when the row does not exist."""
+        model = await self.get_model(model_row_id)
+        if model is None:
+            return None
+        rows = await self.fetch(
+            """
+            SELECT a.user_id, a.project_id, a.granted_by, a.created_at,
+                   u.display_name AS user_name, u.email AS user_email,
+                   p.name AS project_name, p.is_default AS project_is_default
+              FROM model_access a
+              LEFT JOIN users u ON u.id = a.user_id
+              LEFT JOIN projects p ON p.id = a.project_id
+             WHERE a.model_row_id = $1
+             ORDER BY a.created_at, a.id
+            """,
+            UUID(model_row_id),
+        )
+        users = [
+            {
+                "id": str(r["user_id"]),
+                "display_name": r["user_name"],
+                "email": r["user_email"],
+                "granted_by": str(r["granted_by"]) if r["granted_by"] else None,
+                "created_at": r["created_at"],
+            }
+            for r in rows
+            if r["user_id"] is not None
+        ]
+        projects = [
+            {
+                "id": str(r["project_id"]),
+                "name": r["project_name"],
+                "is_default": bool(r["project_is_default"]),
+                "granted_by": str(r["granted_by"]) if r["granted_by"] else None,
+                "created_at": r["created_at"],
+            }
+            for r in rows
+            if r["project_id"] is not None
+        ]
+        return {
+            "model_row_id": str(model["id"]),
+            "model_id": model["model_id"],
+            "access": model.get("access") or "everyone",
+            "users": users,
+            "projects": projects,
+        }
+
+    async def set_model_access(
+        self,
+        model_row_id: str,
+        *,
+        access: str,
+        user_ids: List[str],
+        project_ids: List[str],
+        granted_by: str | None,
+    ) -> Dict[str, Any] | None:
+        """Write a row's access flag and its list in one transaction.
+
+        The list is replaced: entries not named are removed, new ones are
+        added with ``granted_by``, kept ones keep theirs. A flag change stamps
+        ``source='ui'`` (so a Helm reconcile reverts it, as any admin edit);
+        a list-only change leaves ``source`` alone, so editing who may use a
+        Helm-managed row raises no drift badge. Raises ``ValueError`` naming
+        unknown users or projects. Returns ``None`` for an unknown row.
+        """
+        if access not in self.MODEL_ACCESS_VALUES:
+            raise ValueError(f"access must be one of {list(self.MODEL_ACCESS_VALUES)}")
+        users = sorted({str(UUID(str(u))) for u in user_ids})
+        projects = sorted({str(UUID(str(p))) for p in project_ids})
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                current = await conn.fetchrow(
+                    "SELECT access FROM models WHERE id = $1 FOR UPDATE",
+                    UUID(model_row_id),
+                )
+                if current is None:
+                    return None
+                known_users = {
+                    str(r["id"])
+                    for r in await conn.fetch(
+                        "SELECT id FROM users WHERE id = ANY($1::uuid[])",
+                        [UUID(u) for u in users],
+                    )
+                }
+                known_projects = {
+                    str(r["id"])
+                    for r in await conn.fetch(
+                        "SELECT id FROM projects WHERE id = ANY($1::uuid[])",
+                        [UUID(p) for p in projects],
+                    )
+                }
+                missing = [f"user {u}" for u in users if u not in known_users] + [
+                    f"project {p}" for p in projects if p not in known_projects
+                ]
+                if missing:
+                    raise ValueError("unknown " + ", ".join(missing))
+                await conn.execute(
+                    """
+                    DELETE FROM model_access
+                     WHERE model_row_id = $1
+                       AND NOT (COALESCE(user_id = ANY($2::uuid[]), FALSE)
+                                OR COALESCE(project_id = ANY($3::uuid[]), FALSE))
+                    """,
+                    UUID(model_row_id),
+                    [UUID(u) for u in users],
+                    [UUID(p) for p in projects],
+                )
+                granter = UUID(granted_by) if granted_by else None
+                for u in users:
+                    await conn.execute(
+                        """
+                        INSERT INTO model_access (model_row_id, user_id, granted_by)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (user_id, model_row_id)
+                            WHERE user_id IS NOT NULL DO NOTHING
+                        """,
+                        UUID(model_row_id),
+                        UUID(u),
+                        granter,
+                    )
+                for p in projects:
+                    await conn.execute(
+                        """
+                        INSERT INTO model_access (model_row_id, project_id, granted_by)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (project_id, model_row_id)
+                            WHERE project_id IS NOT NULL DO NOTHING
+                        """,
+                        UUID(model_row_id),
+                        UUID(p),
+                        granter,
+                    )
+                if current["access"] != access:
+                    await conn.execute(
+                        """
+                        UPDATE models
+                           SET access = $2, source = 'ui',
+                               source_updated_at = CURRENT_TIMESTAMP,
+                               updated_at = CURRENT_TIMESTAMP
+                         WHERE id = $1
+                        """,
+                        UUID(model_row_id),
+                        access,
+                    )
+        return await self.get_model_access(model_row_id)
+
+    async def count_model_access(self) -> Dict[str, int]:
+        """``{models.id: number of list entries}`` for every row that has any."""
+        rows = await self.fetch(
+            "SELECT model_row_id, COUNT(*)::INT AS n FROM model_access "
+            "GROUP BY model_row_id"
+        )
+        return {str(r["model_row_id"]): int(r["n"]) for r in rows}
+
+    async def list_default_pin_kinds_for_model(self, model_id: str) -> List[str]:
+        """The kinds whose ``llm.default_<kind>_model`` pin names ``model_id``,
+        every kind included (``builder``, ``citation``, ``browser``,
+        ``search_fallback``), and pins on a disabled or deleted row too. A
+        restricted model can never be a system default (decision 6), so the
+        access switch refuses while this is non-empty."""
+        rows = await self.fetch(
+            """
+            SELECT key FROM system_settings
+             WHERE key LIKE 'llm.default\\_%\\_model'
+               AND COALESCE(
+                     NULLIF(value->>'model', ''),
+                     CASE WHEN jsonb_typeof(value) = 'string'
+                          THEN value #>> '{}' END
+                   ) = $1
+             ORDER BY key
+            """,
+            model_id,
+        )
+        prefix, suffix = "llm.default_", "_model"
+        return [r["key"][len(prefix) : -len(suffix)] for r in rows]
 
     # =========================================================================
     # USER SETTINGS OPERATIONS
@@ -59621,11 +59840,14 @@ class PostgresDB:
     # USER OPERATIONS
     # =========================================================================
 
-    async def list_users(self, limit: int = 100) -> List[Dict[str, Any]]:
+    async def list_users(self, limit: int | None = None) -> List[Dict[str, Any]]:
         """List all users.
 
         Args:
-            limit: Maximum users to return
+            limit: Maximum users to return; ``None`` (the default) returns
+                every user. The admin Users page and the grants page's user
+                picker list this whole table: a default cap dropped the newest
+                users from both once there were more than 100.
 
         Returns:
             List of user dicts ordered by created_at ASC
@@ -60244,6 +60466,13 @@ class PostgresDB:
                 await self.delete_grants_for_scope(
                     conn, scope_kind="user", scope_id=user_id
                 )
+                # datasources.created_by references users with no delete
+                # action, so a datasource the user created refused the delete
+                # (found by account retirement, personal_memory.md §4.9).
+                await conn.execute(
+                    "UPDATE datasources SET created_by = NULL WHERE created_by = $1",
+                    uuid_val,
+                )
                 result = await conn.execute(
                     "DELETE FROM users WHERE id = $1",
                     uuid_val,
@@ -60359,6 +60588,7 @@ class PostgresDB:
                        main_cloud_backend, main_cloud_backend_instance_id,
                        main_cloud_folder_handle, main_cloud_folder_error,
                        network_tier, deletion_requested_at,
+                       personal_memory_enabled,
                        (SELECT COUNT(*) FROM jobs j WHERE j.project_id = projects.id) AS job_count,
                        created_at, updated_at
                 FROM projects
@@ -60625,6 +60855,7 @@ class PostgresDB:
         *,
         requested_by: Optional[str] = None,
         expected_resource: Optional[tuple[str, int]] = None,
+        account_retirement: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Decide a project delete, deleting nothing (one transaction).
 
@@ -60643,6 +60874,7 @@ class PostgresDB:
                     UUID(project_id),
                     requested_by=requested_by,
                     expected_resource=expected_resource,
+                    account_retirement=account_retirement,
                 )
 
     async def claim_project_deletion(self, project_id: str) -> Optional[Dict[str, Any]]:
@@ -60822,6 +61054,27 @@ class PostgresDB:
         async with self.transaction_scope():
             await self._lock_expert_catalog()
             async with self.acquire() as conn:
+                # A personal project has one member, its owner. The row lock
+                # orders two concurrent adds, so neither can slip in beside
+                # the other. Every path that adds a member to an existing
+                # project comes through here (REST, MCP, manifests,
+                # promotion); the three that create a personal project insert
+                # its owner in the same statement as the project.
+                is_default = await conn.fetchval(
+                    "SELECT is_default FROM projects WHERE id = $1 FOR UPDATE",
+                    project_uuid,
+                )
+                if is_default:
+                    others = await conn.fetchval(
+                        """
+                        SELECT count(*) FROM project_members
+                        WHERE project_id = $1 AND user_id <> $2
+                        """,
+                        project_uuid,
+                        user_uuid,
+                    )
+                    if others:
+                        raise PersonalProjectLocked(PERSONAL_PROJECT_NOT_SHAREABLE)
                 row = await conn.fetchrow(
                     """
                     INSERT INTO project_members (project_id, user_id, role)
@@ -60927,6 +61180,10 @@ class PostgresDB:
             return False
 
         async with self.acquire() as conn:
+            if role != "owner" and await self._is_personal_project_owner(
+                conn, project_uuid, user_uuid
+            ):
+                raise PersonalProjectLocked(PERSONAL_PROJECT_OWNER_FIXED)
             result = await conn.execute(
                 "UPDATE project_members SET role = $1 WHERE project_id = $2 AND user_id = $3",
                 role,
@@ -60935,6 +61192,179 @@ class PostgresDB:
             )
 
         return result == "UPDATE 1"
+
+    # -- Personal memory (features/personal_memory.md §4.1) --
+
+    async def personal_memory_eligibility(self, user_id: str) -> Dict[str, Any] | None:
+        return await self._personal_memory.personal_memory_eligibility(user_id)
+
+    async def get_user_memory(self, user_id: str) -> Dict[str, Any] | None:
+        return await self._personal_memory.get_user_memory(user_id)
+
+    async def write_user_memory(self, user_id: str, **fields: Any) -> bool:
+        return await self._personal_memory.write_user_memory(user_id, **fields)
+
+    async def set_user_memory_paused(self, user_id: str, paused: bool) -> bool:
+        return await self._personal_memory.set_user_memory_paused(user_id, paused)
+
+    async def get_session_memory_grant(
+        self, thread_id: str
+    ) -> tuple[bool, bool] | None:
+        return await self._personal_memory.get_session_memory_grant(thread_id)
+
+    async def store_session_memory_grant(
+        self, thread_id: str, memory: bool, past_sessions: bool
+    ) -> tuple[bool, bool]:
+        return await self._personal_memory.store_session_memory_grant(
+            thread_id, memory, past_sessions
+        )
+
+    async def newest_human_message_seq(self, thread_id: str) -> int | None:
+        return await self._personal_memory.newest_human_message_seq(thread_id)
+
+    async def project_personal_memory_switches(
+        self, project_ids: List[str]
+    ) -> Dict[str, bool]:
+        return await self._personal_memory.project_personal_memory_switches(project_ids)
+
+    async def set_project_personal_memory(
+        self, project_id: str, enabled: bool
+    ) -> bool | None:
+        return await self._personal_memory.set_project_personal_memory(
+            project_id, enabled
+        )
+
+    # -- Past-session search (features/personal_memory.md §4.5) --
+
+    async def search_past_sessions(
+        self, scope: PastSessionScope, regex: str, **options: Any
+    ) -> tuple[list[dict[str, Any]], int, int, list[dict[str, Any]]]:
+        return await self._past_sessions.search_past_sessions(scope, regex, **options)
+
+    async def list_past_sessions(
+        self, scope: PastSessionScope, **options: Any
+    ) -> tuple[list[dict[str, Any]], int]:
+        return await self._past_sessions.list_past_sessions(scope, **options)
+
+    async def past_session_seqs(
+        self, scope: PastSessionScope, session_id: str
+    ) -> list[int]:
+        return await self._past_sessions.past_session_seqs(scope, session_id)
+
+    async def past_session_messages(
+        self, scope: PastSessionScope, session_id: str, seqs: list[int]
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        return await self._past_sessions.past_session_messages(scope, session_id, seqs)
+
+    # -- Personal memory review (features/personal_memory.md §4.6) --
+
+    async def request_memory_review(self, **request: Any) -> Dict[str, Any]:
+        return await self._memory_review.request_memory_review(**request)
+
+    async def get_memory_review(self, request_id: str) -> Dict[str, Any] | None:
+        return await self._memory_review.get_memory_review(request_id)
+
+    async def memory_reviewed_seq(self, thread_id: str) -> int | None:
+        return await self._memory_review.memory_reviewed_seq(thread_id)
+
+    async def advance_memory_reviewed_seq(self, thread_id: str, seq: int) -> int:
+        return await self._memory_review.advance_memory_reviewed_seq(thread_id, seq)
+
+    async def memory_review_messages(
+        self, thread_id: str, **options: Any
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        return await self._memory_review.memory_review_messages(thread_id, **options)
+
+    async def memory_review_candidates(self, **options: Any) -> list[dict[str, Any]]:
+        return await self._memory_review.memory_review_candidates(**options)
+
+    async def claim_memory_reviews(self, **options: Any) -> list[dict[str, Any]]:
+        return await self._memory_review.claim_memory_reviews(**options)
+
+    async def renew_memory_review(self, **options: Any) -> bool:
+        return await self._memory_review.renew_memory_review(**options)
+
+    async def finish_memory_review(self, **options: Any) -> bool:
+        return await self._memory_review.finish_memory_review(**options)
+
+    async def retry_memory_review(self, **options: Any) -> str | None:
+        return await self._memory_review.retry_memory_review(**options)
+
+    async def prune_memory_reviews(self, **options: Any) -> int:
+        return await self._memory_review.prune_memory_reviews(**options)
+
+    # -- Account retirement (features/personal_memory.md §4.9) --
+
+    async def begin_user_retirement(
+        self, user_id: str, **fields: Any
+    ) -> Dict[str, Any]:
+        return await self._account_retirement.begin_user_retirement(user_id, **fields)
+
+    async def get_user_retirement(self, user_id: str) -> Dict[str, Any] | None:
+        return await self._account_retirement.get_user_retirement(user_id)
+
+    async def claim_user_retirement(
+        self, user_id: str, *, lease_seconds: float
+    ) -> Dict[str, Any] | None:
+        return await self._account_retirement.claim_user_retirement(
+            user_id, lease_seconds=lease_seconds
+        )
+
+    async def set_user_retirement_step(self, user_id: str, step: str) -> None:
+        return await self._account_retirement.set_user_retirement_step(user_id, step)
+
+    async def fail_user_retirement(
+        self, user_id: str, *, error: str, retry_seconds: float
+    ) -> None:
+        return await self._account_retirement.fail_user_retirement(
+            user_id, error=error, retry_seconds=retry_seconds
+        )
+
+    async def due_user_retirements(self, *, limit: int) -> list[str]:
+        return await self._account_retirement.due_user_retirements(limit=limit)
+
+    async def retiring_user_thread_ids(
+        self, user_id: str, *, live_only: bool
+    ) -> list[str]:
+        return await self._account_retirement.retiring_user_thread_ids(
+            user_id, live_only=live_only
+        )
+
+    async def retiring_user_active_jobs(self, user_id: str) -> list[dict[str, Any]]:
+        return await self._account_retirement.retiring_user_active_jobs(user_id)
+
+    async def is_personal_project_owner(self, project_id: str, user_id: str) -> bool:
+        """Whether ``user_id`` is the person whose personal project this is."""
+        try:
+            project_uuid = UUID(project_id)
+            user_uuid = UUID(user_id)
+        except ValueError:
+            return False
+        async with self.acquire() as conn:
+            return await self._is_personal_project_owner(conn, project_uuid, user_uuid)
+
+    @staticmethod
+    async def _is_personal_project_owner(
+        conn: Any, project_uuid: UUID, user_uuid: UUID
+    ) -> bool:
+        """Whether this user is the person whose personal project this is.
+
+        Not "a member with the owner role": a personal project that was
+        shared before the lock (personal_memory §4.8) can hold a co-owner,
+        and that co-owner must not be able to remove the person it belongs
+        to.
+        """
+        return bool(
+            await conn.fetchval(
+                """
+                SELECT 1 FROM projects p
+                JOIN users u ON u.default_project_id = p.id
+                WHERE p.id = $1 AND p.is_default AND u.id = $2
+                """,
+                project_uuid,
+                user_uuid,
+            )
+        )
 
     async def remove_project_member(self, project_id: str, user_id: str) -> bool:
         """Remove a member from a project.
@@ -60953,6 +61383,8 @@ class PostgresDB:
             return False
 
         async with self.acquire() as conn:
+            if await self._is_personal_project_owner(conn, project_uuid, user_uuid):
+                raise PersonalProjectLocked(PERSONAL_PROJECT_OWNER_FIXED)
             result = await conn.execute(
                 "DELETE FROM project_members WHERE project_id = $1 AND user_id = $2",
                 project_uuid,

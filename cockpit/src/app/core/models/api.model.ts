@@ -805,21 +805,9 @@ export interface McpServerQuestionsSetting {
 // =============================================================================
 
 /**
- * Supported LLM and tool provider slugs for API key management.
+ * Provider slugs for the deployment's API keys (Admin → Providers).
  */
 export type ApiKeyProvider = 'openai' | 'anthropic' | 'google' | 'groq' | 'openrouter' | 'mistral' | 'codex' | 'vision';
-
-/**
- * An API key entry (as returned by GET endpoints — no full key, prefix only).
- */
-export interface ApiKeyEntry {
-  id: string;
-  provider: ApiKeyProvider;
-  key_prefix: string;
-  label: string | null;
-  created_at: string;
-  updated_at: string;
-}
 
 /**
  * Request body for setting an API key.
@@ -1087,6 +1075,29 @@ export interface CatalogModel {
   effective_client_protocol?: string;
   subscription_sources?: string[];
   routing_needs_review?: boolean;
+  /** Who may use the row: every user, or only the listed users and projects
+   * (admins always may). Optional for older backends (= everyone). */
+  access?: CatalogModelAccessFlag;
+  /** How many users and projects the row's access list names (list endpoint only). */
+  access_count?: number;
+}
+
+export type CatalogModelAccessFlag = 'everyone' | 'restricted';
+
+/** `GET`/`PUT /api/admin/providers/models/{id}/access`. */
+export interface CatalogModelAccess {
+  model_row_id: string;
+  model_id: string;
+  access: CatalogModelAccessFlag;
+  users: {id: string; display_name: string | null; email: string | null; granted_by: string | null; created_at: string | null}[];
+  projects: {id: string; name: string; is_default: boolean; granted_by: string | null; created_at: string | null}[];
+}
+
+/** Body of `PUT /api/admin/providers/models/{id}/access`: the flag and the whole list. */
+export interface CatalogModelAccessSetRequest {
+  access: CatalogModelAccessFlag;
+  user_ids: string[];
+  project_ids: string[];
 }
 
 export interface CatalogModelCreateRequest {
@@ -1105,6 +1116,7 @@ export interface CatalogModelCreateRequest {
   params_json?: Record<string, unknown> | null;
   enabled?: boolean;
   notes?: string | null;
+  access?: CatalogModelAccessFlag;
 }
 
 export interface CatalogModelUpdateRequest {
@@ -1120,6 +1132,7 @@ export interface CatalogModelUpdateRequest {
   params_json?: Record<string, unknown> | null;
   enabled?: boolean;
   notes?: string | null;
+  access?: CatalogModelAccessFlag;
 }
 
 export interface CatalogModelTestResult {
@@ -1528,6 +1541,9 @@ export interface Project {
    *  create (`already_exists`, `permission_denied`, …), or null. */
   main_cloud_folder_error?: string | null;
   network_tier?: ProjectNetworkTier;
+  /** Whether sessions here keep their user's personal memory note (on by
+   *  default; a project owner turns it off). */
+  personal_memory_enabled?: boolean;
   created_at: string;
   updated_at: string;
   job_count?: number;
@@ -2622,6 +2638,12 @@ export interface WorkspaceLifecycleView {
   next_retry_at?: string | null;
 }
 
+/**
+ * Where a job's model came from: its own settings, its Expert, the default
+ * model of the account that started it, or the installation's default model.
+ */
+export type JobModelSource = 'job' | 'expert' | 'account_default' | 'system_default';
+
 export interface Job {
   id: string;
   /** The task text the job was created from. */
@@ -2630,6 +2652,15 @@ export interface Job {
   title?: string | null;
   document_path?: string | null;
   config_name: string | null;
+  /** The name of the Expert the job runs as; null when nothing names it.
+   *  Absent from older responses. */
+  expert_display_name?: string | null;
+  /** The model the job runs on, from its frozen configuration; null when
+   *  unknown. Absent from older responses. */
+  model?: string | null;
+  /** Null for a job admitted before the source was recorded, unless its own
+   *  settings name the model. Absent from older responses. */
+  model_source?: JobModelSource | null;
   /** JSONB can arrive as JSON text; normalize before reading its fields. */
   config_override?: Record<string, unknown> | string | null;
   assigned_agent_id?: string | null;
@@ -3331,6 +3362,8 @@ export interface UserCapabilityFeatures {
   datasource_scope_auto_attach_v1?: boolean;
   /** Root REST omission has crossed the compatibility gate to mean defaults. */
   datasource_defaults_on_omission?: boolean;
+  /** Sessions keep a personal memory note about their user. */
+  personal_memory?: boolean;
 }
 
 /** GET /api/users/me/capabilities */

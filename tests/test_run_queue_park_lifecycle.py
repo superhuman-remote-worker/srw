@@ -260,7 +260,12 @@ def test_every_release_site_reason_is_classified():
 
     source = inspect.getsource(te)
     sites = re.findall(r"self\._release\(", source)
-    calls = re.findall(r'self\._release\(\s*\w+,\s*reason=(f?)"([^"]+)"\s*\)', source)
+    calls = re.findall(
+        r'self\._release\(\s*\w+,\s*reason=(f?)"([^"]+)"'
+        # The bundle refusal also hands over the wait a 425 named.
+        r"\s*(?:,\s*retry_after=e\.retry_after\s*,?\s*)?\)",
+        source,
+    )
     # Every site must pass a string reason this test can read; a reason held
     # in a variable would escape classification, so it fails here instead.
     assert len(calls) == len(sites) > 0
@@ -275,7 +280,13 @@ def test_every_release_site_reason_is_classified():
     assert te._release_is_deterministic("bundle_409")
     assert te._release_is_deterministic("bundle_403")
     assert te._release_is_deterministic("bundle_401")
-    for transient in ("bundle_500", "bundle_502", "bundle_503", "bundle_429"):
+    for transient in (
+        "bundle_500",
+        "bundle_502",
+        "bundle_503",
+        "bundle_429",
+        "bundle_425",
+    ):
         assert not te._release_is_deterministic(transient), transient
     assert not te._release_is_deterministic("bundle_error")
     assert te._release_is_deterministic("loop_died")
@@ -699,6 +710,47 @@ async def test_transient_error_release_never_asks_to_park(executor, monkeypatch)
     journal.assert_not_awaited()
     assert executor.test_conn.bumped == 0
     executor._clear_claim_tool_effect.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "attempts,retry_after,expected",
+    [
+        (3, 1.0, 1.0),  # "not yet": the named wait, not 20 s of outage backoff
+        (6, 2.0, 2.0),
+        (3, 0.0, 0.1),  # never zero, which the queue reads as "default backoff"
+        (1, 120.0, 5.0),  # it only ever shortens the wait
+        (3, None, 20.0),  # a 425 that names no wait keeps the backoff
+    ],
+)
+async def test_a_too_early_release_waits_what_the_orchestrator_named(
+    executor, monkeypatch, attempts, retry_after, expected
+):
+    release = AsyncMock(return_value="queued")
+    monkeypatch.setattr(te, "release_unit", release)
+
+    await executor._release(
+        _claim(attempts=attempts), reason="bundle_425", retry_after=retry_after
+    )
+
+    kwargs = release.await_args.kwargs
+    assert "park_reason" not in kwargs
+    assert kwargs["error"] is True
+    assert kwargs["backoff_seconds"] == expected
+
+
+@pytest.mark.asyncio
+async def test_a_named_wait_never_touches_a_budgeted_release(executor, monkeypatch):
+    """A deterministic refusal keeps its counted, spaced release whatever the
+    response said about retrying."""
+    release = AsyncMock(return_value="queued")
+    monkeypatch.setattr(te, "release_unit", release)
+
+    await executor._release(_claim(attempts=2), reason="bundle_409", retry_after=1.0)
+
+    kwargs = release.await_args.kwargs
+    assert kwargs["park_reason"] == PARK_REASON_RETRY_EXHAUSTED
+    assert "backoff_seconds" not in kwargs
 
 
 @pytest.mark.asyncio

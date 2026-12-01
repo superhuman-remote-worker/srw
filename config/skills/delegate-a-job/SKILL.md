@@ -72,11 +72,14 @@ worker then plans, works through todos in phases and reviews its result. Pass
 job without phases stops only at its end, so `partial`, `guided` and
 `dependent` autonomy act like `review`.
 
-**Memory** — `{"memory": {"required": true}}`
+**Memory** — `{"memory": {"enabled": true, "required": true}}`
 
-Makes the job pause for re-dispatch rather than run blind if its
-embedding-backed stores are unavailable. Worth setting for any job whose value
-depends on recalling prior work.
+Jobs run without project memory by default. `enabled: true` turns it on for
+this job: it recalls memories from earlier work in the project and stores new
+ones. `required: true` makes the job pause for re-dispatch rather than run
+blind if its embedding-backed stores (memory or knowledge base) are
+unavailable. Use memory only for a job whose value depends on recalling prior
+work; the knowledge base works without it.
 
 **Tools** — `{"tools": {"<category>": [...]}}`
 

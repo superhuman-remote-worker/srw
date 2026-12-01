@@ -75,6 +75,7 @@ class _Family:
 _JOBS = _Family("jobs:read", "jobs:write")
 _CHAT = _Family("chat:read", "chat:write")
 _KNOWLEDGE = _Family("knowledge:read", "knowledge:write")
+_MEMORY = _Family("memory:read", "memory:write")
 # POST-shaped reads: a search or bulk export changes nothing.
 _KNOWLEDGE_READ = _Family("knowledge:read", "knowledge:read")
 # What a job is created against (projects, experts, skills, models,
@@ -182,6 +183,8 @@ _RULES: tuple[_Rule, ...] = (
     *(_prefix(path, _REFUSED) for path in _INTERNAL_ROUTES),
     _prefix("/api/internal", _REFUSED),
     _prefix("/api/runtime-actors", _REFUSED),
+    # A session's agent, with its runtime-actor credential (personal memory).
+    _prefix("/api/session-runtime", _REFUSED),
     # A live connector's public webhook: the provider signs it; no token.
     _prefix("/api/live", _REFUSED),
     # -- Reads that write -----------------------------------------------------
@@ -235,6 +238,9 @@ _RULES: tuple[_Rule, ...] = (
     # (or adopts a connector) and reconfigures the project's repositories —
     # admin, like POST /api/datasources and .../repositories beside it.
     _exact(f"{_PROJECT}/knowledge/repository", _ADMIN),
+    # -- Personal memory (features/personal_memory.md §4.11) ----------------
+    _prefix("/api/me/memory", _MEMORY),
+    _exact(f"{_PROJECT}/personal-memory", _MEMORY),
     # -- Knowledge ----------------------------------------------------------
     _exact(f"{_PROJECT}/knowledge/search", _KNOWLEDGE_READ),
     _exact(f"{_PROJECT}/knowledge/export", _KNOWLEDGE_READ),
@@ -250,6 +256,9 @@ _RULES: tuple[_Rule, ...] = (
     # -- Chat (persistent threads) -----------------------------------------
     # Includes the protected-cloud review, ``/api/persistent/threads/
     # {thread_id}/cloud-diff…`` (routers/thread_cloud_diff.py).
+    # The memory review of a session (personal_memory.md §4.11) changes the
+    # user's note, so it needs the memory scopes, not the chat ones.
+    _prefix("/api/persistent/threads/{thread_id}/memory-review", _MEMORY),
     _prefix("/api/persistent", _CHAT),
     _prefix("/api/sessions", _CHAT),
     # That review's deprecated alias under the agent prefix (one release):
@@ -286,7 +295,6 @@ _RULES: tuple[_Rule, ...] = (
     _exact("/api/manifests/apply", _RESOURCES_WRITE, "POST"),
     _exact("/api/resources/{resource_id}", _RESOURCES_WRITE, "DELETE"),
     # -- Catalog: read as a job reader, change as admin ---------------------
-    _prefix(f"{_PROJECT}/api-keys", _ADMIN),
     _prefix(f"{_PROJECT}/contacts", _ADMIN),
     _prefix("/api/projects", _CATALOG),
     _prefix("/api/datasources", _CATALOG),

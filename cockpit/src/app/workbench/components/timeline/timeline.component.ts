@@ -1,40 +1,39 @@
 import { Component, inject, OnInit, OnDestroy } from '@angular/core';
 import { DataService } from '../../../core/services/data.service';
 import { JobContextService } from '../../../core/services/job-context.service';
-import { jobDisplayName } from '../../../core/util/job-name';
+import { LiveTailService } from '../../../core/services/live-tail.service';
+import { JobPickerComponent } from '../job-picker/job-picker.component';
 
 /**
- * Timeline scrubber component for playback control.
- * Fixed 60px height bar at the top of the app.
+ * The workbench's top bar: the job picker, its refresh button and the AUTO
+ * switch. Fixed 60px height.
  *
- * Uses index-based navigation via DataService for instant seeking
- * without backend round-trips.
+ * The picker shows and sets the one selection every panel reads
+ * (`DataService.currentJobId`); the workbench page keeps it in the URL.
+ *
+ * AUTO (off by default) refreshes the job list every 15 s and lets the open
+ * panels follow a running job (LiveTailService). The refresh button reloads
+ * the list and brings every open panel up to date, whatever AUTO says.
  */
 @Component({
   selector: 'app-timeline',
-  imports: [],
+  imports: [JobPickerComponent],
   template: `
     <div class="timeline">
-      <select
-        class="job-selector"
-        [value]="jobContext.activeJobId() || ''"
-        (change)="onJobSelect($event)"
-      >
-        <option value="">Select a job...</option>
-        @for (job of jobContext.jobs(); track job.id) {
-          <option [value]="job.id">
-            {{ jobName(job) ? truncate(jobName(job), 28) : job.id.slice(0, 8) }} · {{ job.status }}
-            @if (job.audit_count !== null) {
-              ({{ job.audit_count }} steps)
-            }
-          </option>
-        }
-      </select>
+      <app-job-picker
+        class="job-picker"
+        [jobs]="jobContext.listedJobs()"
+        [selectedId]="data.currentJobId()"
+        [selectedJob]="jobContext.activeJob()"
+        [unknown]="jobContext.activeJobUnknown()"
+        (picked)="data.setCurrentJob($event)"
+        (cleared)="data.setCurrentJob(null)"
+      />
       <button
         class="refresh-btn"
         (click)="onRefresh()"
         [disabled]="data.isLoading()"
-        title="Refresh jobs"
+        title="Refresh the job list and the open panels"
       >
         &#x21bb;
       </button>
@@ -42,7 +41,9 @@ import { jobDisplayName } from '../../../core/util/job-name';
         class="auto-refresh-btn"
         [class.active]="data.autoRefreshEnabled()"
         (click)="toggleAutoRefresh()"
-        [title]="data.autoRefreshEnabled() ? 'Disable auto-refresh (15s)' : 'Enable auto-refresh (15s)'"
+        [title]="data.autoRefreshEnabled()
+          ? 'The panels follow a running job and the job list refreshes every 15 s. Click to stop.'
+          : 'Off: the panels and the job list stay as loaded. Click to follow a running job.'"
       >
         @if (data.autoRefreshEnabled()) {
           <span class="auto-indicator"></span>
@@ -61,7 +62,8 @@ import { jobDisplayName } from '../../../core/util/job-name';
         align-items: center;
         gap: 16px;
         height: 60px;
-        padding: 0 20px;
+        /* The header this bar sits in owns the left inset and the gaps. */
+        padding: 0 8px 0 0;
       }
 
       .play-button {
@@ -185,25 +187,11 @@ import { jobDisplayName } from '../../../core/util/job-name';
         background: var(--border-color);
       }
 
-      .job-selector {
-        padding: 6px 12px;
-        border: 1px solid var(--border-color);
-        border-radius: var(--radius-control);
-        background: var(--panel-bg);
-        color: var(--text-primary);
-        font-size: 12px;
-        font-family: 'JetBrains Mono', monospace;
-        cursor: pointer;
-        min-width: 200px;
-      }
-
-      .job-selector:hover {
-        border-color: var(--text-muted);
-      }
-
-      .job-selector:focus {
-        outline: none;
-        border-color: var(--accent-color);
+      /* The picker takes the room the bar has, up to a width a name fits in,
+         and gives it back first when the bar is narrow. */
+      .job-picker {
+        flex: 0 1 560px;
+        min-width: 96px;
       }
 
       .refresh-btn {
@@ -293,35 +281,28 @@ import { jobDisplayName } from '../../../core/util/job-name';
   ],
 })
 export class TimelineComponent implements OnInit, OnDestroy {
-  readonly jobName = jobDisplayName;
   readonly data = inject(DataService);
   readonly jobContext = inject(JobContextService);
+  private readonly liveTail = inject(LiveTailService);
+  private unwatchJobList: (() => void) | null = null;
 
   ngOnInit(): void {
     this.jobContext.loadJobs();
+    // The job list refreshes while the workbench is on screen and AUTO is on.
+    this.unwatchJobList = this.liveTail.watchJobList();
   }
 
   ngOnDestroy(): void {
-    this.data.stopAutoRefresh();
+    this.unwatchJobList?.();
   }
 
-  onJobSelect(event: Event): void {
-    const value = (event.target as HTMLSelectElement).value;
-    this.data.setCurrentJob(value || null);
-  }
-
+  /** The job list and every open panel, whatever AUTO says. */
   onRefresh(): void {
-    this.jobContext.loadJobs();
-    if (this.data.currentJobId()) {
-      this.data.refresh();
-    }
+    void this.jobContext.refreshJobs();
+    this.data.refresh();
   }
 
   toggleAutoRefresh(): void {
     this.data.toggleAutoRefresh();
-  }
-
-  truncate(text: string, maxLength: number): string {
-    return text.length <= maxLength ? text : text.slice(0, maxLength) + '…';
   }
 }

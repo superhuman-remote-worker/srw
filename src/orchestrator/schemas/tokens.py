@@ -82,6 +82,10 @@ VALID_PAT_SCOPES = {
     # ``kind: Project`` documents in a manifest apply, and the delete of a
     # Project resource. Checked beside ``resources:write``, never instead.
     "projects:write",
+    # The caller's own personal memory note (features/personal_memory.md
+    # §4.11): read it and its history; change, restore, pause or clear it.
+    "memory:read",
+    "memory:write",
     "admin",
 }
 

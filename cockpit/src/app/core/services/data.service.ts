@@ -1,16 +1,5 @@
-import {
-  Injectable,
-  inject,
-  signal,
-  effect,
-  Injector,
-  runInInjectionContext,
-  untracked,
-} from '@angular/core';
-import { ApiService } from './api.service';
-import { IndexedDbService } from './indexed-db.service';
+import { Injectable, inject, signal } from '@angular/core';
 import { JobContextService } from './job-context.service';
-import { JobSummary } from '../models/audit.model';
 
 /**
  * Job-selection state for the workbench dashboard.
@@ -21,80 +10,69 @@ import { JobSummary } from '../models/audit.model';
  * knowledge-base/knowledge/features/debug_audit_view_refactor.md). The streams now load lazily via
  * their own paged services (AuditTraceService / ChatTraceService) and graph via
  * GraphService, all keyed off `currentJobId`. What remains here is the thin
- * selection state + the job-list auto-refresh that the panels react to.
+ * selection state, the AUTO switch and the refresh request the panels react to.
+ * What AUTO drives (the job-list refresh and the panels' live tail) lives in
+ * LiveTailService.
+ *
+ * There is one selection: `currentJobId` is `JobContextService.activeJobId`.
+ * Every panel reads it, the workbench's job picker, the Jobs list's "Open in
+ * Workbench" and the review queue set it, and the workbench page keeps it in
+ * its URL (`/workbench?job=<id>`).
+ *
+ * This service used to take two optional constructor parameters as a "test
+ * mode" that skipped JobContextService. Angular fills such parameters, so the
+ * test mode was what ran in the app: the selection lived here alone and never
+ * reached JobContextService, which the job picker read.
  */
+
+/** Where the AUTO switch is remembered, per browser. */
+const AUTO_REFRESH_STORAGE_KEY = 'workbench-auto-refresh';
+
+/** AUTO is off until the reader switches it on. */
+function storedAutoRefresh(): boolean {
+  try {
+    return localStorage.getItem(AUTO_REFRESH_STORAGE_KEY) === 'on';
+  } catch {
+    return false;
+  }
+}
+
 @Injectable({ providedIn: 'root' })
 export class DataService {
-  private readonly jobContext!: JobContextService;
-  private injector: Injector | null = null;
-
-  /**
-   * Optional args put the service in test mode (skips Angular DI + effects).
-   * Production construction takes no args and resolves deps via `inject()`.
-   */
-  constructor(api?: ApiService, db?: IndexedDbService) {
-    if (api && db) {
-      this.jobs = signal<JobSummary[]>([]);
-    } else {
-      this.injector = inject(Injector);
-      this.jobContext = inject(JobContextService);
-      this.jobs = this.jobContext.jobs;
-      this.setupEffects();
-    }
-  }
+  private readonly jobContext = inject(JobContextService);
 
   /** Currently selected job ID — the signal every workbench panel reacts to. */
-  private readonly _currentJobId = signal<string | null>(null);
-  readonly currentJobId = this._currentJobId.asReadonly();
+  readonly currentJobId = this.jobContext.activeJobId.asReadonly();
 
   readonly isLoading = signal<boolean>(false);
   readonly error = signal<string | null>(null);
 
-  /** List of jobs — delegates to JobContextService (fallback signal for test mode). */
-  readonly jobs: ReturnType<typeof signal<JobSummary[]>>;
+  /** List of jobs — JobContextService's. */
+  readonly jobs = this.jobContext.jobs;
 
-  // ===== Auto-Refresh State =====
-  private readonly AUTO_REFRESH_INTERVAL = 15000; // 15 seconds
-  private autoRefreshTimer: ReturnType<typeof setInterval> | null = null;
-  readonly autoRefreshEnabled = signal<boolean>(false);
-
-  private setupEffects(): void {
-    if (!this.injector) return;
-    runInInjectionContext(this.injector, () => {
-      // Sync job selection from JobContextService.
-      effect(() => {
-        const jobId = this.jobContext.activeJobId();
-        untracked(() => {
-          if (jobId) {
-            this.loadJob(jobId);
-          } else {
-            this.clearInternal();
-          }
-        });
-      });
-    });
-  }
-
+  // ===== The AUTO switch =====
   /**
-   * Set the current job. In production mode, delegates to JobContextService
-   * (the effect handles calling loadJob). In test mode, calls loadJob directly.
+   * While it is on, LiveTailService refreshes the job list every 15 s and
+   * lets the open panels follow a running job. Off by default, so an open
+   * workbench sends no requests of its own; the reader's choice is remembered
+   * per browser. Off: the list and the panels stay as loaded until refreshed.
    */
+  readonly autoRefreshEnabled = signal<boolean>(storedAutoRefresh());
+
+  /** Bumped by {@link refresh}; LiveTailService refreshes every open panel. */
+  private readonly _refreshRequests = signal(0);
+  readonly refreshRequests = this._refreshRequests.asReadonly();
+
+  /** Select a job, or none with null. */
   setCurrentJob(jobId: string | null): void {
-    if (this.jobContext) {
-      this.jobContext.selectJob(jobId);
-    }
-    if (jobId) {
-      this.loadJob(jobId);
-    } else {
-      this.clearInternal();
-    }
+    if (jobId === this.jobContext.activeJobId()) return;
+    this.jobContext.selectJob(jobId);
+    this.error.set(null);
   }
 
   /** Load list of jobs — delegates to JobContextService. */
-  async loadJobs(): Promise<void> {
-    if (this.jobContext) {
-      return this.jobContext.loadJobs();
-    }
+  loadJobs(): Promise<void> {
+    return this.jobContext.loadJobs();
   }
 
   /**
@@ -103,73 +81,46 @@ export class DataService {
    * is eagerly downloaded here anymore — that bulk path OOM'd large jobs.
    */
   async loadJob(jobId: string): Promise<void> {
-    if (jobId === this._currentJobId()) {
-      return; // Already selected
-    }
-    this._currentJobId.set(jobId);
-    this.error.set(null);
+    this.setCurrentJob(jobId);
   }
 
-  /** Re-select the current job (panels expose their own content refresh). */
-  async refresh(): Promise<void> {
-    const jobId = this._currentJobId();
-    if (!jobId) return;
-    this._currentJobId.set(null);
-    await this.loadJob(jobId);
+  /**
+   * Bring the open panels up to date for the current job.
+   *
+   * This used to set the job to null and back in one turn; the panels' effects
+   * run after the turn, saw the same id and reloaded nothing. A request the
+   * panels can see replaces it.
+   */
+  refresh(): void {
+    if (!this.currentJobId()) return;
+    this._refreshRequests.update((n) => n + 1);
   }
 
   /** Deselect the current job. */
   clear(): void {
-    if (this.jobContext) {
-      this.jobContext.selectJob(null);
-    } else {
-      this.clearInternal();
-    }
+    this.setCurrentJob(null);
   }
 
-  private clearInternal(): void {
-    this._currentJobId.set(null);
-    this.error.set(null);
-    this.stopAutoRefresh();
-  }
-
-  // ===== Auto-Refresh (job list only) =====
+  // ===== The AUTO switch =====
 
   startAutoRefresh(): void {
-    if (this.autoRefreshTimer) return;
-    this.autoRefreshEnabled.set(true);
-    this.autoRefreshTimer = setInterval(() => {
-      void this.autoRefreshTick();
-    }, this.AUTO_REFRESH_INTERVAL);
+    this.setAutoRefresh(true);
   }
 
   stopAutoRefresh(): void {
-    if (this.autoRefreshTimer) {
-      clearInterval(this.autoRefreshTimer);
-      this.autoRefreshTimer = null;
-    }
-    this.autoRefreshEnabled.set(false);
+    this.setAutoRefresh(false);
   }
 
   toggleAutoRefresh(): void {
-    if (this.autoRefreshEnabled()) {
-      this.stopAutoRefresh();
-    } else {
-      this.startAutoRefresh();
-    }
+    this.setAutoRefresh(!this.autoRefreshEnabled());
   }
 
-  /**
-   * Refresh the job list. The panels' own paged services pick up new content on
-   * the next interaction; per-stream live-tail is future work (P3).
-   */
-  private async autoRefreshTick(): Promise<void> {
-    if (this.jobContext) {
-      try {
-        await this.jobContext.loadJobs();
-      } catch (err) {
-        console.warn('Auto-refresh error:', err);
-      }
+  private setAutoRefresh(enabled: boolean): void {
+    this.autoRefreshEnabled.set(enabled);
+    try {
+      localStorage.setItem(AUTO_REFRESH_STORAGE_KEY, enabled ? 'on' : 'off');
+    } catch {
+      // Storage is unavailable: the switch holds for this visit.
     }
   }
 }

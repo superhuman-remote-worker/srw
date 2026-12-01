@@ -1,9 +1,13 @@
-import { Component, inject } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
+import { Component, DestroyRef, computed, inject } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RequestService } from '../../services/request.service';
+import { LiveTailService } from '../../../core/services/live-tail.service';
+import { TraceViewService } from '../../../core/services/trace-view.service';
 import { LLMMessage } from '../../request.model';
 import { AppSpinnerComponent } from '../../../ui/spinner';
 import { AppButtonComponent } from '../../../ui/button';
+import { AppIdComponent } from '../../../ui/id';
 
 /**
  * Request Viewer component that displays LLM request/response conversations.
@@ -12,7 +16,7 @@ import { AppButtonComponent } from '../../../ui/button';
 @Component({
   selector: 'app-request-viewer',
   standalone: true,
-  imports: [FormsModule, AppSpinnerComponent, AppButtonComponent],
+  imports: [FormsModule, NgTemplateOutlet, AppSpinnerComponent, AppButtonComponent, AppIdComponent],
   template: `
     <div class="viewer-container">
       <!-- Search Bar -->
@@ -31,6 +35,17 @@ import { AppButtonComponent } from '../../../ui/button';
         >
           Load
         </app-button>
+        <!-- One order for the workbench's lists (TraceViewService): newest
+             first puts the response on top and the request's last message
+             under it. -->
+        <button
+          type="button"
+          class="sort-btn"
+          (click)="view.toggleOrder()"
+          [title]="view.order() === 'asc' ? oldestFirstHint : newestFirstHint"
+        >
+          {{ view.order() === 'asc' ? '↑ Oldest' : '↓ Newest' }}
+        </button>
       </div>
 
       <!-- Error State -->
@@ -65,12 +80,14 @@ import { AppButtonComponent } from '../../../ui/button';
           <div class="metadata-card">
             <div class="metadata-row">
               <span class="meta-label">ID:</span>
-              <span class="meta-value mono">{{ requestService.request()?._id }}</span>
+              <app-id class="meta-value" [value]="requestService.request()!._id" [copyable]="true" />
             </div>
-            <div class="metadata-row">
-              <span class="meta-label">Job:</span>
-              <span class="meta-value mono">{{ requestService.request()?.job_id?.slice(0, 8) }}...</span>
-            </div>
+            @if (requestService.request()?.job_id; as jobId) {
+              <div class="metadata-row">
+                <span class="meta-label">Job:</span>
+                <app-id class="meta-value" [value]="jobId" [copyable]="true" />
+              </div>
+            }
             <div class="metadata-row">
               <span class="meta-label">Model:</span>
               <span class="meta-value mono">{{ requestService.request()?.model }}</span>
@@ -139,12 +156,17 @@ import { AppButtonComponent } from '../../../ui/button';
             </details>
           }
 
+          @if (view.order() === 'desc') {
+            <ng-container [ngTemplateOutlet]="response" />
+          }
+
           <!-- Request Messages Section -->
           <div class="section-header">
             Request ({{ requestService.messageCount() }} messages)
           </div>
           <div class="messages-container">
-            @for (msg of requestService.request()?.request?.messages; track $index) {
+            @for (item of messages(); track item.index) {
+              @let msg = item.message;
               <div class="message-wrapper" [class]="'role-' + msg.role">
                 <div class="message-bubble" [class]="'bubble-' + msg.role">
                   <div class="message-role">{{ getRoleLabel(msg.role) }}</div>
@@ -171,47 +193,53 @@ import { AppButtonComponent } from '../../../ui/button';
             }
           </div>
 
-          <!-- Response Section -->
-          <div class="section-header">Response</div>
-          <div class="messages-container">
-            @if (requestService.request()?.response; as resp) {
-              <div class="message-wrapper role-assistant">
-                <div class="message-bubble bubble-assistant">
-                  <div class="message-role">{{ getRoleLabel(resp.role) }}</div>
-                  <div class="message-content">{{ resp.content }}</div>
-                  @if (resp.tool_calls && resp.tool_calls.length > 0) {
-                    <div class="tool-calls-section">
-                      <div class="tool-calls-header">Tool Calls:</div>
-                      @for (tc of resp.tool_calls; track tc.id) {
-                        <div class="tool-call-item">
-                          <span class="tool-name">{{ tc.name }}</span>
-                          <pre class="tool-args">{{ formatJson(tc.args) }}</pre>
-                        </div>
-                      }
-                    </div>
-                  }
-                </div>
-              </div>
-            }
-          </div>
-
-          <!-- Reasoning Section (Collapsible) -->
-          @if (getReasoningContent()) {
-            <details class="reasoning-section">
-              <summary class="reasoning-header">
-                Reasoning
-                @if (requestService.tokenSummary()?.reasoning) {
-                  ({{ requestService.tokenSummary()?.reasoning }} tokens)
-                }
-              </summary>
-              <div class="reasoning-content">
-                {{ getReasoningContent() }}
-              </div>
-            </details>
+          @if (view.order() === 'asc') {
+            <ng-container [ngTemplateOutlet]="response" />
           }
         </div>
       }
     </div>
+
+    <ng-template #response>
+      <!-- Response Section -->
+      <div class="section-header">Response</div>
+      <div class="messages-container">
+        @if (requestService.request()?.response; as resp) {
+          <div class="message-wrapper role-assistant">
+            <div class="message-bubble bubble-assistant">
+              <div class="message-role">{{ getRoleLabel(resp.role) }}</div>
+              <div class="message-content">{{ resp.content }}</div>
+              @if (resp.tool_calls && resp.tool_calls.length > 0) {
+                <div class="tool-calls-section">
+                  <div class="tool-calls-header">Tool Calls:</div>
+                  @for (tc of resp.tool_calls; track tc.id) {
+                    <div class="tool-call-item">
+                      <span class="tool-name">{{ tc.name }}</span>
+                      <pre class="tool-args">{{ formatJson(tc.args) }}</pre>
+                    </div>
+                  }
+                </div>
+              }
+            </div>
+          </div>
+        }
+      </div>
+
+      <!-- Reasoning Section (Collapsible) -->
+      @if (getReasoningContent()) {
+        <details class="reasoning-section">
+          <summary class="reasoning-header">
+            Reasoning
+            @if (requestService.tokenSummary()?.reasoning) {
+              ({{ requestService.tokenSummary()?.reasoning }} tokens)
+            }
+          </summary>
+          <div class="reasoning-content">
+            {{ getReasoningContent() }}
+          </div>
+        </details>
+      }
+    </ng-template>
   `,
   styles: [
     `
@@ -263,12 +291,32 @@ import { AppButtonComponent } from '../../../ui/button';
         flex-shrink: 0;
       }
 
+      /* The same button as Agent Activity's. */
+      .sort-btn {
+        flex-shrink: 0;
+        padding: 5px 10px;
+        border: 1px solid var(--border-color);
+        border-radius: var(--radius-control);
+        background: transparent;
+        color: var(--text-secondary);
+        font-size: 11px;
+        font-family: inherit;
+        cursor: pointer;
+        transition: all 0.15s ease;
+        white-space: nowrap;
+      }
+
+      .sort-btn:hover {
+        background: var(--panel-bg);
+        color: var(--text-primary);
+      }
+
       /* Error Banner */
       .error-banner {
         padding: 8px 12px;
         background: color-mix(in srgb, var(--danger) 15%, transparent);
         border-bottom: 1px solid var(--danger);
-        color: var(--danger);
+        color: color-mix(in srgb, var(--danger) 60%, var(--text-primary));
         font-size: 12px;
       }
 
@@ -279,7 +327,7 @@ import { AppButtonComponent } from '../../../ui/button';
         left: 0;
         right: 0;
         bottom: 0;
-        background: rgba(17, 17, 27, 0.8);
+        background: color-mix(in srgb, var(--panel-bg) 80%, transparent);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -307,7 +355,6 @@ import { AppButtonComponent } from '../../../ui/button';
       .empty-hint {
         font-size: 11px;
         font-family: 'JetBrains Mono', monospace;
-        opacity: 0.6;
         margin-top: 8px;
       }
 
@@ -338,8 +385,9 @@ import { AppButtonComponent } from '../../../ui/button';
       }
 
       .meta-label {
-        color: var(--text-muted);
+        color: var(--text-secondary);
         min-width: 60px;
+        flex-shrink: 0;
       }
 
       .meta-value {
@@ -351,7 +399,7 @@ import { AppButtonComponent } from '../../../ui/button';
       }
 
       .estimated-badge {
-        color: var(--text-muted);
+        color: var(--text-secondary);
         font-size: 10px;
         margin-left: 4px;
       }
@@ -414,23 +462,31 @@ import { AppButtonComponent } from '../../../ui/button';
         max-width: 95%;
       }
 
+      /* A bubble is the raised theme surface. Its role is the colour of the
+         left rule and of the role label, not a tinted fill: a 20% lapis or
+         violet fill turns grey on the light theme. */
+      .bubble-human,
+      .bubble-user,
+      .bubble-assistant,
+      .bubble-tool {
+        --role: var(--text-muted);
+        background: var(--surface-0);
+        border: 1px solid var(--border-hairline);
+        border-left: 3px solid var(--role);
+        color: var(--text-primary);
+      }
+
       .bubble-human,
       .bubble-user {
-        background: color-mix(in srgb, var(--success) 20%, transparent);
-        border: 1px solid color-mix(in srgb, var(--success) 30%, transparent);
-        color: var(--text-primary);
+        --role: var(--success);
       }
 
       .bubble-assistant {
-        background: color-mix(in srgb, var(--cat-6) 20%, transparent);
-        border: 1px solid color-mix(in srgb, var(--cat-6) 30%, transparent);
-        color: var(--text-primary);
+        --role: var(--cat-6);
       }
 
       .bubble-tool {
-        background: color-mix(in srgb, var(--cat-7) 20%, transparent);
-        border: 1px solid color-mix(in srgb, var(--cat-7) 30%, transparent);
-        color: var(--text-primary);
+        --role: var(--cat-7);
         font-family: 'JetBrains Mono', monospace;
         font-size: 12px;
       }
@@ -441,7 +497,16 @@ import { AppButtonComponent } from '../../../ui/button';
         text-transform: uppercase;
         letter-spacing: 0.06em;
         margin-bottom: 4px;
-        opacity: 0.7;
+        color: var(--text-secondary);
+      }
+
+      /* The role colour as text, mixed toward the text colour so it passes
+         4.5:1 on the surface in both themes. */
+      .bubble-human .message-role,
+      .bubble-user .message-role,
+      .bubble-assistant .message-role,
+      .bubble-tool .message-role {
+        color: color-mix(in srgb, var(--role) 60%, var(--text-primary));
       }
 
       .message-content {
@@ -453,7 +518,7 @@ import { AppButtonComponent } from '../../../ui/button';
       .tool-calls-section {
         margin-top: 10px;
         padding-top: 10px;
-        border-top: 1px solid rgba(255, 255, 255, 0.1);
+        border-top: 1px solid var(--border-color);
       }
 
       .tool-calls-header {
@@ -461,7 +526,7 @@ import { AppButtonComponent } from '../../../ui/button';
         font-weight: 600;
         text-transform: uppercase;
         letter-spacing: 0.06em;
-        color: var(--cat-2);
+        color: var(--text-secondary);
         margin-bottom: 8px;
       }
 
@@ -480,18 +545,19 @@ import { AppButtonComponent } from '../../../ui/button';
         border-radius: var(--radius-tag);
         font-family: 'JetBrains Mono', monospace;
         font-size: 11px;
-        color: var(--cat-2);
+        color: var(--text-primary);
         margin-bottom: 4px;
       }
 
       .tool-args {
         margin: 4px 0 0 0;
         padding: 8px;
-        background: rgba(0, 0, 0, 0.3);
+        background: var(--surface-sunken);
+        border: 1px solid var(--border-hairline);
         border-radius: var(--radius-tag);
         font-family: 'JetBrains Mono', monospace;
         font-size: 11px;
-        color: var(--success);
+        color: var(--text-primary);
         overflow-x: auto;
         white-space: pre-wrap;
         word-break: break-all;
@@ -505,12 +571,12 @@ import { AppButtonComponent } from '../../../ui/button';
       }
 
       .tool-label {
-        color: var(--text-muted);
+        color: var(--text-secondary);
       }
 
       .tool-value {
         font-family: 'JetBrains Mono', monospace;
-        color: var(--cat-7);
+        color: var(--text-primary);
       }
 
       /* Tool Definitions Section */
@@ -530,7 +596,7 @@ import { AppButtonComponent } from '../../../ui/button';
       }
 
       .section-header.clickable:hover {
-        background: rgba(255, 255, 255, 0.05);
+        background: var(--hover);
       }
 
       .tools-list {
@@ -553,7 +619,7 @@ import { AppButtonComponent } from '../../../ui/button';
       }
 
       .tool-desc {
-        color: var(--text-muted);
+        color: var(--text-secondary);
         font-size: 11px;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -578,7 +644,7 @@ import { AppButtonComponent } from '../../../ui/button';
       }
 
       .reasoning-header:hover {
-        background: rgba(255, 255, 255, 0.05);
+        background: var(--hover);
       }
 
       .reasoning-content {
@@ -596,7 +662,32 @@ import { AppButtonComponent } from '../../../ui/button';
 })
 export class RequestViewerComponent {
   readonly requestService = inject(RequestService);
+  /** The reader's sort order, shared with Agent Activity and Chat History. */
+  readonly view = inject(TraceViewService);
   docIdInput = '';
+
+  readonly oldestFirstHint =
+    "Oldest first: the request's messages in order, then the response. Click to show newest first";
+  readonly newestFirstHint =
+    "Newest first: the response, then the request's messages from the last one back. Click to show oldest first";
+
+  /**
+   * The request's messages in the reader's order. A request lists the whole
+   * conversation the model was sent, oldest message first; what led to the
+   * response is at its end, so newest first starts there.
+   */
+  readonly messages = computed(() => {
+    const list = (this.requestService.request()?.request?.messages ?? []).map(
+      (message, index) => ({ message, index }),
+    );
+    return this.view.order() === 'desc' ? list.reverse() : list;
+  });
+
+  constructor() {
+    // The picker's refresh reads the shown request again. There is no live
+    // tail here: a request is stored once, complete (RequestService.tail).
+    inject(DestroyRef).onDestroy(inject(LiveTailService).attach(this.requestService));
+  }
 
   onLoad(): void {
     this.requestService.loadRequest(this.docIdInput.trim());

@@ -1,6 +1,7 @@
 """Authorized detail/project reads preserve enrichment, SQL, and error ordering."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
@@ -117,6 +118,10 @@ async def test_detail_reads_exact_authorized_row_and_preserves_optional_audit(
         "cloud_review_mode": "open_folder",
         # A row that states no ``phases`` (a job from before the setting).
         "phases": None,
+        # Nor does it name an Expert or a model.
+        "expert_display_name": None,
+        "model": None,
+        "model_source": None,
     }
     # Existing access-row mutation remains observable to in-process callers.
     assert row["audit_count"] == count
@@ -167,6 +172,195 @@ async def test_detail_reports_the_phases_setting_from_the_unredacted_row(
 
     assert result["phases"] is expected
     assert "resolved_config" not in result and "config_override" not in result
+
+
+EXPERT = "40000000-0000-4000-8000-000000000004"
+TEMPLATE = "50000000-0000-4000-8000-000000000005"
+
+
+def frozen(display_name="Framework Worker Base", model="frozen-model", **agent):
+    return {"agent": {"display_name": display_name, "llm": {"model": model}, **agent}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "stored", "expected", "looked_up"),
+    [
+        pytest.param(
+            {"config_name": "worker_base", "expert_id": UUID(EXPERT)},
+            {EXPERT: "General Worker"},
+            "General Worker",
+            [UUID(EXPERT)],
+            id="the stored Expert the job selected",
+        ),
+        pytest.param(
+            {
+                "config_name": "worker_base",
+                "context": {
+                    "expert_selection": {"source": "inline"},
+                    "expert_based_on": TEMPLATE,
+                },
+                "resolved_config": frozen(),
+            },
+            {TEMPLATE: "Empfang"},
+            "Empfang",
+            [UUID(TEMPLATE)],
+            id="an inline copy is named by the stored Expert it started from",
+        ),
+        pytest.param(
+            {
+                "config_name": "worker_base",
+                "context": json.dumps({"expert_based_on": "developer"}),
+                "resolved_config": frozen("Developer"),
+            },
+            {},
+            "Bundled developer",
+            None,
+            id="an inline copy of a bundled Expert, by its slug",
+        ),
+        pytest.param(
+            {"config_name": "scholar", "resolved_config": frozen("Scholar (old)")},
+            {},
+            "Bundled scholar",
+            None,
+            id="a bundled Expert reads as it does in the list",
+        ),
+        pytest.param(
+            {
+                "config_name": "worker_base",
+                "context": {"expert_selection": {"source": "inline"}},
+                "resolved_config": json.dumps(frozen("Graph builder")),
+            },
+            {},
+            "Graph builder",
+            None,
+            id="an inline Expert that names itself",
+        ),
+        pytest.param(
+            {"config_name": "worker_base", "resolved_config": frozen()},
+            {},
+            None,
+            None,
+            id="the role base's own name names no Expert",
+        ),
+        pytest.param(
+            {"config_name": "my-deployment-config"},
+            {},
+            None,
+            None,
+            id="a config the catalogue does not know",
+        ),
+    ],
+)
+async def test_detail_names_the_expert_the_job_runs_as(
+    reads, monkeypatch, row, stored, expected, looked_up
+):
+    monkeypatch.setattr(
+        "orchestrator.services.job_reads.role_base_names",
+        lambda: frozenset({"Framework Worker Base"}),
+    )
+    reads.conn.fetch.return_value = [
+        {"id": UUID(key), "display_name": value} for key, value in stored.items()
+    ]
+    deps = replace(
+        reads.deps,
+        bundled_expert_name=lambda slug: (
+            f"Bundled {slug}" if slug in ("developer", "scholar") else None
+        ),
+    )
+
+    result = await read_job(
+        job_id=JOB, authorized_job={"id": JOB, **row}, dependencies=deps
+    )
+
+    assert result["expert_display_name"] == expected
+    if looked_up is None:
+        reads.store.acquire.assert_not_called()
+    else:
+        reads.conn.fetch.assert_awaited_once_with(
+            "SELECT id, display_name FROM experts WHERE id = ANY($1::uuid[])",
+            looked_up,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        pytest.param(
+            {
+                "config_override": {"llm": {"model": "asked-for"}},
+                "resolved_config": frozen(_model_source="job"),
+            },
+            ("frozen-model", "job"),
+            id="set on the job",
+        ),
+        pytest.param(
+            {"resolved_config": frozen(_model_source="account_default")},
+            ("frozen-model", "account_default"),
+            id="the owner's default model",
+        ),
+        pytest.param(
+            {"resolved_config": json.dumps(frozen(_model_source="system_default"))},
+            ("frozen-model", "system_default"),
+            id="the installation's default model",
+        ),
+        pytest.param(
+            {
+                "expert_id": UUID(EXPERT),
+                "resolved_config": frozen(_model_source="expert"),
+            },
+            ("frozen-model", "expert"),
+            id="the Expert's model",
+        ),
+        pytest.param(
+            {
+                "context": {"expert_selection": {"source": "inline"}},
+                "resolved_config": frozen(_model_source="expert"),
+            },
+            ("frozen-model", "job"),
+            id="an inline Expert's model was set for this job",
+        ),
+        pytest.param(
+            {
+                "config_override": json.dumps({"llm": {"model": "asked-for"}}),
+                "resolved_config": frozen(),
+            },
+            ("frozen-model", "job"),
+            id="before the record: the job's own override names a model",
+        ),
+        pytest.param(
+            {"config_override": {"phases": False}, "resolved_config": frozen()},
+            ("frozen-model", None),
+            id="before the record: nothing is inferred",
+        ),
+        pytest.param(
+            {"resolved_config": frozen(_model_source="made-up")},
+            ("frozen-model", None),
+            id="an unknown record is not passed on",
+        ),
+        pytest.param(
+            {"config_override": {"llm": {"model": "asked-for"}}},
+            ("asked-for", "job"),
+            id="no frozen configuration: the override is all there is",
+        ),
+        pytest.param({}, (None, None), id="no frozen configuration, no override"),
+    ],
+)
+async def test_detail_names_the_model_and_where_it_came_from(reads, row, expected):
+    reads.conn.fetch.return_value = []
+
+    def redact(job):
+        return {key: value for key, value in job.items() if key != "resolved_config"}
+
+    reads.deps.redact_job.side_effect = redact
+
+    result = await read_job(
+        job_id=JOB, authorized_job={"id": JOB, **row}, dependencies=reads.deps
+    )
+
+    assert (result["model"], result["model_source"]) == expected
+    assert "resolved_config" not in result
 
 
 @pytest.mark.asyncio

@@ -41,7 +41,11 @@ CANVAS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
             "the agent's current browser at call time; control may remain with "
             "the user. Never supply a hostname or URL. Re-read files the user "
             "may have changed before overwriting them, and call set_canvas again "
-            "after updating a presented source."
+            "after updating a presented source. With template and data it also "
+            "draws a page from a skill's template (a chart: the charts skill's "
+            "page) under output/charts/ and presents it in one call; it writes "
+            "only such pages, and never over one someone changed, which is why "
+            "it stays bookkeeping in every permission mode."
         ),
         "category": "canvas",
         "effect": "bookkeeping",
@@ -962,6 +966,9 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "set_expert_bundle",
         "description": (
             "Create, update, or fork an expert from a portable JSON bundle. "
+            "Its config may set skills: leave it out for the default list, [] "
+            "for none, or list entries {$ref: name-or-id} / {inline: {files: "
+            "[{path, content}]}}, each optionally with a trigger. "
             "dry_run defaults true; set dry_run=false to write. Authoring "
             "support; not injected by default."
         ),
@@ -1241,6 +1248,140 @@ PRODUCT_HELP_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "gate": "app-guide break-glass off (app_guide_break_glass_disabled)",
     },
 }
+
+
+# Personal memory (knowledge-base/knowledge/features/personal_memory.md §4.3):
+# the note a session keeps about its user, in the user's personal vault. A
+# code grant: bound only in a human session whose stored grant includes it,
+# and removed from any config that lists the names without it.
+_PERSONAL_MEMORY_GATE = (
+    "the session's stored personal memory grant (personal_memory.md §4.2)"
+)
+_PERSONAL_MEMORY_SECTIONS = (
+    '"About the user", "How they want things done" (the default), '
+    '"What is at stake now" or "Where things are"'
+)
+PERSONAL_MEMORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
+    "memory_add": {
+        "module": "personal_memory",
+        "function": "memory_add",
+        "description": (
+            "Add one line to your notes about this user. These notes are about "
+            "the person; they are not the project's memory. text: one fact, "
+            "about 150 characters, without a date. section: "
+            + _PERSONAL_MEMORY_SECTIONS
+            + "."
+        ),
+        "category": "personal_memory",
+        "effect": "bookkeeping",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PERSONAL_MEMORY_GATE,
+    },
+    "memory_replace": {
+        "module": "personal_memory",
+        "function": "memory_replace",
+        "description": (
+            "Replace one line of your notes about this user. line: a few words "
+            "that occur in exactly one line. text: the new fact."
+        ),
+        "category": "personal_memory",
+        "effect": "bookkeeping",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PERSONAL_MEMORY_GATE,
+    },
+    "memory_remove": {
+        "module": "personal_memory",
+        "function": "memory_remove",
+        "description": (
+            "Remove one line of your notes about this user. line: a few words "
+            "that occur in exactly one line."
+        ),
+        "category": "personal_memory",
+        "effect": "bookkeeping",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PERSONAL_MEMORY_GATE,
+    },
+    "memory_edit": {
+        "module": "personal_memory",
+        "function": "memory_edit",
+        "description": (
+            "Make several changes to your notes about this user at once. "
+            'operations: a list of {op: "add" | "replace" | "remove", line?, '
+            "text?, section?}. They are applied together or not at all."
+        ),
+        "category": "personal_memory",
+        "effect": "bookkeeping",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PERSONAL_MEMORY_GATE,
+    },
+}
+
+#: The four tools, in the order they are bound.
+PERSONAL_MEMORY_TOOL_NAMES: tuple[str, ...] = tuple(PERSONAL_MEMORY_TOOLS_METADATA)
+
+
+# Past sessions (personal_memory.md §4.5): a human session's search over its
+# user's earlier sessions in the same project, word for word. A code grant of
+# its own: it stays when the project's memory switch is off.
+_PAST_SESSIONS_GATE = (
+    "the session's stored grant includes past sessions (personal_memory.md §4.2)"
+)
+PAST_SESSIONS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
+    "chat_search": {
+        "module": "past_sessions",
+        "function": "chat_search",
+        "description": (
+            "Search your earlier sessions with this user in this project, word "
+            "for word. pattern: a regular expression, case-insensitive, matched "
+            "per line (\\b for a word boundary), or a text with literal set to "
+            "true. after, before: ISO dates or times in UTC. max_matches: lines "
+            "to show (default 30, at most 100). Returns the matching lines with "
+            "the lines around them, newest first."
+        ),
+        "category": "past_sessions",
+        "effect": "read",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PAST_SESSIONS_GATE,
+    },
+    "chat_list": {
+        "module": "past_sessions",
+        "function": "chat_list",
+        "description": (
+            "List your earlier sessions with this user in this project, most "
+            "recent first, with how each starts. after, before: ISO dates or "
+            "times in UTC."
+        ),
+        "category": "past_sessions",
+        "effect": "read",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PAST_SESSIONS_GATE,
+    },
+    "chat_read": {
+        "module": "past_sessions",
+        "function": "chat_read",
+        "description": (
+            "Read the messages of one earlier session. session: its id from "
+            "chat_search or chat_list. message_seq: a message number from "
+            "chat_search, to read around it; without it, from the start. "
+            "messages_before, messages_after: how many around it (at most 30 "
+            "in all)."
+        ),
+        "category": "past_sessions",
+        "effect": "read",
+        "phases": ["strategic", "tactical"],
+        "grant": "code",
+        "gate": _PAST_SESSIONS_GATE,
+    },
+}
+
+#: The three tools, in the order they are bound.
+PAST_SESSIONS_TOOL_NAMES: tuple[str, ...] = tuple(PAST_SESSIONS_TOOLS_METADATA)
 
 
 # repo/repo_tools
@@ -1576,6 +1717,25 @@ SQL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "effect": "read",
         "defer_to_workspace": True,
         "short_description": "Execute a read-only SQL query against PostgreSQL.",
+        "phases": ["tactical"],
+    },
+    "sql_export": {
+        "module": "sql.postgresql",
+        "function": "sql_export",
+        "description": (
+            "Run a read-only SQL query and write all of its rows to a workspace "
+            "file (CSV or JSONL)"
+        ),
+        "category": "sql",
+        # Reads the database; what it changes is a workspace file.
+        "effect": "write",
+        "defer_to_workspace": True,
+        "short_description": (
+            "Run a read-only SQL query and write all of its rows to a workspace "
+            "file (CSV or JSONL), to analyse there. Use it instead of sql_query "
+            "for more than about 100 rows; it returns the row count and the "
+            "first lines, not the rows."
+        ),
         "phases": ["tactical"],
     },
     "sql_schema": {

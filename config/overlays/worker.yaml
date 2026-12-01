@@ -178,6 +178,16 @@ context_management:
   compact_on_archive: true
 
 memory:
+  # Off for jobs (2026-11-29, a precaution until project memory is reworked).
+  # The cross-job test found that memory did not pay for itself across jobs
+  # (knowledge-base/knowledge/tests/cross_job_memory_chain_test.md), and its
+  # retrieval sits in front of a job's model calls
+  # (knowledge-base/knowledge/features/job_retrieval_off_the_model_call_path.md).
+  # Off means no memory store: no extraction, no recalled memories, no
+  # memory_search. Knowledge-base notes are unaffected. Sessions keep memory
+  # (overlays/session.yaml inherits expert_base's true). A job turns it back on
+  # with `memory.enabled: true` in its config override or Agent Settings.
+  enabled: false
   pipeline:
     writers:
       - interval_extractor           # Worker in-loop observer (modulo gate)

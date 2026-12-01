@@ -41,6 +41,7 @@ __all__ = [
     "number_format",
     "label_bars",
     "label_line_ends",
+    "layout_warnings",
     "save",
 ]
 
@@ -140,9 +141,70 @@ def label_line_ends(ax, fmt=None) -> None:
         )
 
 
+def _visible_texts(items):
+    return [t for t in items if t.get_visible() and t.get_text().strip()]
+
+
+def _first_overlap(texts, renderer):
+    boxes = [(t.get_text().strip(), t.get_window_extent(renderer)) for t in texts]
+    for i, (name, box) in enumerate(boxes):
+        for other, other_box in boxes[i + 1 :]:
+            if box.overlaps(other_box):
+                return name, other
+    return None
+
+
+def layout_warnings(fig) -> list[str]:
+    """What a reader would notice without looking: overlapping tick labels,
+    overlapping value or line labels, text cut off at the figure's edge, a
+    chart without a title. Empty when the layout is clean."""
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    warnings = []
+    titled = bool(fig.get_suptitle().strip())
+    for ax in fig.get_axes():
+        if not ax.get_visible():
+            continue
+        titled = titled or any(
+            ax.get_title(loc=loc).strip() for loc in ("left", "center", "right")
+        )
+        for axis, ticks in (("x", ax.get_xticklabels()), ("y", ax.get_yticklabels())):
+            pair = _first_overlap(_visible_texts(ticks), renderer)
+            if pair:
+                warnings.append(
+                    f"{axis} tick labels overlap ({pair[0]!r} and {pair[1]!r}): "
+                    "show fewer, shorten them, use horizontal bars, or make the "
+                    "figure wider."
+                )
+        pair = _first_overlap(_visible_texts(ax.texts), renderer)
+        if pair:
+            warnings.append(
+                f"labels overlap ({pair[0]!r} and {pair[1]!r}): label fewer "
+                "points, or move one."
+            )
+    if plt.rcParams.get("savefig.bbox") != "tight":
+        frame = fig.bbox
+        for text in _visible_texts(fig.findobj(match=lambda o: hasattr(o, "get_text"))):
+            box = text.get_window_extent(renderer)
+            if box.x0 < frame.x0 - 1 or box.x1 > frame.x1 + 1 or box.y0 < frame.y0 - 1 or box.y1 > frame.y1 + 1:
+                warnings.append(
+                    f"{text.get_text().strip()!r} runs past the edge of the "
+                    "figure and will be cut off."
+                )
+                break
+    if not titled:
+        warnings.append(
+            "the chart has no title: write the message as the title, unless the "
+            "document's caption right above it says it."
+        )
+    return warnings
+
+
 def save(fig, stem: str, formats: tuple[str, ...] = ("svg", "png")) -> list[Path]:
-    """Save the figure as stem.svg (for PDF/HTML) and stem.png (for chat,
-    canvas, Word and PowerPoint), close it and print the paths."""
+    """Save the figure as stem.svg (for PDF/HTML) and stem.png (for chat, Word
+    and PowerPoint), close it and print the paths, then the layout warnings
+    (``WARNING: ...``) or "no layout warnings"."""
+    warnings = layout_warnings(fig)
     paths = []
     base = Path(stem)
     base.parent.mkdir(parents=True, exist_ok=True)
@@ -152,4 +214,8 @@ def save(fig, stem: str, formats: tuple[str, ...] = ("svg", "png")) -> list[Path
         paths.append(path)
         print(path)
     plt.close(fig)
+    for warning in warnings:
+        print(f"WARNING: {warning}")
+    if not warnings:
+        print("no layout warnings")
     return paths

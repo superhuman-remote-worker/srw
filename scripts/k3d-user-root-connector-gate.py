@@ -950,7 +950,9 @@ class UserRootGate:
             timeout=30,
             headers={"User-Agent": "Mozilla/5.0 (user root gate)"},
         ) as client:
-            page = client.get(base + "/login")
+            # direct=1: the bundled Nextcloud sends a plain /login on to
+            # Keycloak (nextcloud.skipLoginPage); this is its own form.
+            page = client.get(base + "/login", params={"direct": "1"})
             token = page_request_token(page.text)
             if not token:
                 raise GateError("no request token on the Nextcloud login page")
@@ -962,6 +964,7 @@ class UserRootGate:
                     "requesttoken": token,
                     "timezone": "UTC",
                     "timezone_offset": "0",
+                    "direct": "1",
                 },
                 headers={"Origin": base, "Referer": base + "/login"},
             )

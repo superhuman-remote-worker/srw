@@ -137,6 +137,7 @@ from shared.session_pending_memory import (
     SESSION_PENDING_MEMORY_KEY,
     valid_pending_memory,
 )
+from shared.personal_memory import GRANT_KEY as PERSONAL_MEMORY_GRANT_KEY
 from shared.session_subagent_batch import (
     SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY,
     SESSION_SUBAGENT_FANOUT_KEY,
@@ -224,6 +225,8 @@ IDLE_POLLS_BEFORE_BACKOFF = 30
 # that would rather wait out a provider outage than fail every job in flight.
 WORKER_ERROR_BACKOFF_SECONDS = 5.0
 WORKER_ERROR_BACKOFF_MAX_SECONDS = 900.0
+# The shortest wait a claim bundle's ``Retry-After`` can ask for.
+MIN_RETRY_AFTER_SECONDS = 0.1
 POLL_JITTER = 0.2  # ±20%
 # How long a pod keeps an idle thread's session attached, hoping for the next
 # turn (§5.3.4). The win it buys is the whole attach (measured 7.4s on k3d);
@@ -726,7 +729,15 @@ def fingerprint_diff_paths(
 #: a fresh attach and re-applied in place to a warm session at every claim,
 #: so they stay out of the attach fingerprint.
 CLAIM_ADVERTISEMENT_KEYS: frozenset[str] = frozenset(
-    {SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY, SESSION_SUBAGENT_FANOUT_KEY}
+    {
+        SESSION_SUBAGENT_BATCH_SETTLE_CONTRACT_KEY,
+        SESSION_SUBAGENT_FANOUT_KEY,
+        # The session's personal memory grant (personal_memory.md §4.2). It is
+        # decided once and stored, so a warm session keeps the one it was
+        # attached with; it rides here only so an agent image that predates
+        # it still accepts every claim.
+        PERSONAL_MEMORY_GRANT_KEY,
+    }
 )
 
 
@@ -1000,6 +1011,9 @@ _TRANSIENT_RELEASE_REASONS = frozenset(
 # Claim-bundle HTTP refusals: a 4xx is the orchestrator refusing THIS claim
 # (409 attach assembly refused, 403 lease validation, 401/400/422), so it is
 # deterministic; a 5xx, a timeout or a rate limit is the orchestrator unwell.
+# 425 is "not yet" from a healthy orchestrator (a workspace upgrade that still
+# owes its container or its copy): when it names ``Retry-After``, the release
+# waits that long instead of the outage backoff (``_release``).
 _TRANSIENT_BUNDLE_STATUSES = frozenset({408, 425, 429})
 
 
@@ -4214,7 +4228,11 @@ class StatelessTurnExecutor:
                 unit_id,
                 e.detail[:200] if e.detail else "",
             )
-            await self._release(claim, reason=f"bundle_{e.status_code}")
+            await self._release(
+                claim,
+                reason=f"bundle_{e.status_code}",
+                retry_after=e.retry_after,
+            )
             return
         except Exception as e:
             logger.warning("claim bundle fetch failed for unit %s: %s", unit_id, e)
@@ -6130,7 +6148,13 @@ class StatelessTurnExecutor:
         assert last_error is not None
         raise last_error
 
-    async def _release(self, claim: ClaimedUnit, *, reason: str) -> None:
+    async def _release(
+        self,
+        claim: ClaimedUnit,
+        *,
+        reason: str,
+        retry_after: Optional[float] = None,
+    ) -> None:
         """Voluntary error release (§5.1): default linear backoff, token-
         guarded (a genuinely lost lease makes this a recorded no-op).
 
@@ -6140,7 +6164,12 @@ class StatelessTurnExecutor:
         ``max_attempts`` parks as ``retry_exhausted`` — owner-retryable — and
         journals ``turn.parked`` in the same commit, instead of re-queueing
         forever. A transient reason never parks and backs off exponentially
-        (capped), so an orchestrator or DB outage heals by itself."""
+        (capped), so an orchestrator or DB outage heals by itself.
+
+        ``retry_after`` is the wait the orchestrator named with a 425 ("not
+        yet": a workspace upgrade still creating its container). It can only
+        shorten a transient backoff; the orchestrator is healthy and answered,
+        so the outage schedule does not apply. No other refusal passes one."""
         pa = _pa()
         # Warm affinity is valid only after successful completion. Every
         # leased->queued error transition retires the cached loop/session so a
@@ -6167,6 +6196,15 @@ class StatelessTurnExecutor:
             return
 
         deterministic = _release_is_deterministic(reason)
+        transient_backoff = transient_release_backoff_seconds(
+            claim.attempts_since_completion
+        )
+        if retry_after is not None and not deterministic:
+            # Never zero: ``release_unit`` reads a zero error backoff as "use
+            # the default linear one".
+            transient_backoff = min(
+                transient_backoff, max(float(retry_after), MIN_RETRY_AFTER_SECONDS)
+            )
 
         async def error_release(conn: Any) -> Optional[str]:
             if deterministic:
@@ -6182,9 +6220,7 @@ class StatelessTurnExecutor:
                 conn,
                 unit_id=claim.unit_id,
                 lease_token=claim.lease_token,
-                backoff_seconds=transient_release_backoff_seconds(
-                    claim.attempts_since_completion
-                ),
+                backoff_seconds=transient_backoff,
                 error=True,
             )
 

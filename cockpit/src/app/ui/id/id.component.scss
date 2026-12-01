@@ -1,0 +1,91 @@
+@use '../../../styles/mixins' as m;
+@use '../../../styles/shape-recipes' as shape;
+
+// The host is the box that shrinks: in a flex row it may go below its content
+// width (min-width: 0), elsewhere it is capped at its container (max-width).
+// The value inside then loses characters to the ellipsis, never the layout.
+:host {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  vertical-align: bottom;
+}
+
+.app-id__value {
+  @include m.truncate;
+
+  min-width: 0;
+  font-family: var(--font-mono, monospace);
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+
+// A link is a real button, reset to read as text.
+.app-id__value--link {
+  appearance: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--info);
+  text-align: left;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+
+  &:hover {
+    color: color-mix(in srgb, var(--info) 78%, var(--text-primary));
+    text-decoration-style: solid;
+  }
+
+  &:focus {
+    outline: none;
+  }
+
+  &:focus-visible {
+    @include shape.tag;
+
+    box-shadow: 0 0 0 2px var(--ring);
+  }
+}
+
+.app-id__copy {
+  @include shape.tag;
+
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
+
+  &:hover {
+    background: var(--surface-1);
+    color: var(--text-primary);
+  }
+
+  &:focus {
+    outline: none;
+  }
+
+  &:focus-visible {
+    box-shadow: 0 0 0 2px var(--ring);
+  }
+}
+
+.app-id__copy--done {
+  color: var(--success);
+}

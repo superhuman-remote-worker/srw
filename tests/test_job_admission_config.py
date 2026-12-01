@@ -397,6 +397,7 @@ async def test_real_default_resolver_remains_precedence_owner(deps, scope, sourc
         list_grants_for_scopes=AsyncMock(
             return_value={"user": [], "project": [], "global": []}
         ),
+        list_denied_model_ids=AsyncMock(return_value=[]),
         get_user_expert_default=AsyncMock(
             return_value=row if source == "user" else None
         ),

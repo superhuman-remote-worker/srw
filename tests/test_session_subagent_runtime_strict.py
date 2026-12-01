@@ -400,6 +400,93 @@ async def test_transcript_failure_surfaces_as_error_not_a_clean_envelope(
     await runtime.close()
 
 
+class StallingTranscriptLedger(StrictSessionLedger):
+    """A ledger whose transcript save hangs for the first ``stalls`` calls."""
+
+    def __init__(self, stalls: int) -> None:
+        super().__init__()
+        self.stalls = stalls
+
+    async def persist_message(
+        self, subagent_id: str, message: Any, turn_number: int
+    ) -> None:
+        self.messages.append((subagent_id, message, turn_number))
+        if self.stalls > 0:
+            self.stalls -= 1
+            await asyncio.sleep(10)
+
+
+@pytest.fixture
+def fast_transcript_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    import agent.subagents.driver as driver_mod
+
+    monkeypatch.setattr(driver_mod, "_TRANSCRIPT_SAVE_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(driver_mod, "_TRANSCRIPT_SAVE_RETRY_S", 0.0)
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_transcript_save_is_retried_and_the_child_finishes(
+    tmp_path, fast_transcript_retry, caplog
+):
+    """A save that times out once is retried (the upsert is idempotent), so a
+    short executor stall does not cost the child (fan-out issue note)."""
+    ctx, _ = make_parent(tmp_path)
+    ledger = StallingTranscriptLedger(stalls=1)
+    runtime = _runtime(
+        ctx, ledger, lambda config, limits: FakeChatModel([text_turn("all done")])
+    )
+
+    with caplog.at_level("WARNING", logger="agent.subagents.driver"):
+        result = await runtime.run_foreground(call())
+
+    assert "· error ·" not in result
+    assert "all done" in result
+    first = ledger.messages[0][1]
+    assert sum(1 for _, msg, _ in ledger.messages if msg is first) == 2
+    assert "transcript save timed out (attempt 1/3)" in caplog.text
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_save_that_keeps_timing_out_fails_the_child_and_says_why(
+    tmp_path, fast_transcript_retry
+):
+    ctx, _ = make_parent(tmp_path)
+    ledger = StallingTranscriptLedger(stalls=100)
+    runtime = _runtime(
+        ctx,
+        ledger,
+        lambda config, limits: FakeChatModel([text_turn("must not be clean")]),
+    )
+
+    result = await runtime.run_foreground(call())
+
+    assert "· error ·" in result
+    assert "transcript could not be saved" in result
+    assert "must not be clean" not in result
+    first = ledger.messages[0][1]
+    assert sum(1 for _, msg, _ in ledger.messages if msg is first) == 3
+    await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_a_refused_transcript_save_is_not_retried(
+    tmp_path, fast_transcript_retry
+):
+    ctx, _ = make_parent(tmp_path)
+    ledger = StrictSessionLedger()
+    ledger.fail_transcript = True
+    runtime = _runtime(
+        ctx, ledger, lambda config, limits: FakeChatModel([text_turn("x")])
+    )
+
+    result = await runtime.run_foreground(call())
+
+    assert "· error ·" in result
+    assert len(ledger.messages) == 1
+    await runtime.close()
+
+
 @pytest.mark.asyncio
 async def test_terminal_update_failure_propagates_instead_of_returning_envelope(
     tmp_path,

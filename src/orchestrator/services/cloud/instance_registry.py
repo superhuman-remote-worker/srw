@@ -45,6 +45,7 @@ from uuid import uuid4
 from orchestrator.services.cloud import (
     MainCloudBackend,
     MainCloudRouter,
+    RetainedInstallationNotAttested,
     build_backend_from_config,
     provider_adapter,
 )
@@ -55,9 +56,44 @@ from orchestrator.services.cloud.config import (
     load_main_cloud_config,
     main_cloud_routing_snapshot,
     main_cloud_secret_references,
+    main_cloud_selected,
 )
 
 logger = logging.getLogger(__name__)
+
+
+#: Why the main cloud's installation authority is not established, as the
+#: admin Main cloud page reports it (a closed set the cockpit words; never the
+#: cloud's own text): the cloud is not configured, it did not answer (or its
+#: Group Folders app is missing), it answered but named no installation
+#: identity, or something else the orchestrator log names.
+AuthorityUnavailableReason = Literal[
+    "not_configured", "unreachable", "no_installation_identity", "other"
+]
+
+
+class MainCloudAuthorityUnavailable(RuntimeError):
+    """The configured main cloud could not be attested; ``reason`` says why."""
+
+    def __init__(self, reason: AuthorityUnavailableReason, message: str) -> None:
+        super().__init__(message)
+        self.reason: AuthorityUnavailableReason = reason
+
+
+def authority_unavailable_reason(exc: BaseException) -> AuthorityUnavailableReason:
+    """The page's reason for a failed authority attempt.
+
+    A deployment that names no main cloud is ``not_configured`` whatever the
+    attempt raised: its configuration falls back to a development OpenCloud
+    at localhost, which looks configured and only ever fails to answer.
+    """
+    if not main_cloud_selected():
+        return "not_configured"
+    if isinstance(
+        exc, (MainCloudAuthorityUnavailable, RetainedInstallationNotAttested)
+    ):
+        return exc.reason
+    return "other"
 
 
 def _active_coordinates(value: Any) -> tuple[str, int, str] | None:
@@ -149,9 +185,16 @@ async def build_attested_main_cloud_candidate(
         backend.prepare_backend_instance_attestation(proposed_instance_id)
         initialized = await backend.ensure_initialized()
         proof = backend.installation_proof_sha256
-        if not initialized or proof is None:
-            raise RuntimeError(
-                "main-cloud backend did not attest a stable installation identity"
+        if not initialized:
+            raise MainCloudAuthorityUnavailable(
+                "unreachable" if backend.is_configured else "not_configured",
+                "main-cloud backend did not attest a stable installation identity "
+                "(it did not initialize)",
+            )
+        if proof is None:
+            raise MainCloudAuthorityUnavailable(
+                "no_installation_identity",
+                "main-cloud backend did not attest a stable installation identity",
             )
         authority = MainCloudBackendInstanceAuthority.capture(
             backend_instance_id=proposed_instance_id,
@@ -731,7 +774,10 @@ async def _reconcile_with_helm(
 
 __all__ = [
     "HELM_ACTOR",
+    "AuthorityUnavailableReason",
     "HelmConfigurationStatus",
+    "MainCloudAuthorityUnavailable",
+    "authority_unavailable_reason",
     "changed_fields",
     "confirms_replacement",
     "unattested_changes",

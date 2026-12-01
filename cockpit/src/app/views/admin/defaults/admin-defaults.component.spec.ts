@@ -3,12 +3,44 @@ import {TestBed} from '@angular/core/testing';
 import {TranslocoTestingModule} from '@jsverse/transloco';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
-import {of} from 'rxjs';
+import {of, throwError} from 'rxjs';
 import en from '../../../../assets/i18n/en.json';
 import {AdminProvidersService, HelmManagedOverview} from '../../../core/services/admin-providers.service';
+import {AdminModelsService} from '../../../core/services/admin-models.service';
 import {ModelService} from '../../../core/services/model.service';
-import {ImageGenerationSettings} from '../../../core/models/api.model';
-import {AdminDefaultsComponent} from './admin-defaults.component';
+import {AppToastService} from '../../../ui/toast';
+import {CatalogCapability, CatalogModel, ImageGenerationSettings} from '../../../core/models/api.model';
+import {AdminDefaultsComponent, chatDefaultGroups, helperDefaultOptions} from './admin-defaults.component';
+
+function row(
+  model_id: string,
+  capabilities: CatalogCapability[],
+  over: Partial<CatalogModel> = {},
+): CatalogModel {
+  return {
+    id: `row-${model_id}`,
+    provider_kind: 'system',
+    provider_ref: 'openai',
+    model_id,
+    display_label: model_id.toUpperCase(),
+    capabilities,
+    family: 'default',
+    context_window: null,
+    resolved_context_window: 0,
+    context_window_source: 'family_default',
+    reasoning_level: null,
+    params_json: null,
+    enabled: true,
+    seeded_from: null,
+    notes: null,
+    created_at: null,
+    updated_at: null,
+    client_protocol: null,
+    access: 'everyone',
+    access_count: 0,
+    ...over,
+  };
+}
 
 const defaults = signal<Record<string, string | null>>({
   chat: null,
@@ -43,26 +75,21 @@ const admin = {
   imageGenerationSettings,
   loadImageGenerationSettings: vi.fn(),
   saveImageGenerationSettings,
+  systemEndpoints: signal([{id: 'ep-1', label: 'vLLM box'}]),
+  loadSystemEndpoints: vi.fn(),
 };
 
-const helperModels = [
-  {id: 'tavily', label: 'Tavily', configured: true},
-  {id: 'searxng', label: 'SearXNG', configured: true},
+const CATALOG: CatalogModel[] = [
+  row('tavily', ['search', 'fetch'], {display_label: 'Tavily'}),
+  row('searxng', ['search'], {display_label: 'SearXNG'}),
+  row('gpt-live-1', ['live_voice'], {display_label: 'GPT-Live'}),
+  row('gpt-image-2.6-flare', ['image_generation'], {display_label: 'GPT Image 2.6 Flare'}),
 ];
-const modelService = {
-  models: signal([]),
-  auxiliaryModels: signal([]),
-  embeddingModels: signal([]),
-  visionModels: signal([]),
-  whisperModels: signal([]),
-  ttsModels: signal([]),
-  searchModels: signal(helperModels),
-  fetchModels: signal(helperModels.slice(0, 1)),
-  rerankModels: signal([]),
-  liveVoiceModels: signal([{id: 'gpt-live-1', label: 'GPT-Live', configured: true}]),
-  imageGenerationModels: signal([{id: 'gpt-image-2.6-flare', label: 'GPT Image 2.6 Flare', configured: true}]),
-  load: vi.fn(),
-};
+const catalogModels = signal<CatalogModel[]>(CATALOG);
+const catalog = {models: catalogModels, loadModels: vi.fn()};
+// The user-facing list must not feed this page (an admin's "View as user"
+// filters it); a spy proves nothing reads it.
+const modelService = {load: vi.fn()};
 
 describe('AdminDefaultsComponent search providers', () => {
   beforeAll(async () => {
@@ -76,6 +103,7 @@ describe('AdminDefaultsComponent search providers', () => {
       search_fallback: 'searxng',
     });
     setDefault.mockClear();
+    catalogModels.set(CATALOG);
     TestBed.configureTestingModule({
       imports: [
         AdminDefaultsComponent,
@@ -86,6 +114,7 @@ describe('AdminDefaultsComponent search providers', () => {
       ],
       providers: [
         {provide: AdminProvidersService, useValue: admin},
+        {provide: AdminModelsService, useValue: catalog},
         {provide: ModelService, useValue: modelService},
       ],
     });
@@ -200,5 +229,70 @@ describe('AdminDefaultsComponent search providers', () => {
 
     helmManaged.set(null);
     defaults.update((current) => ({...current, rerank: null}));
+  });
+
+  it('reads the admin catalog, not the user-facing list, and leaves out restricted and disabled rows', () => {
+    catalogModels.set([
+      row('gpt-open', ['chat']),
+      row('gpt-restricted', ['chat'], {access: 'restricted', access_count: 2}),
+      row('gpt-off', ['chat'], {enabled: false}),
+      row('local-x', ['chat'], {provider_kind: 'endpoint', provider_ref: 'ep-1'}),
+    ]);
+    const fixture = TestBed.createComponent(AdminDefaultsComponent);
+    fixture.detectChanges();
+    expect(catalog.loadModels).toHaveBeenCalled();
+    expect(modelService.load).not.toHaveBeenCalled();
+    const chat = (fixture.nativeElement as HTMLElement).querySelector('app-select')!;
+    const values = Array.from(chat.querySelectorAll('option')).map((o) => o.value);
+    expect(values).toEqual(['', 'gpt-open', 'local-x']);
+    const groups = Array.from(chat.querySelectorAll('optgroup')).map((g) => g.getAttribute('label'));
+    expect(groups).toEqual(['Openai', 'System: vLLM box']);
+  });
+
+  it("shows the server's refusal and puts the select back on the current pin", () => {
+    const toast = TestBed.inject(AppToastService);
+    const danger = vi.spyOn(toast, 'danger');
+    setDefault.mockReturnValueOnce(
+      throwError(() => ({error: {detail: "Model 'x' is restricted; a system default must be open to everyone."}})) as never,
+    );
+    const fixture = TestBed.createComponent(AdminDefaultsComponent);
+    fixture.detectChanges();
+    const select = {value: {set: vi.fn()}};
+    fixture.componentInstance.setDefault('search', 'x', select);
+    expect(danger).toHaveBeenCalledWith("Model 'x' is restricted; a system default must be open to everyone.");
+    expect(select.value.set).toHaveBeenCalledWith('tavily');
+  });
+
+  it('falls back to a generic refusal line without a server detail', () => {
+    const toast = TestBed.inject(AppToastService);
+    const danger = vi.spyOn(toast, 'danger');
+    setDefault.mockReturnValueOnce(throwError(() => ({status: 500})) as never);
+    const fixture = TestBed.createComponent(AdminDefaultsComponent);
+    fixture.detectChanges();
+    fixture.componentInstance.setDefault('chat', 'x', {value: {set: vi.fn()}});
+    expect(danger).toHaveBeenCalledWith(en.admin.providers.defaults.saveFailed);
+  });
+});
+
+describe('admin default options', () => {
+  it('fans a row out to every capability it claims', () => {
+    const options = helperDefaultOptions([row('m', ['chat', 'auxiliary', 'vision'])]);
+    expect(options.auxiliary).toEqual([{id: 'm', label: 'M'}]);
+    expect(options.vision).toEqual([{id: 'm', label: 'M'}]);
+    expect(options.search).toBeUndefined();
+  });
+
+  it('groups chat rows by provider, an endpoint by its label', () => {
+    const groups = chatDefaultGroups(
+      [
+        row('a', ['chat']),
+        row('b', ['chat'], {provider_ref: 'OpenRouter'}),
+        row('c', ['chat'], {provider_kind: 'endpoint', provider_ref: 'abcdef123456'}),
+        row('d', ['embedding']),
+      ],
+      [],
+    );
+    expect(groups.map((g) => g.group)).toEqual(['Openai', 'OpenRouter', 'System: endpoint:abcdef12']);
+    expect(groups[0].labels).toEqual({a: 'A'});
   });
 });

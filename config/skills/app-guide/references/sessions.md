@@ -71,8 +71,9 @@ because an earlier capability snapshot said `can_execute`.
 
 ## Permission modes — how much it asks first
 
-- **Read-only** — reads, search, web research and browsing run without
-  asking; changes, outbound actions and shell commands wait for your approval.
+- **Read-only** — reads, search, web research, browsing and the Canvas run
+  without asking, including the charts the agent draws there; other changes,
+  outbound actions and shell commands wait for your approval.
   An inline card shows what the agent wants to do, with **Approve**,
   **Auto-accept** (approve and switch modes), or **Stop**.
 - **Auto-accept** — workspace edits run without asking too; irreversible or

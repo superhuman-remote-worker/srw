@@ -261,6 +261,9 @@ class JobNamingDependencies:
     ledger: Any | None = None
     generate: GenerateTitle = generate_title_with_auxiliary_model
     logger: logging.Logger = field(default=logger)
+    #: ``(user_id, project_ids) -> grants | None`` (restricted models; ``None``
+    #: = admin). Bound by the application; without it nothing is checked.
+    resolve_model_grants: Callable[..., Awaitable[Any]] | None = None
 
 
 async def _auxiliary_section(
@@ -270,19 +273,29 @@ async def _auxiliary_section(
 
     The account's default first, then the installation's, as dispatch chooses
     a job's auxiliary model when its expert pins none. A model that cannot be
-    routed is skipped rather than reported: the job loses nothing.
+    routed is skipped rather than reported: the job loses nothing. Naming runs
+    under the job's owner, so a model the owner may not use (restricted, or
+    off their model_selection list) is never called; with nothing allowed the
+    job stays unnamed (restricted_models.md, Layer 2).
     """
+    from orchestrator.services.model_grants import allowed_default
+    from shared.runtime.core.model_access import model_allowed
+
     store = dependencies.store
     user_id = str(job["user_id"])
-    project_id = str(job["project_id"]) if job.get("project_id") else None
     user_settings = await store.get_user_settings(user_id) or {}
-    resolved_keys = await store.resolve_api_keys_for_job(user_id, project_id)
+    resolved_keys = await store.resolve_system_api_keys()
+    grants = None
+    if dependencies.resolve_model_grants is not None:
+        grants = await dependencies.resolve_model_grants(
+            user_id, [str(job["project_id"])] if job.get("project_id") else []
+        )
     candidates: list[str] = []
     for model in (
         user_settings.get("default_auxiliary_model"),
-        await store.resolve_default_for_capability("auxiliary"),
+        await allowed_default(store, "auxiliary", grants),
     ):
-        if model and str(model) not in candidates:
+        if model and str(model) not in candidates and model_allowed(str(model), grants):
             candidates.append(str(model))
     for model in candidates:
         section: dict[str, Any] = {"model": model}

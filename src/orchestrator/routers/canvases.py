@@ -53,13 +53,18 @@ from orchestrator.services.canvas_awareness import (
     mutate_canvas_awareness,
 )
 from orchestrator.services.canvas_files import (
+    CANVAS_AGENT_HEADER,
+    CANVAS_AGENT_HTML_NEEDS_RENDERER,
     MAX_TEXT_BYTES,
+    STRICT_REMOVED_HEADER,
     CanvasFileError,
     CanvasResponseLease,
     ThreadWorkspaceFileGateway,
     ValidatedCanvasFile,
     acquire_canvas_response_lease,
     current_workspace_generation,
+    html_needs_renderer,
+    strict_removed_tags,
     vm_canvas_write_authority,
 )
 from orchestrator.services.canvas_office import (
@@ -2060,6 +2065,10 @@ async def internal_set_main_canvas(
 
     assert body.path is not None
     gateway = _get_file_gateway(db)
+    agent_options = {
+        option.strip()
+        for option in request.headers.get(CANVAS_AGENT_HEADER, "").split(",")
+    }
     try:
         generation, file = await gateway.validate_for_presentation(
             thread,
@@ -2067,6 +2076,18 @@ async def internal_set_main_canvas(
             requested_renderer=body.renderer,
             alt_text=body.alt_text,
         )
+        # D5 (canvas_native_visuals part 3): an agent that opted in is told to
+        # name a renderer for a page with its own scripts, styles or SVG,
+        # instead of seeing it shown stripped. An older agent sends no header
+        # and keeps strict html plus the advisory below.
+        if CANVAS_AGENT_HTML_NEEDS_RENDERER in agent_options and html_needs_renderer(
+            file, body.renderer
+        ):
+            raise CanvasFileError(
+                422,
+                "canvas_html_needs_renderer",
+                "This page has its own scripts, styles or SVG; name a renderer",
+            )
         if file.renderer == "office":
             await _require_office_view(file.path)
         if body.editable and (
@@ -2132,10 +2153,16 @@ async def internal_set_main_canvas(
         ),
         content_origin="workspace",
     )
+    extra_headers = {"X-Canvas-Mutation-Changed": "true"}
+    # What the strict renderer will remove, for the agent's tool result only:
+    # a header, because the body is the hashed public state (part 3).
+    removed = strict_removed_tags(file.data, file.renderer)
+    if removed:
+        extra_headers[STRICT_REMOVED_HEADER] = ",".join(removed)
     return _state_response(
         representation.payload,
         representation.etag,
-        extra_headers={"X-Canvas-Mutation-Changed": "true"},
+        extra_headers=extra_headers,
     )
 
 

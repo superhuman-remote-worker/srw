@@ -120,6 +120,10 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
         # root grants generate_image in a new category, tools.image_generation
         # (both roles; differs from the dataclass default []).
         "tools.image_generation",
+        # Canvas-native visuals WP3 (2026-11-29): the shared root states the
+        # floor's switch, interactive.proactive_visuals (both roles; same value
+        # as the dataclass default, so the effective compare needs no exclusion).
+        "interactive.proactive_visuals",
     ),
     # U3 WP1: the persistent loop reads limits.llm_inproc_retries (it was a
     # hard-coded 3); the overlay pins the historical 3 against the dataclass
@@ -133,6 +137,7 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
         "memory.pipeline.extensions",
         "memory.retrieval",
         "tools.image_generation",
+        "interactive.proactive_visuals",
     ),
 }
 #: Keys later work packages DELETED from an overlay after the baseline was
@@ -188,10 +193,13 @@ _POST_SPLIT_OVERLAY_CHANGES: dict[str, tuple[str, ...]] = {
     # recall_hybrid (both roles).
     # Owner decision 2026-11-21: the per-job tool-call ceiling is off by
     # default (5000 -> 0), like every limit on a job's own work.
+    # Owner decision 2026-11-29: project memory is off for jobs (true ->
+    # false), a precaution until memory is reworked.
     "worker": (
         "memory.pipeline.writers",
         "memory.pipeline.retrievers",
         "limits.max_tool_calls_per_job",
+        "memory.enabled",
     ),
     "session": (
         "browser.security.blocked_domains",

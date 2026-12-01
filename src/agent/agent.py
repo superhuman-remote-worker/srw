@@ -3645,7 +3645,7 @@ class UniversalAgent:
             )
             logger.info("Applied inline config overrides")
 
-        # Apply env_keys overrides (user/project API keys for non-LLM providers).
+        # Apply env_keys overrides (provider keys for non-LLM capabilities).
         # In the blob-delivery path the orchestrator sends config_override=None and
         # carries the credentials inside resolved_config.agent.env_keys (via
         # inject_blob_credentials). Fall back to the blob so embedding / vision /
@@ -4877,6 +4877,13 @@ class UniversalAgent:
 
             self._todo_manager.todo_tool_bound = binds_todo_tool(loaded_tool_names)
 
+        # A job that was not given next_phase_todos has no phases: its audit
+        # and chat rows are written without a phase label (the graph would
+        # put "strategic" on every one of them).
+        from agent.core.archiver import declare_job_phases
+
+        declare_job_phases(self._current_job_id, loaded_tool_names)
+
         # Built-in subagents (U3): the parent host + per-job runtime behind
         # delegate_agent. Installed after load_tools so the runtime sees the
         # resolved tool names; the tool reads it lazily at call time.
@@ -5375,6 +5382,13 @@ class UniversalAgent:
             )
             deployed_paths: set[str] = set()
             missing_bound_skills: list[str] = []
+            # Bound skills whose body is user-authored (a DB or inline skill on
+            # the expert's `skills:` list) are written verbatim: user text never
+            # reaches the Jinja renderer (expert_skills.md D5).
+            unrendered_skills = set(
+                (self.config.extra.get("_resolved_skills") or {}).get("unrendered")
+                or ()
+            )
             for entry in self.config.instruction_files:
                 if entry.path in deployed_paths:
                     continue
@@ -5392,11 +5406,12 @@ class UniversalAgent:
                             if entry.skill not in missing_bound_skills:
                                 missing_bound_skills.append(entry.skill)
                             continue
-                        content = render_instruction_content(
-                            content,
-                            loaded_tool_names,
-                            origin=f"bound skill {entry.skill!r}",
-                        )
+                        if entry.skill not in unrendered_skills:
+                            content = render_instruction_content(
+                                content,
+                                loaded_tool_names,
+                                origin=f"bound skill {entry.skill!r}",
+                            )
                         parent_dir = str(Path(entry.path).parent)
                         if parent_dir and parent_dir != ".":
                             self._workspace_manager.backend.mkdir(parent_dir)

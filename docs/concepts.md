@@ -24,6 +24,17 @@ configuration, not separate programs: every one is the same agent runtime with
 a different YAML configuration, and administrators can copy, change and add
 experts. [Expert configuration](../config/README.md) describes the format.
 
+An expert can also say which **skills** it gets. A skill is a folder with a
+`SKILL.md` that describes how to do something well (the open
+[Agent Skills](https://agentskills.io/specification) format), plus optional
+references and scripts. Without a `skills:` setting an expert gets the default
+list: every bundled skill plus your own and the global ones from the Skills
+page. `skills: []` means none, and a list means only those. A listed skill is
+either a skill already in SRW, written out in the expert, or a folder next to
+the expert's manifest, and it can be loaded when the agent chooses, at the
+start of a phase, or before a tool runs. The `use_skill` tool comes with the
+skills.
+
 ### Workspace
 
 A workspace is *where* the work happens. Choose one of four tiers:
@@ -106,6 +117,17 @@ Both shapes use the same experts, workspaces and connectors.
 A session has a **Canvas** beside the chat. The agent puts things there for
 you to look at: a file from its workspace (Markdown, code, images, HTML pages,
 Office documents), and its **shared browser**.
+
+When an answer has a shape, such as a trend or a comparison, the agent answers in
+words and draws the chart on the Canvas in the same reply. The chart is a 16:9
+card, like a slide on a shared screen: the Canvas scales it to fit, a
+**Chart | Table** switch shows the numbers, it follows the light or dark theme
+and shows each value on hover. Ask for a change ("make it a line chart") and it
+redraws. An Expert stops charting unasked with
+`interactive.proactive_visuals: false`. A page the agent makes at a fixed size,
+such as a slide, is shown whole in the same way. The Canvas takes the larger
+side of the window when it opens; drag the divider to change the split, and the
+Cockpit keeps it on that device.
 
 The shared browser is the browser in the session's workspace, shown live in
 the Canvas. The agent and you take turns: choose **Take control** to click and
@@ -197,7 +219,9 @@ An expert can delegate part of its work to a **subagent**: a short-lived child
 agent from the expert's roster (for example an explorer, an implementer or a
 reviewer) that runs on the parent's workspace and reports back. Delegation is
 off unless the expert enables it and names the `delegate_agent` tool, and it
-is one level deep: subagents never delegate further.
+is one level deep: subagents never delegate further. A subagent runs under its
+parent's run: the same web search, proxy, browser settings and sudo policy.
+Its own model, prompt, tools and limits come from the roster.
 
 ## Where it runs
 

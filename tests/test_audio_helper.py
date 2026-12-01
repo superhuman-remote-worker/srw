@@ -42,7 +42,8 @@ def mock_env(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key-123")
     monkeypatch.delenv("WHISPER_API_KEY", raising=False)
     monkeypatch.delenv("WHISPER_BASE_URL", raising=False)
-    monkeypatch.delenv("WHISPER_MODEL", raising=False)
+    # Dispatch always names the model; without one the helper is off.
+    monkeypatch.setenv("WHISPER_MODEL", "whisper-1")
 
 
 @pytest.fixture
@@ -87,6 +88,7 @@ class TestAudioHelperInit:
         """Prefers WHISPER_API_KEY over OPENAI_API_KEY."""
         monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
         monkeypatch.setenv("WHISPER_API_KEY", "whisper-key")
+        monkeypatch.setenv("WHISPER_MODEL", "whisper-1")
 
         helper = AudioHelper()
         assert helper.api_key == "whisper-key"
@@ -962,3 +964,21 @@ class TestWhisperPin:
         assert mod.get_audio_helper() is first
         monkeypatch.setenv("WHISPER_TLS_PINNED_CERT", pin_of(tls_certs.swap).wire)
         assert mod.get_audio_helper() is not first
+
+
+class TestNoModelMeansNoTranscription:
+    """No WHISPER_MODEL: the run has no speech-to-text model (restricted
+    models, Layer 2). Never a literal whisper-1 on whatever key the pod holds."""
+
+    @pytest.mark.asyncio
+    async def test_no_model_sends_nothing(
+        self, monkeypatch, mock_openai_client, tmp_audio
+    ):
+        monkeypatch.setenv("OPENAI_API_KEY", "test-key-123")
+        monkeypatch.delenv("WHISPER_MODEL", raising=False)
+        helper = AudioHelper()
+        assert helper.model == ""
+        result = await helper.transcribe(tmp_audio)
+        assert "no speech-to-text model is configured" in result
+        mock_client, _cls = mock_openai_client
+        mock_client.audio.transcriptions.create.assert_not_called()

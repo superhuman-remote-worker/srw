@@ -473,3 +473,136 @@ def effective_phases(job: Mapping[str, Any]) -> bool | None:
         if source is not None and is_phases_value(source.get(PHASES_KEY)):
             return plans_in_phases(source)
     return None
+
+
+# What a job runs as: its Expert's name and its model. Both are read from
+# what the job already stores (its row, its frozen configuration); neither is
+# resolved again, so a later change to an Expert or a default cannot rewrite
+# what a finished job says it ran.
+
+#: Where a job's model came from, as the job read answers it.
+MODEL_SOURCES = frozenset({"job", "expert", "account_default", "system_default"})
+
+
+def _frozen_agent(job: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The ``agent`` block of the job's frozen configuration, if it has one."""
+    resolved = _json_mapping(job.get("resolved_config"))
+    return _json_mapping(resolved.get("agent")) if resolved is not None else None
+
+
+def _text(value: Any) -> str | None:
+    return value.strip() or None if isinstance(value, str) else None
+
+
+def is_expert_id(value: Any) -> bool:
+    """True for a stored Expert's id (a UUID); a bundled Expert is a slug."""
+    try:
+        UUID(str(value))
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return True
+
+
+def expert_template_reference(job: Mapping[str, Any]) -> str | None:
+    """The Expert an inline definition was copied from (``expert_based_on``).
+
+    The create form sends a changed Expert as a complete inline copy and names
+    the Expert it started from; admission records that name on the job. A
+    stored Expert's id or a bundled Expert's slug; ``None`` for every other job.
+    """
+    context = _json_mapping(job.get("context"))
+    return _text(context.get("expert_based_on")) if context is not None else None
+
+
+def bundled_expert_slug(job: Mapping[str, Any]) -> str | None:
+    """The bundled Expert a job names by slug, if any.
+
+    Its own ``config_name``, else the template of an inline copy. A role base
+    (``worker_base``) is the framework's root, not an Expert, and a stored
+    Expert's id is not a slug.
+    """
+    from shared.runtime.core.loader import ROOT_NAMES, canonical_config_name
+
+    for value in (expert_template_reference(job), _text(job.get("config_name"))):
+        if (
+            value
+            and not is_expert_id(value)
+            and canonical_config_name(value) not in ROOT_NAMES
+            and value not in ("default", "defaults")
+        ):
+            return value
+    return None
+
+
+def job_expert_display_name(
+    job: Mapping[str, Any],
+    *,
+    saved_name: str | None = None,
+    template_name: str | None = None,
+    bundled_name: Callable[[str], str | None] | None = None,
+    base_names: frozenset[str] = frozenset(),
+) -> str | None:
+    """The name of the Expert a job runs as; ``None`` when nothing names it.
+
+    A job stores ``config_name='worker_base'`` whenever its Expert is not a
+    bundled one, so the name comes from, in order:
+
+    * ``saved_name``: the stored Expert the job selected (``expert_id``);
+    * ``template_name``: the stored Expert an inline copy started from;
+    * the bundled Expert named by slug (``bundled_name`` looks it up);
+    * the frozen configuration's own ``display_name``, for an inline Expert
+      that names itself. ``base_names`` are the role bases' own names: a
+      definition that sets none inherits one of those, which names nothing.
+
+    The list has no frozen configuration at hand and stops before the last
+    step; the single-job read passes it.
+    """
+    for name in (_text(saved_name), _text(template_name)):
+        if name:
+            return name
+    slug = bundled_expert_slug(job)
+    if slug and bundled_name is not None:
+        name = _text(bundled_name(slug))
+        if name:
+            return name
+    agent = _frozen_agent(job)
+    frozen = _text(agent.get("display_name")) if agent is not None else None
+    return frozen if frozen and frozen not in base_names else None
+
+
+def job_model(job: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """``(model, source)``: the model a job runs on and where it came from.
+
+    The model is the frozen configuration's ``llm.model``: admission resolves
+    and freezes it, so it is known before the first dispatch and is what every
+    dispatch delivers. A job from before frozen configurations has only the
+    model its own override names, if any.
+
+    The source is one of :data:`MODEL_SOURCES`, as admission recorded it
+    (``manifest_execution_snapshot.job_model_source``). An inline Expert is
+    the job's own definition, so a model it names was set for this job. Jobs
+    admitted before the record say ``job`` when their override names the
+    model and ``None`` otherwise: nothing is inferred from an Expert or a
+    default as they are today.
+    """
+    from orchestrator.services.manifest_execution_snapshot import MODEL_SOURCE_KEY
+
+    override = _json_mapping(job.get("config_override"))
+    override_llm = _json_mapping(override.get("llm")) if override is not None else None
+    override_model = _text(override_llm.get("model")) if override_llm else None
+
+    agent = _frozen_agent(job)
+    llm = _json_mapping(agent.get("llm")) if agent is not None else None
+    model = _text(llm.get("model")) if llm is not None else None
+    if model is None:
+        return override_model, "job" if override_model else None
+
+    source = agent.get(MODEL_SOURCE_KEY) if agent is not None else None
+    if source not in MODEL_SOURCES:
+        return model, "job" if override_model else None
+    if source == "expert":
+        context = _json_mapping(job.get("context"))
+        selection = _json_mapping(context.get("expert_selection")) if context else None
+        if selection is not None and selection.get("source") == "inline":
+            source = "job"
+    return model, source

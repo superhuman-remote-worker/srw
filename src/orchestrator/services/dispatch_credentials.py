@@ -4,9 +4,9 @@ Extracted verbatim from ``orchestrator.main`` (R1.B05 lane C, census groups
 ``R_CREDENTIALS`` and ``R_PROVIDER``). This module owns *policy over* the
 existing credential authorities, never a second copy of them:
 
-* ``services/provider_credentials.py`` remains the store for user/project
-  provider keys; the resolved key map still arrives from
-  ``store.resolve_api_keys_for_job``.
+* The deployment's provider keys arrive from
+  ``store.resolve_system_api_keys`` (Admin → Providers); users and projects
+  hold no provider keys.
 * ``services/capability_credentials.py`` remains the resolver for
   capability-scoped rows (search / fetch / tts / transcribe);
   :func:`inject_search_credentials` selects and shapes what it returns and
@@ -51,10 +51,12 @@ from typing import Any
 
 from orchestrator.security.config_redaction import strip_in_flight_only_keys
 from orchestrator.services.model_availability import (
+    REASON_NOT_ALLOWED,
     EndpointPinUnreadable,
     ModelUnavailable,
     UnavailableModel,
     endpoint_key_unreadable,
+    is_helper_slot,
     keeps_explicit_transport,
     model_slots,
     stale_account_model_reason,
@@ -90,7 +92,7 @@ class DispatchCredentialDependencies:
     """Collaborators for one credential-injection call, resolved per invocation.
 
     ``store`` is the application ``PostgresDB`` (``get_user_llm_endpoint``,
-    ``resolve_api_keys_for_job``, ``resolve_default_for_capability``).
+    ``resolve_system_api_keys``, ``resolve_default_for_capability``).
     ``resolve_model`` is ``shared.runtime.core.model_registry.resolve_model`` as
     the application currently binds it — injected rather than imported so a
     late rebind or a monkeypatch on the application module still steers this
@@ -100,6 +102,38 @@ class DispatchCredentialDependencies:
     store: Any
     logger: Any
     resolve_model: Callable[..., Awaitable[Any]]
+    # ``(user_id, project_ids) -> grants | None`` for restricted models
+    # (``services.model_grants.resolve_model_grants``; ``None`` = admin). The
+    # application binds it; a bundle without it checks nothing.
+    resolve_model_grants: Callable[..., Awaitable[Any]] | None = None
+
+
+#: The transport keys a model section carries next to its model: cleared with
+#: the model when the default order replaces or drops a helper slot.
+_SECTION_ROUTE_KEYS = (
+    "model",
+    "provider",
+    "base_url",
+    "api_key",
+    "served_model",
+    "client_protocol",
+    "extra_headers",
+    "tls_pinned_cert",
+)
+
+
+def clear_section_route(section: dict[str, Any]) -> None:
+    """Drop a model section's model and everything routed for it."""
+    for key in _SECTION_ROUTE_KEYS:
+        section.pop(key, None)
+
+
+def clear_env_route(env_keys: dict[str, Any], prefix: str) -> None:
+    """Drop a flat-env helper's model and everything routed for it."""
+    for suffix in ("MODEL", "SERVED_MODEL", "API_KEY", TLS_PINNED_CERT_SUFFIX):
+        env_keys.pop(f"{prefix}_{suffix}", None)
+    for name in env_endpoint_names(prefix):
+        env_keys.pop(name, None)
 
 
 # ---------------------------------------------------------------------------
@@ -291,7 +325,7 @@ async def seed_registry_model_overrides(
     if not model_id:
         return request_override
     try:
-        meta = await dependencies.resolve_model(model_id, user_id=user_id)
+        meta = await dependencies.resolve_model(model_id)
     except UnknownModelError:
         return request_override
     if not meta or not (meta.context_window or meta.max_output_tokens):
@@ -321,6 +355,7 @@ async def inject_model_credentials(
     user_id: str | None,
     resolved_keys: dict[str, str] | None,
     capability: str = "chat",
+    allow_explicit_transport: bool = True,
     dependencies: DispatchCredentialDependencies,
 ) -> str | None:
     """Populate a config-override section with the right base_url + api_key
@@ -328,10 +363,9 @@ async def inject_model_credentials(
     it cannot run (``model_availability.REASON_*``) — the section is then left
     untouched and the caller reports it.
 
-    For endpoint-backed models (``origin`` in {``custom``, ``system``}):
-    looks up the endpoint row and inlines its ``base_url`` + ``api_key``.
-    Custom endpoints are user-scoped; system endpoints are helm-seeded or
-    managed via Admin → Providers. Both live in llm_endpoints. A row whose
+    For endpoint-backed catalog rows (an ``endpoint_id`` on the meta): looks
+    up the endpoint row and inlines its ``base_url`` + ``api_key``. Endpoints
+    are helm-seeded or managed via Admin → Providers (``llm_endpoints``). A row whose
     stored key did not decrypt is refused with
     ``model_availability.EndpointKeyUnreadable`` (and an ERROR) rather than
     sent keyless; a row registered without a key (``api_key_stored`` false)
@@ -347,7 +381,7 @@ async def inject_model_credentials(
     before that and leaves the section untouched.
 
     For system-anchored catalog rows: injects the row's provider key from
-    ``resolved_keys`` (the user > project > env resolution chain).
+    ``resolved_keys`` (the deployment's keys, ``resolve_system_api_keys``).
 
     A model the registry cannot resolve is never routed by guessing a provider
     from its name (unavailable_model_handling.md D1). The one exception is a
@@ -361,15 +395,17 @@ async def inject_model_credentials(
     """
     meta = None
     try:
-        meta = await dependencies.resolve_model(
-            model_id, user_id=user_id, capability=capability
-        )
+        meta = await dependencies.resolve_model(model_id, capability=capability)
     except UnknownModelError:
         meta = None
 
     if meta is None:
         reason = await unresolved_model_reason(dependencies.store, model_id)
-        if not keeps_explicit_transport(section, reason):
+        # The explicit-route exception is an admin's only (owner D8): a
+        # non-admin's model that is no catalog row is refused even when the
+        # section names a provider or base_url, which would otherwise run it
+        # on the deployment's key (allow_explicit_transport=False).
+        if not (allow_explicit_transport and keeps_explicit_transport(section, reason)):
             dependencies.logger.warning(
                 "Dispatch: %s model %r cannot run (%s); no route injected.",
                 capability,
@@ -439,11 +475,7 @@ async def inject_model_credentials(
     if transport_complete and not (meta is not None and meta.endpoint_id):
         return None
 
-    if (
-        meta is not None
-        and meta.origin in ("custom", "system", "catalog")
-        and meta.endpoint_id
-    ):
+    if meta is not None and meta.endpoint_id:
         endpoint_row = await dependencies.store.get_user_llm_endpoint(meta.endpoint_id)
         unreadable = endpoint_key_unreadable(endpoint_row, meta.endpoint_id)
         if unreadable is not None:
@@ -534,8 +566,8 @@ async def inject_env_key_credentials(
 
     Sibling of :func:`inject_model_credentials` for capabilities that travel as
     flat env vars (vision, whisper, tts, ...) rather than structured config
-    sections. Endpoint-backed models (origin in {'custom','system','catalog'}
-    with an endpoint_id) contribute the inline base_url+api_key from the
+    sections. Endpoint-backed catalog rows (an endpoint_id on the meta)
+    contribute the inline base_url+api_key from the
     endpoint row, which overwrites any pre-set endpoint name (a row the store
     marks ``api_key_stored=False`` gets ``NO_KEY_SENTINEL`` as its key; one whose
     stored key did not decrypt is refused); built-ins and
@@ -571,9 +603,7 @@ async def inject_env_key_credentials(
 
     meta = None
     try:
-        meta = await dependencies.resolve_model(
-            model_id, user_id=user_id, capability=capability
-        )
+        meta = await dependencies.resolve_model(model_id, capability=capability)
     except UnknownModelError:
         meta = None
     # Set or dropped on every resolution, like the section's `served_model`: a
@@ -592,11 +622,7 @@ async def inject_env_key_credentials(
         else:
             env_keys.pop(CITATION_PROVIDER_ENV_KEY, None)
 
-    if (
-        meta is not None
-        and meta.origin in ("custom", "system", "catalog")
-        and meta.endpoint_id
-    ):
+    if meta is not None and meta.endpoint_id:
         endpoint_row = await dependencies.store.get_user_llm_endpoint(meta.endpoint_id)
         if endpoint_row:
             base_url = endpoint_row.get("base_url")
@@ -723,6 +749,7 @@ async def inject_search_credentials(
     user_id: str | None,
     resolved_keys: dict[str, str],
     dependencies: DispatchCredentialDependencies,
+    grants: Any = None,
 ) -> dict[str, Any]:
     """Inject catalog-resolved search/fetch adapters into research config.
 
@@ -739,6 +766,10 @@ async def inject_search_credentials(
         resolve_capability_credentials,
     )
 
+    # Restricted models: the run's grants (``None``, an admin's run or a
+    # caller that resolved none, allows every model — the default order is
+    # then the system's).
+    _grants = grants
     research = config_override.setdefault("research", {})
     resolved: dict[str, Any] = {}
     for capability in ("search", "fetch"):
@@ -748,6 +779,7 @@ async def inject_search_credentials(
             user_id=user_id,
             resolved_keys=resolved_keys,
             postgres_db=dependencies.store,
+            grants=_grants,
         )
         if creds is None:
             research.pop(capability, None)
@@ -806,6 +838,7 @@ async def inject_search_credentials(
         user_id=user_id,
         resolved_keys=resolved_keys,
         postgres_db=dependencies.store,
+        grants=_grants,
     )
     fallback_ops_value = fallback.params.get("ops") if fallback is not None else None
     fallback_ops = (
@@ -894,6 +927,7 @@ async def inject_image_credentials(
     user_id: str | None,
     resolved_keys: dict[str, str],
     dependencies: DispatchCredentialDependencies,
+    grants: Any = None,
 ) -> dict[str, Any]:
     """Inject the pinned ``image_generation`` row as the top-level ``image`` section.
 
@@ -917,6 +951,7 @@ async def inject_image_credentials(
         user_id=user_id,
         resolved_keys=resolved_keys,
         postgres_db=dependencies.store,
+        grants=grants,
     )
     if creds is None:
         config_override.pop("image", None)
@@ -1038,10 +1073,7 @@ async def inject_system_kb_embedding_profile(
     # Built-in/catalog transports use system_api_keys. Do not reuse the job's
     # already-resolved key map here: it includes project/user overrides and
     # would recreate the same per-user profile skew this path prevents.
-    system_keys = await dependencies.store.resolve_api_keys_for_job(
-        user_id=None,
-        project_id=None,
-    )
+    system_keys = await dependencies.store.resolve_system_api_keys()
     await inject_env_key_credentials(
         env_keys=env_keys,
         prefix="KB_EMBEDDING",
@@ -1053,9 +1085,7 @@ async def inject_system_kb_embedding_profile(
     )
 
     try:
-        meta = await dependencies.resolve_model(
-            model_id, user_id=None, capability="embedding"
-        )
+        meta = await dependencies.resolve_model(model_id, capability="embedding")
     except UnknownModelError:
         meta = None
     env_keys["KB_EMBEDDING_PROVIDER"] = (
@@ -1081,9 +1111,11 @@ async def inject_thread_dispatch_credentials(
     *,
     user_id: str | None,
     project_id: str | None = None,
+    project_ids: list[str] | None = None,
     user_settings: dict[str, Any] | None = None,
     include_kb_profile: bool = False,
     strict: bool = True,
+    notices: list[dict[str, Any]] | None = None,
     dependencies: DispatchCredentialDependencies,
 ) -> dict[str, Any]:
     """Resolve + inject LLM / auxiliary / embedding credentials into a thread's
@@ -1124,17 +1156,34 @@ async def inject_thread_dispatch_credentials(
             for _k in [_k for _k, _v in _sect.items() if _v is None]:
                 del _sect[_k]
 
-    resolved_keys = await dependencies.store.resolve_api_keys_for_job(
-        user_id=user_id,
-        project_id=project_id,
+    resolved_keys = await dependencies.store.resolve_system_api_keys()
+
+    # Restricted models (restricted_models.md): the session's grants, over
+    # every project it has (a legacy multi-project session counts any one of
+    # them), whatever the user_experts switch says (D9). ``None`` is an
+    # admin's session, which keeps the explicit-route exception (D8).
+    from orchestrator.services.model_grants import allowed_default, fallback_notice
+    from shared.runtime.core.model_access import model_allowed
+
+    grants: Any = None
+    if dependencies.resolve_model_grants is not None:
+        scope = [str(p) for p in (project_ids or []) if p]
+        if not scope and project_id:
+            scope = [str(project_id)]
+        grants = await dependencies.resolve_model_grants(user_id, scope)
+    explicit_routes_ok = grants is None
+    transport_kwargs: dict[str, Any] = (
+        {} if explicit_routes_ok else {"allow_explicit_transport": False}
     )
+    if notices is None:
+        notices = []
 
     # Chat model. Fall back to the system default chat pin so the agent never
     # boots on its YAML default (which has no transport → api.openai.com 401).
     llm_section = config_override.get("llm") or {}
     if not llm_section.get("model"):
-        system_chat_model = await dependencies.store.resolve_default_for_capability(
-            "chat"
+        system_chat_model = await allowed_default(
+            dependencies.store, "chat", grants, notices=notices, slot="llm"
         )
         if system_chat_model:
             llm_section["model"] = system_chat_model
@@ -1143,13 +1192,22 @@ async def inject_thread_dispatch_credentials(
                 system_chat_model,
             )
     unavailable: list[UnavailableModel] = []
-    if llm_section.get("model"):
+    if llm_section.get("model") and not model_allowed(llm_section["model"], grants):
+        # Layer 3: the chat model is refused, never routed.
+        unavailable.append(
+            UnavailableModel(
+                slot="llm", model=str(llm_section["model"]), reason=REASON_NOT_ALLOWED
+            )
+        )
+        config_override["llm"] = llm_section
+    elif llm_section.get("model"):
         reason = await inject_model_credentials(
             section=llm_section,
             model_id=llm_section["model"],
             user_id=user_id,
             resolved_keys=resolved_keys,
             dependencies=dependencies,
+            **transport_kwargs,
         )
         if reason:
             unavailable.append(
@@ -1159,10 +1217,23 @@ async def inject_thread_dispatch_credentials(
 
     # Auxiliary slot (title generation, memory extraction, knowledge curation).
     aux_section = config_override.get("auxiliary") or {}
+    if aux_section.get("model") and not model_allowed(aux_section["model"], grants):
+        # Layer 2: a helper slot falls back, never refuses.
+        notices.append(
+            fallback_notice(
+                slot="auxiliary",
+                skipped=str(aux_section["model"]),
+                used=None,
+                source="dispatch",
+                reason=REASON_NOT_ALLOWED,
+            )
+        )
+        clear_section_route(aux_section)
     if not aux_section.get("model"):
         aux_model = user_settings.get("default_auxiliary_model")
         if aux_model and (
-            await stale_account_model_reason(
+            not model_allowed(str(aux_model), grants)
+            or await stale_account_model_reason(
                 str(aux_model),
                 user_id=user_id,
                 capability="auxiliary",
@@ -1179,14 +1250,18 @@ async def inject_thread_dispatch_credentials(
             )
             aux_model = None
         if not aux_model:
-            aux_model = await dependencies.store.resolve_default_for_capability(
-                "auxiliary"
+            aux_model = await allowed_default(
+                dependencies.store, "auxiliary", grants, notices=notices
             )
         if aux_model:
             aux_section["model"] = aux_model
             dependencies.logger.info(
                 "Thread dispatch: injected auxiliary model: %s", aux_model
             )
+        elif grants is not None:
+            # Nothing allowed: the agent reuses its summarization model.
+            aux_section["model"] = ""
+            config_override["auxiliary"] = aux_section
     if aux_section.get("model"):
         reason = await inject_model_credentials(
             section=aux_section,
@@ -1195,6 +1270,7 @@ async def inject_thread_dispatch_credentials(
             resolved_keys=resolved_keys,
             capability="auxiliary",
             dependencies=dependencies,
+            **transport_kwargs,
         )
         if reason:
             unavailable.append(
@@ -1217,6 +1293,28 @@ async def inject_thread_dispatch_credentials(
         _model = _section.get("model")
         if not _model or _model == INHERIT_MODEL:
             continue
+        if not _section.get(ROSTER_INHERIT_MARKER) and not model_allowed(
+            str(_model), grants
+        ):
+            if not is_helper_slot(_label):
+                unavailable.append(
+                    UnavailableModel(
+                        slot=_label, model=str(_model), reason=REASON_NOT_ALLOWED
+                    )
+                )
+                continue
+            # A summarization model falls back to the main model.
+            notices.append(
+                fallback_notice(
+                    slot=_label,
+                    skipped=str(_model),
+                    used=None,
+                    source="dispatch",
+                    reason=REASON_NOT_ALLOWED,
+                )
+            )
+            clear_section_route(_section)
+            continue
         reason = await inject_model_credentials(
             section=_section,
             model_id=_model,
@@ -1224,6 +1322,7 @@ async def inject_thread_dispatch_credentials(
             resolved_keys=resolved_keys,
             capability=_capability,
             dependencies=dependencies,
+            **transport_kwargs,
         )
         # An inheriting roster entry runs on its parent's live LLM
         # (overlay_live_llm), so its copied model name is never refused.
@@ -1296,9 +1395,21 @@ async def inject_thread_dispatch_credentials(
     whisper_model = env_keys_block.get("WHISPER_MODEL") or user_settings.get(
         "default_whisper_model"
     )
+    if whisper_model and not model_allowed(str(whisper_model), grants):
+        notices.append(
+            fallback_notice(
+                slot="whisper",
+                skipped=str(whisper_model),
+                used=None,
+                source="dispatch",
+                reason=REASON_NOT_ALLOWED,
+            )
+        )
+        clear_env_route(env_keys_block, "WHISPER")
+        whisper_model = None
     if not whisper_model:
-        whisper_model = await dependencies.store.resolve_default_for_capability(
-            "whisper"
+        whisper_model = await allowed_default(
+            dependencies.store, "whisper", grants, notices=notices
         )
     if whisper_model:
         await inject_env_key_credentials(
@@ -1326,6 +1437,7 @@ async def inject_thread_dispatch_credentials(
         user_id=user_id,
         resolved_keys=resolved_keys,
         dependencies=dependencies,
+        grants=grants,
     )
     await inject_image_credentials(
         config_override,
@@ -1333,6 +1445,7 @@ async def inject_thread_dispatch_credentials(
         user_id=user_id,
         resolved_keys=resolved_keys,
         dependencies=dependencies,
+        grants=grants,
     )
 
     if unavailable:
@@ -1347,6 +1460,8 @@ async def inject_thread_dispatch_credentials(
 
 __all__ = [
     "DispatchCredentialDependencies",
+    "clear_env_route",
+    "clear_section_route",
     "dispatch_llm_provider_fallback",
     "endpoint_tls_pin_wire",
     "inject_env_key_credentials",

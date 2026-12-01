@@ -30623,6 +30623,21 @@ COMMENT ON COLUMN public.message_log.thread_id IS 'Conversation key. Job message
 
 
 --
+-- Name: model_access; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.model_access (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    model_row_id uuid NOT NULL,
+    user_id uuid,
+    project_id uuid,
+    granted_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT model_access_one_principal CHECK ((num_nonnulls(user_id, project_id) = 1))
+);
+
+
+--
 -- Name: models; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -30646,6 +30661,8 @@ CREATE TABLE public.models (
     helm_value_hash text,
     source_updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     served_model_id text,
+    access text DEFAULT 'everyone'::text NOT NULL,
+    CONSTRAINT models_access_check CHECK ((access = ANY (ARRAY['everyone'::text, 'restricted'::text]))),
     CONSTRAINT models_capabilities_check CHECK (((cardinality(capabilities) >= 1) AND (capabilities <@ ARRAY['chat'::text, 'auxiliary'::text, 'embedding'::text, 'vision'::text, 'whisper'::text, 'tts'::text, 'search'::text, 'fetch'::text, 'rerank'::text, 'live_voice'::text, 'image_generation'::text]))),
     CONSTRAINT models_provider_kind_check CHECK ((provider_kind = ANY (ARRAY['system'::text, 'endpoint'::text]))),
     CONSTRAINT models_source_check CHECK ((source = ANY (ARRAY['default'::text, 'helm'::text, 'ui'::text])))
@@ -31022,23 +31039,6 @@ COMMENT ON TABLE public.processed_inbound_emails IS 'Insert-as-claim dedup guard
 
 
 --
--- Name: project_api_keys; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.project_api_keys (
-    id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
-    project_id uuid NOT NULL,
-    provider character varying(50) NOT NULL,
-    api_key text NOT NULL,
-    key_prefix character varying(12) NOT NULL,
-    label text,
-    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
-    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT valid_project_api_key_provider CHECK (((provider)::text = ANY ((ARRAY['openai'::character varying, 'anthropic'::character varying, 'google'::character varying, 'groq'::character varying, 'openrouter'::character varying, 'mistral'::character varying, 'vision'::character varying])::text[])))
-);
-
-
---
 -- Name: project_connector_defaults; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -31408,6 +31408,7 @@ CREATE TABLE public.projects (
     manifest_resource_id uuid,
     main_cloud_folder_error text,
     deletion_requested_at timestamp with time zone,
+    personal_memory_enabled boolean DEFAULT true NOT NULL,
     CONSTRAINT projects_network_tier_check CHECK ((network_tier = ANY (ARRAY['internet-only'::text, 'home-allowed'::text]))),
     CONSTRAINT valid_project_status CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'archived'::character varying])::text[])))
 );
@@ -31439,6 +31440,13 @@ COMMENT ON COLUMN public.projects.main_cloud_folder_error IS 'Why the project''s
 --
 
 COMMENT ON COLUMN public.projects.deletion_requested_at IS 'Set by the transaction that decides a project delete (owner or admin, refusal checks passed). Never cleared: the request or the project deletion sweeper finishes the delete, from project_deletions. While set, nothing that would refuse the row delete can land in the project (project_deletion_in_progress).';
+
+
+--
+-- Name: COLUMN projects.personal_memory_enabled; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.projects.personal_memory_enabled IS 'Whether sessions in this project keep their user''s personal memory note (personal_memory.md §4.10). Set by a project owner.';
 
 
 --
@@ -34150,6 +34158,9 @@ CREATE TABLE public.thread_session_runtime_state (
     thread_id uuid NOT NULL,
     memory_extraction_turn integer DEFAULT 0 NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    personal_memory_granted boolean,
+    past_sessions_granted boolean,
+    memory_reviewed_seq bigint,
     CONSTRAINT thread_session_memory_cursor_nonnegative CHECK ((memory_extraction_turn >= 0))
 );
 
@@ -34159,6 +34170,27 @@ CREATE TABLE public.thread_session_runtime_state (
 --
 
 COMMENT ON TABLE public.thread_session_runtime_state IS 'Small durable cursors for persistent-session work that is otherwise process-local. memory_extraction_turn prevents a successor claim from repeating interval extraction already claimed by its predecessor.';
+
+
+--
+-- Name: COLUMN thread_session_runtime_state.personal_memory_granted; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.thread_session_runtime_state.personal_memory_granted IS 'Whether this session sees and changes its user''s personal memory note; decided at its first attach, never changed (personal_memory.md §4.2). NULL: not decided yet.';
+
+
+--
+-- Name: COLUMN thread_session_runtime_state.past_sessions_granted; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.thread_session_runtime_state.past_sessions_granted IS 'Whether this session may search its user''s earlier sessions; decided with personal_memory_granted.';
+
+
+--
+-- Name: COLUMN thread_session_runtime_state.memory_reviewed_seq; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.thread_session_runtime_state.memory_reviewed_seq IS 'The last thread message seq the memory review has read (personal_memory.md §4.6).';
 
 
 --
@@ -34622,23 +34654,6 @@ CREATE TABLE public.usage_rollup_v2_bootstrap_state (
 
 
 --
--- Name: user_api_keys; Type: TABLE; Schema: public; Owner: -
---
-
-CREATE TABLE public.user_api_keys (
-    id uuid DEFAULT public.uuid_generate_v4() NOT NULL,
-    user_id uuid NOT NULL,
-    provider character varying(50) NOT NULL,
-    api_key text NOT NULL,
-    key_prefix character varying(12) NOT NULL,
-    label text,
-    created_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
-    updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP,
-    CONSTRAINT valid_user_api_key_provider CHECK (((provider)::text = ANY ((ARRAY['openai'::character varying, 'anthropic'::character varying, 'google'::character varying, 'groq'::character varying, 'openrouter'::character varying, 'mistral'::character varying, 'vision'::character varying])::text[])))
-);
-
-
---
 -- Name: user_expert_defaults; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -34657,6 +34672,94 @@ CREATE TABLE public.user_expert_defaults (
 --
 
 COMMENT ON TABLE public.user_expert_defaults IS 'Optional user-owned default expert per type; use is gated at resolution time.';
+
+
+--
+-- Name: user_memories; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.user_memories (
+    user_id uuid NOT NULL,
+    content text DEFAULT ''::text NOT NULL,
+    blob_sha text,
+    commit_sha text,
+    repository_id uuid,
+    branch text,
+    paused boolean DEFAULT false NOT NULL,
+    last_writer text,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: TABLE user_memories; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.user_memories IS 'Mirror of memory/MEMORY.md in each user''s personal vault (git is the source of truth), plus the user''s pause switch. See features/personal_memory.md §4.1.';
+
+
+--
+-- Name: COLUMN user_memories.blob_sha; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.user_memories.blob_sha IS 'Git blob id of the file this content came from; every mirror write is conditional on it.';
+
+
+--
+-- Name: COLUMN user_memories.commit_sha; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.user_memories.commit_sha IS 'Commit that last changed the file, as of this content. Recovery asks the forge whether it still exists.';
+
+
+--
+-- Name: COLUMN user_memories.repository_id; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.user_memories.repository_id IS 'project_repositories.id of the vault the content was written to or read from.';
+
+
+--
+-- Name: COLUMN user_memories.last_writer; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.user_memories.last_writer IS 'agent, review, user or system: who caused the last change.';
+
+
+--
+-- Name: user_retirements; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.user_retirements (
+    user_id uuid NOT NULL,
+    keycloak_sub text,
+    forge_login text,
+    personal_project_id uuid,
+    step text DEFAULT 'end_work'::text NOT NULL,
+    attempts integer DEFAULT 0 NOT NULL,
+    last_error text,
+    requested_by uuid,
+    requested_at timestamp with time zone DEFAULT now() NOT NULL,
+    next_attempt_at timestamp with time zone DEFAULT now() NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    completed_at timestamp with time zone,
+    CONSTRAINT user_retirements_done_check CHECK (((step = 'done'::text) = (completed_at IS NOT NULL))),
+    CONSTRAINT user_retirements_step_check CHECK ((step = ANY (ARRAY['end_work'::text, 'delete_sessions'::text, 'forge_account'::text, 'user_row'::text, 'personal_project'::text, 'done'::text])))
+);
+
+
+--
+-- Name: TABLE user_retirements; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.user_retirements IS 'Accounts being retired, one row each, kept after the user row is gone (personal_memory.md §4.9).';
+
+
+--
+-- Name: COLUMN user_retirements.step; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.user_retirements.step IS 'The step to do next: end_work, delete_sessions, forge_account, user_row, personal_project, done.';
 
 
 --
@@ -36551,6 +36654,14 @@ ALTER TABLE ONLY public.message_log
 
 
 --
+-- Name: model_access model_access_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_access
+    ADD CONSTRAINT model_access_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: models models_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -36692,14 +36803,6 @@ ALTER TABLE ONLY public.canvas_snapshots
 
 ALTER TABLE ONLY public.processed_inbound_emails
     ADD CONSTRAINT processed_inbound_emails_pkey PRIMARY KEY (email_message_id);
-
-
---
--- Name: project_api_keys project_api_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.project_api_keys
-    ADD CONSTRAINT project_api_keys_pkey PRIMARY KEY (id);
 
 
 --
@@ -38077,19 +38180,27 @@ ALTER TABLE ONLY public.usage_rollup_v2_bootstrap_state
 
 
 --
--- Name: user_api_keys user_api_keys_pkey; Type: CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.user_api_keys
-    ADD CONSTRAINT user_api_keys_pkey PRIMARY KEY (id);
-
-
---
 -- Name: user_expert_defaults user_expert_defaults_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.user_expert_defaults
     ADD CONSTRAINT user_expert_defaults_pkey PRIMARY KEY (user_id, expert_type);
+
+
+--
+-- Name: user_memories user_memories_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_memories
+    ADD CONSTRAINT user_memories_pkey PRIMARY KEY (user_id);
+
+
+--
+-- Name: user_retirements user_retirements_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_retirements
+    ADD CONSTRAINT user_retirements_pkey PRIMARY KEY (user_id);
 
 
 --
@@ -39733,6 +39844,13 @@ CREATE INDEX idx_mlt_unused_expiry ON public.magic_link_tokens USING btree (expi
 
 
 --
+-- Name: idx_model_access_model; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_model_access_model ON public.model_access USING btree (model_row_id);
+
+
+--
 -- Name: idx_models_capabilities_enabled; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -39779,13 +39897,6 @@ CREATE INDEX idx_officer_ticket_claims_lineage_slot_claimed ON public.officer_ti
 --
 
 CREATE INDEX idx_officer_ticket_claims_project_ticket ON public.officer_ticket_claims USING btree (project_id, ticket_note_id, ready_generation_at DESC, claimed_at DESC);
-
-
---
--- Name: idx_project_api_keys_project; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_project_api_keys_project ON public.project_api_keys USING btree (project_id);
 
 
 --
@@ -40346,13 +40457,6 @@ CREATE INDEX idx_tpr_thread_pending ON public.thread_permission_requests USING b
 --
 
 CREATE INDEX idx_tpr_thread_requested ON public.thread_permission_requests USING btree (thread_id, requested_at DESC);
-
-
---
--- Name: idx_user_api_keys_user; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE INDEX idx_user_api_keys_user ON public.user_api_keys USING btree (user_id);
 
 
 --
@@ -41105,6 +41209,20 @@ CREATE UNIQUE INDEX uq_managed_repository_creation_live_scope ON public.managed_
 
 
 --
+-- Name: uq_model_access_project; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_model_access_project ON public.model_access USING btree (project_id, model_row_id) WHERE (project_id IS NOT NULL);
+
+
+--
+-- Name: uq_model_access_user; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_model_access_user ON public.model_access USING btree (user_id, model_row_id) WHERE (user_id IS NOT NULL);
+
+
+--
 -- Name: uq_models_model_id; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -41130,13 +41248,6 @@ CREATE UNIQUE INDEX uq_notifications_recipient_dedup ON public.notifications USI
 --
 
 CREATE UNIQUE INDEX uq_officer_floor_wake_active_episode ON public.officer_floor_wake_episodes USING btree (project_id, officer_incarnation, pool) WHERE (resolved_at IS NULL);
-
-
---
--- Name: uq_project_api_keys_provider; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX uq_project_api_keys_provider ON public.project_api_keys USING btree (project_id, provider);
 
 
 --
@@ -41217,13 +41328,6 @@ COMMENT ON INDEX public.uq_tn_sent_request_kind IS 'At most one delivery_status=
 
 
 --
--- Name: uq_user_api_keys_provider; Type: INDEX; Schema: public; Owner: -
---
-
-CREATE UNIQUE INDEX uq_user_api_keys_provider ON public.user_api_keys USING btree (user_id, provider);
-
-
---
 -- Name: usage_daily_dims_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -41277,6 +41381,13 @@ CREATE INDEX usage_rate_card_versions_v2_select_idx ON public.usage_rate_card_ve
 --
 
 CREATE INDEX usage_rates_v2_lookup_idx ON public.usage_rates_v2 USING btree (cost_domain, measurement_basis, category, resource_class, resource, unit, effective_from DESC);
+
+
+--
+-- Name: user_retirements_due_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX user_retirements_due_idx ON public.user_retirements USING btree (next_attempt_at) WHERE (completed_at IS NULL);
 
 
 --
@@ -43289,13 +43400,6 @@ CREATE TRIGGER update_jobs_updated_at BEFORE UPDATE ON public.jobs FOR EACH ROW 
 
 
 --
--- Name: project_api_keys update_project_api_keys_updated_at; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER update_project_api_keys_updated_at BEFORE UPDATE ON public.project_api_keys FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
-
-
---
 -- Name: project_officers update_project_officers_updated_at; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -43314,13 +43418,6 @@ CREATE TRIGGER update_project_repositories_updated_at BEFORE UPDATE ON public.pr
 --
 
 CREATE TRIGGER update_projects_updated_at BEFORE UPDATE ON public.projects FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
-
-
---
--- Name: user_api_keys update_user_api_keys_updated_at; Type: TRIGGER; Schema: public; Owner: -
---
-
-CREATE TRIGGER update_user_api_keys_updated_at BEFORE UPDATE ON public.user_api_keys FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column();
 
 
 --
@@ -44740,6 +44837,38 @@ ALTER TABLE ONLY public.message_log
 
 
 --
+-- Name: model_access model_access_granted_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_access
+    ADD CONSTRAINT model_access_granted_by_fkey FOREIGN KEY (granted_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: model_access model_access_model_row_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_access
+    ADD CONSTRAINT model_access_model_row_id_fkey FOREIGN KEY (model_row_id) REFERENCES public.models(id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_access model_access_project_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_access
+    ADD CONSTRAINT model_access_project_id_fkey FOREIGN KEY (project_id) REFERENCES public.projects(id) ON DELETE CASCADE;
+
+
+--
+-- Name: model_access model_access_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.model_access
+    ADD CONSTRAINT model_access_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
+
+
+--
 -- Name: notification_deliveries notification_deliveries_notification_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -44809,14 +44938,6 @@ ALTER TABLE ONLY public.officer_ticket_deliverable_requirements
 
 ALTER TABLE ONLY public.pinned_job_wait_receipts
     ADD CONSTRAINT pinned_job_wait_receipts_delivery_id_fkey FOREIGN KEY (delivery_id) REFERENCES public.pinned_job_deliveries(id);
-
-
---
--- Name: project_api_keys project_api_keys_project_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.project_api_keys
-    ADD CONSTRAINT project_api_keys_project_id_fkey FOREIGN KEY (project_id) REFERENCES public.projects(id) ON DELETE CASCADE;
 
 
 --
@@ -45860,14 +45981,6 @@ ALTER TABLE ONLY public.usage_rate_components_v2
 
 
 --
--- Name: user_api_keys user_api_keys_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
---
-
-ALTER TABLE ONLY public.user_api_keys
-    ADD CONSTRAINT user_api_keys_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
-
-
---
 -- Name: user_expert_defaults user_expert_defaults_expert_type_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -45881,6 +45994,14 @@ ALTER TABLE ONLY public.user_expert_defaults
 
 ALTER TABLE ONLY public.user_expert_defaults
     ADD CONSTRAINT user_expert_defaults_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
+
+
+--
+-- Name: user_memories user_memories_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.user_memories
+    ADD CONSTRAINT user_memories_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --

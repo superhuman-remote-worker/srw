@@ -42,7 +42,10 @@ describe('changedLeaves', () => {
 class ProjectingHostComponent {}
 
 const PROVIDERS = [
-  {provide: ModelService, useValue: {models: signal([]), reasoningByModel: signal({})}},
+  {
+    provide: ModelService,
+    useValue: {models: signal([]), reasoningByModel: signal({}), loaded: signal(true), loading: signal(false)},
+  },
   {provide: UserService, useValue: {currentUser: signal({is_admin: true})}},
   {provide: ApiService, useValue: {getDatasourceIndexStatus: () => of(null)}},
 ];

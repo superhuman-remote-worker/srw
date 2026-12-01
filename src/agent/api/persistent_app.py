@@ -6150,8 +6150,14 @@ async def _loop_on_tool_result(
         frame["result_state"] = result_state
     _broadcast("tool.completed", frame)
 
-    # Notify frontend of file checkpoint availability after writes
-    if tool_name in ("write_file", "edit_file") and _session is not None:
+    # Notify frontend of file checkpoint availability after writes; set_canvas
+    # writes only when it filled a chart page (its result names the page).
+    wrote_chart_page = (
+        tool_name == "set_canvas" and not is_error and "page_written" in result
+    )
+    if (
+        tool_name in ("write_file", "edit_file") or wrote_chart_page
+    ) and _session is not None:
         _broadcast(
             "file.checkpoint",
             {"turn_id": _session.turn_count},
@@ -8467,6 +8473,20 @@ async def _loop_on_turn_settled(turn_id: int) -> None:
     commit, push, and turn-ledger mapping; only then may the executor cancel or
     reuse the loop on another pod/claim.
     """
+
+    # The turn's object-store op tally, its children's included (they share
+    # the session's store). On a virtual workspace every op is a process
+    # spawn, so this line is the turn's real cost (fan-out issue note).
+    session = _session
+    if session is not None:
+        drain = getattr(session, "_drain_store_stats", None)
+        if callable(drain):
+            try:
+                ops = drain()
+                if ops not in ("none", "n/a"):
+                    logger.info("turn %s store ops: %s", turn_id, ops)
+            except Exception:
+                logger.debug("turn store-op tally failed (non-fatal)", exc_info=True)
 
     hook = _turn_complete_external_hook
     if hook is not None:

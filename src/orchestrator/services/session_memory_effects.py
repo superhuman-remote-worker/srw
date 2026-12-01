@@ -75,7 +75,15 @@ class SessionMemoryEffect:
     authority_permit: AuthorityPermit | None = None
 
     @classmethod
-    def from_row(cls, row: Mapping[str, Any]) -> "SessionMemoryEffect":
+    def from_row(
+        cls,
+        row: Mapping[str, Any],
+        *,
+        identity: tuple[str, str] = (
+            SESSION_MEMORY_EFFECT_NAME,
+            SESSION_MEMORY_EFFECT_GROUP,
+        ),
+    ) -> "SessionMemoryEffect":
         raw_detail = row.get("detail")
         if isinstance(raw_detail, str):
             try:
@@ -90,7 +98,7 @@ class SessionMemoryEffect:
             )
         name = str(row.get("effect_name") or "")
         group = str(row.get("effect_group") or "")
-        if name != SESSION_MEMORY_EFFECT_NAME or group != SESSION_MEMORY_EFFECT_GROUP:
+        if (name, group) != tuple(identity):
             raise SessionMemoryEffectPermanentError(
                 "session memory effect stable identity is unsupported"
             )
@@ -187,6 +195,10 @@ class SessionMemoryEffectDrain:
         idle_poll_seconds: float = IDLE_POLL_SECONDS,
         busy_poll_seconds: float = BUSY_POLL_SECONDS,
         random_source: Callable[[], float] = random.random,
+        identity: tuple[str, str] = (
+            SESSION_MEMORY_EFFECT_NAME,
+            SESSION_MEMORY_EFFECT_GROUP,
+        ),
     ) -> None:
         if not 1 <= int(claim_batch) <= 1000:
             raise ValueError("session memory claim batch must be 1..1000")
@@ -216,6 +228,10 @@ class SessionMemoryEffectDrain:
         self._idle_poll_seconds = float(idle_poll_seconds)
         self._busy_poll_seconds = float(busy_poll_seconds)
         self._random_source = random_source
+        # The (effect_name, effect_group) this drain's rows carry. The memory
+        # review reuses the drain for its own producer kind through a queue
+        # adapter (services/memory_review.py).
+        self._identity = (str(identity[0]), str(identity[1]))
 
     async def _heartbeat(
         self,
@@ -316,7 +332,7 @@ class SessionMemoryEffectDrain:
 
     async def _execute_claimed(self, row: Mapping[str, Any], *, owner: str) -> str:
         try:
-            effect = SessionMemoryEffect.from_row(row)
+            effect = SessionMemoryEffect.from_row(row, identity=self._identity)
         except SessionMemoryEffectPermanentError as exc:
             # Claim SQL only returns the stable effect name/group, so these ids
             # remain safe to use when retiring malformed producer detail.

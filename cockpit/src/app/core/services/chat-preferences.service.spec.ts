@@ -7,6 +7,7 @@ const TOOL_KEY = 'cockpit:chat:toolCallsExpanded';
 const WIDTH_KEY = 'cockpit:chat:readingWidth';
 const SIZE_KEY = 'cockpit:chat:textSize';
 const CLOUD_KEY = 'cockpit:chat:cloudFoldersFolded';
+const SPLIT_KEY = 'cockpit:chat:canvasChatPercent';
 
 describe('ChatPreferencesService', () => {
   beforeEach(() => {
@@ -138,5 +139,31 @@ describe('ChatPreferencesService', () => {
     expect(window.localStorage.getItem(CLOUD_KEY)).toBe('true');
     TestBed.resetTestingModule(); // new injector → new service, same localStorage
     expect(TestBed.inject(ChatPreferencesService).cloudFoldersFolded()).toBe(true);
+  });
+
+  // --- canvasChatPercent (the chat's share of the chat/Canvas split) ---
+
+  it('gives the Canvas the larger side by default', () => {
+    expect(TestBed.inject(ChatPreferencesService).canvasChatPercent()).toBe(40);
+  });
+
+  it('round-trips a dragged split into a fresh service instance', () => {
+    const svc = TestBed.inject(ChatPreferencesService);
+    svc.setCanvasChatPercent(52.4);
+    expect(svc.canvasChatPercent()).toBe(52);
+    expect(window.localStorage.getItem(SPLIT_KEY)).toBe('52');
+    TestBed.resetTestingModule();
+    expect(TestBed.inject(ChatPreferencesService).canvasChatPercent()).toBe(52);
+  });
+
+  it('keeps the split inside 25-75 and ignores a malformed stored value', () => {
+    window.localStorage.setItem(SPLIT_KEY, '90');
+    expect(TestBed.inject(ChatPreferencesService).canvasChatPercent()).toBe(75);
+    TestBed.resetTestingModule();
+    window.localStorage.setItem(SPLIT_KEY, 'wide');
+    const svc = TestBed.inject(ChatPreferencesService);
+    expect(svc.canvasChatPercent()).toBe(40);
+    svc.setCanvasChatPercent(3);
+    expect(svc.canvasChatPercent()).toBe(25);
   });
 });

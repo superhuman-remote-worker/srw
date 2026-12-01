@@ -1,3 +1,6 @@
+import {readFileSync} from 'node:fs';
+import {dirname, join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {describe, expect, it} from 'vitest';
 import {CanvasState} from '../../core/models/canvas.model';
 import {
@@ -11,8 +14,10 @@ import {
   INTERACTIVE_HTML_CSP,
   STATIC_HTML_CSP,
   buildCanvasFrameWrapper,
+  canvasImageFitScale,
   canvasSourceKey,
   declaredCanvasRenderer,
+  nextCanvasImageZoom,
   renderCanvasInteractiveHtml,
   renderCanvasMarkdown,
   renderCanvasStaticHtml,
@@ -21,6 +26,8 @@ import {
   selectCanvasChromeState,
   selectCanvasRenderer,
   shouldResetCanvasImageZoom,
+  canvasStageOf,
+  canvasStageScale,
 } from './canvas-rendering';
 
 function state(renderer: CanvasState['renderer'], sourceType = 'workspace_file'): CanvasState {
@@ -121,6 +128,49 @@ describe('Dynamic Canvas rendering trust boundary', () => {
       .toBe(false);
     expect(shouldResetCanvasImageZoom('workspace_file:chart.png', 'workspace_file:other.png'))
       .toBe(true);
+  });
+
+  it('fits an image by the tighter side of the stage and never scales it up', () => {
+    const chart = {width: 2000, height: 1100};
+    // A narrow pane: the width decides.
+    expect(canvasImageFitScale(chart, {width: 500, height: 800})).toBe(0.25);
+    // A wide, short window (the pop-out tab): the height decides.
+    expect(canvasImageFitScale(chart, {width: 2500, height: 550})).toBe(0.5);
+    // Room to spare, and a small image, stay at the natural size.
+    expect(canvasImageFitScale(chart, {width: 2500, height: 1400})).toBe(1);
+    expect(canvasImageFitScale({width: 300, height: 200}, {width: 545, height: 750})).toBe(1);
+  });
+
+  it('has no fitted scale while the image or the stage is unmeasured', () => {
+    expect(canvasImageFitScale({width: 0, height: 0}, {width: 500, height: 500})).toBeNull();
+    expect(canvasImageFitScale({width: 2000, height: 1100}, {width: 0, height: 0})).toBeNull();
+    expect(canvasImageFitScale({width: 2000, height: 1100}, {width: 500, height: Number.NaN}))
+      .toBeNull();
+  });
+
+  it('steps the zoom to the next 25 % stop of the natural size, from any scale', () => {
+    expect(nextCanvasImageZoom(1, 1)).toBe(1.25);
+    expect(nextCanvasImageZoom(1, -1)).toBe(0.75);
+    // From a fitted scale the first press lands on a stop, so 100 % is reachable.
+    expect(nextCanvasImageZoom(0.43, 1)).toBe(0.5);
+    expect(nextCanvasImageZoom(0.43, -1)).toBe(0.25);
+    expect(nextCanvasImageZoom(0.14, 1)).toBe(0.25);
+  });
+
+  it('skips a stop that would leave the zoom readout unchanged', () => {
+    // 49.6 % reads "50 %" already; pressing zoom in must not answer "50 %".
+    expect(nextCanvasImageZoom(0.496, 1)).toBe(0.75);
+    expect(nextCanvasImageZoom(0.494, 1)).toBe(0.5);
+    expect(nextCanvasImageZoom(0.504, -1)).toBe(0.25);
+    expect(nextCanvasImageZoom(0.506, -1)).toBe(0.5);
+  });
+
+  it('has no zoom stop beyond 25 % and 400 %', () => {
+    expect(nextCanvasImageZoom(0.25, -1)).toBeNull();
+    expect(nextCanvasImageZoom(0.14, -1)).toBeNull();
+    expect(nextCanvasImageZoom(4, 1)).toBeNull();
+    expect(nextCanvasImageZoom(3.75, 1)).toBe(4);
+    expect(nextCanvasImageZoom(0, 1)).toBeNull();
   });
 
   it('keeps preserved edit chrome attached to the original source after replacement', () => {
@@ -316,6 +366,40 @@ describe('Dynamic Canvas rendering trust boundary', () => {
     expect(parsed.querySelector('a')?.getAttribute('href')).toBe('#dashboard');
   });
 
+  it('keeps the charts skill page whole behind the injected no-network CSP', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const template = readFileSync(
+      join(here, '../../../../../config/skills/charts/templates/chart.html'),
+      'utf8',
+    );
+    const slot = '<script type="application/json" data-srw-data>null</script>';
+    expect(template).toContain(slot);
+    const data = JSON.stringify({
+      title: 'Lunch </script><!-- & more',
+      kind: 'bar',
+      x: ['Mon', 'Tue'],
+      series: [{name: 'Lunch', values: [37.6, 27.9]}],
+    })
+      .replace(/</g, '\\u003c')
+      .replace(/>/g, '\\u003e')
+      .replace(/&/g, '\\u0026');
+    const page = template.replace(slot, slot.replace('>null<', `>${data}<`));
+
+    const result = renderCanvasInteractiveHtml(page);
+
+    expect(result.errorCode).toBeNull();
+    const parsed = new DOMParser().parseFromString(result.html, 'text/html');
+    const firstHeadElement = parsed.head.firstElementChild;
+    expect(firstHeadElement?.getAttribute('http-equiv')).toBe('Content-Security-Policy');
+    expect(firstHeadElement?.getAttribute('content')).toBe(INTERACTIVE_HTML_CSP);
+    const slots = parsed.querySelectorAll('script[data-srw-data]');
+    expect(slots).toHaveLength(1);
+    expect(JSON.parse(slots[0].textContent ?? '')).toMatchObject({title: 'Lunch </script><!-- & more'});
+    expect(parsed.querySelectorAll('script')).toHaveLength(2);
+    expect(parsed.querySelector('style')?.textContent).toContain('prefers-color-scheme: dark');
+    expect(parsed.querySelector('link')).toBeNull();
+  });
+
   it('nests Canvas srcdoc documents inside renderer-specific navigation ceilings', () => {
     const staticContent = '<!doctype html><html><body>Static</body></html>';
     const staticResult = buildCanvasFrameWrapper(staticContent, 'Static preview', false);
@@ -464,5 +548,55 @@ describe('declared renderer labelling', () => {
     expect(declaredCanvasRenderer({...state('markdown'), source: null})).toBe('unsupported');
     expect(declaredCanvasRenderer(state('mystery' as CanvasState['renderer'])))
       .toBe('unsupported');
+  });
+});
+
+describe('Canvas fixed stage', () => {
+  const page = (head: string) =>
+    new DOMParser().parseFromString(`<html><head>${head}</head><body></body></html>`, 'text/html');
+
+  it('reads the stage a page declares', () => {
+    expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="1280x720">')))
+      .toEqual({width: 1280, height: 720, fluid: false});
+    expect(canvasStageOf(page('<meta name="SRW-Canvas-Stage" content=" 794 × 1123 ">')))
+      .toEqual({width: 794, height: 1123, fluid: false});
+    expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="960x540, fluid">')))
+      .toEqual({width: 960, height: 540, fluid: true});
+  });
+
+  it('ignores a page without a stage or with a bad one', () => {
+    expect(canvasStageOf(page(''))).toBeNull();
+    expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="wide">'))).toBeNull();
+    expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="100x100">'))).toBeNull();
+    expect(canvasStageOf(page('<meta name="srw-canvas-stage" content="9999x720">'))).toBeNull();
+  });
+
+  it('fits the stage by the tighter side, with a margin, up to twice its size', () => {
+    const slide = {width: 1280, height: 720, fluid: false};
+    // A 60 % Canvas on a 2000 px screen: the width decides.
+    expect(canvasStageScale(slide, {width: 1039, height: 940})).toBeCloseTo((1039 - 24) / 1280);
+    // A wide, short pane: the height decides.
+    expect(canvasStageScale(slide, {width: 1800, height: 500})).toBeCloseTo((500 - 24) / 720);
+    expect(canvasStageScale(slide, {width: 6000, height: 4000})).toBe(2);
+    expect(canvasStageScale(slide, {width: 0, height: 0})).toBe(1);
+  });
+
+  it('hands the declared stage to the interactive renderer', () => {
+    const result = renderCanvasInteractiveHtml(
+      '<html><head><meta name="srw-canvas-stage" content="1280x720"></head><body>Slide</body></html>',
+    );
+    expect(result.errorCode).toBeNull();
+    expect(result.stage).toEqual({width: 1280, height: 720, fluid: false});
+    expect(renderCanvasInteractiveHtml('<p>no stage</p>').stage).toBeNull();
+  });
+});
+
+describe('Canvas Markdown math and prices', () => {
+  it('keeps prices as text and still typesets a formula on the same line', () => {
+    const html = renderCanvasMarkdown(
+      'It ended 2013 at about $754, fell to $320, and $a^2 + b^2 = c^2$ holds.',
+    ).html;
+    expect(html).toContain('about $754, fell to $320, and ');
+    expect((html.match(/class="katex"/g) ?? []).length).toBe(1);
   });
 });

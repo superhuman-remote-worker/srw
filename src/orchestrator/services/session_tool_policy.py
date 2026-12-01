@@ -402,7 +402,21 @@ def with_validated_tool_overrides(
     caller wrote — normalised to the canonical ``list[str]`` the PDP and the
     loader both read.
     """
-    if not isinstance(config_override, dict) or "tools" not in config_override:
+    if not isinstance(config_override, dict):
+        return config_override
+    # The same boundary checks a declared ``skills:`` list (and each roster
+    # entry's): expert saves, manifest admission and job/session overrides all
+    # pass through here (knowledge-base/knowledge/features/expert_skills.md D6).
+    from shared.runtime.core.expert_skills import (
+        SkillsDeclarationError,
+        validate_skills_in_fragment,
+    )
+
+    try:
+        config_override = validate_skills_in_fragment(config_override)
+    except SkillsDeclarationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if "tools" not in config_override:
         return config_override
     return {**config_override, "tools": validated_tool_overrides(config_override)}
 

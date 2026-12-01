@@ -1734,6 +1734,17 @@ describe('DatasourceListComponent access levels from the capability matrix', () 
     expect(component.formReadOnly()).toBe(false);
   });
 
+  it('warns under a SQL connector that its login decides what is really allowed', () => {
+    const {component} = create('postgresql');
+    expect(component.showsSqlLoginNotice()).toBe(true);
+    // At either level: the login is chosen in this form.
+    component.formData.read_only = false;
+    expect(component.showsSqlLoginNotice()).toBe(true);
+    for (const type of ['neo4j', 'mongodb', 'repository', 'generic'] as const) {
+      expect(create(type).component.showsSqlLoginNotice(), type).toBe(false);
+    }
+  });
+
   it('names what the tag does for each kind of driver', () => {
     for (const type of ['repository', 'postgresql', 'neo4j', 'mongodb', 'webdav'] as const) {
       expect(create(type).component.accessHintKey(), type).toBe('datasources.form.accessReadOnlyHint');

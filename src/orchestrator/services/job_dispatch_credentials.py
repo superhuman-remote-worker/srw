@@ -4,8 +4,9 @@ Extracted verbatim from ``orchestrator.main`` (R1.B05 lane J, census group
 ``R_DISPATCH``). This module owns the *composition* only: the individual
 injectors — model slots, env-key slots, search credentials, the system KB
 embedding profile, the provider fallback and the nested roster slot walk — are
-lane C's and arrive as injected callables. Credential storage stays with
-``services.provider_credentials`` / ``services.capability_credentials``.
+lane C's and arrive as injected callables. Provider keys are the deployment's
+(``system_api_keys``); capability rows resolve through
+``services.capability_credentials``.
 
 Two properties this composition must keep:
 
@@ -29,20 +30,26 @@ from typing import Any, Awaitable, Callable, Protocol
 
 from orchestrator.security.config_redaction import strip_in_flight_only_keys
 from orchestrator.services.dispatch_credentials import (
+    clear_env_route,
+    clear_section_route,
     endpoint_tls_pin_wire,
     refused_endpoint_pin,
 )
 from orchestrator.services.live.dispatch import live_session_config
 from orchestrator.services.model_availability import (
+    REASON_NOT_ALLOWED,
     EndpointPinUnreadable,
     ModelUnavailable,
     UnavailableModel,
     endpoint_key_unreadable,
+    is_helper_slot,
     keeps_explicit_transport,
     stale_account_model_reason,
     unresolved_model_reason,
 )
+from orchestrator.services.model_grants import allowed_default, fallback_notice
 from shared.runtime.core.loader import INHERIT_MODEL, ROSTER_INHERIT_MARKER
+from shared.runtime.core.model_access import EXEMPT_CAPABILITIES, model_allowed
 from shared.runtime.core.model_registry import (
     UnknownModelError,
     effective_client_protocol,
@@ -53,9 +60,7 @@ from shared.tls_pinning import TLS_PINNED_CERT_SUFFIX, UNREADABLE_PIN
 
 
 class DispatchCredentialStore(Protocol):
-    async def resolve_api_keys_for_job(
-        self, *, user_id: str | None, project_id: str | None
-    ) -> dict[str, Any]: ...
+    async def resolve_system_api_keys(self) -> dict[str, Any]: ...
 
     async def get_user_settings(self, user_id: str) -> dict[str, Any] | None: ...
 
@@ -86,6 +91,11 @@ class DispatchCredentialDependencies:
     # Optional so older call sites and test doubles keep constructing the
     # bundle; the application binds it (application/preparation.py).
     inject_image_credentials: Callable[..., Awaitable[Any]] | None = None
+    # ``(user_id, project_ids) -> grants | None`` for restricted models
+    # (``services.model_grants.resolve_model_grants``; ``None`` = admin). The
+    # application always binds it; a bundle without it checks nothing, as an
+    # admin's run does.
+    resolve_model_grants: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
 
 
 async def _usable_account_default(
@@ -96,12 +106,24 @@ async def _usable_account_default(
     user_id: str | None,
     store: Any,
     logger: logging.Logger,
+    grants: dict[str, Any] | None = None,
 ) -> str | None:
     """A stored account model preference, or ``None`` when it can no longer
     run and an enabled system default exists to take its place
     (unavailable_model_handling.md D2). With no system default it is kept, so
-    the refusal names the model the user chose."""
+    the refusal names the model the user chose. A preference the user may no
+    longer use (restricted, or off their model_selection list) is never kept:
+    the caller's grant-aware default order takes over."""
     if not stored:
+        return None
+    if grants is not None and not model_allowed(str(stored), grants):
+        logger.info(
+            "Dispatch: job %s account default %s model %r is not available to "
+            "its user; using the next allowed default",
+            job_id,
+            capability,
+            stored,
+        )
         return None
     reason = await stale_account_model_reason(
         str(stored), user_id=user_id, capability=capability, store=store
@@ -132,8 +154,8 @@ async def inject_dispatch_credentials(
     """Resolve and inject API keys, model routing, and capability defaults.
 
     Mutates ``config_override`` in place (creating it if None) with everything
-    the agent needs to reach its configured LLM endpoints: per-user/project
-    API keys, endpoint base_url + api_key for catalog-routed models, user-
+    the agent needs to reach its configured LLM endpoints: the deployment's
+    provider keys, endpoint base_url + api_key for catalog-routed models, user-
     preference fallbacks (default chat/auxiliary/strategic/tactical models,
     autonomy, reasoning level, vision/whisper/tts), and the system-level
     default chat model when no override pinned one.
@@ -163,15 +185,22 @@ async def inject_dispatch_credentials(
 
     job_id = str(job["id"])
     user_id_str = str(job["user_id"]) if job.get("user_id") else None
-    project_id_str = str(job["project_id"]) if job.get("project_id") else None
 
-    resolved_keys = await postgres_db.resolve_api_keys_for_job(
-        user_id=user_id_str,
-        project_id=project_id_str,
-    )
+    resolved_keys = await postgres_db.resolve_system_api_keys()
     user_settings: dict[str, Any] = {}
     if user_id_str:
         user_settings = await postgres_db.get_user_settings(user_id_str) or {}
+
+    # Restricted models (restricted_models.md): the run's grants, resolved
+    # whatever the user_experts switch says (D9). ``None`` is an admin's run,
+    # which may use every model and keeps the explicit-route exception (D8).
+    grants: dict[str, Any] | None = None
+    if dependencies.resolve_model_grants is not None:
+        grants = await dependencies.resolve_model_grants(
+            user_id_str, [str(job["project_id"])] if job.get("project_id") else []
+        )
+    explicit_routes_ok = grants is None
+    notices: list[dict[str, Any]] = []
 
     config_override = config_override or {}
     # Every pin in the dispatched config comes from an endpoint row: drop any
@@ -185,16 +214,25 @@ async def inject_dispatch_credentials(
     main_unavailable = False
     if model_id:
         try:
-            meta = await dependencies.resolve_model(model_id, user_id=user_id_str)
+            meta = await dependencies.resolve_model(model_id)
         except UnknownModelError:
             meta = None
         if meta is None:
             reason = await unresolved_model_reason(postgres_db, model_id)
-            if not keeps_explicit_transport(llm_over, reason):
+            if not (explicit_routes_ok and keeps_explicit_transport(llm_over, reason)):
                 main_unavailable = True
                 unavailable.append(
                     UnavailableModel(slot="llm", model=str(model_id), reason=reason)
                 )
+        elif not model_allowed(str(model_id), grants):
+            # Layer 3: a chat slot the run's user may not use is refused,
+            # never routed (restricted_models.md § Build decisions, B9).
+            main_unavailable = True
+            unavailable.append(
+                UnavailableModel(
+                    slot="llm", model=str(model_id), reason=REASON_NOT_ALLOWED
+                )
+            )
     # What the no-model branch below pre-set on the main section, so a model
     # chosen later (account or system default) does not inherit it as if the
     # caller had named that route.
@@ -205,11 +243,7 @@ async def inject_dispatch_credentials(
     # the `served_model` sentinel).
     main_pin: str | None = None
 
-    if (
-        meta is not None
-        and meta.origin in ("custom", "system", "catalog")
-        and meta.endpoint_id
-    ):
+    if meta is not None and meta.endpoint_id and not main_unavailable:
         # Endpoint-backed models carry their agent-side factory in meta.provider
         # (``openai`` for the OpenAI-compatible wire, ``codex`` for the Responses-
         # API Codex proxy). Inject it so the agent builds the right factory — the
@@ -408,12 +442,68 @@ async def inject_dispatch_credentials(
         _section_model = _section.get("model")
         if not _section_model or _section_model == INHERIT_MODEL:
             continue
+        if not _section.get(ROSTER_INHERIT_MARKER) and not model_allowed(
+            str(_section_model), grants
+        ):
+            if not is_helper_slot(_section_name):
+                # A chat slot (a helper agent's model): refused (Layer 3).
+                unavailable.append(
+                    UnavailableModel(
+                        slot=_section_name,
+                        model=str(_section_model),
+                        reason=REASON_NOT_ALLOWED,
+                    )
+                )
+                continue
+            # A helper slot falls back (Layer 2): the auxiliary model to the
+            # next allowed default, a summarization model to the main model.
+            replacement = None
+            if _section_name == "auxiliary":
+                replacement = await _usable_account_default(
+                    user_settings.get("default_auxiliary_model"),
+                    "auxiliary",
+                    job_id=job_id,
+                    user_id=user_id_str,
+                    store=postgres_db,
+                    logger=logger,
+                    grants=grants,
+                ) or await allowed_default(
+                    postgres_db, "auxiliary", grants, notices=notices
+                )
+            clear_section_route(_section)
+            # An empty auxiliary model makes the agent reuse the summarization
+            # model; a summarization section without a model uses the main one.
+            _section["model"] = replacement or (
+                "" if _section_name == "auxiliary" else None
+            )
+            if _section["model"] is None:
+                del _section["model"]
+            notices.append(
+                fallback_notice(
+                    slot=_section_name,
+                    skipped=str(_section_model),
+                    used=replacement,
+                    source="dispatch",
+                    reason=REASON_NOT_ALLOWED,
+                )
+            )
+            logger.info(
+                "Dispatch: job %s %s model %r is not available to its user; using %s",
+                job_id,
+                _section_name,
+                _section_model,
+                replacement or "the main model",
+            )
+            _section_model = replacement
+            if not _section_model:
+                continue
         _reason = await dependencies.inject_model_credentials(
             section=_section,
             model_id=_section_model,
             user_id=user_id_str,
             resolved_keys=resolved_keys,
             capability=_capability,
+            **({} if explicit_routes_ok else {"allow_explicit_transport": False}),
         )
         if _reason and not _section.get(ROSTER_INHERIT_MARKER):
             unavailable.append(
@@ -442,9 +532,16 @@ async def inject_dispatch_credentials(
             user_id=user_id_str,
             store=postgres_db,
             logger=logger,
+            grants=grants,
         )
         if not aux_model:
-            aux_model = await postgres_db.resolve_default_for_capability("auxiliary")
+            aux_model = await allowed_default(
+                postgres_db, "auxiliary", grants, notices=notices
+            )
+        if not aux_model and grants is not None:
+            # Nothing allowed: the agent reuses its summarization model, never
+            # the base config's placeholder.
+            config_override.setdefault("auxiliary", {}).setdefault("model", "")
         if aux_model:
             aux_override = config_override.setdefault("auxiliary", {})
             if "model" not in aux_override:
@@ -471,6 +568,7 @@ async def inject_dispatch_credentials(
             user_id=user_id_str,
             store=postgres_db,
             logger=logger,
+            grants=grants,
         )
         if default_model:
             llm_override = config_override.setdefault("llm", {})
@@ -529,9 +627,43 @@ async def inject_dispatch_credentials(
             ("rerank", "RERANK", "default_rerank_model", "rerank"),
             ("citation", "CITATION_LLM", "default_citation_model", "chat"),
         ):
+            # Layer 2 for the flat-env helpers (rerank is exempt, decision
+            # 4): a pin the override brought, or the user's pick, that the
+            # user may not use is dropped for the next allowed default.
+            _checked = grants is not None and _kind not in EXEMPT_CAPABILITIES
+            _block = config_override.get("env_keys") or {}
+            _pinned = _block.get(f"{_prefix}_MODEL")
+            if _checked and _pinned and not model_allowed(str(_pinned), grants):
+                clear_env_route(_block, _prefix)
+                notices.append(
+                    fallback_notice(
+                        slot=_kind,
+                        skipped=str(_pinned),
+                        used=None,
+                        source="dispatch",
+                        reason=REASON_NOT_ALLOWED,
+                    )
+                )
             _model = user_settings.get(_user_key)
+            if _checked and _model and not model_allowed(str(_model), grants):
+                notices.append(
+                    fallback_notice(
+                        slot=_kind,
+                        skipped=str(_model),
+                        used=None,
+                        source=f"account.{_user_key}",
+                        reason=REASON_NOT_ALLOWED,
+                    )
+                )
+                _model = None
             if not _model:
-                _model = await postgres_db.resolve_default_for_capability(_kind)
+                _model = await allowed_default(
+                    postgres_db,
+                    _kind,
+                    grants if _checked else None,
+                    capability=_capability,
+                    notices=notices,
+                )
             if not _model:
                 continue
             env_keys_block = config_override.setdefault("env_keys", {})
@@ -612,7 +744,9 @@ async def inject_dispatch_credentials(
     # silently routes to api.openai.com with "not-needed".
     llm_override_check = config_override.get("llm") or {}
     if "model" not in llm_override_check:
-        system_chat_model = await postgres_db.resolve_default_for_capability("chat")
+        system_chat_model = await allowed_default(
+            postgres_db, "chat", grants, notices=notices, slot="llm"
+        )
         if system_chat_model:
             llm_override = config_override.setdefault("llm", {})
             llm_override["model"] = system_chat_model
@@ -690,11 +824,17 @@ async def inject_dispatch_credentials(
         for key in [key for key in _emb_env if key.startswith("KB_EMBEDDING_")]:
             del _emb_env[key]
 
+    # The grants travel only when they were resolved, so a test double bound
+    # without them keeps its call shape.
+    _grant_kwargs = (
+        {"grants": grants} if dependencies.resolve_model_grants is not None else {}
+    )
     await dependencies.inject_search_credentials(
         config_override,
         user_settings=user_settings,
         user_id=user_id_str,
         resolved_keys=resolved_keys,
+        **_grant_kwargs,
     )
     if dependencies.inject_image_credentials is not None:
         await dependencies.inject_image_credentials(
@@ -702,7 +842,20 @@ async def inject_dispatch_credentials(
             user_settings=user_settings,
             user_id=user_id_str,
             resolved_keys=resolved_keys,
+            **_grant_kwargs,
         )
+
+    if notices and strict:
+        # What the default order skipped, for the Job detail panel
+        # (restricted_models.md § Build decisions: job notices).
+        merge = getattr(postgres_db, "merge_job_context", None)
+        if merge is not None:
+            try:
+                await merge(job_id, {"model_notices": notices})
+            except Exception:  # noqa: BLE001 — a notice never fails a dispatch
+                logger.warning(
+                    "Dispatch: job %s model notices not recorded", job_id, exc_info=True
+                )
 
     if unavailable:
         if strict:

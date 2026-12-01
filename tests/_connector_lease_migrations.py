@@ -15,7 +15,12 @@ LEASE_TABLE_MIGRATIONS = ("0346_", "0347_", "0430_")
 # that creates a thread resolves the default chat model through them. 0552
 # adds one nullable column to ``models`` (present since cutover) and renames
 # duplicated model ids, which an old-head fixture database does not have.
-CATALOG_COLUMN_MIGRATIONS = ("0552_",)
+#
+# They also filter on ``models.access`` and read the restricted-models deny
+# set from ``model_access`` (0581, validated by 0582): one column with a
+# constant default on ``models`` and one new table whose foreign keys point at
+# ``models``, ``users`` and ``projects`` (all present since cutover).
+CATALOG_COLUMN_MIGRATIONS = ("0552_", "0581_", "0582_")
 
 # Today's ``get_job`` selects ``jobs.harness_image`` (0559): every fixture
 # that reads a job back goes through it. 0559 adds one nullable column each to

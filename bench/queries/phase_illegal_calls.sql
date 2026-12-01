@@ -57,6 +57,7 @@ single_phase(tool_name, allowed_phase) AS (
         ('research_topic', 'tactical'),
         ('search_papers', 'tactical'),
         ('sql_execute', 'tactical'),
+        ('sql_export', 'tactical'),
         ('sql_query', 'tactical'),
         ('sql_schema', 'tactical'),
         ('web_search', 'tactical'),

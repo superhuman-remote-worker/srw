@@ -729,6 +729,7 @@ class TestRemovedMemberLeavesTheCloudGroup:
         member = {"id": STRANGER_ID}
         store = SimpleNamespace(
             get_user_role_in_project=AsyncMock(return_value="viewer"),
+            is_personal_project_owner=AsyncMock(return_value=False),
             remove_project_member=AsyncMock(return_value=True),
             get_user=AsyncMock(return_value=member),
             get_project=AsyncMock(return_value=dict(self.PROJECT)),

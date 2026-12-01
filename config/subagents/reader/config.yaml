@@ -83,8 +83,8 @@ spec:
         isolation: shared
         write_policy: none
         limits:
-          max_turns: 30
-          max_tokens: 150000
+          max_turns: 150
+          max_tokens: 0  # no token cap
           return_budget_tokens: 1500
           stale_idle_s: 300
           stale_in_tool_s: 600

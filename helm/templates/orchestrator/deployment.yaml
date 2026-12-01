@@ -169,8 +169,8 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: LICENSE_TERMS_ACCEPTED
-            # Encryption key for API keys stored at rest (user_api_keys,
-            # system_api_keys, llm_endpoints.api_key). Must be present
+            # Encryption key for API keys stored at rest (system_api_keys,
+            # llm_endpoints.api_key). Must be present
             # before the orchestrator starts — see NOTES.txt for the
             # operator backup procedure.
             - name: APP_ENCRYPTION_KEY
@@ -254,6 +254,18 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: PROTECTED_CLOUD_MODE_ENABLED
+            # Personal memory (personalMemory.enabled): read on every request.
+            - name: PERSONAL_MEMORY_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: PERSONAL_MEMORY_ENABLED
+            # personalMemory.autoReview: the leader's scan of quiet sessions.
+            - name: PERSONAL_MEMORY_AUTO_REVIEW
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: PERSONAL_MEMORY_AUTO_REVIEW
             - name: REQUIRE_PINNED_STATUS_IDENTITY
               valueFrom:
                 configMapKeyRef:

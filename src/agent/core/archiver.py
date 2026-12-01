@@ -41,7 +41,7 @@ import logging
 import os
 import uuid
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
 from langchain_core.messages import (
     AIMessage,
@@ -51,6 +51,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
+from agent.core.bound_tools import binds_phase_tool
 from shared.runtime.llm.reasoning_chat import WIRE_ATTEMPTS_KEY, take_wire_attempts
 from shared.runtime_actor import audit_metadata_payload, redact_audit_payload_metadata
 
@@ -308,6 +309,36 @@ class LLMArchiver:
         # only on the turn it changes. Best-effort: lost on process restart
         # (the next turn simply re-stores full content once).
         self._context_hashes: Dict[str, Dict[str, str]] = {}
+        # Jobs declared to run without phases (``set_job_phased``), newest
+        # last. Their rows carry no phase label.
+        self._unphased_jobs: Dict[str, None] = {}
+
+    def set_job_phased(self, job_id: str, phased: bool) -> None:
+        """Say whether a job plans in phases.
+
+        The graph alternates strategic and tactical phases, and every node
+        passes the current one along with the rows it writes. A job without
+        the phase tool never leaves the first phase, so each of its rows would
+        say "strategic", phase 0: a label that tells a reader nothing and
+        contradicts the job's own setting. Rows of a job declared to have no
+        phases are written with neither ``phase`` nor ``phase_number``. A job
+        nobody declared keeps what its callers pass.
+        """
+        job_id = str(job_id)
+        self._unphased_jobs.pop(job_id, None)
+        if phased:
+            return
+        while len(self._unphased_jobs) >= _UNPHASED_JOBS_KEPT:
+            self._unphased_jobs.pop(next(iter(self._unphased_jobs)))
+        self._unphased_jobs[job_id] = None
+
+    def _phase_columns(
+        self, job_id: Any, phase: Optional[str], phase_number: Optional[int]
+    ) -> Tuple[Optional[str], Optional[int]]:
+        """The phase label a row of ``job_id`` is written with."""
+        if str(job_id) in self._unphased_jobs:
+            return None, None
+        return phase, phase_number
 
     @classmethod
     def from_env(cls) -> Optional["LLMArchiver"]:
@@ -744,6 +775,7 @@ class LLMArchiver:
                         ),
                     }
 
+            phase, phase_number = self._phase_columns(job_id, phase, phase_number)
             self._writer.insert_chat_entry(
                 {
                     "job_id": job_id,
@@ -914,6 +946,7 @@ class LLMArchiver:
             return None
 
         try:
+            phase, phase_number = self._phase_columns(job_id, phase, phase_number)
             row = {
                 "job_id": job_id,
                 "agent_type": agent_type,
@@ -1238,6 +1271,10 @@ class LLMArchiver:
 # Singleton instance for convenience
 _default_archiver: Optional[LLMArchiver] = None
 
+# How many jobs without phases one process remembers. A stateless executor
+# runs many jobs in its life; one job at a time needs one entry.
+_UNPHASED_JOBS_KEPT = 256
+
 
 def get_archiver() -> Optional[LLMArchiver]:
     """Get or create the default LLM archiver instance.
@@ -1249,6 +1286,22 @@ def get_archiver() -> Optional[LLMArchiver]:
     if _default_archiver is None:
         _default_archiver = LLMArchiver.from_env()
     return _default_archiver
+
+
+def declare_job_phases(job_id: Optional[str], tool_names: Any) -> None:
+    """Record whether a job plans in phases, read off its loaded tools.
+
+    The worker never reads how the job was configured; a job has phases when
+    it was given ``next_phase_todos`` (``agent.core.bound_tools``). Called once
+    the job's tools are loaded, before the graph writes a row; see
+    :meth:`LLMArchiver.set_job_phased` for what it changes. Does nothing
+    without an audit store or a job.
+    """
+    if not job_id:
+        return
+    archiver = get_archiver()
+    if archiver is not None:
+        archiver.set_job_phased(str(job_id), binds_phase_tool(tool_names))
 
 
 def audit_unavailable(

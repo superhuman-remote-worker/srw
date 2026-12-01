@@ -1,8 +1,15 @@
 import {describe, expect, it, vi} from 'vitest';
 import {Injector, runInInjectionContext} from '@angular/core';
-import {HttpClient} from '@angular/common/http';
-import {of, throwError} from 'rxjs';
+import {HttpClient, HttpParams} from '@angular/common/http';
+import {of, Subject, throwError} from 'rxjs';
 import {ModelService} from './model.service';
+
+function response(models: string[]) {
+  return {
+    groups: [{group: 'G', provider: 'openai', configured: true, models}],
+    configured_providers: ['openai'],
+  };
+}
 
 function createService(mockHttp?: any) {
   const http = mockHttp ?? {
@@ -83,7 +90,105 @@ describe('ModelService', () => {
     it('should include project_id query param when provided', () => {
       const {service, http} = createService();
       service.load('proj-123');
-      expect(http.get).toHaveBeenCalledWith(expect.stringContaining('project_id=proj-123'));
+      const params: HttpParams = http.get.mock.calls[0][1].params;
+      expect(params.toString()).toBe('project_id=proj-123');
+    });
+
+    it('sends one repeated project_id per project, sorted', () => {
+      const {service, http} = createService();
+      service.load(['p-b', 'p-a', 'p-b']);
+      const params: HttpParams = http.get.mock.calls[0][1].params;
+      expect(params.getAll('project_id')).toEqual(['p-a', 'p-b']);
+    });
+
+    it('exposes the server filtered flag', () => {
+      const http = {get: vi.fn().mockReturnValue(of({...response([]), filtered: true}))};
+      const {service} = createService(http);
+      expect(service.filtered()).toBe(false);
+      service.load();
+      expect(service.filtered()).toBe(true);
+    });
+  });
+
+  describe('scope', () => {
+    it('refetches when asked for another scope and skips the same scope', () => {
+      const {service, http} = createService();
+      service.load();
+      service.load('p1');
+      service.load(['p1']);
+      service.load([]);
+      expect(http.get).toHaveBeenCalledTimes(3);
+    });
+
+    it('treats the same project set in another order as the same scope', () => {
+      const {service, http} = createService();
+      service.load(['p2', 'p1']);
+      service.load(['p1', 'p2']);
+      expect(http.get).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops an answer for an older request', () => {
+      const first = new Subject<unknown>();
+      const second = new Subject<unknown>();
+      const http = {get: vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second)};
+      const {service} = createService(http);
+      service.load();
+      service.load('p1');
+      second.next(response(['scoped-model']));
+      second.complete();
+      first.next(response(['save-scope-model']));
+      first.complete();
+      expect(service.models()[0].models).toEqual(['scoped-model']);
+      expect(service.loading()).toBe(false);
+    });
+
+    it('a request in flight for the asked scope is not sent again', () => {
+      const pending = new Subject<unknown>();
+      const http = {get: vi.fn().mockReturnValue(pending)};
+      const {service} = createService(http);
+      service.load('p1');
+      service.load('p1');
+      expect(http.get).toHaveBeenCalledTimes(1);
+      expect(service.loading()).toBe(true);
+    });
+
+    it('keeps the lists shown when a project-scoped load fails', () => {
+      const http = {
+        get: vi.fn()
+          .mockReturnValueOnce(of({...response(['m1']), filtered: true}))
+          .mockReturnValueOnce(throwError(() => new Error('403'))),
+      };
+      const {service} = createService(http);
+      service.load();
+      service.load('p1');
+      expect(service.models()[0].models).toEqual(['m1']);
+      expect(service.filtered()).toBe(true);
+      expect(service.loading()).toBe(false);
+      expect(service.loaded()).toBe(true);
+    });
+
+    it('asks again for a project whose load failed', () => {
+      const http = {
+        get: vi.fn()
+          .mockReturnValueOnce(of(response(['m1'])))
+          .mockReturnValueOnce(throwError(() => new Error('403')))
+          .mockReturnValueOnce(of(response(['m2']))),
+      };
+      const {service} = createService(http);
+      service.load();
+      service.load('p1');
+      service.load('p1');
+      expect(http.get).toHaveBeenCalledTimes(3);
+      expect(service.models()[0].models).toEqual(['m2']);
+    });
+
+    it('reload refetches the current scope', () => {
+      const {service, http} = createService();
+      service.load(['p1', 'p2']);
+      service.reload();
+      expect(http.get).toHaveBeenCalledTimes(2);
+      const params: HttpParams = http.get.mock.calls[1][1].params;
+      expect(params.getAll('project_id')).toEqual(['p1', 'p2']);
     });
   });
 

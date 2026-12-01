@@ -672,10 +672,17 @@ async def test_resolution_has_no_write_provision_or_datasource_side_effects():
     class ReadOnlySentinel:
         def __init__(self):
             self.grant_reads: list[dict[str, Any]] = []
+            self.denied_reads: list[dict[str, Any]] = []
 
         async def list_grants_for_scopes(self, **kwargs: Any):
             self.grant_reads.append(kwargs)
             return {"user": [], "project": [], "global": []}
+
+        # The restricted-models deny set, read with the grants
+        # (restricted_models.md): a read, never a write.
+        async def list_denied_model_ids(self, **kwargs: Any):
+            self.denied_reads.append(kwargs)
+            return []
 
         def __getattr__(self, name: str):
             raise AssertionError(f"unexpected database access: {name}")
@@ -704,6 +711,9 @@ async def test_resolution_has_no_write_provision_or_datasource_side_effects():
             "user_id": _USER_ID,
             "project_ids": [_PROJECT_ID],
         }
+    ]
+    assert database.denied_reads == [
+        {"user_id": _USER_ID, "project_ids": [_PROJECT_ID]}
     ]
 
 

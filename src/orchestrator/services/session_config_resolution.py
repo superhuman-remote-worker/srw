@@ -76,10 +76,12 @@ from orchestrator.services.grant_enforcement import (
     strip_acknowledged_grants,
 )
 from orchestrator.services.model_availability import (
+    REASON_NOT_ALLOWED,
     WHERE_SESSION,
     ModelUnavailable,
     stale_account_model_reason,
 )
+from orchestrator.services.model_grants import allowed_default
 from orchestrator.services.session_class_policy import protected_cloud_officer_active
 from orchestrator.services.session_runtime_admission import (
     protected_cloud_marker_state,
@@ -94,6 +96,7 @@ from orchestrator.services.manifest_execution_snapshot import (
 )
 from orchestrator.services.workspace_tier_policy import thread_workspace_backend
 from shared.runtime.core.loader import canonical_config_name
+from shared.runtime.core.model_access import model_allowed
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +134,14 @@ class SessionConfigDependencies:
     inject_thread_dispatch_credentials: Callable[..., Awaitable[dict[str, Any]]]
     thread_project_ids: Callable[[str], Awaitable[list[str]]]
     thread_has_knowledge_scope: Callable[..., Awaitable[bool]]
+    # ``(user_id, project_ids) -> grants | None`` (restricted models; ``None``
+    # = admin): the default order skips a pick the user may not use. The
+    # application binds it; a bundle without it checks nothing.
+    resolve_model_grants: Callable[..., Awaitable[dict[str, Any] | None]] | None = None
+    # ``(fragments, *, user_id) -> {skill_id: bundle}``: the DB skills a
+    # ``skills:`` list names by id, as the runner sees them
+    # (expert_skills.md D3). A bundle without it resolves names only.
+    prefetch_skill_refs: Callable[..., Awaitable[dict[str, Any]]] | None = None
 
 
 async def _account_model_or_fallback(
@@ -142,24 +153,32 @@ async def _account_model_or_fallback(
     source: str,
     store: Any,
     notices: list[dict[str, Any]] | None,
+    grants: dict[str, Any] | None = None,
 ) -> str | None:
-    """A stored account preference if it can run, else the system default for
-    the capability, with a notice (unavailable_model_handling.md D2).
+    """A stored account preference if it can run and the user may use it,
+    else the system default for the capability, else the first enabled row
+    the user may use, with a notice (unavailable_model_handling.md D2;
+    restricted_models.md § The default order).
 
-    The preference is kept when there is no enabled system default to fall
-    back to: the delivery refusal then names the model the user chose, not
-    the base config's placeholder.
+    A chat preference is kept when there is nothing to fall back to: the
+    delivery refusal then names the model the user chose, not the base
+    config's placeholder. A helper preference the user may not use is never
+    kept: the dispatch-time default order clears the slot instead.
     """
     system = None
     if stored:
         reason = await stale_account_model_reason(
             str(stored), user_id=user_id, capability=capability, store=store
         )
+        if reason is None and not model_allowed(str(stored), grants):
+            reason = REASON_NOT_ALLOWED
         if reason is None:
             return stored
-        system = await store.resolve_default_for_capability(capability)
+        system = await allowed_default(
+            store, capability, grants, notices=notices, slot=slot
+        )
         if not system:
-            return stored
+            return stored if capability == "chat" else None
         logger.info(
             "Account preference %s=%r cannot run (%s); using system default %r",
             source,
@@ -178,7 +197,20 @@ async def _account_model_or_fallback(
                 }
             )
         return system
-    return await store.resolve_default_for_capability(capability)
+    return await allowed_default(store, capability, grants, notices=notices, slot=slot)
+
+
+async def _default_order_grants(
+    user_id: str | None,
+    project_ids: list[str] | None,
+    dependencies: "SessionConfigDependencies",
+) -> dict[str, Any] | None:
+    resolver = getattr(dependencies, "resolve_model_grants", None)
+    if resolver is None:
+        return None
+    return await resolver(
+        str(user_id) if user_id else None, [str(p) for p in project_ids or [] if p]
+    )
 
 
 async def resolve_default_models(
@@ -186,6 +218,7 @@ async def resolve_default_models(
     *,
     dependencies: "SessionConfigDependencies",
     notices: list[dict[str, Any]] | None = None,
+    project_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Effective default chat + auxiliary MODEL NAMES for a user (no transport).
 
@@ -206,6 +239,7 @@ async def resolve_default_models(
     user_settings: dict[str, Any] = {}
     if user_id:
         user_settings = await dependencies.store.get_user_settings(str(user_id)) or {}
+    grants = await _default_order_grants(user_id, project_ids, dependencies)
     chat = await _account_model_or_fallback(
         user_settings.get("default_model"),
         user_id=str(user_id) if user_id else None,
@@ -214,6 +248,7 @@ async def resolve_default_models(
         source="account.default_model",
         store=dependencies.store,
         notices=notices,
+        grants=grants,
     )
     aux = await _account_model_or_fallback(
         user_settings.get("default_auxiliary_model"),
@@ -223,6 +258,7 @@ async def resolve_default_models(
         source="account.default_auxiliary_model",
         store=dependencies.store,
         notices=notices,
+        grants=grants,
     )
     if chat:
         out.setdefault("llm", {})["model"] = chat
@@ -342,6 +378,7 @@ async def resolve_session_account_defaults(
     *,
     dependencies: "SessionConfigDependencies",
     notices: list[dict[str, Any]] | None = None,
+    project_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Account-level session fallbacks, always below the selected expert.
 
@@ -349,7 +386,7 @@ async def resolve_session_account_defaults(
     the default chat model, with a notice (see :func:`resolve_default_models`).
     """
     out = await resolve_default_models(
-        user_id, dependencies=dependencies, notices=notices
+        user_id, dependencies=dependencies, notices=notices, project_ids=project_ids
     )
     if not user_id:
         return out
@@ -368,6 +405,11 @@ async def resolve_session_account_defaults(
             capability="chat",
             store=dependencies.store,
         )
+        if reason is None and not model_allowed(
+            str(session_model),
+            await _default_order_grants(user_id, project_ids, dependencies),
+        ):
+            reason = REASON_NOT_ALLOWED
         fallback = (out.get("llm") or {}).get("model")
         if reason is not None and fallback:
             logger.info(
@@ -540,6 +582,7 @@ async def resolve_session_config(
                     co,
                     user_id=user_id,
                     project_id=project_id,
+                    project_ids=knowledge_project_ids,
                     include_kb_profile=include_kb_profile,
                 ),
             )
@@ -660,18 +703,38 @@ async def resolve_session_config(
             project_ids=[project_id] if project_id else [],
             dependencies=dependencies,
         )
-        resolved = resolve_config(
-            base_config_name=base,
-            base_defaults=base_defaults,
-            expert_row=expert_row,
-            project_overrides=project_overrides,
-            request_override=request_override,
-            expert_type="session",
-            capture=_cap,
-            skills=_skills_payload,
-            grant_strip=_grant_strip,
-            db_refs=roster_refs,
+        skill_refs = (
+            await dependencies.prefetch_skill_refs(
+                [
+                    (expert_row or {}).get("config"),
+                    *((expert_row or {}).get("harness_config_layers") or []),
+                    project_overrides,
+                    request_override,
+                ],
+                user_id=user_id,
+            )
+            if dependencies.prefetch_skill_refs is not None
+            else {}
         )
+        from shared.runtime.core.expert_skills import SkillsResolutionError
+
+        try:
+            resolved = resolve_config(
+                base_config_name=base,
+                base_defaults=base_defaults,
+                expert_row=expert_row,
+                project_overrides=project_overrides,
+                request_override=request_override,
+                expert_type="session",
+                capture=_cap,
+                skills=_skills_payload,
+                grant_strip=_grant_strip,
+                db_refs=roster_refs,
+                skill_refs=skill_refs,
+            )
+        except SkillsResolutionError as exc:
+            # A declared skill this person cannot get (expert_skills.md D3).
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         # Bound skills are delivered deterministically (instructions channel);
         # strip them from the model-invoked catalog so they aren't double-offered.
         from shared.runtime.core.skill_resolution import filter_bound_skills
@@ -745,6 +808,7 @@ async def resolve_session_config(
                 co,
                 user_id=user_id,
                 project_id=project_id,
+                project_ids=knowledge_project_ids,
                 include_kb_profile=include_kb_profile,
             ),
         )

@@ -463,6 +463,7 @@
       "",
       "### Available Tools",
       "- `sql_query` — execute SELECT queries",
+      "- `sql_export` — write the rows of a SELECT query to a workspace file",
       "- `sql_schema` — inspect tables, columns, types, constraints",
       "- `sql_execute` — execute write statements (INSERT, UPDATE, DELETE, DDL)"
     ],
@@ -680,6 +681,7 @@
       "",
       "### Available Tools",
       "- `sql_query` — execute SELECT queries",
+      "- `sql_export` — write the rows of a SELECT query to a workspace file",
       "- `sql_schema` — inspect tables, columns, types, constraints",
       "",
       "No CLI access or write operations available."
@@ -707,6 +709,7 @@
       "",
       "### Available Tools",
       "- `sql_query` — execute SELECT queries",
+      "- `sql_export` — write the rows of a SELECT query to a workspace file",
       "- `sql_schema` — inspect tables, columns, types, constraints",
       "",
       "No CLI access or write operations available."
@@ -896,6 +899,7 @@
       "",
       "### Available Tools",
       "- `sql_query` — execute SELECT queries",
+      "- `sql_export` — write the rows of a SELECT query to a workspace file",
       "- `sql_schema` — inspect tables, columns, types, constraints",
       "",
       "No CLI access or write operations available."

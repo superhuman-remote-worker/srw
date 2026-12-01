@@ -194,7 +194,7 @@ export function delegationOverride(
             [class.modified]="!row.pristine"
             [class.unavailable]="rowState(row) === 'unavailable'"
             [class.disabled]="disabled() || !isRowSettable(row)"
-            [title]="isCategoryBlocked(row.key) ? ('grants.lockedShort' | transloco) : (row.reason ?? '')"
+            [title]="isCategoryBlocked(row.key) ? ('grants.lockedShort' | transloco) : row.derivedReasonKey ? (row.derivedReasonKey | transloco) : (row.reason ?? '')"
           >
             @if (rowState(row) === 'unavailable') {
               <app-icon size="sm" class="tool-state-blocked">block</app-icon>
@@ -208,13 +208,16 @@ export function delegationOverride(
             }
             <app-icon size="md" class="tool-toggle-icon">{{ row.meta?.icon ?? 'category' }}</app-icon>
             <span class="tool-toggle-info">
-              <span class="tool-toggle-name">@if (row.meta) {{{ 'agentSettings.toolCategories.' + row.key + '.label' | transloco }}} @else {{{ humanize(row.key) }}}@if (isRowLocked(row)) { <span class="tool-lock">🔒</span> }@if (row.toolCount) { <span class="tool-count">{{ (measured() ? 'agentSettings.tools.countBound' : 'agentSettings.tools.countPredicted') | transloco:{ n: row.toolCount } }}</span> }</span>
+              <span class="tool-toggle-name">@if (row.meta) {{{ 'agentSettings.toolCategories.' + row.key + '.label' | transloco }}} @else {{{ humanize(row.key) }}}@if (isRowLocked(row) && !row.derivedReasonKey) { <span class="tool-lock">🔒</span> }@if (row.toolCount) { <span class="tool-count">{{ (measured() ? 'agentSettings.tools.countBound' : 'agentSettings.tools.countPredicted') | transloco:{ n: row.toolCount } }}</span> }</span>
               @if (row.meta) {
                 <span class="tool-toggle-desc">{{ 'agentSettings.toolCategories.' + row.key + '.description' | transloco }}</span>
               } @else {
                 <span class="tool-toggle-desc">{{ 'agentSettings.tools.unknownCategory' | transloco }}</span>
               }
-              @if (row.reason) {
+              @if (row.derivedReasonKey) {
+                <!-- Follows another setting: a note, on or off, never a denial. -->
+                <span class="tool-toggle-note">{{ row.derivedReasonKey | transloco }}</span>
+              } @else if (row.reason) {
                 <!-- On an ON row the sentence explains "you cannot change
                      this", not "this is off". Rendering it in the warning
                      colour would say the second thing. -->
@@ -652,6 +655,16 @@ export class ToolsGroupComponent {
   /** Author's resolved capability grants for editor greying; null ⇒ no gating
    *  (launch flow / admin). Maps tool categories → catalog keys. */
   gatedCapabilities = input<Record<string, unknown> | null>(null);
+  /**
+   * Categories that follow another setting on this host, as category → i18n
+   * key of the reason shown on the row. Such a row shows the server's on/off,
+   * cannot be switched, and is never written: the expert editor passes
+   * `skills`, which the server derives from the expert's Skills section
+   * (`use_skill` is bound when the skills offer a list or must be read before
+   * a tool). A lock the server reports itself (no file tools, a grant) still
+   * shows as the server says. Null (every other host): no such category.
+   */
+  derivedCategories = input<Record<string, string> | null>(null);
 
   /**
    * Client mirror of `GRANT_GATED_CATEGORIES` (src/core/tool_report.py), used
@@ -805,6 +818,23 @@ export class ToolsGroupComponent {
    * class of untruth as a toggle that does nothing.
    */
   readonly rows = computed<ResolvedToolRow[]>(() => {
+    const rows = this.baseRows();
+    const derived = this.derivedCategories();
+    if (!derived) return rows;
+    const categories = this.serverCategories();
+    return rows.map((row) => {
+      const reasonKey = derived[row.key];
+      if (!reasonKey) return row;
+      const server = categories?.[row.key];
+      // The server's own lock (backend gate, grant) says more than ours.
+      if (server && server.settable === false) return row;
+      const state: ResolvedToolRow['state'] = server ? (server.state === 'on' ? 'on' : 'off') : row.state;
+      return {...row, state, settable: false, pristine: true, derivedReasonKey: reasonKey};
+    });
+  });
+
+  /** The rows before a host's derived categories are applied. */
+  private readonly baseRows = computed<ResolvedToolRow[]>(() => {
     const categories = this.serverCategories();
     const disabled = this.disabledCategories();
     if (categories) {
@@ -909,6 +939,9 @@ export class ToolsGroupComponent {
    */
   rowState(row: ResolvedToolRow): 'on' | 'off' | 'unavailable' {
     if (row.state === 'on') return 'on';
+    // A derived row is off because the setting it follows says so — an
+    // unticked, inert box, not a block glyph.
+    if (row.derivedReasonKey) return row.state;
     return this.isRowSettable(row) ? row.state : 'unavailable';
   }
 

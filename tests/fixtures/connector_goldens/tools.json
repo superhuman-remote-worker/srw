@@ -31,6 +31,7 @@
         ],
         "sql": [
           "sql_query",
+          "sql_export",
           "sql_schema",
           "sql_execute"
         ],
@@ -78,6 +79,7 @@
       ],
       "sql": [
         "sql_query",
+        "sql_export",
         "sql_schema",
         "sql_execute"
       ],
@@ -126,6 +128,7 @@
         ],
         "sql": [
           "sql_query",
+          "sql_export",
           "sql_schema"
         ],
         "mongodb": [
@@ -160,6 +163,7 @@
       ],
       "sql": [
         "sql_query",
+        "sql_export",
         "sql_schema"
       ],
       "mongodb": [
@@ -197,6 +201,7 @@
         ],
         "sql": [
           "sql_query",
+          "sql_export",
           "sql_schema",
           "sql_execute"
         ],
@@ -244,6 +249,7 @@
       ],
       "sql": [
         "sql_query",
+        "sql_export",
         "sql_schema",
         "sql_execute"
       ],
@@ -311,6 +317,7 @@
         "graph": [],
         "sql": [
           "sql_query",
+          "sql_export",
           "sql_schema",
           "sql_execute"
         ],
@@ -325,6 +332,7 @@
       "graph": [],
       "sql": [
         "sql_query",
+        "sql_export",
         "sql_schema",
         "sql_execute"
       ],
@@ -501,6 +509,7 @@
         "graph": [],
         "sql": [
           "sql_query",
+          "sql_export",
           "sql_schema",
           "sql_execute"
         ],
@@ -515,6 +524,7 @@
       "graph": [],
       "sql": [
         "sql_query",
+        "sql_export",
         "sql_schema",
         "sql_execute"
       ],
@@ -608,6 +618,7 @@
         ],
         "sql": [
           "sql_query",
+          "sql_export",
           "sql_schema"
         ],
         "mongodb": [
@@ -642,6 +653,7 @@
       ],
       "sql": [
         "sql_query",
+        "sql_export",
         "sql_schema"
       ],
       "mongodb": [
@@ -678,6 +690,7 @@
         ],
         "sql": [
           "sql_query",
+          "sql_export",
           "sql_schema"
         ],
         "mongodb": [
@@ -712,6 +725,7 @@
       ],
       "sql": [
         "sql_query",
+        "sql_export",
         "sql_schema"
       ],
       "mongodb": [
@@ -749,6 +763,7 @@
         ],
         "sql": [
           "sql_query",
+          "sql_export",
           "sql_schema",
           "sql_execute"
         ],
@@ -796,6 +811,7 @@
       ],
       "sql": [
         "sql_query",
+        "sql_export",
         "sql_schema",
         "sql_execute"
       ],
@@ -841,6 +857,7 @@
         "graph": [],
         "sql": [
           "sql_query",
+          "sql_export",
           "sql_schema",
           "sql_execute"
         ],
@@ -855,6 +872,7 @@
       "graph": [],
       "sql": [
         "sql_query",
+        "sql_export",
         "sql_schema",
         "sql_execute"
       ],

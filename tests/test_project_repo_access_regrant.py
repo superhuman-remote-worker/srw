@@ -84,9 +84,11 @@ class TestTheMemberGrant:
         store.get_project_repositories.assert_awaited_once_with(PROJECT)
         # The add-member call shape: no permission named here, so the forge's
         # one default decides it for every path.
+        # The subject travels with the address: the forge account is found by
+        # it (personal_memory §4.8).
         assert forge.calls == [
-            ((USER["email"], VAULT), {}),
-            ((USER["email"], f"project-{PROJECT[:8]}"), {}),
+            ((USER["email"], VAULT), {"sub": None}),
+            ((USER["email"], f"project-{PROJECT[:8]}"), {"sub": None}),
         ]
 
     @pytest.mark.asyncio
@@ -126,7 +128,7 @@ class TestTheMemberGrant:
         )
 
         helper.assert_awaited_once_with(
-            store=store, forge=forge, project_id=PROJECT, email=USER["email"]
+            store=store, forge=forge, project_id=PROJECT, email=USER["email"], sub=None
         )
         assert forge.calls == []  # nothing granted beside the helper
 
@@ -427,6 +429,7 @@ def _gitea(handler) -> gitea_mod.GiteaClient:
     gc._url = "http://gitea"
     gc._user = "srw-admin"
     gc._password = ""
+    gc._subject_directory = None
     gc._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     return gc
 
@@ -444,7 +447,7 @@ class TestFailedGrantsAreWarnings:
 
         gc = _gitea(handler)
         gc._get_oidc_source_id = AsyncMock(return_value=1)
-        gc.find_user_by_email = AsyncMock(return_value=None)
+        gc._find_account_by_email = AsyncMock(return_value=None)
 
         with caplog.at_level(logging.DEBUG, logger=gitea_mod.logger.name):
             assert await gc.ensure_user("admin@example.test", "admin") is None
@@ -458,7 +461,7 @@ class TestFailedGrantsAreWarnings:
     @pytest.mark.asyncio
     async def test_a_grant_without_a_gitea_account_is_a_warning(self, caplog):
         gc = _gitea(lambda _request: httpx.Response(500))
-        gc.find_user_by_email = AsyncMock(return_value=None)
+        gc._find_account_by_email = AsyncMock(return_value=None)
 
         with caplog.at_level(logging.DEBUG, logger=gitea_mod.logger.name):
             assert await gc.grant_user_repo_access(USER["email"], VAULT) is False
@@ -476,7 +479,9 @@ class TestFailedGrantsAreWarnings:
             return httpx.Response(403, json={"message": "user is blocked"})
 
         gc = _gitea(handler)
-        gc.find_user_by_email = AsyncMock(return_value="riel")
+        gc._find_account_by_email = AsyncMock(
+            return_value={"login": "riel", "email": USER["email"], "login_name": ""}
+        )
 
         with caplog.at_level(logging.WARNING, logger=gitea_mod.logger.name):
             assert await gc.grant_user_repo_access(USER["email"], VAULT) is False

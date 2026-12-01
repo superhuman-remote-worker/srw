@@ -23,6 +23,7 @@ from shared.helm_provenance import (
 )
 
 from orchestrator.schemas.provider_catalog import (
+    DEFAULT_PIN_CAPABILITY_BY_KIND,
     AdminDefaultModelSet,
     ApiKeySet,
     LlmEndpointCreate,
@@ -826,7 +827,13 @@ class ProviderCatalogService:
     async def set_provider_default(
         self, kind: str, body: AdminDefaultModelSet, *, admin: dict[str, Any]
     ) -> dict[str, str | None]:
-        """Set or clear (empty string) the default model for a workload kind."""
+        """Set or clear (empty string) the default model for a workload kind.
+
+        A model is refused (400, naming it) when it is not in the catalog, is
+        disabled, lacks the kind's capability, or is restricted: a restricted
+        model can never be a system default (restricted_models.md decision 6).
+        Clearing is always allowed.
+        """
         if kind not in VALID_DEFAULT_MODEL_KINDS:
             raise HTTPException(
                 status_code=400,
@@ -834,10 +841,43 @@ class ProviderCatalogService:
                     f"Invalid kind '{kind}'. Valid: {sorted(VALID_DEFAULT_MODEL_KINDS)}"
                 ),
             )
+        if body.model:
+            await self._refuse_an_unusable_default(kind, body.model)
         await self.store.set_default_llm_model(
             kind, body.model or None, updated_by=str(admin.get("id")), source=SOURCE_UI
         )
         return {"kind": kind, "model": await self.store.get_default_llm_model(kind)}
+
+    async def _refuse_an_unusable_default(self, kind: str, model_id: str) -> None:
+        row = await self.store.find_model_by_model_id(model_id)
+        if row is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Model '{model_id}' is not in the catalog",
+            )
+        if not row.get("enabled"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Model '{model_id}' is disabled; enable it first",
+            )
+        capability = DEFAULT_PIN_CAPABILITY_BY_KIND.get(kind, kind)
+        if capability not in (row.get("capabilities") or []):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Model '{model_id}' has no '{capability}' capability, so it "
+                    f"can't be the {kind} default"
+                ),
+            )
+        if row.get("access") == "restricted":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Model '{model_id}' is restricted to selected users and "
+                    "projects, so it can't be a system default; open it to "
+                    "everyone first"
+                ),
+            )
 
     async def helm_managed_overview(self) -> dict[str, Any]:
         """Everything Admin → Models needs to badge Helm-managed rows.

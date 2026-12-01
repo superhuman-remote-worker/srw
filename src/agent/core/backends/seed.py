@@ -12,7 +12,13 @@ orchestrator transfer is involved.
 from __future__ import annotations
 
 import logging
+import os
 import posixpath
+import shlex
+import shutil
+import tarfile
+import tempfile
+import time
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Mapping
 
 from agent.core.backends.overlay import unwrap_backend
@@ -33,6 +39,20 @@ VIRTUAL_UPLOAD_MAX_FILE_BYTES = 100 * 1024 * 1024
 # How many skipped file names a workspace upgrade's ``.complete`` names
 # (``skipped_files``); the log names every one.
 SKIPPED_FILES_REPORTED = 20
+
+# The batch copy of a workspace upgrade. Reading one file from the object
+# store is three process spawns and writing it over SFTP several round trips
+# (measured on k3d, 2026-11-27: 105 files in 25 s, 240 ms a file), so the
+# small files travel together: one store transfer into a staging directory on
+# the agent, one tar stream into the workspace, one listing to verify. The
+# staging directory is the agent's temp space (memory-backed on a stateless
+# executor), which is what the bounds are for: a bigger file is read and
+# written on its own, as before, and never staged.
+BATCH_FILE_MAX_BYTES = 4 * 1024 * 1024
+BATCH_TOTAL_MAX_BYTES = 64 * 1024 * 1024
+BATCH_MAX_FILES = 2000
+# Below this a batch saves nothing over copying the files one by one.
+BATCH_MIN_FILES = 4
 
 # --------------------------------------------------------------------------
 # Seeded-content sentinel
@@ -163,6 +183,9 @@ def seed_workspace(
 
     Walks the source recursively (``agent.walk()``), reads each file as bytes,
     creates the parent directory in the destination, and writes the bytes.
+    Between a virtual source and a remote workspace the small files go in
+    batches first (``_copy_small_files_in_batches``); every other file, and
+    every other pair of backends, takes the file-by-file path.
 
     Verify-before-return: after copying, every source file must exist in the
     destination. A mismatch raises ``RuntimeError`` so the caller can refuse to
@@ -193,9 +216,16 @@ def seed_workspace(
     files = src.walk()
     if exclude is not None:
         files = [rel for rel in files if not exclude(rel)]
-    written = 0
+    # The small files first, in batches: one transfer out of the source and
+    # one stream into the destination each. Whatever a batch did not deliver
+    # (a big file, a backend without the batch operations, a failed batch) is
+    # copied below, file by file, with the checks that path always had.
+    batched = _copy_small_files_in_batches(src, dst, files)
+    written = len(batched)
     skipped: list[str] = []
     for rel in files:
+        if rel in batched:
+            continue
         try:
             data = src.read_file(rel, binary=True)
         except (OSError, FileNotFoundError) as e:
@@ -231,9 +261,10 @@ def seed_workspace(
         written += 1
 
     # Verify only the files we actually attempted to copy (skipped entries are
-    # expected to be absent in the destination).
+    # expected to be absent in the destination). A batch verified its own
+    # files against one listing of the destination.
     expected = [rel for rel in files if rel not in skipped]
-    missing = [rel for rel in expected if not dst.exists(rel)]
+    missing = [rel for rel in expected if rel not in batched and not dst.exists(rel)]
     if missing:
         raise RuntimeError(
             f"Workspace seed incomplete: {len(missing)} of {len(expected)} file(s) "
@@ -241,13 +272,153 @@ def seed_workspace(
         )
 
     logger.info(
-        "Seeded %d file(s) (skipped %d unreadable or oversized) from %s to %s",
+        "Seeded %d file(s) (%d in batches, skipped %d unreadable or oversized) "
+        "from %s to %s",
         written,
+        len(batched),
         len(skipped),
         type(src).__name__,
         type(dst).__name__,
     )
     return written
+
+
+def _batch_safe(rel: str) -> bool:
+    """Whether ``rel`` can go through a batch as it is: a plain relative path
+    that means the same to the store's file list, the local staging directory,
+    the archive and the destination's listing."""
+    if not rel or rel.startswith("/") or len(rel) > 1024:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in rel):
+        return False
+    return all(part not in ("", ".", "..") for part in rel.split("/"))
+
+
+def _plan_batches(sizes: Mapping[str, int], files: "List[str]") -> "List[List[str]]":
+    """Split the small files of ``files`` into batches within the size and
+    count bounds; a file over :data:`BATCH_FILE_MAX_BYTES` is in none."""
+    batches: list[list[str]] = []
+    current: list[str] = []
+    current_bytes = 0
+    for rel in files:
+        size = sizes.get(rel)
+        if (
+            type(size) is not int
+            or not 0 <= size <= BATCH_FILE_MAX_BYTES
+            or not _batch_safe(rel)
+        ):
+            continue
+        if current and (
+            current_bytes + size > BATCH_TOTAL_MAX_BYTES
+            or len(current) >= BATCH_MAX_FILES
+        ):
+            batches.append(current)
+            current, current_bytes = [], 0
+        current.append(rel)
+        current_bytes += size
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _copy_small_files_in_batches(
+    src: "WorkspaceBackend", dst: "WorkspaceBackend", files: "List[str]"
+) -> "set[str]":
+    """Copy the small files of ``files`` in batches; return the paths that
+    are verified to be in ``dst``.
+
+    Needs a source that exports many files in one store transfer
+    (``export_files``, ``file_sizes``: the virtual backend) and a destination
+    that unpacks one archive stream (``extract_tar``, ``exec_command``: a
+    remote workspace). Never raises: without those, or when a batch fails, the
+    files it did not deliver are left to the caller's file-by-file copy.
+    """
+    export = getattr(src, "export_files", None)
+    file_sizes = getattr(src, "file_sizes", None)
+    extract = getattr(dst, "extract_tar", None)
+    run = getattr(dst, "exec_command", None)
+    if not all(callable(op) for op in (export, file_sizes, extract, run)):
+        return set()
+    if len(files) < BATCH_MIN_FILES:
+        return set()
+    done: set[str] = set()
+    try:
+        sizes = file_sizes()
+        for batch in _plan_batches(sizes, files):
+            if len(batch) < BATCH_MIN_FILES:
+                continue
+            done |= _copy_one_batch(export, extract, run, dst, batch, sizes)
+    except Exception:
+        logger.warning(
+            "Seed: a batch copy failed after %d file(s); the rest is copied "
+            "file by file",
+            len(done),
+            exc_info=True,
+        )
+    return done
+
+
+def _copy_one_batch(
+    export: Callable[..., None],
+    extract: Callable[..., None],
+    run: Callable[..., str],
+    dst: "WorkspaceBackend",
+    batch: "List[str]",
+    sizes: Mapping[str, int],
+) -> "set[str]":
+    """One batch: store → local staging → one tar stream → one listing."""
+    staging = tempfile.mkdtemp(prefix="srw-upgrade-copy-")
+    try:
+        export(batch, staging)
+        arrived: list[tuple[str, str]] = []
+        for rel in batch:
+            local = os.path.join(staging, *rel.split("/"))
+            if (
+                os.path.isfile(local)
+                and not os.path.islink(local)
+                and os.path.getsize(local) == sizes[rel]
+            ):
+                arrived.append((rel, local))
+        if not arrived:
+            return set()
+        now = int(time.time())
+
+        def write_archive(sink: Any) -> None:
+            with tarfile.open(
+                fileobj=sink, mode="w|", format=tarfile.PAX_FORMAT
+            ) as archive:
+                for rel, local in arrived:
+                    info = tarfile.TarInfo(rel)
+                    info.size = sizes[rel]
+                    # What SFTP's create asks for; the remote umask decides.
+                    info.mode = 0o666
+                    info.mtime = now
+                    with open(local, "rb") as handle:
+                        archive.addfile(info, handle)
+
+        extract(write_archive)
+        present = _destination_files(run, dst, [rel for rel, _ in arrived])
+        return {rel for rel, _ in arrived if rel in present}
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+def _destination_files(
+    run: Callable[..., str], dst: "WorkspaceBackend", rels: "List[str]"
+) -> "set[str]":
+    """Which regular files exist in the destination under the top-level names
+    of ``rels``: one listing instead of one existence check a file."""
+    tops = sorted({rel.split("/", 1)[0] for rel in rels})
+    command = "cd {root} && find {tops} -type f -print0".format(
+        root=shlex.quote(dst.root),
+        tops=" ".join(shlex.quote(f"./{top}") for top in tops),
+    )
+    listing = run(command, timeout=120)
+    return {
+        entry[2:] if entry.startswith("./") else entry
+        for entry in listing.split("\0")
+        if entry
+    }
 
 
 def _size_over_limit(
@@ -318,10 +489,16 @@ def seed_from_lite_workspace(
         max_read_bytes=VIRTUAL_UPLOAD_MAX_FILE_BYTES,
         cloud_folders=False,
     )
-    return seed_workspace(
-        source,
-        destination,
-        exclude=exclude,
-        max_file_bytes=VIRTUAL_UPLOAD_MAX_FILE_BYTES,
-        oversized=oversized,
-    )
+    # This reader is the copy's own and nothing writes the old prefix during
+    # an upgrade, so one listing answers the walk and every size.
+    source.begin_read_cache()
+    try:
+        return seed_workspace(
+            source,
+            destination,
+            exclude=exclude,
+            max_file_bytes=VIRTUAL_UPLOAD_MAX_FILE_BYTES,
+            oversized=oversized,
+        )
+    finally:
+        source.end_read_cache()

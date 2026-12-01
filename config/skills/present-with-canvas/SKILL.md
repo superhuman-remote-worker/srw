@@ -1,6 +1,6 @@
 ---
 name: present-with-canvas
-description: Present or collaboratively edit a substantial visual artifact, document, image, static HTML prototype, or other workspace file on the user's shared Canvas when seeing or working with it is more useful than reading it inline in chat.
+description: Present or collaboratively edit a substantial visual artifact, document, image, static HTML prototype, chart page (see `charts`), or other workspace file on the user's shared Canvas when seeing or working with it is more useful than reading it inline in chat.
 ---
 
 # Present With Canvas
@@ -45,9 +45,37 @@ needs style blocks or inline JavaScript, explicitly choose
 `renderer="html-interactive"`. This mode preserves the document's HTML, CSS, and
 inline scripts inside an opaque-origin sandbox. It has no network access, forms,
 popups, storage, parent-page access, or external/relative resources, so inline
-every required CSS, script, image, and font. `auto` never selects this mode.
-Keep the file bounded and self-contained, and do not describe it as a live
-workspace application.
+every required CSS, script, image, and font. `auto` never selects this mode;
+with `auto`, a page that has its own scripts, styles, or SVG is refused with a
+request to name `html-interactive` or `html`. Keep the file bounded and
+self-contained, and do not describe it as a live workspace application.
+
+Lay a page out like a page of a report, because the Canvas is a screen you
+share with the user: a heading that states the point, one or two sentences that
+explain it, the visual, then the details (a table, notes, the source). Keep the
+content in one centred column about as wide as a printed page
+(`max-width: 960px; margin: 0 auto`), so a wide Canvas has no empty half, and
+give a chart or diagram a height that fits the visible screen (for example
+`height: min(60vh, 560px)`), so the heading and the visual are seen together.
+Use relative widths: the Canvas can be a phone screen or a whole monitor.
+
+For something meant to be seen whole, like a slide, a one-page summary or
+infographic, or a dashboard, design the page at one fixed size and declare it
+in its head: `<meta name="srw-canvas-stage" content="1280x720">` (a 16:9 slide;
+`1123x794` is a landscape A4 page, `794x1123` a portrait one). The Canvas then
+lays the page out at exactly that size and scales the whole page to fit,
+centred, like a slide on a shared screen: nothing scrolls and nothing reflows,
+whatever the Canvas's size. So place everything for that one size, fill it,
+keep body text at 18 px or more at 1280 wide, and nothing may overflow the
+stage. A deck can be one such page that shows one slide at a time, with its own
+previous and next buttons and the arrow keys. A page that also lays itself out
+at any size can say so (`content="960x540, fluid"`): on a pane too small to
+read it scaled, it is then shown unscaled. Pages without the tag stay ordinary
+scrolling pages.
+
+For a chart, use the `charts` skill's page template instead of writing a page:
+one `set_canvas` call with `template` and `data` writes it under
+`output/charts/` and shows it.
 
 When the mockup is for a real organization, place, or product, show its real
 material instead of drawn stand-ins. Download its logo, a few key photos, and

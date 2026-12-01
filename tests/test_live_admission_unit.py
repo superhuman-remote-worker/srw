@@ -71,6 +71,9 @@ from orchestrator.services.live.instructions import (
 from orchestrator.services.live.pods import LivePodClient, LivePodError, pod_endpoint
 from shared.runtime.live.contract import MAX_APPEND_CHARS, SessionStatus
 
+# Predates restricted models: grants resolve as an admin's (checks nothing).
+pytestmark = pytest.mark.usefixtures("admin_model_grants")
+
 CONNECTOR = "00000000-0000-4000-8000-0000000000a1"
 SESSION = "00000000-0000-4000-8000-0000000000b1"
 JOB = "00000000-0000-4000-8000-0000000000c1"

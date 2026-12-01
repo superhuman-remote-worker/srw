@@ -67,6 +67,8 @@ GET    /api/admin/providers/models                                              
 POST   /api/admin/providers/models                                                      pat=admin           admin:_require_admin
 DELETE /api/admin/providers/models/{catalog_id}                                         pat=admin           admin:_require_admin
 PATCH  /api/admin/providers/models/{catalog_id}                                         pat=admin           admin:_require_admin
+GET    /api/admin/providers/models/{catalog_id}/access                                  pat=admin           admin:_require_admin
+PUT    /api/admin/providers/models/{catalog_id}/access                                  pat=admin           admin:_require_admin
 POST   /api/admin/providers/models/{catalog_id}/test                                    pat=admin           admin:_require_admin
 GET    /api/admin/providers/subscriptions/availability                                  pat=admin           admin:_require_admin
 GET    /api/admin/run-queue                                                             pat=admin           admin:_require_admin
@@ -382,6 +384,13 @@ DELETE /api/me/cloud-root                                                       
 GET    /api/me/cloud-root                                                               pat=admin           gated:require_approved_user
 DELETE /api/me/cloud-root/connect                                                       pat=admin           gated:require_approved_user
 POST   /api/me/cloud-root/connect                                                       pat=admin           gated:require_approved_user
+DELETE /api/me/memory                                                                   pat=memory:write    gated:require_approved_user
+GET    /api/me/memory                                                                   pat=memory:read     gated:require_approved_user
+POST   /api/me/memory/edits                                                             pat=memory:write    gated:require_approved_user
+GET    /api/me/memory/history                                                           pat=memory:read     gated:require_approved_user
+GET    /api/me/memory/history/{commit}                                                  pat=memory:read     gated:require_approved_user
+POST   /api/me/memory/pause                                                             pat=memory:write    gated:require_approved_user
+POST   /api/me/memory/restore                                                           pat=memory:write    gated:require_approved_user
 POST   /api/media/remote-image                                                          pat=admin           gated:require_approved_user
 GET    /api/models                                                                      pat=jobs:read       gated:require_approved_user
 POST   /api/models/reload                                                               pat=admin           admin:_require_admin
@@ -432,6 +441,8 @@ POST   /api/persistent/threads/{thread_id}/ide                                  
 POST   /api/persistent/threads/{thread_id}/input                                        pat=chat:write      gated:require_approved_user
 POST   /api/persistent/threads/{thread_id}/interrupt                                    pat=chat:write      gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/logs                                         pat=chat:read       gated:require_thread_owner
+POST   /api/persistent/threads/{thread_id}/memory-review                                pat=memory:write    gated:require_approved_user
+GET    /api/persistent/threads/{thread_id}/memory-review/{request_id}                   pat=memory:read     gated:require_approved_user
 GET    /api/persistent/threads/{thread_id}/messages                                     pat=chat:read       gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/queue                                        pat=chat:read       gated:require_thread_owner
 POST   /api/persistent/threads/{thread_id}/queue/retry                                  pat=chat:write      gated:require_thread_owner
@@ -458,9 +469,6 @@ GET    /api/projects/linkable-datasource-targets                                
 DELETE /api/projects/{project_id}                                                       pat=admin           gated:require_project_owner
 GET    /api/projects/{project_id}                                                       pat=jobs:read       gated:require_project_member
 PATCH  /api/projects/{project_id}                                                       pat=admin           gated:require_project_owner
-GET    /api/projects/{project_id}/api-keys                                              pat=admin           gated:require_approved_user
-DELETE /api/projects/{project_id}/api-keys/{provider}                                   pat=admin           gated:require_approved_user
-PUT    /api/projects/{project_id}/api-keys/{provider}                                   pat=admin           gated:require_approved_user
 GET    /api/projects/{project_id}/backlog                                               pat=jobs:read       gated:require_project_member
 GET    /api/projects/{project_id}/connector-defaults                                    pat=jobs:read       gated:require_project_member
 PUT    /api/projects/{project_id}/connector-defaults                                    pat=admin           gated:require_project_owner
@@ -511,6 +519,7 @@ POST   /api/projects/{project_id}/officer/hold                                  
 POST   /api/projects/{project_id}/officer/note                                          pat=admin           gated:require_project_owner
 POST   /api/projects/{project_id}/officer/recycle                                       pat=admin           gated:require_project_owner
 POST   /api/projects/{project_id}/officer/release                                       pat=admin           gated:require_project_owner
+PUT    /api/projects/{project_id}/personal-memory                                       pat=memory:write    gated:require_project_owner
 GET    /api/projects/{project_id}/repositories                                          pat=jobs:read       gated:require_project_member
 POST   /api/projects/{project_id}/repositories                                          pat=admin           gated:require_project_owner
 DELETE /api/projects/{project_id}/repositories/{repo_id}                                pat=admin           gated:require_project_owner
@@ -525,11 +534,13 @@ GET    /api/resources/{resource_id}                                             
 POST   /api/resources/{resource_id}/outcome                                             pat=admin           gated:require_approved_user
 POST   /api/runtime-actors/authorize                                                    pat=refused         internal:require_internal
 POST   /api/runtime-actors/refresh                                                      pat=refused         internal:require_internal
+POST   /api/session-runtime/past-sessions/list                                          pat=refused         internal:require_internal_service
+POST   /api/session-runtime/past-sessions/read                                          pat=refused         internal:require_internal_service
+POST   /api/session-runtime/past-sessions/search                                        pat=refused         internal:require_internal_service
+GET    /api/session-runtime/personal-memory                                             pat=refused         internal:require_internal_service
+POST   /api/session-runtime/personal-memory/edits                                       pat=refused         internal:require_internal_service
 GET    /api/sessions/{thread_id}/connection                                             pat=chat:write      gated:require_approved_user
 POST   /api/sessions/{thread_id}/prepare                                                pat=chat:write      gated:require_approved_user
-GET    /api/settings/api-keys                                                           pat=admin           gated:require_approved_user
-DELETE /api/settings/api-keys/{provider}                                                pat=admin           gated:require_approved_user
-PUT    /api/settings/api-keys/{provider}                                                pat=admin           gated:require_approved_user
 GET    /api/settings/preferences                                                        pat=admin           gated:require_approved_user
 PATCH  /api/settings/preferences                                                        pat=admin           gated:require_approved_user
 GET    /api/settings/tts/library                                                        pat=admin           gated:require_approved_user

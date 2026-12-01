@@ -36,10 +36,11 @@ To install by hand, download `srw_<os>_<arch>.tar.gz` (`linux` or `darwin`,
 `amd64` or `arm64`) and `checksums.txt` from the
 [release](https://github.com/superhuman-remote-worker/srw/releases/latest),
 check the archive with `sha256sum -c checksums.txt --ignore-missing`, and
-unpack `srw` into a directory on your `PATH`. To check who built the files:
+unpack `srw` into a directory on your `PATH`. To check who built the
+archive, name the one you downloaded:
 
 ```bash
-gh attestation verify checksums.txt --repo superhuman-remote-worker/srw
+gh attestation verify srw_linux_amd64.tar.gz --repo superhuman-remote-worker/srw
 ```
 
 On Windows, download `srw_windows_amd64.zip`, unpack `srw.exe` into a
@@ -47,8 +48,20 @@ directory on your `PATH`, and run it from PowerShell. The program is not
 signed, so Windows may ask before the first start.
 
 In a pipeline you can use the image instead:
-`ghcr.io/superhuman-remote-worker/srw-cli`, tagged `vX.Y.Z` and `latest`. It
-has a shell, so it works as a job image in GitHub Actions and GitLab CI.
+`ghcr.io/superhuman-remote-worker/srw-cli`, tagged `vX.Y.Z` and `latest`. Its
+entrypoint is `srw`, so `docker run --rm -e SRW_API_URL -e SRW_TOKEN
+ghcr.io/superhuman-remote-worker/srw-cli get jobs` runs one command. It has a
+shell, so it also works as a job image. GitHub Actions starts a `container:`
+with a command of its own; GitLab CI needs the entrypoint cleared:
+
+```yaml
+deploy-experts:
+  image:
+    name: ghcr.io/superhuman-remote-worker/srw-cli:v0.3.0
+    entrypoint: [""]
+  script:
+    - srw apply -f experts/
+```
 
 Use the `srw` of your installation's version. `srw version` shows both and
 warns when they differ.
@@ -131,6 +144,28 @@ itself and `--wait` exits with 0.
 `-f` can be repeated, and a directory means its `.yaml`, `.yml` and `.json`
 files. Several files are checked and applied as one bundle, and an error
 names the file it is in.
+
+An expert's skill list may name a skill folder next to the manifest, the way
+Kustomize's `configMapGenerator` names files:
+
+```yaml
+# reviewer.yaml, next to skills/interview-notes/SKILL.md
+spec:
+  runtime:
+    adapter: srw/v1
+    config:
+      config:
+        skills:
+          - $ref: code-review
+          - file: skills/interview-notes
+```
+
+`srw` reads the folder and sends its files inline, so the server stores the
+skill and never reads a file. The folder must be inside the manifest's
+folder, hold a `SKILL.md` and only text files; hidden files and
+`__pycache__` are skipped. Only a manifest that names a skill folder is
+rewritten before it is sent; every other file goes as it is. A manifest read
+from standard input cannot name one.
 
 `apply` asks the server for a preview first and applies exactly what the
 preview saw. If someone changed a resource in between, nothing is applied
@@ -316,7 +351,7 @@ the authority's PEM file at `srw login`; it is saved with the context. Plain
 | `… redirects to …` | The server address is not the API's. Check `https`, the host and the path. |
 | `completion finalizing`, `job changed while control was being committed` or `pinned approval agent changed` on `srw approve` or `srw resume` | The job has only just stopped for review and the server has not finished stopping it. Both commands send the request again by themselves for up to 20 seconds. If it stays, look at the job with `srw describe job` and run the command again. |
 | `This job's last completion report could not be processed and is parked …` | The server could not process the job's last report and stopped trying. Resume, approve and the other job controls answer this until an administrator unparks the report (`POST /api/admin/completion-commands/{id}/unpark`, the id is in the message) or force-resolves it. `srw approve` does not ask again for this one. |
-| `Workspace authority retirement is incomplete`, or `strict checkpoint prune blocked by workspace recovery authority` | The server is still releasing the job's workspace. `srw delete job` asks again by itself for up to three minutes, and `srw cancel` exits 0 when the job is cancelled. If it stays, look at the job with `srw get` and run the command again. |
+| `Workspace authority retirement is incomplete`, `The job's workspace is still being released`, or `strict checkpoint prune blocked by workspace recovery authority` | The server is still releasing the job's workspace. `srw delete job` asks again by itself for up to three minutes, and `srw cancel` exits 0 when the job is cancelled. If it stays, look at the job with `srw get` and run the command again. |
 
 Shell completion: `srw completion bash`, `zsh`, `fish` or `powershell` print
 the script and say how to load it. On macOS, bash completion needs

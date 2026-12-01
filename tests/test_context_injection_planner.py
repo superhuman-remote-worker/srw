@@ -756,6 +756,7 @@ class TestPermissionMode:
 def _all_sources(turn: int = 4) -> ContextSources:
     return ContextSources(
         charter=CHARTER,
+        personal_memory="## About the user\n- Name: Alex (2026-11-01)\n",
         memory_summary=SUMMARY,
         memory_records=[mem(1), mem(2)],
         knowledge_records=[note("n1", "kb body")],

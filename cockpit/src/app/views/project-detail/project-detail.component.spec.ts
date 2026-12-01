@@ -10,10 +10,12 @@ import {
   Job,
   ProjectDatasource,
   ProjectMemberRole,
+  ProjectRepository,
   ProjectWorkspaceDefaults,
 } from '../../core/models/api.model';
 import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
+import {PersonalMemoryService} from '../../core/services/personal-memory.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {UserService} from '../../core/services/user.service';
 import {ViewportService} from '../../core/services/viewport.service';
@@ -131,6 +133,7 @@ function createComponent(
     listWorkspaceTemplates: vi.fn().mockReturnValue(of({resources: []})),
   };
   const currentUser = signal({id: 'user-1', is_admin: false});
+  const personalMemory = {setProjectSwitch: vi.fn().mockResolvedValue({enabled: false})};
   const injector = Injector.create({
     providers: [
       {provide: ApiService, useValue: api},
@@ -142,8 +145,10 @@ function createComponent(
         useValue: {
           datasourceScopeAutoAttachAvailable: () => policyAvailable,
           datasourceScopeAutoAttachAvailability$: of(policyAvailable),
+          personalMemoryAvailable: () => true,
         },
       },
+      {provide: PersonalMemoryService, useValue: personalMemory},
       {
         provide: TranslocoService,
         useValue: {translate: (key: string) => key, getActiveLang: () => 'en'},
@@ -837,6 +842,47 @@ describe('ProjectDetailPageComponent workspace defaults', () => {
   });
 });
 
+describe('ProjectDetailPageComponent personal project lock', () => {
+  // Mirrors the API (personal_memory §4.8): a personal project's vault holds
+  // its owner's personal memory, and its owner stays its only owner.
+  const repo = (role: ProjectRepository['role'], is_managed: boolean) =>
+    ({id: 'r', project_id: 'project-a', name: 'r', role, is_managed}) as ProjectRepository;
+  const owner = {project_id: 'project-a', user_id: 'user-1', role: 'owner', joined_at: ''} as const;
+
+  it("offers no Remove on a personal project's managed vault", () => {
+    const {component} = createComponent();
+
+    expect(component.canRemoveRepo({is_default: true}, repo('knowledge', true))).toBe(false);
+    expect(component.canRemoveRepo({is_default: false}, repo('knowledge', true))).toBe(true);
+    expect(component.canRemoveRepo({is_default: true}, repo('source', true))).toBe(true);
+    expect(component.canRemoveRepo({is_default: false}, repo('jobs', true))).toBe(false);
+  });
+
+  it('locks the owner row of a personal project only', () => {
+    const {component} = createComponent();
+
+    expect(component.isPersonalOwner({is_default: true}, owner)).toBe(true);
+    expect(component.isPersonalOwner({is_default: true}, {...owner, role: 'viewer'})).toBe(false);
+    expect(component.isPersonalOwner({is_default: false}, owner)).toBe(false);
+  });
+});
+
+describe('ProjectDetailPageComponent personal memory switch', () => {
+  it('lets the project owner and an admin set it, nobody else', () => {
+    const owner = createComponent({userRole: 'owner'});
+    owner.component.members.set([{project_id: 'project-a', user_id: 'user-1', role: 'owner', joined_at: ''}]);
+    expect(owner.component.canSetPersonalMemory()).toBe(true);
+
+    const editor = createComponent({userRole: 'editor'});
+    editor.component.members.set([{project_id: 'project-a', user_id: 'user-1', role: 'editor', joined_at: ''}]);
+    expect(editor.component.canSetPersonalMemory()).toBe(false);
+
+    const admin = createComponent({userRole: 'viewer'});
+    admin.currentUser.set({id: 'user-1', is_admin: true});
+    expect(admin.component.canSetPersonalMemory()).toBe(true);
+  });
+});
+
 describe('ProjectDetailPageComponent link access from the capability matrix', () => {
   it('offers the read-only switch only where the driver has both levels', () => {
     const {component} = createComponent({drivers: BUILTIN_DRIVERS});
@@ -1029,6 +1075,8 @@ describe('ProjectDetailPageComponent cloud storage settings', () => {
     expect(text('already_exists')).toContain('Rename the project');
     expect(text('permission_denied')).toContain('refused');
     expect(text('unavailable')).toContain('could not be reached');
+    // The main cloud is configured but its installation is not proven.
+    expect(text('main_cloud_unavailable')).toContain('not connected to the cloud');
     // Any kind the page has no text of its own for gets the general one.
     expect(component.cloudFolderFailureKey('invalid_request')).toBe(
       'projectDetail.settings.cloudFolderFailed.other',

@@ -328,6 +328,10 @@ def job_reads_dependencies(
         now=lambda: datetime.now(timezone.utc),
         status_filter_values=JOB_STATUS_FILTER_VALUES,
         known_origins=KNOWN_JOB_ORIGINS,
+        expert_name=lambda job: job_projection.job_expert_display_name(
+            job,
+            bundled_name=functools.partial(bundled_job_expert_name, resources),
+        ),
     )
     reads = job_reads.JobReadDependencies(
         store=store,
@@ -335,6 +339,7 @@ def job_reads_dependencies(
         redact_job=redact_job_config_override,
         with_cloud_review_mode=functools.partial(with_cloud_review_mode, resources),
         status_filter_values=JOB_STATUS_FILTER_VALUES,
+        bundled_expert_name=functools.partial(bundled_job_expert_name, resources),
     )
     return job_reads_routes.JobReadsDependencies(
         store=store,
@@ -416,6 +421,18 @@ def bundled_job_expert_exists(
     if catalog.state.experts is None:
         catalog.state.experts = catalog.scan_experts()
     return any(e.id == config_name for e in catalog.state.experts)
+
+
+def bundled_job_expert_name(
+    resources: ApplicationResources, config_name: str
+) -> str | None:
+    """A bundled Expert's display name, from the application-owned catalogue."""
+    catalog = catalogue_composition.expert_catalog_service(resources)
+    if catalog.state.experts is None:
+        catalog.state.experts = catalog.scan_experts()
+    return next(
+        (e.display_name for e in catalog.state.experts if e.id == config_name), None
+    )
 
 
 def job_admission_config_dependencies(
@@ -647,6 +664,9 @@ def job_naming_dependencies(
             resources,
         ),
         ledger=resources.usage_ledger,
+        resolve_model_grants=preparation_composition.dispatch_credential_dependencies(
+            resources
+        ).resolve_model_grants,
     )
 
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Optional
 
@@ -105,6 +106,7 @@ async def copy_lite_workspace_and_commit(
     backend = getattr(manager, "backend", None)
     if backend is None or not getattr(backend, "supports_shell", False):
         raise WorkspaceUpgradeSeedError("the upgraded workspace is not attached")
+    started = time.perf_counter()
     files = await asyncio.to_thread(
         seed_from_lite_workspace,
         workspace,
@@ -113,6 +115,7 @@ async def copy_lite_workspace_and_commit(
         exclude=exclude,
         oversized=oversized,
     )
+    copied = time.perf_counter()
     git = getattr(manager, "git_manager", None)
     if git is not None and git.is_active:
         if not await asyncio.to_thread(
@@ -123,6 +126,13 @@ async def copy_lite_workspace_and_commit(
         if not head:
             raise WorkspaceUpgradeSeedError("the carried files have no commit")
         await session.postgres_conn.record_turn_commit(str(thread_id), head)
+    logger.info(
+        "lite workspace copy: thread=%s files=%d copy=%.2fs commit=%.2fs",
+        thread_id,
+        files,
+        copied - started,
+        time.perf_counter() - copied,
+    )
     return int(files)
 
 

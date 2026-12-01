@@ -139,6 +139,11 @@ class ValidationContext:
     #: The application's database, for a driver whose config names a catalog
     #: row (a phone line's live voice model); ``None`` in a bare context.
     store: Any = None
+    #: The acting user's grants for a catalog model the config names (their
+    #: save scope; ``None`` = admin), resolved only when asked: a phone line's
+    #: live voice model must be one they may use (restricted_models.md
+    #: decision 4). ``None`` here means "not checked" (a platform context).
+    model_grants: Callable[[], Awaitable[Any]] | None = None
 
 
 @dataclass(frozen=True)
