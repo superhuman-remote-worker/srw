@@ -37,9 +37,20 @@ def _decoded(value):
 async def reconcile_container_job_wait_on_conn(conn, *, job_id: UUID) -> str:
     """Open, keep, rebind or close the job's idle episode under its row lock.
 
-    Returns ``"entered"``, ``"kept"``, ``"rebound"``, ``"exited"`` or
-    ``"none"`` (switch off, row gone, nothing to time, a ``vm`` episode, or
-    the store refused the transition, for example ``episode_changed``).
+    Returns one of:
+
+    - ``"entered"``: the job waits on a Pod and either has no episode, or its
+      episode times another kind of wait. A changed kind means the earlier
+      wait ended between two ticks, so the clock restarts: a new episode
+      (new id, new wait key, fresh ``entered_at``) replaces the open one in
+      the same transition, on the current Pod even if the Pod changed too.
+    - ``"kept"``: the episode times this kind of wait on the current Pod.
+    - ``"rebound"``: the episode times this kind of wait on another Pod; it
+      moves to the current Pod and keeps its ``entered_at``.
+    - ``"exited"``: the job no longer waits, or no longer has a ready Pod.
+    - ``"none"``: switch off, row gone, nothing to time, a ``vm`` episode, or
+      the store refused the transition (for example ``episode_changed``).
+
     The caller owns the transaction; a refused transition writes nothing.
     """
     if not conn.is_in_transaction():
@@ -73,15 +84,17 @@ async def reconcile_container_job_wait_on_conn(conn, *, job_id: UUID) -> str:
         )
         identity = container_job_runtime_identity(str(row["id"]), context)
         waiting = wait_kind is not None and identity is not None
-        if episode is None:
-            if not waiting:
-                return "none"
+        if episode is None and not waiting:
+            return "none"
+        if episode is None or (waiting and episode.wait_kind != wait_kind):
+            # With an open episode, the store's `enter` under a new wait key
+            # replaces it in one transition.
             await apply_idle_transition_on_conn(
                 conn,
                 runtime=identity,
                 event="enter",
                 expected_revision=revision,
-                expected_episode_id=None,
+                expected_episode_id=episode.episode_id if episode else None,
                 wait_kind=wait_kind,
                 wait_key=str(uuid4()),
             )

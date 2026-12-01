@@ -70,14 +70,16 @@ def _uuid_text(value: object) -> str | None:
 
 
 def container_job_runtime_identity(
-    job_id: str, context: dict
+    job_id: str | UUID, context: dict
 ) -> RuntimeIdentity | None:
     """The ready Kubernetes Pod a job's workspace runs on; None without one.
 
     ``runtime_generation`` is ``_workspace_binding.generation`` and
     ``runtime_uid`` is ``workspace_container._runtime_incarnation`` (the
-    Pod's UID). ``job_id`` is the job's id as a canonical UUID string.
+    Pod's UID). ``job_id`` may be a string or the ``UUID`` a database driver
+    hands out for the id column; the identity carries it as a string.
     """
+    job_id = str(job_id)
     if not isinstance(context, dict):
         return None
     workspace = context.get("workspace_container")

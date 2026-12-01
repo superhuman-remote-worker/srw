@@ -176,13 +176,8 @@ async def test_reconcile_exits_when_the_wait_ended(db):
     )
 
 
-@pytest.mark.asyncio
-async def test_reconcile_rebinds_to_a_new_pod(db):
-    job_id = await waiting_job(db, "waiting_for_reply")
-    assert await reconcile(db, job_id) == "entered"
-    first = (await job_row(db, job_id))["workspace_idle_episode"]
-    assert first["wait_kind"] == "human_message"
-
+async def move_to_a_new_pod(db, job_id):
+    """Give the job a new Pod UID and binding generation; returns both."""
     uid, generation = str(uuid4()), str(uuid4())
     async with db.acquire() as conn, conn.transaction():
         # The subject is the episode, not the runtime authority: a real new
@@ -197,6 +192,17 @@ async def test_reconcile_rebinds_to_a_new_pod(db):
             uid,
             generation,
         )
+    return uid, generation
+
+
+@pytest.mark.asyncio
+async def test_reconcile_rebinds_to_a_new_pod(db):
+    job_id = await waiting_job(db, "waiting_for_reply")
+    assert await reconcile(db, job_id) == "entered"
+    first = (await job_row(db, job_id))["workspace_idle_episode"]
+    assert first["wait_kind"] == "human_message"
+
+    uid, generation = await move_to_a_new_pod(db, job_id)
     assert await reconcile(db, job_id) == "rebound"
     row = await job_row(db, job_id)
     episode = row["workspace_idle_episode"]
@@ -206,6 +212,39 @@ async def test_reconcile_rebinds_to_a_new_pod(db):
     assert episode["runtime_identity"] == runtime_of(job_id, row["context"])
     assert episode["runtime_identity"]["runtime_uid"] == uid
     assert episode["runtime_identity"]["runtime_generation"] == generation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pod", ["same_pod", "new_pod"])
+async def test_reconcile_restarts_the_clock_when_the_wait_kind_changes(db, pod):
+    job_id = await waiting_job(db, "pending_review")
+    assert await reconcile(db, job_id) == "entered"
+    first = (await job_row(db, job_id))["workspace_idle_episode"]
+    assert first["wait_kind"] == "human_review"
+
+    # The review ended and a message wait began between two ticks. With a new
+    # Pod as well, the changed kind still wins: the clock restarts.
+    await set_status(db, job_id, "waiting_for_reply")
+    if pod == "new_pod":
+        await move_to_a_new_pod(db, job_id)
+    assert await reconcile(db, job_id) == "entered"
+    row = await job_row(db, job_id)
+    episode = row["workspace_idle_episode"]
+    # One `enter` with a new wait key replaces the open episode: one step.
+    assert row["workspace_idle_revision"] == 2
+    assert episode["episode_id"] != first["episode_id"]
+    assert episode["wait_key"] != first["wait_key"]
+    assert episode["wait_kind"] == "human_message"
+    assert datetime.fromisoformat(episode["entered_at"]) > datetime.fromisoformat(
+        first["entered_at"]
+    )
+    assert episode["runtime_identity"] == runtime_of(job_id, row["context"])
+    if pod == "same_pod":
+        assert episode["runtime_identity"] == first["runtime_identity"]
+    else:
+        assert episode["runtime_identity"] != first["runtime_identity"]
+
+    assert await reconcile(db, job_id) == "kept"
 
 
 @pytest.mark.asyncio

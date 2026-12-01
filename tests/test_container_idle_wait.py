@@ -1,6 +1,6 @@
 """Which container jobs wait for a person, and which Pod they wait on."""
 
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -102,6 +102,10 @@ def test_runtime_identity_needs_a_ready_k8s_pod_and_a_binding(job_runtime):
     job_id = str(uuid4())
     generation, uid = job_runtime
     assert container_job_runtime_identity(job_id, _context(job_runtime)) == (
+        RuntimeIdentity("job", job_id, "kubernetes", generation, uid)
+    )
+    # Database drivers hand out UUID objects for id columns.
+    assert container_job_runtime_identity(UUID(job_id), _context(job_runtime)) == (
         RuntimeIdentity("job", job_id, "kubernetes", generation, uid)
     )
 
