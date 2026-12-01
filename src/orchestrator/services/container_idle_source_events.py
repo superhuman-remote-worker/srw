@@ -11,7 +11,9 @@ The episode is written only through
 :func:`shared.workspace_idle_store.apply_idle_transition_on_conn`; this module
 never writes ``workspace_idle_revision`` or ``workspace_idle_episode`` itself.
 Nothing here releases a workspace. An episode whose runtime backend is ``vm``
-belongs to the VM idle path and is never touched.
+belongs to the VM idle path and is never touched. With the switch off a
+``kubernetes`` episode is ended, so turning the switch off is a rollback and
+a wait that ends unseen does not keep its old clock.
 """
 
 from __future__ import annotations
@@ -37,6 +39,18 @@ def _decoded(value):
     return json.loads(value) if isinstance(value, str) else value
 
 
+async def _holds_container_episode(conn, job_id: UUID) -> bool:
+    """Whether the job holds an open ``kubernetes`` episode; takes no lock."""
+    return (
+        await conn.fetchval(
+            "SELECT 1 FROM jobs WHERE id=$1 AND workspace_idle_episode IS NOT NULL "
+            "AND workspace_idle_episode#>>'{runtime_identity,backend}'='kubernetes'",
+            job_id,
+        )
+        is not None
+    )
+
+
 async def reconcile_container_job_wait_on_conn(conn, *, job_id: UUID) -> str:
     """Open, keep, rebind or close the job's idle episode under its row lock.
 
@@ -50,17 +64,23 @@ async def reconcile_container_job_wait_on_conn(conn, *, job_id: UUID) -> str:
     - ``"kept"``: the episode times this kind of wait on the current Pod.
     - ``"rebound"``: the episode times this kind of wait on another Pod; it
       moves to the current Pod and keeps its ``entered_at``.
-    - ``"exited"``: the job no longer waits, or no longer has a ready Pod.
-    - ``"none"``: switch off, row gone, nothing to time, a ``vm`` episode, or
-      the store refused the transition (for example ``episode_changed``).
+    - ``"exited"``: the job no longer waits, or no longer has a ready Pod, or
+      the switch is off. With the switch off this is the only transition:
+      the open ``kubernetes`` episode ends on its own runtime identity.
+    - ``"none"``: row gone, nothing to time, a ``vm`` episode, switch off
+      without a ``kubernetes`` episode, or the store refused the transition
+      (for example ``episode_changed``).
 
     The caller owns the transaction; a refused transition writes nothing.
+    With the switch off a job without a ``kubernetes`` episode is neither
+    locked nor written.
     """
     if not conn.is_in_transaction():
         raise RuntimeError(
             "reconcile_container_job_wait_on_conn needs an open transaction"
         )
-    if not container_idle_release_enabled():
+    switch_on = container_idle_release_enabled()
+    if not switch_on and not await _holds_container_episode(conn, job_id):
         return "none"
     row = await conn.fetchrow(
         "SELECT id,status,assigned_agent_id,context,"
@@ -80,6 +100,17 @@ async def reconcile_container_job_wait_on_conn(conn, *, job_id: UUID) -> str:
         )
         if episode is not None and episode.runtime_identity.backend != "kubernetes":
             return "none"
+        if not switch_on:
+            if episode is None:
+                return "none"
+            await apply_idle_transition_on_conn(
+                conn,
+                runtime=episode.runtime_identity,
+                event="exit",
+                expected_revision=revision,
+                expected_episode_id=episode.episode_id,
+            )
+            return "exited"
         wait_kind = container_job_wait_kind(
             status=row["status"],
             assigned_agent_id=row["assigned_agent_id"],

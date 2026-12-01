@@ -26,6 +26,8 @@ from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 from uuid import UUID
 
+import asyncpg
+
 from orchestrator.services.container_idle_settings import (
     container_idle_release_enabled,
 )
@@ -52,6 +54,14 @@ logger = logging.getLogger(__name__)
 
 
 _LABEL_SELECTOR = "srw.io/component=agent-workspace"
+
+# Jobs that hold an open container idle episode, whether or not their Pod is
+# still listed.
+_CONTAINER_EPISODE_HOLDERS = (
+    "SELECT id FROM jobs WHERE workspace_idle_episode IS NOT NULL "
+    "AND workspace_idle_episode#>>'{runtime_identity,backend}'='kubernetes' "
+    "ORDER BY id"
+)
 
 # Sentinel distinguishing "the bound-row lookup failed" (DB error / no DB) from
 # "the lookup succeeded and found no row". The distinction matters: a missing
@@ -370,37 +380,62 @@ class WorkspaceInstanceManager:
         return expected_workspace_shas()
 
     async def reconcile_idle_waits(self, instances: list[Instance]) -> dict[str, int]:
-        """Keep the idle episode of each bound job workspace Pod current.
+        """Keep the idle episode of each waiting container job current.
 
-        Called once per tick with the full instance list. Each instance gets
-        its own transaction; one failure is logged and does not stop the rest.
-        Does nothing, and opens no connection, with the switch off.
+        Called once per tick with the full instance list. The jobs reconciled
+        are, with the switch on, the listed bound job workspaces without a
+        volume (a workspace with a volume gets no episode), and, switch on or
+        off, every job that holds a ``kubernetes`` episode, found with one
+        query: that ends the episode of a job whose Pod is gone, and after the
+        switch is turned off ends them all. With the switch off and no such
+        job, that query is all this does.
+
+        Each job is reconciled once, in its own transaction with a 2 s lock
+        timeout; a job whose row stays locked is left for the next tick, and
+        one failure does not stop the rest.
         """
         counts = {"entered": 0, "rebound": 0, "exited": 0}
-        if self._db is None or not container_idle_release_enabled():
+        if self._db is None:
             return counts
-        for inst in instances:
-            labels = inst.metadata.get("labels")
-            if (
-                not isinstance(labels, dict)
-                or not labels.get("srw/job-id")
-                or "srw/thread-id" in labels
-                or _is_stateless_thread_instance(inst)
-                or not inst.bound_to
-                or inst.metadata.get("bound_row_missing")
-            ):
-                continue
-            try:
-                job_id = UUID(str(inst.bound_to))
-            except ValueError:
-                logger.debug("Idle wait: bound id %r is not a UUID", inst.bound_to)
-                continue
+        job_ids: dict[UUID, None] = {}
+        if container_idle_release_enabled():
+            for inst in instances:
+                labels = inst.metadata.get("labels")
+                if (
+                    not isinstance(labels, dict)
+                    or not labels.get("srw/job-id")
+                    or "srw/thread-id" in labels
+                    or _is_stateless_thread_instance(inst)
+                    or not inst.bound_to
+                    or inst.metadata.get("bound_row_missing")
+                    or not inst.metadata.get("volume_ephemeral", True)
+                ):
+                    continue
+                try:
+                    job_ids[UUID(str(inst.bound_to))] = None
+                except ValueError:
+                    logger.debug("Idle wait: bound id %r is not a UUID", inst.bound_to)
+        try:
+            async with self._db.acquire() as conn:
+                holders = await conn.fetch(_CONTAINER_EPISODE_HOLDERS)
+        except Exception:
+            logger.exception("Idle wait: could not list the jobs with an episode")
+            holders = []
+        for row in holders:
+            job_ids.setdefault(UUID(str(row["id"])), None)
+        for job_id in job_ids:
             try:
                 async with self._db.acquire() as conn:
                     async with conn.transaction():
+                        await conn.execute("SET LOCAL lock_timeout = '2s'")
                         outcome = await reconcile_container_job_wait_on_conn(
                             conn, job_id=job_id
                         )
+            except asyncpg.exceptions.LockNotAvailableError:
+                logger.info(
+                    "Idle wait: job %s stayed locked; left for the next tick", job_id
+                )
+                continue
             except Exception:
                 logger.exception("Idle wait reconcile failed for job %s", job_id)
                 continue

@@ -120,6 +120,46 @@ async def test_switch_off_writes_nothing(db, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_switch_off_ends_the_open_episode(db, monkeypatch):
+    job_id = await waiting_job(db, "pending_review")
+    assert await reconcile(db, job_id) == "entered"
+
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "false")
+    assert await reconcile(db, job_id) == "exited"
+    ended = await job_row(db, job_id)
+    assert ended["status"] == "pending_review"
+    assert ended["workspace_idle_revision"] == 2
+    assert ended["workspace_idle_episode"] is None
+
+    assert await reconcile(db, job_id) == "none"
+    assert await job_row(db, job_id) == ended
+
+
+@pytest.mark.asyncio
+async def test_a_wait_that_ended_while_the_switch_was_off_restarts_the_clock(
+    db, monkeypatch
+):
+    job_id = await waiting_job(db, "pending_review")
+    assert await reconcile(db, job_id) == "entered"
+    first = (await job_row(db, job_id))["workspace_idle_episode"]
+
+    # The switch goes off, the review starts and is handed back unseen.
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "false")
+    await set_status(db, job_id, "reviewing")
+    assert await reconcile(db, job_id) == "exited"
+    await set_status(db, job_id, "pending_review")
+    assert await reconcile(db, job_id) == "none"
+
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+    assert await reconcile(db, job_id) == "entered"
+    again = (await job_row(db, job_id))["workspace_idle_episode"]
+    assert again["episode_id"] != first["episode_id"]
+    assert datetime.fromisoformat(again["entered_at"]) > datetime.fromisoformat(
+        first["entered_at"]
+    )
+
+
+@pytest.mark.asyncio
 async def test_reconcile_enters_once(db):
     job_id = await waiting_job(db, "pending_review")
     assert await reconcile(db, job_id) == "entered"
@@ -324,8 +364,11 @@ async def test_snapshot_bookkeeping_does_not_move_the_revision(db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("switch", ["on", "off"])
 @pytest.mark.parametrize("status", ["pending_review", "reviewing"])
-async def test_a_vm_episode_is_left_alone(db, status):
+async def test_a_vm_episode_is_left_alone(db, monkeypatch, status, switch):
+    if switch == "off":
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
     job_id = await waiting_job(db, status)
     vm = RuntimeIdentity("job", str(job_id), "vm", str(uuid4()), str(uuid4()))
     async with db.acquire() as conn, conn.transaction():

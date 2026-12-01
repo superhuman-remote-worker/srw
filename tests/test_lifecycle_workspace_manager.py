@@ -7,9 +7,12 @@ job and thread workspace deletion.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
+import asyncpg
 import pytest
 
 from orchestrator.services.completion_lifecycle import LifecycleActionPermit
@@ -3292,6 +3295,7 @@ class TestReconcileIdleWaits:
         "orchestrator.services.lifecycle.workspace_manager."
         "reconcile_container_job_wait_on_conn"
     )
+    _LOGGER = "orchestrator.services.lifecycle.workspace_manager"
 
     @staticmethod
     def _inst(bound_to, labels, **metadata):
@@ -3302,23 +3306,95 @@ class TestReconcileIdleWaits:
             metadata={"labels": labels, **metadata},
         )
 
+    @staticmethod
+    def _holders(mgr, *job_ids):
+        """The jobs the episode-holder query returns; returns the connection."""
+        conn = mgr._db.acquire.return_value.__aenter__.return_value
+        conn.fetch = AsyncMock(return_value=[{"id": UUID(j)} for j in job_ids])
+        return conn
+
     @pytest.mark.asyncio
     async def test_switch_off_touches_no_row(self, monkeypatch):
         monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
         mgr, *_ = _make_manager()
+        conn = self._holders(mgr)
         recorder = AsyncMock(return_value="entered")
         with patch(self._TARGET, recorder):
             result = await mgr.reconcile_idle_waits(
                 [self._inst(self._JOB_A, {"srw/job-id": self._JOB_A})]
             )
+        # One query for the jobs that hold an episode, and nothing else.
+        assert conn.fetch.await_count == 1
+        assert "workspace_idle_episode" in conn.fetch.await_args.args[0]
+        mgr._db.acquire.assert_called_once()
+        conn.transaction.assert_not_called()
         recorder.assert_not_called()
-        mgr._db.acquire.assert_not_called()
         assert result == {"entered": 0, "rebound": 0, "exited": 0}
+
+    @pytest.mark.asyncio
+    async def test_switch_off_ends_the_episodes_of_unlisted_jobs(self, monkeypatch):
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        mgr, *_ = _make_manager()
+        self._holders(mgr, self._JOB_B)
+        recorder = AsyncMock(return_value="exited")
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [self._inst(self._JOB_A, {"srw/job-id": self._JOB_A})]
+            )
+        assert [str(c.kwargs["job_id"]) for c in recorder.await_args_list] == [
+            self._JOB_B
+        ]
+        assert result == {"entered": 0, "rebound": 0, "exited": 1}
+
+    @pytest.mark.asyncio
+    async def test_each_job_is_reconciled_once_under_a_lock_timeout(self, monkeypatch):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        mgr, *_ = _make_manager()
+        conn = self._holders(mgr, self._JOB_A, self._JOB_B)
+        steps = []
+        conn.execute = AsyncMock(side_effect=lambda sql: steps.append(sql))
+        recorder = AsyncMock(
+            side_effect=lambda _conn, *, job_id: steps.append(str(job_id)) or "kept"
+        )
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [self._inst(self._JOB_A, {"srw/job-id": self._JOB_A})]
+            )
+        timeout = "SET LOCAL lock_timeout = '2s'"
+        assert steps == [timeout, self._JOB_A, timeout, self._JOB_B]
+        assert result == {"entered": 0, "rebound": 0, "exited": 0}
+
+    @pytest.mark.asyncio
+    async def test_a_workspace_with_a_volume_gets_no_episode(self, monkeypatch):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        mgr, *_ = _make_manager()
+        self._holders(mgr)
+        recorder = AsyncMock(return_value="entered")
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [
+                    self._inst(
+                        self._JOB_A,
+                        {"srw/job-id": self._JOB_A},
+                        volume_ephemeral=False,
+                    ),
+                    self._inst(
+                        self._JOB_B,
+                        {"srw/job-id": self._JOB_B},
+                        volume_ephemeral=True,
+                    ),
+                ]
+            )
+        assert [str(c.kwargs["job_id"]) for c in recorder.await_args_list] == [
+            self._JOB_B
+        ]
+        assert result == {"entered": 1, "rebound": 0, "exited": 0}
 
     @pytest.mark.asyncio
     async def test_only_bound_job_workspaces_are_considered(self, monkeypatch):
         monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
         mgr, *_ = _make_manager()
+        self._holders(mgr)
         recorder = AsyncMock(return_value="kept")
         instances = [
             self._inst(self._JOB_A, {"srw/job-id": self._JOB_A}),
@@ -3349,6 +3425,7 @@ class TestReconcileIdleWaits:
     async def test_one_failure_does_not_stop_the_rest(self, monkeypatch):
         monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
         mgr, *_ = _make_manager()
+        self._holders(mgr)
         recorder = AsyncMock(side_effect=[RuntimeError("boom"), "entered"])
         with patch(self._TARGET, recorder):
             result = await mgr.reconcile_idle_waits(
@@ -3359,3 +3436,28 @@ class TestReconcileIdleWaits:
             )
         assert recorder.await_count == 2
         assert result == {"entered": 1, "rebound": 0, "exited": 0}
+
+    @pytest.mark.asyncio
+    async def test_a_locked_job_is_left_for_the_next_tick(self, monkeypatch, caplog):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        mgr, *_ = _make_manager()
+        self._holders(mgr)
+        recorder = AsyncMock(
+            side_effect=[
+                asyncpg.exceptions.LockNotAvailableError("lock timeout"),
+                "entered",
+            ]
+        )
+        caplog.set_level(logging.INFO, logger=self._LOGGER)
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [
+                    self._inst(self._JOB_A, {"srw/job-id": self._JOB_A}),
+                    self._inst(self._JOB_B, {"srw/job-id": self._JOB_B}),
+                ]
+            )
+        assert recorder.await_count == 2
+        assert result == {"entered": 1, "rebound": 0, "exited": 0}
+        records = [r for r in caplog.records if r.name == self._LOGGER]
+        assert [(r.levelno, r.exc_info) for r in records] == [(logging.INFO, None)]
+        assert self._JOB_A in records[0].getMessage()

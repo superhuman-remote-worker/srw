@@ -1,7 +1,8 @@
 """Settings for releasing idle container workspaces.
 
 Each function reads ``os.environ`` on every call. The switch gates opening
-episodes and starting releases; it never gates a wake or a restore.
+episodes and starting releases; it never gates a wake or a restore. Turned
+off, the next lifecycle tick ends the container idle episodes it opened.
 """
 
 import os
