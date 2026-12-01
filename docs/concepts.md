@@ -119,10 +119,15 @@ you to look at: a file from its workspace (Markdown, code, images, HTML pages,
 Office documents), and its **shared browser**.
 
 When an answer has a shape, such as a trend or a comparison, the agent answers in
-words and draws the chart on the Canvas in the same reply. The chart fits the
-pane, follows the light or dark theme and shows each value on hover; ask for a
-change ("make it a line chart") and it redraws. An Expert stops charting
-unasked with `interactive.proactive_visuals: false`.
+words and draws the chart on the Canvas in the same reply. The chart is a 16:9
+card, like a slide on a shared screen: the Canvas scales it to fit, a
+**Chart | Table** switch shows the numbers, it follows the light or dark theme
+and shows each value on hover. Ask for a change ("make it a line chart") and it
+redraws. An Expert stops charting unasked with
+`interactive.proactive_visuals: false`. A page the agent makes at a fixed size,
+such as a slide, is shown whole in the same way. The Canvas takes the larger
+side of the window when it opens; drag the divider to change the split, and the
+Cockpit keeps it on that device.
 
 The shared browser is the browser in the session's workspace, shown live in
 the Canvas. The agent and you take turns: choose **Take control** to click and

@@ -75,9 +75,10 @@ Ask the agent to present an existing artifact—for example, “Put
 Canvas is for authenticated persistent sessions with a compatible, readable
 workspace; it is not a worker-job view.
 
-When a new source is presented, Canvas opens automatically on desktop. On
-mobile, use the **Canvas** toggle or the **Open Canvas** action on the trusted
-tool card. Closing the pane is local to your view: it does not clear the shared
+When a new source is presented, Canvas opens automatically on desktop, on the
+larger side: 60 % of the width, with the chat on the rest. Drag the divider to
+change the split; the Cockpit keeps it on that device. On mobile, use the
+**Canvas** toggle or the **Open Canvas** action on the trusted tool card. Closing the pane is local to your view: it does not clear the shared
 source. Clearing Canvas removes the presentation pointer but does not delete
 the file, stop an application, or close a browser.
 
@@ -107,7 +108,15 @@ visualization, widget, or small game that needs CSS or inline JavaScript, the
 agent can explicitly choose `html-interactive` only when that value appears
 in its current `set_canvas` schema. `auto` never selects it. A chart is one
 `set_canvas` call that fills the `charts` skill's page template with the data
-and shows it with `html-interactive`. Interactive HTML runs in
+and shows it with `html-interactive`: a 16:9 card with the title, a sentence
+of context, the chart and its source, and a **Chart | Table** switch for the
+numbers. An interactive page can declare a fixed size in its head, such as
+`<meta name="srw-canvas-stage" content="1280x720">` for a 16:9 slide: Canvas
+lays it out at exactly that size and scales the whole page to fit, centred,
+so nothing scrolls or reflows. `content="960x540, fluid"` marks a page that
+also lays itself out at any size; on a pane too small to read it scaled
+(below half size), it is shown unscaled instead. The chart card is such a
+fluid page. Interactive HTML runs in
 an opaque, no-network sandbox with no forms, popups, storage, parent-page
 access, or external and sibling resources; every CSS, script, image, and font
 must be in the one bounded HTML file. It is an isolated artifact, not a live
