@@ -1776,8 +1776,23 @@ class JobControlOperations:
                         job_id, workspace_context_key
                     ):
                         raise HTTPException(409, "Workspace cleanup is still pending")
+                # A released workspace keeps its ``suspended`` record; the
+                # dispatcher restores its snapshot instead of starting empty.
+                released_workspace = (
+                    resume_context.get(workspace_context_key)
+                    if workspace_context_key == "workspace_container"
+                    and isinstance(resume_context, dict)
+                    else None
+                )
+                workspace_asleep = (
+                    isinstance(released_workspace, dict)
+                    and released_workspace.get("status") == "suspended"
+                    and released_workspace.get("_snapshot_restore_required") is True
+                )
                 return await _queue_for_dispatch(
-                    f"No live {missing_workspace} workspace — queued for re-provisioning",
+                    "Workspace asleep — queued; it is restored before the agent continues"
+                    if workspace_asleep
+                    else f"No live {missing_workspace} workspace — queued for re-provisioning",
                     workspace_preflight_required=True,
                     workspace_context_key=workspace_context_key,
                     control_claim=control_claim,
