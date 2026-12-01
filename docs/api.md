@@ -89,7 +89,14 @@ skill, connector or model through its own route (for example
 `PATCH /api/projects/{id}`) still needs `admin`.
 
 Tokens cannot create or change other tokens, SSH keys or MCP tokens, and they
-cannot open WebSocket connections.
+cannot open WebSocket connections. The same holds for an MCP token: access
+tokens are created, listed, rotated and revoked only by a signed-in user in
+the Cockpit.
+
+A scope allows a kind of request; your role in a project still applies. To
+rename, pause, resume, cancel or approve a job in a project, or to reply to
+its agent, you must own the job or be an editor or owner of the project.
+A viewer reads, and gets `403` on these requests.
 
 ## Jobs
 
@@ -159,6 +166,11 @@ is useful for setting automations up from a script or keeping a copy of them.
 | `POST /api/automations/{id}/pause` | Stops the schedule. |
 | `POST /api/automations/{id}/resume` | Starts the schedule again from now. |
 | `GET /api/automations/{id}/runs` | Lists the jobs the automation started, newest first. |
+
+When a scheduled run cannot start, for example because the automation's owner
+left its project or its expert no longer exists, the automation keeps its
+schedule and its `last_status` says why. `run-now` answers `409` with the same
+reason.
 
 A scheduled automation:
 
