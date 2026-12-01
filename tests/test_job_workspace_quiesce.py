@@ -146,6 +146,83 @@ def test_tree_mode_never_reaches_the_protected_set():
     assert 302 not in _targets(processes, tree_root=1)
 
 
+def test_a_zombie_is_not_a_target():
+    processes = [
+        *SESSION,
+        Proc(50, 1, AGENT, ("chromium",), "Z"),
+        Proc(51, 1, AGENT, ("vim", "notes.md")),
+        Proc(500, 1, AGENT, ("bash",)),
+        Proc(501, 500, AGENT, ("sleep", "30"), "Z"),
+        Proc(502, 500, AGENT, ("sleep", "30"), "X"),
+        Proc(503, 500, AGENT, ("sleep", "30")),
+    ]
+
+    assert _targets(processes) == [51, 500, 503]
+    assert _targets(processes, tree_root=500) == [500, 503]
+
+
+# --- IDE terminals (ruling P12) ----------------------------------------------
+
+_BOOTSTRAP_FORK = (
+    "/usr/lib/code-server/lib/node",
+    "/usr/lib/code-server/lib/vscode/out/bootstrap-fork",
+)
+PTY_HOST_ARGV = (
+    *_BOOTSTRAP_FORK,
+    "--type=ptyHost",
+    "--logsPath",
+    "/var/lib/code-server/logs/20261202T000000",
+)
+EXTENSION_HOST_ARGV = (*_BOOTSTRAP_FORK, "--type=extensionHost", "--transformURIs")
+
+
+def test_what_an_ide_terminal_started_is_a_target():
+    processes = [
+        *SESSION,
+        Proc(40, 1, 0, ("su", "-s", "/bin/sh", "agent-host", "-c", "…")),
+        Proc(41, 40, AGENT, CODE_SERVER_ARGV),
+        Proc(42, 41, AGENT, PTY_HOST_ARGV),
+        Proc(43, 42, AGENT, ("/bin/bash", "--login")),
+        Proc(44, 43, AGENT, ("npm", "run", "build")),
+        Proc(45, 44, AGENT, ("node", "build.js")),
+        Proc(46, 41, AGENT, EXTENSION_HOST_ARGV),
+        Proc(47, 46, AGENT, ("node", "/var/lib/code-server/extensions/x/server.js")),
+    ]
+
+    # The terminal's shell and what it started; never code-server, the pty
+    # host itself, or the extension host and its language server.
+    assert _targets(processes) == [43, 44, 45]
+
+
+def test_a_pty_host_outside_code_server_changes_nothing():
+    processes = [
+        *SESSION,
+        Proc(80, 1, AGENT, PTY_HOST_ARGV),
+        Proc(81, 80, AGENT, ("bash",)),
+        Proc(82, 81, AGENT, ("make",)),
+    ]
+
+    assert _targets(processes) == [80, 81, 82]
+
+
+def test_the_programs_own_chain_through_an_ide_terminal_stays_protected():
+    processes = [
+        Proc(1, 0, 0, ("/bin/sh", "/usr/local/bin/workspace-entrypoint.sh")),
+        Proc(40, 1, 0, ("su", "-s", "/bin/sh", "agent-host", "-c", "…")),
+        Proc(41, 40, AGENT, CODE_SERVER_ARGV),
+        Proc(42, 41, AGENT, PTY_HOST_ARGV),
+        Proc(43, 42, AGENT, ("/bin/bash", "--login")),
+        Proc(44, 43, AGENT, ("/usr/bin/python3", "-I", "-", "uid")),
+        Proc(45, 43, AGENT, ("tail", "-f", "build.log")),
+        Proc(46, 42, AGENT, ("/bin/bash", "--login")),
+        Proc(47, 46, AGENT, ("pytest",)),
+    ]
+
+    assert program.select_targets(
+        processes, self_pid=44, uid=AGENT, tree_root=None
+    ) == [45, 46, 47]
+
+
 # --- the interlock for ``uid`` mode -----------------------------------------
 
 
@@ -317,6 +394,7 @@ def test_the_program_constants():
     assert program.WORKSPACE_HOME == retirement.WORKSPACE_HOME
     assert (program.TERM_WAIT_SECONDS, program.KILL_WAIT_SECONDS) == (10.0, 5.0)
     assert program.POLL_SECONDS == 0.2
+    assert program.PTY_HOST_ARG == "--type=ptyHost"
 
 
 # --- the wrapper -------------------------------------------------------------
@@ -548,6 +626,154 @@ def test_a_wrong_argument_is_refused(monkeypatch, argv):
     assert program.main(argv) == 2
 
 
+# --- the stop rescans: scripted process tables, os.kill recorded -------------
+
+#: Above any pid_max (at most 2**22): never a real process.
+FAKE = 9_000_000
+TERM, KILL = signal.SIGTERM, signal.SIGKILL
+
+
+@pytest.fixture
+def scans(monkeypatch):
+    """Scripted scans for the stop, and os.kill replaced by a recorder.
+
+    Each scan takes the next table; the last one repeats.
+    """
+    tables = []
+    sent = []
+
+    def read():
+        return list(tables.pop(0) if len(tables) > 1 else tables[0])
+
+    def record(pid, sig):
+        assert pid >= FAKE, f"would have signalled a real process: {pid}"
+        sent.append((pid, sig))
+
+    monkeypatch.setattr(program, "read_processes", read)
+    monkeypatch.setattr(os, "kill", record)
+    monkeypatch.setattr(program, "POLL_SECONDS", 0)
+    return tables, sent
+
+
+def _stop(tree_root=FAKE):
+    return program.stop_processes(self_pid=303, uid=AGENT, tree_root=tree_root)
+
+
+def test_a_target_that_appears_in_a_later_scan_gets_sigterm(scans):
+    tables, sent = scans
+    root, writer, late = FAKE, FAKE + 1, FAKE + 2
+    tables += [
+        [Proc(root, 1, AGENT, ("bash",)), Proc(writer, root, AGENT, ("w",))],
+        [
+            Proc(root, 1, AGENT, ("bash",)),
+            Proc(writer, root, AGENT, ("w",)),
+            Proc(late, writer, AGENT, ("sleep",)),
+        ],
+        [],
+    ]
+
+    assert _stop() == (3, [])
+    assert sent == [(root, TERM), (writer, TERM), (late, TERM)]
+
+
+def test_a_target_that_appears_only_in_the_kill_phase_gets_sigkill(scans, monkeypatch):
+    tables, sent = scans
+    monkeypatch.setattr(program, "TERM_WAIT_SECONDS", 0)
+    root, late = FAKE, FAKE + 1
+    tables += [
+        [Proc(root, 1, AGENT, ("bash",))],
+        [Proc(root, 1, AGENT, ("bash",))],
+        [Proc(root, 1, AGENT, ("bash",)), Proc(late, root, AGENT, ("sleep",))],
+        [],
+    ]
+
+    assert _stop() == (2, [])
+    assert sent == [(root, TERM), (root, KILL), (late, KILL)]
+
+
+def test_a_process_left_in_the_last_scan_is_a_survivor(scans, monkeypatch, capsys):
+    tables, sent = scans
+    monkeypatch.setattr(program, "TERM_WAIT_SECONDS", 0)
+    monkeypatch.setattr(program, "KILL_WAIT_SECONDS", 0)
+    tables += [[Proc(FAKE, 1, AGENT, ("bash",))]]
+
+    assert program.main(["prog", f"tree:{FAKE}"]) == 3
+    assert sent == [(FAKE, TERM), (FAKE, KILL)]
+    assert json.loads(capsys.readouterr().out) == {"targets": 1, "survivors": 1}
+
+
+def test_a_target_that_turns_zombie_is_gone(scans):
+    tables, sent = scans
+    tables += [
+        [Proc(FAKE, 1, AGENT, ("bash",))],
+        [Proc(FAKE, 1, AGENT, ("bash",), "Z")],
+    ]
+
+    assert _stop() == (1, [])
+    assert sent == [(FAKE, TERM)]
+
+
+def test_a_target_that_left_the_tree_is_still_stopped_and_counted(scans, monkeypatch):
+    tables, sent = scans
+    monkeypatch.setattr(program, "TERM_WAIT_SECONDS", 0)
+    monkeypatch.setattr(program, "KILL_WAIT_SECONDS", 0)
+    root, writer, child = FAKE, FAKE + 1, FAKE + 2
+    tables += [
+        [Proc(root, 1, AGENT, ("bash",)), Proc(writer, root, AGENT, ("w",))],
+        # The root died: the writer was re-parented out of the tree and
+        # started a child.
+        [Proc(writer, 1, AGENT, ("w",)), Proc(child, writer, AGENT, ("sleep",))],
+        [Proc(writer, 1, AGENT, ("w",))],
+    ]
+
+    assert _stop() == (3, [writer])
+    assert sent == [(root, TERM), (writer, TERM), (writer, KILL), (child, KILL)]
+
+
+def test_a_target_that_cannot_be_read_counts_as_alive(scans, monkeypatch):
+    tables, sent = scans
+    monkeypatch.setattr(program, "TERM_WAIT_SECONDS", 0)
+    monkeypatch.setattr(program, "KILL_WAIT_SECONDS", 0)
+    tables += [
+        [Proc(FAKE, 1, AGENT, ("bash",))],
+        [Proc(FAKE, 0, -1, (), program.UNREADABLE)],
+    ]
+
+    assert _stop() == (1, [FAKE])
+    assert sent == [(FAKE, TERM), (FAKE, KILL)]
+
+
+def test_a_status_that_cannot_be_read_is_unreadable_and_a_vanished_one_is_gone(
+    monkeypatch,
+):
+    def unreadable(_pid):
+        raise PermissionError
+
+    def vanished(_pid):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(program, "_status_fields", unreadable)
+    assert program._read_proc(FAKE) == Proc(FAKE, 0, -1, (), program.UNREADABLE)
+    monkeypatch.setattr(program, "_status_fields", vanished)
+    assert program._read_proc(FAKE) is None
+
+
+def test_the_stop_never_signals_pid_1_or_itself(scans):
+    tables, sent = scans
+    tables += [
+        [
+            Proc(FAKE, 1, AGENT, ("bash",)),
+            Proc(1, FAKE, AGENT, ("init",)),
+            Proc(os.getpid(), FAKE, AGENT, ("python3",)),
+            Proc(FAKE + 1, FAKE, AGENT, ("sleep",)),
+        ],
+        [],
+    ]
+
+    assert _stop() == (2, [])
+    assert sent == [(FAKE, TERM), (FAKE + 1, TERM)]
+
+
 _WRITER = r"""
 import sqlite3, sys, time
 db = sqlite3.connect(sys.argv[1], isolation_level=None)
@@ -676,3 +902,79 @@ def test_a_writer_is_stopped_and_the_archive_is_whole(tmp_path):
     with closing(sqlite3.connect(copy)) as db:
         assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert db.execute("SELECT count(*) FROM rows").fetchone()[0] >= 100
+
+
+# A shell loop that starts a new ``sleep 30`` every 0.1 s, in a tree the test
+# starts. On SIGTERM it finishes its turn and then forks two more children,
+# both after the program started: only a rescan can find them. (It traps the
+# signal on purpose: a child forked in the instant before its parent dies is
+# re-parented out of the tree unseen, which no scan of a tree can catch; in
+# ``uid`` mode that child is a target anyway.)
+_FORKING_TREE = r"""
+trap 'stopping=1' TERM
+while [ -z "$stopping" ]; do sleep 30 & sleep 0.1; done
+sleep 30 &
+sleep 1
+"""
+
+
+def _alive_in_session(session):
+    """The pids of the session's processes that are neither zombie nor dead."""
+    alive = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="utf-8", errors="replace") as f:
+                fields = f.read().rpartition(")")[2].split()
+        except OSError:
+            continue
+        if int(fields[3]) == session and fields[0] not in ("Z", "X"):
+            alive.append(int(name))
+    return alive
+
+
+def test_processes_forked_after_the_start_are_stopped_too():
+    wrapper = subprocess.Popen(
+        ["bash", "-c", _FORKING_TREE],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while (
+            len(
+                [
+                    proc
+                    for proc in program.read_processes()
+                    if proc.ppid == wrapper.pid and proc.argv == ("sleep", "30")
+                ]
+            )
+            < 3
+        ):
+            assert time.monotonic() < deadline, "the loop never forked"
+            # Read from /proc, never poll(): the wrapper stays unreaped, so
+            # its pid, the group and session id, cannot pass to another one.
+            assert _running(wrapper.pid), "the loop ended by itself"
+            time.sleep(0.05)
+
+        # By file path, in isolated mode, in a process of its own.
+        stopped = subprocess.run(
+            [sys.executable, "-I", str(PROGRAM_FILE), f"tree:{wrapper.pid}"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+        assert stopped.returncode == 0, stopped.stderr
+        report = json.loads(stopped.stdout)
+        assert report["survivors"] == 0
+        # The loop, its three sleeps and the two forked after the signal.
+        assert report["targets"] >= 5
+        assert _alive_in_session(wrapper.pid) == []
+    finally:
+        # Only this test's own group, its leader unreaped until wait().
+        with suppress(ProcessLookupError):
+            os.killpg(wrapper.pid, signal.SIGKILL)
+        wrapper.wait(timeout=10)

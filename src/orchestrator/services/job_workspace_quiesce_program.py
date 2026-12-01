@@ -17,16 +17,24 @@ Modes (``argv[1]``):
   pid and for any of its ancestors: a tree rooted at an ancestor holds every
   sibling of the caller.
 
-Protected: this program and its ancestors (the SSH session that runs it),
-and code-server (a process whose argv holds ``--user-data-dir`` followed by
-``/var/lib/code-server``) with all its descendants.
+Protected: this program and its ancestors (the SSH session that runs it), in
+every case; and code-server (a process whose argv holds ``--user-data-dir``
+followed by ``/var/lib/code-server``) with its descendants, except what an
+IDE terminal started: below a descendant of code-server whose argv holds
+``--type=ptyHost`` (the process that owns the IDE's terminals, which itself
+stays protected), the terminal's shell and everything under it are targets.
 
-Stopping: SIGTERM to every target, up to 10 s for them to go, SIGKILL to
-those left, up to 5 s more. A zombie counts as gone; a process that cannot be
-inspected counts as alive.
+Stopping: every poll reads the process table again and selects the targets
+again, so a process started after the program began is found too. SIGTERM
+goes once to every target a scan finds, until a scan finds none or 10 s have
+passed; then SIGKILL the same way for up to 5 s. A pid that was once a
+target stays one while it lives, and so do its descendants: in ``tree:<pid>``
+mode a child whose parent died is re-parented out of the tree, and is still
+stopped and counted. The survivors are the targets the last scan found. A
+zombie counts as gone; a process whose status cannot be read counts as alive.
 
-Exit status: 0 when no target is left, 3 when some are, 2 for a wrong
-argument or a refused mode.
+Exit status: 0 when the last scan found no target, 3 when it found some, 2
+for a wrong argument or a refused mode.
 
 The file stands alone: the standard library only, no syntax or library
 feature newer than Python 3.9, nothing read from the orchestrator.
@@ -47,12 +55,21 @@ WORKSPACE_HOME = "/home/agent-host"
 #: code-server's data directory in the workspace image; the argv rule
 #: protects the code-server the entrypoint starts with it.
 CODE_SERVER_DATA_DIR = "/var/lib/code-server"
+#: How code-server starts the process that owns its terminals (VS Code's pty
+#: host, ``bootstrap-fork --type=ptyHost``). What that process started is a
+#: target. When code-server starts it without this marker, those processes
+#: simply stay protected with the rest of code-server.
+PTY_HOST_ARG = "--type=ptyHost"
 
-#: How long the targets get after SIGTERM, and after SIGKILL; read when the
-#: stop runs.
+#: How long the targets get after SIGTERM, and after SIGKILL, and how often
+#: the table is read again; read when the stop runs.
 TERM_WAIT_SECONDS = 10.0
 KILL_WAIT_SECONDS = 5.0
 POLL_SECONDS = 0.2
+
+#: :attr:`Proc.state` of a process whose status could not be read.
+UNREADABLE = "?"
+_GONE_STATES = ("Z", "X")
 
 EXIT_STOPPED = 0
 EXIT_REFUSED = 2
@@ -63,13 +80,17 @@ EXIT_SURVIVORS = 3
 class Proc:
     """One process as ``/proc`` shows it."""
 
-    # Declared by hand: the dataclass option for slots needs Python 3.10.
-    __slots__ = ("pid", "ppid", "uid", "argv")
-
     pid: int
     ppid: int
     uid: int
     argv: tuple[str, ...]
+    #: The first letter of ``State:``. "Z" (zombie) and "X" (dead) are gone;
+    #: :data:`UNREADABLE` counts as alive.
+    state: str = "S"
+
+
+def _is_live(proc: Proc) -> bool:
+    return not proc.state.startswith(_GONE_STATES)
 
 
 def _status_fields(pid: int) -> dict[str, str]:
@@ -86,14 +107,22 @@ def _status_fields(pid: int) -> dict[str, str]:
 
 
 def _read_proc(pid: int) -> Proc | None:
-    """One process, or None when it is gone or its status cannot be read."""
+    """One process, or None when it is gone."""
 
     try:
         fields = _status_fields(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError:
+        fields = {}
+    try:
         uid = int(fields["Uid"].split()[0])
         ppid = int(fields["PPid"])
-    except (OSError, KeyError, IndexError, ValueError):
-        return None
+        state = fields["State"][:1] or UNREADABLE
+    except (KeyError, IndexError, ValueError):
+        # Owner and parent unknown: never a new target, but a pid that was
+        # one stays alive while it is there.
+        return Proc(pid=pid, ppid=0, uid=-1, argv=(), state=UNREADABLE)
     try:
         with open("/proc/%d/cmdline" % pid, "rb") as handle:
             raw = handle.read()
@@ -104,11 +133,11 @@ def _read_proc(pid: int) -> Proc | None:
     if parts and parts[-1] == b"":
         parts.pop()
     argv = tuple(part.decode("utf-8", "surrogateescape") for part in parts)
-    return Proc(pid=pid, ppid=ppid, uid=uid, argv=argv)
+    return Proc(pid=pid, ppid=ppid, uid=uid, argv=argv, state=state)
 
 
 def read_processes() -> list[Proc]:
-    """Every process this program can read in ``/proc``.
+    """Every process in ``/proc``, zombies included.
 
     A process that ended between the listing and the read is simply gone.
     """
@@ -142,37 +171,72 @@ def _subtree(roots: list[int], children: dict[int, list[int]]) -> set[int]:
     return found
 
 
+def _below(roots: list[int], children: dict[int, list[int]]) -> set[int]:
+    """The strict descendants of ``roots``."""
+
+    return _subtree(
+        [child for root in roots for child in children.get(root, ())], children
+    )
+
+
+def _protected(
+    processes: list[Proc], *, self_pid: int, children: dict[int, list[int]]
+) -> set[int]:
+    by_pid = {proc.pid: proc for proc in processes}
+    ancestry = set()
+    pid = self_pid
+    while pid > 0 and pid not in ancestry:
+        ancestry.add(pid)
+        if pid not in by_pid:
+            break
+        pid = by_pid[pid].ppid
+
+    code_servers = [proc.pid for proc in processes if _is_code_server(proc.argv)]
+    below_code_server = _below(code_servers, children)
+    pty_hosts = [
+        proc.pid
+        for proc in processes
+        if proc.pid in below_code_server and PTY_HOST_ARG in proc.argv
+    ]
+    terminals = _below(pty_hosts, children)
+    ide = (set(code_servers) | below_code_server) - terminals
+    return ide | ancestry
+
+
+def _select(
+    processes: list[Proc],
+    *,
+    self_pid: int,
+    uid: int,
+    tree_root: int | None,
+    watched: set[int],
+) -> list[int]:
+    children: dict[int, list[int]] = {}
+    for proc in processes:
+        children.setdefault(proc.ppid, []).append(proc.pid)
+    if tree_root is None:
+        candidates = {proc.pid for proc in processes if proc.uid == uid} | watched
+    else:
+        candidates = _subtree([tree_root, *watched], children)
+    live = {proc.pid for proc in processes if _is_live(proc)}
+    protected = _protected(processes, self_pid=self_pid, children=children)
+    return sorted((candidates & live) - protected)
+
+
 def select_targets(
     processes: list[Proc], *, self_pid: int, uid: int, tree_root: int | None
 ) -> list[int]:
     """The pids to stop, in ascending order.
 
     ``tree_root`` None selects every process of ``uid``; a pid selects that
-    process and its descendants. Either way the protected set is left out:
-    ``self_pid`` with its ancestors, and code-server with its descendants.
+    process and its descendants. A zombie is never a target, and neither is
+    the protected set: ``self_pid`` with its ancestors, and code-server with
+    its descendants but what its IDE terminals started.
     """
 
-    by_pid = {proc.pid: proc for proc in processes}
-    children: dict[int, list[int]] = {}
-    for proc in processes:
-        children.setdefault(proc.ppid, []).append(proc.pid)
-
-    protected = set()
-    pid = self_pid
-    while pid > 0 and pid not in protected:
-        protected.add(pid)
-        if pid not in by_pid:
-            break
-        pid = by_pid[pid].ppid
-    protected |= _subtree(
-        [proc.pid for proc in processes if _is_code_server(proc.argv)], children
+    return _select(
+        processes, self_pid=self_pid, uid=uid, tree_root=tree_root, watched=set()
     )
-
-    if tree_root is None:
-        candidates = {proc.pid for proc in processes if proc.uid == uid}
-    else:
-        candidates = _subtree([tree_root], children) & set(by_pid)
-    return sorted(candidates - protected)
 
 
 def uid_mode_allowed(home: str = WORKSPACE_HOME) -> bool:
@@ -220,51 +284,74 @@ def _tree_root(value: str) -> int | None:
     return pid
 
 
-def _is_alive(pid: int) -> bool:
-    """False once the process is gone or a zombie; True when it cannot be read."""
-
-    try:
-        state = _status_fields(pid).get("State", "")
-    except (FileNotFoundError, ProcessLookupError):
-        return False
-    except OSError:
-        return True
-    return not state.startswith(("Z", "X"))
-
-
 def _send(pids: list[int], sig: int) -> None:
+    own = os.getpid()
     for pid in pids:
+        # Never this program, and never 0 or a negative pid, for which
+        # kill(2) reaches a whole process group or every process it may.
+        if pid <= 1 or pid == own:
+            continue
         try:
             os.kill(pid, sig)
         except ProcessLookupError:
             pass
         except PermissionError:
-            # It stays alive and is counted as a survivor.
+            # It stays alive, and a scan counts it.
             pass
 
 
-def _wait_gone(pids: list[int], seconds: float) -> list[int]:
+def _signal_until_none(scan, targets: list[int], sig: int, seconds: float) -> list[int]:
+    """Send ``sig`` once to every target a scan finds, until a scan finds
+    none or ``seconds`` have passed; the targets of the last scan."""
+
+    signalled = set()
     deadline = time.monotonic() + seconds
-    alive = [pid for pid in pids if _is_alive(pid)]
-    while alive and time.monotonic() < deadline:
+    while targets:
+        _send([pid for pid in targets if pid not in signalled], sig)
+        signalled.update(targets)
         time.sleep(POLL_SECONDS)
-        alive = [pid for pid in alive if _is_alive(pid)]
-    return alive
+        targets = scan()
+        if time.monotonic() >= deadline:
+            break
+    return targets
 
 
-def stop_processes(targets: list[int]) -> list[int]:
-    """SIGTERM, wait, SIGKILL to those left, wait; the pids still alive."""
+def stop_processes(
+    *, self_pid: int, uid: int, tree_root: int | None
+) -> tuple[int, list[int]]:
+    """Stop the targets until a fresh scan finds none.
+
+    Returns how many processes were a target at some point, and the targets
+    the last scan found.
+    """
 
     own = os.getpid()
-    # Never this program, and never 0 or a negative pid, for which kill(2)
-    # reaches a whole process group or every process the caller may signal.
-    alive = [pid for pid in targets if pid > 1 and pid != own]
-    _send(alive, signal.SIGTERM)
-    alive = _wait_gone(alive, TERM_WAIT_SECONDS)
-    if alive:
-        _send(alive, signal.SIGKILL)
-        alive = _wait_gone(alive, KILL_WAIT_SECONDS)
-    return alive
+    watched = set()
+    ever = set()
+
+    def scan() -> list[int]:
+        processes = read_processes()
+        # A pid seen gone never comes back as the same process.
+        watched.intersection_update(proc.pid for proc in processes if _is_live(proc))
+        targets = [
+            pid
+            for pid in _select(
+                processes,
+                self_pid=self_pid,
+                uid=uid,
+                tree_root=tree_root,
+                watched=watched,
+            )
+            if pid > 1 and pid != own
+        ]
+        watched.update(targets)
+        ever.update(targets)
+        return targets
+
+    left = _signal_until_none(scan, scan(), signal.SIGTERM, TERM_WAIT_SECONDS)
+    if left:
+        left = _signal_until_none(scan, left, signal.SIGKILL, KILL_WAIT_SECONDS)
+    return len(ever), left
 
 
 def _refuse(reason: str) -> int:
@@ -287,11 +374,10 @@ def main(argv: list[str]) -> int:
     else:
         return _refuse("expected one argument, uid or tree:<pid>")
 
-    targets = select_targets(
-        read_processes(), self_pid=os.getpid(), uid=os.getuid(), tree_root=tree_root
+    targets, survivors = stop_processes(
+        self_pid=os.getpid(), uid=os.getuid(), tree_root=tree_root
     )
-    survivors = stop_processes(targets)
-    print(json.dumps({"targets": len(targets), "survivors": len(survivors)}))
+    print(json.dumps({"targets": targets, "survivors": len(survivors)}))
     return EXIT_SURVIVORS if survivors else EXIT_STOPPED
 
 
