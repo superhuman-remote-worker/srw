@@ -213,6 +213,13 @@ test.describe('File-backed HTML Canvas production-browser conformance', () => {
           () => document.documentElement.scrollWidth <= document.documentElement.clientWidth,
         ),
       ).toBe(true);
+      // The page fits the pane like a shared screen: title, plot and source
+      // are on the first screen; the numbers follow below.
+      expect(
+        await frame.evaluate(
+          () => document.querySelector('#source')!.getBoundingClientRect().bottom <= window.innerHeight,
+        ),
+      ).toBe(true);
       const smallest = await frame.evaluate(() =>
         Math.min(
           ...Array.from(document.querySelectorAll('text, p, li, h1, summary')).map(node =>

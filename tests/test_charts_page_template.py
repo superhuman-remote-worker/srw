@@ -176,7 +176,7 @@ def test_the_template_ships_with_an_empty_slot_and_a_version():
     start = TEMPLATE.index("data-srw-data>") + len("data-srw-data>")
     assert TEMPLATE[start : TEMPLATE.index("</script>", start)] == "null"
     assert (
-        '<meta name="srw-chart-template" content="charts/templates/chart.html v1">'
+        '<meta name="srw-chart-template" content="charts/templates/chart.html v2">'
         in TEMPLATE
     )
     assert '<meta name="color-scheme" content="light dark">' in TEMPLATE

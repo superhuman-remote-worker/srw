@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="srw-chart-template" content="charts/templates/chart.html v1">
+<meta name="srw-chart-template" content="charts/templates/chart.html v2">
 <title>Chart</title>
 <style>
 /* House chart palette (skills/charts/scripts/chartkit.py COLORS and
@@ -56,13 +56,17 @@
   }
 }
 * { box-sizing: border-box; }
+/* The gutter is kept so a scrollbar showing up never changes the width the
+   chart was fitted to. */
+html { scrollbar-gutter: stable; }
 html, body { margin: 0; background: var(--bg); color: var(--ink); }
 body {
   font: 14px/1.45 system-ui, -apple-system, "Segoe UI", "Noto Sans", Roboto, sans-serif;
   padding: 16px 18px 20px;
   overflow-wrap: anywhere;
 }
-figure { margin: 0; max-width: 100%; }
+/* Centred: a wide, short pane gets a narrower figure (see fit()). */
+figure { margin: 0 auto; max-width: 100%; }
 figcaption h1 { font-size: 17px; line-height: 1.3; margin: 0 0 4px; font-weight: 600; }
 figcaption p { margin: 0 0 10px; color: var(--muted); }
 .legend { list-style: none; margin: 0 0 6px; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--muted); }
@@ -131,6 +135,21 @@ th { font-weight: 600; }
   var model = null;
   var layout = null;
   var active = -1;
+
+  // The Canvas is a shared screen: the title, the plot and the source fit the
+  // visible height, the plot stays between ASPECT_TALL and ASPECT_FLAT (width
+  // to height), and a wide, short pane gets a narrower, centred figure instead
+  // of a flat strip. The numbers follow below, like the table of a report page.
+  var ASPECT_FLAT = 2.2;
+  var ASPECT_TALL = 1.6;
+  var MIN_PLOT_HEIGHT = 220;
+  var MIN_FIGURE_WIDTH = 480;
+  var MAX_FIGURE_WIDTH = 1440;
+  var OPEN_TABLE_ROWS = 120;
+  var MAX_DOTTED_POINTS = 24;
+  var figure = doc.getElementById("chart");
+  var tableBox = doc.getElementById("table-box");
+  var tableLabel = doc.getElementById("table-label");
 
   function el(name, attrs, parent) {
     var node = doc.createElementNS(SVG_NS, name);
@@ -215,7 +234,9 @@ th { font-weight: 600; }
         return new Intl.NumberFormat(loc, compact ? { notation: "compact", maximumFractionDigits: 1 } : { maximumFractionDigits: decimals });
       },
       shortDate: grain ? dateFormat(short[grain]) : null,
-      longDate: grain ? dateFormat(long[grain]) : null
+      longDate: grain ? dateFormat(long[grain]) : null,
+      // Axis labels of daily or weekly dates, one per month.
+      monthDate: grain ? dateFormat(short.month) : null
     };
   }
 
@@ -265,6 +286,7 @@ th { font-weight: 600; }
       stacked: d.stacked === true && series.length > 1 && kind !== "line",
       x: x,
       times: isDate ? times : null,
+      grain: grain,
       series: series,
       marked: marked,
       anyHighlighted: series.some(function (s) { return s.highlight; }),
@@ -335,7 +357,8 @@ th { font-weight: 600; }
         html("td", v === null || v === undefined ? "–" : m.fmt.number.format(v), row);
       });
     });
-    if (m.kind === "table" || m.fatal) {
+    // Open under the chart like the table of a report page, unless it is long.
+    if (m.kind === "table" || m.fatal || m.x.length <= OPEN_TABLE_ROWS) {
       doc.getElementById("table-box").open = true;
       doc.getElementById("table-label").textContent = "The numbers";
     }
@@ -395,12 +418,107 @@ th { font-weight: 600; }
       var t0 = m.times[0], t1 = m.times[n - 1];
       var span = t1 - t0 || 1;
       var inset = Math.min(band / 2, 12);
+      var atTime = function (t) { return left + inset + (t - t0) / span * (right - left - 2 * inset); };
       return {
         band: (right - left - 2 * inset) / Math.max(1, n - 1),
-        at: function (i) { return left + inset + (m.times[i] - t0) / span * (right - left - 2 * inset); }
+        at: function (i) { return atTime(m.times[i]); },
+        atTime: atTime
       };
     }
     return { band: band, at: function (i) { return left + band * (i + 0.5); } };
+  }
+
+  // ---- fitting the pane -------------------------------------------------
+
+  function contentWidth() {
+    var s = getComputedStyle(doc.body);
+    return Math.max(240, Math.floor(doc.documentElement.clientWidth - parseFloat(s.paddingLeft) - parseFloat(s.paddingRight)));
+  }
+
+  // Everything on the first screen but the plot: the body's padding, the
+  // caption, legend, error and source, and the line that opens the numbers.
+  function chromeHeight() {
+    var s = getComputedStyle(doc.body);
+    var table = tableBox.hidden ? 0 : tableBox.offsetHeight - tableLabel.offsetHeight;
+    return parseFloat(s.paddingTop) + parseFloat(s.paddingBottom) +
+      figure.offsetHeight - plot.parentNode.offsetHeight - table + 4;
+  }
+
+  // The figure's width and the plot's height for this pane (the plot is empty
+  // while this measures).
+  function fit(full) {
+    var cap = Math.min(full, MAX_FIGURE_WIDTH);
+    figure.style.maxWidth = cap < full ? cap + "px" : "";
+    var room = window.innerHeight - chromeHeight();
+    var width = cap;
+    if (room >= MIN_PLOT_HEIGHT) {
+      width = Math.min(cap, Math.max(Math.min(cap, MIN_FIGURE_WIDTH), Math.floor(room * ASPECT_FLAT)));
+    }
+    figure.style.maxWidth = width < full ? width + "px" : "";
+    // A narrower figure can wrap the caption onto more lines.
+    room = window.innerHeight - chromeHeight();
+    var height = Math.max(MIN_PLOT_HEIGHT, clamp(room, width / ASPECT_FLAT, width / ASPECT_TALL));
+    return { width: width, height: Math.round(height) };
+  }
+
+  // The x values that get a label. Lines never turn them: every k-th value,
+  // or for daily and weekly dates the first value of each month. Bars need
+  // every name, so they turn their labels before they drop any.
+  function xTicks(m, xs, lines) {
+    var n = m.x.length;
+    var all = m.x.map(function (_, i) { return { i: i, text: xLabel(m, i, false) }; });
+    var widest = widestLabel(all);
+    var spacing = n > 1 ? Math.abs(xs.at(n - 1) - xs.at(0)) / (n - 1) : Infinity;
+    var step = Math.max(1, Math.ceil((widest + 12) / Math.max(1, spacing)));
+    if (step === 1) return { ticks: all, rotate: false, widest: widest };
+    if (!lines && widest * 0.71 + 14 <= 96) {
+      return { ticks: every(all, Math.max(1, Math.ceil(18 / Math.max(1, spacing)))), rotate: true, widest: widest };
+    }
+    if (lines && m.times && m.grain === "day") {
+      var months = [];
+      var last = null;
+      m.times.forEach(function (t, i) {
+        var d = new Date(t);
+        var key = d.getUTCFullYear() * 12 + d.getUTCMonth();
+        // At the month's first day when the data starts before it.
+        var first = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+        if (key !== last) months.push({ i: i, text: m.fmt.monthDate.format(d), x: first >= m.times[0] ? xs.atTime(first) : xs.at(i) });
+        last = key;
+      });
+      if (months.length > 1) {
+        var monthWidest = widestLabel(months);
+        var monthSpacing = Math.abs(months[months.length - 1].x - months[0].x) / (months.length - 1);
+        var monthStep = Math.max(1, Math.ceil((monthWidest + 12) / Math.max(1, monthSpacing)));
+        return { ticks: spaced(every(months, monthStep), xs), rotate: false, widest: monthWidest };
+      }
+    }
+    return { ticks: spaced(every(all, step), xs), rotate: false, widest: widest };
+  }
+
+  function tickX(t, xs) { return t.x !== undefined ? t.x : xs.at(t.i); }
+
+  function widestLabel(ticks) {
+    return Math.max.apply(null, ticks.map(function (t) { return textWidth(t.text, 12); }));
+  }
+
+  function every(ticks, step) {
+    return ticks.filter(function (_, k) { return k % step === 0; });
+  }
+
+  // Drops a label that would touch the one before it (a short first month).
+  function spaced(ticks, xs) {
+    var kept = [];
+    var lastX = -Infinity;
+    var lastW = 0;
+    ticks.forEach(function (t) {
+      var x = tickX(t, xs);
+      var w = textWidth(t.text, 12);
+      if (x - lastX < (w + lastW) / 2 + 12) return;
+      kept.push(t);
+      lastX = x;
+      lastW = w;
+    });
+    return kept;
   }
 
   // ---- drawing ----------------------------------------------------------
@@ -415,17 +533,20 @@ th { font-weight: 600; }
       return;
     }
     plot.hidden = false;
-    var width = Math.max(240, Math.floor(plot.clientWidth || plot.getBoundingClientRect().width || 600));
-    var height = clamp(Math.round(width * 0.6), 260, 440);
+    var full = contentWidth();
     var lines = m.kind !== "bar";
     var direct = lines && m.series.length > 1 && m.series.length <= 4;
-    var labelRoom = 0;
+    var nameWidth = 0;
     if (direct) {
-      m.series.forEach(function (s) { labelRoom = Math.max(labelRoom, textWidth(s.name, 12)); });
-      labelRoom = Math.min(labelRoom + 12, width * 0.28);
-      if (labelRoom < 40) direct = false;
+      m.series.forEach(function (s) { nameWidth = Math.max(nameWidth, textWidth(s.name, 12)); });
+      if (Math.min(nameWidth + 12, full * 0.28) < 40) direct = false;
     }
+    // The legend is part of what has to fit above the plot, so it comes first.
     renderLegend(m, direct);
+    var size = fit(full);
+    var width = size.width;
+    var height = size.height;
+    var labelRoom = direct ? Math.min(nameWidth + 12, width * 0.28) : 0;
 
     var top = m.unit ? 26 : 10;
     // One tick count for both passes, so the labels measured for the left
@@ -438,14 +559,9 @@ th { font-weight: 600; }
     var right = width - (direct ? labelRoom : 12);
 
     var xs = xPositions(m, left, right);
-    var n = m.x.length;
-    var labels = m.x.map(function (_, i) { return xLabel(m, i, false); });
-    var maxLabel = Math.max.apply(null, labels.map(function (t) { return textWidth(t, 12); }));
-    var spacing = n > 1 ? Math.abs(xs.at(n - 1) - xs.at(0)) / (n - 1) : right - left;
-    var step = Math.max(1, Math.ceil((maxLabel + 12) / Math.max(1, spacing)));
-    var rotate = step > 1 && maxLabel * 0.71 + 14 <= 96;
-    if (rotate) step = Math.max(1, Math.ceil(18 / Math.max(1, spacing)));
-    var bottom = height - (rotate ? Math.ceil(maxLabel * 0.71) + 18 : 26);
+    var axisLabels = xTicks(m, xs, lines);
+    var rotate = axisLabels.rotate;
+    var bottom = height - (rotate ? Math.ceil(axisLabels.widest * 0.71) + 18 : 26);
     y = yScale(m, top, bottom, tickCount);
 
     // Drawn at the measured width, never scaled by a viewBox, so 12 px
@@ -462,12 +578,17 @@ th { font-weight: 600; }
       label.textContent = tickLabels[k] !== undefined ? tickLabels[k] : tickFmt.format(t);
     });
 
-    // Marked x values: a band behind lines, the highlight colour on bars.
+    // Marked x values: a band behind lines, named at its top (up to three
+    // runs); the highlight colour on bars.
+    var bandWidth = Math.max(6, xs.band);
+    var runs = [];
     if (m.marked.length && lines) {
       m.x.forEach(function (v, i) {
         if (m.marked.indexOf(String(v)) < 0) return;
-        var w = Math.max(6, xs.band);
-        el("rect", { x: xs.at(i) - w / 2, y: top, width: w, height: bottom - top, style: "fill: var(--band)" }, svg);
+        el("rect", { x: xs.at(i) - bandWidth / 2, y: top, width: bandWidth, height: bottom - top, style: "fill: var(--band)" }, svg);
+        var run = runs[runs.length - 1];
+        if (run && run.last === i - 1) run.last = i;
+        else runs.push({ first: i, last: i });
       });
     }
 
@@ -475,20 +596,30 @@ th { font-weight: 600; }
     if (m.kind === "bar") drawBars(m, marks, xs, y);
     else drawLines(m, marks, xs, y, direct, right);
 
+    if (runs.length && runs.length <= 3) {
+      runs.forEach(function (r) {
+        var name = xLabel(m, r.first, false) + (r.last > r.first ? " – " + xLabel(m, r.last, false) : "");
+        var start = xs.at(r.first) - bandWidth / 2 + 4;
+        var atEnd = start + textWidth(name, 12) > right;
+        el("text", atEnd
+          ? { x: xs.at(r.last) + bandWidth / 2 - 4, y: top + 10, "text-anchor": "end", "dominant-baseline": "middle" }
+          : { x: start, y: top + 10, "dominant-baseline": "middle" }, svg).textContent = name;
+      });
+    }
+
     if (y.lo < 0 || m.kind !== "line") {
       var zy = y.at(0);
       el("line", { x1: left, x2: right, y1: zy, y2: zy, style: "stroke: var(--axis)", "stroke-width": 1, "shape-rendering": "crispEdges" }, svg);
     }
 
     var axis = el("g", {}, svg);
-    for (var i = 0; i < n; i += step) {
-      var px = xs.at(i);
-      var ty = bottom + 16;
+    axisLabels.ticks.forEach(function (t) {
+      var px = tickX(t, xs);
       var text = el("text", rotate
         ? { x: px, y: bottom + 10, "text-anchor": "end", transform: "rotate(-45 " + px + " " + (bottom + 10) + ")" }
-        : { x: px, y: ty, "text-anchor": "middle" }, axis);
-      text.textContent = labels[i];
-    }
+        : { x: px, y: bottom + 16, "text-anchor": "middle" }, axis);
+      text.textContent = t.text;
+    });
 
     var guide = el("line", { y1: top, y2: bottom, style: "stroke: var(--axis)", "stroke-width": 1, "stroke-dasharray": "3 3", visibility: "hidden" }, svg);
     var dots = el("g", { visibility: "hidden" }, svg);
@@ -541,6 +672,9 @@ th { font-weight: 600; }
 
   function drawLines(m, g, xs, y, direct, right) {
     var n = m.x.length;
+    // Dots only where single points matter: a short series with room for them.
+    var spacing = n > 1 ? Math.abs(xs.at(n - 1) - xs.at(0)) / (n - 1) : Infinity;
+    var dotted = n <= MAX_DOTTED_POINTS && spacing >= 12;
     var cumulative = [];
     for (var i = 0; i < n; i++) cumulative.push(0);
     var ends = [];
@@ -571,7 +705,7 @@ th { font-weight: 600; }
         el("path", { d: area, style: "fill: " + stroke + "; fill-opacity: 0.22; stroke: none" }, g);
       }
       el("path", { d: linePath(points), style: "fill: none; stroke: " + line, "stroke-width": emphasis, "stroke-linejoin": "round", "stroke-linecap": "round" }, g);
-      if (n <= 60) {
+      if (dotted) {
         points.forEach(function (p) {
           if (p) el("circle", { cx: p[0], cy: p[1], r: 2.6, style: "fill: " + line }, g);
         });
@@ -706,23 +840,25 @@ th { font-weight: 600; }
   renderTable(model);
   draw();
 
-  // Redraw when the pane's width changes; a height change alone (the chart's
-  // own redraw) must not loop.
+  // Redraw when the pane changes size, in either direction. A redraw changes
+  // only the page's own height, which is not part of the key, so it cannot
+  // loop.
   var pending = false;
-  var drawnWidth = plot.parentNode.clientWidth;
+  function viewport() { return doc.documentElement.clientWidth + "x" + window.innerHeight; }
+  var drawn = viewport();
   function schedule() {
     if (pending) return;
     pending = true;
     requestAnimationFrame(function () {
       pending = false;
-      var w = plot.parentNode.clientWidth;
-      if (w === drawnWidth) return;
-      drawnWidth = w;
+      var now = viewport();
+      if (now === drawn) return;
+      drawn = now;
       draw();
     });
   }
-  if (typeof ResizeObserver === "function") new ResizeObserver(schedule).observe(plot.parentNode);
-  else window.addEventListener("resize", schedule);
+  window.addEventListener("resize", schedule);
+  if (typeof ResizeObserver === "function") new ResizeObserver(schedule).observe(doc.documentElement);
 })();
 </script>
 </body>

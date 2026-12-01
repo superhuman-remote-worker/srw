@@ -67,18 +67,23 @@ set_canvas(source_type="workspace_file",
 ```
 
 `set_canvas` copies the template to `path`, writes the data into the page and
-shows it. The page draws the chart at the pane's width, in the Cockpit's light
-or dark theme, with the values on hover and by keyboard and the numbers in a
-table under it. It loads nothing from the network.
+shows it. The page fits the Canvas like a page on a shared screen: the title,
+the chart and the source fit the visible height, a wide pane gets a centred
+chart instead of a flat strip, and the numbers follow in an open table below.
+It follows the Cockpit's light or dark theme, shows the values on hover and by
+keyboard, and loads nothing from the network.
 
 The data fields (`skills/charts/templates/chart.schema.json` has them all):
 
-- `title` (required): the message as a sentence. `summary`: the takeaway in
-  one sentence, shown under the title.
+- `title` (required): the message as a sentence. `summary`: one or two
+  sentences under the title, the takeaway and the numbers it rests on. Give it
+  every time, and `source` too: they make the chart a page the user can read
+  on its own.
 - `kind` (required): `line`, `bar`, `area` or `table`. `stacked: true` stacks
   bar or area series (parts of a total).
 - `x` (required): the categories or dates in order. With `x_kind: "date"` give
-  ISO dates (`2026-06`, `2026-06-01`) and the page formats them.
+  ISO dates (`2026-06`, `2026-06-01`) and the page formats them; daily or
+  weekly dates then get one axis label per month.
 - `series` (required): `[{"name": ..., "values": [...]}]`, one number per x
   value, `null` where there is none. `highlight: true` on the series that
   carries the message makes the others recede.
