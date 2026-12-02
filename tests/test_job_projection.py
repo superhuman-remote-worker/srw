@@ -2,6 +2,8 @@
 
 from copy import deepcopy
 import json
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, call
 from uuid import UUID
@@ -766,3 +768,22 @@ def test_the_checkout_column_never_leaves_over_rest():
     )
     assert "cloud_checkout" not in result
     assert "project_has_cloud_folder" not in result
+
+
+def test_importing_the_projection_does_not_load_the_restore_machinery():
+    # The projection shows a job's workspace state; it must not pull in the
+    # restore (provisioner, SSH, snapshot service) to do it.
+    checked = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; import orchestrator.services.job_projection; "
+            "loaded = [name for name in ('orchestrator.services.workspace_suspension', "
+            "'orchestrator.services.job_workspace_wake') if name in sys.modules]; "
+            "assert not loaded, loaded",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert checked.returncode == 0, checked.stderr

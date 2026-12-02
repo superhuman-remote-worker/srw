@@ -52,6 +52,13 @@ from shared.workspace_restore_notice import (
 
 RESTORE_KEY = "workspace_restore"
 
+# Durable thread-workspace intent.  A restore can fail after creating a fresh
+# emptyDir/PVC-backed pod; a later reconcile must retry snapshot extraction,
+# not fall through to generic create and publish that empty/partial workspace as
+# Ready.  The marker is set before every thread restore attempt and cleared only
+# after the snapshot/reattach path has completed successfully.
+WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY = "_snapshot_restore_required"
+
 #: ``last_error`` of a restore that could not reach the snapshot store.
 RESTORE_STORE_UNAVAILABLE = "snapshot store unavailable"
 #: ``last_error`` of a restore whose new Pod was not created.
@@ -306,6 +313,7 @@ __all__ = [
     "RESTORE_POD_FAILED_TO_START",
     "RESTORE_POD_NOT_CREATED",
     "RESTORE_STORE_UNAVAILABLE",
+    "WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY",
     "clear_restore_notice",
     "delivered_notice_ids",
     "pending_notice_fields",

@@ -139,6 +139,30 @@ def idle_release_from_context(context: dict) -> IdleReleaseRecord | None:
     return IdleReleaseRecord(**values)
 
 
+def open_release_of_current_pod(context: dict) -> IdleReleaseRecord | None:
+    """The job's open release record when it names its current Pod.
+
+    ``context`` is the job's decoded context. None without a Kubernetes
+    ``workspace_container``, without a record that parses, for a record in
+    phase ``released``, and for a record of another Pod: its
+    ``runtime_incarnation`` is not the workspace's ``_runtime_incarnation``
+    (a restore made a new Pod after the release deleted the one it names).
+    ``orchestrator.services.job_workspace_wake.job_workspace_needs_wake`` and
+    the wake's ``_settle_open_release`` both ask this, so a record holds a job
+    that has not ended exactly when the wake settles it; the job API asks it
+    before it shows a release (``container_lifecycle_view``).
+    """
+    workspace = context.get("workspace_container")
+    if not isinstance(workspace, dict) or workspace.get("provisioner") != "k8s":
+        return None
+    record = idle_release_from_context(context)
+    if record is None or record.phase == "released":
+        return None
+    if workspace.get("_runtime_incarnation") != record.runtime_incarnation:
+        return None
+    return record
+
+
 def idle_release_snapshot(context: dict) -> dict:
     """The snapshot stored on the job's release record; empty when none.
 
@@ -781,5 +805,6 @@ __all__ = [
     "idle_release_from_context",
     "idle_release_settle_admitted",
     "idle_release_snapshot",
+    "open_release_of_current_pod",
     "record_idle_release",
 ]

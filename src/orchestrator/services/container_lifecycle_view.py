@@ -19,18 +19,16 @@ from typing import Any
 
 from orchestrator.services.container_idle_release_store import (
     IDLE_RELEASE_STALE_SECONDS,
+    open_release_of_current_pod,
 )
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     RESTORE_POD_FAILED_TO_START,
     RESTORE_POD_NOT_CREATED,
     RESTORE_STORE_UNAVAILABLE,
-)
-from orchestrator.services.job_workspace_runtime import job_needs_vm
-from orchestrator.services.job_workspace_wake import open_release_of_current_pod
-from orchestrator.services.workspace_suspension import (
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
+from orchestrator.services.job_workspace_runtime import job_needs_vm
 
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 # Workspace statuses the wake restores from or continues, besides suspended:
@@ -59,7 +57,7 @@ def container_job_lifecycle_view(
     4. ``retiring_process_zero``, whatever the marker and with or without a
        release record: ``releasing``, since the ``recorded_at`` of an open
        release record of the current Pod
-       (:func:`~orchestrator.services.job_workspace_wake.open_release_of_current_pod`),
+       (:func:`~orchestrator.services.container_idle_release_store.open_release_of_current_pod`),
        else None.
     5. ``suspended`` with the restore marker: ``suspended`` since
        ``suspended_at``.

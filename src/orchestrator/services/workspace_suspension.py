@@ -45,6 +45,7 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_POD_FAILED_TO_START,
     RESTORE_POD_NOT_CREATED,
     RESTORE_STORE_UNAVAILABLE,
+    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
     record_restore_attempt,
     record_restore_success,
 )
@@ -102,14 +103,6 @@ _POD_READ_ERRORS: tuple[type[BaseException], ...] = (
     MaxRetryError,
     ProtocolError,
 )
-
-
-# Durable thread-workspace intent.  A restore can fail after creating a fresh
-# emptyDir/PVC-backed pod; a later reconcile must retry snapshot extraction,
-# not fall through to generic create and publish that empty/partial workspace as
-# Ready.  The marker is set before every thread restore attempt and cleared only
-# after the snapshot/reattach path has completed successfully.
-WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY = "_snapshot_restore_required"
 
 
 @dataclass(frozen=True, slots=True)
