@@ -84,6 +84,7 @@ from orchestrator.services.application_tasks import ApplicationTaskSet
 from orchestrator.services.cloud import folder_grants, instance_registry, reload
 from orchestrator.services.container_idle_release import ContainerIdleReleaseService
 from orchestrator.services.infrastructure_metering import bootstrap, ingestion
+from orchestrator.services.job_workspace_wake import WakeDependencies
 from orchestrator.services.lifecycle import (
     AgentInstanceManager,
     PersistentAgentInstanceManager,
@@ -1152,6 +1153,16 @@ async def start_background_tasks(
                 else None
             ),
             idle_release=container_idle_release,
+            # The tick continues restores that were started and left, through
+            # the wake the dispatcher uses, with the dispatcher's store,
+            # suspension service and preflight timeout.
+            wake_dependencies=WakeDependencies(
+                store=resources.postgres_db,
+                workspace_suspension=workspace_suspension.workspace_suspension_service,
+                preflight_timeout_seconds=(
+                    resources.settings.dispatch_preflight_timeout_seconds
+                ),
+            ),
         )
     )
     lifecycle_reconciler.register(

@@ -39,6 +39,7 @@ from orchestrator.services.container_idle_settings import (
 from orchestrator.services.container_idle_source_events import (
     reconcile_container_job_wait_on_conn,
 )
+from orchestrator.services.job_workspace_wake import WakeState, wake_job_workspace
 from orchestrator.services.lifecycle.types import Instance
 from orchestrator.services.container_provisioner import (
     WorkspaceCleanupOutcome,
@@ -121,6 +122,8 @@ _REAPABLE_JOB_STATUSES = _IDLE_JOB_STATUSES | _TERMINAL_JOB_STATUSES
 _REAPABLE_THREAD_STATUSES = _IDLE_THREAD_STATUSES | _TERMINAL_THREAD_STATUSES
 # Job workspace projections whose Pod has not been published Ready yet.
 _CREATING_WORKSPACE_STATUSES = frozenset({"created", "creating", "pending"})
+#: Restores one tick continues at most (``continue_restores``).
+RESTORES_CONTINUED_PER_TICK = 3
 
 
 def _creation_owns_runtime(inst: Instance) -> bool:
@@ -365,6 +368,7 @@ class WorkspaceInstanceManager:
         completion_commands_enabled: bool = False,
         completion_router: Any | None = None,
         idle_release: ContainerIdleReleaseService | None = None,
+        wake_dependencies: Any | None = None,
     ):
         # Loose typing matches the agent manager — production passes the
         # singleton modules; tests pass mocks. Only the methods used here
@@ -378,6 +382,10 @@ class WorkspaceInstanceManager:
         # or with CONTAINER_IDLE_RELEASE_ENABLED off, the tick queues nothing
         # and the reap predicates answer as they always did.
         self._idle_release = idle_release
+        # What the tick wakes an interrupted restore with (``WakeDependencies``:
+        # the dispatcher's store and suspension service, and its preflight
+        # timeout). Without it the tick continues no restore.
+        self._wake_dependencies = wake_dependencies
         # Constructor-gated so flag-off callers preserve the exact legacy path,
         # including zero reads of Gate-3 relations and zero reserved metadata.
         self._completion_commands_enabled = completion_commands_enabled
@@ -466,6 +474,61 @@ class WorkspaceInstanceManager:
             if outcome in counts:
                 counts[outcome] += 1
         return counts
+
+    async def continue_restores(self, instances: list[Instance]) -> int:
+        """Continue the restores nobody is waiting for.
+
+        Called once per tick, after ``reconcile_idle_waits``. A restore that
+        was started and then left (the person went away, the orchestrator
+        restarted) leaves the new Pod of an unfinished job with its restore
+        marker (``restore_required``) and a workspace status other than
+        ``suspended``: the wake continues ``ready``, ``restoring``,
+        ``created``, ``creating`` and ``pending``, and answers any other
+        status without a restore. Each such job is asked of the wake once, in
+        the background (``inline=False``): the tick never waits for a
+        restore. It stops after :data:`RESTORES_CONTINUED_PER_TICK`
+        ``WAKING`` answers; any other answer (``HELD``, ``RELEASING``, ...)
+        costs one row read and does not count.
+
+        Left alone: a ``suspended`` workspace (it stays asleep until someone
+        asks for the job), a finished job, a Session's or an unbound
+        workspace, and a Pod the tick's unhealthy delete takes back to sleep.
+        Does not read ``CONTAINER_IDLE_RELEASE_ENABLED``. Without wake
+        dependencies it returns 0 before it reads anything. A failing wake is
+        logged and the next job is asked; nothing raises into the tick.
+        """
+        if self._wake_dependencies is None:
+            return 0
+        job_ids: dict[str, None] = {}
+        for inst in instances:
+            labels = inst.metadata.get("labels")
+            if (
+                not isinstance(labels, dict)
+                or not labels.get("srw/job-id")
+                or "srw/thread-id" in labels
+                or not inst.bound_to
+                or inst.metadata.get("bound_row_missing")
+                or inst.metadata.get("restore_required") is not True
+                or inst.metadata.get("workspace_status") == "suspended"
+                or inst.metadata.get("job_status") in _TERMINAL_JOB_STATUSES
+                or not await self.is_healthy(inst)
+            ):
+                continue
+            job_ids.setdefault(str(inst.bound_to), None)
+        continued = 0
+        for job_id in job_ids:
+            if continued >= RESTORES_CONTINUED_PER_TICK:
+                break
+            try:
+                result = await wake_job_workspace(
+                    job_id, dependencies=self._wake_dependencies, inline=False
+                )
+            except Exception:
+                logger.exception("Restore: the wake of job %s failed", job_id)
+                continue
+            if result.state is WakeState.WAKING:
+                continued += 1
+        return continued
 
     def _idle_release_owns(self, inst: Instance) -> bool:
         """Whether the container idle release, not the reaper, decides this Pod.
@@ -1598,12 +1661,20 @@ class WorkspaceInstanceManager:
             return False
 
         runtime_incarnation = str(listed_runtime)
+        unfinished = not self._is_terminal(inst)
+        # The Pod of a restore was never worked in: what a restore needs is
+        # the archive its marker stands for, whatever the snapshot record
+        # says (a stopped capture leaves it `capturing`). It goes back to
+        # sleep with the marker; `deleted` with the marker could not be woken.
         target_disposition = (
             "suspended"
-            if (
-                not self._is_terminal(inst)
-                and inst.metadata.get("volume_ephemeral", True)
-                and inst.metadata.get("snapshot_status") == "available"
+            if unfinished
+            and (
+                inst.metadata.get("restore_required") is True
+                or (
+                    inst.metadata.get("volume_ephemeral", True)
+                    and inst.metadata.get("snapshot_status") == "available"
+                )
             )
             else "deleted"
         )

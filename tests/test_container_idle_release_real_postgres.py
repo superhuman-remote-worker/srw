@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -31,6 +32,12 @@ from orchestrator.services.container_idle_release import (
 from orchestrator.services.container_idle_release_store import record_idle_release
 from orchestrator.services.container_provisioner import DEFAULT_NETWORK_TIER
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
+from orchestrator.services.job_workspace_wake import (
+    WakeDependencies,
+    WakeResult,
+    WakeState,
+    wake_job_workspace,
+)
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from tests.test_container_idle_release_store_real_postgres import (
@@ -53,6 +60,7 @@ from tests.test_container_idle_wait_real_postgres import (
     waiting_job,
     write_past_the_guards,
 )
+from tests.test_job_control_operations import _operations
 from tests.test_workspace_cleanup_retry_real_postgres import _absent_pod_provisioner
 
 db = _db_fixture
@@ -794,3 +802,83 @@ async def test_a_stale_capture_record_is_abandoned(db, monkeypatch):
     assert len(w.snapshots.captures) == 1
     released = (await job_row(db, w.job_id))["context"]["idle_release"]
     assert released["release_id"] != record.release_id
+
+
+@pytest.mark.asyncio
+async def test_resume_while_the_release_settles_is_queued_then_restored(
+    db, tmp_path, monkeypatch
+):
+    # That module builds on this one's fixtures, so it is imported here.
+    from tests.test_job_workspace_wake_real_postgres import (
+        FakeExtract,
+        restorable,
+        suspension_for,
+    )
+
+    w = await waiting_pod_job(db)
+    extract = FakeExtract(db)
+    dependencies = WakeDependencies(
+        store=db, workspace_suspension=suspension_for(db, w, extract)
+    )
+    deleting, go_on = threading.Event(), threading.Event()
+    delete_pod = w.provisioner._core_api.delete_namespaced_pod.side_effect
+
+    def delete_when_told(**kwargs):
+        deleting.set()
+        assert go_on.wait(20)
+        return delete_pod(**kwargs)
+
+    w.provisioner._core_api.delete_namespaced_pod.side_effect = delete_when_told
+    release = asyncio.create_task(w.service.release_job(str(w.job_id)))
+    try:
+        assert await asyncio.to_thread(deleting.wait, 20)
+        settling = await job_row(db, w.job_id)
+        assert settling["context"]["idle_release"]["phase"] == "settling"
+        workspace = settling["context"]["workspace_container"]
+        assert workspace["status"] == "retiring_process_zero"
+
+        # A person's Resume, through the Resume control.
+        result = await asyncio.wait_for(
+            _operations(tmp_path, store=db).resume_job_internal(
+                str(w.job_id), user={"id": str(uuid4())}, job=settling
+            ),
+            20,
+        )
+
+        assert result["status"] == "queued"
+        assert result["message"] == (
+            "Workspace asleep — queued; it is restored before the agent continues"
+        )
+        queued = await job_row(db, w.job_id)
+        assert queued["status"] == "paused"
+        assert queued["context"]["workspace_container"] == workspace
+        assert "last_workspace_container" not in queued["context"]
+        assert await wake_job_workspace(
+            str(w.job_id), dependencies=dependencies, inline=True
+        ) == WakeResult(WakeState.RELEASING)
+    finally:
+        go_on.set()
+
+    assert await asyncio.wait_for(release, 20) == ReleaseOutcome("released", "ok")
+    released = (await job_row(db, w.job_id))["context"]["workspace_container"]
+    assert (
+        released["status"] == "suspended"
+        and released["_snapshot_restore_required"] is True
+    )
+
+    w.restore = restorable(w, monkeypatch)
+    assert await wake_job_workspace(
+        str(w.job_id), dependencies=dependencies, inline=True
+    ) == WakeResult(WakeState.WAKING)
+
+    row = await job_row(db, w.job_id)
+    restored = row["context"]["workspace_container"]
+    assert restored["status"] == "ready"
+    assert restored["_snapshot_restore_required"] is False
+    assert restored["_runtime_incarnation"] == w.restore.created[0] != w.runtime
+    assert row["status"] == "paused"
+    [call] = extract.calls
+    assert call["expected_checksum_sha256"] == w.snapshots.checksums[0]
+    assert await wake_job_workspace(
+        str(w.job_id), dependencies=dependencies
+    ) == WakeResult(WakeState.READY)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -806,3 +807,223 @@ async def test_a_failing_restore_task_does_not_raise(writes, caplog, inline):
     assert unretrieved == []
     [logged] = [r for r in caplog.records if r.name == wake_module.__name__]
     assert str(logged.exc_info[1]) == "apiserver gone"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["inline", "background"])
+async def test_an_inline_and_a_background_wake_share_one_restore(writes, first):
+    # The dispatcher's inline wake and the tick's background wake run on the
+    # same leader: whichever starts the restore, the other answers WAKING.
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def restore(owner):
+        entered.set()
+        await release.wait()
+        return True
+
+    restorer = suspension(AsyncMock(side_effect=restore))
+    deps = WakeDependencies(store=store, workspace_suspension=restorer)
+
+    started = asyncio.create_task(
+        wake_job_workspace(JOB_ID, dependencies=deps, inline=first == "inline")
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    other = await wake_job_workspace(
+        JOB_ID, dependencies=deps, inline=first != "inline"
+    )
+
+    assert other == WakeResult(WakeState.WAKING)
+    assert restorer.restore.await_count == 1
+    assert len(wake_module._restore_tasks) == 1
+    release.set()
+    assert await asyncio.wait_for(started, 5) == WakeResult(WakeState.WAKING)
+    await restores_ended()
+    assert restorer.restore.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_background_restore_is_bounded(writes, caplog):
+    caplog.set_level(logging.WARNING, logger=wake_module.__name__)
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+    cancelled = []
+
+    async def never_ends(owner):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(owner)
+            raise
+
+    restorer = suspension(AsyncMock(side_effect=never_ends))
+    deps = WakeDependencies(
+        store=store, workspace_suspension=restorer, preflight_timeout_seconds=0.05
+    )
+
+    assert await wake_job_workspace(JOB_ID, dependencies=deps) == WakeResult(
+        WakeState.WAKING
+    )
+    [task] = wake_module._restore_tasks.values()
+    assert await asyncio.wait_for(task, 5) is False
+    await asyncio.sleep(0)
+
+    assert cancelled == [WorkspaceOwner.job(JOB_ID)]
+    assert wake_module._restore_tasks == {}
+    [warning] = [r for r in caplog.records if r.name == wake_module.__name__]
+    assert warning.levelno == logging.WARNING
+    assert "did not end within" in warning.getMessage()
+    # A later wake starts a new restore.
+    assert await wake_job_workspace(JOB_ID, dependencies=deps) == WakeResult(
+        WakeState.WAKING
+    )
+    [again] = wake_module._restore_tasks.values()
+    assert again is not task
+    assert await asyncio.wait_for(again, 5) is False
+    assert restorer.restore.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [None, 0, -1, "1800"])
+async def test_without_a_positive_bound_a_background_restore_runs_on(writes, limit):
+    # Read as the dispatcher reads its preflight timeout: no positive number,
+    # no limit.
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+    release = asyncio.Event()
+
+    async def restore(owner):
+        await release.wait()
+        return True
+
+    restorer = suspension(AsyncMock(side_effect=restore))
+    deps = WakeDependencies(
+        store=store, workspace_suspension=restorer, preflight_timeout_seconds=limit
+    )
+
+    assert await wake_job_workspace(JOB_ID, dependencies=deps) == WakeResult(
+        WakeState.WAKING
+    )
+    [task] = wake_module._restore_tasks.values()
+    await asyncio.sleep(0.1)
+    assert not task.done()
+    release.set()
+    assert await asyncio.wait_for(task, 5) is True
+
+
+@pytest.mark.asyncio
+async def test_an_inline_restore_is_bounded_by_its_caller_only(writes):
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+    finished = []
+
+    async def restore(owner):
+        await asyncio.sleep(0.2)
+        finished.append(owner)
+        return True
+
+    restorer = suspension(AsyncMock(side_effect=restore))
+    deps = WakeDependencies(
+        store=store, workspace_suspension=restorer, preflight_timeout_seconds=0.01
+    )
+
+    assert await wake_job_workspace(
+        JOB_ID, dependencies=deps, inline=True
+    ) == WakeResult(WakeState.WAKING)
+    assert finished == [WorkspaceOwner.job(JOB_ID)]
+
+
+@pytest.mark.asyncio
+async def test_a_task_of_another_loop_does_not_block_the_wake(writes):
+    # The task of a loop that is not the running one (a closed loop is never
+    # the running one either) never ends here.
+    other = asyncio.new_event_loop()
+    runner = threading.Thread(target=other.run_forever, daemon=True)
+    runner.start()
+
+    async def hangs():
+        await asyncio.Event().wait()
+
+    async def start(coro):
+        return asyncio.get_running_loop().create_task(coro)
+
+    async def cancel(task):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    foreign = asyncio.run_coroutine_threadsafe(start(hangs()), other).result(5)
+    try:
+        wake_module._restore_tasks[JOB_ID] = foreign
+        store = FakeStore(job(ws=workspace("ready", marker=True)))
+        restorer = suspension()
+        deps = WakeDependencies(store=store, workspace_suspension=restorer)
+
+        assert await wake_job_workspace(JOB_ID, dependencies=deps) == WakeResult(
+            WakeState.WAKING
+        )
+
+        # Dropped, never cancelled from this loop; a new restore runs here.
+        assert wake_module._restore_tasks.get(JOB_ID) is not foreign
+        assert not foreign.done()
+        await restores_ended()
+        restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
+        assert JOB_ID not in wake_module._restore_tasks
+    finally:
+        wake_module._restore_tasks.pop(JOB_ID, None)
+        asyncio.run_coroutine_threadsafe(cancel(foreign), other).result(5)
+        other.call_soon_threadsafe(other.stop)
+        runner.join(5)
+        other.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_background_restores_ends_them(writes, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger=wake_module.__name__)
+    monkeypatch.setattr(wake_module, "CANCEL_WAIT_SECONDS", 0.2)
+    other_id = str(uuid4())
+    rows = {
+        JOB_ID: job(ws=workspace("ready", marker=True)),
+        other_id: {**job(ws=workspace("suspended", marker=True)), "id": other_id},
+    }
+
+    class Store:
+        async def get_job(self, job_id):
+            return copy.deepcopy(rows[str(job_id)])
+
+    cancelled, stubborn_release = [], asyncio.Event()
+
+    async def restore(owner):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append(owner.id)
+            if owner.id != other_id:
+                raise
+        # This one ignores its cancellation until it is let go.
+        await stubborn_release.wait()
+        return False
+
+    restorer = suspension(AsyncMock(side_effect=restore))
+    deps = WakeDependencies(store=Store(), workspace_suspension=restorer)
+    for job_id in rows:
+        assert await wake_job_workspace(job_id, dependencies=deps) == WakeResult(
+            WakeState.WAKING
+        )
+    await asyncio.sleep(0)
+    tasks = dict(wake_module._restore_tasks)
+    assert set(tasks) == set(rows)
+
+    async with asyncio.timeout(2):
+        await wake_module.cancel_background_restores()
+
+    assert sorted(cancelled) == sorted(rows)
+    assert tasks[JOB_ID].cancelled()
+    assert JOB_ID not in wake_module._restore_tasks
+    # The one that ignored its cancellation was waited for a short while only.
+    assert not tasks[other_id].done()
+    [warning] = [r for r in caplog.records if r.name == wake_module.__name__]
+    assert "did not end within" in warning.getMessage()
+    assert other_id in warning.getMessage()
+    stubborn_release.set()
+    assert await asyncio.wait_for(tasks[other_id], 5) is False
+
+    # Nothing left: a second call returns at once.
+    async with asyncio.timeout(1):
+        await wake_module.cancel_background_restores()

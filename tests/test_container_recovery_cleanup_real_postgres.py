@@ -755,6 +755,34 @@ async def test_resume_keeps_a_settled_suspension_for_the_dispatcher(db):
     assert queued["context"]["workspace_container"] == kept_workspace
 
 
+async def settling_suspension(db):
+    """A job paused for review whose release is settling: the database admitted
+    the ``suspended`` intent, which is not reconciled yet; the Pod still runs.
+    """
+
+    original, owner, runtime = await cleanup_job(db)
+    await db.execute(
+        "UPDATE jobs SET status='pending_review', assigned_agent_id=NULL WHERE id=$1",
+        original["id"],
+    )
+    p, resources = terminal_pod_api(db, owner, runtime)
+    intent = await p.prepare_workspace_cleanup_intent(
+        owner,
+        expected_runtime_incarnation=runtime,
+        target_disposition="suspended",
+        reclaim_shared_resources=False,
+        suspended_at=datetime.now(timezone.utc).isoformat(),
+        snapshot_restore_required=True,
+    )
+    assert isinstance(intent, dict)
+    assert "pod" in resources
+    settling = await current_job(db, original["id"])
+    workspace = settling["context"]["workspace_container"]
+    assert workspace["status"] == "retiring_process_zero"
+    assert workspace["_runtime_incarnation"] == runtime
+    return settling, owner, runtime
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("lane", "commands"),
@@ -798,6 +826,61 @@ async def test_public_resume_of_an_asleep_workspace_says_it_is_restored(
         "Workspace asleep — queued; it is restored before the agent continues"
     )
     queued = await current_job(db, released["id"])
+    assert queued["status"] == "paused"
+    assert queued["assigned_agent_id"] is None
+    assert queued["context"]["workspace_container"] == workspace
+    assert "last_workspace_container" not in queued["context"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("lane", "commands"),
+    [("pinned", False), ("pinned", True), ("stateless", False)],
+)
+async def test_resume_keeps_a_workspace_whose_release_is_settling(
+    db, tmp_path, lane, commands
+):
+    """A person's Resume between the settle's admission and the Pod's deletion
+    is queued with the record kept.
+
+    The workspace needs the wake (``retiring_process_zero``), so each lane
+    queues through the wake's branch, which keeps the record; the shed, which
+    the database refuses for this projection, is never reached.
+    """
+
+    settling, owner, _runtime = await settling_suspension(db)
+    if lane == "stateless":
+        await db.execute(
+            "UPDATE jobs SET execution_lane='stateless' WHERE id=$1", settling["id"]
+        )
+        settling = await current_job(db, settling["id"])
+    workspace = settling["context"]["workspace_container"]
+    operations = _operations(tmp_path, store=db, completion_commands_enabled=commands)
+    runtime_boundary = SimpleNamespace(
+        dependencies=SimpleNamespace(
+            commands_enabled=lambda: commands, logger=operations.dependencies.logger
+        ),
+        control=lambda: CompletionControl(db, AsyncMock()),
+    )
+    operations = replace(
+        operations,
+        dependencies=replace(
+            operations.dependencies,
+            completion_control=CompletionControlBoundary(runtime_boundary),
+            get_container_context=lambda job: job["context"]["workspace_container"],
+            resume_missing_workspace=lambda job: "container",
+        ),
+    )
+
+    result = await operations.resume_job_internal(
+        owner.id, user={"id": str(uuid4())}, job=settling
+    )
+
+    assert result["status"] == "queued"
+    assert result["message"] == (
+        "Workspace asleep — queued; it is restored before the agent continues"
+    )
+    queued = await current_job(db, settling["id"])
     assert queued["status"] == "paused"
     assert queued["assigned_agent_id"] is None
     assert queued["context"]["workspace_container"] == workspace

@@ -132,6 +132,7 @@ class InstanceLifecycleReconciler:
                 "idle_rebound": 0,
                 "idle_exited": 0,
                 "idle_release_queued": 0,
+                "restores_continued": 0,
             }
             try:
                 expected = await manager.expected_versions()
@@ -150,6 +151,15 @@ class InstanceLifecycleReconciler:
                     stats["idle_exited"] = idle.get("exited", 0)
                 except Exception:
                     logger.exception("Idle wait reconcile failed for kind=%s", kind)
+            # Restores that were started and left: the manager asks its wake
+            # for each in the background and never waits for one. Optional,
+            # like the idle-wait hook.
+            continue_restores = getattr(manager, "continue_restores", None)
+            if continue_restores is not None:
+                try:
+                    stats["restores_continued"] = await continue_restores(instances)
+                except Exception:
+                    logger.exception("Restore continuation failed for kind=%s", kind)
             cap = self._budget.cap_for(kind, len(instances))
             drained = 0
             for inst in instances:

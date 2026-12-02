@@ -22,7 +22,12 @@ with the switch off.
 A process runs at most one restore per job through the wake: a restore task
 that is still running makes another wake answer ``WAKING`` without starting a
 second one. Across processes the restore's own creation reservation and
-restore-work lease keep it to one.
+restore-work lease keep it to one. A restore started in the background
+(``inline=False``) is bounded by the dispatcher's preflight timeout
+(``WakeDependencies.preflight_timeout_seconds``); one cut off there counts no
+attempt, and the next wake starts a new one, which the restore-work lease
+lets in once the old one has let go. :func:`cancel_background_restores` ends
+them at shutdown.
 
 :func:`job_workspace_needs_wake` is the one test every caller uses to decide
 whether to ask the wake at all; :func:`workspace_wake_message` is the answer
@@ -74,6 +79,10 @@ _CREATING_STATUSES = frozenset({"created", "creating", "pending"})
 # Statuses that send a job to the wake whatever else its row says.
 _WAKE_STATUSES = frozenset({"suspended", "restoring", "retiring_process_zero"})
 
+#: Seconds :func:`cancel_background_restores` waits for the restores it
+#: cancelled; one that ignores its cancellation is left behind after that.
+CANCEL_WAIT_SECONDS = 5.0
+
 #: The running restore of each job this process wakes, held until it ends.
 _restore_tasks: dict[str, asyncio.Task[bool]] = {}
 
@@ -98,6 +107,11 @@ class WakeDependencies:
 
     store: Any
     workspace_suspension: Any
+    #: Seconds a restore started in the background may run: the application
+    #: passes the dispatcher's own preflight timeout
+    #: (``DISPATCH_PREFLIGHT_TIMEOUT_SECONDS``), the field of the same name on
+    #: the dispatcher's dependencies. None or 0: no limit.
+    preflight_timeout_seconds: float | None = None
 
 
 def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
@@ -191,7 +205,8 @@ async def wake_job_workspace(
     With ``inline`` a restore it starts is awaited; the answer is still
     ``WAKING`` (the caller finds ``READY`` on its next pass), or ``HELD`` when
     the failed restore reached the attempt limit. Without ``inline`` the
-    restore runs in a background task whose failure is logged, never raised.
+    restore runs in a background task whose failure is logged, never raised,
+    and which is cancelled after ``dependencies.preflight_timeout_seconds``.
     """
     job_id = str(job_id)
     store = dependencies.store
@@ -321,12 +336,27 @@ def _snapshot_is_the_released_archive(context: dict) -> bool:
 
 
 async def _restore(job_id: str, dependencies: Any, *, inline: bool) -> WakeResult:
-    """Start or continue the restore, unless this process runs one already."""
+    """Start or continue the restore, unless this process runs one already.
+
+    A restore task of another event loop (one that is closed, or is not the
+    running one) never ends here: its entry is dropped and a new task is
+    started. It is never cancelled from this loop.
+    """
     running = _restore_tasks.get(job_id)
     if running is not None and not running.done():
-        return WakeResult(WakeState.WAKING)
+        if running.get_loop() is asyncio.get_running_loop():
+            return WakeResult(WakeState.WAKING)
+        logger.warning(
+            "The restore of the workspace of job %s belongs to another event "
+            "loop; a new one is started",
+            job_id,
+        )
+        _forget_restore(job_id, running)
+    # An inline restore is bounded by its caller (the dispatcher's preflight
+    # timeout cancels the preflight that awaits it).
+    bound = None if inline else _background_restore_bound(dependencies)
     task = asyncio.create_task(
-        _run_restore(job_id, dependencies.workspace_suspension),
+        _run_restore(job_id, dependencies.workspace_suspension, bound_seconds=bound),
         name=f"job-workspace-restore:{job_id}",
     )
     _restore_tasks[job_id] = task
@@ -342,9 +372,35 @@ async def _restore(job_id: str, dependencies: Any, *, inline: bool) -> WakeResul
     return WakeResult(WakeState.WAKING)
 
 
-async def _run_restore(job_id: str, suspension: Any) -> bool:
+def _background_restore_bound(dependencies: Any) -> float | None:
+    """The dispatcher's preflight timeout, read as the dispatcher reads it:
+    anything but a positive number is no limit."""
+    limit = getattr(dependencies, "preflight_timeout_seconds", None)
+    if not isinstance(limit, (int, float)) or limit <= 0:
+        return None
+    return float(limit)
+
+
+async def _run_restore(
+    job_id: str, suspension: Any, *, bound_seconds: float | None = None
+) -> bool:
     try:
-        return bool(await suspension.restore(WorkspaceOwner.job(job_id)))
+        async with asyncio.timeout(bound_seconds) as due:
+            return bool(await suspension.restore(WorkspaceOwner.job(job_id)))
+    except TimeoutError:
+        if not due.expired():
+            logger.exception("Restore of the workspace of job %s failed", job_id)
+            return False
+        # Cancelled, not failed: no attempt is counted. The restore work's
+        # lease fences what the cancelled restore left; the next wake
+        # starts a new one.
+        logger.warning(
+            "Restore of the workspace of job %s did not end within %g s; "
+            "cancelled it; the next wake starts a new one",
+            job_id,
+            bound_seconds,
+        )
+        return False
     except Exception:
         logger.exception("Restore of the workspace of job %s failed", job_id)
         return False
@@ -353,6 +409,39 @@ async def _run_restore(job_id: str, suspension: Any) -> bool:
 def _forget_restore(job_id: str, task: asyncio.Task[bool]) -> None:
     if _restore_tasks.get(job_id) is task:
         del _restore_tasks[job_id]
+
+
+async def cancel_background_restores() -> None:
+    """Cancel every restore task this process runs and wait for them.
+
+    For the application's shutdown. Waits at most :data:`CANCEL_WAIT_SECONDS`
+    for tasks that ignore their cancellation, logs those, and never raises.
+    A task of another event loop is forgotten, never cancelled from here; the
+    calling task is never cancelled. A cancelled restore counts no attempt;
+    the next leader's wake continues it.
+    """
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    cancelled: list[asyncio.Task[bool]] = []
+    for job_id, task in list(_restore_tasks.items()):
+        if task is current:
+            continue
+        if task.get_loop() is not loop:
+            _forget_restore(job_id, task)
+            continue
+        if not task.done():
+            task.cancel()
+            cancelled.append(task)
+    if not cancelled:
+        return
+    _done, pending = await asyncio.wait(cancelled, timeout=CANCEL_WAIT_SECONDS)
+    if pending:
+        logger.warning(
+            "%d workspace restore(s) did not end within %g s of their cancellation: %s",
+            len(pending),
+            CANCEL_WAIT_SECONDS,
+            ", ".join(sorted(task.get_name() for task in pending)),
+        )
 
 
 def _context(job: Mapping[str, Any]) -> dict:
@@ -366,6 +455,7 @@ def _context(job: Mapping[str, Any]) -> dict:
 
 
 __all__ = [
+    "CANCEL_WAIT_SECONDS",
     "QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON",
     "QUIESCE_WINDOW_SECONDS",
     "RESTORE_KEY",
@@ -376,6 +466,7 @@ __all__ = [
     "WakeDependencies",
     "WakeResult",
     "WakeState",
+    "cancel_background_restores",
     "job_workspace_needs_wake",
     "wake_job_workspace",
     "workspace_wake_message",

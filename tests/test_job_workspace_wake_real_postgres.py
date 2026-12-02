@@ -293,6 +293,122 @@ async def test_a_failed_extract_leaves_a_ready_pod_with_the_marker_and_the_wake_
     assert len(await restore_reservations(db, w)) == 1
 
 
+class _ManifestModel(dict):
+    """A manifest entry that also reads like a client model (``.name``)."""
+
+    def __getattr__(self, name):
+        try:
+            return self[name]
+        except KeyError as exc:
+            raise AttributeError(name) from exc
+
+
+@pytest.mark.asyncio
+async def test_an_unhealthy_pod_under_restore_goes_back_to_suspended_and_is_restored(
+    db, monkeypatch
+):
+    from orchestrator.services.lifecycle import (
+        InstanceLifecycleReconciler,
+        WorkspaceInstanceManager,
+    )
+
+    w = await released_job(db, monkeypatch)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    [failed] = w.restore.created
+    # A stopped capture can leave this while the released archive is whole;
+    # the settle of a Pod under restore does not read it.
+    await db.merge_snapshot_context(str(w.job_id), {"status": "capturing"})
+    # The restore's new Pod failed: every container stopped. The lifecycle
+    # tick lists it; its delete leaves it terminating until its process-zero
+    # finalizer is released.
+    pod = w.cluster.resources["pod"]
+    pod.status.phase = "Failed"
+    for spec_field, status_field in (
+        ("containers", "container_statuses"),
+        ("init_containers", "init_container_statuses"),
+        ("ephemeral_containers", "ephemeral_container_statuses"),
+    ):
+        declared = [_ManifestModel(c) for c in getattr(pod.spec, spec_field)]
+        setattr(pod.spec, spec_field, declared)
+        setattr(
+            pod.status,
+            status_field,
+            [
+                SimpleNamespace(
+                    name=c["name"],
+                    ready=False,
+                    restart_count=0,
+                    state=SimpleNamespace(
+                        waiting=None,
+                        running=None,
+                        terminated=SimpleNamespace(exit_code=1, reason="Error"),
+                    ),
+                )
+                for c in declared
+            ],
+        )
+    deleted = []
+
+    def delete_pod(*, name, body=None, **_):
+        assert body["preconditions"]["uid"] == pod.metadata.uid
+        pod.metadata.deletion_timestamp = datetime.now(timezone.utc)
+        deleted.append(pod.metadata.uid)
+
+    def release_finalizer(*, name, body, **_):
+        assert {"op": "test", "path": "/metadata/uid", "value": failed} in body
+        assert any(op["op"] == "remove" and "finalizers" in op["path"] for op in body)
+        del w.cluster.resources["pod"]
+        return pod
+
+    w.provisioner._core_api.delete_namespaced_pod.side_effect = delete_pod
+    w.provisioner._core_api.patch_namespaced_pod.side_effect = release_finalizer
+    w.provisioner._core_api.list_namespaced_pod.side_effect = lambda **_: (
+        SimpleNamespace(items=[pod])
+    )
+    manager = WorkspaceInstanceManager(
+        container_provisioner=w.provisioner,
+        suspension_service=service,
+        snapshot_service=w.snapshots,
+        db=db,
+        wake_dependencies=WakeDependencies(store=db, workspace_suspension=service),
+    )
+    manager.reap_orphans = AsyncMock(return_value=0)
+    # The tick deletes an unhealthy Pod only where automatic cleanup is on
+    # (``WORKSPACE_CLEANUP_RECONCILIATION_ENABLED``, read when the provisioner
+    # is built); the release and the restore never read it.
+    w.provisioner._workspace_cleanup_reconciliation_enabled = True
+    try:
+        report = await InstanceLifecycleReconciler([manager]).tick()
+    finally:
+        w.provisioner._workspace_cleanup_reconciliation_enabled = False
+
+    stats = report["workspace"]
+    assert (stats["unhealthy"], stats["restores_continued"]) == (1, 0)
+    assert deleted == [failed]
+    assert "pod" not in w.cluster.resources
+    context = await context_of(db, w)
+    workspace = context["workspace_container"]
+    assert workspace["status"] == "suspended"
+    assert workspace[MARKER] is True
+    assert workspace["_runtime_incarnation"] == failed
+    # Nothing was captured from it: the release's capture is the only one.
+    assert len(w.snapshots.captures) == 1
+    assert context["snapshot"]["status"] == "capturing"
+    assert len(extract.calls) == 1
+
+    # Asleep again; the next wake restores into a new Pod.
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    context = await context_of(db, w)
+    workspace = context["workspace_container"]
+    assert workspace["status"] == "ready"
+    assert workspace[MARKER] is False
+    assert workspace["_runtime_incarnation"] == w.restore.created[1] != failed
+    assert len(extract.calls) == 2
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("archive", ["the_released_one", "replaced"])
 async def test_wake_finishes_a_release_whose_last_write_is_missing(
