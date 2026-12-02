@@ -21,6 +21,7 @@ from orchestrator.services.container_provisioner import (
     RuntimeDeletionOutcome,
     WorkspaceCleanupOutcome,
     WorkspaceRuntimeAttestation,
+    WorkspaceTeardownIdentity,
 )
 from orchestrator.services.ide_session import IdeSessionService
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
@@ -4344,6 +4345,454 @@ async def test_idle_reap_can_replay_exact_committed_cleanup_after_owner_changes(
         )
         == 1
     )
+
+
+# --- The settle of a job's idle release -------------------------------------
+#
+# Each job here waits on a ready Pod and carries a release record written by
+# ``record_idle_release``. The helpers are the release store suite's; those
+# modules import this one, so they are imported where they are used.
+
+
+async def _idle_release_job(db, monkeypatch, *, phase="settling"):
+    """A waiting job whose release record was moved on to ``phase``."""
+    from orchestrator.services.container_idle_release_store import (
+        advance_idle_release,
+    )
+    from tests.test_container_idle_release_store_real_postgres import recorded_job
+
+    # The lifecycle tick opens the idle episode the record needs only while
+    # the switch is on.
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+    job_id, record = await recorded_job(db)
+    assert await advance_idle_release(
+        db, job_id=str(job_id), release_id=record.release_id, phase=phase
+    )
+    return job_id, record
+
+
+def _fence_of(record):
+    return (record.release_id, record.episode_revision)
+
+
+async def _prepare_idle_release_intent(
+    db, owner_id, runtime, fence, *, require_idle_owner=False, **overrides
+):
+    """The settle's admission: suspend the Pod and restore from the snapshot."""
+    arguments = {
+        "owner_kind": "job",
+        "scope": "workspace_container",
+        "runtime_incarnation": runtime,
+        "target_disposition": "suspended",
+        "reclaim_shared_resources": False,
+        "suspended_at": datetime.now(timezone.utc).isoformat(),
+        "snapshot_restore_required": True,
+        "require_idle_owner": require_idle_owner,
+        "expected_idle_release": fence,
+    }
+    arguments.update(overrides)
+    return await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(owner_id), **arguments
+    )
+
+
+async def _owner_writes(db, owner_id):
+    """What a refused admission must leave as it was: the owner's row, its
+    creation reservations, and the number of its cleanup intents."""
+    return (
+        await db.fetchval("SELECT to_jsonb(j) FROM jobs j WHERE id=$1", owner_id),
+        await db.fetchval(
+            "SELECT coalesce(jsonb_agg(to_jsonb(c) ORDER BY c.id),'[]'::jsonb) "
+            "FROM managed_repository_workspace_creation_reservations c "
+            "WHERE c.owner_kind='job' AND c.owner_id=$1",
+            owner_id,
+        ),
+        await db.fetchval(
+            "SELECT count(*) FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='job' AND owner_id=$1",
+            owner_id,
+        ),
+    )
+
+
+async def _assert_only_the_fence_refuses(db, job_id, runtime, fence, **overrides):
+    """The fenced call returns None and writes nothing; the same call without
+    the fence is admitted, so the refusal was the fence's alone."""
+    before = await _owner_writes(db, job_id)
+    assert before[2] == 0
+    assert (
+        await _prepare_idle_release_intent(db, job_id, runtime, fence, **overrides)
+        is None
+    )
+    assert await _owner_writes(db, job_id) == before
+    admitted = await _prepare_idle_release_intent(
+        db, job_id, runtime, None, **overrides
+    )
+    assert admitted is not None
+    return admitted
+
+
+async def _workspace_of(db, job_id):
+    workspace = await db.fetchval(
+        "SELECT context->'workspace_container' FROM jobs WHERE id=$1", job_id
+    )
+    return json.loads(workspace) if isinstance(workspace, str) else workspace
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_admitted_when_nothing_moved(db, monkeypatch):
+    job_id, record = await _idle_release_job(db, monkeypatch)
+
+    intent = await _prepare_idle_release_intent(
+        db,
+        job_id,
+        record.runtime_incarnation,
+        _fence_of(record),
+        require_idle_owner=True,
+    )
+
+    assert intent is not None
+    assert intent["target_disposition"] == "suspended"
+    assert intent["resource_policy"] == "preserve"
+    assert intent["snapshot_restore_required"] is True
+    assert str(intent["runtime_incarnation"]) == record.runtime_incarnation
+    workspace = await _workspace_of(db, job_id)
+    assert workspace["_runtime_incarnation"] == record.runtime_incarnation
+    assert workspace["status"] == "retiring_process_zero"
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_needs_no_cleanup_flag(db, monkeypatch):
+    monkeypatch.delenv("WORKSPACE_CLEANUP_RECONCILIATION_ENABLED", raising=False)
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    provisioner = ContainerProvisioner()
+    provisioner._db = db
+    provisioner._k8s_available = True
+    assert provisioner._workspace_cleanup_reconciliation_enabled is False
+
+    intent = await provisioner.prepare_workspace_cleanup_intent(
+        WorkspaceOwner.job(str(job_id)),
+        expected_runtime_incarnation=record.runtime_incarnation,
+        target_disposition="suspended",
+        reclaim_shared_resources=False,
+        suspended_at=datetime.now(timezone.utc).isoformat(),
+        identity=WorkspaceTeardownIdentity(
+            pod_uid=record.runtime_incarnation, pvc_uid=None, service_uid=None
+        ),
+        snapshot_restore_required=True,
+        require_idle_owner=True,
+        expected_idle_release=_fence_of(record),
+    )
+
+    assert intent is not None
+    assert intent["admission_source"] == "explicit"
+    assert intent["target_disposition"] == "suspended"
+    assert str(intent["runtime_incarnation"]) == record.runtime_incarnation
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_after_a_resume(db, monkeypatch):
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    assert await db.queue_job_for_resume(str(job_id))
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_when_the_status_changed(db, monkeypatch):
+    from tests.test_container_idle_wait_real_postgres import set_status
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    # A status the reaper's idle check accepts: only the fence sees the move.
+    await set_status(db, job_id, "reviewing")
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_with_a_live_access_lease(db, monkeypatch):
+    from tests.test_container_idle_release_store_real_postgres import open_lease
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    await open_lease(db, job_id)
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_with_an_assigned_agent(db, monkeypatch):
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    agent_id = await db.fetchval(
+        "INSERT INTO agents(config_name,hostname,status) "
+        "VALUES('worker_base',$1,'ready') RETURNING id",
+        "idle-release-settle-" + uuid4().hex,
+    )
+    # The status stays the one the release was recorded under.
+    await db.execute(
+        "UPDATE jobs SET assigned_agent_id=$2 WHERE id=$1", job_id, agent_id
+    )
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_when_the_idle_revision_moved(
+    db, monkeypatch
+):
+    from tests.test_container_idle_wait_real_postgres import reconcile, set_status
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    # A person opened the review and handed it back: the status is the
+    # recorded one again, but the wait was ended and entered anew.
+    await set_status(db, job_id, "reviewing")
+    assert await reconcile(db, job_id) == "exited"
+    await set_status(db, job_id, record.wait_status)
+    assert await reconcile(db, job_id) == "entered"
+    assert (
+        await db.fetchval(
+            "SELECT workspace_idle_revision FROM jobs WHERE id=$1", job_id
+        )
+        == record.episode_revision + 2
+    )
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_for_another_release(db, monkeypatch):
+    job_id, record = await _idle_release_job(db, monkeypatch)
+
+    await _assert_only_the_fence_refuses(
+        db,
+        job_id,
+        record.runtime_incarnation,
+        (str(uuid4()), record.episode_revision),
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_when_the_record_names_another_revision(
+    db, monkeypatch
+):
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    # The caller names the row's revision, the record another one.
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{idle_release,episode_revision}',"
+        "to_jsonb($2::bigint)) WHERE id=$1",
+        job_id,
+        record.episode_revision + 1,
+    )
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_before_the_settling_phase(
+    db, monkeypatch
+):
+    job_id, record = await _idle_release_job(db, monkeypatch, phase="verified")
+
+    await _assert_only_the_fence_refuses(
+        db, job_id, record.runtime_incarnation, _fence_of(record)
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_for_another_pod(db, monkeypatch):
+    from tests.test_container_idle_wait_real_postgres import move_to_a_new_pod
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    # The job moved to a new Pod before the tick rebound its wait: the
+    # revision is unchanged, the record names the old Pod.
+    new_pod, _ = await move_to_a_new_pod(db, job_id)
+
+    await _assert_only_the_fence_refuses(db, job_id, new_pod, _fence_of(record))
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_for_a_stale_predecessor(db, monkeypatch):
+    from tests.test_container_idle_wait_real_postgres import move_to_a_new_pod
+
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    await move_to_a_new_pod(db, job_id)
+
+    admitted = await _assert_only_the_fence_refuses(
+        db,
+        job_id,
+        record.runtime_incarnation,
+        _fence_of(record),
+        allow_stale_predecessor=True,
+        target_disposition="deleted",
+        suspended_at=None,
+        snapshot_restore_required=False,
+    )
+    assert admitted["intent_source"] == "historical"
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_is_refused_for_a_thread_and_a_missing_owner(db):
+    thread_id, thread_runtime, _, _ = await _create_settled_authoritative_runtime(
+        db, owner_kind="thread", scope="workspace_container"
+    )
+    assert (
+        await _prepare_idle_release_intent(
+            db, thread_id, thread_runtime, (str(uuid4()), 0), owner_kind="thread"
+        )
+        is None
+    )
+    assert not await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_cleanup_intents "
+        "WHERE owner_kind='thread' AND owner_id=$1)",
+        thread_id,
+    )
+
+    # A job row that is gone, with the receipt the orphan admission needs.
+    # The triggers allow such a receipt only while its owner lives and the
+    # owner's delete only after its cleanup settled, so it is written past
+    # them.
+    missing, orphan_runtime = uuid4(), str(uuid4())
+    async with db.acquire() as conn:
+        await _execute_pre_0195(
+            conn,
+            "INSERT INTO managed_repository_process_zero_receipts "
+            "(owner_kind, owner_id, scope, provisioner, runtime_incarnation) "
+            "VALUES ('job', $1, 'workspace_container', 'k8s', $2)",
+            missing,
+            orphan_runtime,
+        )
+    orphan = {
+        "allow_orphan": True,
+        "target_disposition": "deleted",
+        "suspended_at": None,
+        "snapshot_restore_required": False,
+    }
+    assert (
+        await _prepare_idle_release_intent(
+            db, missing, orphan_runtime, (str(uuid4()), 0), **orphan
+        )
+        is None
+    )
+    assert (await _owner_writes(db, missing))[2] == 0
+    # Without the fence the same call goes on to the INSERT, where the schema
+    # refuses an orphan job intent: the fence answered before any write.
+    with pytest.raises(asyncpg.exceptions.CheckViolationError):
+        await _prepare_idle_release_intent(db, missing, orphan_runtime, None, **orphan)
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_refuses_a_malformed_fence(db, monkeypatch):
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    release_id, revision = _fence_of(record)
+    before = await _owner_writes(db, job_id)
+    for fence in (
+        [release_id, revision],
+        (release_id,),
+        (release_id, revision, revision),
+        ("not-a-uuid", revision),
+        (release_id.upper(), revision),
+        (UUID(release_id), revision),
+        (release_id, -1),
+        (release_id, True),
+        (release_id, float(revision)),
+        (release_id, str(revision)),
+    ):
+        assert (
+            await _prepare_idle_release_intent(
+                db, job_id, record.runtime_incarnation, fence
+            )
+            is None
+        ), fence
+    assert await _owner_writes(db, job_id) == before
+
+    assert (
+        await _prepare_idle_release_intent(
+            db, job_id, record.runtime_incarnation, (release_id, revision)
+        )
+        is not None
+    )
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_refusal_never_replays_an_admitted_intent(
+    db, monkeypatch
+):
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    fence = _fence_of(record)
+    admitted = await _prepare_idle_release_intent(
+        db, job_id, record.runtime_incarnation, fence, require_idle_owner=True
+    )
+    assert admitted is not None
+    assert await db.queue_job_for_resume(str(job_id))
+    before = await _owner_writes(db, job_id)
+
+    # The reaper's idle check alone would hand back the committed intent for
+    # this Pod; with the fence the answer is a refusal.
+    assert (
+        await _prepare_idle_release_intent(
+            db, job_id, record.runtime_incarnation, fence, require_idle_owner=True
+        )
+        is None
+    )
+    assert await _owner_writes(db, job_id) == before
+    assert before[2] == 1
+
+
+@pytest.mark.asyncio
+async def test_idle_release_intent_waits_for_the_owner_row_lock(db, monkeypatch):
+    job_id, record = await _idle_release_job(db, monkeypatch)
+    call = None
+    async with db.acquire() as holder:
+        holder_pid = await holder.fetchval("SELECT pg_backend_pid()")
+        transaction = holder.transaction()
+        await transaction.start()
+        try:
+            await holder.execute("SELECT 1 FROM jobs WHERE id=$1 FOR UPDATE", job_id)
+            call = asyncio.create_task(
+                _prepare_idle_release_intent(
+                    db,
+                    job_id,
+                    record.runtime_incarnation,
+                    _fence_of(record),
+                    require_idle_owner=True,
+                )
+            )
+            # The call's connection waits for the holder's row lock.
+            for _ in range(200):
+                if await db.fetchval(
+                    "SELECT EXISTS(SELECT 1 FROM pg_stat_activity "
+                    "WHERE $1 = ANY(pg_blocking_pids(pid)))",
+                    holder_pid,
+                ):
+                    break
+                await asyncio.sleep(0.025)
+            else:
+                pytest.fail("the admission never waited for the owner's row lock")
+            assert not call.done()
+            # A status the reaper's idle check accepts: only the fence sees it.
+            await holder.execute(
+                "UPDATE jobs SET status='reviewing' WHERE id=$1", job_id
+            )
+        except BaseException:
+            await transaction.rollback()
+            if call is not None:
+                call.cancel()
+            raise
+        await transaction.commit()
+
+    assert await asyncio.wait_for(call, timeout=10) is None
+    assert (await _owner_writes(db, job_id))[2] == 0
 
 
 @pytest.mark.asyncio

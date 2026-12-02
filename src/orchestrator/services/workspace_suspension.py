@@ -678,22 +678,33 @@ class WorkspaceSuspensionService:
     # Suspend: snapshot → delete pod
     # =========================================================================
 
-    async def _settle_container_suspension(
+    async def settle_container_suspension(
         self,
         owner: WorkspaceOwner,
         *,
         runtime_incarnation: str,
         suspended_at: str,
         snapshot_restore_required: bool,
+        require_idle_owner: bool = False,
+        expected_idle_release: tuple[str, int] | None = None,
     ) -> bool:
-        """Retire one exact Pod through the durable preserve-only protocol.
+        """The settle step of a release: retire one exact Pod, preserve-only.
 
-        Snapshot capture intentionally happens before this helper: it is a
-        read-only operation and must succeed before cleanup gains authority.
-        The post-snapshot identity probe prevents a late A→B replacement from
-        turning A's snapshot into deletion authority over B.  Projection to
-        ``suspended`` is owned by cleanup settlement; callers never hand-merge
-        lifecycle state around the intent.
+        Snapshot capture and its verification happen before this step: they
+        are read-only and must succeed before cleanup gains authority.  The
+        post-snapshot identity probe prevents a late A→B replacement from
+        turning A's snapshot into deletion authority over B.
+        ``require_idle_owner`` and ``expected_idle_release`` go to the
+        database's admission, which refuses the intent under the owner's row
+        lock unless the owner and the release record are what they were when
+        the release was recorded.  Projection to ``suspended`` is owned by
+        cleanup settlement; callers never hand-merge lifecycle state around
+        the intent.
+
+        Returns True once the Pod is gone and the workspace is ``suspended``.
+        False both when nothing was admitted and when the intent was admitted
+        but is not settled yet; the caller tells them apart by re-reading the
+        owner.
         """
 
         identity = (
@@ -715,6 +726,8 @@ class WorkspaceSuspensionService:
             suspended_at=suspended_at,
             identity=identity,
             snapshot_restore_required=snapshot_restore_required,
+            require_idle_owner=require_idle_owner,
+            expected_idle_release=expected_idle_release,
         )
         if not isinstance(intent, dict):
             return False

@@ -2811,6 +2811,59 @@ async def test_refused_idle_cleanup_does_not_request_earlier_creation_cancellati
     provisioner.request_workspace_creation_cancellation.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_an_idle_release_settle_is_answered_only_by_the_database_fence():
+    from orchestrator.services.container_provisioner import ContainerProvisioner
+
+    release = ("33333333-3333-4333-8333-333333333333", 4)
+
+    class FencedDB:
+        fence = "not asked"
+
+        async def get_managed_repository_workspace_cleanup_intent(
+            self, _owner, **_kwargs
+        ):
+            # An earlier captured intent for the same Pod and disposition.
+            return {
+                "id": "earlier",
+                "resources_captured_at": "2026-12-02T00:00:00+00:00",
+                "target_disposition": "suspended",
+                "reclaim_shared_resources": False,
+            }
+
+        async def prepare_managed_repository_workspace_cleanup_intent(
+            self, _owner, **kwargs
+        ):
+            self.fence = kwargs.get("expected_idle_release")
+            return None
+
+    provisioner = ContainerProvisioner()
+    provisioner._db = FencedDB()
+    provisioner._k8s_available = True
+    provisioner.request_workspace_creation_cancellation = AsyncMock(return_value=None)
+    arguments = {
+        "expected_runtime_incarnation": _TEST_POD_UID,
+        "target_disposition": "suspended",
+        "reclaim_shared_resources": False,
+    }
+    owner = WorkspaceOwner.job("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+
+    # Without the fence the earlier intent is answered at once.
+    earlier = await provisioner.prepare_workspace_cleanup_intent(owner, **arguments)
+    assert earlier["id"] == "earlier"
+    assert provisioner._db.fence == "not asked"
+
+    # With it, the database decides, and no creation is cancelled before.
+    assert (
+        await provisioner.prepare_workspace_cleanup_intent(
+            owner, **arguments, expected_idle_release=release
+        )
+        is None
+    )
+    assert provisioner._db.fence == release
+    provisioner.request_workspace_creation_cancellation.assert_not_awaited()
+
+
 class _PerOwnerInventoryDB:
     """Inventory with legacy rows elsewhere plus the per-owner query."""
 

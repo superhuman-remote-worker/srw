@@ -3179,6 +3179,64 @@ class TestSuspendPreservesSharedResources:
         agent_prov.delete_agent_pod_by_thread.assert_not_awaited()
 
 
+class TestSettleContainerSuspension:
+    """The settle step of a release: the intent, then its reconciliation."""
+
+    SUSPENDED_AT = "2026-12-02T03:00:00+00:00"
+
+    @pytest.mark.asyncio
+    async def test_settle_passes_the_idle_fence_to_the_provisioner(self):
+        svc = make_service()
+        owner = WorkspaceOwner.job("job-1")
+
+        settled = await svc.settle_container_suspension(
+            owner,
+            runtime_incarnation=WORKSPACE_RUNTIME,
+            suspended_at=self.SUSPENDED_AT,
+            snapshot_restore_required=True,
+            require_idle_owner=True,
+            expected_idle_release=("r1", 7),
+        )
+
+        assert settled is True
+        provisioner = svc._container_provisioner
+        provisioner.prepare_workspace_cleanup_intent.assert_awaited_once_with(
+            owner,
+            expected_runtime_incarnation=WORKSPACE_RUNTIME,
+            target_disposition="suspended",
+            reclaim_shared_resources=False,
+            suspended_at=self.SUSPENDED_AT,
+            identity=provisioner.capture_workspace_teardown_identity.return_value,
+            snapshot_restore_required=True,
+            require_idle_owner=True,
+            expected_idle_release=("r1", 7),
+        )
+        provisioner.reconcile_workspace_cleanup_intent.assert_awaited_once_with(
+            owner,
+            expected_runtime_incarnation=WORKSPACE_RUNTIME,
+            intent_generation=1,
+        )
+
+    @pytest.mark.asyncio
+    async def test_settle_returns_false_when_the_intent_is_refused(self):
+        svc = make_service()
+        provisioner = svc._container_provisioner
+        provisioner.prepare_workspace_cleanup_intent.return_value = None
+
+        settled = await svc.settle_container_suspension(
+            WorkspaceOwner.job("job-1"),
+            runtime_incarnation=WORKSPACE_RUNTIME,
+            suspended_at=self.SUSPENDED_AT,
+            snapshot_restore_required=True,
+            require_idle_owner=True,
+            expected_idle_release=("r1", 7),
+        )
+
+        assert settled is False
+        provisioner.prepare_workspace_cleanup_intent.assert_awaited_once()
+        provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+
+
 class TestRestoreWithChangedBacking:
     """A different backing UID on B requires restoring the captured bytes."""
 

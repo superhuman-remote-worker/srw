@@ -7924,9 +7924,15 @@ class ContainerProvisioner:
         allow_stale_predecessor: bool = False,
         admission_source: Literal["automatic", "explicit"] = "explicit",
         require_idle_owner: bool = False,
+        expected_idle_release: tuple[str, int] | None = None,
         _mutation_guard_held: bool = False,
     ) -> dict[str, Any] | None:
-        """Capture and persist exact cleanup authority before Kubernetes I/O."""
+        """Capture and persist exact cleanup authority before Kubernetes I/O.
+
+        ``expected_idle_release`` (the settle of a job's idle release) is
+        checked by the database under the owner row lock; with it, nothing
+        is answered or cancelled here before that check.
+        """
 
         if self._db is None or not self._k8s_available:
             return None
@@ -7944,7 +7950,9 @@ class ContainerProvisioner:
             "get_managed_repository_workspace_cleanup_intent",
             None,
         )
-        if callable(get_intent):
+        # A release's settle is answered by the database's fence only, never
+        # by an earlier intent read here.
+        if callable(get_intent) and expected_idle_release is None:
             existing = await get_intent(
                 self._db,
                 owner.id,
@@ -7970,7 +7978,11 @@ class ContainerProvisioner:
         # Idle admission must check the current owner before cancelling any
         # creation. Its database transaction performs that check before the
         # normal creation-settlement handoff; non-idle callers keep this path.
-        if not allow_stale_predecessor and not require_idle_owner:
+        if (
+            not allow_stale_predecessor
+            and not require_idle_owner
+            and expected_idle_release is None
+        ):
             # Reconciliation, finalizer release and exact deletion already own
             # this physical mutation domain on a dedicated DB connection.
             # Re-entering the public wrapper would wait on that same owner.
@@ -8027,6 +8039,11 @@ class ContainerProvisioner:
             admission_source=admission_source,
             automatic_admission_enabled=automatic_admission_enabled,
             **({"require_idle_owner": True} if require_idle_owner else {}),
+            **(
+                {"expected_idle_release": expected_idle_release}
+                if expected_idle_release is not None
+                else {}
+            ),
         )
         if not isinstance(prepared, dict):
             return None

@@ -241,6 +241,9 @@ from shared.workspace_disk import (
     workspace_kept_clause,
     workspace_memory_attention,
 )
+from orchestrator.services.container_idle_release_store import (
+    idle_release_from_context,
+)
 from orchestrator.services.ssh_handles import is_valid_handle, mint_ssh_handle
 
 
@@ -22481,6 +22484,7 @@ class PostgresDB:
         admission_source: str = "explicit",
         automatic_admission_enabled: bool = False,
         require_idle_owner: bool = False,
+        expected_idle_release: tuple[str, int] | None = None,
     ) -> dict[str, Any] | None:
         """Persist one immutable exact-resource cleanup intent.
 
@@ -22489,6 +22493,16 @@ class PostgresDB:
         form is an already-receipted orphan proved by the lifecycle finalizer.
         Shared PVC/Service reclaim additionally requires absorbing terminal
         lifecycle authority; suspend/recovery intents preserve those names.
+
+        ``expected_idle_release`` is the settle of a job's idle release:
+        ``(release_id, idle revision)``.  Under the owner row lock, before
+        anything is written, the intent is refused (``None``, nothing written,
+        no older intent replayed) unless the owner is a job whose
+        ``context.idle_release`` is that release, in phase ``settling``, for
+        this Pod and this revision; ``workspace_idle_revision`` is still that
+        revision; the job's status is the record's ``wait_status``; no agent
+        is assigned; and no access lease is live.  A missing owner row and a
+        stale-predecessor call are refused as well.
         """
 
         if owner_kind not in {"job", "thread"} or scope not in {
@@ -22518,6 +22532,15 @@ class PostgresDB:
             return None
         if require_idle_owner and (
             owner_kind != "job" or scope != "workspace_container"
+        ):
+            return None
+        if expected_idle_release is not None and (
+            owner_kind != "job"
+            or scope != "workspace_container"
+            or type(expected_idle_release) is not tuple
+            or len(expected_idle_release) != 2
+            or type(expected_idle_release[1]) is not int
+            or expected_idle_release[1] < 0
         ):
             return None
         if allow_orphan and allow_stale_predecessor:
@@ -22562,6 +22585,11 @@ class PostgresDB:
                 if suspended_at is not None
                 else None
             )
+            expected_release_id = (
+                _canonical_uuid_text(expected_idle_release[0], label="idle release id")
+                if expected_idle_release is not None
+                else None
+            )
         except (TypeError, ValueError, RuntimeError):
             return None
 
@@ -22573,6 +22601,7 @@ class PostgresDB:
             async with conn.transaction():
                 owner = await conn.fetchrow(
                     f"SELECT status::text AS owner_status, {json_column} AS state, "
+                    "workspace_idle_revision, "
                     + (
                         "NULL::text AS execution_lane, "
                         "NULL::uuid AS runtime_generation, "
@@ -22721,6 +22750,39 @@ class PostgresDB:
                     )
                     else "preserve"
                 )
+
+                # The settle of a job's idle release: admitted only if nothing
+                # moved since the release was recorded.  This runs before the
+                # reaper's idle check below, whose refusal may replay an
+                # earlier intent, and before this transaction's first write
+                # (the restore-work fence), so a refusal writes nothing and
+                # replays nothing.  It has no skip condition of its own.
+                if expected_idle_release is not None:
+                    if owner is None or stale_predecessor:
+                        return None
+                    release = idle_release_from_context(state)
+                    expected_revision = expected_idle_release[1]
+                    if (
+                        release is None
+                        or release.release_id != expected_release_id
+                        or release.phase != "settling"
+                        or release.runtime_incarnation != expected_runtime
+                        or release.episode_revision != expected_revision
+                        or owner["workspace_idle_revision"] != expected_revision
+                        or str(owner["owner_status"]) != release.wait_status
+                        or owner["assigned_agent_id"] is not None
+                    ):
+                        return None
+                    # Same transaction and clock as the lease store, which
+                    # takes this row lock before it writes a lease.
+                    if await conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM workspace_access_leases "
+                        "WHERE owner_kind = 'job' AND owner_id = $1 "
+                        "AND closed_at IS NULL "
+                        "AND expires_at > clock_timestamp())",
+                        owner_uuid,
+                    ):
+                        return None
 
                 if require_idle_owner and owner is not None and not stale_predecessor:
                     status = str(owner["owner_status"])
