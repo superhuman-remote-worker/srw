@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import copy
 import dataclasses
 import functools
 import inspect
@@ -27,6 +28,7 @@ from orchestrator.services import (
     job_dispatcher,
     job_workspace_authority,
     job_workspace_runtime,
+    job_workspace_wake,
     workspace_lifecycle,
 )
 from orchestrator.services.job_workspace_wake import WakeResult, WakeState
@@ -1388,6 +1390,14 @@ def _sandbox_job(job_id: str, workspace: dict, **context: Any) -> dict[str, Any]
     )
 
 
+class _RowCopyStore(FakeStore):
+    """Hands out a copy of a row on every read, as the database does: the
+    in-memory overlay an inheritor's step makes never reaches the stored row."""
+
+    async def get_job(self, job_id):
+        return copy.deepcopy(await super().get_job(job_id))
+
+
 def _open_record(phase: str) -> dict[str, Any]:
     return {
         "release_id": "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d",
@@ -1624,6 +1634,78 @@ class TestWorkspaceWake:
         assert store.called("claim_job_for_agent") == []
         assert store.called("update_job_status") == []
         ensure.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_inheritor_is_never_claimed_on_a_parent_pod_whose_marker_is_set(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        # The parent's row as a failed restore leaves it: ready, with a Pod
+        # address and a runtime incarnation, and the marker set. Its child
+        # rides the parent's workspace and owns none.
+        parent = _sandbox_job("parent", NOT_RESTORED)
+        parent["status"] = "waiting"  # a scholar holds its parent there
+        child = _job(
+            "child",
+            parent_job_id="parent",
+            config_override={"workspace": {"backend": "sandbox"}},
+            context={"inherits_parent_workspace": True},
+        )
+        store = _RowCopyStore(
+            pinned=[child],
+            agents=[{"id": "a1", "metadata": {}}],
+            jobs={"parent": parent},
+        )
+        restore = AsyncMock(return_value=True)
+        suspension = SimpleNamespace(restore=restore)
+        # The real resolver, reached through the real workspace step.
+        authority = SimpleNamespace(
+            store=store,
+            logger=logging.getLogger(__name__),
+            workspace_provisioner=object(),
+            workspace_suspension=suspension,
+            preflight_timeout_seconds=lambda: None,
+        )
+        authority.resolve_inherited_workspace = functools.partial(
+            job_workspace_authority.resolve_subjob_inherited_workspace,
+            dependencies=authority,
+        )
+        deps = dataclasses.replace(
+            _deps(store),
+            job_needs_sandbox=_production_job_needs_sandbox(),
+            workspace_suspension=suspension,
+            prepare_job_workspace_runtime=functools.partial(
+                job_workspace_authority.prepare_job_workspace_runtime,
+                dependencies=authority,
+            ),
+        )
+        ensure = AsyncMock()
+        monkeypatch.setattr(job_dispatcher, "ensure_workspace", ensure)
+        # The real wake, watched: which job, how, and from which lane.
+        real_wake = job_workspace_authority.wake_job_workspace
+        wakes: list[tuple[str, bool, bool]] = []
+
+        async def watched_wake(job_id, **kwargs):
+            wakes.append((job_id, kwargs["inline"], deps.state.active["child"][1]))
+            return await real_wake(job_id, **kwargs)
+
+        monkeypatch.setattr(job_workspace_authority, "wake_job_workspace", watched_wake)
+
+        try:
+            await dispatch_pending_jobs(dependencies=deps)
+            await _drain_tasks()
+
+            assert store.called("claim_job_for_agent") == []
+            # The child's step runs in the ready lane: the parent's restore
+            # is started in the background.
+            assert wakes == [("parent", False, False)]
+            restore.assert_awaited_once_with(
+                workspace_lifecycle.WorkspaceOwner.job("parent")
+            )
+            assert store.called("update_job_status") == []
+            ensure.assert_not_awaited()
+            assert parent["status"] == "waiting"
+        finally:
+            await job_workspace_wake.cancel_background_restores()
 
     @pytest.mark.asyncio
     async def test_dispatcher_asks_the_wake_before_the_preassigned_branch_for_an_open_record(

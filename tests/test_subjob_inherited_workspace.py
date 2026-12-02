@@ -48,6 +48,8 @@ from orchestrator.services import (
     job_workspace_authority as job_workspace_authority_module,
 )
 from orchestrator.services import subjob_completion as subjob_completion_module
+from orchestrator.services import workspace_suspension as workspace_suspension_module
+from orchestrator.services.job_workspace_wake import WakeResult, WakeState
 
 
 READY_CONTAINER = {
@@ -124,9 +126,15 @@ def _inherited(container=None, vm=None):
 
 @pytest.fixture
 def patch_get_job(monkeypatch):
-    """Patch main.postgres_db.get_job with an AsyncMock; return the mock."""
+    """Patch main.postgres_db.get_job with an AsyncMock; return the mock.
+
+    The row carries its id like a database row: the parent's id that
+    ``_subjob`` names by default.
+    """
 
     def _apply(parent_row):
+        if parent_row is not None:
+            parent_row = {"id": "parent-uuid", **parent_row}
         mock = AsyncMock(return_value=_stamp_workspace(parent_row))
         monkeypatch.setattr(main.app.state.resources.postgres_db, "get_job", mock)
         return mock
@@ -622,6 +630,220 @@ class TestVmInheritance:
                 main.app.state.resources
             ),
         ) == ("wait", None)
+
+
+PARENT_POD_UID = "0b5a4c1e-4f7e-4e0e-9a51-2c1a3d4e5f60"
+#: The parent's workspace after a release: the Pod is gone, the snapshot is
+#: to be restored.
+SUSPENDED_PARENT_WORKSPACE = {
+    "provisioner": "k8s",
+    "status": "suspended",
+    "_snapshot_restore_required": True,
+    "suspended_at": "2026-12-02T01:00:00+00:00",
+}
+#: A restore's new Pod as its creation published it: ready, addressed and
+#: attested, with the marker still set (being restored, or the restore failed).
+NOT_RESTORED_PARENT_WORKSPACE = {
+    **READY_CONTAINER,
+    "provisioner": "k8s",
+    "_runtime_incarnation": PARENT_POD_UID,
+    "_snapshot_restore_required": True,
+}
+RESTORED_PARENT_WORKSPACE = {
+    **READY_CONTAINER,
+    "provisioner": "k8s",
+    "_runtime_incarnation": PARENT_POD_UID,
+    "_snapshot_restore_required": False,
+}
+RESTORE_FAILURE = "snapshot extraction failed on restore"
+
+
+def _open_release_record(phase: str) -> dict:
+    return {
+        "release_id": "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d",
+        "phase": phase,
+        "wait_status": "pending_review",
+        "episode_id": "5b4c3d2e-1f0a-4b9c-8d7e-6f5a4b3c2d1e",
+        "episode_revision": 1,
+        "runtime_incarnation": PARENT_POD_UID,
+        "workspace_generation": "6c5d4e3f-2a1b-4c0d-9e8f-7a6b5c4d3e2f",
+        "ssh_host_key_fingerprint": "SHA256:" + "R" * 43,
+        "recorded_at": "2026-12-02T01:00:00+00:00",
+    }
+
+
+def _parent_row(workspace, *, status="waiting", **context):
+    """The parent's own row as the database returns it."""
+    return {
+        "id": "parent-uuid",
+        "status": status,
+        "context": {"workspace_container": dict(workspace), **context},
+    }
+
+
+@pytest.fixture
+def wake(monkeypatch):
+    """Answer every wake the authority module asks with ``answer``."""
+
+    def _apply(answer):
+        mock = AsyncMock(return_value=answer)
+        monkeypatch.setattr(job_workspace_authority_module, "wake_job_workspace", mock)
+        return mock
+
+    return _apply
+
+
+class TestParentWorkspaceWake:
+    """An inheriting subjob decides on its parent's own row: a parent
+    workspace that is asleep, not restored, held or under an open release
+    record goes through the wake before the overlay, and a parent Pod whose
+    restore marker is set is never overlaid."""
+
+    @staticmethod
+    async def _resolve(job):
+        return await job_workspace_authority_module.resolve_subjob_inherited_workspace(
+            job,
+            dependencies=preparation_composition.job_workspace_authority_dependencies(
+                main.app.state.resources
+            ),
+        )
+
+    @staticmethod
+    def _assert_parent_woken_in_the_background(mock):
+        """One wake of the parent's workspace, with the application's store,
+        suspension service and the dispatcher's preflight timeout; in the
+        background, and never as a person's retry of a hold."""
+        resources = main.app.state.resources
+        mock.assert_awaited_once()
+        assert mock.await_args.args == ("parent-uuid",)
+        kwargs = mock.await_args.kwargs
+        assert kwargs["inline"] is False
+        assert kwargs.get("retry_held", False) is False
+        dependencies = kwargs["dependencies"]
+        assert dependencies.store is resources.postgres_db
+        assert (
+            dependencies.workspace_suspension
+            is workspace_suspension_module.workspace_suspension_service
+        )
+        assert (
+            dependencies.preflight_timeout_seconds
+            == resources.settings.dispatch_preflight_timeout_seconds
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "workspace",
+        [SUSPENDED_PARENT_WORKSPACE, NOT_RESTORED_PARENT_WORKSPACE],
+        ids=["suspended", "ready-with-marker"],
+    )
+    async def test_subjob_of_a_released_parent_wakes_it_and_waits(
+        self, patch_get_job, wake, workspace
+    ):
+        patch_get_job(_parent_row(workspace))
+        woken = wake(WakeResult(WakeState.WAKING))
+        job = _subjob(_inherited())
+
+        # The same answer as for a parent whose workspace is still provisioning.
+        assert await self._resolve(job) == ("wait", None)
+
+        self._assert_parent_woken_in_the_background(woken)
+        # The parent's Pod that is not restored is not overlaid.
+        assert "workspace_container" not in job["context"]
+
+    @pytest.mark.asyncio
+    async def test_subjob_of_a_held_parent_fails_with_the_reason(
+        self, patch_get_job, wake
+    ):
+        held = {"attempts": 5, "held": True, "last_error": RESTORE_FAILURE}
+        patch_get_job(_parent_row(SUSPENDED_PARENT_WORKSPACE, workspace_restore=held))
+        woken = wake(WakeResult(WakeState.HELD, RESTORE_FAILURE))
+        job = _subjob(_inherited())
+
+        action, message = await self._resolve(job)
+
+        assert action == "fail"
+        assert "parent workspace could not be restored" in message
+        assert RESTORE_FAILURE in message
+        self._assert_parent_woken_in_the_background(woken)
+        assert "workspace_container" not in job["context"]
+
+    @pytest.mark.asyncio
+    async def test_subjob_of_a_ready_parent_is_unchanged(self, patch_get_job, wake):
+        parent = patch_get_job(_parent_row(RESTORED_PARENT_WORKSPACE)).return_value
+        woken = wake(WakeResult(WakeState.WAKING))
+        job = _subjob(_inherited())
+
+        assert await self._resolve(job) == ("proceed", None)
+
+        woken.assert_not_awaited()
+        assert (
+            job["context"]["workspace_container"]
+            == parent["context"]["workspace_container"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_subjob_goes_on_when_the_parents_release_record_was_dropped(
+        self, patch_get_job, wake
+    ):
+        running = {
+            key: value
+            for key, value in RESTORED_PARENT_WORKSPACE.items()
+            if key != "_snapshot_restore_required"
+        }
+        parent = patch_get_job(
+            _parent_row(running, idle_release=_open_release_record("captured"))
+        ).return_value
+        woken = wake(WakeResult(WakeState.READY))
+        job = _subjob(_inherited())
+
+        assert await self._resolve(job) == ("proceed", None)
+
+        self._assert_parent_woken_in_the_background(woken)
+        assert (
+            job["context"]["workspace_container"]
+            == parent["context"]["workspace_container"]
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("state", [WakeState.WAKING, WakeState.RELEASING])
+    async def test_a_subjob_waits_for_its_parents_wake_within_the_inherit_limit(
+        self, patch_get_job, wake, state
+    ):
+        patch_get_job(_parent_row(SUSPENDED_PARENT_WORKSPACE))
+        wake(WakeResult(state))
+        young = _subjob(_inherited(), age_s=5.0)
+        old = _subjob(
+            _inherited(),
+            age_s=job_workspace_authority_module.INHERIT_WORKSPACE_MAX_WAIT_S + 60,
+        )
+
+        assert await self._resolve(young) == ("wait", None)
+        action, message = await self._resolve(old)
+        assert action == "fail"
+        assert "Timed out" in message
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+    @pytest.mark.parametrize(
+        "workspace",
+        [SUSPENDED_PARENT_WORKSPACE, NOT_RESTORED_PARENT_WORKSPACE],
+        ids=["suspended", "ready-with-marker"],
+    )
+    async def test_a_finished_parent_is_not_woken(
+        self, patch_get_job, wake, workspace, status
+    ):
+        patch_get_job(_parent_row(workspace, status=status))
+        woken = wake(WakeResult(WakeState.WAKING))
+        job = _subjob(_inherited())
+
+        action, message = await self._resolve(job)
+
+        # What a finished parent's subjob gets today when the parent's
+        # workspace is not ready.
+        assert action == "fail"
+        assert f"workspace is unavailable (parent status={status}" in message
+        woken.assert_not_awaited()
+        assert "workspace_container" not in job["context"]
 
 
 class TestFailSubjobUnblocksParent:
