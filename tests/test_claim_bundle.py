@@ -1039,6 +1039,130 @@ async def test_worker_bundle_reuses_job_start_builder_and_rechecks_lease(monkeyp
     }
 
 
+NOTICE_ID = "6f1c2f0d-0a11-4c5e-9d43-8a3f0f535a10"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["snapshot", "kept"])
+async def test_stateless_resume_carries_a_pending_notice(monkeypatch, source):
+    """The worker's resume input is this bundle: the two keys ride in the
+    job's ``context``, which the worker merges into the metadata it hands the
+    agent. The notice is cleared only once a checkpoint that took it in is
+    acknowledged (``test_supervisor_guidance``), not here."""
+
+    from agent.api.models import JobStartRequest as AgentJobStartRequest
+    from agent.api.turn_executor import StatelessTurnExecutor
+    from orchestrator import main as orch_main
+    from orchestrator.services import job_workspace_restore_record
+    from shared.workspace_restore_notice import KEPT_NOTICE, RESTORED_NOTICE
+
+    record = {"notice_pending": True, "notice_id": NOTICE_ID, "source": source}
+    job = {
+        "id": UNIT_ID,
+        "execution_lane": "stateless",
+        "config_override": {"workspace": {"backend": "sandbox"}},
+        "context": _worker_job_context(
+            {"status": "ready", "provisioner": "k8s", "pod_ip": "10.0.0.8"},
+            workspace_restore=record,
+            queued_feedback="the dev server is on 3001 now",
+        ),
+    }
+    db = FakeDB(
+        run_queue_row=dict(LEASED_ROW, unit_kind="worker_batch"), thread=None, job=job
+    )
+    monkeypatch.setattr(access_module, "require_internal", AsyncMock())
+    monkeypatch.setattr(orch_main.app.state.resources, "postgres_db", db)
+    # The builder passes the job's context on, as build_job_start_request does.
+    built = job_runtime_module.JobStartRequest(
+        job_id=UNIT_ID,
+        description="work",
+        context={
+            "workspace_restore": record,
+            "queued_feedback": "the dev server is on 3001 now",
+        },
+    )
+    monkeypatch.setattr(
+        job_start_bundle, "build_job_start_request", AsyncMock(return_value=built)
+    )
+    monkeypatch.setattr(
+        job_workspace_authority,
+        "resolve_subjob_inherited_workspace",
+        AsyncMock(return_value=("proceed", None)),
+    )
+    _patch_worker_attestation(monkeypatch, orch_main)
+    clear = AsyncMock()
+    monkeypatch.setattr(job_workspace_restore_record, "clear_restore_notice", clear)
+
+    out = await unit_claim_bundle.claim_bundle_for_unit(
+        UNIT_ID,
+        lease_token=7,
+        pod_name=POD_NAME,
+        pod_uid=POD_UID,
+        dependencies=sessions_composition.unit_claim_bundle_dependencies(
+            orch_main.app.state.resources
+        ),
+    )
+
+    text = KEPT_NOTICE if source == "kept" else RESTORED_NOTICE
+    assert out["job"]["context"]["workspace_notice"] == text
+    assert out["job"]["context"]["workspace_notice_id"] == NOTICE_ID
+    # Parsed as the worker parses it (``_parse_worker_bundle``).
+    metadata = StatelessTurnExecutor._worker_job_metadata(
+        AgentJobStartRequest.model_validate(out["job"])
+    )
+    assert metadata["workspace_notice"] == text
+    assert metadata["workspace_notice_id"] == NOTICE_ID
+    assert metadata["queued_feedback"] == "the dev server is on 3001 now"
+    clear.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_stateless_bundle_without_a_pending_notice_has_no_notice_keys(
+    monkeypatch,
+):
+    from orchestrator import main as orch_main
+
+    record = {"notice_pending": False, "notice_id": NOTICE_ID, "source": "kept"}
+    job = {
+        "id": UNIT_ID,
+        "execution_lane": "stateless",
+        "config_override": {"workspace": {"backend": "sandbox"}},
+        "context": _worker_job_context(
+            {"status": "ready", "provisioner": "k8s", "pod_ip": "10.0.0.8"},
+            workspace_restore=record,
+        ),
+    }
+    db = FakeDB(
+        run_queue_row=dict(LEASED_ROW, unit_kind="worker_batch"), thread=None, job=job
+    )
+    monkeypatch.setattr(access_module, "require_internal", AsyncMock())
+    monkeypatch.setattr(orch_main.app.state.resources, "postgres_db", db)
+    built = job_runtime_module.JobStartRequest(
+        job_id=UNIT_ID, description="work", context={"workspace_restore": record}
+    )
+    monkeypatch.setattr(
+        job_start_bundle, "build_job_start_request", AsyncMock(return_value=built)
+    )
+    monkeypatch.setattr(
+        job_workspace_authority,
+        "resolve_subjob_inherited_workspace",
+        AsyncMock(return_value=("proceed", None)),
+    )
+    _patch_worker_attestation(monkeypatch, orch_main)
+
+    out = await unit_claim_bundle.claim_bundle_for_unit(
+        UNIT_ID,
+        lease_token=7,
+        pod_name=POD_NAME,
+        pod_uid=POD_UID,
+        dependencies=sessions_composition.unit_claim_bundle_dependencies(
+            orch_main.app.state.resources
+        ),
+    )
+
+    assert out["job"]["context"] == {"workspace_restore": record}
+
+
 RESTORE_RECORD_HELD = {
     "attempts": 5,
     "last_error": "snapshot extraction failed on restore",

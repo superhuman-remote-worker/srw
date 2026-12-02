@@ -35,6 +35,10 @@ from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
 )
 from orchestrator.services.job_start_bundle import JobStartRefusal
+from orchestrator.services.job_workspace_restore_record import (
+    clear_restore_notice,
+    pending_notice_fields,
+)
 from orchestrator.services.model_availability import WHERE_JOB, ModelUnavailable
 from orchestrator.services.managed_repository_authority import (
     ManagedRepositoryAuthorityError,
@@ -105,6 +109,32 @@ async def _pinned_vm_delivery_intent(
         "pinned_projection_digest": digest,
         "pinned_delivery_proof": proof,
     }, intent
+
+
+async def _clear_delivered_workspace_notice(
+    dependencies: "JobDeliveryDependencies",
+    job_id: str,
+    notice_fields: Mapping[str, str],
+) -> None:
+    """The agent accepted the turn that carries the notice: stop sending it.
+
+    A failed write leaves the notice pending; the agent's own delivery key
+    keeps the next delivery from adding it a second time.
+    """
+    if not notice_fields:
+        return
+    try:
+        await clear_restore_notice(
+            dependencies.store,
+            job_id=job_id,
+            notice_id=notice_fields["workspace_notice_id"],
+        )
+    except Exception:
+        dependencies.logger.warning(
+            "Dispatch: could not clear the workspace notice of job %s",
+            job_id,
+            exc_info=True,
+        )
 
 
 def _job_llm_section(job_start: JobStartRequest) -> Mapping[str, Any]:
@@ -312,6 +342,15 @@ async def dispatch_job_to_agent(
                 }
             )
 
+        # A paused job with no checkpoint starts on this lane, and its
+        # workspace may have been released meanwhile: the agent is told in
+        # ``context``, which the agent merges into its job metadata.
+        notice_fields = pending_notice_fields(job.get("context"))
+        if notice_fields:
+            job_start = job_start.model_copy(
+                update={"context": {**(job_start.context or {}), **notice_fields}}
+            )
+
         if not await dependencies.pinned_k8s_job_workspace_authority_is_current(
             durable_job, workspace_authority
         ):
@@ -451,6 +490,7 @@ async def dispatch_job_to_agent(
                 agent_id,
             )
             return False
+        await _clear_delivered_workspace_notice(dependencies, job_id, notice_fields)
         await dependencies.store.heartbeat(
             agent_id=agent_id,
             status="working",
@@ -1148,6 +1188,10 @@ async def resume_job_on_agent(
             resume_payload["feedback"] = queued_feedback
             if queued_feedback_reason:
                 resume_payload["feedback_reason"] = queued_feedback_reason
+        # Present only when a notice is pending: an agent of the previous image
+        # ignores the two keys (its request model drops unknown fields).
+        notice_fields = pending_notice_fields(original_context)
+        resume_payload.update(notice_fields)
         if delegation_results:
             resume_payload["delegation_results"] = delegation_results
         if workspace_ssh_identities:
@@ -1339,6 +1383,8 @@ async def resume_job_on_agent(
             await dependencies.store.delete_job_context_keys(
                 job_id, list(consumed_context)
             )
+        # The same for the workspace notice; a lost CAS keeps it pending.
+        await _clear_delivered_workspace_notice(dependencies, job_id, notice_fields)
 
         await dependencies.store.heartbeat(
             agent_id=agent_id,

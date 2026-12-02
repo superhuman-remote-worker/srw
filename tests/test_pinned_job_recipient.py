@@ -475,6 +475,110 @@ async def test_fresh_start_delivers_hidden_recipient_before_existing_db_cas():
     )
 
 
+class _RefusingClient(_MutationClient):
+    async def post(self, url, json=None):
+        self.posts.append((url, json))
+        return _Response({}, status_code=409)
+
+
+NOTICE_ID = "6f1c2f0d-0a11-4c5e-9d43-8a3f0f535a10"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client", "accepted"),
+    [(_MutationClient, True), (_RefusingClient, False)],
+    ids=["accepted", "refused"],
+)
+async def test_fresh_start_carries_a_pending_workspace_notice(client, accepted):
+    """A paused job with no checkpoint whose workspace was released takes
+    the fresh /job/start lane; the notice travels in ``context`` there."""
+
+    from orchestrator.services import (
+        job_control_delivery as job_control_delivery_module,
+    )
+    from shared.workspace_restore_notice import KEPT_NOTICE
+
+    client.posts = []
+    record = {"notice_pending": True, "notice_id": NOTICE_ID, "source": "kept"}
+    job = {
+        "id": JOB_ID,
+        "description": "bound start",
+        "execution_lane": "pinned",
+        "priority": 1,
+        "context": {"workspace_restore": record},
+    }
+    selected = _agent()
+    recipient = PinnedJobRecipient(
+        expected_agent_id=AGENT_ID,
+        expected_pod_uid=None,
+        expected_process_generation=PROCESS_GENERATION,
+        expected_job_id=JOB_ID,
+    )
+    start_request = job_runtime_module.JobStartRequest(
+        job_id=JOB_ID,
+        description="bound start",
+        context={"workspace_restore": record},
+    )
+    clear = AsyncMock(return_value=True)
+    with (
+        patch.object(
+            job_workspace_authority_module,
+            "prepare_job_workspace_runtime",
+            AsyncMock(return_value=("proceed", job, None)),
+        ),
+        patch.object(
+            job_workspace_authority_module,
+            "attest_pinned_k8s_job_workspace",
+            AsyncMock(return_value=(job, None)),
+        ),
+        patch.object(
+            job_start_bundle_module,
+            "build_job_start_request",
+            AsyncMock(return_value=start_request),
+        ),
+        patch.object(
+            job_workspace_authority_module,
+            "workspace_runtime_unchanged_before_delivery",
+            AsyncMock(return_value=True),
+        ),
+        patch.object(
+            main.app.state.resources.postgres_db,
+            "managed_repository_authorities_are_current",
+            AsyncMock(return_value=True),
+        ),
+        patch.object(
+            controls_composition,
+            "prepare_pinned_job_mutation_target",
+            AsyncMock(
+                return_value=job_mutation_target_module.PinnedJobMutationTarget(
+                    selected, recipient
+                )
+            ),
+        ),
+        patch.object(httpx, "AsyncClient", client),
+        patch.object(
+            main.app.state.resources.postgres_db, "update_job_status", AsyncMock()
+        ),
+        patch.object(main.app.state.resources.postgres_db, "heartbeat", AsyncMock()),
+        patch.object(
+            main.app.state.resources.settings, "completion_commands_enabled", False
+        ),
+        patch.object(job_control_delivery_module, "clear_restore_notice", clear),
+    ):
+        assert await control_seams.dispatch_job_to_agent(job, selected) is accepted
+
+    ((url, payload),) = client.posts
+    assert url.endswith("/job/start")
+    assert payload["context"]["workspace_notice"] == KEPT_NOTICE
+    assert payload["context"]["workspace_notice_id"] == NOTICE_ID
+    if accepted:
+        clear.assert_awaited_once()
+        assert clear.await_args.kwargs == {"job_id": JOB_ID, "notice_id": NOTICE_ID}
+    else:
+        clear.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_fresh_start_delivers_exact_k8s_authority_and_refuses_final_drift():
     _MutationClient.posts = []

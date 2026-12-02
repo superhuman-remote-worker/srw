@@ -1411,6 +1411,9 @@ def create_app(config_path: Optional[str] = None) -> FastAPI:
             resume_metadata["runtime_actor"] = request.runtime_actor
         if request.delegation_results:
             resume_metadata["delegation_results"] = request.delegation_results
+        if request.workspace_notice and request.workspace_notice_id:
+            resume_metadata["workspace_notice"] = request.workspace_notice
+            resume_metadata["workspace_notice_id"] = request.workspace_notice_id
         resume_metadata["workspace_runtime"] = request.workspace_runtime
         for field in (
             "workspace_provisioner",

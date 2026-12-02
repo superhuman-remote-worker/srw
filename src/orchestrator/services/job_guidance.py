@@ -15,6 +15,10 @@ from typing import Any, Awaitable, Callable
 from fastapi import HTTPException, Request
 
 from orchestrator.schemas.messaging import GuidanceAckRequest
+from orchestrator.services.job_workspace_restore_record import (
+    clear_restore_notice,
+    delivered_notice_ids,
+)
 
 
 @dataclass
@@ -45,6 +49,11 @@ async def ack_job_guidance(
     boundary re-materialization, and lets the sender confirm delivery by
     reading job context. At-least-once by design: a lost ack just means
     the worker sees the same guidance for one more turn. Idempotent.
+
+    A workspace notice's delivery key travels in ``feedback_keys`` (the
+    agent records it in the same ``delivered_feedback_keys`` list). Once the
+    checkpoint proof above holds, that notice is cleared when its id is still
+    the stored one; a newer notice keeps its own id and stays pending.
     """
     try:
         moved = await dependencies.store.consume_job_guidance(
@@ -56,6 +65,11 @@ async def ack_job_guidance(
             delegation_keys=body.delegation_keys,
             checkpoint_id=body.checkpoint_id,
         )
+        if moved is not None:
+            for notice_id in delivered_notice_ids(body.feedback_keys):
+                await clear_restore_notice(
+                    dependencies.store, job_id=job_id, notice_id=notice_id
+                )
     except HTTPException:
         raise
     except ValueError as e:

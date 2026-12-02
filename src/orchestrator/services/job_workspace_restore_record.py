@@ -13,6 +13,15 @@ container workspace and carries a one-time notice for the job's agent:
 
 A failed restore is counted here and never marks the workspace ``failed``.
 
+A pending notice reaches the agent as two keys, ``workspace_notice`` and
+``workspace_notice_id`` (:func:`pending_notice_fields`), beside the queued
+feedback of each lane. The agent records
+``context_delivery_key("workspace_notice", text, delivery_id=notice_id)`` in
+its ``delivered_feedback_keys``, so a repeated delivery adds nothing. The
+notice is cleared once the agent took it: on the pinned lane when the agent
+accepted the start or resume, on the stateless lane when the worker
+acknowledges the checkpoint that holds that key (:func:`delivered_notice_ids`).
+
 Every write is one statement or one short transaction under the job's row
 lock and changes only this key; :func:`record_restore_success` also removes a
 release record in phase ``released``. Every time is the database's clock
@@ -23,11 +32,17 @@ switch, talks to a Pod or decides whether a restore runs.
 from __future__ import annotations
 
 import json
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
+from shared.job_steering import context_delivery_key
+from shared.workspace_restore_notice import workspace_notice
+
 RESTORE_KEY = "workspace_restore"
+#: The delivery kind of the agent's key for a notice.
+NOTICE_DELIVERY_KIND = "workspace_notice"
 
 _ERROR_MAX_CHARS = 300
 _ZERO_RECORD = {"attempts": 0, "last_error": None, "held": False, "held_at": None}
@@ -227,9 +242,50 @@ async def clear_restore_notice(pool, *, job_id: str, notice_id: str) -> bool:
     return changed is not None
 
 
+def pending_notice_fields(context: Any) -> dict[str, str]:
+    """The two keys an agent reads for the job's pending notice.
+
+    ``{"workspace_notice": <text>, "workspace_notice_id": <id>}`` from the
+    job's ``context`` (a dict, or the JSON text asyncpg can hand back); an
+    empty dict when no notice is pending.
+    """
+    if isinstance(context, str):
+        try:
+            context = json.loads(context)
+        except ValueError:
+            return {}
+    restore = context.get(RESTORE_KEY) if isinstance(context, Mapping) else None
+    notice = workspace_notice(restore)
+    if notice is None:
+        return {}
+    notice_id, text = notice
+    return {"workspace_notice": text, "workspace_notice_id": notice_id}
+
+
+def delivered_notice_ids(delivery_keys: Iterable[Any] | None) -> list[str]:
+    """The notice ids among an agent's acknowledged delivery keys.
+
+    A key counts only when it is exactly the key the agent records for a
+    notice id; feedback keys and anything else are skipped.
+    """
+    prefix = f"{NOTICE_DELIVERY_KIND}:id:"
+    notice_ids = []
+    for key in delivery_keys or ():
+        key = str(key)
+        notice_id = key[len(prefix) :] if key.startswith(prefix) else ""
+        if notice_id and key == context_delivery_key(
+            NOTICE_DELIVERY_KIND, None, delivery_id=notice_id
+        ):
+            notice_ids.append(notice_id)
+    return notice_ids
+
+
 __all__ = [
+    "NOTICE_DELIVERY_KIND",
     "RESTORE_KEY",
     "clear_restore_notice",
+    "delivered_notice_ids",
+    "pending_notice_fields",
     "read_restore_record",
     "record_kept_after_release",
     "record_kept_after_release_on_conn",

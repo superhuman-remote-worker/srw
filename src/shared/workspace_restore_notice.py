@@ -1,0 +1,51 @@
+"""The one-time notice an agent gets when its workspace came back.
+
+A job's idle workspace can be saved and its Pod deleted; when the job
+continues, the workspace is restored into a new Pod. The files come back;
+processes, shell tabs and browser sessions do not. A release that was dropped
+after it had stopped the workspace's processes keeps the files but not the
+processes. The agent's history still describes what ran before, so its first
+turn afterwards carries one of the two texts below.
+
+The texts are instructions to the agent's model, in English only. Pure: no
+I/O. ``restore`` is the job's ``context.workspace_restore``
+(``orchestrator.services.job_workspace_restore_record``).
+"""
+
+from __future__ import annotations
+
+RESTORED_NOTICE = (
+    "Your workspace was asleep and has been restored from its saved copy. "
+    "The files in your home folder are back, except the contents of "
+    "node_modules folders and Python bytecode caches. Processes you started, "
+    "shell tabs, browser sessions and packages installed outside the home "
+    "folder are gone. Start again what you still need, and reinstall a "
+    "package if a command is missing."
+)
+
+KEPT_NOTICE = (
+    "Your workspace was about to be put to sleep and was kept because "
+    "someone came back. Its files are unchanged. Processes you started, "
+    "shell tabs, IDE terminals and browser sessions were stopped. Start again "
+    "what you still need."
+)
+
+
+def workspace_notice(restore: dict | None) -> tuple[str, str] | None:
+    """``(notice_id, text)`` of the pending notice, or None.
+
+    None unless ``restore["notice_pending"] is True`` and
+    ``restore["notice_id"]`` is a non-empty string. The text is
+    :data:`KEPT_NOTICE` for ``source == "kept"``, else
+    :data:`RESTORED_NOTICE`.
+    """
+    if not isinstance(restore, dict) or restore.get("notice_pending") is not True:
+        return None
+    notice_id = restore.get("notice_id")
+    if not isinstance(notice_id, str) or not notice_id:
+        return None
+    text = KEPT_NOTICE if restore.get("source") == "kept" else RESTORED_NOTICE
+    return notice_id, text
+
+
+__all__ = ["KEPT_NOTICE", "RESTORED_NOTICE", "workspace_notice"]

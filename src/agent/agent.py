@@ -226,6 +226,20 @@ _SHAPE_NUDGE_TEXT = (
 )
 
 
+def _workspace_notice_from_metadata(
+    metadata: Optional[Dict[str, Any]],
+) -> Optional[Tuple[str, str]]:
+    """``(notice, notice_id)`` when the job's metadata carries a workspace
+    notice (the orchestrator's ``workspace_notice`` and ``workspace_notice_id``).
+    """
+
+    notice = (metadata or {}).get("workspace_notice")
+    notice_id = (metadata or {}).get("workspace_notice_id")
+    if isinstance(notice, str) and notice and isinstance(notice_id, str) and notice_id:
+        return notice, notice_id
+    return None
+
+
 def _merge_worker_resume_updates(
     target: Dict[str, Any], incoming: Dict[str, Any]
 ) -> None:
@@ -1367,6 +1381,28 @@ class UniversalAgent:
             worker_resume_updates: Dict[str, Any] = {}
             worker_resume_as_node: Optional[str] = None
 
+            # The one-time workspace notice (the workspace was restored, or
+            # its processes were stopped) comes before any feedback. A start
+            # without a checkpoint and a pinned checkpoint take it here. A
+            # stateless checkpoint takes it below, and only into an update
+            # that goes through START: otherwise its arm update keeps a
+            # pending node, or adopts a predecessor's, and a staged message
+            # would change that. A notice not taken stays pending on the job
+            # and the next claim brings it again.
+            workspace_notice = _workspace_notice_from_metadata(updated_metadata)
+            if workspace_notice is not None and (
+                graph_input is not None or not stateless_worker
+            ):
+                await self._inject_workspace_notice(
+                    job_id=job_id,
+                    graph_input=graph_input,
+                    thread_config=thread_config,
+                    checkpoint_values=checkpoint_values,
+                    notice=workspace_notice[0],
+                    notice_id=workspace_notice[1],
+                )
+                workspace_notice = None
+
             # Inject feedback into graph state via aupdate_state. This sets
             # resume_feedback so route_entry routes to restore_from_feedback.
             if resume and feedback and (graph_input is None or stateless_worker):
@@ -1414,6 +1450,19 @@ class UniversalAgent:
                 )
                 if selected_node is not None:
                     worker_resume_as_node = selected_node
+
+            if workspace_notice is not None and worker_resume_as_node == "__start__":
+                # The feedback becomes a message only in restore_from_feedback,
+                # so the notice still comes first.
+                await self._inject_workspace_notice(
+                    job_id=job_id,
+                    graph_input=graph_input,
+                    thread_config=thread_config,
+                    checkpoint_values=checkpoint_values,
+                    notice=workspace_notice[0],
+                    notice_id=workspace_notice[1],
+                    deferred_updates=worker_resume_updates,
+                )
 
             if stateless_worker:
                 # Arm last, after feedback/auto-continue has chosen the resume
@@ -1647,6 +1696,97 @@ class UniversalAgent:
                 exc,
             )
         return None
+
+    async def _inject_workspace_notice(
+        self,
+        *,
+        job_id: str,
+        graph_input: Optional[UniversalAgentState],
+        thread_config: Dict[str, Any],
+        checkpoint_values: Dict[str, Any],
+        notice: str,
+        notice_id: str,
+        deferred_updates: Optional[Dict[str, Any]] = None,
+    ) -> Optional[str]:
+        """Tell the agent once that its workspace was restored or its
+        processes were stopped.
+
+        Adds one human message with ``notice`` and records its delivery key
+        in ``delivered_feedback_keys``, the list the feedback uses; when the
+        key is already there nothing is added and None is returned. No
+        decision field changes. Returns the delivery key.
+
+        - A start without a checkpoint: the message joins ``graph_input``.
+        - ``deferred_updates`` (a stateless checkpoint whose resume goes
+          through START): staged for the one resume + arm update.
+        - Otherwise (a pinned checkpoint) one state update that leaves the
+          next node as it is. At a pending node the router that chose it read
+          the last message (``route_after_execute`` for tool calls,
+          ``route_after_transition`` for a rejected transition), so the
+          notice goes in front of that message: a pending tool call still
+          runs, and the model reads the notice before the call and its
+          result. At an END it is appended, and the thread stays ended until
+          a START update (the feedback's or an auto-continue's) or the next
+          resume.
+        """
+        from langchain_core.messages import HumanMessage, RemoveMessage
+        from langgraph.graph.message import REMOVE_ALL_MESSAGES
+
+        from shared.job_steering import context_delivery_key
+
+        notice_key = context_delivery_key(
+            "workspace_notice", notice, delivery_id=notice_id
+        )
+        delivered = {
+            str(value)
+            for value in [
+                *(checkpoint_values.get("delivered_feedback_keys") or []),
+                *((graph_input or {}).get("delivered_feedback_keys") or []),
+            ]
+            if value is not None
+        }
+        if notice_key in delivered:
+            logger.info(
+                "[%s] Workspace notice %s was delivered before", job_id, notice_key
+            )
+            return None
+
+        message = HumanMessage(content=notice)
+        delivered_keys = sorted(delivered | {notice_key})
+        notice_update: Dict[str, Any] = {
+            "messages": [message],
+            "delivered_feedback_keys": delivered_keys,
+        }
+        if graph_input is not None:
+            graph_input["messages"] = [*(graph_input.get("messages") or []), message]
+            graph_input["delivered_feedback_keys"] = delivered_keys
+        elif deferred_updates is not None:
+            _merge_worker_resume_updates(deferred_updates, notice_update)
+        else:
+            try:
+                snapshot = await self._graph.aget_state(thread_config)
+                messages = list((snapshot.values or {}).get("messages") or [])
+                if tuple(snapshot.next or ()) and messages:
+                    notice_update["messages"] = [
+                        RemoveMessage(id=REMOVE_ALL_MESSAGES),
+                        *messages[:-1],
+                        message,
+                        messages[-1],
+                    ]
+                # No as_node: LangGraph applies it as the node that wrote the
+                # checkpoint, whose routers see the same last message.
+                await self._graph.aupdate_state(thread_config, notice_update)
+            except Exception:
+                logger.warning(
+                    "[%s] Could not add the workspace notice; the job "
+                    "continues without it",
+                    job_id,
+                    exc_info=True,
+                )
+                return None
+        checkpoint_values["delivered_feedback_keys"] = delivered_keys
+        logger.info("[%s] Added workspace notice %s", job_id, notice_key)
+        return notice_key
 
     async def _inject_resume_feedback(
         self,

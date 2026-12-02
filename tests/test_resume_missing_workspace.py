@@ -26,7 +26,23 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from orchestrator.services import job_control_delivery as job_control_delivery_module
+from shared.workspace_restore_notice import KEPT_NOTICE, RESTORED_NOTICE
 from tests import _b09_control_seams as control_seams
+
+# The whole successful pinned resume, as its payload tests drive it. The
+# fixtures are found by name, so the two that ``resume_collaborators`` uses
+# are imported too.
+from tests.test_resume_endpoint_delegation import (  # noqa: F401
+    JOB_ID as DELIVERED_JOB_ID,
+    _agent as _delivery_agent,
+    _FakeAsyncClient,
+    _job as _delivery_job,
+    _posted_payload,
+    fake_conn,
+    injector,
+    resume_collaborators,
+)
 
 VM_JOB = {"config_override": {"workspace": {"backend": "vm"}}}
 SANDBOX_JOB = {"config_override": {"workspace": {"backend": "sandbox"}}}
@@ -815,3 +831,171 @@ class TestOtherControlsThroughTheWake:
             # One raw statement parks the pinned job for the dispatcher.
             store.connection.execute.assert_awaited_once()
             store.queue_job_for_resume.assert_not_awaited()
+
+
+# =============================================================================
+# The resume tells the agent once that its workspace came back (Task 5)
+# =============================================================================
+
+NOTICE_ID = "6f1c2f0d-0a11-4c5e-9d43-8a3f0f535a10"
+
+
+def _restore_record(source: str = "snapshot", *, pending: bool = True) -> dict:
+    """``context.workspace_restore`` as a restore or a dropped release arms it."""
+
+    return {
+        "attempts": 0,
+        "last_error": None,
+        "held": False,
+        "held_at": None,
+        "restored_at": "2026-12-01T12:00:00+00:00",
+        "notice_pending": pending,
+        "notice_id": NOTICE_ID,
+        "source": source,
+    }
+
+
+@pytest.fixture
+def clear_notice(monkeypatch):
+    clear = AsyncMock(return_value=True)
+    monkeypatch.setattr(job_control_delivery_module, "clear_restore_notice", clear)
+    return clear
+
+
+@pytest.mark.usefixtures("resume_collaborators")
+class TestResumeCarriesTheWorkspaceNotice:
+    """The two keys travel beside ``feedback`` in the resume payload; the
+    agent's route copies them into the resume metadata."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("source", "text"),
+        [("snapshot", RESTORED_NOTICE), ("kept", KEPT_NOTICE)],
+    )
+    async def test_resume_carries_a_pending_notice(self, clear_notice, source, text):
+        import orchestrator.main as om
+
+        job = _delivery_job(
+            context={
+                "workspace_restore": _restore_record(source),
+                "queued_feedback": "the dev server is on 3001 now",
+            }
+        )
+
+        assert await control_seams.resume_job_on_agent(job, _delivery_agent()) is True
+
+        payload = _posted_payload()
+        assert payload["workspace_notice"] == text
+        assert payload["workspace_notice_id"] == NOTICE_ID
+        assert payload["feedback"] == "the dev server is on 3001 now"
+        clear_notice.assert_awaited_once()
+        assert clear_notice.await_args.args == (om.app.state.resources.postgres_db,)
+        assert clear_notice.await_args.kwargs == {
+            "job_id": DELIVERED_JOB_ID,
+            "notice_id": NOTICE_ID,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "context",
+        [{}, {"workspace_restore": _restore_record(pending=False)}],
+        ids=["no_record", "notice_already_told"],
+    )
+    async def test_resume_without_a_notice_is_unchanged(self, clear_notice, context):
+        assert (
+            await control_seams.resume_job_on_agent(
+                _delivery_job(context=context), _delivery_agent()
+            )
+            is True
+        )
+
+        payload = _posted_payload()
+        assert "workspace_notice" not in payload
+        assert "workspace_notice_id" not in payload
+        clear_notice.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [409, 500])
+    async def test_notice_stays_pending_when_the_agent_refuses(
+        self, clear_notice, status
+    ):
+        _FakeAsyncClient.next_status = status
+
+        assert (
+            await control_seams.resume_job_on_agent(
+                _delivery_job(context={"workspace_restore": _restore_record()}),
+                _delivery_agent(),
+            )
+            is False
+        )
+
+        assert _posted_payload()["workspace_notice_id"] == NOTICE_ID
+        clear_notice.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_notice_stays_pending_when_ownership_changed_after_acceptance(
+        self, clear_notice, monkeypatch
+    ):
+        """A pause that won while the resume was in flight keeps its row,
+        and the notice travels with the next resume."""
+
+        import orchestrator.main as om
+
+        monkeypatch.setattr(
+            om.app.state.resources.postgres_db,
+            "update_job_status",
+            AsyncMock(return_value=False),
+        )
+
+        assert (
+            await control_seams.resume_job_on_agent(
+                _delivery_job(context={"workspace_restore": _restore_record()}),
+                _delivery_agent(),
+            )
+            is False
+        )
+        clear_notice.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("confirmed", [True, False])
+    async def test_with_completion_commands_the_confirmed_dispatch_clears_it(
+        self, clear_notice, monkeypatch, confirmed
+    ):
+        import orchestrator.main as om
+
+        confirm = AsyncMock(return_value=confirmed)
+        monkeypatch.setattr(
+            om.app.state.resources.settings, "completion_commands_enabled", True
+        )
+        monkeypatch.setattr(
+            om.app.state.resources.postgres_db, "confirm_pinned_job_dispatch", confirm
+        )
+
+        assert (
+            await control_seams.resume_job_on_agent(
+                _delivery_job(context={"workspace_restore": _restore_record()}),
+                _delivery_agent(),
+            )
+            is confirmed
+        )
+
+        confirm.assert_awaited_once()
+        assert clear_notice.await_count == (1 if confirmed else 0)
+
+    @pytest.mark.asyncio
+    async def test_a_failed_clear_does_not_undo_the_accepted_resume(self, monkeypatch):
+        """The agent has the notice; its delivery key keeps a second copy out."""
+
+        monkeypatch.setattr(
+            job_control_delivery_module,
+            "clear_restore_notice",
+            AsyncMock(side_effect=RuntimeError("database gone")),
+        )
+
+        assert (
+            await control_seams.resume_job_on_agent(
+                _delivery_job(context={"workspace_restore": _restore_record()}),
+                _delivery_agent(),
+            )
+            is True
+        )

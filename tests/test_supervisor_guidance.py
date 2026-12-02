@@ -425,6 +425,73 @@ class TestCheckpointCoupledAckEndpoint:
         )
 
     @pytest.mark.asyncio
+    async def test_a_checkpoint_that_took_the_workspace_notice_clears_it(self):
+        """The stateless lane's "accepted": the worker acks the checkpoint
+        whose ``delivered_feedback_keys`` holds the notice's key."""
+
+        import orchestrator.main as om
+        from shared.job_steering import context_delivery_key
+        from shared.workspace_restore_notice import RESTORED_NOTICE
+
+        notice_id = "6f1c2f0d-0a11-4c5e-9d43-8a3f0f535a10"
+        notice_key = context_delivery_key(
+            "workspace_notice", RESTORED_NOTICE, delivery_id=notice_id
+        )
+        db = AsyncMock()
+        db.consume_job_guidance.return_value = 0
+        clear = AsyncMock(return_value=True)
+        body = messaging_module.GuidanceAckRequest(
+            feedback_keys=["feedback:id:f1", notice_key],
+            checkpoint_id="cp-9",
+        )
+        with (
+            patch.object(om.app.state.resources, "postgres_db", db),
+            patch.object(job_guidance, "clear_restore_notice", clear),
+        ):
+            result = await _ack_job_guidance(om, MagicMock(), JOB_ID, body)
+
+        assert result == {"status": "ok", "consumed": 0}
+        db.consume_job_guidance.assert_awaited_once()
+        clear.assert_awaited_once_with(db, job_id=JOB_ID, notice_id=notice_id)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("consumed", "status"),
+        [(ValueError("checkpoint missing"), 409), (None, 404)],
+        ids=["unproven_checkpoint", "unknown_job"],
+    )
+    async def test_an_ack_that_is_refused_leaves_the_notice_pending(
+        self, consumed, status
+    ):
+        import orchestrator.main as om
+
+        db = AsyncMock()
+        if isinstance(consumed, Exception):
+            db.consume_job_guidance.side_effect = consumed
+        else:
+            db.consume_job_guidance.return_value = consumed
+        clear = AsyncMock()
+        with (
+            patch.object(om.app.state.resources, "postgres_db", db),
+            patch.object(job_guidance, "clear_restore_notice", clear),
+            pytest.raises(HTTPException) as exc,
+        ):
+            await _ack_job_guidance(
+                om,
+                MagicMock(),
+                JOB_ID,
+                messaging_module.GuidanceAckRequest(
+                    feedback_keys=[
+                        "workspace_notice:id:6f1c2f0d-0a11-4c5e-9d43-8a3f0f535a10"
+                    ],
+                    checkpoint_id="cp-9",
+                ),
+            )
+
+        assert exc.value.status_code == status
+        clear.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_missing_checkpoint_proof_is_conflict(self):
         import orchestrator.main as om
 

@@ -524,6 +524,18 @@ class JobResumeRequest(BaseModel):
             "the [FEEDBACK_RESUME] banner; omitted -> honest generic fallback."
         ),
     )
+    workspace_notice: Optional[str] = Field(
+        default=None,
+        description=(
+            "One-time notice that the job's workspace was restored from its "
+            "saved copy or that its processes were stopped; added to the "
+            "conversation once, before any feedback"
+        ),
+    )
+    workspace_notice_id: Optional[str] = Field(
+        default=None,
+        description="Identity of that notice; a second delivery of it adds nothing",
+    )
     delegation_results: Optional[List[Dict[str, Any]]] = Field(
         default=None,
         description="Completed delegated job results for the resumed parent",
