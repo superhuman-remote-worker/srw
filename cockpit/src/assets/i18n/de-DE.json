@@ -1154,10 +1154,14 @@
         "identity": "Die Identität des Arbeitsbereichs konnte nicht bestätigt werden.",
         "capacity": "Warten auf freie Kapazität für den Arbeitsbereich.",
         "access": "Schließen Sie aktive IDE- oder SSH-Verbindungen und versuchen Sie es erneut.",
-        "attention": "Der Arbeitsbereich wartet auf einen sicheren erneuten Versuch."
+        "attention": "Der Arbeitsbereich wartet auf einen sicheren erneuten Versuch.",
+        "restoreFailed": "Der gespeicherte Arbeitsbereich konnte nicht wiederhergestellt werden. Setzen Sie den Job fort, um es erneut zu versuchen.",
+        "storeUnavailable": "Der Snapshot-Speicher ist nicht erreichbar.",
+        "startFailed": "Der Arbeitsbereich konnte nicht gestartet werden. Setzen Sie den Job fort, um es erneut zu versuchen."
       },
       "idleAt": "Kann pausieren um",
       "nextRetry": "Nächster Versuch",
+      "since": "seit {{time}}",
       "wakingTab": "Ihr Arbeitsbereich wird gestartet…",
       "popupBlocked": "Erlauben Sie Pop-ups für diese Seite und öffnen Sie die IDE erneut.",
       "wakeTimedOut": "Der Start des Arbeitsbereichs dauert länger. Öffnen Sie die IDE erneut, um den Fortschritt zu prüfen.",

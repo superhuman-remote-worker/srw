@@ -22,6 +22,7 @@ import {
   workspaceContractTitle as formatWorkspaceContractTitle,
   workspaceContractWarns as warnsForWorkspaceContract,
 } from '../../core/util/workspace-contract-presentation';
+import {jobRunsInVm} from '../../core/util/vm-lifecycle';
 import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {jobDisplayName} from '../../core/util/job-name';
 import {
@@ -1046,7 +1047,13 @@ export class JobReviewComponent {
     if (!currentJob) return false;
     // Hide IDE on subjobs — they share the parent's workspace
     if (currentJob.parent_job_id) return false;
-    if (currentJob.workspace_lifecycle && currentJob.workspace_lifecycle.state !== 'unsupported') return true;
+    // A VM job's lifecycle offers the IDE. A container job has a lifecycle
+    // state too, so the tier comes from the contract, never from the state.
+    if (
+      jobRunsInVm(currentJob) &&
+      currentJob.workspace_lifecycle &&
+      currentJob.workspace_lifecycle.state !== 'unsupported'
+    ) return true;
     // Show IDE button if: live VM, snapshot available, or has Gitea repo
     if (currentJob.status === 'processing') return true;
     // context is JSONB and may arrive as a raw JSON string, so it must be
@@ -1063,7 +1070,11 @@ export class JobReviewComponent {
     const currentJob = this.job();
     if (!currentJob) return;
     const jobId = currentJob.id;
-    if (currentJob.workspace_lifecycle && currentJob.workspace_lifecycle.state !== 'unsupported') {
+    if (
+      jobRunsInVm(currentJob) &&
+      currentJob.workspace_lifecycle &&
+      currentJob.workspace_lifecycle.state !== 'unsupported'
+    ) {
       this.openVmIde(jobId);
       return;
     }

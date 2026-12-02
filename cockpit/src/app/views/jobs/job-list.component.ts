@@ -47,7 +47,7 @@ import {
   jobStatusTone as sharedJobStatusTone,
 } from '../../core/util/job-status';
 import {JobListParams} from '../../core/models/audit.model';
-import {workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
+import {jobRunsInVm, workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {MultiSelectOption} from '../../ui/multi-select';
 import {JobFilterBarComponent} from './job-filter-bar.component';
@@ -1893,14 +1893,16 @@ export class JobListComponent implements OnInit, OnDestroy {
   canOpenIde(job: JobSummary): boolean {
     // Show IDE button only on root jobs (subjobs share the parent's workspace)
     if (job.parent_job_id) return false;
-    // Show if: live VM, snapshot available, or has Gitea repo
-    return (job.workspace_lifecycle != null && job.workspace_lifecycle.state !== 'unsupported') ||
+    // Show if: a VM job's lifecycle, live VM, snapshot available, or has Gitea
+    // repo. A container job has a lifecycle state too, so the tier comes from
+    // the contract, never from the state.
+    return (jobRunsInVm(job) && job.workspace_lifecycle != null && job.workspace_lifecycle.state !== 'unsupported') ||
       this.hasLiveVm(job) || job.snapshot_status === 'available' || !!job.repo_name;
   }
 
   openIde(jobId: string): void {
     const job = this.jobs().find(item => item.id === jobId);
-    if (job?.workspace_lifecycle && job.workspace_lifecycle.state !== 'unsupported') {
+    if (jobRunsInVm(job) && job?.workspace_lifecycle && job.workspace_lifecycle.state !== 'unsupported') {
       this.openVmIde(jobId);
       return;
     }

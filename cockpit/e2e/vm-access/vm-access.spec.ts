@@ -18,6 +18,11 @@ async function openJobs(
     created_at: '2026-09-24T07:00:00Z',
     updated_at: '2026-09-24T07:00:00Z',
     is_display_root: true,
+    // The tier comes from the contract: a container job has a lifecycle too.
+    workspace_contract: {
+      requested_backend: 'vm', assigned_backend: 'vm', effective_backend: null,
+      state: 'waiting', failure: 'vm_runtime_not_ready',
+    },
     workspace_lifecycle: {
       state,
       reason_code: state === 'wake_held' ? 'resource_reservation_unavailable' : null,

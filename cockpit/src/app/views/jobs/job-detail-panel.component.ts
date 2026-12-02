@@ -28,7 +28,7 @@ import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.co
 import {AppBadgeComponent, BadgeTone} from '../../ui/badge';
 import {AppSpinnerComponent} from '../../ui/spinner';
 import {asRecord, isTerminalJobStatus, jobStatusTone} from '../../core/util/job-status';
-import {workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
+import {workspaceLifecycleReasonKey, workspaceLifecycleSince} from '../../core/util/vm-lifecycle';
 import {subagentStatusTone} from '../../core/util/subagent-status';
 import {jobPhases, phasesValueKey} from '../../core/util/phases';
 import {jobDisplayName} from '../../core/util/job-name';
@@ -547,6 +547,9 @@ export function failureReason(
       @if (job().workspace_lifecycle; as lifecycle) {
         <section class="recovery-detail" role="status">
           <strong>{{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}</strong>
+          @if (lifecycleSince(lifecycle); as since) {
+            <span>{{ 'jobs.lifecycle.since' | transloco: {time: (since | date:'short')} }}</span>
+          }
           @if (lifecycle.idle_expires_at) {
             <span>{{ 'jobs.lifecycle.idleAt' | transloco }}: {{ lifecycle.idle_expires_at | date:'mediumTime' }}</span>
           }
@@ -1155,6 +1158,7 @@ export function failureReason(
 export class JobDetailPanelComponent {
   private readonly transloco = inject(TranslocoService);
   readonly lifecycleReasonKey = workspaceLifecycleReasonKey;
+  readonly lifecycleSince = workspaceLifecycleSince;
   readonly jobName = jobDisplayName;
   readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
   readonly workspaceCreationMessageParams = workspaceCreationMessageParams;

@@ -1154,10 +1154,14 @@
         "identity": "Workspace identity could not be verified.",
         "capacity": "Waiting for workspace capacity.",
         "access": "Close active IDE or SSH access, then try again.",
-        "attention": "The workspace is waiting for a safe retry."
+        "attention": "The workspace is waiting for a safe retry.",
+        "restoreFailed": "The saved workspace could not be restored. Continue the job to try again.",
+        "storeUnavailable": "The snapshot store cannot be reached.",
+        "startFailed": "The workspace could not be started. Continue the job to try again."
       },
       "idleAt": "May pause at",
       "nextRetry": "Next retry",
+      "since": "since {{time}}",
       "wakingTab": "Starting your workspace…",
       "popupBlocked": "Allow popups for this site, then open the IDE again.",
       "wakeTimedOut": "The workspace is taking longer to start. Open the IDE again to check its progress.",

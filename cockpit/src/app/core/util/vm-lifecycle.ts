@@ -1,3 +1,5 @@
+import type {WorkspaceContractProjection, WorkspaceLifecycleView} from '../models/api.model';
+
 /** Only known, safe owner reasons are mapped to localized copy. */
 export function workspaceLifecycleReasonKey(reason: string): string {
   if (reason === 'identity_unverified') return 'jobs.lifecycle.reason.identity';
@@ -5,5 +7,31 @@ export function workspaceLifecycleReasonKey(reason: string): string {
     return 'jobs.lifecycle.reason.capacity';
   }
   if (reason === 'active_workspace_access') return 'jobs.lifecycle.reason.access';
+  if (reason === 'restore_failed') return 'jobs.lifecycle.reason.restoreFailed';
+  if (reason === 'snapshot_store_unavailable') return 'jobs.lifecycle.reason.storeUnavailable';
+  if (reason === 'workspace_start_failed') return 'jobs.lifecycle.reason.startFailed';
   return 'jobs.lifecycle.reason.attention';
+}
+
+/**
+ * When the workspace entered its state, as a date the date pipe can format;
+ * null when the view has no time or one that is not a date (the pipe throws
+ * on such a string).
+ */
+export function workspaceLifecycleSince(lifecycle: WorkspaceLifecycleView | null | undefined): Date | null {
+  const since = lifecycle?.since;
+  if (typeof since !== 'string' || !since) return null;
+  const date = new Date(since);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+/**
+ * Whether the job runs in a VM: the tier its workspace contract assigns, as
+ * the server decides it. Never the presence of `workspace_lifecycle`, which a
+ * container job carries too.
+ */
+export function jobRunsInVm(
+  job: {workspace_contract?: WorkspaceContractProjection | null} | null | undefined,
+): boolean {
+  return job?.workspace_contract?.assigned_backend === 'vm';
 }

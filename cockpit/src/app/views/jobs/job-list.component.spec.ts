@@ -394,6 +394,7 @@ describe('JobListComponent — server-resolved tree', () => {
     fixture.detectChanges();
     const vm = job('vm', {
       status: 'waiting', workspace_lifecycle: {state: 'suspended'},
+      workspace_contract: {assigned_backend: 'vm', state: 'waiting'},
     }) as JobSummary;
     component.jobs.set([vm]);
     const tab = {
@@ -412,6 +413,76 @@ describe('JobListComponent — server-resolved tree', () => {
     } finally {
       opened.mockRestore();
     }
+  });
+
+  describe('a container job with a lifecycle state', () => {
+    const CONTAINER = {assigned_backend: 'sandbox', state: 'waiting'} as JobSummary['workspace_contract'];
+
+    function mountIde() {
+      const startIdeSession = vi.fn().mockReturnValue(of({status: 'restoring'}));
+      const getIdeSession = vi.fn().mockReturnValue(of({status: 'unavailable', error: 'No workspace to open'}));
+      const mounted = mountLogic({api: {startIdeSession, getIdeSession} as Partial<ApiService>});
+      mounted.fixture.detectChanges();
+      return {...mounted, startIdeSession, getIdeSession};
+    }
+
+    it.each(['suspended', 'waking', 'releasing', 'wake_held'] as const)(
+      'takes the container IDE path when it is %s, not the VM start',
+      state => {
+        const {component, startIdeSession, getIdeSession} = mountIde();
+        const asleep = job('c', {
+          status: 'paused', snapshot_status: 'available',
+          workspace_contract: CONTAINER, workspace_lifecycle: {state},
+        }) as JobSummary;
+        component.jobs.set([asleep]);
+        const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+        try {
+          expect(component.canOpenIde(asleep)).toBe(true);
+          component.openIde('c');
+          expect(getIdeSession).toHaveBeenCalledWith('c');
+          expect(startIdeSession).not.toHaveBeenCalled();
+          expect(opened).not.toHaveBeenCalled();
+        } finally {
+          opened.mockRestore();
+        }
+      },
+    );
+
+    it('offers the IDE exactly when the same job without the state would', () => {
+      const {component} = mountIde();
+      const variants: Partial<JobSummary>[] = [
+        {status: 'paused', snapshot_status: null, repo_name: null},
+        {status: 'paused', snapshot_status: 'available', repo_name: null},
+        {status: 'queued', snapshot_status: 'capturing', repo_name: 'job-c'},
+        {status: 'processing', snapshot_status: null, repo_name: null},
+      ];
+      for (const variant of variants) {
+        const without = job('c', {...variant, workspace_contract: CONTAINER}) as JobSummary;
+        const asleep = {...without, workspace_lifecycle: {state: 'suspended'}} as JobSummary;
+        expect(component.canOpenIde(asleep)).toBe(component.canOpenIde(without));
+      }
+      expect(component.canOpenIde(job('c', {
+        status: 'paused', repo_name: null, workspace_contract: CONTAINER, workspace_lifecycle: {state: 'suspended'},
+      }) as JobSummary)).toBe(false);
+    });
+
+    it('without a lifecycle state opens the IDE as before', () => {
+      const {component, startIdeSession, getIdeSession} = mountIde();
+      const plain = job('c', {
+        status: 'paused', snapshot_status: 'available', workspace_contract: CONTAINER, workspace_lifecycle: null,
+      }) as JobSummary;
+      component.jobs.set([plain]);
+      const opened = vi.spyOn(window, 'open').mockReturnValue(null);
+      try {
+        expect(component.canOpenIde(plain)).toBe(true);
+        component.openIde('c');
+        expect(getIdeSession).toHaveBeenCalledWith('c');
+        expect(startIdeSession).not.toHaveBeenCalled();
+        expect(opened).not.toHaveBeenCalled();
+      } finally {
+        opened.mockRestore();
+      }
+    });
   });
 
   it('keeps blocked/undelivered distinct from cancellation and non-actionable', () => {

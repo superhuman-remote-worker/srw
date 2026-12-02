@@ -1,4 +1,5 @@
 import {CUSTOM_ELEMENTS_SCHEMA, signal, ɵresolveComponentResources} from '@angular/core';
+import {formatDate} from '@angular/common';
 import {TestBed} from '@angular/core/testing';
 import {provideRouter} from '@angular/router';
 import {TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
@@ -26,7 +27,7 @@ import {
   subjobElapsedSeconds,
   workspaceBackendLabel,
 } from './job-detail-panel.component';
-import type {Job, JobSubagent, JobSubjob, JobUsage} from '../../core/models/api.model';
+import type {Job, JobSubagent, JobSubjob, JobUsage, WorkspaceLifecycleView} from '../../core/models/api.model';
 import type {JobSummary} from '../../core/models/audit.model';
 import en from '../../../assets/i18n/en.json';
 import {JobLiveSessionPanelComponent} from './job-live-session-panel.component';
@@ -167,6 +168,78 @@ describe('workspace recovery detail', () => {
     expect(text).toContain('Workspace cleanup remains pending');
     expect(text).not.toContain('10.0.0.9');
     expect(text).not.toContain('controller credential material');
+  });
+});
+
+describe('workspace lifecycle detail', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  // The panel reads the list row, which carries a container job's state too.
+  function renderLifecycle(lifecycle: WorkspaceLifecycleView): string {
+    TestBed.configureTestingModule({
+      imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
+        langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+      })],
+      providers: [provideRouter([])],
+    });
+    const transloco = TestBed.inject(TranslocoService);
+    transloco.setTranslation(en, 'en');
+    transloco.setActiveLang('en');
+    const fixture = TestBed.createComponent(JobDetailPanelComponent);
+    Object.defineProperty(fixture.componentInstance, 'job', {value: signal({
+      id: 'job-asleep', description: 'Container job', status: 'paused',
+      created_at: '2026-12-01T09:00:00Z',
+      workspace_contract: {assigned_backend: 'sandbox', state: 'waiting'},
+      workspace_lifecycle: lifecycle,
+    } as JobSummary)});
+    Object.defineProperty(fixture.componentInstance, 'data', {value: signal(null)});
+    fixture.detectChanges();
+    const section = (fixture.nativeElement as HTMLElement).querySelector('section[role="status"]');
+    return (section?.textContent ?? '').replace(/\s+/g, ' ').trim();
+  }
+
+  it('shows "Workspace asleep" with the time since', () => {
+    const text = renderLifecycle({state: 'suspended', since: '2026-12-01T10:00:00Z'});
+    expect(text).toContain('Workspace asleep');
+    expect(text).toContain('since');
+    // In the user's locale, by the date pipe (the test bed's locale is en-US;
+    // its narrow no-break space is folded like the rendered text's).
+    const time = formatDate('2026-12-01T10:00:00Z', 'short', 'en-US').replace(/\s+/g, ' ');
+    expect(text).toContain(`since ${time}`);
+  });
+
+  it('shows the held reason', () => {
+    const text = renderLifecycle({state: 'wake_held', reason_code: 'restore_failed'});
+    expect(text).toContain('Workspace start needs attention');
+    expect(text).toContain('The saved workspace could not be restored. Continue the job to try again.');
+  });
+
+  it('shows the other two held reasons and the generic text for an unknown one', () => {
+    expect(renderLifecycle({state: 'wake_held', reason_code: 'snapshot_store_unavailable'}))
+      .toContain('The snapshot store cannot be reached.');
+    TestBed.resetTestingModule();
+    expect(renderLifecycle({state: 'wake_held', reason_code: 'workspace_start_failed'}))
+      .toContain('The workspace could not be started. Continue the job to try again.');
+    TestBed.resetTestingModule();
+    expect(renderLifecycle({state: 'wake_held', reason_code: 'not_a_known_code'}))
+      .toContain('The workspace is waiting for a safe retry.');
+  });
+
+  it('shows nothing extra without a since time', () => {
+    const text = renderLifecycle({state: 'waking'});
+    expect(text).toContain('Starting workspace…');
+    expect(text).not.toContain('since');
+  });
+
+  it('shows nothing extra and does not throw for a since time that is null or not a date', () => {
+    expect(renderLifecycle({state: 'suspended', since: null})).not.toContain('since');
+    TestBed.resetTestingModule();
+    const text = renderLifecycle({state: 'suspended', since: 'not a date'});
+    expect(text).toContain('Workspace asleep');
+    expect(text).not.toContain('since');
   });
 });
 
