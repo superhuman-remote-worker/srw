@@ -1,9 +1,12 @@
 """The container idle release switch and wait period reach the orchestrator."""
 
+import subprocess
+
 import pytest
+import yaml
 
 from tests.test_helm_vm_workspace_recovery import _env, _orchestrator
-from tests.test_manifest_hosting_helm import render
+from tests.test_manifest_hosting_helm import ROOT, render
 
 ENABLED = "CONTAINER_IDLE_RELEASE_ENABLED"
 WAIT = "CONTAINER_IDLE_RELEASE_WAIT_MINUTES"
@@ -80,6 +83,10 @@ def _snapshot_tmp(rendered):
     return volumes[0], mounts[0]
 
 
+def _size_limit(rendered):
+    return _snapshot_tmp(rendered)[0]["emptyDir"]["sizeLimit"]
+
+
 def test_orchestrator_has_a_bounded_snapshot_tmp_volume():
     rendered = render()
     volume, mount = _snapshot_tmp(rendered)
@@ -88,4 +95,87 @@ def test_orchestrator_has_a_bounded_snapshot_tmp_volume():
     env = _env(rendered, _orchestrator(rendered))
     assert env["SNAPSHOT_TMPDIR"] == "/var/lib/srw-snapshot-tmp"
     changed = render("orchestrator.snapshotTmp.sizeLimit=8Gi")
-    assert _snapshot_tmp(changed)[0]["emptyDir"]["sizeLimit"] == "8Gi"
+    assert _size_limit(changed) == "8Gi"
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ([], "32Gi"),
+        (["s3.snapshotMaxSizeGb=20"], "60Gi"),
+        (["s3.snapshotMaxSizeGb=100"], "300Gi"),
+        (["orchestrator.snapshotTmp.sizeLimit=5Gi"], "5Gi"),
+        (
+            ["orchestrator.snapshotTmp.sizeLimit=5Gi", "s3.snapshotMaxSizeGb=100"],
+            "5Gi",
+        ),
+        (
+            ["orchestrator.snapshotTmp.sizeLimit=null", "s3.snapshotMaxSizeGb=20"],
+            "60Gi",
+        ),
+        (["orchestrator.snapshotTmp.sizeLimit=", "s3.snapshotMaxSizeGb=20"], "60Gi"),
+        (["orchestrator.snapshotTmp=null", "s3.snapshotMaxSizeGb=20"], "60Gi"),
+        # Unset, the orchestrator reads its own default of 10.
+        (["s3.snapshotMaxSizeGb=null"], "32Gi"),
+    ],
+    ids=[
+        "default",
+        "max_20",
+        "max_100",
+        "explicit",
+        "explicit_wins_over_derived",
+        "limit_null",
+        "limit_empty",
+        "block_null",
+        "max_unset",
+    ],
+)
+def test_snapshot_tmp_limit_follows_the_largest_snapshot(settings, expected):
+    assert _size_limit(render(*settings)) == expected
+
+
+def _render_with_values(tmp_path, values, *, check=True):
+    """Render with a values file, which keeps YAML's string and number kinds
+    (``--set`` turns ``20`` into an integer)."""
+    path = tmp_path / "values.yaml"
+    path.write_text(yaml.safe_dump(values))
+    result = subprocess.run(
+        [
+            "helm",
+            "template",
+            "native-test",
+            str(ROOT / "helm"),
+            "-n",
+            "control-plane",
+            "-f",
+            str(ROOT / "helm/ci/test-values.yaml"),
+            "-f",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=check,
+    )
+    if not check:
+        return result
+    return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [("20", "60Gi"), (20, "60Gi"), (20.0, "60Gi"), ("12.5", "38Gi")],
+    ids=["string", "integer", "float", "decimal_string"],
+)
+def test_snapshot_max_size_may_be_a_string_or_a_number(tmp_path, given, expected):
+    rendered = _render_with_values(tmp_path, {"s3": {"snapshotMaxSizeGb": given}})
+    assert _size_limit(rendered) == expected
+
+
+@pytest.mark.parametrize("given", ["lots", "20Gi", "-5"])
+def test_a_snapshot_max_size_that_is_not_a_number_fails_the_render(tmp_path, given):
+    result = _render_with_values(
+        tmp_path, {"s3": {"snapshotMaxSizeGb": given}}, check=False
+    )
+    assert result.returncode != 0
+    assert "s3.snapshotMaxSizeGb" in result.stderr
+    assert given in result.stderr

@@ -2417,7 +2417,7 @@ spec:
             claimName: {{ include "srw.fullname" . }}-workspace
         - name: snapshot-tmp
           emptyDir:
-            sizeLimit: {{ (.Values.orchestrator.snapshotTmp | default dict).sizeLimit | default "32Gi" | quote }}
+            sizeLimit: {{ include "srw.snapshotTmpSizeLimit" . | quote }}
         - name: vm-ssh-key
           secret:
             secretName: {{ include "srw.vmSshKeySecretName" . }}

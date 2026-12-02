@@ -1990,3 +1990,32 @@ generates once and keeps (templates/connector-driver-ca.yaml).
 {{- define "srw.connectorDriverCaSecretName" -}}
 {{- .Values.connectors.drivers.ca.secretName | default (printf "%s-connector-driver-ca" (include "srw.fullname" . | trunc 42 | trimSuffix "-")) -}}
 {{- end }}
+
+{{/*
+Size limit of the orchestrator's snapshot temp volume (snapshot-tmp). An
+explicit orchestrator.snapshotTmp.sizeLimit is used as given. Empty or null,
+it is the larger of 32 and three times s3.snapshotMaxSizeGb, in Gi, rounded
+up. s3.snapshotMaxSizeGb may be a string or a number; unset, it is the
+orchestrator's own default of 10. A value that is not a number of GB fails
+the render rather than produce a wrong limit.
+*/}}
+{{- define "srw.snapshotTmpSizeLimit" -}}
+{{- $explicit := (.Values.orchestrator.snapshotTmp | default dict).sizeLimit -}}
+{{- if $explicit -}}
+{{- $explicit -}}
+{{- else -}}
+{{- $given := (.Values.s3 | default dict).snapshotMaxSizeGb -}}
+{{- $maxGb := -1.0 -}}
+{{- if or (kindIs "invalid" $given) (eq (toString $given) "") -}}
+{{- $maxGb = 10.0 -}}
+{{- else if or (kindIs "float64" $given) (kindIs "int64" $given) (kindIs "int" $given) -}}
+{{- $maxGb = float64 $given -}}
+{{- else if and (kindIs "string" $given) (regexMatch "^[0-9]+(\\.[0-9]+)?$" $given) -}}
+{{- $maxGb = float64 $given -}}
+{{- end -}}
+{{- if lt $maxGb 0.0 -}}
+{{- fail (printf "s3.snapshotMaxSizeGb must be a number of GB, got %q" (toString $given)) -}}
+{{- end -}}
+{{- printf "%dGi" (int (ceil (maxf 32 (mulf 3 $maxGb)))) -}}
+{{- end -}}
+{{- end }}

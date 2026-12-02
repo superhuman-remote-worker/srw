@@ -625,12 +625,15 @@ orchestrator:
   vmIdleRelease:
     enabled: false
   # -- Scratch space for snapshot archives: an emptyDir mounted in the
-  # orchestrator. It holds the archive of a workspace while it is saved or
-  # restored. All captures and restores running at the same time share it, and
-  # the kubelet restarts the orchestrator Pod when it grows past the limit, so
-  # raise the limit where workspaces are large.
+  # orchestrator. It holds the compressed archive of a workspace while it is
+  # saved or restored, for jobs, Sessions and the IDE. All captures and
+  # restores running at the same time share it, so the limit must be larger
+  # than s3.snapshotMaxSizeGb times the number that run at once. When the
+  # volume grows past the limit, the kubelet evicts the orchestrator Pod.
+  # Empty (the default): the larger of 32Gi and three times
+  # s3.snapshotMaxSizeGb. A value set here is used as given.
   snapshotTmp:
-    sizeLimit: 32Gi
+    sizeLimit: ""
   # -- Idle release for container workspaces. When a job has waited for a
   # person (a review, a reply or a Pause) longer than waitMinutes, its home
   # folder is saved to the snapshot store and checked, and its Pod is released;
@@ -640,6 +643,9 @@ orchestrator:
   # Not complete in this version: an open IDE or SSH connection does not keep
   # a workspace from being released, and opening the IDE does not bring a
   # released workspace back. Leave the switch off where people use them.
+  # Do not turn it on together with completionCommandsEnabled: a completion
+  # command does not yet wait for, or wake, a workspace that is being
+  # released.
   containerIdleRelease:
     enabled: false
     # -- Minutes a waiting job's workspace stays warm after the wait starts.
@@ -4593,6 +4599,9 @@ s3:
   endpoint: ""
   bucket: "srw-snapshots"
   region: "us-east-1"
+  # Largest compressed snapshot archive, in GB. Unless it is set, the
+  # orchestrator's snapshot temp volume (orchestrator.snapshotTmp.sizeLimit)
+  # is sized from it.
   snapshotMaxSizeGb: "10"
   snapshotRetentionDays: "90"
   # Fail-closed policy (opt-in). Default false = the orchestrator logs one loud
