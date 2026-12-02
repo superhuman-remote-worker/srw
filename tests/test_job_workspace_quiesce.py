@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -84,7 +85,7 @@ def test_select_targets_in_uid_mode():
         *SESSION,
         Proc(40, 1, 0, ("su", "-s", "/bin/sh", "agent-host", "-c", "…")),
         Proc(41, 40, AGENT, CODE_SERVER_ARGV),
-        Proc(42, 41, AGENT, ("node", "bootstrap-fork", "--type=extensionHost")),
+        Proc(42, 41, AGENT, ("node", "bootstrap-fork", "--type=fileWatcher")),
         Proc(50, 1, AGENT, ("chromium", "--headless=new")),
         Proc(60, 1, AGENT + 1, ("sleep", "1000")),
     ]
@@ -95,15 +96,16 @@ def test_select_targets_in_uid_mode():
 def test_the_code_server_wrapper_is_a_target_and_code_server_is_not():
     # ``su … -c "…"`` hands its whole command line to ``sh -c`` as ONE argv
     # element, so the wrapper does not match the argv rule; the code-server
-    # it starts does, and so do that process's children.
+    # it starts does, and so do its own processes (its inner server and the
+    # file watcher).
     wrapper_line = " ".join(CODE_SERVER_ARGV)
     processes = [
         *SESSION,
         Proc(40, 1, 0, ("su", "-s", "/bin/sh", "agent-host", "-c", wrapper_line)),
         Proc(41, 40, AGENT, ("/bin/sh", "-c", wrapper_line)),
         Proc(42, 41, AGENT, CODE_SERVER_ARGV),
-        Proc(43, 42, AGENT, ("node", "bootstrap-fork", "--type=extensionHost")),
-        Proc(44, 43, AGENT, ("bash", "--login")),
+        Proc(43, 42, AGENT, INNER_SERVER_ARGV),
+        Proc(44, 43, AGENT, FILE_WATCHER_ARGV),
     ]
 
     assert _targets(processes) == [41]
@@ -161,7 +163,25 @@ def test_a_zombie_is_not_a_target():
     assert _targets(processes, tree_root=500) == [500, 503]
 
 
-# --- IDE terminals (ruling P12) ----------------------------------------------
+def test_a_zombie_leader_with_running_threads_is_alive(monkeypatch):
+    # The thread-group leader called pthread_exit; its other threads run on.
+    status = {
+        "Uid": "1000\t1000\t1000\t1000",
+        "PPid": "1",
+        "State": "Z (zombie)",
+        "Threads": "3",
+    }
+    monkeypatch.setattr(program, "_status_fields", lambda _pid: dict(status))
+
+    leader = program._read_proc(FAKE)
+    assert (leader.state, leader.threads) == ("Z", 3)
+    assert program._is_live(leader)
+    status["Threads"] = "1"
+    assert not program._is_live(program._read_proc(FAKE))
+    assert _targets([*SESSION, Proc(70, 1, AGENT, ("java",), "Z", 3)]) == [70]
+
+
+# --- IDE terminals and extension hosts (rulings P12, P13) --------------------
 
 _BOOTSTRAP_FORK = (
     "/usr/lib/code-server/lib/node",
@@ -174,6 +194,11 @@ PTY_HOST_ARGV = (
     "/var/lib/code-server/logs/20261202T000000",
 )
 EXTENSION_HOST_ARGV = (*_BOOTSTRAP_FORK, "--type=extensionHost", "--transformURIs")
+FILE_WATCHER_ARGV = (*_BOOTSTRAP_FORK, "--type=fileWatcher")
+INNER_SERVER_ARGV = (
+    "/usr/lib/code-server/lib/node",
+    "/usr/lib/code-server/out/node/entry",
+)
 
 
 def test_what_an_ide_terminal_started_is_a_target():
@@ -185,13 +210,60 @@ def test_what_an_ide_terminal_started_is_a_target():
         Proc(43, 42, AGENT, ("/bin/bash", "--login")),
         Proc(44, 43, AGENT, ("npm", "run", "build")),
         Proc(45, 44, AGENT, ("node", "build.js")),
-        Proc(46, 41, AGENT, EXTENSION_HOST_ARGV),
-        Proc(47, 46, AGENT, ("node", "/var/lib/code-server/extensions/x/server.js")),
     ]
 
-    # The terminal's shell and what it started; never code-server, the pty
-    # host itself, or the extension host and its language server.
+    # The terminal's shell and what it started; never code-server or the pty
+    # host itself.
     assert _targets(processes) == [43, 44, 45]
+
+
+def test_the_extension_host_and_what_it_started_are_targets():
+    processes = [
+        *SESSION,
+        Proc(40, 1, 0, ("su", "-s", "/bin/sh", "agent-host", "-c", "…")),
+        Proc(41, 40, AGENT, CODE_SERVER_ARGV),
+        Proc(42, 41, AGENT, INNER_SERVER_ARGV),
+        Proc(43, 42, AGENT, PTY_HOST_ARGV),
+        Proc(44, 43, AGENT, ("/bin/bash", "--login")),
+        Proc(45, 44, AGENT, ("npm", "run", "build")),
+        Proc(46, 42, AGENT, EXTENSION_HOST_ARGV),
+        Proc(47, 46, AGENT, ("rust-analyzer",)),
+        Proc(48, 47, AGENT, ("cargo", "check")),
+        Proc(49, 42, AGENT, FILE_WATCHER_ARGV),
+    ]
+
+    # bash, npm, the extension host, its language server and cargo; never
+    # code-server, its inner server, the pty host or the file watcher.
+    assert _targets(processes) == [44, 45, 46, 47, 48]
+
+
+def test_an_extension_host_outside_code_server_is_an_ordinary_target():
+    processes = [
+        *SESSION,
+        Proc(90, 1, AGENT, EXTENSION_HOST_ARGV),
+        Proc(91, 90, AGENT, ("pyright",)),
+    ]
+
+    assert _targets(processes) == [90, 91]
+
+
+def test_the_programs_own_chain_through_an_extension_host_stays_protected():
+    processes = [
+        Proc(1, 0, 0, ("/bin/sh", "/usr/local/bin/workspace-entrypoint.sh")),
+        Proc(40, 1, 0, ("su", "-s", "/bin/sh", "agent-host", "-c", "…")),
+        Proc(41, 40, AGENT, CODE_SERVER_ARGV),
+        Proc(42, 41, AGENT, INNER_SERVER_ARGV),
+        Proc(46, 42, AGENT, EXTENSION_HOST_ARGV),
+        Proc(47, 46, AGENT, ("rust-analyzer",)),
+        Proc(48, 47, AGENT, ("cargo", "check")),
+        Proc(50, 46, AGENT, ("/bin/bash", "-c", "…")),
+        Proc(51, 50, AGENT, ("/usr/bin/python3", "-I", "-", "uid")),
+        Proc(52, 50, AGENT, ("tail", "-f", "build.log")),
+    ]
+
+    assert program.select_targets(
+        processes, self_pid=51, uid=AGENT, tree_root=None
+    ) == [47, 48, 52]
 
 
 def test_a_pty_host_outside_code_server_changes_nothing():
@@ -301,6 +373,81 @@ def test_the_uid_branch_checks_the_interlock_before_it_reads_any_process():
     assert interlock[0].lineno < min(acting)
 
 
+def _program_ast():
+    return ast.parse(PROGRAM_FILE.read_text(encoding="utf-8"))
+
+
+def test_the_stop_checks_both_guards_before_its_first_scan():
+    stop = next(
+        node
+        for node in _program_ast().body
+        if isinstance(node, ast.FunctionDef) and node.name == "stop_processes"
+    )
+    guard = stop.body[1]  # after the docstring
+    assert isinstance(guard, ast.If)
+    text = ast.unparse(guard)
+    assert "uid_mode_allowed()" in text and "_tree_root_allowed(tree_root)" in text
+    raises = [node for node in ast.walk(guard) if isinstance(node, ast.Raise)]
+    assert len(raises) == 2
+    assert all(_called_name(node.exc) == "RuntimeError" for node in raises)
+    scanning = [
+        node.lineno
+        for node in ast.walk(stop)
+        if isinstance(node, ast.Call)
+        and _called_name(node) in {"read_processes", "scan", "settled_scan"}
+    ]
+    assert guard.end_lineno < min(scanning)
+
+
+def test_only_the_guarded_path_reaches_a_signal():
+    callers = {}
+    for node in _program_ast().body:
+        scope = node.name if isinstance(node, ast.FunctionDef) else "<module>"
+        for call in ast.walk(node):
+            if isinstance(call, ast.Call):
+                callers.setdefault(_called_name(call), set()).add(scope)
+
+    # os.kill is the only signal, behind this one chain, which starts at
+    # main or at stop_processes, the two places with both guards.
+    assert callers["kill"] == {"_send"}
+    assert callers["_send"] == {"_signal_until_none"}
+    assert callers["_signal_until_none"] == {"stop_processes"}
+    assert callers["stop_processes"] == {"main"}
+    assert callers["main"] == {"<module>"}
+    for other in ("killpg", "pidfd_send_signal", "raise_signal", "pthread_kill"):
+        assert other not in callers
+    for spawn in ("system", "Popen", "run", "execv", "execvp", "fork", "spawnv"):
+        assert spawn not in callers
+
+
+def _fail_if_called(*_args, **_kwargs):  # pragma: no cover - must not run
+    raise AssertionError("read or signalled before a guard")
+
+
+def test_the_stop_refuses_uid_mode_without_a_workspace_home(monkeypatch):
+    monkeypatch.setattr(program, "uid_mode_allowed", lambda: False)
+    monkeypatch.setattr(program, "read_processes", _fail_if_called)
+    monkeypatch.setattr(os, "kill", _fail_if_called)
+
+    with pytest.raises(RuntimeError):
+        # Another user's uid, should every patch above have failed.
+        program.stop_processes(
+            self_pid=os.getpid(), uid=os.getuid() + 1, tree_root=None
+        )
+
+
+@pytest.mark.parametrize("root", ["self", "parent", 1, 0, -1, True])
+def test_the_stop_refuses_an_unsafe_tree_root(monkeypatch, root):
+    monkeypatch.setattr(program, "read_processes", _fail_if_called)
+    monkeypatch.setattr(os, "kill", _fail_if_called)
+    root = {"self": os.getpid(), "parent": os.getppid()}.get(root, root)
+
+    with pytest.raises(RuntimeError):
+        program.stop_processes(
+            self_pid=os.getpid(), uid=os.getuid() + 1, tree_root=root
+        )
+
+
 # --- the remote command, inspected as text ----------------------------------
 
 
@@ -329,7 +476,7 @@ def test_quiesce_command_runs_in_uid_mode_and_orders_its_steps():
     assert head.index(strip) < head.index(agents)
     # The program runs after both credential steps, in ``uid`` mode only:
     # outside the program's own text the command never names ``tree:``.
-    assert "tree:" not in head and tail == ""
+    assert "tree:" not in head and "tree:" not in tail
     # The here-document carries the program file exactly as it is on disk,
     # and its last statement starts ``main`` with the command's arguments.
     assert body == PROGRAM_FILE.read_text(encoding="utf-8")
@@ -350,6 +497,24 @@ def test_a_failed_credential_step_exits_4_before_the_program_runs():
         " >/dev/null || exit 4\n"
         f"( {agents} )\n"
         '[ "$?" -eq 0 ] || exit 4\n'
+    )
+
+
+def test_success_is_proven_by_a_status_only_the_program_can_produce():
+    _head, _body, tail = _heredoc(quiesce.quiesce_command())
+
+    # The last lines, after the here-document's closing delimiter: the
+    # program's 0 becomes 86; its 2 and 3, and anything else, pass through.
+    assert quiesce.PROVEN_STOPPED_STATUS == 86
+    assert tail == (
+        "_srw_quiesce=$?\n"
+        'if [ "$_srw_quiesce" -eq 0 ]; then exit 86; fi\n'
+        'exit "$_srw_quiesce"\n'
+    )
+    assert (program.EXIT_STOPPED, program.EXIT_REFUSED, program.EXIT_SURVIVORS) == (
+        0,
+        2,
+        3,
     )
 
 
@@ -395,6 +560,7 @@ def test_the_program_constants():
     assert (program.TERM_WAIT_SECONDS, program.KILL_WAIT_SECONDS) == (10.0, 5.0)
     assert program.POLL_SECONDS == 0.2
     assert program.PTY_HOST_ARG == "--type=ptyHost"
+    assert program.EXTENSION_HOST_ARG == "--type=extensionHost"
 
 
 # --- the wrapper -------------------------------------------------------------
@@ -402,7 +568,7 @@ def test_the_program_constants():
 
 @pytest.mark.asyncio
 async def test_result_mapping(monkeypatch):
-    statuses = iter([0, 3, None, 2, 4, 1])
+    statuses = iter([86, 0, 3, None, 2, 4, 1])
     calls = []
 
     async def run(**kwargs):
@@ -418,11 +584,13 @@ async def test_result_mapping(monkeypatch):
             host_key_fingerprint="SHA256:" + "a" * 43,
             timeout_seconds=45.0,
         )
-        for _ in range(6)
+        for _ in range(7)
     ]
 
     assert results == [
         quiesce.QuiesceResult(True, "ok", 0),
+        # The command ended without the program's answer.
+        quiesce.QuiesceResult(False, "unproven", 0),
         quiesce.QuiesceResult(False, "survivors", 1),
         quiesce.QuiesceResult(False, "ssh_failed", 0),
         quiesce.QuiesceResult(False, "refused", 0),
@@ -639,20 +807,21 @@ def scans(monkeypatch):
 
     Each scan takes the next table; the last one repeats.
     """
-    tables = []
-    sent = []
+    state = SimpleNamespace(tables=[], sent=[], reads=0)
 
     def read():
+        state.reads += 1
+        tables = state.tables
         return list(tables.pop(0) if len(tables) > 1 else tables[0])
 
     def record(pid, sig):
         assert pid >= FAKE, f"would have signalled a real process: {pid}"
-        sent.append((pid, sig))
+        state.sent.append((pid, sig))
 
     monkeypatch.setattr(program, "read_processes", read)
     monkeypatch.setattr(os, "kill", record)
     monkeypatch.setattr(program, "POLL_SECONDS", 0)
-    return tables, sent
+    return state
 
 
 def _stop(tree_root=FAKE):
@@ -660,7 +829,7 @@ def _stop(tree_root=FAKE):
 
 
 def test_a_target_that_appears_in_a_later_scan_gets_sigterm(scans):
-    tables, sent = scans
+    tables, sent = scans.tables, scans.sent
     root, writer, late = FAKE, FAKE + 1, FAKE + 2
     tables += [
         [Proc(root, 1, AGENT, ("bash",)), Proc(writer, root, AGENT, ("w",))],
@@ -677,7 +846,7 @@ def test_a_target_that_appears_in_a_later_scan_gets_sigterm(scans):
 
 
 def test_a_target_that_appears_only_in_the_kill_phase_gets_sigkill(scans, monkeypatch):
-    tables, sent = scans
+    tables, sent = scans.tables, scans.sent
     monkeypatch.setattr(program, "TERM_WAIT_SECONDS", 0)
     root, late = FAKE, FAKE + 1
     tables += [
@@ -692,7 +861,7 @@ def test_a_target_that_appears_only_in_the_kill_phase_gets_sigkill(scans, monkey
 
 
 def test_a_process_left_in_the_last_scan_is_a_survivor(scans, monkeypatch, capsys):
-    tables, sent = scans
+    tables, sent = scans.tables, scans.sent
     monkeypatch.setattr(program, "TERM_WAIT_SECONDS", 0)
     monkeypatch.setattr(program, "KILL_WAIT_SECONDS", 0)
     tables += [[Proc(FAKE, 1, AGENT, ("bash",))]]
@@ -703,7 +872,7 @@ def test_a_process_left_in_the_last_scan_is_a_survivor(scans, monkeypatch, capsy
 
 
 def test_a_target_that_turns_zombie_is_gone(scans):
-    tables, sent = scans
+    tables, sent = scans.tables, scans.sent
     tables += [
         [Proc(FAKE, 1, AGENT, ("bash",))],
         [Proc(FAKE, 1, AGENT, ("bash",), "Z")],
@@ -714,7 +883,7 @@ def test_a_target_that_turns_zombie_is_gone(scans):
 
 
 def test_a_target_that_left_the_tree_is_still_stopped_and_counted(scans, monkeypatch):
-    tables, sent = scans
+    tables, sent = scans.tables, scans.sent
     monkeypatch.setattr(program, "TERM_WAIT_SECONDS", 0)
     monkeypatch.setattr(program, "KILL_WAIT_SECONDS", 0)
     root, writer, child = FAKE, FAKE + 1, FAKE + 2
@@ -731,7 +900,7 @@ def test_a_target_that_left_the_tree_is_still_stopped_and_counted(scans, monkeyp
 
 
 def test_a_target_that_cannot_be_read_counts_as_alive(scans, monkeypatch):
-    tables, sent = scans
+    tables, sent = scans.tables, scans.sent
     monkeypatch.setattr(program, "TERM_WAIT_SECONDS", 0)
     monkeypatch.setattr(program, "KILL_WAIT_SECONDS", 0)
     tables += [
@@ -741,6 +910,52 @@ def test_a_target_that_cannot_be_read_counts_as_alive(scans, monkeypatch):
 
     assert _stop() == (1, [FAKE])
     assert sent == [(FAKE, TERM), (FAKE, KILL)]
+
+
+def test_an_empty_scan_counts_only_when_the_next_one_is_empty_too(scans):
+    root, late = FAKE, FAKE + 1
+    scans.tables += [
+        [Proc(root, 1, AGENT, ("bash",))],
+        # One scan is not atomic: this one saw nothing.
+        [],
+        [Proc(late, root, AGENT, ("sleep",))],
+        [],
+    ]
+
+    assert _stop() == (2, [])
+    assert scans.sent == [(root, TERM), (late, TERM)]
+    # It ended on two empty scans in a row, the fourth and the fifth.
+    assert scans.reads == 5
+
+
+def test_an_empty_first_scan_is_checked_again(scans):
+    scans.tables += [[], [Proc(FAKE, 1, AGENT, ("bash",))], []]
+
+    assert _stop() == (1, [])
+    assert scans.sent == [(FAKE, TERM)]
+
+
+def test_an_empty_scan_in_the_kill_phase_is_checked_again(scans, monkeypatch):
+    monkeypatch.setattr(program, "TERM_WAIT_SECONDS", 0)
+    root, late = FAKE, FAKE + 1
+    scans.tables += [
+        [Proc(root, 1, AGENT, ("bash",))],
+        [Proc(root, 1, AGENT, ("bash",))],
+        [],
+        [Proc(late, root, AGENT, ("sleep",))],
+        [],
+    ]
+
+    assert _stop() == (2, [])
+    assert scans.sent == [(root, TERM), (root, KILL), (late, KILL)]
+
+
+def test_two_empty_scans_in_a_row_end_the_stop(scans):
+    scans.tables += [[]]
+
+    assert _stop() == (0, [])
+    assert scans.sent == []
+    assert scans.reads == 2
 
 
 def test_a_status_that_cannot_be_read_is_unreadable_and_a_vanished_one_is_gone(
@@ -759,7 +974,7 @@ def test_a_status_that_cannot_be_read_is_unreadable_and_a_vanished_one_is_gone(
 
 
 def test_the_stop_never_signals_pid_1_or_itself(scans):
-    tables, sent = scans
+    tables, sent = scans.tables, scans.sent
     tables += [
         [
             Proc(FAKE, 1, AGENT, ("bash",)),
@@ -774,12 +989,15 @@ def test_the_stop_never_signals_pid_1_or_itself(scans):
     assert sent == [(FAKE, TERM), (FAKE + 1, TERM)]
 
 
+# It ends by itself after 60 s, or as soon as its parent is gone, so a
+# hard-killed test cannot leave it writing into the home directory.
 _WRITER = r"""
-import sqlite3, sys, time
+import os, sqlite3, sys, time
+parent, end = os.getppid(), time.monotonic() + 60
 db = sqlite3.connect(sys.argv[1], isolation_level=None)
 db.execute("PRAGMA journal_mode=WAL")
 db.execute("CREATE TABLE IF NOT EXISTS rows (id INTEGER PRIMARY KEY, payload TEXT)")
-while True:
+while time.monotonic() < end and os.getppid() == parent:
     db.execute("INSERT INTO rows (payload) VALUES (?)", ("x" * 256,))
     time.sleep(0.002)
 """
@@ -904,16 +1122,22 @@ def test_a_writer_is_stopped_and_the_archive_is_whole(tmp_path):
         assert db.execute("SELECT count(*) FROM rows").fetchone()[0] >= 100
 
 
-# A shell loop that starts a new ``sleep 30`` every 0.1 s, in a tree the test
+# A shell loop that starts a new ``sleep 3`` every 0.1 s, in a tree the test
 # starts. On SIGTERM it finishes its turn and then forks two more children,
 # both after the program started: only a rescan can find them. (It traps the
 # signal on purpose: a child forked in the instant before its parent dies is
 # re-parented out of the tree unseen, which no scan of a tree can catch; in
-# ``uid`` mode that child is a target anyway.)
+# ``uid`` mode that child is still a target when a later scan sees it.)
+# Bounded: at most 300 turns, and every sleep ends within 3 s, so a
+# hard-killed test leaves nothing running for long.
 _FORKING_TREE = r"""
 trap 'stopping=1' TERM
-while [ -z "$stopping" ]; do sleep 30 & sleep 0.1; done
-sleep 30 &
+turns=0
+while [ -z "$stopping" ] && [ "$turns" -lt 300 ]; do
+    sleep 3 & sleep 0.1
+    turns=$((turns + 1))
+done
+sleep 3 &
 sleep 1
 """
 
@@ -947,7 +1171,7 @@ def test_processes_forked_after_the_start_are_stopped_too():
                 [
                     proc
                     for proc in program.read_processes()
-                    if proc.ppid == wrapper.pid and proc.argv == ("sleep", "30")
+                    if proc.ppid == wrapper.pid and proc.argv == ("sleep", "3")
                 ]
             )
             < 3

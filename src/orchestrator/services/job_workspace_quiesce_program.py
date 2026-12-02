@@ -15,23 +15,38 @@ Modes (``argv[1]``):
 - ``tree:<pid>``: that process and its descendants that are not protected.
   Refused for a pid that is not an integer above 1, for this program's own
   pid and for any of its ancestors: a tree rooted at an ancestor holds every
-  sibling of the caller.
+  sibling of the caller. The caller keeps that root unreaped until the
+  program returns: the root stays watched for the whole run, so were it
+  reaped and its pid reused, the new owner would become a target.
+
+Both guards (the ``uid`` interlock and the tree root check) run in ``main``
+and again in :func:`stop_processes`, before any process is read; nothing
+else in this file sends a signal.
 
 Protected: this program and its ancestors (the SSH session that runs it), in
-every case; and code-server (a process whose argv holds ``--user-data-dir``
-followed by ``/var/lib/code-server``) with its descendants, except what an
-IDE terminal started: below a descendant of code-server whose argv holds
-``--type=ptyHost`` (the process that owns the IDE's terminals, which itself
-stays protected), the terminal's shell and everything under it are targets.
+every case. Under code-server (a process whose argv holds ``--user-data-dir``
+followed by ``/var/lib/code-server``), code-server's own processes stay
+protected: code-server itself and those of its descendants that are not
+released below, such as its inner server and its file watcher. Released, and
+so targets: what an IDE terminal started (the strict descendants of a
+descendant of code-server whose argv holds ``--type=ptyHost``; that pty host
+itself stays protected), and each extension host (a descendant of
+code-server whose argv holds ``--type=extensionHost``) with everything below
+it: language servers and the builds they run, kernels, debuggees, the Git
+extension's commands. The program's own ancestry wins over the release.
 
 Stopping: every poll reads the process table again and selects the targets
 again, so a process started after the program began is found too. SIGTERM
-goes once to every target a scan finds, until a scan finds none or 10 s have
-passed; then SIGKILL the same way for up to 5 s. A pid that was once a
-target stays one while it lives, and so do its descendants: in ``tree:<pid>``
-mode a child whose parent died is re-parented out of the tree, and is still
-stopped and counted. The survivors are the targets the last scan found. A
-zombie counts as gone; a process whose status cannot be read counts as alive.
+goes once to every target a scan finds, until no target is found or 10 s
+have passed; then SIGKILL the same way for up to 5 s. "No target" holds only
+when two scans in a row, one poll apart, find none: one scan is not atomic,
+and a target that forks and exits while a scan runs hides its child from
+that scan. A pid that was once a target stays one while it lives, and so do
+its descendants: in ``tree:<pid>`` mode a child whose parent died is
+re-parented out of the tree, and is still stopped and counted. The survivors
+are the targets the last scan found. A zombie counts as gone, unless it is a
+thread-group leader whose other threads still run (``Threads:`` above 1); a
+process whose status cannot be read counts as alive.
 
 Exit status: 0 when the last scan found no target, 3 when it found some, 2
 for a wrong argument or a refused mode.
@@ -60,6 +75,11 @@ CODE_SERVER_DATA_DIR = "/var/lib/code-server"
 #: target. When code-server starts it without this marker, those processes
 #: simply stay protected with the rest of code-server.
 PTY_HOST_ARG = "--type=ptyHost"
+#: How code-server starts its extension host (``bootstrap-fork
+#: --type=extensionHost``), which runs language servers, kernels, debuggees
+#: and the Git extension's commands. It and everything below it are targets.
+#: When code-server starts it without this marker, they stay protected.
+EXTENSION_HOST_ARG = "--type=extensionHost"
 
 #: How long the targets get after SIGTERM, and after SIGKILL, and how often
 #: the table is read again; read when the stop runs.
@@ -69,7 +89,6 @@ POLL_SECONDS = 0.2
 
 #: :attr:`Proc.state` of a process whose status could not be read.
 UNREADABLE = "?"
-_GONE_STATES = ("Z", "X")
 
 EXIT_STOPPED = 0
 EXIT_REFUSED = 2
@@ -87,10 +106,18 @@ class Proc:
     #: The first letter of ``State:``. "Z" (zombie) and "X" (dead) are gone;
     #: :data:`UNREADABLE` counts as alive.
     state: str = "S"
+    #: ``Threads:``, the threads of the process's thread group.
+    threads: int = 1
 
 
 def _is_live(proc: Proc) -> bool:
-    return not proc.state.startswith(_GONE_STATES)
+    if proc.state == "X":
+        return False
+    if proc.state == "Z":
+        # A thread-group leader that called pthread_exit shows Z while the
+        # group's other threads run on.
+        return proc.threads > 1
+    return True
 
 
 def _status_fields(pid: int) -> dict[str, str]:
@@ -119,6 +146,7 @@ def _read_proc(pid: int) -> Proc | None:
         uid = int(fields["Uid"].split()[0])
         ppid = int(fields["PPid"])
         state = fields["State"][:1] or UNREADABLE
+        threads = int(fields.get("Threads", "1"))
     except (KeyError, IndexError, ValueError):
         # Owner and parent unknown: never a new target, but a pid that was
         # one stays alive while it is there.
@@ -133,7 +161,7 @@ def _read_proc(pid: int) -> Proc | None:
     if parts and parts[-1] == b"":
         parts.pop()
     argv = tuple(part.decode("utf-8", "surrogateescape") for part in parts)
-    return Proc(pid=pid, ppid=ppid, uid=uid, argv=argv, state=state)
+    return Proc(pid=pid, ppid=ppid, uid=uid, argv=argv, state=state, threads=threads)
 
 
 def read_processes() -> list[Proc]:
@@ -198,9 +226,14 @@ def _protected(
         for proc in processes
         if proc.pid in below_code_server and PTY_HOST_ARG in proc.argv
     ]
-    terminals = _below(pty_hosts, children)
-    ide = (set(code_servers) | below_code_server) - terminals
-    return ide | ancestry
+    extension_hosts = [
+        proc.pid
+        for proc in processes
+        if proc.pid in below_code_server and EXTENSION_HOST_ARG in proc.argv
+    ]
+    released = _below(pty_hosts, children) | _subtree(extension_hosts, children)
+    own_processes = (set(code_servers) | below_code_server) - released
+    return own_processes | ancestry
 
 
 def _select(
@@ -230,8 +263,9 @@ def select_targets(
 
     ``tree_root`` None selects every process of ``uid``; a pid selects that
     process and its descendants. A zombie is never a target, and neither is
-    the protected set: ``self_pid`` with its ancestors, and code-server with
-    its descendants but what its IDE terminals started.
+    the protected set: ``self_pid`` with its ancestors, and code-server's
+    own processes (not what its IDE terminals started, and not its extension
+    hosts with what they started).
     """
 
     return _select(
@@ -270,18 +304,25 @@ def _ancestors() -> set[int] | None:
     return found
 
 
+def _tree_root_allowed(pid: int) -> bool:
+    """True when the tree under ``pid`` is safe to stop: an integer above 1,
+    not this program and none of its ancestors."""
+
+    if isinstance(pid, bool) or not isinstance(pid, int):
+        return False
+    if pid <= 1 or pid == os.getpid():
+        return False
+    ancestors = _ancestors()
+    return ancestors is not None and pid not in ancestors
+
+
 def _tree_root(value: str) -> int | None:
     """The pid ``tree:<pid>`` names, or None when it is not safe to stop."""
 
     if not (value.isascii() and value.isdigit()):
         return None
     pid = int(value)
-    if pid <= 1 or pid == os.getpid():
-        return None
-    ancestors = _ancestors()
-    if ancestors is None or pid in ancestors:
-        return None
-    return pid
+    return pid if _tree_root_allowed(pid) else None
 
 
 def _send(pids: list[int], sig: int) -> None:
@@ -319,11 +360,24 @@ def _signal_until_none(scan, targets: list[int], sig: int, seconds: float) -> li
 def stop_processes(
     *, self_pid: int, uid: int, tree_root: int | None
 ) -> tuple[int, list[int]]:
-    """Stop the targets until a fresh scan finds none.
+    """Stop the targets until two scans in a row find none.
 
     Returns how many processes were a target at some point, and the targets
-    the last scan found.
+    the last scan found. Raises ``RuntimeError`` before any process is read
+    when the mode's guard refuses: ``uid`` mode (``tree_root`` None) where
+    :func:`uid_mode_allowed` is false, or a tree root that is not safe to
+    stop. ``main`` checks the same first, and answers 2.
     """
+
+    if tree_root is None:
+        if not uid_mode_allowed():
+            raise RuntimeError(
+                "uid mode refused: "
+                + WORKSPACE_HOME
+                + " is not a directory of this user"
+            )
+    elif not _tree_root_allowed(tree_root):
+        raise RuntimeError("tree mode refused: not a pid above 1 outside the ancestry")
 
     own = os.getpid()
     watched = set()
@@ -348,9 +402,21 @@ def stop_processes(
         ever.update(targets)
         return targets
 
-    left = _signal_until_none(scan, scan(), signal.SIGTERM, TERM_WAIT_SECONDS)
+    def settled_scan() -> list[int]:
+        # One scan is not atomic: a target that forks and exits while it runs
+        # hides its child from it. An empty answer counts only when the next
+        # scan, one poll later, is empty too.
+        targets = scan()
+        if not targets:
+            time.sleep(POLL_SECONDS)
+            targets = scan()
+        return targets
+
+    left = _signal_until_none(
+        settled_scan, settled_scan(), signal.SIGTERM, TERM_WAIT_SECONDS
+    )
     if left:
-        left = _signal_until_none(scan, left, signal.SIGKILL, KILL_WAIT_SECONDS)
+        left = _signal_until_none(settled_scan, left, signal.SIGKILL, KILL_WAIT_SECONDS)
     return len(ever), left
 
 

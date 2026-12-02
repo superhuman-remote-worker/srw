@@ -15,8 +15,12 @@ a pinned SSH connection does it, in this order:
    :mod:`orchestrator.services.job_workspace_quiesce_program`, in ``uid``
    mode.
 
-A failure of step 1 or 2 ends the command with status 4 before step 3 runs;
-0, 2 and 3 are the program's own answers.
+A failure of step 1 or 2 ends the command with status 4 before step 3 runs.
+The program answers 0, 2 or 3; the command's last lines turn its 0 into
+:data:`PROVEN_STOPPED_STATUS`, so only the program's own answer reads as
+success. A plain 0 means the command ended without that answer: bash sources
+the agent-writable ``~/.bashrc`` for SSH commands, where an ``exit`` or a
+``trap 'exit 0' EXIT`` would otherwise pass for "stopped".
 """
 
 from __future__ import annotations
@@ -27,6 +31,10 @@ import shlex
 
 from orchestrator.services import managed_repository_process_retirement as retirement
 from shared.runtime.core.credential_env import WORKSPACE_PYTHON
+
+#: The command's status when the program answered "no target is left"; no
+#: shell, step or exit trap of the command produces it otherwise.
+PROVEN_STOPPED_STATUS = 86
 
 #: Ends the here-document that carries the program. The program's text never
 #: holds it (a test checks), so the document cannot end early.
@@ -50,7 +58,7 @@ if not _PROGRAM_TEXT.endswith("\n"):
 class QuiesceResult:
     ok: bool
     #: "ok" | "ssh_failed" (also a timeout) | "survivors" | "credentials" |
-    #: "refused"
+    #: "refused" | "unproven"
     reason: str
     survivors: int
 
@@ -81,6 +89,10 @@ def quiesce_command(home_path: str = retirement.WORKSPACE_HOME) -> str:
         f"{WORKSPACE_PYTHON} - uid <<'{PROGRAM_DELIMITER}'\n"
         f"{_PROGRAM_TEXT}"
         f"{PROGRAM_DELIMITER}\n"
+        # Only the program's own 0 becomes the proven status.
+        "_srw_quiesce=$?\n"
+        f'if [ "$_srw_quiesce" -eq 0 ]; then exit {PROVEN_STOPPED_STATUS}; fi\n'
+        'exit "$_srw_quiesce"\n'
     )
 
 
@@ -101,8 +113,11 @@ async def quiesce_job_workspace(
         operation="job workspace quiesce",
         timeout_seconds=timeout_seconds,
     )
-    if status == 0:
+    if status == PROVEN_STOPPED_STATUS:
         return QuiesceResult(True, "ok", 0)
+    if status == 0:
+        # The command ended without the program's answer.
+        return QuiesceResult(False, "unproven", 0)
     if status is None:
         return QuiesceResult(False, "ssh_failed", 0)
     if status == 3:
@@ -117,4 +132,9 @@ async def quiesce_job_workspace(
     return QuiesceResult(False, "credentials", 0)
 
 
-__all__ = ["QuiesceResult", "quiesce_command", "quiesce_job_workspace"]
+__all__ = [
+    "PROVEN_STOPPED_STATUS",
+    "QuiesceResult",
+    "quiesce_command",
+    "quiesce_job_workspace",
+]
