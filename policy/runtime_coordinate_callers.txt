@@ -31,6 +31,7 @@ src/orchestrator/services/cloud_staging/stage.py  _stage_thread_cloud_diff  remo
 src/orchestrator/services/cloud_staging/stage.py  _stage_thread_cloud_diff  ssh  _run_authorized_ssh_capture  36ed71025bde  #1  contained-k8s
 src/orchestrator/services/cloud_staging/stage.py  _stream_authorized_tar  ssh  build_agent_ssh_cmd  3432b34d15be  #1  vm-authority
 src/orchestrator/services/cloud_staging/stage.py  _stream_authorized_tar  ssh  build_agent_ssh_cmd  ad317ba9f7ed  #1  vm-authority
+src/orchestrator/services/container_idle_release.py  ContainerIdleReleaseService._release  remote-effect  self._snapshot_service.capture_vm_snapshot  d21f15e9ee52  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._create_ide_pod_legacy  remote-effect  self._seed_workspace_state  cd45bd21d0c8  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._create_pinned_workspace_legacy  remote-effect  self._seed_workspace_state  cd45bd21d0c8  #1  fresh-k8s-attestation
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner._observe_container_startup_stage  ssh  wait_for_agent_ssh  7d63e924597b  #1  pinned-host-key
