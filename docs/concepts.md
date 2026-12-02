@@ -65,6 +65,13 @@ connector's system only while that connector is attached. When SRW has no
 connector type for a credential, you can [build a connector
 driver](connector-drivers.md).
 
+The agent knows a connector by its name: it names an MCP server's tools
+(`mcp__<name>__<tool>`) and the connector's line in the README of the agent's
+working folder. A connector can carry a separate **Name the agent sees**
+(`tool_name`), which the agent is told instead. It need not be unique, so the
+connectors of several projects can look the same to their agents: `graph-c01`
+and `graph-c02`, each in its own project, are both `graph` to the job.
+
 An MCP server's tools become the agent's tools. The agent can also read a
 resource the server offers, such as a generated file one of its tools links
 to (`read_mcp_resource`), or save one into the workspace
