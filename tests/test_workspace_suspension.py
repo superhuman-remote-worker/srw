@@ -347,6 +347,110 @@ def configure_released_job_restore(
     return before, after
 
 
+# Pods and suspensions of a chain of restores from a released Pod A. In the
+# chain each later Pod is the new Pod of the restore reservation made for the
+# settled suspension of the Pod before it; it failed and was put back to sleep
+# with the restore marker, so it has a settled suspension of its own. The last
+# Pod is WORKSPACE_RUNTIME, the one configure_job_restore's restore retired
+# (suspension CLEANUP_ID).
+RELEASED_RUNTIME = "12121212-1212-4121-8121-121212121212"
+RELEASED_SUSPENSION = "34343434-3434-4343-8343-343434343434"
+MIDDLE_RUNTIME = "56565656-5656-4565-8565-565656565656"
+MIDDLE_SUSPENSION = "78787878-7878-4787-8787-787878787878"
+FOREIGN_RUNTIME = "9a9a9a9a-9a9a-49a9-89a9-9a9a9a9a9a9a"
+FOREIGN_SUSPENSION = "bcbcbcbc-bcbc-4bcb-8bcb-bcbcbcbcbcbc"
+
+
+def settled_suspension(suspension_id):
+    """A settled suspension in the shape get_settled_workspace_suspension returns."""
+
+    return {
+        "id": suspension_id,
+        "result_kind": "settled",
+        "target_disposition": "suspended",
+    }
+
+
+def failed_restore_reservation(suspension_id, runtime, **changes):
+    """The restore reservation made for ``suspension_id`` that bound Pod
+    ``runtime``; its extract failed and the Pod was put back to sleep."""
+
+    return {
+        "id": str(uuid4()),
+        "operation_kind": "restore",
+        "result_kind": "settled",
+        "settled_at": datetime.now(timezone.utc),
+        "claimed_by": f"container-restore:{suspension_id}",
+        "runtime_incarnation": runtime,
+        "claim_token": 5,
+        "restore_work_completed_at": None,
+        "restore_work_result_kind": None,
+        **changes,
+    }
+
+
+def chain_reads(svc, *, suspensions, restores):
+    """Answer the reads of a restore chain.
+
+    ``suspensions`` maps a retired Pod to its settled suspension and
+    ``restores`` a suspension id to its restore reservation; anything else has
+    none. WORKSPACE_RUNTIME and CLEANUP_ID keep the restore under test's own.
+    """
+
+    provisioner = svc._container_provisioner
+    by_runtime = {
+        WORKSPACE_RUNTIME: provisioner.get_settled_workspace_suspension.return_value,
+        **suspensions,
+    }
+    by_suspension = {
+        CLEANUP_ID: provisioner.get_workspace_creation_result.return_value,
+        **restores,
+    }
+
+    async def suspension_of(_owner, *, expected_runtime_incarnation):
+        return by_runtime.get(expected_runtime_incarnation)
+
+    async def restore_of(_owner, *, operation_kind, operation_id):
+        assert operation_kind == "restore"
+        return by_suspension.get(operation_id)
+
+    provisioner.get_settled_workspace_suspension.side_effect = suspension_of
+    provisioner.get_workspace_creation_result.side_effect = restore_of
+
+
+def one_step_chain(**reservation_changes):
+    """A released; B (WORKSPACE_RUNTIME), the Pod of A's restore, put back to sleep."""
+
+    return {
+        "suspensions": {RELEASED_RUNTIME: settled_suspension(RELEASED_SUSPENSION)},
+        "restores": {
+            RELEASED_SUSPENSION: failed_restore_reservation(
+                RELEASED_SUSPENSION, WORKSPACE_RUNTIME, **reservation_changes
+            )
+        },
+    }
+
+
+def two_step_chain():
+    """A released; M, the Pod of A's restore, put back to sleep; B
+    (WORKSPACE_RUNTIME), the Pod of M's restore, put back to sleep."""
+
+    return {
+        "suspensions": {
+            RELEASED_RUNTIME: settled_suspension(RELEASED_SUSPENSION),
+            MIDDLE_RUNTIME: settled_suspension(MIDDLE_SUSPENSION),
+        },
+        "restores": {
+            RELEASED_SUSPENSION: failed_restore_reservation(
+                RELEASED_SUSPENSION, MIDDLE_RUNTIME
+            ),
+            MIDDLE_SUSPENSION: failed_restore_reservation(
+                MIDDLE_SUSPENSION, WORKSPACE_RUNTIME
+            ),
+        },
+    }
+
+
 def downloading(archive: bytes):
     """A download that writes ``archive`` to the temporary path it is given."""
 
@@ -1282,6 +1386,151 @@ def continued_job(status="created", *, marker=True):
     )
     job["context"]["workspace_container"]["_snapshot_restore_required"] = marker
     return job
+
+
+class TestReleasedRestoreSource:
+    """A job restore after a restore's Pod was put back to sleep checks the
+    release's checksum only when the chain of restores leads back to the Pod
+    the released record names."""
+
+    @staticmethod
+    def _first_attempt(svc, *, record_runtime, suspensions, restores):
+        configure_released_job_restore(svc, checksum="abc", runtime=record_runtime)
+        chain_reads(svc, suspensions=suspensions, restores=restores)
+        svc._extract_snapshot = AsyncMock(return_value=True)
+
+    @staticmethod
+    def _expected_checksum(svc):
+        return svc._extract_snapshot.await_args.kwargs["expected_checksum_sha256"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("record_runtime", "chain", "expected"),
+        [
+            # One step: B, the Pod of A's restore, was put back to sleep.
+            (RELEASED_RUNTIME, one_step_chain(), "abc"),
+            # Two steps: M, then B, the Pod of M's restore.
+            (RELEASED_RUNTIME, two_step_chain(), "abc"),
+            # The reservation that bound B is not a restore's.
+            (
+                RELEASED_RUNTIME,
+                one_step_chain(claimed_by=f"container-create:{RELEASED_SUSPENSION}"),
+                None,
+            ),
+            (RELEASED_RUNTIME, one_step_chain(operation_kind="create"), None),
+            # B held a restored home: its archive is not A's any more.
+            (
+                RELEASED_RUNTIME,
+                one_step_chain(
+                    restore_work_completed_at=datetime.now(timezone.utc),
+                    restore_work_result_kind="ready",
+                ),
+                None,
+            ),
+            # A has no settled suspension.
+            (
+                RELEASED_RUNTIME,
+                {**one_step_chain(), "suspensions": {}},
+                None,
+            ),
+            # No restore reservation was made for A's suspension.
+            (RELEASED_RUNTIME, {**one_step_chain(), "restores": {}}, None),
+            # The record names a Pod outside the chain: its own restore bound
+            # another Pod, which was never put back to sleep.
+            (
+                FOREIGN_RUNTIME,
+                {
+                    "suspensions": {
+                        **one_step_chain()["suspensions"],
+                        FOREIGN_RUNTIME: settled_suspension(FOREIGN_SUSPENSION),
+                    },
+                    "restores": {
+                        **one_step_chain()["restores"],
+                        FOREIGN_SUSPENSION: failed_restore_reservation(
+                            FOREIGN_SUSPENSION, MIDDLE_RUNTIME
+                        ),
+                    },
+                },
+                None,
+            ),
+        ],
+        ids=[
+            "one-step",
+            "two-steps",
+            "claimant-not-a-restore",
+            "reservation-not-a-restore",
+            "pod-held-a-restored-home",
+            "missing-suspension",
+            "missing-reservation",
+            "record-outside-the-chain",
+        ],
+    )
+    async def test_a_first_attempt_follows_the_chain_to_the_released_pod(
+        self, record_runtime, chain, expected
+    ):
+        svc = make_service()
+        self._first_attempt(svc, record_runtime=record_runtime, **chain)
+
+        assert await svc.restore_workspace("some-job-id") is True
+
+        assert self._expected_checksum(svc) == expected
+
+    @pytest.mark.asyncio
+    async def test_a_chain_longer_than_the_limit_has_no_checksum(
+        self, monkeypatch, caplog
+    ):
+        monkeypatch.setattr(suspension_module, "RESTORE_SOURCE_MAX_STEPS", 1)
+        svc = make_service()
+        self._first_attempt(svc, record_runtime=RELEASED_RUNTIME, **two_step_chain())
+
+        with caplog.at_level(logging.WARNING, logger=suspension_module.__name__):
+            assert await svc.restore_workspace("some-job-id") is True
+
+        assert self._expected_checksum(svc) is None
+        assert any(
+            "more than 1 Pods away from its released archive" in r.getMessage()
+            for r in caplog.records
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("chain", "expected"),
+        [
+            (one_step_chain(), "abc"),
+            ({**one_step_chain(), "suspensions": {}}, None),
+        ],
+        ids=["one-step", "missing-suspension"],
+    )
+    async def test_a_continued_attempt_follows_the_chain_to_the_released_pod(
+        self, chain, expected
+    ):
+        # The projection already shows C, the Pod of B's restore; B's
+        # suspension is known only through C's restore reservation.
+        svc = make_service()
+        current = make_job(
+            job_id="some-job-id",
+            ws_status="ready",
+            pod_ip="10.0.0.99",
+            runtime=SUCCESSOR_RUNTIME,
+            snapshot_restore_required=True,
+            creation_receipt=True,
+        )
+        current["context"]["idle_release"] = idle_release_record(
+            checksum="abc", runtime=RELEASED_RUNTIME
+        )
+        svc._db.get_job.side_effect = [current, current]
+        provisioner = svc._container_provisioner
+        provisioner.get_current_workspace_creation_result.return_value = {
+            **provisioner.get_current_workspace_creation_result.return_value,
+            "claimed_by": f"container-restore:{CLEANUP_ID}",
+        }
+        chain_reads(svc, **chain)
+        svc._extract_snapshot = AsyncMock(return_value=True)
+
+        assert await svc.restore_workspace("some-job-id") is True
+
+        provisioner.create_workspace.assert_not_awaited()
+        assert self._expected_checksum(svc) == expected
 
 
 class TestRestoreCreation:

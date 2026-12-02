@@ -492,7 +492,10 @@ class WorkspaceInstanceManager:
 
         Left alone: a ``suspended`` workspace (it stays asleep until someone
         asks for the job), a finished job, a Session's or an unbound
-        workspace, and a Pod the tick's unhealthy delete takes back to sleep.
+        workspace, and an unhealthy Pod. With automatic cleanup on
+        (``WORKSPACE_CLEANUP_RECONCILIATION_ENABLED``) the tick's unhealthy
+        delete takes that Pod back to sleep; with it off nothing deletes it,
+        and its restore is continued only when someone asks for the job.
         Does not read ``CONTAINER_IDLE_RELEASE_ENABLED``. Without wake
         dependencies it returns 0 before it reads anything. A failing wake is
         logged and the next job is asked; nothing raises into the tick.

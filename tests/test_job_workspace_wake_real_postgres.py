@@ -35,6 +35,7 @@ from orchestrator.services import container_idle_release as release_module
 from orchestrator.services import job_dispatcher as job_dispatcher_module
 from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import job_workspace_runtime, thread_retirement
+from orchestrator.services import job_workspace_wake as wake_module
 from orchestrator.services import workspace_suspension as suspension_module
 from orchestrator.services.container_idle_release import ReleaseOutcome
 from orchestrator.services.container_idle_release_store import (
@@ -407,6 +408,100 @@ async def test_an_unhealthy_pod_under_restore_goes_back_to_suspended_and_is_rest
     assert workspace[MARKER] is False
     assert workspace["_runtime_incarnation"] == w.restore.created[1] != failed
     assert len(extract.calls) == 2
+    # The new Pod's restore starts from the failed Pod's suspension; the chain
+    # of restores leads back to the released Pod, so the release's checksum
+    # is still checked.
+    assert extract.calls[1]["expected_checksum_sha256"] == w.snapshots.checksums[0]
+
+
+@pytest.mark.asyncio
+async def test_the_tick_continues_a_restore_nobody_asks_for_in_the_background(
+    db, monkeypatch
+):
+    from orchestrator.services.lifecycle import (
+        InstanceLifecycleReconciler,
+        WorkspaceInstanceManager,
+    )
+
+    w = await released_job(db, monkeypatch)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", True)
+    await step_past_the_restore_backoff(db, w)
+
+    # Nobody asks for the job. The tick lists its Pod, healthy, with the
+    # marker, and asks the real wake once, in the background.
+    w.provisioner._core_api.list_namespaced_pod.side_effect = lambda **_: (
+        SimpleNamespace(items=[w.cluster.resources["pod"]])
+    )
+    manager = WorkspaceInstanceManager(
+        container_provisioner=w.provisioner,
+        suspension_service=service,
+        snapshot_service=w.snapshots,
+        db=db,
+        wake_dependencies=WakeDependencies(store=db, workspace_suspension=service),
+    )
+    manager.reap_orphans = AsyncMock(return_value=0)
+    report = await InstanceLifecycleReconciler([manager]).tick()
+
+    assert report["workspace"]["restores_continued"] == 1
+    task = wake_module._restore_tasks[str(w.job_id)]
+    assert await task is True
+    assert str(w.job_id) not in wake_module._restore_tasks
+    context = await context_of(db, w)
+    assert_restored(context, w)
+    assert len(extract.calls) == 2
+    assert extract.calls[1]["expected_checksum_sha256"] == w.snapshots.checksums[0]
+    assert len(await restore_reservations(db, w)) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_background_restore_cut_off_by_its_bound_is_counted_and_holds(
+    db, monkeypatch
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+    w = await released_job(db, monkeypatch)
+    entered = asyncio.Event()
+
+    class UnendingExtract(FakeExtract):
+        async def __call__(self, job_id, ssh_host, **kwargs):
+            await super().__call__(job_id, ssh_host, **kwargs)
+            entered.set()
+            await asyncio.Event().wait()
+
+    extract = UnendingExtract(db)
+    service = suspension_for(db, w, extract)
+    dependencies = WakeDependencies(
+        store=db, workspace_suspension=service, preflight_timeout_seconds=3
+    )
+
+    assert await wake_job_workspace(
+        str(w.job_id), dependencies=dependencies
+    ) == WakeResult(WakeState.WAKING)
+    task = wake_module._restore_tasks[str(w.job_id)]
+    assert await asyncio.wait_for(task, 30) is False
+
+    assert entered.is_set()
+    assert str(w.job_id) not in wake_module._restore_tasks
+    context = await context_of(db, w)
+    restore = context["workspace_restore"]
+    assert (restore["attempts"], restore["held"]) == (1, True)
+    assert restore["last_error"] == "restore timed out"
+    # The cancelled restore let go of its work before it was counted.
+    [reservation] = await restore_reservations(db, w)
+    assert reservation["restore_work_claimed_by"] is None
+    assert reservation["restore_work_completed_at"] is None
+    assert context["workspace_container"][MARKER] is True
+
+    # At the limit the next wake answers HELD with that reason and starts
+    # nothing.
+    assert await wake_job_workspace(
+        str(w.job_id), dependencies=dependencies
+    ) == WakeResult(WakeState.HELD, "restore timed out")
+    assert str(w.job_id) not in wake_module._restore_tasks
+    assert len(extract.calls) == 1
 
 
 @pytest.mark.asyncio

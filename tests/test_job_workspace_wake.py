@@ -102,12 +102,14 @@ def writes(monkeypatch):
         age=AsyncMock(return_value=10 * QUIESCE_WINDOW_SECONDS),
         read_record=AsyncMock(return_value=None),
         reset=AsyncMock(return_value=True),
+        attempt=AsyncMock(return_value={}),
     )
     monkeypatch.setattr(wake_module, "finish_idle_release", calls.finish)
     monkeypatch.setattr(wake_module, "abandon_idle_release", calls.abandon)
     monkeypatch.setattr(wake_module, "idle_release_age_seconds", calls.age)
     monkeypatch.setattr(wake_module, "read_restore_record", calls.read_record)
     monkeypatch.setattr(wake_module, "reset_restore_hold", calls.reset)
+    monkeypatch.setattr(wake_module, "record_restore_attempt", calls.attempt)
     return calls
 
 
@@ -842,20 +844,29 @@ async def test_an_inline_and_a_background_wake_share_one_restore(writes, first):
     assert restorer.restore.await_count == 1
 
 
-@pytest.mark.asyncio
-async def test_a_background_restore_is_bounded(writes, caplog):
-    caplog.set_level(logging.WARNING, logger=wake_module.__name__)
-    store = FakeStore(job(ws=workspace("ready", marker=True)))
-    cancelled = []
+def unending_restore(events):
+    """A restore that never ends by itself; cancelled, it lets go of its
+    restore work (``"released"``) before it ends."""
 
-    async def never_ends(owner):
+    async def restore(owner):
         try:
             await asyncio.Event().wait()
-        except asyncio.CancelledError:
-            cancelled.append(owner)
-            raise
+        finally:
+            events.append(("released", owner))
 
-    restorer = suspension(AsyncMock(side_effect=never_ends))
+    return restore
+
+
+@pytest.mark.asyncio
+async def test_a_background_restore_is_bounded(writes, caplog, monkeypatch):
+    caplog.set_level(logging.WARNING, logger=wake_module.__name__)
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "4")
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+    events = []
+    writes.attempt.side_effect = lambda *args, **kwargs: events.append(
+        ("counted", args, kwargs)
+    )
+    restorer = suspension(AsyncMock(side_effect=unending_restore(events)))
     deps = WakeDependencies(
         store=store, workspace_suspension=restorer, preflight_timeout_seconds=0.05
     )
@@ -867,11 +878,21 @@ async def test_a_background_restore_is_bounded(writes, caplog):
     assert await asyncio.wait_for(task, 5) is False
     await asyncio.sleep(0)
 
-    assert cancelled == [WorkspaceOwner.job(JOB_ID)]
+    # Counted once, as a failed attempt, after the restore let go of its work.
+    assert events == [
+        ("released", WorkspaceOwner.job(JOB_ID)),
+        (
+            "counted",
+            (store,),
+            {"job_id": JOB_ID, "error": "restore timed out", "max_attempts": 4},
+        ),
+    ]
+    assert wake_module.RESTORE_TIMED_OUT == "restore timed out"
     assert wake_module._restore_tasks == {}
     [warning] = [r for r in caplog.records if r.name == wake_module.__name__]
     assert warning.levelno == logging.WARNING
     assert "did not end within" in warning.getMessage()
+    assert "counted one attempt" in warning.getMessage()
     # A later wake starts a new restore.
     assert await wake_job_workspace(JOB_ID, dependencies=deps) == WakeResult(
         WakeState.WAKING
@@ -880,6 +901,57 @@ async def test_a_background_restore_is_bounded(writes, caplog):
     assert again is not task
     assert await asyncio.wait_for(again, 5) is False
     assert restorer.restore.await_count == 2
+    assert writes.attempt.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_restore_whose_count_fails_is_logged_only(writes, caplog):
+    caplog.set_level(logging.WARNING, logger=wake_module.__name__)
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+    writes.attempt.side_effect = RuntimeError("response lost")
+    restorer = suspension(AsyncMock(side_effect=unending_restore([])))
+    deps = WakeDependencies(
+        store=store, workspace_suspension=restorer, preflight_timeout_seconds=0.05
+    )
+
+    assert await wake_job_workspace(JOB_ID, dependencies=deps) == WakeResult(
+        WakeState.WAKING
+    )
+    [task] = wake_module._restore_tasks.values()
+    assert await asyncio.wait_for(task, 5) is False
+    await asyncio.sleep(0)
+
+    writes.attempt.assert_awaited_once()
+    assert wake_module._restore_tasks == {}
+    [_warning, error] = [r for r in caplog.records if r.name == wake_module.__name__]
+    assert error.levelno == logging.ERROR
+    assert "was not counted" in error.getMessage()
+    writes.reset.assert_not_awaited()
+    writes.finish.assert_not_awaited()
+    writes.abandon.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_restore_cancelled_at_shutdown_counts_nothing(writes):
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+    events = []
+    restorer = suspension(AsyncMock(side_effect=unending_restore(events)))
+    deps = WakeDependencies(
+        store=store, workspace_suspension=restorer, preflight_timeout_seconds=30
+    )
+
+    assert await wake_job_workspace(JOB_ID, dependencies=deps) == WakeResult(
+        WakeState.WAKING
+    )
+    [task] = wake_module._restore_tasks.values()
+    await asyncio.sleep(0)
+    async with asyncio.timeout(2):
+        await wake_module.cancel_background_restores()
+
+    assert task.cancelled()
+    assert events == [("released", WorkspaceOwner.job(JOB_ID))]
+    writes.attempt.assert_not_awaited()
+    assert wake_module._restore_tasks == {}
 
 
 @pytest.mark.asyncio
@@ -1023,6 +1095,9 @@ async def test_cancel_background_restores_ends_them(writes, monkeypatch, caplog)
     assert other_id in warning.getMessage()
     stubborn_release.set()
     assert await asyncio.wait_for(tasks[other_id], 5) is False
+
+    # A restore cancelled at shutdown counts no attempt.
+    writes.attempt.assert_not_awaited()
 
     # Nothing left: a second call returns at once.
     async with asyncio.timeout(1):

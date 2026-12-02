@@ -886,10 +886,13 @@ async def _preflight_job(
     # chooses its VM, sandbox or pre-assigned branch, because an attested
     # ready Pod takes the pre-assigned branch whatever its restore marker says.
     # The job stays queued until the wake answers READY; this also holds a
-    # stateless job back from admission. The wake's restore belongs to this
-    # application's mutation task and drains with it; the generic lifecycle's
-    # historical background path is not used by the dispatcher. A subjob's
-    # overlaid parent workspace is not its own (``job_workspace_needs_wake``).
+    # stateless job back from admission. A restore this pass starts runs
+    # inline in this application's mutation task and drains with it. The
+    # pass can also find a restore the lifecycle tick started in the
+    # background (``continue_restores``): the wake answers WAKING without
+    # starting a second one, and shutdown ends that one through
+    # ``cancel_background_restores``. A subjob's overlaid parent workspace is
+    # not its own (``job_workspace_needs_wake``).
     if job_workspace_needs_wake(job):
         wake = await wake_job_workspace(job_id, dependencies=dependencies, inline=True)
         if wake.state is not WakeState.READY:

@@ -885,3 +885,22 @@ async def test_resume_keeps_a_workspace_whose_release_is_settling(
     assert queued["assigned_agent_id"] is None
     assert queued["context"]["workspace_container"] == workspace
     assert "last_workspace_container" not in queued["context"]
+
+
+@pytest.mark.asyncio
+async def test_the_database_refuses_to_shed_a_workspace_whose_release_is_settling(db):
+    # Callers must ask job_workspace_needs_wake first and keep the record.
+    settling, owner, _runtime = await settling_suspension(db)
+
+    with pytest.raises(asyncpg.exceptions.CheckViolationError) as refused:
+        await db.shed_workspace_context(owner.id, "workspace_container")
+
+    assert refused.value.constraint_name == (
+        "managed_repository_workspace_authority_envelope_immutable"
+    )
+    kept = await current_job(db, settling["id"])
+    assert (
+        kept["context"]["workspace_container"]
+        == settling["context"]["workspace_container"]
+    )
+    assert "last_workspace_container" not in kept["context"]

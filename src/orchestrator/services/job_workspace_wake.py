@@ -24,10 +24,12 @@ that is still running makes another wake answer ``WAKING`` without starting a
 second one. Across processes the restore's own creation reservation and
 restore-work lease keep it to one. A restore started in the background
 (``inline=False``) is bounded by the dispatcher's preflight timeout
-(``WakeDependencies.preflight_timeout_seconds``); one cut off there counts no
-attempt, and the next wake starts a new one, which the restore-work lease
-lets in once the old one has let go. :func:`cancel_background_restores` ends
-them at shutdown.
+(``WakeDependencies.preflight_timeout_seconds``). One cut off there is
+counted as one attempt with the error :data:`RESTORE_TIMED_OUT`, written
+after the cancelled restore let go of its work; the next wake starts a new
+one, which the restore-work lease lets in, and at the attempt limit the
+restore is held. :func:`cancel_background_restores` ends them at shutdown;
+a restore cancelled there counts no attempt.
 
 :func:`job_workspace_needs_wake` is the one test every caller uses to decide
 whether to ask the wake at all; :func:`workspace_wake_message` is the answer
@@ -51,9 +53,13 @@ from orchestrator.services.container_idle_release_store import (
     idle_release_from_context,
     idle_release_snapshot,
 )
+from orchestrator.services.container_idle_settings import (
+    container_restore_max_attempts,
+)
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     read_restore_record,
+    record_restore_attempt,
     reset_restore_hold,
 )
 from orchestrator.services.job_workspace_runtime import (
@@ -69,6 +75,9 @@ logger = logging.getLogger(__name__)
 #: Seconds after a release was recorded during which its quiesce may still be
 #: stopping the workspace's processes.
 QUIESCE_WINDOW_SECONDS = 90
+
+#: The error a background restore cut off by its time bound is counted with.
+RESTORE_TIMED_OUT = "restore timed out"
 
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 # Workspace statuses a restore starts from (suspended) or continues into.
@@ -356,7 +365,12 @@ async def _restore(job_id: str, dependencies: Any, *, inline: bool) -> WakeResul
     # timeout cancels the preflight that awaits it).
     bound = None if inline else _background_restore_bound(dependencies)
     task = asyncio.create_task(
-        _run_restore(job_id, dependencies.workspace_suspension, bound_seconds=bound),
+        _run_restore(
+            job_id,
+            dependencies.workspace_suspension,
+            store=dependencies.store,
+            bound_seconds=bound,
+        ),
         name=f"job-workspace-restore:{job_id}",
     )
     _restore_tasks[job_id] = task
@@ -382,8 +396,17 @@ def _background_restore_bound(dependencies: Any) -> float | None:
 
 
 async def _run_restore(
-    job_id: str, suspension: Any, *, bound_seconds: float | None = None
+    job_id: str,
+    suspension: Any,
+    *,
+    store: Any,
+    bound_seconds: float | None = None,
 ) -> bool:
+    """Run one restore; a restore cut off by ``bound_seconds`` is counted.
+
+    A cancellation from outside (shutdown, :func:`cancel_background_restores`)
+    is not a time-out: it propagates and counts nothing.
+    """
     try:
         async with asyncio.timeout(bound_seconds) as due:
             return bool(await suspension.restore(WorkspaceOwner.job(job_id)))
@@ -391,15 +414,27 @@ async def _run_restore(
         if not due.expired():
             logger.exception("Restore of the workspace of job %s failed", job_id)
             return False
-        # Cancelled, not failed: no attempt is counted. The restore work's
-        # lease fences what the cancelled restore left; the next wake
-        # starts a new one.
+        # The cancelled restore has unwound: its restore work is released,
+        # and the lease fences anything it left. Counted like a failed
+        # attempt, so restores that never end stop at the attempt limit.
         logger.warning(
             "Restore of the workspace of job %s did not end within %g s; "
-            "cancelled it; the next wake starts a new one",
+            "cancelled it and counted one attempt; the next wake starts a new one",
             job_id,
             bound_seconds,
         )
+        try:
+            await record_restore_attempt(
+                store,
+                job_id=job_id,
+                error=RESTORE_TIMED_OUT,
+                max_attempts=container_restore_max_attempts(),
+            )
+        except Exception:
+            logger.exception(
+                "The timed-out restore of the workspace of job %s was not counted",
+                job_id,
+            )
         return False
     except Exception:
         logger.exception("Restore of the workspace of job %s failed", job_id)
@@ -459,6 +494,7 @@ __all__ = [
     "QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON",
     "QUIESCE_WINDOW_SECONDS",
     "RESTORE_KEY",
+    "RESTORE_TIMED_OUT",
     "WORKSPACE_ASLEEP_MESSAGE",
     "WORKSPACE_HELD_MESSAGE",
     "WORKSPACE_RELEASE_KEPT_MESSAGE",

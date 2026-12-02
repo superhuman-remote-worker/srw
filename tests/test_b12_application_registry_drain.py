@@ -31,11 +31,13 @@ from orchestrator.application.resources import ApplicationResources
 from orchestrator.services import (
     application_tasks,
     cloud_task_registry,
+    job_workspace_wake,
     project_provisioning,
     session_attach_recovery,
     stateless_workspace_scheduler,
     thread_resume,
 )
+from orchestrator.services.job_dispatcher import JobDispatchState
 from tests.test_b11_lifespan_characterization import (
     SHUTDOWN_CLOSURE,
     _closure,
@@ -459,6 +461,46 @@ async def test_shutdown_cancels_every_registry_task_before_any_client_closes(
         assert _closure(recorder) == SHUTDOWN_CLOSURE
     finally:
         await placed.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_background_workspace_restores_before_the_stores_close(
+    monkeypatch,
+):
+    """The wake's background restores are cancelled once: after every
+    background task stopped and the dispatch passes (which start such
+    restores) drained, and before any client or the database closes."""
+
+    recorder = _Recorder()
+    events = recorder.events
+
+    async def cancel_background_restores() -> None:
+        events.append("cancel_background_restores")
+
+    monkeypatch.setattr(
+        job_workspace_wake, "cancel_background_restores", cancel_background_restores
+    )
+
+    drain = JobDispatchState.drain
+
+    async def recorded_drain(state) -> None:
+        await drain(state)
+        events.append("job_dispatch_state.drain")
+
+    monkeypatch.setattr(JobDispatchState, "drain", recorded_drain)
+
+    await _run_lifespan(monkeypatch, recorder)
+
+    assert events.count("cancel_background_restores") == 1
+    restores = events.index("cancel_background_restores")
+    stopped = [
+        i for i, event in enumerate(events) if event.startswith(("await:", "cancel:"))
+    ]
+    assert stopped and max(stopped) < restores
+    assert events.index("job_dispatch_state.drain") < restores
+    assert restores < events.index(_FIRST_CLOSE)
+    assert restores < events.index("postgres_db.disconnect")
+    assert _closure(recorder) == SHUTDOWN_CLOSURE
 
 
 @pytest.mark.asyncio

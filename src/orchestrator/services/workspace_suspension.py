@@ -346,9 +346,10 @@ def _released_archive_checksum(
     """The SHA-256 a finished idle release recorded for the archive restored.
 
     Only a whole release record in phase ``released`` whose Pod is
-    ``restored_from``, the runtime the restored suspension retired, names
-    one. A record left over from an earlier suspension, and the restore of
-    any other suspension, have no expected checksum.
+    ``restored_from`` names one: the released Pod the restore's chain leads
+    back to (``WorkspaceSuspensionService._released_restore_source``). A
+    record left over from an earlier suspension, and the restore of any other
+    suspension, have no expected checksum.
     """
     record = idle_release_from_context(context)
     if (
@@ -406,6 +407,38 @@ def _open_restore_runtime(creation: Any) -> str | None:
         or creation.get("settled_at") is not None
         or creation.get("cancel_requested_at") is not None
         or creation.get("runtime_incarnation") is None
+    ):
+        return None
+    try:
+        return str(UUID(str(creation["runtime_incarnation"])))
+    except (TypeError, ValueError):
+        return None
+
+
+#: How many Pods put back to sleep under restore (a restore's new Pod that
+#: failed and whose suspension was settled with the marker) the search for a
+#: job restore's released archive follows before it gives up.
+RESTORE_SOURCE_MAX_STEPS = 4
+
+
+def _unrestored_restore_runtime(creation: Any, *, operation_id: str) -> str | None:
+    """The Pod a restore reservation made for suspension ``operation_id``
+    bound, while that Pod never held a restored home, or None.
+
+    The reservation must be a restore's, claimed for exactly that suspension,
+    with a bound Pod, and its restore work must not have finished ``ready``:
+    a restored Pod was handed out and may have been worked in, so its archive
+    is no longer the released one.
+    """
+    if (
+        not isinstance(creation, dict)
+        or str(creation.get("operation_kind") or "") != "restore"
+        or _restore_operation_id(creation) != operation_id
+        or creation.get("runtime_incarnation") is None
+    ):
+        return None
+    if creation.get("restore_work_completed_at") is not None and (
+        str(creation.get("restore_work_result_kind") or "") != "failed"
     ):
         return None
     try:
@@ -1286,34 +1319,89 @@ class WorkspaceSuspensionService:
     # Restore: create pod → extract snapshot
     # =========================================================================
 
-    async def _continued_restore_source(
+    async def _released_restore_source(
         self,
         owner: WorkspaceOwner,
-        creation: Any,
         context: Any,
+        *,
+        retired_runtime: str | None,
+        creation: Any,
     ) -> str | None:
-        """The runtime a continued job restore's suspension retired.
+        """The released Pod a job restore's archive comes from, or None.
 
-        A continued restore starts from B and no longer sees A. The job's
-        released record names A; it is this restore's when A's settled
-        suspension is the one the restore reservation was made for. None
-        otherwise.
+        The job's ``released`` record names Pod A and the checksum of A's
+        archive. A restore starts from a settled suspension that retired
+        ``retired_runtime`` (a first attempt), or continues the restore
+        reservation ``creation`` into its new Pod (the projection shows that
+        Pod, no longer the suspension). Its archive is A's when the chain of
+        restores from A leads to it: A's settled suspension, the restore
+        reservation made for it and the Pod it bound, that Pod's settled
+        suspension (a restore's Pod that failed and was put back to sleep
+        with the marker), and so on, through Pods that never held a restored
+        home.
+
+        The chain is read from A forward with the existing reads (a settled
+        suspension by the Pod it retired; a restore reservation by the
+        suspension it was made for), at most
+        :data:`RESTORE_SOURCE_MAX_STEPS` Pods put back to sleep. A link that
+        cannot be read, a reservation that is not this suspension's restore
+        or whose restore finished ``ready``, a suspension that is not
+        settled, a Pod
+        seen twice, or a longer chain gives None: the restore then has no
+        expected checksum. A is returned only when the chain reaches the
+        restore's own suspension or reservation.
         """
         record = idle_release_from_context(context)
-        operation_id = _restore_operation_id(creation)
-        if record is None or record.phase != "released" or operation_id is None:
-            return None
-        suspension = await self._container_provisioner.get_settled_workspace_suspension(
-            owner,
-            expected_runtime_incarnation=record.runtime_incarnation,
-        )
-        if not isinstance(suspension, dict):
+        if record is None or record.phase != "released":
             return None
         try:
-            suspension_id = str(UUID(str(suspension["id"])))
-        except (KeyError, TypeError, ValueError):
+            source = str(UUID(str(record.runtime_incarnation)))
+        except (TypeError, ValueError):
             return None
-        return record.runtime_incarnation if suspension_id == operation_id else None
+        target_operation = (
+            None if retired_runtime is not None else _restore_operation_id(creation)
+        )
+        if retired_runtime is None and target_operation is None:
+            return None
+        runtime = source
+        seen: set[str] = set()
+        for step in range(RESTORE_SOURCE_MAX_STEPS + 1):
+            if retired_runtime is not None and runtime == retired_runtime:
+                return source
+            if runtime in seen:
+                return None
+            seen.add(runtime)
+            suspension = (
+                await self._container_provisioner.get_settled_workspace_suspension(
+                    owner, expected_runtime_incarnation=runtime
+                )
+            )
+            if not isinstance(suspension, dict):
+                return None
+            try:
+                suspension_id = str(UUID(str(suspension["id"])))
+            except (KeyError, TypeError, ValueError):
+                return None
+            if target_operation is not None and suspension_id == target_operation:
+                return source
+            if step == RESTORE_SOURCE_MAX_STEPS:
+                break
+            restore = await self._container_provisioner.get_workspace_creation_result(
+                owner, operation_kind="restore", operation_id=suspension_id
+            )
+            next_runtime = _unrestored_restore_runtime(
+                restore, operation_id=suspension_id
+            )
+            if next_runtime is None:
+                return None
+            runtime = next_runtime
+        logger.warning(
+            "The restore of job %s is more than %d Pods away from its released "
+            "archive; it is restored without the release's checksum",
+            owner.id,
+            RESTORE_SOURCE_MAX_STEPS,
+        )
+        return None
 
     async def restore_workspace(self, job_id: str) -> bool:
         """Provision a fresh workspace and extract the S3 snapshot into it.
@@ -1595,13 +1683,16 @@ class WorkspaceSuspensionService:
                     return False
                 ssh_host = ws_ctx.get("pod_ip")
                 # The archive a release verified, when the job's released
-                # record is this restore's own suspension (first read).
+                # record leads to this restore (first read): its own
+                # suspension, or one of a restore's Pod that was put back to
+                # sleep before it held a restored home.
                 expected_checksum = _released_archive_checksum(
                     ctx,
-                    restored_from=(
-                        retired_runtime
-                        if retired_runtime is not None
-                        else await self._continued_restore_source(owner, creation, ctx)
+                    restored_from=await self._released_restore_source(
+                        owner,
+                        ctx,
+                        retired_runtime=retired_runtime,
+                        creation=creation,
                     ),
                 )
 
