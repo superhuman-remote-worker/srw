@@ -273,6 +273,51 @@ def test_job_projection_preserves_shape_extensions_and_input(as_text):
     }
 
 
+@pytest.mark.parametrize("as_text", [False, True])
+def test_release_records_are_not_public(as_text):
+    pod_uid = "3f0c9a52-7d4e-4b1a-9c55-0a6f2e8d1b77"
+    fingerprint = "SHA256:release-record-host-key"
+    record = {
+        "release_id": "0d7c1f3e-2b9a-4f6e-8a41-5c3d2e1f0a9b",
+        "phase": "released",
+        "wait_status": "pending_review",
+        "episode_id": "6a2b4c8d-1e3f-4a5b-9c7d-8e0f1a2b3c4d",
+        "episode_revision": 3,
+        "runtime_incarnation": pod_uid,
+        "workspace_generation": "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+        "ssh_host_key_fingerprint": fingerprint,
+        "recorded_at": "2026-12-02T01:00:00+00:00",
+        "snapshot": {"checksum_sha256": "a" * 64},
+    }
+    context = {
+        "idle_release": record,
+        "last_idle_release": {
+            **record,
+            "outcome": "released",
+            "reason": "ok",
+            "finished_at": "2026-12-02T01:02:00+00:00",
+            "durations_ms": {"capture": 1000},
+        },
+        "workspace_container": {"status": "suspended", "_runtime_incarnation": pod_uid},
+        "ordinary": "kept",
+    }
+    source = {
+        "id": "job",
+        "status": "pending_review",
+        "context": json.dumps(context) if as_text else context,
+    }
+
+    result = redact(source)
+
+    public = json.loads(result["context"]) if as_text else result["context"]
+    assert "idle_release" not in public
+    assert "last_idle_release" not in public
+    assert public["ordinary"] == "kept"
+    text = json.dumps(result, default=str)
+    assert pod_uid not in text
+    assert fingerprint not in text
+
+
 @pytest.mark.parametrize("existing", [None, "opaque", {}, {"extension": "old"}])
 def test_missing_workspace_state_is_projected_before_private_context_is_removed(
     monkeypatch, existing

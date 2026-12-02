@@ -14,6 +14,10 @@ from typing import Any, Callable, Mapping, Protocol
 from uuid import UUID
 
 from orchestrator.services.cloud.handles import SessionFolderHandle
+from orchestrator.services.container_idle_release_store import (
+    IDLE_RELEASE_KEY,
+    LAST_IDLE_RELEASE_KEY,
+)
 from orchestrator.services.vm_creation_progress import vm_creation_projection
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
@@ -239,7 +243,8 @@ def redact_job_config_override(
         # The coordinate-free workspace_contract projection above is the
         # public contract. Provisioner branches contain SSH hosts, pod/service
         # coordinates and generation authority needed only by server and
-        # worker paths; never return them from the user-facing job API.
+        # worker paths; never return them from the user-facing job API. The
+        # idle release records carry the Pod UID and its host key.
         public_context = dict(context)
         for key in (
             "vm",
@@ -251,6 +256,8 @@ def redact_job_config_override(
             WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
             WORKSPACE_RUNTIME_CONTEXT_KEY,
             "workspace_backend",
+            IDLE_RELEASE_KEY,
+            LAST_IDLE_RELEASE_KEY,
         ):
             public_context.pop(key, None)
         job["context"] = (
