@@ -567,6 +567,9 @@ DEFAULT_CREATION = [
     ("llm_usage_poll_loop", False, None),
     ("usage_rollup_loop", True, None),
     ("lifecycle_reconciler_loop", True, None),
+    # The idle release worker the lifecycle tick queues to; started whatever
+    # the switch says (it reads the switch per release).
+    ("ContainerIdleReleaseService.run", True, None),
     ("run_listen_loop", False, None),
 ]
 
@@ -615,6 +618,7 @@ DEFAULT_SHUTDOWN = [
     "ro_reader_reconciler_loop",
     "folder_grant_sweep_loop",
     "lifecycle_reconciler_loop",
+    "ContainerIdleReleaseService.run",
     "run_listen_loop",
     "cron_dispatcher_loop",
     "project_loop_sweeper_loop",
@@ -1098,6 +1102,61 @@ async def test_moved_loops_receive_the_application_collaborators(monkeypatch):
     pricing = _keywords(created["llm_pricing_sync_loop"])
     assert pricing["app_pool"] is world.store.pool
     assert pricing["usage_rates"] is resources.usage_ledger.rates
+
+
+@pytest.mark.asyncio
+async def test_the_worker_is_started_with_the_lifecycle_loop(monkeypatch):
+    """One idle release service: the workspace manager's tick queues to it,
+    and its worker runs leader-gated like the lifecycle loop, switch on or off."""
+    from orchestrator.services.container_idle_release import (
+        ContainerIdleReleaseService,
+    )
+    from orchestrator.services.lifecycle import WorkspaceInstanceManager
+
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+    recorder = _Recorder()
+    names = (
+        "container_provisioner",
+        "snapshot_service",
+        "workspace_suspension_service",
+    )
+    during: dict[str, Any] = {}
+
+    async def _snapshot(world):
+        during.update({name: getattr(_owner(name), name) for name in names})
+
+    world = await _run_lifespan(monkeypatch, recorder, inside=_snapshot)
+    created = {entry["label"]: entry for entry in recorder.created}
+
+    worker = created["ContainerIdleReleaseService.run"]
+    assert worker["leader"] is True
+    service = worker["arguments"]["self"]
+    assert isinstance(service, ContainerIdleReleaseService)
+    assert worker["target"] == service.run
+
+    loop = created["lifecycle_reconciler_loop"]
+    assert loop["leader"] is True
+    managers = [
+        manager
+        for manager in loop["arguments"]["reconciler"].managers
+        if isinstance(manager, WorkspaceInstanceManager)
+    ]
+    assert len(managers) == 1
+    assert managers[0]._idle_release is service
+
+    assert service._db is world.store
+    assert service._provisioner is during["container_provisioner"]
+    assert service._snapshot_service is during["snapshot_service"]
+    assert service._suspension is during["workspace_suspension_service"]
+    assert managers[0]._provisioner is service._provisioner
+    assert managers[0]._snapshot is service._snapshot_service
+    assert managers[0]._suspension is service._suspension
+    assert managers[0]._db is service._db
+
+    order = recorder.awaited
+    assert order.index("lifecycle_reconciler_loop") < order.index(
+        "ContainerIdleReleaseService.run"
+    )
 
 
 @pytest.mark.asyncio

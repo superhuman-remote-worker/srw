@@ -131,6 +131,7 @@ class InstanceLifecycleReconciler:
                 "idle_entered": 0,
                 "idle_rebound": 0,
                 "idle_exited": 0,
+                "idle_release_queued": 0,
             }
             try:
                 expected = await manager.expected_versions()
@@ -248,6 +249,16 @@ class InstanceLifecycleReconciler:
                         await self._reap(manager, inst, stats)
                     except Exception:
                         logger.exception("Reap failed for kind=%s id=%s", kind, inst.id)
+
+            # Idle release: the manager only queues the waiting workspaces
+            # whose wait has passed; its own worker runs the releases, so the
+            # tick never waits for one. Optional, like the idle-wait hook.
+            queue_releases = getattr(manager, "queue_idle_releases", None)
+            if queue_releases is not None:
+                try:
+                    stats["idle_release_queued"] = await queue_releases(instances)
+                except Exception:
+                    logger.exception("Idle release queueing failed for kind=%s", kind)
 
             # Once-per-tick orphan sweep — optional manager capability for
             # detached resources that never surface as a live Instance (e.g. a

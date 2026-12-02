@@ -23,13 +23,18 @@ import socket
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator
 from uuid import UUID
 
 import asyncpg
 
+from orchestrator.services.container_idle_release_store import (
+    due_idle_release_job_ids,
+)
 from orchestrator.services.container_idle_settings import (
     container_idle_release_enabled,
+    container_idle_release_max_per_tick,
+    container_idle_wait_seconds,
 )
 from orchestrator.services.container_idle_source_events import (
     reconcile_container_job_wait_on_conn,
@@ -49,6 +54,11 @@ from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
     WorkspaceOwner,
 )
+
+if TYPE_CHECKING:
+    from orchestrator.services.container_idle_release import (
+        ContainerIdleReleaseService,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +133,12 @@ def _creation_owns_runtime(inst: Instance) -> bool:
 # Job statuses whose workspace Pod may be released while its PVC keeps the
 # work. 'reviewing' stays out: its critic rides the parent's Pod (see above).
 _IDLE_POD_RELEASE_JOB_STATUSES = frozenset(
+    {"paused", "pending_review", "waiting_for_reply"}
+)
+# Job statuses the tick offers to the container idle release (a workspace
+# without a volume): a job waiting for a review, a reply or a public Pause.
+# 'reviewing' stays out here too: its critic rides the parent's Pod.
+_IDLE_RELEASE_JOB_STATUSES = frozenset(
     {"paused", "pending_review", "waiting_for_reply"}
 )
 # IDE projections with no live IDE. Any other value (active, ready, restoring,
@@ -345,6 +361,7 @@ class WorkspaceInstanceManager:
         *,
         completion_commands_enabled: bool = False,
         completion_router: Any | None = None,
+        idle_release: ContainerIdleReleaseService | None = None,
     ):
         # Loose typing matches the agent manager — production passes the
         # singleton modules; tests pass mocks. Only the methods used here
@@ -354,6 +371,10 @@ class WorkspaceInstanceManager:
         self._snapshot = snapshot_service
         self._db = db
         self._label_selector = label_selector
+        # The release of waiting job workspaces without a volume. Without it,
+        # or with CONTAINER_IDLE_RELEASE_ENABLED off, the tick queues nothing
+        # and the reap predicates answer as they always did.
+        self._idle_release = idle_release
         # Constructor-gated so flag-off callers preserve the exact legacy path,
         # including zero reads of Gate-3 relations and zero reserved metadata.
         self._completion_commands_enabled = completion_commands_enabled
@@ -442,6 +463,97 @@ class WorkspaceInstanceManager:
             if outcome in counts:
                 counts[outcome] += 1
         return counts
+
+    def _idle_release_owns(self, inst: Instance) -> bool:
+        """Whether the container idle release, not the reaper, decides this Pod.
+
+        True with the switch on and a release service given, for a bound job
+        workspace (not a Session's) without a volume whose job has not ended
+        and whose row still exists. False before anything is read when the
+        switch is off or no service was given. A release record left on an
+        ended job makes no instance owned.
+        """
+        if self._idle_release is None or not container_idle_release_enabled():
+            return False
+        labels = inst.metadata.get("labels")
+        return bool(
+            isinstance(labels, dict)
+            and labels.get("srw/job-id")
+            and "srw/thread-id" not in labels
+            and inst.metadata.get("thread_status") is None
+            and not _is_stateless_thread_instance(inst)
+            and inst.bound_to
+            and inst.metadata.get("volume_ephemeral", True)
+            and inst.metadata.get("job_status") not in _TERMINAL_JOB_STATUSES
+            and not inst.metadata.get("bound_row_missing")
+        )
+
+    async def queue_idle_releases(self, instances: list[Instance]) -> int:
+        """Hand the waiting jobs whose wait has passed to the idle release.
+
+        Called once per tick after the per-instance loop. The candidates are
+        the owned instances of jobs in ``pending_review``,
+        ``waiting_for_reply`` or ``paused`` with a Pod address, no live
+        shared child and no deferred completion command. One read-only query
+        (:func:`due_idle_release_job_ids`) says which of them get a turn and
+        in which order; their ids are submitted in that order until
+        ``container_idle_release_max_per_tick()`` were accepted. A refused
+        submission (already queued, queue full) does not count.
+
+        Returns how many were queued. With the switch off or no service it
+        returns 0 before it reads anything; without a candidate there is no
+        query. A failing query or a raising submission is logged once and
+        ends the turn for this tick; nothing raises into the tick. Only the
+        queue is touched here: the worker runs the releases.
+        """
+        if (
+            self._idle_release is None
+            or self._db is None
+            or not container_idle_release_enabled()
+        ):
+            return 0
+        candidates: dict[str, None] = {}
+        for inst in instances:
+            if not self._idle_release_owns(inst):
+                continue
+            if (
+                inst.metadata.get("job_status") not in _IDLE_RELEASE_JOB_STATUSES
+                or not inst.metadata.get("pod_ip")
+                or inst.metadata.get("has_live_shared_child")
+                or inst.metadata.get("completion_lifecycle_deferred")
+            ):
+                continue
+            candidates.setdefault(str(inst.bound_to), None)
+        if not candidates:
+            return 0
+        try:
+            due = await due_idle_release_job_ids(
+                self._db,
+                job_ids=list(candidates),
+                wait_seconds=container_idle_wait_seconds(),
+            )
+        except Exception:
+            logger.exception(
+                "Idle release: could not read which waiting jobs are due; "
+                "nothing queued this tick"
+            )
+            return 0
+        limit = container_idle_release_max_per_tick()
+        queued = 0
+        for job_id in due:
+            if queued >= limit:
+                break
+            try:
+                accepted = self._idle_release.submit(job_id)
+            except Exception:
+                logger.exception(
+                    "Idle release: job %s could not be queued; no more this tick",
+                    job_id,
+                )
+                break
+            if accepted:
+                queued += 1
+        return queued
 
     async def list_instances(self) -> list[Instance]:
         if not self._provisioner_ready():
@@ -644,8 +756,13 @@ class WorkspaceInstanceManager:
         parent's pod) is never reapable, regardless of the parent's own status —
         reaping would strand the child. See ``_live_shared_child_exists`` and
         knowledge-base/knowledge/issues/reviewing_parent_pod_reaped_under_critic.md.
+
+        A workspace the container idle release owns (``_idle_release_owns``)
+        is never reapable: the release saves it and lets its Pod go.
         """
         if _is_stateless_thread_instance(inst):
+            return False
+        if self._idle_release_owns(inst):
             return False
         if inst.metadata.get("completion_lifecycle_deferred"):
             return False

@@ -631,12 +631,12 @@ orchestrator:
   # raise the limit where workspaces are large.
   snapshotTmp:
     sizeLimit: 32Gi
-  # -- Idle release for container workspaces without a volume. A job or Session
-  # that has waited for a person longer than waitMinutes has its home folder
-  # saved to the snapshot store, checked and its Pod released; Resume, a reply,
-  # a message, the IDE or SSH bring it back. Off: nothing new is released;
-  # workspaces already released still come back. In this version the switch
-  # only starts the idle clock; nothing is released yet.
+  # -- Idle release for container workspaces. When a job has waited for a
+  # person (a review, a reply or a Pause) longer than waitMinutes, its home
+  # folder is saved to the snapshot store and checked, and its Pod is released;
+  # the workspace is restored when the job continues. A workspace with a volume
+  # is never released this way. Off: nothing new is released; workspaces
+  # already released still come back.
   containerIdleRelease:
     enabled: false
     # -- Minutes a workspace stays warm after the wait starts, or after the

@@ -329,6 +329,37 @@ class TestSuspendWorkspace:
         svc._db.merge_vm_context.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_k8s_job_suspend_still_refuses_with_the_switch_on(self, monkeypatch):
+        """The container idle release is a path of its own; this one stays shut."""
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        svc = make_service()
+        job = make_job(status="pending_review")
+        svc._db.get_job.return_value = job
+        pull = AsyncMock(
+            side_effect=AssertionError("foreign successor must not be read")
+        )
+        profile = AsyncMock(
+            side_effect=AssertionError("foreign successor must not be archived")
+        )
+
+        with (
+            patch("orchestrator.services.ide_settings.pull_ide_config", pull),
+            patch("orchestrator.services.ide_settings.capture_ide_profile", profile),
+        ):
+            result = await svc.suspend_workspace(job["id"])
+
+        assert result is False
+        pull.assert_not_awaited()
+        profile.assert_not_awaited()
+        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
+        svc._container_provisioner.capture_workspace_teardown_identity.assert_not_awaited()
+        svc._container_provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+        svc._container_provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+        svc._db.merge_workspace_container_context.assert_not_awaited()
+        svc._db.merge_workspace_container_context_if_runtime.assert_not_awaited()
+        svc._db.merge_vm_context.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_suspend_capture_fails_reverts(self):
         """If snapshot capture fails, status reverts to ready and pod stays."""
         svc = make_service()
@@ -1968,6 +1999,25 @@ class TestThreadTierIsExplicit:
         vm_prov.delete_thread_vm.assert_not_awaited()
         svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
         svc._container_provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_k8s_thread_suspend_still_refuses_with_the_switch_on(
+        self, monkeypatch
+    ):
+        """The container idle release does not open the Session suspend path."""
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        svc, vm_prov = make_vm_service()
+        svc._db.get_thread = AsyncMock(return_value=make_container_thread())
+
+        ok = await svc.suspend_thread_workspace("tid-pod")
+
+        assert ok is False
+        vm_prov.delete_thread_vm.assert_not_awaited()
+        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
+        svc._container_provisioner.capture_workspace_teardown_identity.assert_not_awaited()
+        svc._container_provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+        svc._container_provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+        svc._db.merge_thread_workspace_context_if_runtime.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_idle_sweep_actually_suspends_a_vm_thread(self):
