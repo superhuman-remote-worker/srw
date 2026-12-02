@@ -26,6 +26,7 @@ from orchestrator.security.access import vm_workspaces_on_pod_network
 from orchestrator.services import (
     job_dispatcher,
     job_workspace_authority,
+    job_workspace_runtime,
     workspace_lifecycle,
 )
 from orchestrator.services.job_workspace_wake import WakeResult, WakeState
@@ -1347,6 +1348,28 @@ class TestHarnessImagePairing:
 # =============================================================================
 
 POD_UID = "0b5a4c1e-4f7e-4e0e-9a51-2c1a3d4e5f60"
+#: The row a failed or cut-off restore leaves: the new Pod as its creation
+#: published it, attested and addressable, with the marker still set.
+NOT_RESTORED = {
+    "status": "ready",
+    "pod_ip": "10.42.0.100",
+    "_snapshot_restore_required": True,
+}
+
+
+def _production_job_needs_sandbox():
+    """``job_workspace_runtime.job_needs_sandbox`` as the application binds it."""
+    return functools.partial(
+        job_workspace_runtime.job_needs_sandbox,
+        dependencies=job_workspace_runtime.JobWorkspaceRuntimeDependencies(
+            store=None,
+            vm_mode=lambda: "external",
+            workspace_provisioner=SimpleNamespace(is_available=True, in_cluster=True),
+            vm_workspaces_on_pod_network=lambda: False,
+            stateless_worker_enabled=lambda: True,
+            backend_from_override=lambda _override: None,
+        ),
+    )
 
 
 def _sandbox_job(job_id: str, workspace: dict, **context: Any) -> dict[str, Any]:
@@ -1381,11 +1404,15 @@ def _open_record(phase: str) -> dict[str, Any]:
 
 class TestWorkspaceWake:
     """The step asks ``wake_job_workspace`` for every workspace that may not
-    be whole, before ``ensure_workspace`` is asked about it."""
+    be whole, before it chooses its VM, sandbox or pre-assigned branch. Every
+    test runs with the production ``job_needs_sandbox``."""
 
     @staticmethod
-    def _wired(monkeypatch, store: FakeStore, answer: WakeResult):
-        deps = dataclasses.replace(_deps(store), job_needs_sandbox=lambda job: True)
+    def _wired(monkeypatch, store: FakeStore, answer: WakeResult, **deps_kwargs):
+        deps = dataclasses.replace(
+            _deps(store, **deps_kwargs),
+            job_needs_sandbox=_production_job_needs_sandbox(),
+        )
         lanes: list[bool] = []
 
         async def wake(job_id, *, dependencies, retry_held=False, inline=False):
@@ -1434,14 +1461,7 @@ class TestWorkspaceWake:
     ):
         # A restore that failed or was cut off: the new Pod is published
         # ready, and its marker says it is not restored.
-        job = _sandbox_job(
-            "j1",
-            {
-                "status": "ready",
-                "pod_ip": "10.42.0.100",
-                "_snapshot_restore_required": True,
-            },
-        )
+        job = _sandbox_job("j1", NOT_RESTORED)
         store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
         deps, wake, ensure, lanes = self._wired(
             monkeypatch, store, WakeResult(WakeState.WAKING)
@@ -1521,9 +1541,9 @@ class TestWorkspaceWake:
         await dispatch_pending_jobs(dependencies=deps)
 
         wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
-        # READY: the step goes on with its normal path.
-        ensure.assert_awaited_once()
-        assert ensure.await_args.kwargs["current_status"] == "ready"
+        # READY: the step goes on with its normal path, which for an attested
+        # ready Pod is the pre-assigned branch.
+        ensure.assert_not_awaited()
         assert store.called("claim_job_for_agent") == [(("j1", "a1"), GUARD_KWARGS)]
 
     @pytest.mark.asyncio
@@ -1577,8 +1597,129 @@ class TestWorkspaceWake:
         await dispatch_pending_jobs(dependencies=deps)
 
         wake.assert_not_awaited()
-        ensure.assert_awaited_once()
         assert store.called("claim_job_for_agent") == [(("j1", "a1"), GUARD_KWARGS)]
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_never_claims_a_ready_pod_whose_marker_is_set(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job("j1", NOT_RESTORED)
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        restore = AsyncMock(return_value=True)
+        # The real wake: it continues the restore inline.
+        deps = dataclasses.replace(
+            _deps(store),
+            job_needs_sandbox=_production_job_needs_sandbox(),
+            workspace_suspension=SimpleNamespace(restore=restore),
+        )
+        ensure = AsyncMock()
+        monkeypatch.setattr(job_dispatcher, "ensure_workspace", ensure)
+        # This shape skips the sandbox branch: production says it needs no
+        # sandbox, because the Pod is attested and ready.
+        assert deps.job_needs_sandbox(job) is False
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        restore.assert_awaited_once_with(workspace_lifecycle.WorkspaceOwner.job("j1"))
+        assert store.called("claim_job_for_agent") == []
+        assert store.called("update_job_status") == []
+        ensure.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_asks_the_wake_before_the_preassigned_branch_for_an_open_record(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job(
+            "j1",
+            {"status": "ready", "pod_ip": "10.42.0.100"},
+            idle_release=_open_record("captured"),
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        # The store refused the drop (the record moved on meanwhile).
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch, store, WakeResult(WakeState.RELEASING)
+        )
+        assert deps.job_needs_sandbox(job) is False
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    async def test_a_marker_pod_goes_to_the_mutation_lane(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job("j1", NOT_RESTORED)
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, lanes = self._wired(
+            monkeypatch, store, WakeResult(WakeState.WAKING)
+        )
+
+        assert job_dispatcher._needs_mutation(job, deps) is True
+        await dispatch_pending_jobs(dependencies=deps)
+
+        assert lanes == [True]
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    async def test_stateless_admission_waits_for_the_wake(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job("s1", NOT_RESTORED)
+        job["execution_lane"] = "stateless"
+        store = FakeStore(stateless=[job])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch,
+            store,
+            WakeResult(WakeState.WAKING),
+            auto_assign_enabled=False,
+            stateless_worker_enabled=True,
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("s1", dependencies=deps, inline=True)
+        assert store.called("admit_stateless_worker_job") == []
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("workspace", "warned"),
+        [
+            ({"status": "failed", "_snapshot_restore_required": True}, True),
+            ({"status": "deleted", "_snapshot_restore_required": True}, True),
+            ({"status": "suspended"}, False),
+        ],
+        ids=["failed-marker", "deleted-marker", "suspended-no-marker"],
+    )
+    async def test_dispatcher_warns_when_a_marked_workspace_cannot_be_woken(
+        self, monkeypatch, no_dispatcher_error, workspace, warned
+    ):
+        job = _sandbox_job("j1", workspace)
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch,
+            store,
+            WakeResult(WakeState.UNAVAILABLE, workspace["status"]),
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        warnings = [
+            r.getMessage()
+            for r in no_dispatcher_error.records
+            if r.name == LOGGER_NAME
+            and r.levelno == logging.WARNING
+            and "cannot be woken" in r.getMessage()
+        ]
+        if warned:
+            [message] = warnings
+            assert "j1" in message and repr(workspace["status"]) in message
+        else:
+            assert warnings == []
+        self._kept_queued(store, ensure)
 
 
 # =============================================================================

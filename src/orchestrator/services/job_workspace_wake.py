@@ -23,6 +23,9 @@ A process runs at most one restore per job through the wake: a restore task
 that is still running makes another wake answer ``WAKING`` without starting a
 second one. Across processes the restore's own creation reservation and
 restore-work lease keep it to one.
+
+:func:`job_workspace_needs_wake` is the one test every caller uses to decide
+whether to ask the wake at all.
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ import json
 import logging
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Mapping
 
 from orchestrator.services.container_idle_release_store import (
     abandon_idle_release,
@@ -46,6 +49,9 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     read_restore_record,
     reset_restore_hold,
+)
+from orchestrator.services.job_workspace_runtime import (
+    stateless_worker_workspace_owner,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from orchestrator.services.workspace_suspension import (
@@ -61,7 +67,11 @@ QUIESCE_WINDOW_SECONDS = 90
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 # Workspace statuses a restore starts from (suspended) or continues into.
 _RESTORABLE_STATUSES = frozenset({"suspended", "ready", "restoring"})
+# A Pod being created: a first creation finishes itself; with the marker it is
+# a restore's new Pod that is not Ready yet, or whose creation was cut off.
 _CREATING_STATUSES = frozenset({"created", "creating", "pending"})
+# Statuses that send a job to the wake whatever else its row says.
+_WAKE_STATUSES = frozenset({"suspended", "restoring", "retiring_process_zero"})
 
 #: The running restore of each job this process wakes, held until it ends.
 _restore_tasks: dict[str, asyncio.Task[bool]] = {}
@@ -87,6 +97,34 @@ class WakeDependencies:
 
     store: Any
     workspace_suspension: Any
+
+
+def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
+    """Whether the job's own workspace must go through the wake before use.
+
+    True when the job's own Kubernetes ``workspace_container`` has status
+    ``suspended``, ``restoring`` or ``retiring_process_zero``, or its restore
+    marker is ``True`` whatever the status; or ``context.workspace_restore``
+    is held; or ``context.idle_release`` holds an open record (phase not
+    ``released``). A subjob that rides its parent's workspace owns none: a
+    workspace a caller overlaid onto its context is the parent's, and so are
+    its records, so the answer is False (``stateless_worker_workspace_owner``
+    names the owner).
+    """
+    if stateless_worker_workspace_owner(dict(job)).id != str(job.get("id")):
+        return False
+    context = _context(job)
+    workspace = context.get("workspace_container")
+    if isinstance(workspace, dict) and workspace.get("provisioner") == "k8s":
+        if workspace.get("status") in _WAKE_STATUSES:
+            return True
+        if workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True:
+            return True
+    restore_record = context.get(RESTORE_KEY)
+    if isinstance(restore_record, dict) and restore_record.get("held") is True:
+        return True
+    record = idle_release_from_context(context)
+    return record is not None and record.phase != "released"
 
 
 async def wake_job_workspace(
@@ -133,10 +171,13 @@ async def wake_job_workspace(
         return WakeResult(WakeState.READY)
     if status == "retiring_process_zero":
         return WakeResult(WakeState.RELEASING)
-    if restore_required and status in _RESTORABLE_STATUSES:
-        # The snapshot record's status is not consulted: a stopped capture can
-        # leave it at `capturing` or `capture_failed` while the released
-        # archive is whole.
+    if restore_required and (
+        status in _RESTORABLE_STATUSES or status in _CREATING_STATUSES
+    ):
+        # Start or continue the restore; a restore's new Pod that is not Ready
+        # yet is continued the same way. The snapshot record's status is not
+        # consulted: a stopped capture can leave it at `capturing` or
+        # `capture_failed` while the released archive is whole.
         return await _restore(job_id, dependencies, inline=inline)
     if status in _CREATING_STATUSES:
         return WakeResult(WakeState.WAKING)
@@ -263,7 +304,7 @@ def _forget_restore(job_id: str, task: asyncio.Task[bool]) -> None:
         del _restore_tasks[job_id]
 
 
-def _context(job: dict) -> dict:
+def _context(job: Mapping[str, Any]) -> dict:
     context = job.get("context") or {}
     if isinstance(context, str):
         try:
@@ -279,5 +320,6 @@ __all__ = [
     "WakeDependencies",
     "WakeResult",
     "WakeState",
+    "job_workspace_needs_wake",
     "wake_job_workspace",
 ]

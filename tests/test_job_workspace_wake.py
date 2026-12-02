@@ -23,6 +23,7 @@ from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
     WakeResult,
     WakeState,
+    job_workspace_needs_wake,
     wake_job_workspace,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
@@ -225,7 +226,8 @@ def test_the_restore_key_is_the_record_modules():
             True,
             id="6-restoring",
         ),
-        # 7. The Pod is being created.
+        # 7. The Pod is being created: a first creation finishes itself; the
+        # new Pod of a restore (the marker) is continued as in rule 6.
         pytest.param(
             job(ws=workspace("created")),
             WakeResult(WakeState.WAKING),
@@ -233,7 +235,7 @@ def test_the_restore_key_is_the_record_modules():
             id="7-created",
         ),
         pytest.param(
-            job(ws=workspace("creating", marker=True)),
+            job(ws=workspace("creating", marker=False)),
             WakeResult(WakeState.WAKING),
             False,
             id="7-creating",
@@ -243,6 +245,24 @@ def test_the_restore_key_is_the_record_modules():
             WakeResult(WakeState.WAKING),
             False,
             id="7-pending",
+        ),
+        pytest.param(
+            job(ws=workspace("created", marker=True)),
+            WakeResult(WakeState.WAKING),
+            True,
+            id="7-created-restore",
+        ),
+        pytest.param(
+            job(ws=workspace("creating", marker=True)),
+            WakeResult(WakeState.WAKING),
+            True,
+            id="7-creating-restore",
+        ),
+        pytest.param(
+            job(ws=workspace("pending", marker=True)),
+            WakeResult(WakeState.WAKING),
+            True,
+            id="7-pending-restore",
         ),
         # 8. Anything else.
         pytest.param(
@@ -563,6 +583,111 @@ async def test_two_concurrent_wakes_extract_once(writes, inline):
     store.row["context"]["workspace_container"] = workspace("ready", marker=False)
     assert await wake(store, restorer) == WakeResult(WakeState.READY)
     assert restorer.restore.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inline", [False, True], ids=["background", "inline"])
+async def test_a_slow_new_pod_is_continued(writes, inline):
+    # A restore whose new Pod was not Ready within the creation's wait: the
+    # creation left it `creating` with the marker, its reservation settled.
+    store = FakeStore(job(ws=workspace("creating", marker=True)))
+    restorer = suspension()
+
+    assert await wake(store, restorer, inline=inline) == WakeResult(WakeState.WAKING)
+
+    restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
+
+
+@pytest.mark.parametrize(
+    ("row", "needs"),
+    [
+        pytest.param(job(ws=workspace("suspended", marker=True)), True, id="suspended"),
+        pytest.param(job(ws=workspace("suspended")), True, id="suspended-no-marker"),
+        pytest.param(job(ws=workspace("restoring")), True, id="restoring"),
+        pytest.param(job(ws=workspace("retiring_process_zero")), True, id="retiring"),
+        pytest.param(job(ws=workspace("ready", marker=True)), True, id="ready-marker"),
+        pytest.param(
+            job(ws=workspace("creating", marker=True)), True, id="creating-marker"
+        ),
+        pytest.param(
+            job(ws=workspace("failed", marker=True)), True, id="failed-marker"
+        ),
+        pytest.param(
+            job(ws=workspace("ready"), **{RESTORE_KEY: {"held": True}}),
+            True,
+            id="held",
+        ),
+        pytest.param(
+            job(ws=workspace("ready"), idle_release=release_record("recorded")),
+            True,
+            id="open-record",
+        ),
+        pytest.param(
+            job(
+                ws=workspace("ready"),
+                idle_release=release_record("settling", pod=OTHER_POD),
+            ),
+            True,
+            id="open-record-of-another-pod",
+        ),
+        pytest.param(job(ws=workspace("ready")), False, id="ready"),
+        pytest.param(
+            job(ws=workspace("ready", marker=False)), False, id="ready-restored"
+        ),
+        pytest.param(job(ws=workspace("creating")), False, id="first-creation"),
+        pytest.param(job(ws=workspace("failed")), False, id="failed"),
+        pytest.param(job(), False, id="no-workspace"),
+        pytest.param(
+            job(ws=workspace("ready"), idle_release=release_record("released")),
+            False,
+            id="released-record",
+        ),
+        pytest.param(
+            job(ws=workspace("ready"), **{RESTORE_KEY: {"attempts": 2, "held": False}}),
+            False,
+            id="counted-not-held",
+        ),
+        pytest.param(
+            job(ws=workspace("suspended", marker=True, provisioner="docker")),
+            False,
+            id="docker",
+        ),
+        pytest.param(
+            {
+                "id": JOB_ID,
+                "status": "created",
+                "context": '{"workspace_container": {"status": "suspended", '
+                '"provisioner": "k8s", "_snapshot_restore_required": true}}',
+            },
+            True,
+            id="context-as-text",
+        ),
+        pytest.param(
+            {"id": JOB_ID, "status": "created", "context": None},
+            False,
+            id="null-context",
+        ),
+    ],
+)
+def test_job_workspace_needs_wake(row, needs):
+    assert job_workspace_needs_wake(row) is needs
+
+
+def test_a_workspace_inherited_from_a_parent_is_not_the_jobs_own():
+    # The step overlays the parent's workspace onto a subjob's context in
+    # memory; that workspace is the parent's to wake, never the subjob's.
+    subjob = job(
+        ws=workspace("ready", marker=True),
+        inherits_parent_workspace=True,
+        idle_release=release_record("recorded"),
+        **{RESTORE_KEY: {"held": True}},
+    )
+    subjob["parent_job_id"] = "8e7d6c5b-4a39-4281-9f0e-1d2c3b4a5f6e"
+
+    assert job_workspace_needs_wake(subjob) is False
+    # Without a parent the flag names no other owner: the workspace is its own.
+    del subjob["parent_job_id"]
+    assert job_workspace_needs_wake(subjob) is True
 
 
 @pytest.mark.asyncio

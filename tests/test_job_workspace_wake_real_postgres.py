@@ -17,6 +17,8 @@ extensions, network tier), the metering hooks, and
 from __future__ import annotations
 
 import asyncio
+import dataclasses
+import functools
 import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -29,7 +31,9 @@ from kubernetes.client.exceptions import ApiException
 
 from orchestrator.services import container_idle_release as release_module
 from orchestrator.services import container_provisioner as provisioner_module
+from orchestrator.services import job_workspace_runtime
 from orchestrator.services.container_idle_release import ReleaseOutcome
+from orchestrator.services.job_workspace_authority import prepare_job_workspace_runtime
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
     WakeResult,
@@ -49,11 +53,14 @@ from tests.test_container_idle_release_real_postgres import (
     switch_on,  # noqa: F401
     waiting_pod_job,
 )
-from tests.test_container_idle_wait_real_postgres import job_row
+from tests import test_b11_job_dispatcher as dispatch_tests
+from tests.test_container_idle_wait_real_postgres import job_row, set_status
+from tests.test_dispatcher_workspace_isolation_real_postgres import DispatchStore
 from tests.test_container_provisioner import _pod_from_manifest
 from tests.test_sandbox_workspace_provisioner import stub_plan_inputs
 
 db = _db_fixture
+no_dispatcher_error = dispatch_tests.no_dispatcher_error
 
 MARKER = "_snapshot_restore_required"
 EXTRACT_FAILED = "snapshot extraction failed on restore"
@@ -412,3 +419,85 @@ async def test_release_then_wake_restores_once_across_two_services(db, monkeypat
     context = await context_of(db, w)
     assert_restored(context, w)
     assert context["workspace_restore"]["notice_pending"] is True
+
+
+class QueuedJobStore(DispatchStore):
+    """Discovery offers this case's queued jobs; everything else is real."""
+
+    async def get_dispatchable_jobs(self, **_):
+        rows = [await self.database.get_job(job) for job in self.jobs]
+        return [row for row in rows if row["status"] in {"created", "paused"}]
+
+
+@pytest.mark.asyncio
+async def test_a_dispatcher_pass_after_a_failed_extract_claims_nothing_and_counts(
+    db, monkeypatch, no_dispatcher_error
+):
+    for variable in ("AGENT_IMAGE", "PERSISTENT_AGENT_IMAGE", "VM_MODE"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
+    w = await released_job(db, monkeypatch)
+    # Queued for its next turn, as Resume leaves a job whose workspace is asleep.
+    await set_status(db, w.job_id, "paused")
+    extract = FakeExtract(db, answers=[False] * 5)
+    service = suspension_for(db, w, extract)
+    agent = await db.register_agent(
+        "worker_base", "10.42.1.9", hostname=f"wake-dispatch-{uuid4()}"
+    )
+    assert await db.heartbeat(str(agent["agent_id"]), "ready")
+    store = QueuedJobStore(db, [str(w.job_id)], [str(agent["agent_id"])])
+    delivery = dispatch_tests.FakeDelivery()
+    authority = SimpleNamespace(store=db, workspace_provisioner=w.provisioner)
+    deps = dataclasses.replace(
+        dispatch_tests._deps(store, delivery=delivery),
+        completion_control_boundary=SimpleNamespace(dispatch_guard_kwargs=lambda: {}),
+        container_provisioner=w.provisioner,
+        workspace_suspension=service,
+        job_needs_sandbox=functools.partial(
+            job_workspace_runtime.job_needs_sandbox,
+            dependencies=SimpleNamespace(vm_mode=lambda: "external"),
+        ),
+        prepare_job_workspace_runtime=lambda job: prepare_job_workspace_runtime(
+            job, dependencies=authority
+        ),
+    )
+
+    async def assert_queued_and_not_restored():
+        row = await job_row(db, w.job_id)
+        assert row["status"] == "paused"
+        assert row["assigned_agent_id"] is None
+        workspace = row["context"]["workspace_container"]
+        assert workspace[MARKER] is True
+        delivery.dispatch.assert_not_awaited()
+        delivery.resume.assert_not_awaited()
+        return row["context"]["workspace_restore"]
+
+    try:
+        # The first pass restores; the extract fails. Its new Pod is ready
+        # and attested, so the pass re-queues the job at once: the next
+        # preflight goes to the mutation lane and asks the wake again, which
+        # finds the restore work in its 30-second backoff.
+        await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+        restore = await assert_queued_and_not_restored()
+        assert len(extract.calls) == 1
+        assert (restore["attempts"], restore["held"]) == (1, False)
+        assert (await job_row(db, w.job_id))["context"]["workspace_container"][
+            "status"
+        ] == "ready"
+
+        # The next pass continues the restore into the same Pod: it fails
+        # again and reaches the limit.
+        await step_past_the_restore_backoff(db, w)
+        await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+        restore = await assert_queued_and_not_restored()
+        assert len(extract.calls) == 2
+        assert (restore["attempts"], restore["held"]) == (2, True)
+
+        # Held: a further pass restores nothing.
+        await step_past_the_restore_backoff(db, w)
+        await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+        await assert_queued_and_not_restored()
+        assert len(extract.calls) == 2
+        assert len(w.restore.created) == 1
+    finally:
+        await deps.state.drain()

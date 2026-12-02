@@ -30,9 +30,6 @@ from fastapi import HTTPException
 
 from orchestrator.database.dispatch_discovery import JobDiscoveryCursor, discovery_order
 from orchestrator.security.access import vm_workspaces_on_pod_network
-from orchestrator.services.container_idle_release_store import (
-    idle_release_from_context,
-)
 from orchestrator.services.container_provisioner import WorkspaceContainerExitedError
 from orchestrator.services.dispatch_guards import (
     VM_CAPACITY_POLL,
@@ -64,8 +61,8 @@ from orchestrator.services.job_workspace_runtime import (
     scholar_provision_parent_id as _scholar_provision_parent_id,
 )
 from orchestrator.services.job_workspace_wake import (
-    RESTORE_KEY,
     WakeState,
+    job_workspace_needs_wake,
     wake_job_workspace,
 )
 from orchestrator.services.manifest_experts import (
@@ -337,45 +334,16 @@ def _needs_mutation(job: dict[str, Any], dependencies: JobDispatchDependencies) 
         # waits for the parent; it cannot create before Ready is established.
         # A missing live runtime still takes the explicit mutation deferral.
         return False
+    if job_workspace_needs_wake(job):
+        # The wake may restore (create and extract): only the bounded mutation
+        # lane runs it. Asked before ``job_needs_sandbox``, which answers False
+        # for an attested ready Pod whatever its restore marker says.
+        return True
     if _job_needs_vm(job):
         return _get_vm_context(job).get("status") != "ready"
     if dependencies.job_needs_sandbox(job):
-        container = _get_container_context(job)
-        # A ready Pod that is not restored yet needs a restore, which creates
-        # and extracts: only the bounded mutation lane runs it.
-        return (
-            container.get("status") != "ready"
-            or container.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
-        )
+        return _get_container_context(job).get("status") != "ready"
     return False
-
-
-#: Workspace statuses the dispatcher hands to the wake whatever else the row says.
-_WAKE_STATUSES = frozenset({"suspended", "restoring", "retiring_process_zero"})
-
-
-def _workspace_needs_wake(job: dict[str, Any], container: dict[str, Any]) -> bool:
-    """The wake, not ``ensure_workspace``, decides about this job's workspace.
-
-    ``container`` is the projection the step already loaded from ``job``.
-    """
-    if container.get("status") in _WAKE_STATUSES:
-        return True
-    if container.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True:
-        return True
-    context = job.get("context") or {}
-    if isinstance(context, str):
-        try:
-            context = json.loads(context)
-        except (json.JSONDecodeError, TypeError):
-            context = {}
-    if not isinstance(context, dict):
-        return False
-    restore = context.get(RESTORE_KEY)
-    if isinstance(restore, dict) and restore.get("held") is True:
-        return True
-    record = idle_release_from_context(context)
-    return record is not None and record.phase != "released"
 
 
 def _may_schedule(state: JobDispatchState) -> bool:
@@ -913,6 +881,32 @@ async def _preflight_job(
         )
         return None
 
+    # The job's own workspace may be asleep, being put to sleep, not restored,
+    # held, or under an open release record: the wake decides before the step
+    # chooses its VM, sandbox or pre-assigned branch, because an attested
+    # ready Pod takes the pre-assigned branch whatever its restore marker says.
+    # The job stays queued until the wake answers READY; this also holds a
+    # stateless job back from admission. The wake's restore belongs to this
+    # application's mutation task and drains with it; the generic lifecycle's
+    # historical background path is not used by the dispatcher. A subjob's
+    # overlaid parent workspace is not its own (``job_workspace_needs_wake``).
+    if job_workspace_needs_wake(job):
+        wake = await wake_job_workspace(job_id, dependencies=dependencies, inline=True)
+        if wake.state is not WakeState.READY:
+            own_workspace = _get_container_context(job)
+            if (
+                wake.state is WakeState.UNAVAILABLE
+                and own_workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+            ):
+                # No status write and no failed job: the job stays queued.
+                logger.warning(
+                    "Dispatcher: job %s keeps waiting: its workspace (status %r) "
+                    "is not restored and cannot be woken",
+                    job_id,
+                    own_workspace.get("status"),
+                )
+            return None
+
     if job_needs_vm:
         # Admin-gated permission check (kill-switch + per-user grant).
         # Re-verified here in case a grant was revoked or the
@@ -1304,17 +1298,6 @@ async def _preflight_job(
             return None  # Skip — wait for container to become ready
         # K8s create (when status absent) + all lifecycle states route
         # through the shared, owner-agnostic state machine.
-        if _workspace_needs_wake(job, container_ctx):
-            # Asleep, being put to sleep, not restored, held, or under an open
-            # release record: the wake decides, and the job stays queued until
-            # it answers READY. Its restore belongs to this application's
-            # mutation task and drains with it; the generic lifecycle's
-            # historical background path is not used by the dispatcher.
-            wake = await wake_job_workspace(
-                job_id, dependencies=dependencies, inline=True
-            )
-            if wake.state is not WakeState.READY:
-                return None
         res = await ensure_workspace(
             WorkspaceOwner.job(job_id),
             provisioner=dependencies.container_provisioner,
