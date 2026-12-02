@@ -123,6 +123,6 @@ src/orchestrator/services/vm_remote_operation.py  claim_vm_remote_operation  rem
 src/orchestrator/services/workspace_suspension.py  WorkspaceSuspensionService._extract_snapshot  remote-effect  stream_extract_snapshot  9e54b80a0679  #1  pinned-host-key
 src/orchestrator/services/workspace_suspension.py  WorkspaceSuspensionService._finish_container_thread_restore  remote-effect  self._extract_snapshot  effcc22556f5  #1  fresh-k8s-attestation
 src/orchestrator/services/workspace_suspension.py  WorkspaceSuspensionService.restore_thread_workspace  remote-effect  self._extract_snapshot  effcc22556f5  #1  fresh-k8s-attestation
-src/orchestrator/services/workspace_suspension.py  WorkspaceSuspensionService.restore_workspace  remote-effect  self._extract_snapshot  397068bf35ae  #1  fresh-k8s-attestation
+src/orchestrator/services/workspace_suspension.py  WorkspaceSuspensionService.restore_workspace  remote-effect  self._extract_snapshot  3345d3e3419d  #1  fresh-k8s-attestation
 src/orchestrator/services/workspace_suspension.py  WorkspaceSuspensionService.suspend_thread_workspace.capture_snapshot  remote-effect  self._snapshot_service.capture_vm_snapshot  fbaf2fe23d08  #1  vm-authority
 src/orchestrator/services/workspace_suspension.py  WorkspaceSuspensionService.suspend_workspace  remote-effect  self._snapshot_service.capture_vm_snapshot  4ab8c90eeb71  #1  contained-k8s
