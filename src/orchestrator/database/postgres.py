@@ -4522,9 +4522,25 @@ class PostgresDB:
             preflight_creation_progress,
         )
         from orchestrator.services.job_projection import vm_provisioning_message
+        from orchestrator.services.container_lifecycle_view import (
+            container_job_lifecycle_view,
+        )
 
         for row in rows:
             workspace_context = row.pop("_workspace_context", None)
+            workspace_config = row.pop("_workspace_config_override", None)
+            # What the job's container workspace is doing, read from the
+            # row's own context before it is dropped here (no wider query);
+            # the projection keeps it and the router lets a VM state win.
+            row["workspace_lifecycle"] = container_job_lifecycle_view(
+                {
+                    "id": row.get("id"),
+                    "status": row.get("status"),
+                    "parent_job_id": row.get("parent_job_id"),
+                    "config_override": workspace_config,
+                    "context": workspace_context,
+                }
+            )
             if not row.get("_vm_creation"):
                 row["_vm_creation"] = preflight_creation_progress(workspace_context)
             if row.get("status") in {"created", "paused"} and not row.get(
@@ -4535,7 +4551,7 @@ class PostgresDB:
                 )
             row["workspace_contract"] = workspace_contract_projection(
                 {
-                    "config_override": row.pop("_workspace_config_override", None),
+                    "config_override": workspace_config,
                     "context": workspace_context,
                 },
                 vm_mode=vm_mode_from_env(),

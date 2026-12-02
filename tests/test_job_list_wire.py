@@ -7,6 +7,7 @@ Real SQL pagination is exercised in test_job_subjob_roster_real_postgres.py.
 
 import copy
 import json
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -505,3 +506,198 @@ async def test_storage_failure_keeps_existing_string_detail(wire):
     response = await get(wire)
     assert response.status_code == 500
     assert response.json() == {"detail": "synthetic storage failure"}
+
+
+# --- the workspace state of a container job ----------------------------------------
+
+ASLEEP_JOB = "33333333-3333-4333-8333-333333333341"
+HELD_JOB = "33333333-3333-4333-8333-333333333342"
+VM_JOB = "33333333-3333-4333-8333-333333333343"
+RUNNING_JOB = "33333333-3333-4333-8333-333333333344"
+POD_UID = "5c4b3a29-1807-4f6e-9d5c-4b3a29180716"
+HOST_KEY = "SHA256:list-release-record-host-key"
+RELEASE_ID = "0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"
+NOTICE_ID = "7a6b5c4d-3e2f-4108-9a7b-6c5d4e3f2a10"
+SUSPENDED_AT = "2026-09-06T07:30:00.250000+00:00"
+HELD_AT = "2026-09-06T07:45:00+00:00"
+VM_STATE = {"state": "warm", "idle_expires_at": "2026-09-06T08:15:00Z"}
+
+
+def released_context(**extra):
+    """The context of a job whose workspace a release put to sleep."""
+    record = {
+        "release_id": RELEASE_ID,
+        "phase": "released",
+        "wait_status": "pending_review",
+        "episode_id": "1b2a3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d",
+        "episode_revision": 2,
+        "runtime_incarnation": POD_UID,
+        "workspace_generation": "2c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f",
+        "ssh_host_key_fingerprint": HOST_KEY,
+        "recorded_at": "2026-09-06T07:28:00+00:00",
+        "snapshot": {"checksum_sha256": "b" * 64},
+    }
+    return {
+        "workspace_container": {
+            "status": "suspended",
+            "provisioner": "k8s",
+            "_runtime_incarnation": POD_UID,
+            "namespace": "agent-workspaces",
+            "pod_name": None,
+            "pod_ip": None,
+            "host_key_fingerprint": HOST_KEY,
+            "_snapshot_restore_required": True,
+            "suspended_at": SUSPENDED_AT,
+        },
+        "snapshot": {"status": "available", "checksum_sha256": "b" * 64},
+        "idle_release": record,
+        "last_idle_release": {**record, "outcome": "released", "reason": "ok"},
+        **extra,
+    }
+
+
+def sql_row(job_id, *, status, context, config=None):
+    """A row as the list SQL returns it, before ``query_jobs`` projects it:
+    JSONB arrives as text."""
+    selected = row(
+        id=UUID(job_id), status=status, display_root_id=UUID(job_id), subjob_count=0
+    )
+    del selected["workspace_contract"]
+    return {
+        **selected,
+        "_workspace_context": json.dumps(context),
+        "_workspace_config_override": None if config is None else json.dumps(config),
+        "_workspace_recovery": None,
+        "_vm_creation": None,
+    }
+
+
+LIST_SQL_ROWS = [
+    sql_row(ASLEEP_JOB, status="pending_review", context=released_context()),
+    sql_row(
+        HELD_JOB,
+        status="queued",
+        context=released_context(
+            workspace_restore={
+                "attempts": 4,
+                "held": True,
+                "held_at": HELD_AT,
+                "last_error": "snapshot store unavailable",
+                "notice_pending": False,
+                "notice_id": NOTICE_ID,
+                "source": "snapshot",
+            }
+        ),
+    ),
+    sql_row(
+        VM_JOB,
+        status="pending_review",
+        context={
+            "_workspace_contract": {
+                "version": 1,
+                "requested_backend": "vm",
+                "assigned_backend": "vm",
+                "assignment_source": "job_create",
+            },
+            "vm": {"status": "ready"},
+        },
+        config={"workspace": {"backend": "vm"}},
+    ),
+    sql_row(
+        RUNNING_JOB,
+        status="processing",
+        context={
+            "workspace_container": {
+                "status": "ready",
+                "provisioner": "k8s",
+                "_runtime_incarnation": "6d5c4b3a-2918-4706-8e5d-4c3b2a190817",
+            }
+        },
+    ),
+]
+
+
+@pytest.fixture
+def list_store(wire, monkeypatch):
+    """The real ``query_jobs`` over a connection that answers the list SQL
+    with ``LIST_SQL_ROWS``, and a VM reader that knows the VM job."""
+    from orchestrator.database.postgres import PostgresDB
+    from orchestrator.routers import job_reads as job_reads_router_module
+
+    conn = SimpleNamespace(
+        fetch=AsyncMock(return_value=copy.deepcopy(LIST_SQL_ROWS)),
+        fetchval=AsyncMock(return_value=len(LIST_SQL_ROWS)),
+    )
+    store = PostgresDB.__new__(PostgresDB)
+    store._pool = object()
+
+    @asynccontextmanager
+    async def acquire():
+        yield conn
+
+    store.acquire = acquire
+    store.container_workspace_creation_views = AsyncMock(return_value={})
+
+    async def read_vm_idle_states(_store, *, owner_kind, owner_ids):
+        assert owner_kind == "job"
+        return {VM_JOB: dict(VM_STATE)} if VM_JOB in owner_ids else {}
+
+    monkeypatch.setattr(main.app.state.resources, "postgres_db", store)
+    monkeypatch.setattr(
+        job_reads_router_module, "read_vm_idle_states", read_vm_idle_states
+    )
+    return conn
+
+
+@pytest.mark.asyncio
+async def test_the_list_shows_what_a_container_workspace_is_doing(wire, list_store):
+    response = await get(wire)
+
+    assert response.status_code == 200, response.text
+    lifecycle = {
+        job["id"]: job["workspace_lifecycle"] for job in response.json()["jobs"]
+    }
+    assert lifecycle == {
+        ASLEEP_JOB: {
+            "state": "suspended",
+            "since": SUSPENDED_AT,
+            "reason_code": None,
+            "idle_expires_at": None,
+            "next_retry_at": None,
+        },
+        HELD_JOB: {
+            "state": "wake_held",
+            "since": HELD_AT,
+            "reason_code": "snapshot_store_unavailable",
+            "idle_expires_at": None,
+            "next_retry_at": None,
+        },
+        VM_JOB: VM_STATE,
+        RUNNING_JOB: None,
+    }
+    list_store.fetch.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_the_list_leaks_no_record_and_nothing_the_view_read(wire, list_store):
+    response = await get(wire)
+
+    assert response.status_code == 200, response.text
+    text = response.text
+    for private in (
+        POD_UID,
+        HOST_KEY,
+        RELEASE_ID,
+        NOTICE_ID,
+        "snapshot store unavailable",
+        "idle_release",
+        "workspace_restore",
+        "workspace_container",
+        "_runtime_incarnation",
+        "_snapshot_restore_required",
+        "_workspace_context",
+        "_workspace_config_override",
+    ):
+        assert private not in text, private
+    for job in response.json()["jobs"]:
+        assert "context" not in job

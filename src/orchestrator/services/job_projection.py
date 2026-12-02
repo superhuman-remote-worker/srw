@@ -209,8 +209,13 @@ def redact_job_config_override(
     job = dict(job)
     # Read before anything is stripped: the view compares the Pod a release
     # record names with the workspace's, both of which go below. It holds
-    # only its state, a time and a fixed reason code.
-    lifecycle = container_job_lifecycle_view(job)
+    # only its state, a time and a fixed reason code. A list row carries no
+    # context: query_jobs computed its view before it dropped the context.
+    lifecycle = (
+        container_job_lifecycle_view(job)
+        if "context" in job
+        else job.get("workspace_lifecycle")
+    )
     # get_job loads native idle authority for approval's route-load fence; it
     # is not part of the public Job projection.
     job.pop("workspace_idle_episode", None)

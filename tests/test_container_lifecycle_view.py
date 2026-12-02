@@ -1,16 +1,23 @@
 """What a job's container workspace is doing, as the job API shows it.
 
 ``container_job_lifecycle_view`` reads the job's row as the store returns it.
-The rules are tried in order and the first that matches answers; the last
-test checks the view against the wake's own predicate.
+The rules are tried in order and the first that matches answers. The last
+tests hold the view against the wake's predicate and against the wake's own
+answer for a bounded product of row shapes.
 """
 
 from __future__ import annotations
 
+import asyncio
+import copy
+import itertools
 import json
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+import pytest_asyncio
 
 from orchestrator.services.container_idle_release_store import (
     IDLE_RELEASE_STALE_SECONDS,
@@ -18,8 +25,14 @@ from orchestrator.services.container_idle_release_store import (
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
+from orchestrator.services import job_workspace_wake as wake_module
 from orchestrator.services.job_workspace_runtime import job_needs_vm
-from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
+from orchestrator.services.job_workspace_wake import (
+    WakeDependencies,
+    WakeState,
+    job_workspace_needs_wake,
+    wake_job_workspace,
+)
 
 JOB_ID = "6f1f2a51-58d3-4c55-9a3c-1d6a7c2b9e01"
 PARENT_ID = "8e7d6c5b-4a39-4281-9f0e-1d2c3b4a5f6e"
@@ -100,35 +113,7 @@ def ago(seconds):
     return (NOW - timedelta(seconds=seconds)).isoformat()
 
 
-# --- rule 1: no Kubernetes workspace, a finished job, a job in a VM ----------
-
-
-def subjob_on_its_parents_workspace():
-    # The live runtime is never copied into a child's row; only the flag is.
-    row = job(inherits_parent_workspace=True)
-    row["parent_job_id"] = PARENT_ID
-    return row
-
-
-@pytest.mark.parametrize(
-    "row",
-    [
-        pytest.param(job(), id="no-workspace"),
-        pytest.param(
-            job(ws=asleep(provisioner="docker"), workspace_restore=held()),
-            id="docker",
-        ),
-        pytest.param(job(ws="suspended"), id="workspace-not-an-object"),
-        pytest.param(job(workspace_restore=held()), id="held-without-a-workspace"),
-        pytest.param(
-            job(idle_release=release_record("settling")),
-            id="open-record-without-a-workspace",
-        ),
-        pytest.param(subjob_on_its_parents_workspace(), id="subjob-on-its-parent"),
-    ],
-)
-def test_a_job_without_a_kubernetes_workspace_has_no_view(row):
-    assert view(row) is None
+# --- rule 1: a finished job, a job in a VM -----------------------------------
 
 
 @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
@@ -137,12 +122,11 @@ def test_a_job_without_a_kubernetes_workspace_has_no_view(row):
     [
         pytest.param({"ws": asleep()}, id="asleep"),
         pytest.param({"ws": asleep(), "workspace_restore": held()}, id="held"),
+        pytest.param({"workspace_restore": held()}, id="held-without-a-workspace"),
         pytest.param({"ws": workspace("ready", marker=True)}, id="restoring"),
+        pytest.param({"ws": workspace("retiring_process_zero")}, id="retiring"),
         pytest.param(
-            {
-                "ws": workspace("retiring_process_zero"),
-                "idle_release": release_record("settling"),
-            },
+            {"ws": workspace("ready"), "idle_release": release_record("settling")},
             id="releasing",
         ),
     ],
@@ -160,28 +144,32 @@ VM_UPGRADE_CONTRACT = {
 }
 
 
-@pytest.mark.parametrize(
-    "leftover",
-    [
-        pytest.param({"ws": asleep()}, id="asleep"),
-        pytest.param({"ws": workspace("ready", marker=True)}, id="not-restored"),
-        pytest.param({"ws": asleep(), "workspace_restore": held()}, id="held"),
-        pytest.param(
-            {
-                "ws": workspace("retiring_process_zero"),
-                "idle_release": release_record("settling"),
-            },
-            id="releasing",
-        ),
-    ],
-)
-def test_a_job_in_a_vm_has_no_view_of_the_container_it_left(leftover):
+def upgraded_job(**leftover):
+    """A job after its VM upgrade, with the container it ran in before."""
     row = job(
         _workspace_contract=VM_UPGRADE_CONTRACT,
         vm={"requested": True, "upgrade_from": "container"},
         **leftover,
     )
     row["config_override"] = {"workspace": {"backend": "vm"}}
+    return row
+
+
+@pytest.mark.parametrize(
+    "leftover",
+    [
+        pytest.param({"ws": asleep()}, id="asleep"),
+        pytest.param({"ws": workspace("ready", marker=True)}, id="not-restored"),
+        pytest.param({"ws": asleep(), "workspace_restore": held()}, id="held"),
+        pytest.param({"ws": workspace("retiring_process_zero")}, id="retiring"),
+        pytest.param(
+            {"ws": workspace("ready"), "idle_release": release_record("captured")},
+            id="releasing",
+        ),
+    ],
+)
+def test_a_job_in_a_vm_has_no_view_of_the_container_it_left(leftover):
+    row = upgraded_job(**leftover)
     assert job_needs_vm(row) is True
 
     assert view(row) is None
@@ -209,9 +197,14 @@ def test_a_job_in_a_vm_has_no_view_of_the_container_it_left(leftover):
         pytest.param(asleep(), id="asleep"),
         pytest.param(workspace("ready", marker=True), id="new-pod"),
         pytest.param(workspace("creating", marker=True), id="creating"),
+        pytest.param(workspace("retiring_process_zero"), id="retiring"),
+        pytest.param(None, id="no-workspace"),
+        pytest.param(asleep(provisioner="docker"), id="docker"),
     ],
 )
 def test_a_held_restore_says_why_from_its_last_error(ws, last_error, reason_code):
+    # Also without a Kubernetes workspace: the predicate holds such a job
+    # until a person retries.
     row = job(ws=ws, workspace_restore=held(last_error))
 
     assert view(row) == shown("wake_held", since=HELD_AT, reason_code=reason_code)
@@ -223,7 +216,68 @@ def test_a_restore_that_is_counted_but_not_held_is_not_held():
     assert view(row) == shown("suspended", since=SUSPENDED_AT)
 
 
-# --- rule 3: asleep -------------------------------------------------------------
+# --- rule 3: no Kubernetes workspace ------------------------------------------
+
+
+def subjob_on_its_parents_workspace():
+    # The live runtime is never copied into a child's row; only the flag is.
+    row = job(inherits_parent_workspace=True)
+    row["parent_job_id"] = PARENT_ID
+    return row
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(job(), id="no-workspace"),
+        pytest.param(job(ws=asleep(provisioner="docker")), id="docker"),
+        pytest.param(job(ws="suspended"), id="workspace-not-an-object"),
+        pytest.param(
+            job(idle_release=release_record("settling")),
+            id="open-record-without-a-workspace",
+        ),
+        pytest.param(subjob_on_its_parents_workspace(), id="subjob-on-its-parent"),
+    ],
+)
+def test_a_job_without_a_kubernetes_workspace_has_no_view(row):
+    assert view(row) is None
+
+
+# --- rule 4: a Pod being retired ----------------------------------------------
+
+
+@pytest.mark.parametrize("marker", [None, True])
+@pytest.mark.parametrize("recorded_at", [RECORDED_AT, ago(10 * 3600)])
+def test_a_pod_retired_under_its_release_is_releasing_since_the_record(
+    recorded_at, marker
+):
+    # The settle was admitted: the release finishes however old its record.
+    row = job(
+        ws=workspace("retiring_process_zero", marker=marker),
+        idle_release=release_record("settling", recorded_at=recorded_at),
+    )
+
+    assert view(row) == shown("releasing", since=recorded_at)
+
+
+@pytest.mark.parametrize("marker", [None, True])
+@pytest.mark.parametrize(
+    "record",
+    [
+        pytest.param(None, id="no-record"),
+        pytest.param(release_record("settling", pod=OTHER_POD), id="another-pods"),
+        pytest.param(release_record("released"), id="released"),
+    ],
+)
+def test_a_pod_retired_without_a_release_of_its_own_is_releasing(record, marker):
+    # The lifecycle's own suspension retires a Pod without a release record.
+    ws = workspace("retiring_process_zero", marker=marker)
+    row = job(ws=ws) if record is None else job(ws=ws, idle_release=record)
+
+    assert view(row) == shown("releasing")
+
+
+# --- rule 5: asleep -------------------------------------------------------------
 
 
 def test_a_released_workspace_is_suspended_since_it_was_put_to_sleep():
@@ -239,11 +293,7 @@ def test_a_workspace_put_to_sleep_without_a_time_has_no_since():
     assert view(job(ws=ws)) == shown("suspended")
 
 
-def test_a_workspace_suspended_without_the_restore_marker_is_not_asleep():
-    assert view(job(ws=workspace("suspended", suspended_at=SUSPENDED_AT))) is None
-
-
-# --- rule 4: being started ------------------------------------------------------
+# --- rule 6: being started ------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -253,7 +303,7 @@ def test_a_workspace_being_restored_is_waking(status):
     assert view(job(ws=workspace(status, marker=True))) == shown("waking")
 
 
-# --- rule 4a: a restore the wake cannot start ----------------------------------
+# --- rule 7: a restore the wake cannot start ----------------------------------
 
 
 @pytest.mark.parametrize(
@@ -274,22 +324,23 @@ def test_a_restore_marker_on_a_workspace_the_wake_cannot_restore_is_held(status)
     assert view(job(ws=ws)) == shown("wake_held", reason_code="restore_failed")
 
 
-# --- rule 5: being put to sleep -------------------------------------------------
+@pytest.mark.parametrize("status", ["suspended", "restoring"])
+@pytest.mark.parametrize("marker", [None, False])
+def test_a_workspace_asleep_without_the_restore_marker_is_held(status, marker):
+    # The wake cannot restore it, and the job stays queued.
+    ws = workspace(status, marker=marker, suspended_at=SUSPENDED_AT)
+
+    assert view(job(ws=ws)) == shown("wake_held", reason_code="restore_failed")
 
 
-@pytest.mark.parametrize("recorded_at", [RECORDED_AT, ago(10 * 3600)])
-def test_a_release_retiring_the_current_pod_is_releasing(recorded_at):
-    # The settle was admitted: the release finishes however old its record.
-    row = job(
-        ws=workspace("retiring_process_zero"),
-        idle_release=release_record("settling", recorded_at=recorded_at),
-    )
-
-    assert view(row) == shown("releasing", since=recorded_at)
+# --- rule 8: being put to sleep -------------------------------------------------
 
 
-@pytest.mark.parametrize("phase", ["quiesced", "captured", "verified", "settling"])
+@pytest.mark.parametrize(
+    "phase", ["recorded", "quiesced", "captured", "verified", "settling"]
+)
 def test_a_release_in_progress_on_a_ready_pod_is_releasing(phase):
+    # From the moment it is recorded: the quiesce may already be running.
     row = job(ws=workspace("ready"), idle_release=release_record(phase))
 
     assert view(row) == shown("releasing", since=RECORDED_AT)
@@ -300,17 +351,10 @@ def test_a_release_in_progress_on_a_ready_pod_is_releasing(phase):
     [
         pytest.param(
             job(
-                ws=workspace("retiring_process_zero"),
-                idle_release=release_record("settling", pod=OTHER_POD),
-            ),
-            id="retiring",
-        ),
-        pytest.param(
-            job(
                 ws=workspace("ready", marker=False),
                 idle_release=release_record("settling", pod=OTHER_POD),
             ),
-            id="ready",
+            id="another-pods",
         ),
         pytest.param(
             job(
@@ -319,29 +363,9 @@ def test_a_release_in_progress_on_a_ready_pod_is_releasing(phase):
             ),
             id="workspace-without-a-pod",
         ),
-    ],
-)
-def test_a_release_record_of_another_pod_shows_nothing(row):
-    assert view(row) is None
-
-
-@pytest.mark.parametrize(
-    "row",
-    [
-        pytest.param(
-            job(ws=workspace("ready"), idle_release=release_record("recorded")),
-            id="recorded",
-        ),
         pytest.param(
             job(ws=workspace("ready"), idle_release=release_record("released")),
             id="released",
-        ),
-        pytest.param(
-            job(
-                ws=workspace("retiring_process_zero"),
-                idle_release=release_record("released"),
-            ),
-            id="retiring-under-a-released-record",
         ),
         pytest.param(
             job(ws=workspace("ready"), idle_release={"phase": "settling"}),
@@ -349,7 +373,7 @@ def test_a_release_record_of_another_pod_shows_nothing(row):
         ),
     ],
 )
-def test_a_release_that_has_not_quiesced_or_has_ended_is_not_releasing(row):
+def test_a_release_record_that_is_not_an_open_one_of_this_pod_shows_nothing(row):
     assert view(row) is None
 
 
@@ -380,7 +404,7 @@ def test_the_age_of_a_release_is_measured_against_the_current_time():
     assert container_job_lifecycle_view(recorded(current - timedelta(hours=2))) is None
 
 
-# --- rule 6: otherwise nothing ---------------------------------------------------
+# --- rule 9: otherwise nothing ---------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -405,6 +429,8 @@ def test_the_age_of_a_release_is_measured_against_the_current_time():
             id="restored-notice-pending",
         ),
         pytest.param(job(ws=workspace("creating")), id="first-creation"),
+        pytest.param(job(ws=workspace("failed")), id="failed"),
+        pytest.param(job(ws=workspace("deleted")), id="deleted"),
     ],
 )
 def test_a_ready_workspace_has_no_view(row):
@@ -425,6 +451,11 @@ def test_a_ready_workspace_has_no_view(row):
             job(ws=asleep(), workspace_restore={**held(), "held_at": None}),
             id="held-no-time",
         ),
+        pytest.param(
+            job(ws=workspace("suspended", suspended_at=SUSPENDED_AT)),
+            id="held-without-the-marker",
+        ),
+        pytest.param(job(ws=workspace("retiring_process_zero")), id="retiring"),
         pytest.param(
             job(ws=workspace("ready"), idle_release=release_record("captured")),
             id="releasing",
@@ -511,146 +542,208 @@ def test_a_malformed_row_does_not_raise(row):
 
 # --- agreement with the wake ---------------------------------------------------------
 
+#: Workspace statuses, and the release records a row can carry: the age is
+#: the record's at ``NOW``; the wake asks the database for the same age.
+STATUSES = [
+    "ready",
+    "suspended",
+    "restoring",
+    "retiring_process_zero",
+    "created",
+    "creating",
+    "pending",
+    "failed",
+    "deleted",
+    None,
+    "being-invented",
+]
+RECORDS = {
+    "no-record": None,
+    "recorded": release_record("recorded", recorded_at=ago(60)),
+    "recorded-past-quiesce": release_record("recorded", recorded_at=ago(200)),
+    "quiesced": release_record("quiesced", recorded_at=ago(60)),
+    "settling": release_record("settling", recorded_at=ago(60)),
+    "settling-stale": release_record(
+        "settling", recorded_at=ago(IDLE_RELEASE_STALE_SECONDS + 60)
+    ),
+    "released": release_record("released", recorded_at=ago(60)),
+    "another-pods": release_record("settling", pod=OTHER_POD, recorded_at=ago(60)),
+}
+#: Records that are open and name the current Pod.
+OWN_OPEN_RECORDS = {
+    "recorded",
+    "recorded-past-quiesce",
+    "quiesced",
+    "settling",
+    "settling-stale",
+}
 
-def disagrees(reason):
-    return pytest.mark.xfail(strict=True, reason=reason)
+#: The two shapes where the predicate holds a job and the view says None, on
+#: purpose (ruling S42).
+STALE_RECORD_OF_ITS_OWN_POD = (
+    "a ready workspace under a stale record of its own Pod: the wake drops the "
+    "record and goes on"
+)
+RECORD_ON_ANOTHER_STATUS = (
+    "an open record of the current Pod on a workspace that is not ready, "
+    "suspended, restoring or retiring and has no marker: a record names a Pod "
+    "that was ready when it was written"
+)
 
 
-#: Row shapes of a job that has not ended and is not in a VM. A row the wake
-#: holds (``job_workspace_needs_wake``) has a view, and a job with a
-#: Kubernetes workspace whose view is None is not held. The marked shapes are
-#: where the brief's rules and the predicate part; the report names them.
-AGREEMENT_ROWS = [
-    pytest.param(job(ws=workspace("ready")), id="ready"),
-    pytest.param(job(ws=workspace("ready", marker=False)), id="restored"),
-    pytest.param(job(ws=workspace("creating")), id="first-creation"),
-    pytest.param(job(ws=workspace("failed")), id="failed"),
-    pytest.param(job(ws=workspace("deleted")), id="deleted"),
-    pytest.param(job(ws=asleep()), id="asleep"),
+def intended_difference(status, marker, held_restore, record):
+    """Which named difference a shape is, or None. Rows with the marker, and
+    suspended or restoring rows without it, are shown by rules 5 to 7."""
+    if held_restore or marker or record not in OWN_OPEN_RECORDS:
+        return None
+    if status == "ready" and record == "settling-stale":
+        return STALE_RECORD_OF_ITS_OWN_POD
+    if status not in {"ready", "suspended", "restoring", "retiring_process_zero"}:
+        return RECORD_ON_ANOTHER_STATUS
+    return None
+
+
+def shape(status, marker, held_restore, record, *, provisioner="k8s"):
+    context = {}
+    if provisioner is not None:
+        ws = workspace(status, marker=marker, provisioner=provisioner)
+        if status is None:
+            del ws["status"]
+        context["workspace_container"] = ws
+    if held_restore:
+        context["workspace_restore"] = held()
+    if RECORDS[record] is not None:
+        context["idle_release"] = RECORDS[record]
+    return job(**context)
+
+
+#: Every combination for a Kubernetes workspace, and the rows without one.
+#: Left out on purpose: ready with the marker under a young ``recorded``
+#: record of its own Pod (the view says waking, the wake RELEASING). It
+#: cannot arise: ``record_idle_release`` refuses a workspace whose marker is
+#: set (``restore_open``), and a restore makes a new Pod the record does not
+#: name.
+SHAPES = [
     pytest.param(
-        job(ws=asleep(), idle_release=release_record("settling")),
-        id="asleep-release-last-write-missing",
-    ),
+        shape(status, marker, held_restore, record),
+        intended_difference(status, marker, held_restore, record),
+        id=f"{status}-{'marker' if marker else 'no-marker'}"
+        f"-{'held' if held_restore else 'not-held'}-{record}",
+    )
+    for status, marker, held_restore, record in itertools.product(
+        STATUSES, [None, True], [False, True], RECORDS
+    )
+    if not (status == "ready" and marker and not held_restore and record == "recorded")
+] + [
     pytest.param(
-        job(ws=asleep(), idle_release=release_record("released")),
-        id="asleep-released",
-    ),
-    *(
-        pytest.param(job(ws=workspace(status, marker=True)), id=f"{status}-marker")
-        for status in ["ready", "restoring", "created", "creating", "pending"]
-    ),
-    *(
-        pytest.param(job(ws=workspace(status, marker=True)), id=f"{status}-marker")
-        for status in ["failed", "deleted", "being-invented"]
-    ),
-    pytest.param(
-        job(ws=workspace("retiring_process_zero", marker=True)),
-        id="retiring-marker",
-    ),
-    pytest.param(job(ws=asleep(), workspace_restore=held()), id="held"),
-    pytest.param(
-        job(ws=workspace("ready", marker=False), workspace_restore=held()),
-        id="held-on-a-restored-pod",
-    ),
-    pytest.param(
-        job(ws=workspace("ready"), workspace_restore={**held(), "held": False}),
-        id="counted-not-held",
-    ),
-    pytest.param(
-        job(
-            ws=workspace("retiring_process_zero"),
-            idle_release=release_record("settling"),
-        ),
-        id="retiring-under-its-release",
-    ),
-    *(
-        pytest.param(
-            job(ws=workspace("ready"), idle_release=release_record(phase)),
-            id=f"ready-{phase}",
-        )
-        for phase in ["quiesced", "captured", "verified", "settling"]
-    ),
-    pytest.param(
-        job(
-            ws=workspace("ready", marker=False),
-            idle_release=release_record("settling", pod=OTHER_POD),
-        ),
-        id="ready-record-of-another-pod",
-    ),
-    pytest.param(
-        job(ws=workspace("ready"), idle_release=release_record("released")),
-        id="ready-released-record",
-    ),
-    pytest.param(
-        job(workspace_restore=held()),
-        id="held-without-a-workspace",
-        marks=disagrees(
-            "rule 1 shows nothing without a Kubernetes workspace; the predicate "
-            "holds a held record (the wake answers UNAVAILABLE)"
-        ),
-    ),
-    pytest.param(
-        job(ws=workspace("retiring_process_zero")),
-        id="retiring-without-a-release",
-        marks=disagrees(
-            "rule 5 needs a release record; a retirement without one (the "
-            "lifecycle's own suspension) is RELEASING to the wake"
-        ),
-    ),
-    pytest.param(
-        job(ws=workspace("suspended", suspended_at=SUSPENDED_AT)),
-        id="suspended-without-the-marker",
-        marks=disagrees("rule 3 needs the marker; the predicate holds the status"),
-    ),
-    pytest.param(
-        job(ws=workspace("restoring")),
-        id="restoring-without-the-marker",
-        marks=disagrees("rule 4 needs the marker; the predicate holds the status"),
-    ),
-    pytest.param(
-        job(ws=workspace("deleted"), idle_release=release_record("settling")),
-        id="open-record-of-a-deleted-pod",
-        marks=disagrees(
-            "rule 5 needs a ready or retiring Pod; the predicate holds any open "
-            "record of the current Pod (the wake answers UNAVAILABLE)"
-        ),
-    ),
-    pytest.param(
-        job(ws=workspace("ready"), idle_release=release_record("recorded")),
-        id="ready-recorded",
-        marks=disagrees(
-            "rule 5 leaves out phase recorded; the wake answers RELEASING for "
-            "its first 90 s and the predicate holds it"
-        ),
-    ),
-    pytest.param(
-        job(
-            ws=workspace("ready"),
-            idle_release=release_record(
-                "settling", recorded_at=ago(IDLE_RELEASE_STALE_SECONDS + 60)
-            ),
-        ),
-        id="ready-stale-settling",
-        marks=disagrees(
-            "a stale record shows nothing; the predicate holds it until the "
-            "wake drops it"
-        ),
-    ),
+        shape("suspended", True, held_restore, record, provisioner=provisioner),
+        None,
+        id=f"{provisioner or 'no'}-workspace-{'held' if held_restore else 'not-held'}"
+        f"-{record}",
+    )
+    for provisioner, held_restore, record in itertools.product(
+        [None, "docker"], [False, True], RECORDS
+    )
 ]
 
 
-@pytest.mark.parametrize("row", AGREEMENT_ROWS)
-def test_the_view_does_not_contradict_the_wake_predicate(row):
-    assert row["status"] not in {"completed", "failed", "cancelled"}
+@pytest.mark.parametrize(("row", "difference"), SHAPES)
+def test_the_view_shows_every_job_the_wake_predicate_holds(row, difference):
     assert job_needs_vm(row) is False
-    needs_wake = job_workspace_needs_wake(row)
+    held_by_the_wake = job_workspace_needs_wake(row)
     result = view(row)
-    has_kubernetes_workspace = (
-        isinstance(row["context"].get("workspace_container"), dict)
-        and row["context"]["workspace_container"].get("provisioner") == "k8s"
-    )
 
-    if needs_wake:
-        assert result is not None
-    if result is None and has_kubernetes_workspace:
-        assert needs_wake is False
+    # Held by the predicate and shown as nothing. For a row with a Kubernetes
+    # workspace this is also the other direction: a view of None means the
+    # predicate does not hold the job.
+    breaks = held_by_the_wake and result is None
+    # These and only these shapes differ.
+    assert breaks is (difference is not None), difference
+
+
+@pytest.fixture
+def wake_writes(monkeypatch):
+    """The wake's record and release writes, replaced by recorders: nothing
+    real is read or written, and no quiesce is involved."""
+    calls = SimpleNamespace(
+        finish=AsyncMock(return_value=None),
+        # Every drop the wake asks for here is of a release on a ready Pod,
+        # whose settle the database has not admitted: the drop succeeds.
+        abandon=AsyncMock(return_value=True),
+        age=AsyncMock(),
+        read_record=AsyncMock(return_value=None),
+        reset=AsyncMock(return_value=True),
+        attempt=AsyncMock(return_value={}),
+    )
+    monkeypatch.setattr(wake_module, "finish_idle_release", calls.finish)
+    monkeypatch.setattr(wake_module, "abandon_idle_release", calls.abandon)
+    monkeypatch.setattr(wake_module, "idle_release_age_seconds", calls.age)
+    monkeypatch.setattr(wake_module, "read_restore_record", calls.read_record)
+    monkeypatch.setattr(wake_module, "reset_restore_hold", calls.reset)
+    monkeypatch.setattr(wake_module, "record_restore_attempt", calls.attempt)
+    return calls
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def no_restore_outlives_its_test():
+    yield
+    left = list(wake_module._restore_tasks.values())
+    for task in left:
+        task.cancel()
+    await asyncio.gather(*left, return_exceptions=True)
+    wake_module._restore_tasks.clear()
+
+
+class OneJobStore:
+    """``get_job`` only, returning a copy of the one row."""
+
+    def __init__(self, row):
+        self.row = row
+
+    async def get_job(self, job_id):
+        return copy.deepcopy(self.row) if job_id == JOB_ID else None
+
+
+#: What the view may say for each answer of the wake.
+VIEW_FOR_WAKE_ANSWER = {
+    WakeState.HELD: {"wake_held"},
+    WakeState.RELEASING: {"releasing"},
+    # The young record the wake drops when asked shows releasing until then.
+    WakeState.READY: {None, "releasing"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("row", "difference"), SHAPES)
+async def test_the_view_does_not_contradict_the_wake(wake_writes, row, difference):
+    record = row["context"].get("idle_release")
+    if record is not None:
+        wake_writes.age.return_value = (
+            NOW - datetime.fromisoformat(record["recorded_at"])
+        ).total_seconds()
+    restorer = SimpleNamespace(restore=AsyncMock(return_value=True))
+
+    answer = await wake_job_workspace(
+        JOB_ID,
+        dependencies=WakeDependencies(
+            store=OneJobStore(row), workspace_suspension=restorer
+        ),
+        inline=True,
+    )
+    result = view(row)
+    state = result["state"] if result is not None else None
+
+    if answer.state is WakeState.WAKING:
+        # From a restore it started: asleep or starting. Without one, a
+        # first creation, which is workspace_creation's to show.
+        allowed = {"waking", "suspended"} if restorer.restore.await_count else {None}
+    elif answer.state is WakeState.UNAVAILABLE:
+        allowed = {"wake_held"} if job_workspace_needs_wake(row) else {None}
+    else:
+        allowed = VIEW_FOR_WAKE_ANSWER[answer.state]
+    # Only the record on another status breaks it: the wake answers
+    # UNAVAILABLE for a failed, deleted or unknown status under it.
+    breaks = state not in allowed
+    assert breaks is (
+        difference == RECORD_ON_ANOTHER_STATUS and answer.state is WakeState.UNAVAILABLE
+    ), (answer, state)

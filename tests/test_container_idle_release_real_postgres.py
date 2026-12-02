@@ -355,6 +355,25 @@ async def test_release_settles_a_waiting_job(db, quiesce):
 
 
 @pytest.mark.asyncio
+async def test_the_job_list_shows_a_released_workspace_asleep(db):
+    w = await waiting_pod_job(db)
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "released", "ok"
+    )
+    workspace = (await job_row(db, w.job_id))["context"]["workspace_container"]
+
+    page = await db.query_jobs(limit=500)
+
+    [listed] = [job for job in page.jobs if str(job["id"]) == str(w.job_id)]
+    lifecycle = listed["workspace_lifecycle"]
+    assert lifecycle["state"] == "suspended"
+    assert datetime.fromisoformat(lifecycle["since"]) == datetime.fromisoformat(
+        workspace["suspended_at"]
+    )
+    assert "_workspace_context" not in listed and "context" not in listed
+
+
+@pytest.mark.asyncio
 async def test_resume_during_capture_deletes_nothing(db):
     w = await waiting_pod_job(db)
 

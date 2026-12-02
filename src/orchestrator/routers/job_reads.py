@@ -144,8 +144,7 @@ async def list_jobs(
         owner_ids=[str(job["id"]) for job in result["jobs"]],
     )
     for job in result["jobs"]:
-        # A VM's state, else the container's from the projection (None for a
-        # list row: the list's rows carry no context).
+        # A VM's state, else the container's (query_jobs computed it).
         job["workspace_lifecycle"] = states.get(str(job["id"])) or job.get(
             "workspace_lifecycle"
         )

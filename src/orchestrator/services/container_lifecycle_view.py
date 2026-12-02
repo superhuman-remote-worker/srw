@@ -3,10 +3,12 @@
 :func:`container_job_lifecycle_view` reads the job's row as the store
 returns it, before the projection strips private state, and says whether
 the job's Kubernetes workspace is asleep, being put to sleep, being started,
-or held. The answer has the shape of the VM tier's ``workspace_lifecycle``
-and holds nothing from the row but the state, a time and a fixed reason
-code. It writes nothing, calls nothing and never raises: it runs on every
-job read.
+or held. It never contradicts the wake
+(:mod:`orchestrator.services.job_workspace_wake`) about the same row. The
+answer has the shape of the VM tier's ``workspace_lifecycle`` and holds
+nothing from the row but the state, a time and a fixed reason code. It
+writes nothing, calls nothing and never raises: it runs on every job read,
+detail and list.
 """
 
 from __future__ import annotations
@@ -34,8 +36,8 @@ _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 # Workspace statuses the wake restores from or continues, besides suspended:
 # with the restore marker set the workspace is being started.
 _WAKING_STATUSES = frozenset({"ready", "restoring", "created", "creating", "pending"})
-# Release phases from the quiesce on: the workspace is being put to sleep.
-_RELEASING_PHASES = frozenset({"quiesced", "captured", "verified", "settling"})
+# Statuses the wake holds a job for without the marker, and cannot restore.
+_STUCK_WITHOUT_MARKER = frozenset({"suspended", "restoring"})
 _START_FAILED_ERRORS = frozenset({RESTORE_POD_NOT_CREATED, RESTORE_POD_FAILED_TO_START})
 
 
@@ -48,38 +50,43 @@ def container_job_lifecycle_view(
     ``since`` is ISO 8601 in UTC or None, and the last two are always None.
     The first rule that matches answers:
 
-    1. No Kubernetes ``workspace_container``, a finished job, or a job whose
-       contract assigns the VM tier (a container it left behind at the
-       upgrade is not its workspace): None.
-    2. A held restore (``workspace_restore.held``): ``wake_held`` since
-       ``held_at``, with the reason its ``last_error`` gives.
-    3. ``suspended`` with the restore marker: ``suspended`` since
+    1. A finished job, or a job whose contract assigns the VM tier (a
+       container it left behind at the upgrade is not its workspace): None.
+    2. A held restore (``workspace_restore.held``), with or without a
+       Kubernetes workspace: ``wake_held`` since ``held_at``, with the reason
+       its ``last_error`` gives.
+    3. No Kubernetes ``workspace_container``: None.
+    4. ``retiring_process_zero``, whatever the marker and with or without a
+       release record: ``releasing``, since the ``recorded_at`` of an open
+       release record of the current Pod
+       (:func:`~orchestrator.services.job_workspace_wake.open_release_of_current_pod`),
+       else None.
+    5. ``suspended`` with the restore marker: ``suspended`` since
        ``suspended_at``.
-    4. The marker with a status the wake restores from: ``waking``.
-    4a. The marker with any other status: ``wake_held``, ``restore_failed``;
-        the wake cannot restore it and the job stays queued.
-    5. An open release record of the current Pod
-       (:func:`~orchestrator.services.job_workspace_wake.open_release_of_current_pod`)
-       on a Pod being retired, or on a ``ready`` Pod from the quiesce on
-       while the record is younger than ``IDLE_RELEASE_STALE_SECONDS`` at
-       ``now`` (default: the current time): ``releasing`` since the record's
-       ``recorded_at``.
-    6. Otherwise None.
+    6. The marker with a status the wake restores from: ``waking``.
+    7. The marker with any other status, or ``suspended`` or ``restoring``
+       without it: ``wake_held``, ``restore_failed``; the wake cannot restore
+       it and the job stays queued.
+    8. ``ready`` under an open release record of the current Pod, in any
+       phase before ``released``, younger than ``IDLE_RELEASE_STALE_SECONDS``
+       at ``now`` (default: the current time): ``releasing`` since the
+       record's ``recorded_at``.
+    9. Otherwise None.
+
+    Where the wake's predicate holds a job and this says None, on purpose: a
+    ``ready`` workspace under a stale record of its own Pod (the wake drops
+    the record and goes on), and an open record of the current Pod on a
+    workspace that is not ``ready``, ``suspended``, ``restoring`` or
+    ``retiring_process_zero`` and has no marker.
 
     A ``context`` stored as JSON text is decoded; anything else that is not
     an object counts as no workspace.
     """
     if not isinstance(job, dict):
         return None
-    context = _context(job.get("context"))
-    workspace = context.get("workspace_container")
-    if (
-        not isinstance(workspace, dict)
-        or workspace.get("provisioner") != "k8s"
-        or _text(job.get("status")) in _TERMINAL_JOB_STATUSES
-        or job_needs_vm(job)
-    ):
+    if _text(job.get("status")) in _TERMINAL_JOB_STATUSES or job_needs_vm(job):
         return None
+    context = _context(job.get("context"))
 
     restore = context.get(RESTORE_KEY)
     if isinstance(restore, dict) and restore.get("held") is True:
@@ -89,22 +96,28 @@ def container_job_lifecycle_view(
             reason_code=_held_reason(restore.get("last_error")),
         )
 
+    workspace = context.get("workspace_container")
+    if not isinstance(workspace, dict) or workspace.get("provisioner") != "k8s":
+        return None
+
     status = _text(workspace.get("status"))
+    release = open_release_of_current_pod(context)
+    if status == "retiring_process_zero":
+        return _view(
+            "releasing", since=release.recorded_at if release is not None else None
+        )
     if workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True:
         if status == "suspended":
             return _view("suspended", since=workspace.get("suspended_at"))
         if status in _WAKING_STATUSES:
             return _view("waking")
         return _view("wake_held", reason_code="restore_failed")
-
-    release = open_release_of_current_pod(context)
-    if release is not None and (
-        status == "retiring_process_zero"
-        or (
-            status == "ready"
-            and release.phase in _RELEASING_PHASES
-            and _younger_than_stale(release.recorded_at, now)
-        )
+    if status in _STUCK_WITHOUT_MARKER:
+        return _view("wake_held", reason_code="restore_failed")
+    if (
+        status == "ready"
+        and release is not None
+        and _younger_than_stale(release.recorded_at, now)
     ):
         return _view("releasing", since=release.recorded_at)
     return None

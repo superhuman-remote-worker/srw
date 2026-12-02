@@ -394,6 +394,24 @@ def test_release_and_restore_records_are_not_public(as_text):
     assert RELEASED_HOST_KEY not in text
 
 
+def test_a_list_row_keeps_the_view_query_jobs_computed():
+    # A list row carries no context: query_jobs read it before dropping it.
+    computed = redact(released_job())["workspace_lifecycle"]
+    list_row = {"id": "listed", "status": "pending_review"}
+
+    assert (
+        redact({**list_row, "workspace_lifecycle": computed})["workspace_lifecycle"]
+        == computed
+    )
+    assert redact(list_row)["workspace_lifecycle"] is None
+    # A row that carries its context is read again, whatever it says.
+    stale = {"state": "waking", "since": None}
+    assert (
+        redact({**released_job(), "workspace_lifecycle": stale})["workspace_lifecycle"]
+        == computed
+    )
+
+
 VM_STATE = {"state": "warm", "idle_expires_at": "2026-12-02T04:15:00+00:00"}
 
 
