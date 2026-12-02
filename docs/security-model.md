@@ -96,9 +96,9 @@ The orchestrator API accepts these credentials:
 - a Keycloak access token sent as `Authorization: Bearer`, under the rule
   below;
 - a personal access token or MCP token, which acts for its user within its
-  scopes. Neither can create, list, rotate or revoke access tokens: only a
-  signed-in user manages them, so a token never outlives the revocation of
-  the token that made it; and
+  scopes. Neither can create, list, rotate or revoke access tokens or SSH
+  keys: only a signed-in user manages them, so no credential outlives the
+  revocation of the token that made it; and
 - SRW's internal workload credential. SRW's own services and agent pods all
   share it, which is one reason the agent harness belongs to the trusted
   computing base. Workspaces don't receive it.

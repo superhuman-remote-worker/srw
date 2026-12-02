@@ -90,13 +90,16 @@ skill, connector or model through its own route (for example
 
 Tokens cannot create or change other tokens, SSH keys or MCP tokens, and they
 cannot open WebSocket connections. The same holds for an MCP token: access
-tokens are created, listed, rotated and revoked only by a signed-in user in
-the Cockpit.
+tokens and SSH keys are created, listed and removed only by a signed-in user
+in the Cockpit. A token can still get the short-lived attach token an SSH
+connection needs (see the SSH access guide).
 
 A scope allows a kind of request; your role in a project still applies. To
-rename, pause, resume, cancel or approve a job in a project, or to reply to
-its agent, you must own the job or be an editor or owner of the project.
-A viewer reads, and gets `403` on these requests.
+rename, pause, resume, cancel or approve a job in a project, reply to its
+agent, open its IDE or copy its deliverables to the cloud again, you must own
+the job or be an editor or owner of the project. A viewer reads, and gets `403`
+on these requests. A viewer can still open a review session of their own on a
+job's delivered work.
 
 ## Jobs
 

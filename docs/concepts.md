@@ -215,8 +215,10 @@ jobs against one goal.
 
 A viewer reads. Everyone in a project sees its jobs, but only a job's owner, a
 project editor or owner, or an administrator can rename, pause, resume, cancel
-or approve a job, reply to its agent, or change its workspace. Creating a job
-in a project needs the same role.
+or approve a job, reply to its agent, open its IDE, copy its deliverables to the
+cloud again, or change its workspace. Creating a job in a project needs the same
+role. A viewer may do what changes nothing shared, such as opening a review
+session of their own on a job's delivered work.
 
 ## Subagents and delegation
 
