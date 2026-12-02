@@ -3533,10 +3533,12 @@ def _release_service(accepted=True) -> MagicMock:
     return service
 
 
-def _manager_with(service, **kwargs):
+def _manager_with(service, *, snapshot_available: bool = True, **kwargs):
     """A manager over ``_make_manager``'s fakes, built with ``idle_release``."""
 
-    _, container, suspension, snapshot, db = _make_manager()
+    _, container, suspension, snapshot, db = _make_manager(
+        snapshot_available=snapshot_available
+    )
     return (
         WorkspaceInstanceManager(
             container_provisioner=container,
@@ -3550,53 +3552,98 @@ def _manager_with(service, **kwargs):
     )
 
 
-def _reap_table() -> list[Instance]:
-    """Waiting, running and finished job workspaces, with and without a volume,
-    dirty and clean, plus a Session's workspace and an orphan."""
+def _reap_table() -> list[tuple[str, Instance, bool]]:
+    """Job workspaces waiting, running and finished, with and without a volume,
+    dirty and clean, plus a Session's workspace and an orphan.
 
-    table = []
-    n = 0
-    for status in (
-        "pending_review",
-        "waiting_for_reply",
-        "paused",
-        "reviewing",
-        "processing",
-        "completed",
-        "cancelled",
-    ):
-        for ephemeral in (True, False):
-            for snapshot_status in (None, "available"):
-                for pod_ip in ("10.0.0.7", None):
-                    n += 1
-                    table.append(
-                        _waiting_job(
-                            _job_id(n),
-                            job_status=status,
-                            volume_ephemeral=ephemeral,
-                            snapshot_status=snapshot_status,
-                            pod_ip=pod_ip,
-                        )
-                    )
-    thread_id = _job_id(n + 1)
-    table.append(
-        Instance(
-            kind="workspace",
-            id=f"workspace-{thread_id[:12]}",
-            bound_to=thread_id,
-            metadata={
-                "labels": {"srw/thread-id": thread_id},
-                "thread_status": "ended",
-                "execution_lane": "pinned",
-                "volume_ephemeral": True,
-                "total_turns": 0,
-            },
+    Each row carries the answer ``is_reapable`` gave before Task 7 (the code at
+    104e01161), with ``WORKSPACE_IDLE_POD_RELEASE_SECONDS=60``, the default
+    paused grace and an orphan grace of 900 s. "Address" is the job row's
+    ``pod_ip``; a job without a volume and with an address is always dirty.
+    """
+
+    rows: list[tuple[str, Instance, bool]] = []
+
+    def job(label: str, expected: bool, **overrides) -> None:
+        rows.append(
+            (label, _waiting_job(_job_id(len(rows) + 1), **overrides), expected)
+        )
+
+    for status in ("pending_review", "waiting_for_reply", "paused"):
+        job(f"{status}, no volume, address (dirty)", False, job_status=status)
+        job(f"{status}, no volume, no address", True, job_status=status, pod_ip=None)
+        job(
+            f"{status}, volume, address (clean: its Pod is released)",
+            True,
+            job_status=status,
+            volume_ephemeral=False,
+        )
+    job(
+        "paused within the grace",
+        False,
+        job_status="paused",
+        pod_ip=None,
+        job_updated_at=datetime.now(timezone.utc),
+    )
+    job("reviewing, no volume, address (dirty)", False, job_status="reviewing")
+    job("reviewing, no volume, no address", True, job_status="reviewing", pod_ip=None)
+    job(
+        "reviewing, volume, address (dirty)",
+        False,
+        job_status="reviewing",
+        volume_ephemeral=False,
+    )
+    job(
+        "processing, no volume, no address", False, job_status="processing", pod_ip=None
+    )
+    job("processing, volume", False, job_status="processing", volume_ephemeral=False)
+    job(
+        "completed, no volume, address, snapshot (clean)",
+        True,
+        job_status="completed",
+        snapshot_status="available",
+    )
+    job("completed, no volume, address (dirty)", False, job_status="completed")
+    job("completed, no volume, no address", True, job_status="completed", pod_ip=None)
+    job(
+        "completed, volume, address (dirty)",
+        False,
+        job_status="completed",
+        volume_ephemeral=False,
+    )
+    job(
+        "cancelled, no volume, address, snapshot (clean)",
+        True,
+        job_status="cancelled",
+        snapshot_status="available",
+    )
+    job(
+        "waiting with a live shared child",
+        False,
+        pod_ip=None,
+        has_live_shared_child=True,
+    )
+    job("aged orphan", True, bound_row_missing=True, pod_age_s=86400.0)
+    thread_id = _job_id(len(rows) + 1)
+    rows.append(
+        (
+            "ended Session",
+            Instance(
+                kind="workspace",
+                id=f"workspace-{thread_id[:12]}",
+                bound_to=thread_id,
+                metadata={
+                    "labels": {"srw/thread-id": thread_id},
+                    "thread_status": "ended",
+                    "execution_lane": "pinned",
+                    "volume_ephemeral": True,
+                    "total_turns": 0,
+                },
+            ),
+            True,
         )
     )
-    table.append(
-        _waiting_job(_job_id(n + 2), bound_row_missing=True, pod_age_s=86400.0)
-    )
-    return table
+    return rows
 
 
 class TestIdleReleaseQueue:
@@ -3738,13 +3785,74 @@ class TestIdleReleaseQueue:
         assert self._submitted(service) == [i.bound_to for i in waiting]
 
     @pytest.mark.asyncio
-    async def test_the_old_reap_leaves_owned_instances_alone(self, monkeypatch):
+    @pytest.mark.parametrize(
+        "phase", ["Failed", "Unknown", "Succeeded", "Pending", None]
+    )
+    async def test_a_pod_that_is_not_running_is_not_a_candidate(self, phase):
+        service = _release_service()
+        mgr, db = _manager_with(service)
+        prefilter = AsyncMock(side_effect=lambda _db, *, job_ids, **_: job_ids)
+        not_running = _waiting_job(_job_id(1), pod_phase=phase)
+        with patch(self._PREFILTER, prefilter):
+            assert await mgr.queue_idle_releases([not_running]) == 0
+            prefilter.assert_not_awaited()
+            db.acquire.assert_not_called()
+            running = _waiting_job(_job_id(2))
+            assert await mgr.queue_idle_releases([not_running, running]) == 1
+        assert prefilter.await_args.kwargs["job_ids"] == [running.bound_to]
+        assert self._submitted(service) == [running.bound_to]
+
+    @pytest.mark.asyncio
+    async def test_no_snapshot_store_queues_nothing(self):
+        service = _release_service()
+        mgr, db = _manager_with(service, snapshot_available=False)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 4)]
+        prefilter = AsyncMock(return_value=[i.bound_to for i in instances])
+        with patch(self._PREFILTER, prefilter):
+            assert await mgr.queue_idle_releases(instances) == 0
+        prefilter.assert_not_awaited()
+        db.acquire.assert_not_called()
+        service.submit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_no_service_queues_nothing_with_the_switch_on(self):
+        mgr, db = _manager_with(None)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 4)]
+        prefilter = AsyncMock(return_value=[i.bound_to for i in instances])
+        with patch(self._PREFILTER, prefilter):
+            assert await mgr.queue_idle_releases(instances) == 0
+        prefilter.assert_not_awaited()
+        db.acquire.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["pending_review", "waiting_for_reply"])
+    async def test_the_old_reap_leaves_owned_instances_alone(self, monkeypatch, status):
+        # Without an address the reaper does not ask whether the workspace is
+        # dirty: before the release it took this one (and then only counted
+        # snapshot attempts, as it cannot save it).
         mgr, _ = _manager_with(_release_service())
-        inst = _waiting_job(_job_id(1))
-        with patch.object(mgr, "is_dirty", AsyncMock(return_value=False)):
-            assert await mgr.is_reapable(inst) is False
-            monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
-            assert await mgr.is_reapable(inst) is True
+        inst = _waiting_job(_job_id(1), job_status=status, pod_ip=None)
+        assert await mgr.is_reapable(inst) is False
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+        assert await mgr.is_reapable(inst) is True
+
+    @pytest.mark.asyncio
+    async def test_an_owned_waiting_job_without_an_address_is_no_longer_reaped(
+        self, monkeypatch
+    ):
+        inst = _waiting_job(
+            _job_id(1),
+            job_status="paused",
+            pod_ip=None,
+            job_updated_at=datetime.now(timezone.utc) - timedelta(hours=2),
+        )
+        with_service, _ = _manager_with(_release_service())
+        without, _ = _manager_with(None)
+        assert await without.is_reapable(inst) is True
+        assert await with_service.is_reapable(inst) is False
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+        assert await without.is_reapable(inst) is True
+        assert await with_service.is_reapable(inst) is True
 
     @pytest.mark.asyncio
     async def test_finished_and_volume_backed_instances_are_still_reaped(
@@ -3765,12 +3873,16 @@ class TestIdleReleaseQueue:
 
     @pytest.mark.asyncio
     async def test_switch_off_changes_no_reap_answer(self, monkeypatch):
+        """Without a service, or with the switch off, every answer is the one
+        ``is_reapable`` gave before Task 7 (the literals in ``_reap_table``)."""
         monkeypatch.setenv("WORKSPACE_IDLE_POD_RELEASE_SECONDS", "60")
         monkeypatch.setenv("WORKSPACE_ORPHAN_GRACE_SECONDS", "900")
-        table = _reap_table()
+        monkeypatch.delenv("WORKSPACE_PAUSED_REAP_GRACE_S", raising=False)
+        monkeypatch.delenv("WORKSPACE_IDLE_TIMEOUT", raising=False)
+        rows = _reap_table()
+        expected = [(label, answer) for label, _, answer in rows]
         _, container, suspension, snapshot, db = _make_manager()
-        # Today's construction, without the keyword.
-        base = WorkspaceInstanceManager(
+        constructed_without_the_keyword = WorkspaceInstanceManager(
             container_provisioner=container,
             suspension_service=suspension,
             snapshot_service=snapshot,
@@ -3779,11 +3891,26 @@ class TestIdleReleaseQueue:
         without, _ = _manager_with(None)
         with_service, _ = _manager_with(_release_service())
 
+        async def answers(mgr):
+            return [(label, await mgr.is_reapable(inst)) for label, inst, _ in rows]
+
         monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
-        expected = [await base.is_reapable(i) for i in table]
-        assert set(expected) == {True, False}
-        assert [await without.is_reapable(i) for i in table] == expected
-        assert [await with_service.is_reapable(i) for i in table] == expected
-        # No service: the switch alone changes nothing either.
+        assert await answers(constructed_without_the_keyword) == expected
+        assert await answers(without) == expected
+        assert await answers(with_service) == expected
         monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
-        assert [await without.is_reapable(i) for i in table] == expected
+        assert await answers(constructed_without_the_keyword) == expected
+        assert await answers(without) == expected
+        # With the switch on and a service, only the unfinished workspaces
+        # without a volume that the reaper took for lack of an address change.
+        changed = [
+            label
+            for (label, answer), (_, now) in zip(expected, await answers(with_service))
+            if answer != now
+        ]
+        assert changed == [
+            "pending_review, no volume, no address",
+            "waiting_for_reply, no volume, no address",
+            "paused, no volume, no address",
+            "reviewing, no volume, no address",
+        ]

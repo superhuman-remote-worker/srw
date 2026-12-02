@@ -637,10 +637,12 @@ orchestrator:
   # the workspace is restored when the job continues. A workspace with a volume
   # is never released this way. Off: nothing new is released; workspaces
   # already released still come back.
+  # Not complete in this version: an open IDE or SSH connection does not keep
+  # a workspace from being released, and opening the IDE does not bring a
+  # released workspace back. Leave the switch off where people use them.
   containerIdleRelease:
     enabled: false
-    # -- Minutes a workspace stays warm after the wait starts, or after the
-    # last IDE or SSH connection ends, whichever is later.
+    # -- Minutes a waiting job's workspace stays warm after the wait starts.
     waitMinutes: 15
   # -- Admit exact never-Ready cancelled Job VM retention. New admissions only:
   # persisted retention guards, retries and typed permanent Delete stay active

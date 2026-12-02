@@ -493,23 +493,28 @@ class WorkspaceInstanceManager:
 
         Called once per tick after the per-instance loop. The candidates are
         the owned instances of jobs in ``pending_review``,
-        ``waiting_for_reply`` or ``paused`` with a Pod address, no live
-        shared child and no deferred completion command. One read-only query
-        (:func:`due_idle_release_job_ids`) says which of them get a turn and
-        in which order; their ids are submitted in that order until
-        ``container_idle_release_max_per_tick()`` were accepted. A refused
-        submission (already queued, queue full) does not count.
+        ``waiting_for_reply`` or ``paused`` whose Pod is ``Running`` and has
+        an address, with no live shared child and no deferred completion
+        command (a Pod in any other phase is the unhealthy path's, or not up
+        yet). One read-only query (:func:`due_idle_release_job_ids`) says
+        which of them get a turn and in which order; their ids are submitted
+        in that order until ``container_idle_release_max_per_tick()`` were
+        accepted. A refused submission (already queued, queue full) does not
+        count.
 
-        Returns how many were queued. With the switch off or no service it
-        returns 0 before it reads anything; without a candidate there is no
-        query. A failing query or a raising submission is logged once and
-        ends the turn for this tick; nothing raises into the tick. Only the
-        queue is touched here: the worker runs the releases.
+        Returns how many were queued. With the switch off, no service or no
+        snapshot store it returns 0 before it reads anything; without a
+        candidate there is no query. A failing query or a raising submission
+        is logged once and ends the turn for this tick; nothing raises into
+        the tick. Only the queue is touched here: the worker runs the
+        releases.
         """
         if (
             self._idle_release is None
             or self._db is None
             or not container_idle_release_enabled()
+            or self._snapshot is None
+            or not getattr(self._snapshot, "is_available", False)
         ):
             return 0
         candidates: dict[str, None] = {}
@@ -518,6 +523,7 @@ class WorkspaceInstanceManager:
                 continue
             if (
                 inst.metadata.get("job_status") not in _IDLE_RELEASE_JOB_STATUSES
+                or inst.metadata.get("pod_phase") != "Running"
                 or not inst.metadata.get("pod_ip")
                 or inst.metadata.get("has_live_shared_child")
                 or inst.metadata.get("completion_lifecycle_deferred")

@@ -211,7 +211,7 @@ class InstanceLifecycleReconciler:
                         # workspaces/VMs drain() is a no-snapshot delete(), so
                         # draining a dirty instance here would lose state. Fall
                         # through (no continue) to the snapshot-aware reap path
-                        # below. is_idle ⊆ is_reapable for both managers, so
+                        # below. is_idle ⊆ is_reapable except for idle-release Pods, so
                         # _reap won't early-return; it is uncapped by design
                         # (mirrors the every-tick reap of finished work), so the
                         # disruption cap correctly does not gate it.
