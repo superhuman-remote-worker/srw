@@ -145,6 +145,20 @@ def idle_release_snapshot(context: dict) -> dict:
     return dict(snapshot) if isinstance(snapshot, dict) else {}
 
 
+def idle_release_settle_admitted(context: dict) -> bool:
+    """The database admitted the settle of the job's stored release.
+
+    The record is ``settling`` and ``workspace_container`` names its Pod as
+    ``retiring_process_zero`` or ``suspended``. Such a release can no longer
+    be dropped (:func:`abandon_idle_release` refuses it): the Pod is being
+    or has been deleted.
+    """
+    record = idle_release_from_context(context)
+    return record is not None and _settle_admitted(
+        record, context.get("workspace_container")
+    )
+
+
 def _record_is_open(context: dict) -> bool:
     """A record is stored whose phase is not ``released``."""
     record = idle_release_from_context(context)
@@ -420,9 +434,10 @@ async def advance_idle_release(
     ``settling`` went through ``verified``. Returns whether the row changed.
     ``verified`` needs ``detail["snapshot"]["checksum_sha256"]`` (the
     verified snapshot's SHA-256), which the settle's database fence compares
-    with the job's current snapshot. A release reaches ``released`` only
-    through :func:`finish_idle_release`, and ``detail`` may not replace a
-    field of the record.
+    with the job's current snapshot; no other phase takes a ``snapshot``, so
+    that checksum cannot be replaced later. A release reaches ``released``
+    only through :func:`finish_idle_release`, and ``detail`` may not replace
+    a field of the record.
     """
     if phase not in IDLE_RELEASE_PHASES or phase == "released":
         raise ValueError(f"not a phase a release can advance to: {phase!r}")
@@ -430,6 +445,8 @@ async def advance_idle_release(
     clashing = [name for name in _RECORD_FIELDS if name in detail]
     if clashing:
         raise ValueError(f"detail may not replace record fields: {clashing}")
+    if phase != "verified" and "snapshot" in detail:
+        raise ValueError("only verified takes the snapshot")
     if phase == "verified":
         snapshot = detail.get("snapshot")
         checksum = (
@@ -701,6 +718,7 @@ __all__ = [
     "finish_idle_release",
     "idle_release_authority",
     "idle_release_from_context",
+    "idle_release_settle_admitted",
     "idle_release_snapshot",
     "record_idle_release",
 ]

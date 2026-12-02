@@ -775,6 +775,36 @@ async def test_advance_to_verified_needs_the_snapshot_checksum(db):
     )
 
 
+@pytest.mark.asyncio
+async def test_advance_takes_a_snapshot_only_at_verified(db):
+    # The checksum stored at ``verified`` is the one the release re-hashed;
+    # no later phase, and no earlier one, may write another.
+    job_id, record = await recorded_job(db)
+    other = {"snapshot": {**SNAPSHOT, "checksum_sha256": "b" * 64}}
+    for phase in ("quiesced", "captured", "verified", "settling"):
+        if phase != "verified":
+            before = await job_row(db, job_id)
+            with pytest.raises(ValueError):
+                await advance_idle_release(
+                    db,
+                    job_id=job_id,
+                    release_id=record.release_id,
+                    phase=phase,
+                    detail=other,
+                )
+            assert await job_row(db, job_id) == before
+        assert await advance_idle_release(
+            db,
+            job_id=job_id,
+            release_id=record.release_id,
+            phase=phase,
+            detail={"snapshot": SNAPSHOT} if phase == "verified" else None,
+        )
+    stored = (await job_row(db, job_id))["context"]["idle_release"]
+    assert stored["phase"] == "settling"
+    assert stored["snapshot"] == SNAPSHOT
+
+
 # --- abandon_idle_release --------------------------------------------------
 
 
