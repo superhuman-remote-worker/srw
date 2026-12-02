@@ -545,6 +545,79 @@ class TestVerifySnapshot:
             Bucket="test-bucket", Key="threads/thread-1/env.tar.zst"
         )
 
+    # -- tied to the checksum the caller is about to record -------------------
+
+    @pytest.mark.asyncio
+    async def test_expected_checksum_that_matches_changes_nothing(self, svc):
+        svc.get_manifest = AsyncMock(return_value=dict(GOOD_MANIFEST))
+        svc._s3.head_object = MagicMock(return_value={"ContentLength": len(_BIG_BYTES)})
+        svc._s3.get_object = MagicMock(return_value={"Body": _FakeS3Body(_BIG_BYTES)})
+
+        result = await svc.verify_snapshot(
+            "job-1", deep=True, expected_checksum_sha256=_BIG_SHA
+        )
+
+        assert result == (True, "ok")
+        svc._s3.get_object.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_expected_checksum_that_differs_is_refused_before_any_download(
+        self, svc
+    ):
+        svc.get_manifest = AsyncMock(return_value=dict(GOOD_MANIFEST))
+        svc._s3.head_object = MagicMock(return_value={"ContentLength": len(_BIG_BYTES)})
+        svc._s3.get_object = MagicMock(return_value={"Body": _FakeS3Body(_BIG_BYTES)})
+        svc._streaming_sha256_from_s3 = MagicMock(return_value=_BIG_SHA)
+
+        ok, reason = await svc.verify_snapshot(
+            "job-1", deep=True, expected_checksum_sha256="d" * 64
+        )
+
+        assert ok is False
+        assert "checksum mismatch" in reason
+        svc._s3.head_object.assert_not_called()
+        svc._s3.get_object.assert_not_called()
+        svc._streaming_sha256_from_s3.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("deep", [True, False])
+    async def test_expected_checksum_without_one_in_the_manifest_is_refused(
+        self, svc, deep
+    ):
+        legacy_manifest = {"size_compressed_bytes": len(_BIG_BYTES)}
+        svc.get_manifest = AsyncMock(return_value=legacy_manifest)
+        svc._s3.head_object = MagicMock(return_value={"ContentLength": len(_BIG_BYTES)})
+        svc._s3.get_object = MagicMock(return_value={"Body": _FakeS3Body(_BIG_BYTES)})
+
+        ok, reason = await svc.verify_snapshot(
+            "job-1", deep=deep, expected_checksum_sha256=_BIG_SHA
+        )
+
+        assert ok is False
+        assert "checksum mismatch" in reason
+        svc._s3.head_object.assert_not_called()
+        svc._s3.get_object.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_without_an_expected_checksum_any_manifest_checksum_passes(self, svc):
+        # The manifest names another archive's checksum than some caller may
+        # hold; without the keyword only the archive and its manifest count.
+        other_bytes = b"another-archive"
+        manifest = {
+            "checksum_sha256": hashlib.sha256(other_bytes).hexdigest(),
+            "size_compressed_bytes": len(other_bytes),
+        }
+        svc.get_manifest = AsyncMock(return_value=manifest)
+        svc._s3.head_object = MagicMock(
+            return_value={"ContentLength": len(other_bytes)}
+        )
+        svc._s3.get_object = MagicMock(return_value={"Body": _FakeS3Body(other_bytes)})
+
+        result = await svc.verify_snapshot("job-1", deep=True)
+
+        assert result == (True, "ok")
+        svc._s3.get_object.assert_called_once()
+
 
 # =============================================================================
 # upload_snapshot — post-upload size check

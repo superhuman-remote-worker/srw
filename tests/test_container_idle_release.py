@@ -147,6 +147,8 @@ class World:
         self.capture_writes: dict | None = dict(SNAPSHOT)
         self.capture_calls: list[dict] = []
         self.verify_answer = (True, "ok")
+        # The checksum the stored manifest names.
+        self.manifest_checksum = CHECKSUM
         self.after_verify = None
         self.verify_calls: list[tuple] = []
         self.during_settle = None
@@ -269,11 +271,21 @@ class FakeSnapshots:
             self.world.context["snapshot"] = dict(self.world.capture_writes)
         return self.world.capture_result
 
-    async def verify_snapshot(self, job_id, *, entity_type="jobs", deep=None):
+    async def verify_snapshot(
+        self, job_id, *, entity_type="jobs", deep=None, expected_checksum_sha256=None
+    ):
         self.world.calls.append("verify")
-        self.world.verify_calls.append((job_id, entity_type, deep))
+        self.world.verify_calls.append(
+            (job_id, entity_type, deep, expected_checksum_sha256)
+        )
         if self.world.after_verify is not None:
             self.world.after_verify()
+        # As the real one: a checksum the manifest does not name is refused.
+        if (
+            expected_checksum_sha256 is not None
+            and expected_checksum_sha256 != self.world.manifest_checksum
+        ):
+            return False, "checksum mismatch (manifest names another checksum)"
         return self.world.verify_answer
 
 
@@ -473,7 +485,8 @@ def test_steps_run_in_the_fixed_order(world):
         }
     ]
     assert dict(world.advanced)["verified"] == {"snapshot": VERIFIED}
-    assert world.verify_calls == [(JOB_ID, "jobs", True)]
+    # The verify is tied to the checksum read from the job's snapshot record.
+    assert world.verify_calls == [(JOB_ID, "jobs", True, CHECKSUM)]
     [settle] = world.settle_calls
     suspended_at = datetime.fromisoformat(settle.pop("suspended_at"))
     assert suspended_at.utcoffset() == timedelta(0)
@@ -641,6 +654,12 @@ def _capture_left_no_checksum(world):
 
 def _verify_failed(world):
     world.verify_answer = (False, "sha256 mismatch")
+
+
+def _manifest_names_another_checksum(world):
+    # Another writer published between the capture and the verify: the
+    # manifest is not the one the job's snapshot record names.
+    world.manifest_checksum = "e" * 64
 
 
 def _snapshot_changed(world):
@@ -824,6 +843,12 @@ ABANDON_CASES = {
         UP_TO_CAPTURE,
     ),
     "verify_failed": (_verify_failed, "verify_failed", AFTER_VERIFY, UP_TO_VERIFY),
+    "verify_failed_checksum_mismatch": (
+        _manifest_names_another_checksum,
+        "verify_failed",
+        AFTER_VERIFY,
+        UP_TO_VERIFY,
+    ),
     "snapshot_changed": (
         _snapshot_changed,
         "snapshot_changed",

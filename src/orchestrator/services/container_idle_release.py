@@ -15,8 +15,8 @@ run in a fixed order, each only after the one before it succeeded:
    (:func:`~orchestrator.services.job_workspace_quiesce.quiesce_job_workspace`);
 4. capture: a strict snapshot of ``/home/agent-host`` from that Pod, which
    asks the authority before it reads and before it publishes;
-5. verify: the stored archive is re-read against its SHA-256, and the job's
-   snapshot record must name the same checksum before and after;
+5. verify: the stored archive is re-read against its SHA-256, which must be
+   the checksum the job's snapshot record names, before and after;
 6. settle: the Pod is retired through the cleanup protocol, admitted by the
    database only while the job, its idle episode, its leases and the
    verified snapshot are what the record says.
@@ -309,15 +309,17 @@ class ContainerIdleReleaseService:
         ):
             return await self._abandon(job_id, record, "capture_failed", durations)
         started = time.monotonic()
+        # The re-hash must be of the archive whose manifest names the
+        # checksum just read from the job's snapshot record, the one stored
+        # at ``verified``; the read after it shows that no other capture
+        # replaced that record meanwhile.
         verified, why = await self._snapshot_service.verify_snapshot(
-            job_id, entity_type="jobs", deep=True
+            job_id, entity_type="jobs", deep=True, expected_checksum_sha256=checksum
         )
         durations["verify"] = _elapsed_ms(started)
         if verified is not True:
             logger.warning("Snapshot of job %s did not verify: %s", job_id, why)
             return await self._abandon(job_id, record, "verify_failed", durations)
-        # verify_snapshot returns no checksum: the record read before and
-        # after it ties the re-hash to the checksum stored at ``verified``.
         current = await self._snapshot_record(job_id)
         if (
             current.get("status") != "available"

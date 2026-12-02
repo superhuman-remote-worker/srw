@@ -146,8 +146,10 @@ class FakeSnapshots:
         )
         return True
 
-    async def verify_snapshot(self, job_id, *, entity_type="jobs", deep=None):
-        self.verifies.append((job_id, entity_type, deep))
+    async def verify_snapshot(
+        self, job_id, *, entity_type="jobs", deep=None, expected_checksum_sha256=None
+    ):
+        self.verifies.append((job_id, entity_type, deep, expected_checksum_sha256))
         if self.verify_hook is not None:
             await self.verify_hook(job_id)
         return self.verify_answer
@@ -341,7 +343,7 @@ async def test_release_settles_a_waiting_job(db, quiesce):
     assert capture["ssh_host"] == POD_IP and capture["ssh_port"] == 30022
     assert capture["strict_terminal"] is True and capture["source_type"] == "pod"
     assert capture["expected_host_key_fingerprint"] == HOST_KEY
-    assert w.snapshots.verifies == [(str(w.job_id), "jobs", True)]
+    assert w.snapshots.verifies == [(str(w.job_id), "jobs", True, checksum)]
 
 
 @pytest.mark.asyncio

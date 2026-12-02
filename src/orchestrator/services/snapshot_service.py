@@ -1826,6 +1826,7 @@ class SnapshotService:
         *,
         entity_type: str = "jobs",
         deep: Optional[bool] = None,
+        expected_checksum_sha256: Optional[str] = None,
     ) -> tuple[bool, str]:
         """Confirm a snapshot is durably and correctly stored in S3.
 
@@ -1853,6 +1854,12 @@ class SnapshotService:
             entity_type: S3 prefix namespace ("jobs" or "threads").
             deep: Force the hash re-check on/off. ``None`` (default) reads
                 ``SNAPSHOT_VERIFY_DEEP`` (default ``"true"``).
+            expected_checksum_sha256: The checksum the caller is about to
+                record for this snapshot. When given, a manifest that names
+                no checksum or another one is refused (``"checksum
+                mismatch"``) before the object is read, so a ``True`` is
+                about the archive with that checksum. ``None`` (default)
+                checks only the archive against its own manifest.
 
         Returns:
             ``(ok, reason)`` — ``reason`` is always a short human-readable
@@ -1877,6 +1884,11 @@ class SnapshotService:
             return False, "no manifest"
 
         want_sha = manifest.get("checksum_sha256")
+        if expected_checksum_sha256 is not None:
+            if not want_sha:
+                return False, "checksum mismatch (no checksum in manifest)"
+            if want_sha != expected_checksum_sha256:
+                return False, "checksum mismatch (manifest names another checksum)"
         want_size = manifest.get("size_compressed_bytes")
         key = f"{entity_type}/{job_id}/env.tar.zst"
 
