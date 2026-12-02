@@ -727,6 +727,7 @@ async def test_update_datasource_tool_reports_new_policy_revision():
         project_ids=["project-a"],
         auto_attach=True,
         policy_revision=7,
+        tool_name=None,
     )
     assert "Policy revision: 8" in result
     assert "Availability scope: projects" in result
@@ -1312,3 +1313,32 @@ class TestAsyncCockpitClientAuditChatBulk:
         with patch.object(client._client, "get", AsyncMock(return_value=resp)) as mock:
             await client.get_chat_bulk(job_id="job-1", limit=5000)
             assert mock.call_args[1]["params"]["limit"] == 200
+
+
+@pytest.mark.asyncio
+async def test_create_datasource_tool_names_what_the_agent_sees():
+    """``tool_name`` reaches the API and the summary names it (connector
+    names per project: graph-c03 is "graph" to its job)."""
+    mock_client = AsyncMock()
+    mock_client.create_datasource.return_value = {
+        "id": "connector-1",
+        "name": "graph-c03",
+        "tool_name": "graph",
+        "type": "mcp",
+        "scope_mode": "projects",
+        "project_ids": ["project-c03"],
+    }
+
+    with patch.object(_mcp_server_mod, "_get_client", return_value=mock_client):
+        result = await _mcp_server_mod.create_datasource(
+            "graph-c03",
+            "mcp",
+            connection_url="https://graph.example.test/mcp",
+            scope_mode="projects",
+            project_ids=["project-c03"],
+            tool_name="graph",
+        )
+
+    assert mock_client.create_datasource.await_args.kwargs["tool_name"] == "graph"
+    assert "Name: graph-c03" in result
+    assert "Name the agent sees: graph" in result

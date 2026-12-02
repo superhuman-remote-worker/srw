@@ -2068,7 +2068,8 @@ def format_datasources(
         else:
             scope = "all work contexts"
 
-        lines.append(f"  {ds_id}  {name} ({ds_type})")
+        agent_sees = f", agent sees: {ds['tool_name']}" if ds.get("tool_name") else ""
+        lines.append(f"  {ds_id}  {name} ({ds_type}{agent_sees})")
         lines.append(f"    Scope: {scope}  Read-only: {read_only}")
         lines.append(
             "    "
@@ -2166,6 +2167,11 @@ def format_datasource_detail(datasource: dict[str, Any]) -> str:
     lines = [
         f"Connector: {datasource.get('name', 'unknown')}",
         f"ID: {ds_id}",
+        *(
+            [f"Name the agent sees: {datasource['tool_name']}"]
+            if datasource.get("tool_name")
+            else []
+        ),
         f"Policy revision: {datasource.get('policy_revision', 'unknown')}",
         f"Type: {datasource.get('type', 'unknown')}",
         f"Scope: {scope}",
@@ -3220,6 +3226,11 @@ def format_created_datasource(result: dict[str, Any]) -> str:
         "Connector created successfully.",
         f"ID: {ds_id}",
         f"Name: {name}",
+        *(
+            [f"Name the agent sees: {result['tool_name']}"]
+            if result.get("tool_name")
+            else []
+        ),
         f"Type: {ds_type}",
         f"Scope: {scope}",
         f"Published: {bool(result.get('is_global'))}",

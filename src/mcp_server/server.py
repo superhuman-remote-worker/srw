@@ -1926,6 +1926,7 @@ async def create_datasource(
     scope_mode: DatasourceScopeMode = "all",
     project_ids: list[str] = None,  # type: ignore[assignment]
     auto_attach: bool = False,
+    tool_name: str | None = None,
 ) -> str:
     """Create a new connector.
 
@@ -1959,6 +1960,11 @@ async def create_datasource(
             mode requires a nonempty list. Explicit null is invalid.
         auto_attach: Preselect for the creator's new work when available.
             This is a default only and never force-attaches the connector.
+        tool_name: Name the agent sees (optional): the agent is told this name
+            instead of ``name``, in its tool names (mcp__<tool_name>__<tool>,
+            - shown as _) and its README. Not unique, so connectors of several
+            projects can share it. Lower case, a letter first, single - or _
+            between letters and digits, at most 16 characters.
 
     Returns:
         Created connector summary with masked URL
@@ -1978,6 +1984,7 @@ async def create_datasource(
         scope_mode=scope_mode,
         project_ids=project_ids,
         auto_attach=auto_attach,
+        tool_name=tool_name,
     )
     return fmt.format_created_datasource(result)
 
@@ -1998,6 +2005,7 @@ async def update_datasource(
     project_ids: list[str] = None,  # type: ignore[assignment]
     auto_attach: bool = None,  # type: ignore[assignment]
     policy_revision: int = None,  # type: ignore[assignment]
+    tool_name: str | None = None,
 ) -> str:
     """Update an existing connector's connection details or metadata.
 
@@ -2023,6 +2031,9 @@ async def update_datasource(
         auto_attach: New owner-only default-selection preference
         policy_revision: Revision returned by the management API. Required
             whenever scope_mode, project_ids, or auto_attach is changed.
+        tool_name: New name the agent sees (optional); an empty string clears
+            it, so the agent sees the connector's name again. Same rule as on
+            create.
 
     Returns:
         Update confirmation
@@ -2043,6 +2054,7 @@ async def update_datasource(
         project_ids=project_ids,
         auto_attach=auto_attach,
         policy_revision=policy_revision,
+        tool_name=tool_name,
     )
     status = result.get("status") or "updated"
     lines = [f"Connector {datasource_id} updated ({status})."]

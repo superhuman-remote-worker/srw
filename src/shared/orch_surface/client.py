@@ -2775,6 +2775,7 @@ class AsyncCockpitClient:
         scope_mode: DatasourceScopeMode = "all",
         project_ids: list[str] | None = None,
         auto_attach: bool = False,
+        tool_name: str | None = None,
     ) -> dict[str, Any]:
         """Create a new datasource.
 
@@ -2796,6 +2797,7 @@ class AsyncCockpitClient:
                 connectors; projects mode requires a nonempty list.
             auto_attach: Preselect this connector for its owner's new work
                 wherever it is available. This never force-attaches it.
+            tool_name: The name the agent sees (not unique); omitted = name
 
         Returns:
             Created datasource record with ID
@@ -2823,6 +2825,8 @@ class AsyncCockpitClient:
         if project_ids is not None:
             body["project_ids"] = project_ids
         body["auto_attach"] = auto_attach
+        if tool_name is not None:
+            body["tool_name"] = tool_name
         resp = await self._mutation_request("POST", "/api/datasources", json=body)
         resp.raise_for_status()
         return resp.json()
@@ -2843,6 +2847,7 @@ class AsyncCockpitClient:
         project_ids: list[str] | None = None,
         auto_attach: bool | None = None,
         policy_revision: int | None = None,
+        tool_name: str | None = None,
     ) -> dict[str, str]:
         """Update a datasource.
 
@@ -2863,6 +2868,8 @@ class AsyncCockpitClient:
             auto_attach: New owner-only default-selection preference
             policy_revision: Revision loaded by the caller. Required for a
                 scope, project-link, or auto-attach edit.
+            tool_name: New name the agent sees; ``""`` clears it (sent as
+                null), ``None`` leaves it unchanged
 
         Returns:
             Status dict
@@ -2894,6 +2901,8 @@ class AsyncCockpitClient:
             body["auto_attach"] = auto_attach
         if policy_revision is not None:
             body["policy_revision"] = policy_revision
+        if tool_name is not None:
+            body["tool_name"] = tool_name or None
         resp = await self._mutation_request(
             "PUT", f"/api/datasources/{datasource_id}", json=body
         )

@@ -469,3 +469,32 @@ def test_connector_driver_formatter_names_what_enforces_each_level() -> None:
     assert (
         format_connector_drivers({"drivers": []}) == "No connector drivers installed."
     )
+
+
+@pytest.mark.asyncio
+async def test_connector_tool_name_is_sent_and_an_empty_one_clears_it() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"id": "connector-1", "type": "mcp"})
+
+    client = AsyncCockpitClient(
+        "http://orchestrator.test", transport=httpx.MockTransport(handler)
+    )
+    try:
+        await client.create_datasource(
+            name="graph-c03", ds_type="mcp", tool_name="graph"
+        )
+        await client.create_datasource(name="docs", ds_type="mcp")
+        await client.update_datasource("connector-1", tool_name="kg")
+        await client.update_datasource("connector-1", tool_name="")
+        await client.update_datasource("connector-1", description="Edited")
+    finally:
+        await client.close()
+
+    assert bodies[0]["tool_name"] == "graph"
+    assert "tool_name" not in bodies[1]
+    assert bodies[2] == {"tool_name": "kg"}
+    assert bodies[3] == {"tool_name": None}
+    assert bodies[4] == {"description": "Edited"}
