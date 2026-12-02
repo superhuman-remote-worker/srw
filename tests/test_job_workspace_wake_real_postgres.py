@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import functools
+import hashlib
 import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -31,7 +32,8 @@ from kubernetes.client.exceptions import ApiException
 
 from orchestrator.services import container_idle_release as release_module
 from orchestrator.services import container_provisioner as provisioner_module
-from orchestrator.services import job_workspace_runtime
+from orchestrator.services import job_workspace_runtime, thread_retirement
+from orchestrator.services import workspace_suspension as suspension_module
 from orchestrator.services.container_idle_release import ReleaseOutcome
 from orchestrator.services.job_workspace_authority import prepare_job_workspace_runtime
 from orchestrator.services.job_workspace_wake import (
@@ -429,18 +431,10 @@ class QueuedJobStore(DispatchStore):
         return [row for row in rows if row["status"] in {"created", "paused"}]
 
 
-@pytest.mark.asyncio
-async def test_a_dispatcher_pass_after_a_failed_extract_claims_nothing_and_counts(
-    db, monkeypatch, no_dispatcher_error
-):
+async def dispatcher_for(db, w, service, monkeypatch):
+    """The real dispatcher over this case's job and one ready agent."""
     for variable in ("AGENT_IMAGE", "PERSISTENT_AGENT_IMAGE", "VM_MODE"):
         monkeypatch.delenv(variable, raising=False)
-    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
-    w = await released_job(db, monkeypatch)
-    # Queued for its next turn, as Resume leaves a job whose workspace is asleep.
-    await set_status(db, w.job_id, "paused")
-    extract = FakeExtract(db, answers=[False] * 5)
-    service = suspension_for(db, w, extract)
     agent = await db.register_agent(
         "worker_base", "10.42.1.9", hostname=f"wake-dispatch-{uuid4()}"
     )
@@ -461,6 +455,23 @@ async def test_a_dispatcher_pass_after_a_failed_extract_claims_nothing_and_count
             job, dependencies=authority
         ),
     )
+    return SimpleNamespace(
+        deps=deps, delivery=delivery, agent_id=str(agent["agent_id"])
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_dispatcher_pass_after_a_failed_extract_claims_nothing_and_counts(
+    db, monkeypatch, no_dispatcher_error
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
+    w = await released_job(db, monkeypatch)
+    # Queued for its next turn, as Resume leaves a job whose workspace is asleep.
+    await set_status(db, w.job_id, "paused")
+    extract = FakeExtract(db, answers=[False] * 5)
+    service = suspension_for(db, w, extract)
+    dispatcher = await dispatcher_for(db, w, service, monkeypatch)
+    deps, delivery = dispatcher.deps, dispatcher.delivery
 
     async def assert_queued_and_not_restored():
         row = await job_row(db, w.job_id)
@@ -501,3 +512,316 @@ async def test_a_dispatcher_pass_after_a_failed_extract_claims_nothing_and_count
         assert len(w.restore.created) == 1
     finally:
         await deps.state.drain()
+
+
+# =============================================================================
+# The held state, Resume, and no capture from a Pod that is not restored
+# =============================================================================
+
+ASLEEP = "Workspace asleep — queued; it is restored before the agent continues"
+RETRYING = "Workspace could not be restored — trying again"
+
+
+async def resume(db, tmp_path, w, **kwargs):
+    """The real Resume, on the job's own row as the route loads it."""
+    from tests.test_job_control_operations import _operations
+
+    operations = _operations(tmp_path, store=db, **kwargs)
+    result = await operations.resume_job_internal(
+        str(w.job_id), user={"id": str(uuid4())}, job=await db.get_job(str(w.job_id))
+    )
+    operations.dependencies.resume_job_on_agent.assert_not_awaited()
+    return result
+
+
+async def assert_waiting_on_the_unrestored_pod(db, w, dispatcher):
+    """Queued, no agent, the restore's new Pod as its creation left it."""
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["assigned_agent_id"] is None
+    workspace = row["context"]["workspace_container"]
+    assert workspace["status"] == "ready"
+    assert workspace[MARKER] is True
+    assert workspace["_runtime_incarnation"] == w.restore.created[0]
+    dispatcher.delivery.dispatch.assert_not_awaited()
+    dispatcher.delivery.resume.assert_not_awaited()
+    return row["context"]["workspace_restore"]
+
+
+async def held_after_the_attempt_limit(db, w, extract, dispatcher, tmp_path):
+    """Resume an asleep job and run the dispatcher until its restore holds
+    (``CONTAINER_RESTORE_MAX_ATTEMPTS=3``, every extract fails)."""
+    result = await resume(db, tmp_path, w)
+    assert result == {"status": "queued", "message": ASLEEP, "job_id": str(w.job_id)}
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["context"]["workspace_container"]["status"] == "suspended"
+    for attempt in (1, 2, 3):
+        if attempt > 1:
+            # The failed restore's work is offered again only after 30 s.
+            await step_past_the_restore_backoff(db, w)
+        await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
+        restore = await assert_waiting_on_the_unrestored_pod(db, w, dispatcher)
+        assert len(extract.calls) == attempt
+        assert (restore["attempts"], restore["held"]) == (attempt, attempt == 3)
+        assert restore["last_error"] == EXTRACT_FAILED
+    return restore
+
+
+@pytest.mark.asyncio
+async def test_corrupt_archive_holds_after_the_attempt_limit(
+    db, monkeypatch, tmp_path, no_dispatcher_error
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "3")
+    w = await released_job(db, monkeypatch)
+    extract = FakeExtract(db, answers=[False] * 10)
+    service = suspension_for(db, w, extract)
+    dispatcher = await dispatcher_for(db, w, service, monkeypatch)
+    try:
+        held = await held_after_the_attempt_limit(db, w, extract, dispatcher, tmp_path)
+        assert held["held_at"]
+
+        # Held: a fourth pass restores nothing and creates no Pod.
+        await step_past_the_restore_backoff(db, w)
+        await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
+        assert await assert_waiting_on_the_unrestored_pod(db, w, dispatcher) == held
+        assert len(extract.calls) == 3
+        assert len(w.restore.created) == 1
+        assert w.restore.deleted == []
+    finally:
+        await dispatcher.deps.state.drain()
+
+
+@pytest.mark.asyncio
+async def test_resume_retries_a_held_workspace(
+    db, monkeypatch, tmp_path, no_dispatcher_error
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "3")
+    w = await released_job(db, monkeypatch)
+    extract = FakeExtract(db, answers=[False] * 3)
+    service = suspension_for(db, w, extract)
+    dispatcher = await dispatcher_for(db, w, service, monkeypatch)
+    try:
+        await held_after_the_attempt_limit(db, w, extract, dispatcher, tmp_path)
+
+        # The held Pod is `ready` with an address: Resume would have posted to
+        # the agent directly. It resets the hold and queues the job instead.
+        result = await resume(db, tmp_path, w)
+
+        assert result == {
+            "status": "queued",
+            "message": RETRYING,
+            "job_id": str(w.job_id),
+        }
+        restore = await assert_waiting_on_the_unrestored_pod(db, w, dispatcher)
+        assert (restore["attempts"], restore["held"], restore["held_at"]) == (
+            0,
+            False,
+            None,
+        )
+
+        # The next pass restores into the same Pod; the extract now works.
+        await step_past_the_restore_backoff(db, w)
+        await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
+        assert len(extract.calls) == 4
+        assert_restored(await context_of(db, w), w)
+
+        # A restored workspace is dispatched as any other.
+        for _ in range(2):
+            delivered = (
+                dispatcher.delivery.dispatch.await_count
+                + dispatcher.delivery.resume.await_count
+            )
+            if delivered:
+                break
+            await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
+        assert delivered == 1
+        row = await job_row(db, w.job_id)
+        assert str(row["assigned_agent_id"]) == dispatcher.agent_id
+        assert row["context"]["workspace_container"][MARKER] is False
+        assert len(extract.calls) == 4
+        assert len(w.restore.created) == 1
+    finally:
+        await dispatcher.deps.state.drain()
+
+
+ARCHIVE = b"the released home, as tar.zst"
+ARCHIVE_SHA256 = hashlib.sha256(ARCHIVE).hexdigest()
+
+
+class SnapshotStore:
+    """The snapshot store the real extract reads, down until ``down`` is
+    False. A store that is down fails every call with a connection error."""
+
+    def __init__(self):
+        self.down = True
+        self.calls: list[str] = []
+
+    def _reach(self, name):
+        self.calls.append(name)
+        if self.down:
+            raise ConnectionError("snapshot store unreachable")
+
+    async def get_manifest(self, job_id, entity_type="jobs", **_):
+        self._reach("get_manifest")
+        return {"checksum_sha256": ARCHIVE_SHA256}
+
+    async def download_snapshot(self, job_id, dest_path, entity_type="jobs", **_):
+        self._reach("download_snapshot")
+        with open(dest_path, "wb") as archive:
+            archive.write(ARCHIVE)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_unreachable_store_counts_as_a_failed_attempt_and_recovers(
+    db, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "5")
+    w = await waiting_pod_job(db)
+    capture = w.snapshots.capture_vm_snapshot
+
+    async def capture_the_archive(job_id, *args, **kwargs):
+        # The release records the SHA-256 of the archive the store serves.
+        captured = await capture(job_id, *args, **kwargs)
+        if captured:
+            await db.merge_snapshot_context(
+                str(job_id), {"checksum_sha256": ARCHIVE_SHA256}
+            )
+            w.snapshots.checksums[-1] = ARCHIVE_SHA256
+        return captured
+
+    w.snapshots.capture_vm_snapshot = capture_the_archive
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "released", "ok"
+    )
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    w.restore = restorable(w, monkeypatch)
+    store = SnapshotStore()
+    w.snapshots.get_manifest = store.get_manifest
+    w.snapshots.download_snapshot = store.download_snapshot
+    # The real extract down to the SSH stream, which is faked: no Pod is
+    # reached over SSH.
+    extracted = []
+
+    async def stream_extract(host, port, tar_path, **kwargs):
+        with open(tar_path, "rb") as archive:
+            extracted.append((host, archive.read(), kwargs["remote_cmd"]))
+        return 0, ""
+
+    monkeypatch.setattr(suspension_module, "stream_extract_snapshot", stream_extract)
+    monkeypatch.setattr(suspension_module, "resolve_ssh_key_path", lambda: None)
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", str(tmp_path))
+    service = WorkspaceSuspensionService()
+    service.connect(db, w.snapshots, w.provisioner)
+    workspace_statuses = []
+
+    async def wake_once():
+        assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+        row = await job_row(db, w.job_id)
+        workspace_statuses.append(row["context"]["workspace_container"]["status"])
+        assert row["status"] == "pending_review"
+        return row["context"]["workspace_restore"]
+
+    for attempt in (1, 2):
+        if attempt > 1:
+            await step_past_the_restore_backoff(db, w)
+        restore = await wake_once()
+        # With the released archive's checksum the manifest is read first:
+        # a store that is down fails there, before any download.
+        assert store.calls == ["get_manifest"] * attempt
+        assert (restore["attempts"], restore["held"]) == (attempt, False)
+        assert restore["last_error"] == EXTRACT_FAILED
+        assert extracted == []
+
+    store.down = False
+    await step_past_the_restore_backoff(db, w)
+    await wake_once()
+
+    assert store.calls[2:] == ["get_manifest", "download_snapshot"]
+    [(host, data, remote_cmd)] = extracted
+    assert data == ARCHIVE
+    assert host == (await context_of(db, w))["workspace_container"]["pod_ip"]
+    assert remote_cmd == suspension_module.EXTRACT_HOME_REMOTE_CMD
+    assert_restored(await context_of(db, w), w)
+    assert "failed" not in workspace_statuses
+    assert len(await restore_reservations(db, w)) == 1
+
+
+async def teardown_dependencies(db, w):
+    from orchestrator.services.vm_workspace_policy import vm_needs_release
+
+    return SimpleNamespace(
+        store=db,
+        container_provisioner=w.provisioner,
+        vm_provisioner=SimpleNamespace(lifecycle_available=False),
+        recovery_store=SimpleNamespace(),
+        docker_provisioner=None,
+        get_container_context=job_workspace_runtime.get_container_context,
+        get_vm_context=job_workspace_runtime.get_vm_context,
+        vm_needs_release=vm_needs_release,
+    )
+
+
+@pytest.mark.asyncio
+async def test_job_end_after_a_failed_restore_captures_nothing(db, monkeypatch):
+    """The cancelled job's teardown deletes the unrestored Pod without a
+    capture: the released archive stays the job's snapshot."""
+    w = await released_job(db, monkeypatch)
+    service = suspension_for(db, w, FakeExtract(db, answers=[False]))
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    before = await context_of(db, w)
+    assert before["workspace_container"][MARKER] is True
+    captures = list(w.snapshots.captures)
+    assert await db.cancel_job(str(w.job_id)) is True
+    # The teardown captures through the provisioner's snapshot service.
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    releases = []
+    release = w.provisioner.release_workspace
+
+    async def recorded_release(owner, **kwargs):
+        releases.append(kwargs)
+        return await release(owner, **kwargs)
+
+    monkeypatch.setattr(w.provisioner, "release_workspace", recorded_release)
+
+    # The Pod is deleted; the fake Pod leaves no termination record for the
+    # settlement, so the strict teardown reports itself incomplete.
+    with pytest.raises(RuntimeError, match="exact teardown is incomplete"):
+        await thread_retirement.archive_and_cleanup_workspace(
+            str(w.job_id), dependencies=await teardown_dependencies(db, w)
+        )
+
+    assert w.restore.deleted == w.restore.created
+    assert w.snapshots.captures == captures
+    after = await context_of(db, w)
+    assert after["snapshot"] == before["snapshot"]
+    assert after["snapshot"]["checksum_sha256"] == w.snapshots.checksums[0]
+    [kwargs] = releases
+    assert (kwargs["capture_snapshot"], kwargs["require_snapshot"]) == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_stateless_job_keeps_the_unrestored_pod_and_its_unit_closed(
+    db, monkeypatch, tmp_path
+):
+    w = await released_job(db, monkeypatch)
+    service = suspension_for(db, w, FakeExtract(db, answers=[False]))
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", w.job_id)
+    before = (await context_of(db, w))["workspace_container"]
+    assert before["status"] == "ready" and before[MARKER] is True
+
+    result = await resume(db, tmp_path, w)
+
+    assert result == {"status": "queued", "message": ASLEEP, "job_id": str(w.job_id)}
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["context"]["workspace_container"] == before
+    assert "last_workspace_container" not in row["context"]
+    # No worker can claim the job before the dispatcher's wake has restored
+    # its workspace and admitted it.
+    assert (
+        await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", w.job_id)
+        == "done"
+    )

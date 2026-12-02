@@ -54,6 +54,9 @@ from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
     WorkspaceOwner,
 )
+from orchestrator.services.workspace_suspension import (
+    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+)
 
 if TYPE_CHECKING:
     from orchestrator.services.container_idle_release import (
@@ -628,6 +631,11 @@ class WorkspaceInstanceManager:
                             ctx = {}
                     ws_ctx = ctx.get("workspace_container") or {}
                     metadata["workspace_status"] = ws_ctx.get("status")
+                    # A Pod whose restore marker is set is being restored (or
+                    # its restore failed): it holds only part of the home.
+                    metadata["restore_required"] = (
+                        ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+                    )
                     metadata["pod_ip"] = ws_ctx.get("pod_ip")
                     metadata["snapshot_attempts"] = ws_ctx.get("snapshot_attempts") or 0
                     snap = ctx.get("snapshot") or {}
@@ -765,8 +773,19 @@ class WorkspaceInstanceManager:
 
         A workspace the container idle release owns (``_idle_release_owns``)
         is never reapable: the release saves it and lets its Pod go.
+
+        The Pod of an unfinished job whose restore marker is set
+        (``restore_required``) is never reapable, whatever the release
+        switch: it holds only part of the home, and the restore (or a
+        Resume after a held one) continues into it. A finished job's Pod is
+        reapable as before.
         """
         if _is_stateless_thread_instance(inst):
+            return False
+        if (
+            inst.metadata.get("restore_required") is True
+            and inst.metadata.get("job_status") not in _TERMINAL_JOB_STATUSES
+        ):
             return False
         if self._idle_release_owns(inst):
             return False

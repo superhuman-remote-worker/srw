@@ -35,6 +35,14 @@ from orchestrator.services.job_projection import (
     public_live_vm_status,
     public_vm_status,
 )
+from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_KEY,
+    reset_restore_hold,
+)
+from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
+from orchestrator.services.workspace_suspension import (
+    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+)
 from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
     uses_srw_runtime,
@@ -87,6 +95,24 @@ def resume_reject_should_requeue(status_code: int) -> bool:
 
 async def _no_mint_gate(_job: Any) -> tuple[str, str | None]:
     return "dispatch", None
+
+
+#: Resume answers for a job whose own workspace goes through the wake first.
+WORKSPACE_RESTORE_RETRY_MESSAGE = "Workspace could not be restored — trying again"
+WORKSPACE_ASLEEP_MESSAGE = (
+    "Workspace asleep — queued; it is restored before the agent continues"
+)
+WORKSPACE_RELEASE_KEPT_MESSAGE = "Workspace was being put to sleep — queued; it is kept"
+
+
+def _job_context(job: Mapping[str, Any]) -> dict[str, Any]:
+    context = job.get("context") or {}
+    if isinstance(context, str):
+        try:
+            context = json.loads(context)
+        except (TypeError, ValueError):
+            return {}
+    return context if isinstance(context, dict) else {}
 
 
 #: Startup attention reasons a Resume may retire and recreate (owner decision
@@ -1042,6 +1068,28 @@ class JobControlOperations:
         self.dependencies.trigger_dispatch()
         return {"status": "queued", "message": message, "job_id": job_id}
 
+    async def _wake_resume_message(self, job_id: str, job: Mapping[str, Any]) -> str:
+        """The answer to a Resume whose job's own workspace needs the wake.
+
+        A held restore is reset first, whatever else the row says: the
+        dispatcher's wake then restores again. Asked only when
+        ``job_workspace_needs_wake(job)`` is True.
+        """
+        context = _job_context(job)
+        restore = context.get(RESTORE_KEY)
+        if isinstance(restore, dict) and restore.get("held") is True:
+            await reset_restore_hold(self.dependencies.store, job_id=job_id)
+            return WORKSPACE_RESTORE_RETRY_MESSAGE
+        workspace = context.get("workspace_container")
+        if isinstance(workspace, dict) and (
+            workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+            or workspace.get("status") == "suspended"
+        ):
+            return WORKSPACE_ASLEEP_MESSAGE
+        # An open release record on a workspace that still runs: the wake
+        # drops the record and the workspace is kept.
+        return WORKSPACE_RELEASE_KEPT_MESSAGE
+
     async def _retire_unstarted_workspace(self, job_id: str, runtime: str) -> None:
         """Retire exactly the runtime whose startup ran out; keep its PVC."""
 
@@ -1490,6 +1538,7 @@ class JobControlOperations:
                 workspace_context_key: str | None = None,
                 control_claim: Any | None = None,
                 expected_status_override: str | None = None,
+                keep_workspace: bool = False,
             ) -> dict[str, str]:
                 """Park the job as 'paused' (dispatchable, unassigned) and kick the
                 auto-dispatcher. Used both when no agent is ready and when the
@@ -1498,6 +1547,12 @@ class JobControlOperations:
                 and sheds the row-level freeze — an explicit Resume on a frozen job
                 must not leave it paused-but-invisible to the dispatcher
                 (``get_dispatchable_jobs`` requires ``freeze_data IS NULL``).
+
+                ``keep_workspace`` (with ``workspace_preflight_required``) keeps
+                the job's workspace record as it is: the dispatcher's wake works
+                from it. A stateless job's queue unit still stays closed until
+                the dispatcher admits the job; nothing is shed and no control
+                claim is taken.
                 """
                 feedback = request.feedback if request else None
                 context_merge = (
@@ -1529,6 +1584,9 @@ class JobControlOperations:
                             {"owner_resume_user_id": user.get("id") if user else None}
                             if workspace_context_key == "vm"
                             else {}
+                        ),
+                        **(
+                            {"keep_workspace_container": True} if keep_workspace else {}
                         ),
                         **self.dependencies.completion_control.resume_guard_kwargs(),
                     )
@@ -1581,6 +1639,7 @@ class JobControlOperations:
                     ):
                         if (
                             workspace_preflight_required
+                            and not keep_workspace
                             and self.dependencies.completion_commands_enabled()
                         ):
                             if workspace_context_key is None:
@@ -1614,7 +1673,7 @@ class JobControlOperations:
                                     fallback_claim
                                 )
                         else:
-                            if workspace_preflight_required:
+                            if workspace_preflight_required and not keep_workspace:
                                 if workspace_context_key is None:
                                     raise RuntimeError(
                                         "workspace preflight requires a context key"
@@ -1749,6 +1808,22 @@ class JobControlOperations:
                     },
                 )
 
+            # The job's own workspace is asleep, not restored (the Pod a failed
+            # restore leaves is ``ready`` with an address, which the live path
+            # below would hand to the agent directly), held, or under an open
+            # release record. Neither the missing-workspace branch nor the live
+            # path below may take it: the dispatcher's wake restores it or drops
+            # the record first, its preflight gives the workspace its
+            # credentials back, and the delivery carries the notice. The
+            # workspace record is kept; the wake works from it.
+            if job_workspace_needs_wake(job):
+                return await _queue_for_dispatch(
+                    await self._wake_resume_message(job_id, job),
+                    workspace_preflight_required=True,
+                    workspace_context_key="workspace_container",
+                    keep_workspace=True,
+                )
+
             # A workspace-backed job with no live workspace cannot be resumed onto an
             # agent — nothing in this path provisions. Shed the stale context and hand
             # it to the dispatcher, the only thing that rebuilds a workspace. This is
@@ -1790,7 +1865,7 @@ class JobControlOperations:
                     and released_workspace.get("_snapshot_restore_required") is True
                 )
                 return await _queue_for_dispatch(
-                    "Workspace asleep — queued; it is restored before the agent continues"
+                    WORKSPACE_ASLEEP_MESSAGE
                     if workspace_asleep
                     else f"No live {missing_workspace} workspace — queued for re-provisioning",
                     workspace_preflight_required=True,

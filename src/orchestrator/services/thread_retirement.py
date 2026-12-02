@@ -46,6 +46,9 @@ from orchestrator.services.stateless_workspace_gate import (
     thread_metadata_object,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+from orchestrator.services.workspace_suspension import (
+    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+)
 from orchestrator.services.vm_thread_legacy_absence import (
     settle_legacy_failed_vm_absence,
 )
@@ -3400,10 +3403,20 @@ async def archive_and_cleanup_workspace(
                             owner
                         )
                     )
+                    # ``ws_ctx`` is the job's row as this teardown read it.
+                    restore_pending = (
+                        ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+                    )
                     released = await container_provisioner.release_workspace(
                         owner,
                         teardown_identity=teardown_identity,
                         strict=True,
+                        # The idle snapshot is the last whole copy; this Pod is only partly restored.
+                        **(
+                            {"capture_snapshot": False, "require_snapshot": False}
+                            if restore_pending
+                            else {}
+                        ),
                     )
                 if not released:
                     raise RuntimeError(

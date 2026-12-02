@@ -4367,3 +4367,101 @@ async def test_a_cancel_that_won_the_row_keeps_it_over_a_start_refusal(
 
     assert database.status_write_count == 0
     assert database.job["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore_required", [True, False])
+async def test_job_end_does_not_capture_a_pod_that_is_not_restored(
+    monkeypatch: pytest.MonkeyPatch, restore_required: bool
+) -> None:
+    """A Pod whose restore marker is set holds only part of the home: S36
+    deletes it without a capture, so the idle snapshot stays the last whole
+    copy. A restored workspace (marker False) is captured as before. What the
+    provisioner does with these arguments (no capture, ``context.snapshot``
+    unchanged) is shown on real PostgreSQL in
+    ``tests/test_job_workspace_wake_real_postgres.py``."""
+    host_key = "SHA256:" + ("B" * 43)
+    workspace_identity = container_provisioner_module.WorkspaceTeardownIdentity(
+        pod_uid="pod-uid-b",
+        pvc_uid=None,
+        service_uid="service-uid-b",
+        pod_ip="10.0.0.9",
+        ssh_host_key_fingerprint=host_key,
+    )
+    job = _route_job()
+    job["context"] = {
+        "workspace_container": {
+            "status": "ready",
+            "provisioner": "k8s",
+            "pod_ip": "10.0.0.9",
+            "_runtime_incarnation": "pod-uid-b",
+            "_snapshot_restore_required": restore_required,
+        },
+    }
+    database = _RouteDB(job)
+    runner = _RecordingRunner()
+
+    class CleanupStore:
+        _synthetic_legacy_only = True
+
+        async def acquire_cleanup_permit(self, **kwargs):
+            return SimpleNamespace(allowed=True, admission_id=kwargs["request_id"])
+
+        async def complete_cleanup_permit(self, admission_id, *, outcome):
+            assert outcome == "completed"
+            return True
+
+    monkeypatch.setattr(orchestrator.main.app.state.resources, "postgres_db", database)
+    original_dependencies = completion_composition.completion_effect_dependencies
+    monkeypatch.setattr(
+        completion_composition,
+        "completion_effect_dependencies",
+        lambda resources: dataclasses.replace(
+            original_dependencies(resources), recovery_store=CleanupStore()
+        ),
+    )
+    provisioner = container_provisioner_module.container_provisioner
+    monkeypatch.setattr(
+        provisioner,
+        "capture_terminal_workspace_identity",
+        AsyncMock(return_value=workspace_identity),
+    )
+    release = AsyncMock(return_value=True)
+    monkeypatch.setattr(provisioner, "release_workspace", release)
+    legacy_cleanup = AsyncMock(side_effect=AssertionError("must stay UID fenced"))
+    monkeypatch.setattr(
+        thread_retirement_module.ThreadRetirementOperations,
+        "archive_and_cleanup_workspace",
+        legacy_cleanup,
+    )
+
+    result = await b08_helpers.run_completion_workspace_teardown(JOB_ID, runner)
+
+    assert result == {
+        "actions": ["k8s workspace released"],
+        "teardown_disposition": "completed",
+    }
+    release.assert_awaited_once()
+    owner, *_ = release.await_args.args
+    assert owner == WorkspaceOwner.job(JOB_ID)
+    kwargs = release.await_args.kwargs
+    common = {
+        "teardown_identity": workspace_identity,
+        "expected_runtime_incarnation": "pod-uid-b",
+        "expected_host_key_fingerprint": host_key,
+        "strict": True,
+    }
+    assert {name: kwargs[name] for name in common} == common
+    if restore_required:
+        assert kwargs["capture_snapshot"] is False
+        assert kwargs["require_snapshot"] is False
+        assert "strict_terminal_snapshot" not in kwargs
+        assert "terminal_snapshot_generation" not in kwargs
+        assert "terminal_snapshot_created_at" not in kwargs
+    else:
+        assert "capture_snapshot" not in kwargs
+        assert kwargs["require_snapshot"] is True
+        assert kwargs["strict_terminal_snapshot"] is True
+        assert kwargs["terminal_snapshot_generation"] == COMMAND_ID
+        assert kwargs["terminal_snapshot_created_at"]
+    legacy_cleanup.assert_not_awaited()

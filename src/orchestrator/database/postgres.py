@@ -37502,6 +37502,7 @@ class PostgresDB:
         completion_commands_enabled: bool = False,
         lift_operator_pause_hold: str | None = None,
         owner_resume_user_id: UUID | str | None = None,
+        keep_workspace_container: bool = False,
     ) -> bool:
         """Prepare an explicit worker resume that needs K8s reprovisioning.
 
@@ -37509,6 +37510,11 @@ class PostgresDB:
         runnable queue row is exposed until the leader provisions and attests
         the replacement workspace.  Queue-first serialization prevents a
         concurrent claimant/admission pass from observing a torn intent.
+
+        ``keep_workspace_container`` keeps ``context.workspace_container`` as
+        it is (every other guard still applies): a workspace the dispatcher's
+        wake must restore or settle first is the record the wake works from,
+        and a live one cannot be moved aside.
         """
 
         if workspace_context_key not in {"vm", "workspace_container"}:
@@ -37582,7 +37588,8 @@ class PostgresDB:
                         f"""
                         UPDATE jobs
                            SET context = CASE
-                                WHEN $2::text='workspace_container' AND (context->'workspace_container' ? 'recovery_cleanup'
+                                WHEN $2::text='workspace_container' AND ($4::boolean
+                                    OR context->'workspace_container' ? 'recovery_cleanup'
                                     OR {container_retained_projection_sql("context")}) THEN context
                                 WHEN COALESCE(context, '{{}}'::jsonb) ? $2::text
                                 THEN (COALESCE(context, '{{}}'::jsonb) - $2::text)
@@ -37614,6 +37621,7 @@ class PostgresDB:
                         job_uuid,
                         workspace_context_key,
                         expected_status,
+                        bool(keep_workspace_container),
                     )
                     if shed is None:
                         raise _ResumeCASLostError

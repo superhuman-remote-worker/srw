@@ -3914,3 +3914,85 @@ class TestIdleReleaseQueue:
             "paused, no volume, no address",
             "reviewing, no volume, no address",
         ]
+
+
+# =============================================================================
+# A Pod whose restore marker is set holds only part of the home
+# =============================================================================
+
+
+class TestRestoringWorkspace:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("switch", ["off", "on"])
+    @pytest.mark.parametrize("status", ["paused", "pending_review", "processing"])
+    async def test_a_restoring_workspace_is_not_reapable(
+        self, monkeypatch, switch, status
+    ):
+        if switch == "on":
+            monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        else:
+            monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        # Without an address the reaper never asks whether the Pod is dirty:
+        # only the marker keeps this one.
+        restoring = _waiting_job(
+            _job_id(1),
+            job_status=status,
+            workspace_status="ready",
+            restore_required=True,
+            pod_ip=None,
+        )
+        restored = _waiting_job(
+            _job_id(2),
+            job_status=status,
+            workspace_status="ready",
+            restore_required=False,
+            pod_ip=None,
+        )
+        for mgr, _ in (_manager_with(None), _manager_with(_release_service())):
+            assert await mgr.is_reapable(restoring) is False
+            if status != "processing" and not (
+                switch == "on" and mgr._idle_release is not None
+            ):
+                assert await mgr.is_reapable(restored) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+    async def test_a_finished_jobs_pod_with_the_marker_is_still_reaped(
+        self, monkeypatch, status
+    ):
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        mgr, _ = _manager_with(None)
+        inst = _waiting_job(
+            _job_id(1), job_status=status, restore_required=True, pod_ip=None
+        )
+        assert await mgr.is_reapable(inst) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("workspace", "expected"),
+        [
+            ({"status": "ready", "_snapshot_restore_required": True}, True),
+            ({"status": "suspended", "_snapshot_restore_required": True}, True),
+            ({"status": "ready", "_snapshot_restore_required": False}, False),
+            ({"status": "ready"}, False),
+            ({"status": "ready", "_snapshot_restore_required": "true"}, False),
+        ],
+    )
+    async def test_list_instances_reports_the_restore_marker(self, workspace, expected):
+        pod = _make_pod(
+            "workspace-abc",
+            labels={"srw/job-id": "job-uuid-1", "srw.io/component": "agent-workspace"},
+        )
+        job = {
+            "id": "job-uuid-1",
+            "status": "paused",
+            "context": {"workspace_container": {**workspace, "pod_ip": "10.0.0.7"}},
+        }
+        mgr, *_ = _make_manager(pods=[pod], job_rows={"job-uuid-1": job})
+        with patch(
+            "orchestrator.services.lifecycle.workspace_manager.asyncio.to_thread",
+            side_effect=_fake_to_thread,
+        ):
+            [inst] = await mgr.list_instances()
+        assert inst.metadata["workspace_status"] == workspace["status"]
+        assert inst.metadata["restore_required"] is expected
