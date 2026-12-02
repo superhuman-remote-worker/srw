@@ -399,6 +399,13 @@ RUNNING_PARENT_WORKSPACE = {
     for key, value in NOT_RESTORED_PARENT_WORKSPACE.items()
     if key != "_snapshot_restore_required"
 }
+#: The parent's workspace restored onto a new Pod (B), while its release
+#: record still names the Pod the release deleted (``PARENT_POD_UID``).
+RESTORED_ON_A_NEW_POD_PARENT_WORKSPACE = {
+    **NOT_RESTORED_PARENT_WORKSPACE,
+    "_runtime_incarnation": "7e6d5c4b-3a29-4180-9f8e-0d1c2b3a4f5e",
+    "_snapshot_restore_required": False,
+}
 RESTORE_FAILURE = "snapshot extraction failed on restore"
 
 
@@ -654,6 +661,25 @@ class TestScholarWakesItsParent:
 
         woken.assert_not_awaited()
         wire["ensure"].assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_release_record_of_another_pod_does_not_hold_the_scholar(
+        self, monkeypatch, scholar_job, wire
+    ):
+        # The re-review's row: the wake leaves a record of another Pod alone
+        # and answers READY, so a scholar that asked it would wait for ever.
+        self._parent(
+            monkeypatch,
+            RESTORED_ON_A_NEW_POD_PARENT_WORKSPACE,
+            idle_release=_open_release_record("settling"),
+        )
+        woken = self._wake(monkeypatch, WakeResult(WakeState.READY))
+
+        assert await self._provision(scholar_job) == "promoted"
+
+        woken.assert_not_awaited()
+        wire["ensure"].assert_awaited_once()
+        assert wire["ensure"].await_args.kwargs["current_status"] == "ready"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])

@@ -417,6 +417,46 @@ class TestResumeThroughTheWake:
         store.queue_job_for_resume.assert_not_awaited()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("lane", ["pinned", "stateless"])
+    async def test_a_release_record_of_another_pod_does_not_hold_the_resume(
+        self, tmp_path, lane
+    ):
+        operations = _resume_operations(tmp_path)
+        # A restore made the current Pod; the record left over names the Pod
+        # the release deleted. The wake leaves it alone and answers READY.
+        job = _waiting_job(
+            lane,
+            workspace_container={
+                **LIVE_CONTAINER,
+                "_runtime_incarnation": RESTORE_POD,
+                "_snapshot_restore_required": False,
+            },
+            idle_release=_open_release("settling"),
+        )
+
+        result = await operations.resume_job_internal(
+            JOB_ID, user={"id": "user-a"}, job=job
+        )
+
+        store = operations.dependencies.store
+        store.prepare_stateless_job_for_workspace_resume.assert_not_awaited()
+        if lane == "pinned":
+            assert result == {
+                "status": "resumed",
+                "job_id": JOB_ID,
+                "agent_id": AGENT_ID,
+            }
+            operations.dependencies.resume_job_on_agent.assert_awaited_once()
+            store.queue_job_for_resume.assert_not_awaited()
+        else:
+            assert result == {
+                "status": "queued",
+                "message": "Stateless job queued for worker claim",
+                "job_id": JOB_ID,
+            }
+            store.queue_stateless_job_for_resume.assert_awaited_once()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(("lane", "commands"), LANES)
     async def test_resume_of_a_workspace_that_is_not_restored_goes_through_the_dispatcher(
         self, tmp_path, lane, commands

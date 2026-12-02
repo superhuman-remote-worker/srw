@@ -655,6 +655,14 @@ RESTORED_PARENT_WORKSPACE = {
     "_runtime_incarnation": PARENT_POD_UID,
     "_snapshot_restore_required": False,
 }
+#: The parent's workspace restored onto a new Pod (B), while its release
+#: record still names the Pod the release deleted (``PARENT_POD_UID``): a
+#: capture replaced the archive after the release's verify, so the record
+#: stayed.
+RESTORED_ON_A_NEW_POD_PARENT_WORKSPACE = {
+    **RESTORED_PARENT_WORKSPACE,
+    "_runtime_incarnation": "7e6d5c4b-3a29-4180-9f8e-0d1c2b3a4f5e",
+}
 #: A running parent Pod that was never released.
 RUNNING_PARENT_WORKSPACE = {
     **READY_CONTAINER,
@@ -777,6 +785,29 @@ class TestParentWorkspaceWake:
     async def test_subjob_of_a_ready_parent_is_unchanged(self, patch_get_job, wake):
         parent = patch_get_job(_parent_row(RESTORED_PARENT_WORKSPACE)).return_value
         woken = wake(WakeResult(WakeState.WAKING))
+        job = _subjob(_inherited())
+
+        assert await self._resolve(job) == ("proceed", None)
+
+        woken.assert_not_awaited()
+        assert (
+            job["context"]["workspace_container"]
+            == parent["context"]["workspace_container"]
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_release_record_of_another_pod_does_not_hold_the_subjob(
+        self, patch_get_job, wake
+    ):
+        # The re-review's row: the wake leaves a record of another Pod alone
+        # and answers READY, so a subjob that asked it would wait for ever.
+        parent = patch_get_job(
+            _parent_row(
+                RESTORED_ON_A_NEW_POD_PARENT_WORKSPACE,
+                idle_release=_open_release_record("settling"),
+            )
+        ).return_value
+        woken = wake(WakeResult(WakeState.READY))
         job = _subjob(_inherited())
 
         assert await self._resolve(job) == ("proceed", None)

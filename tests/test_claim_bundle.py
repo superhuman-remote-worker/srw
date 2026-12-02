@@ -1253,6 +1253,64 @@ async def test_the_worker_claim_refuses_a_job_under_restore(monkeypatch, marker,
 
 
 @pytest.mark.asyncio
+async def test_the_worker_claim_admits_a_job_under_a_release_record_of_another_pod(
+    monkeypatch,
+):
+    """A restore made the job's current Pod; the release record left over
+    names the Pod the release deleted. The wake leaves that record alone and
+    answers READY, so neither fence (the first read nor the final re-read)
+    refuses the job for it."""
+    from orchestrator import main as orch_main
+
+    row = dict(LEASED_ROW, unit_kind="worker_batch")
+    job = {
+        "id": UNIT_ID,
+        "execution_lane": "stateless",
+        "config_override": {"workspace": {"backend": "sandbox"}},
+        "context": _worker_job_context(
+            {
+                "status": "ready",
+                "provisioner": "k8s",
+                "pod_ip": "10.0.0.8",
+                "_snapshot_restore_required": False,
+            },
+            idle_release={
+                **OPEN_IDLE_RELEASE,
+                "phase": "settling",
+                "runtime_incarnation": "33333333-3333-4333-8333-333333333333",
+            },
+        ),
+    }
+    db = FakeDB(run_queue_row=row, thread=None, job=job)
+    monkeypatch.setattr(access_module, "require_internal", AsyncMock())
+    monkeypatch.setattr(orch_main.app.state.resources, "postgres_db", db)
+    built = job_runtime_module.JobStartRequest(job_id=UNIT_ID, description="work")
+    builder = AsyncMock(return_value=built)
+    monkeypatch.setattr(job_start_bundle, "build_job_start_request", builder)
+    monkeypatch.setattr(
+        job_workspace_authority,
+        "resolve_subjob_inherited_workspace",
+        AsyncMock(return_value=("proceed", None)),
+    )
+    attest = _patch_worker_attestation(monkeypatch, orch_main)
+
+    out = await unit_claim_bundle.claim_bundle_for_unit(
+        UNIT_ID,
+        lease_token=7,
+        pod_name=POD_NAME,
+        pod_uid=POD_UID,
+        dependencies=sessions_composition.unit_claim_bundle_dependencies(
+            orch_main.app.state.resources
+        ),
+    )
+
+    builder.assert_awaited_once()
+    assert attest.await_count == 2
+    assert out["job"]["job_id"] == UNIT_ID
+    assert out["job"]["workspace_runtime_incarnation"] == WORKSPACE_RUNTIME
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("container", "extra"),
     [

@@ -66,6 +66,7 @@ from tests.test_container_idle_release_real_postgres import (
 from tests import test_b11_job_dispatcher as dispatch_tests
 from tests.test_container_idle_wait_real_postgres import (
     job_row,
+    move_to_a_new_pod,
     set_status,
     write_past_the_guards,
 )
@@ -1360,6 +1361,43 @@ async def test_the_stateless_queue_holds_the_batch_when_a_release_record_appeare
     ]
     assert (await worker_unit(db, w))["state"] == "done"
     assert (await job_row(db, w.job_id))["status"] == "paused"
+
+
+@pytest.mark.asyncio
+async def test_the_stateless_queue_does_not_hold_the_batch_for_a_record_of_another_pod(
+    db,
+):
+    """The release settled on its Pod; a capture replaced the archive after
+    its verify, so the record stayed, and a restore made a new Pod. The wake
+    leaves that record alone and answers READY: the queue does not hold the
+    worker batch for it."""
+    w = await waiting_pod_job(db)
+    await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", w.job_id)
+    record = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord)
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,'{idle_release,phase}',"
+        "to_jsonb('settling'::text)) WHERE id=$1",
+        w.job_id,
+    )
+    new_pod, _ = await move_to_a_new_pod(db, w.job_id)
+    context = (await job_row(db, w.job_id))["context"]
+    assert context["idle_release"]["runtime_incarnation"] == w.runtime
+    assert context["workspace_container"]["_runtime_incarnation"] == new_pod
+
+    assert await db.queue_stateless_job_for_resume(
+        str(w.job_id),
+        {"queued_feedback": REPLY},
+        expected_status="pending_review",
+    )
+
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["context"]["queued_feedback"] == REPLY
+    # The record is left as it was, and the worker batch is runnable at once.
+    assert row["context"]["idle_release"]["phase"] == "settling"
+    assert (await worker_unit(db, w))["state"] == "queued"
 
 
 @pytest.mark.asyncio

@@ -48,6 +48,7 @@ from enum import Enum
 from typing import Any, Mapping
 
 from orchestrator.services.container_idle_release_store import (
+    IdleReleaseRecord,
     abandon_idle_release,
     finish_idle_release,
     idle_release_age_seconds,
@@ -131,15 +132,25 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     True when the job's own Kubernetes ``workspace_container`` has status
     ``suspended``, ``restoring`` or ``retiring_process_zero``, or its restore
     marker is ``True`` whatever the status; or ``context.workspace_restore``
-    is held; or ``context.idle_release`` holds an open record (phase not
-    ``released``). A subjob that rides its parent's workspace owns none: a
-    workspace a caller overlaid onto its context is the parent's, and so are
-    its records, so the answer is False (``stateless_worker_workspace_owner``
-    names the owner). A job whose contract assigns the VM tier has no
-    container to wake: the container it ran in before a VM upgrade is left
-    until the job ends, and a hold or release record on it is the release's
-    own to settle, so the answer is False (``job_needs_vm``; a malformed
-    contract is not the VM tier).
+    is held (with or without a workspace); or ``context.idle_release`` holds
+    an open record of the current Pod (:func:`_open_release_of_current_pod`,
+    the test the wake settles records by). A record of another Pod, or a
+    record without a Kubernetes workspace, holds nothing: the wake leaves it
+    alone and answers ``READY`` for a restored ``ready`` Pod, so a caller
+    that waited for it would wait for ever. A subjob that rides its parent's
+    workspace owns none: a workspace a caller overlaid onto its context is
+    the parent's, and so are its records, so the answer is False
+    (``stateless_worker_workspace_owner`` names the owner). A job whose
+    contract assigns the VM tier has no container to wake: the container it
+    ran in before a VM upgrade is left until the job ends, and a hold or
+    release record on it is the release's own to settle, so the answer is
+    False (``job_needs_vm``; a malformed contract is not the VM tier).
+
+    For a job that has not ended, a row read after the wake answered
+    ``READY`` (without ``retry_held``) needs no wake, unless something was
+    written in between. A job that ended is outside this: the wake leaves its
+    records alone, and an open record of its Pod still holds it here, so a
+    control that would make it runnable again queues it for the wake.
     """
     if stateless_worker_workspace_owner(dict(job)).id != str(job.get("id")):
         return False
@@ -155,8 +166,30 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     restore_record = context.get(RESTORE_KEY)
     if isinstance(restore_record, dict) and restore_record.get("held") is True:
         return True
+    return _open_release_of_current_pod(context) is not None
+
+
+def _open_release_of_current_pod(context: dict) -> IdleReleaseRecord | None:
+    """The job's open release record when it names its current Pod.
+
+    ``context`` is the job's decoded context. None without a Kubernetes
+    ``workspace_container``, without a record that parses, for a record in
+    phase ``released``, and for a record of another Pod: its
+    ``runtime_incarnation`` is not the workspace's ``_runtime_incarnation``
+    (a restore made a new Pod after the release deleted the one it names).
+    :func:`job_workspace_needs_wake` and the wake's ``_settle_open_release``
+    both ask this, so a record holds a job that has not ended exactly when
+    the wake settles it.
+    """
+    workspace = context.get("workspace_container")
+    if not isinstance(workspace, dict) or workspace.get("provisioner") != "k8s":
+        return None
     record = idle_release_from_context(context)
-    return record is not None and record.phase != "released"
+    if record is None or record.phase == "released":
+        return None
+    if workspace.get("_runtime_incarnation") != record.runtime_incarnation:
+        return None
+    return record
 
 
 #: Answers for a job queued because its own workspace goes through the wake
@@ -186,11 +219,16 @@ def workspace_wake_message(job: Mapping[str, Any], *, hold_reset: bool) -> str:
     """The answer for a job queued because its own workspace needs the wake.
 
     ``hold_reset`` says the caller (the Resume control) reset a held restore.
-    "Kept" is said only of an open release record before it settles, on a
-    workspace that still runs (``ready``, restore marker not set): the wake
-    drops the record and the workspace stays. Every other row is asleep, being
-    put to sleep, being restored or being retired, and is restored before the
-    agent continues.
+    "Kept" is said only of an open release record of the current Pod before
+    it settles, on a workspace that still runs (``ready``, restore marker not
+    set, not held): the wake drops the record and the workspace stays. Both
+    callers (the controls' and the manual assignment's queue for the wake)
+    ask only for a row :func:`job_workspace_needs_wake` holds. On such a row
+    whose workspace is ``ready``, without the marker and not held, only an
+    open record of the current Pod can have made the predicate True, so a
+    record of another Pod never reaches "kept". Every other row is asleep,
+    being put to sleep, being restored or being retired, and is restored
+    before the agent continues.
     """
     context = _context(job)
     restore = context.get(RESTORE_KEY)
@@ -277,14 +315,11 @@ async def _settle_open_release(
     """Finish or drop an open release record that names the current Pod.
 
     Returns the answer when the wake must wait, None when it goes on. A
-    record of another Pod, or one in phase ``released``, is left alone.
+    record of another Pod, or one in phase ``released``, is left alone
+    (:func:`_open_release_of_current_pod`, which the predicate asks too).
     """
-    record = idle_release_from_context(context)
-    if (
-        record is None
-        or record.phase == "released"
-        or workspace.get("_runtime_incarnation") != record.runtime_incarnation
-    ):
+    record = _open_release_of_current_pod(context)
+    if record is None:
         return None
     status = workspace.get("status")
     if (

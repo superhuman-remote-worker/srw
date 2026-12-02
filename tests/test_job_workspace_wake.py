@@ -626,12 +626,14 @@ async def test_a_slow_new_pod_is_continued(writes, inline):
             True,
             id="open-record",
         ),
+        # S41: a record of another Pod is the wake's to leave alone, and so
+        # it holds nothing.
         pytest.param(
             job(
                 ws=workspace("ready"),
                 idle_release=release_record("settling", pod=OTHER_POD),
             ),
-            True,
+            False,
             id="open-record-of-another-pod",
         ),
         pytest.param(job(ws=workspace("ready")), False, id="ready"),
@@ -674,6 +676,62 @@ async def test_a_slow_new_pod_is_continued(writes, inline):
     ],
 )
 def test_job_workspace_needs_wake(row, needs):
+    assert job_workspace_needs_wake(row) is needs
+
+
+@pytest.mark.parametrize(
+    ("row", "needs"),
+    [
+        # The row a capture that replaced the archive after the release's
+        # verify leaves: the restore made Pod B and is done; the record names
+        # Pod A, which the release deleted.
+        pytest.param(
+            job(
+                status="waiting",
+                ws=workspace("ready", marker=False, pod=OTHER_POD),
+                idle_release=release_record("settling"),
+            ),
+            False,
+            id="restored-under-a-record-of-another-pod",
+        ),
+        pytest.param(
+            job(
+                status="waiting",
+                ws=workspace("ready", marker=False),
+                idle_release=release_record("settling"),
+            ),
+            True,
+            id="restored-under-a-record-of-its-own-pod",
+        ),
+        pytest.param(
+            job(idle_release=release_record("recorded")),
+            False,
+            id="open-record-without-a-workspace",
+        ),
+        pytest.param(
+            job(
+                ws=workspace("ready", provisioner="docker"),
+                idle_release=release_record("recorded"),
+            ),
+            False,
+            id="open-record-without-a-kubernetes-workspace",
+        ),
+        pytest.param(
+            job(
+                ws=workspace("ready", pod=None),
+                idle_release=release_record("recorded"),
+            ),
+            False,
+            id="open-record-on-a-workspace-without-a-pod",
+        ),
+        pytest.param(
+            job(**{RESTORE_KEY: {"held": True}}),
+            True,
+            id="held-without-a-workspace",
+        ),
+    ],
+)
+def test_an_open_release_record_holds_only_the_job_whose_pod_it_names(row, needs):
     assert job_workspace_needs_wake(row) is needs
 
 
@@ -770,6 +828,84 @@ def test_a_malformed_contract_keeps_the_containers_wake():
     assert job_needs_vm(row) is False
 
     assert job_workspace_needs_wake(row) is True
+
+
+#: Rows of a job that has not ended for which the wake answers READY without
+#: ``retry_held``, and how its writes leave the record.
+READY_ROWS = [
+    pytest.param(job(ws=workspace("ready")), id="ready"),
+    pytest.param(job(ws=workspace("ready", marker=False)), id="restored"),
+    pytest.param(
+        job(ws=workspace("ready"), **{RESTORE_KEY: {"attempts": 2, "held": False}}),
+        id="counted-not-held",
+    ),
+    pytest.param(
+        job(ws=workspace("ready"), idle_release=release_record("released")),
+        id="released-record",
+    ),
+    pytest.param(
+        job(ws=workspace("ready"), idle_release={"phase": "quiesced"}),
+        id="unreadable-record",
+    ),
+    pytest.param(
+        job(ws=workspace("ready"), idle_release=release_record("recorded")),
+        id="older-recorded-record-dropped",
+    ),
+    *(
+        pytest.param(
+            job(ws=workspace("ready"), idle_release=release_record(phase)),
+            id=f"{phase}-record-dropped",
+        )
+        for phase in ("quiesced", "captured", "verified", "settling")
+    ),
+    *(
+        pytest.param(
+            job(
+                ws=workspace("ready", marker=False, pod=OTHER_POD),
+                idle_release=release_record(phase),
+            ),
+            id=f"{phase}-record-of-another-pod",
+        )
+        for phase in ("recorded", "quiesced", "captured", "verified", "settling")
+    ),
+    pytest.param(
+        job(ws=workspace("ready", pod=None), idle_release=release_record("captured")),
+        id="record-on-a-workspace-without-a-pod",
+    ),
+    *(
+        pytest.param(upgraded_job(**leftover.values[0]), id=f"vm-{leftover.id}")
+        for leftover in VM_LEFTOVERS
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_status", ["paused", "pending_review", "waiting"])
+@pytest.mark.parametrize("row", READY_ROWS)
+async def test_after_ready_the_row_needs_no_wake(writes, row, job_status):
+    """On a fresh row, whenever the wake answers READY (without
+    ``retry_held``), the row as the wake left it needs no wake: a caller that
+    reads it again goes on. A job that ended is not in this list: the wake
+    leaves its records alone, and every caller turns a finished job away
+    before it asks the wake."""
+    row = copy.deepcopy(row)
+    row["status"] = job_status
+    store = FakeStore(row)
+
+    async def abandon(_store, *, job_id, release_id, reason, durations_ms):
+        # As the store does: the record moves to ``last_idle_release``.
+        context = store.row["context"]
+        context["last_idle_release"] = context.pop("idle_release")
+        return True
+
+    writes.abandon.side_effect = abandon
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(WakeState.READY)
+
+    assert job_workspace_needs_wake(await store.get_job(JOB_ID)) is False
+    restorer.restore.assert_not_awaited()
+    writes.reset.assert_not_awaited()
 
 
 @pytest.mark.asyncio

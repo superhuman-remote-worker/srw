@@ -538,16 +538,30 @@ class TestManualAssignmentThroughTheWake:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("commands", [False, True], ids=["commands_off", "on"])
+    @pytest.mark.parametrize(
+        "context",
+        [
+            {
+                "workspace_container": LIVE_POD,
+                "idle_release": {**OPEN_RELEASE, "phase": "released"},
+            },
+            # A restore made the current Pod; the record left over names the
+            # Pod the release deleted, which the wake leaves alone.
+            {
+                "workspace_container": {
+                    **LIVE_POD,
+                    "_runtime_incarnation": "22222222-2222-4222-8222-222222222222",
+                    "_snapshot_restore_required": False,
+                },
+                "idle_release": {**OPEN_RELEASE, "phase": "settling"},
+            },
+        ],
+        ids=["released_record", "open_record_of_another_pod"],
+    )
     async def test_a_healthy_job_is_unchanged(
-        self, collaborators, monkeypatch, commands
+        self, collaborators, monkeypatch, commands, context
     ):
-        _assignable(
-            collaborators,
-            monkeypatch,
-            commands=commands,
-            workspace_container=LIVE_POD,
-            idle_release={**OPEN_RELEASE, "phase": "released"},
-        )
+        _assignable(collaborators, monkeypatch, commands=commands, **context)
         db = main.app.state.resources.postgres_db
 
         result = await control_seams.assign_job_to_agent(MagicMock(), JOB_ID, AGENT_ID)
