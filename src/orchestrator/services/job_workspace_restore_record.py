@@ -18,9 +18,11 @@ A pending notice reaches the agent as two keys, ``workspace_notice`` and
 feedback of each lane. The agent records
 ``context_delivery_key("workspace_notice", text, delivery_id=notice_id)`` in
 its ``delivered_feedback_keys``, so a repeated delivery adds nothing. The
-notice is cleared once the agent took it: on the pinned lane when the agent
-accepted the start or resume, on the stateless lane when the worker
-acknowledges the checkpoint that holds that key (:func:`delivered_notice_ids`).
+key names and the delivery kind are defined once, in
+``shared.workspace_restore_notice``. The notice is cleared once the agent
+took it: on the pinned lane when the agent accepted the start or resume, on
+the stateless lane when the worker acknowledges the checkpoint that holds
+that key (:func:`delivered_notice_ids`).
 
 Every write is one statement or one short transaction under the job's row
 lock and changes only this key; :func:`record_restore_success` also removes a
@@ -38,11 +40,14 @@ from typing import Any
 from uuid import UUID, uuid4
 
 from shared.job_steering import context_delivery_key
-from shared.workspace_restore_notice import workspace_notice
+from shared.workspace_restore_notice import (
+    NOTICE_DELIVERY_KIND,
+    NOTICE_ID_KEY,
+    NOTICE_TEXT_KEY,
+    workspace_notice,
+)
 
 RESTORE_KEY = "workspace_restore"
-#: The delivery kind of the agent's key for a notice.
-NOTICE_DELIVERY_KIND = "workspace_notice"
 
 _ERROR_MAX_CHARS = 300
 _ZERO_RECORD = {"attempts": 0, "last_error": None, "held": False, "held_at": None}
@@ -170,7 +175,10 @@ async def record_kept_after_release_on_conn(conn, *, job_id: str) -> None:
 
     The stored record (the zero record when the job has none) gains
     ``notice_pending=True``, a new ``notice_id`` and ``source="kept"``; its
-    counters are left as they are. One statement.
+    counters are left as they are. A restore notice the agent was not told
+    yet (``source="snapshot"``, ``notice_pending=True``) is left as it is:
+    that restore lost files, so "Its files are unchanged" would be false, and
+    the restore notice already says that processes are gone. One statement.
     """
     notice = {"notice_pending": True, "notice_id": str(uuid4()), "source": "kept"}
     await conn.execute(
@@ -182,10 +190,12 @@ async def record_kept_after_release_on_conn(conn, *, job_id: str) -> None:
                         THEN context->'workspace_restore'
                         ELSE $2::jsonb END || $3::jsonb)
          WHERE id = $1
+           AND NOT COALESCE(context->'workspace_restore' @> $4::jsonb, false)
         """,
         _job_uuid(job_id),
         json.dumps(_ZERO_RECORD),
         json.dumps(notice),
+        json.dumps({"source": "snapshot", "notice_pending": True}),
     )
 
 
@@ -259,7 +269,7 @@ def pending_notice_fields(context: Any) -> dict[str, str]:
     if notice is None:
         return {}
     notice_id, text = notice
-    return {"workspace_notice": text, "workspace_notice_id": notice_id}
+    return {NOTICE_TEXT_KEY: text, NOTICE_ID_KEY: notice_id}
 
 
 def delivered_notice_ids(delivery_keys: Iterable[Any] | None) -> list[str]:

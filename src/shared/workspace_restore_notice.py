@@ -14,6 +14,16 @@ I/O. ``restore`` is the job's ``context.workspace_restore``
 
 from __future__ import annotations
 
+#: The two keys that carry a pending notice to the agent on both lanes: in
+#: the start's ``context`` (and so the agent's job metadata), in the resume
+#: request, and in the resume metadata the agent's routes build from it.
+NOTICE_TEXT_KEY = "workspace_notice"
+NOTICE_ID_KEY = "workspace_notice_id"
+#: The kind of the agent's delivery key for a notice:
+#: ``context_delivery_key(NOTICE_DELIVERY_KIND, text, delivery_id=notice_id)``
+#: (``shared.job_steering``).
+NOTICE_DELIVERY_KIND = "workspace_notice"
+
 RESTORED_NOTICE = (
     "Your workspace was asleep and has been restored from its saved copy. "
     "The files in your home folder are back, except the contents of "
@@ -48,4 +58,11 @@ def workspace_notice(restore: dict | None) -> tuple[str, str] | None:
     return notice_id, text
 
 
-__all__ = ["KEPT_NOTICE", "RESTORED_NOTICE", "workspace_notice"]
+__all__ = [
+    "KEPT_NOTICE",
+    "NOTICE_DELIVERY_KIND",
+    "NOTICE_ID_KEY",
+    "NOTICE_TEXT_KEY",
+    "RESTORED_NOTICE",
+    "workspace_notice",
+]

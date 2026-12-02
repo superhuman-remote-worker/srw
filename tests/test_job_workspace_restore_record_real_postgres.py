@@ -340,6 +340,65 @@ async def test_kept_after_release_arms_the_other_notice(db):
     }
 
 
+@pytest.mark.asyncio
+async def test_kept_leaves_a_restore_notice_the_agent_was_not_told_yet(db):
+    # A restore lost node_modules; "Its files are unchanged" would be false.
+    job_id = await plain_job(db)
+    await record_restore_success(db, job_id=str(job_id))
+    before = await job_row(db, job_id)
+    assert before["context"][RESTORE_KEY]["source"] == "snapshot"
+
+    await record_kept_after_release(db, job_id=str(job_id))
+
+    assert await job_row(db, job_id) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("earlier", ["snapshot", "kept"])
+async def test_kept_replaces_a_notice_that_was_told_or_was_kept(db, earlier):
+    job_id = await plain_job(db)
+    if earlier == "snapshot":
+        await record_restore_success(db, job_id=str(job_id))
+        told = await read_restore_record(db, job_id=str(job_id))
+        assert await clear_restore_notice(
+            db, job_id=str(job_id), notice_id=told["notice_id"]
+        )
+    else:
+        await record_kept_after_release(db, job_id=str(job_id))
+    earlier_record = await read_restore_record(db, job_id=str(job_id))
+
+    await record_kept_after_release(db, job_id=str(job_id))
+
+    restore = await read_restore_record(db, job_id=str(job_id))
+    assert (restore["source"], restore["notice_pending"]) == ("kept", True)
+    assert restore["notice_id"] != earlier_record["notice_id"]
+    assert str(UUID(restore["notice_id"])) == restore["notice_id"]
+    assert without(restore, "source", "notice_pending", "notice_id") == without(
+        earlier_record, "source", "notice_pending", "notice_id"
+    )
+
+
+@pytest.mark.asyncio
+async def test_abandon_leaves_a_restore_notice_the_agent_was_not_told_yet(
+    db, monkeypatch
+):
+    job_id, record = await job_with_a_release(db, monkeypatch, "quiesced")
+    await record_restore_success(db, job_id=str(job_id))
+    restore = (await job_row(db, job_id))["context"][RESTORE_KEY]
+
+    assert await abandon_idle_release(
+        db,
+        job_id=str(job_id),
+        release_id=record.release_id,
+        reason="capture_failed",
+        durations_ms={},
+    )
+
+    context = (await job_row(db, job_id))["context"]
+    assert "idle_release" not in context
+    assert context[RESTORE_KEY] == restore
+
+
 # --- abandon_idle_release arms the kept notice -------------------------------
 
 

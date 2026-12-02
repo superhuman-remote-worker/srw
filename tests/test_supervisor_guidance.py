@@ -455,6 +455,36 @@ class TestCheckpointCoupledAckEndpoint:
         clear.assert_awaited_once_with(db, job_id=JOB_ID, notice_id=notice_id)
 
     @pytest.mark.asyncio
+    async def test_a_failed_notice_clear_fails_the_ack(self):
+        """A 500 makes the worker's acker keep the keys and send them again
+        with the next checkpoint; the guidance move is idempotent."""
+
+        import orchestrator.main as om
+
+        notice_id = "6f1c2f0d-0a11-4c5e-9d43-8a3f0f535a10"
+        db = AsyncMock()
+        db.consume_job_guidance.return_value = 1
+        clear = AsyncMock(side_effect=RuntimeError("connection reset"))
+        with (
+            patch.object(om.app.state.resources, "postgres_db", db),
+            patch.object(job_guidance, "clear_restore_notice", clear),
+            pytest.raises(HTTPException) as exc,
+        ):
+            await _ack_job_guidance(
+                om,
+                MagicMock(),
+                JOB_ID,
+                messaging_module.GuidanceAckRequest(
+                    feedback_keys=[f"workspace_notice:id:{notice_id}"],
+                    checkpoint_id="cp-9",
+                ),
+            )
+
+        assert exc.value.status_code == 500
+        db.consume_job_guidance.assert_awaited_once()
+        clear.assert_awaited_once_with(db, job_id=JOB_ID, notice_id=notice_id)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("consumed", "status"),
         [(ValueError("checkpoint missing"), 409), (None, 404)],

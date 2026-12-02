@@ -38,6 +38,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: Starts the message :func:`reject_transition` adds. ``route_after_transition``
+#: sends a job whose last message carries it back to ``execute``.
+TRANSITION_REJECTED_MARKER = "[TRANSITION_REJECTED]"
+
 
 @dataclass
 class PredefinedTodo:
@@ -725,7 +729,7 @@ def reject_transition(
     # and trigger "Cannot have 2+ assistant messages at the end" errors
     # from strict LLM APIs (e.g., vLLM).
     error_msg = HumanMessage(
-        content=f"[TRANSITION_REJECTED] Phase transition rejected: {reason}\n\n"
+        content=f"{TRANSITION_REJECTED_MARKER} Phase transition rejected: {reason}\n\n"
         "Please fix the issue and try again.",
     )
 

@@ -142,6 +142,7 @@ from shared.runtime.core.loader import (
 )
 from shared.runtime.core.model_registry import family_of
 from agent.core.phase import (
+    TRANSITION_REJECTED_MARKER,
     handle_phase_transition,
     get_initial_strategic_todos,
     get_live_post_session_todos,
@@ -4768,18 +4769,31 @@ def _clear_completion_report_updates(
 # =============================================================================
 
 
+def requests_tool_calls(message: Any) -> bool:
+    """Whether ``message`` is an assistant message with tool calls.
+
+    As the last message it makes :func:`route_after_execute` choose
+    ``tools``.
+    """
+    return isinstance(message, AIMessage) and bool(getattr(message, "tool_calls", None))
+
+
+def rejects_transition(message: Any) -> bool:
+    """Whether ``message`` carries a rejected phase transition.
+
+    As the last message it makes ``route_after_transition``
+    (:func:`create_route_after_transition`) go back to ``execute``.
+    """
+    content = getattr(message, "content", "") or ""
+    return TRANSITION_REJECTED_MARKER in content
+
+
 def route_after_execute(state: UniversalAgentState) -> Literal["tools", "check_todos"]:
     """Route from execute based on tool calls."""
     messages = state.get("messages", [])
 
-    if not messages:
-        return "check_todos"
-
-    last_message = messages[-1]
-
-    if isinstance(last_message, AIMessage):
-        if hasattr(last_message, "tool_calls") and last_message.tool_calls:
-            return "tools"
+    if messages and requests_tool_calls(messages[-1]):
+        return "tools"
 
     return "check_todos"
 
@@ -5261,11 +5275,8 @@ def create_route_after_transition(
 
         # Check if transition was rejected (last message contains rejection marker)
         messages = state.get("messages", [])
-        if messages:
-            last_msg = messages[-1]
-            content = getattr(last_msg, "content", "") or ""
-            if "[TRANSITION_REJECTED]" in content:
-                return "execute"
+        if messages and rejects_transition(messages[-1]):
+            return "execute"
 
         # Default: transition succeeded, proceed to goal check
         return "check_goal"

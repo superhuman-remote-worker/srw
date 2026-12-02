@@ -49,6 +49,7 @@ from shared.backend_kinds import LITE_BACKENDS
 from shared.connectors.builtin import needs_knowledge_profile
 from shared.runtime.core.loader import canonical_config_name
 from shared.workspace_contract import WORKSPACE_RUNTIME_CONTEXT_KEY
+from shared.workspace_restore_notice import NOTICE_ID_KEY
 from shared.pinned_job_delivery import (
     pinned_job_delivery_proof,
     pinned_job_projection_digest,
@@ -127,7 +128,7 @@ async def _clear_delivered_workspace_notice(
         await clear_restore_notice(
             dependencies.store,
             job_id=job_id,
-            notice_id=notice_fields["workspace_notice_id"],
+            notice_id=notice_fields[NOTICE_ID_KEY],
         )
     except Exception:
         dependencies.logger.warning(

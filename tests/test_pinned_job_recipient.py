@@ -486,11 +486,20 @@ NOTICE_ID = "6f1c2f0d-0a11-4c5e-9d43-8a3f0f535a10"
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("client", "accepted"),
-    [(_MutationClient, True), (_RefusingClient, False)],
-    ids=["accepted", "refused"],
+    ("client", "commands", "confirmed", "accepted"),
+    [
+        (_MutationClient, False, None, True),
+        (_RefusingClient, False, None, False),
+        # With completion commands the owner is confirmed instead of the
+        # status write; the notice is cleared only after that confirmation.
+        (_MutationClient, True, True, True),
+        (_MutationClient, True, False, False),
+    ],
+    ids=["accepted", "refused", "commands_confirmed", "commands_stale"],
 )
-async def test_fresh_start_carries_a_pending_workspace_notice(client, accepted):
+async def test_fresh_start_carries_a_pending_workspace_notice(
+    client, commands, confirmed, accepted
+):
     """A paused job with no checkpoint whose workspace was released takes
     the fresh /job/start lane; the notice travels in ``context`` there."""
 
@@ -521,6 +530,7 @@ async def test_fresh_start_carries_a_pending_workspace_notice(client, accepted):
         context={"workspace_restore": record},
     )
     clear = AsyncMock(return_value=True)
+    confirm = AsyncMock(return_value=confirmed)
     with (
         patch.object(
             job_workspace_authority_module,
@@ -562,7 +572,12 @@ async def test_fresh_start_carries_a_pending_workspace_notice(client, accepted):
         ),
         patch.object(main.app.state.resources.postgres_db, "heartbeat", AsyncMock()),
         patch.object(
-            main.app.state.resources.settings, "completion_commands_enabled", False
+            main.app.state.resources.postgres_db,
+            "confirm_pinned_job_dispatch",
+            confirm,
+        ),
+        patch.object(
+            main.app.state.resources.settings, "completion_commands_enabled", commands
         ),
         patch.object(job_control_delivery_module, "clear_restore_notice", clear),
     ):
@@ -572,6 +587,10 @@ async def test_fresh_start_carries_a_pending_workspace_notice(client, accepted):
     assert url.endswith("/job/start")
     assert payload["context"]["workspace_notice"] == KEPT_NOTICE
     assert payload["context"]["workspace_notice_id"] == NOTICE_ID
+    if commands:
+        confirm.assert_awaited_once()
+    else:
+        confirm.assert_not_awaited()
     if accepted:
         clear.assert_awaited_once()
         assert clear.await_args.kwargs == {"job_id": JOB_ID, "notice_id": NOTICE_ID}

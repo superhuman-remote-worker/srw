@@ -5,14 +5,16 @@ were stopped.
 notice and records ``workspace_notice:id:<notice_id>`` in the same
 ``delivered_feedback_keys`` list the feedback uses, so a repeated delivery of
 the same notice adds nothing. It changes no decision field, and it never
-changes which node runs next: two routers read the last message
-(``route_after_execute`` for pending tool calls, ``route_after_transition``
-for a rejected transition), so at a pending node the notice goes in front of
-that message.
+changes which node runs next nor separates a tool call from its results: two
+routers read the last message (``route_after_execute`` for pending tool
+calls, ``route_after_transition`` for a rejected transition), so the notice
+goes in front of such a message and behind any other.
 
 The end-to-end tests drive a pinned ``process_job`` on a real LangGraph with
 the agent's state schema and its real ``route_entry`` and
-``route_after_execute``, and a real SQLite checkpoint.
+``route_after_execute``, and a real SQLite checkpoint. The stateless tests
+claim through the real ``_arm_worker_batch``: a stateless checkpoint takes
+the notice only in the arm's update through START.
 """
 
 from __future__ import annotations
@@ -32,11 +34,13 @@ import agent.api.app as primary_app
 import agent.api.dual_app as dual_app
 from agent.agent import UniversalAgent
 from agent.api.models import JobResumeRequest
+from agent.core.context import repair_tool_result_adjacency
+from agent.core.phase import reject_transition
 from agent.core.state import UniversalAgentState
 from agent.core.workspace import get_checkpoints_path
-from agent.graph import route_after_execute, route_entry
+from agent.graph import create_route_after_transition, route_after_execute, route_entry
 from orchestrator.services.job_workspace_restore_record import delivered_notice_ids
-from shared.job_steering import context_delivery_key
+from shared.job_steering import CheckpointSteeringAcker, context_delivery_key
 from shared.workspace_restore_notice import KEPT_NOTICE, RESTORED_NOTICE
 from tests.test_checkpoint_credential_strip import _agent as _pinned_agent
 from tests.test_resume_git_remote_wire import (
@@ -248,22 +252,29 @@ def test_the_orchestrator_reads_the_agents_key_back_to_the_notice_id():
 # =============================================================================
 
 
-def _graph_with_tools(checkpointer):
+def _graph_with_tools(checkpointer, *, calls=("call-1",), trace=None):
     """The agent's entry and tool routing around fake work nodes.
 
-    ``execute`` asks for one tool call first and finishes on its next turn;
-    ``tools`` answers the calls of the latest assistant message.
-    ``restore_from_feedback`` adds the feedback message, as the real node
-    does after its compaction.
+    ``execute`` asks for the tool ``calls`` (one assistant message, so
+    several calls are one parallel batch) first and finishes on its next
+    turn; ``tools`` answers every call of the latest assistant message in one
+    write, as the real tool node does. ``restore_from_feedback`` adds the
+    feedback message, as the real node does after its compaction. Each node
+    appends its name to ``trace``.
     """
 
+    ran = trace if trace is not None else []
+
     def init_workspace(_state):
+        ran.append("init_workspace")
         return {"initialized": True}
 
     def restore_todo_state(_state):
+        ran.append("restore_todo_state")
         return {"should_stop": False}
 
     def restore_from_feedback(state):
+        ran.append("restore_from_feedback")
         return {
             "messages": [
                 HumanMessage(content=f"[FEEDBACK_RESUME]\n\n{state['resume_feedback']}")
@@ -273,13 +284,15 @@ def _graph_with_tools(checkpointer):
         }
 
     def execute(state):
+        ran.append("execute")
         if not any(isinstance(m, AIMessage) for m in state["messages"]):
             return {
                 "messages": [
                     AIMessage(
                         content="",
                         tool_calls=[
-                            {"id": "call-1", "name": "shell", "args": {"cmd": "ls"}}
+                            {"id": call_id, "name": "shell", "args": {"cmd": "ls"}}
+                            for call_id in calls
                         ],
                     )
                 ]
@@ -287,6 +300,7 @@ def _graph_with_tools(checkpointer):
         return {"messages": [AIMessage(content="done")], "should_stop": True}
 
     def tools(state):
+        ran.append("tools")
         call = next(m for m in reversed(state["messages"]) if isinstance(m, AIMessage))
         return {
             "messages": [
@@ -295,8 +309,10 @@ def _graph_with_tools(checkpointer):
             ]
         }
 
-    def check_todos(_state):
-        return {}
+    def check_todos(state):
+        ran.append("check_todos")
+        # A write, so a values stream yields this step too.
+        return {"iteration": (state.get("iteration") or 0) + 1}
 
     graph = StateGraph(UniversalAgentState)
     graph.add_node("init_workspace", init_workspace)
@@ -334,13 +350,16 @@ def pinned_job(tmp_path, monkeypatch):
 
     monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
     job_id = str(uuid4())
-    seen: dict = {}
+    trace: list[str] = []
+    batch = {"calls": ("call-1",)}
 
     def build_graph(**kwargs):
-        seen["graph"] = _graph_with_tools(kwargs["checkpointer"])
-        return seen["graph"]
+        return _graph_with_tools(
+            kwargs["checkpointer"], calls=batch["calls"], trace=trace
+        )
 
-    async def run(*, stop_at_tool_call=False, notice=False, **kwargs):
+    async def run(*, pause_after=None, notice=False, calls=("call-1",), **kwargs):
+        batch["calls"] = calls
         agent = _pinned_agent(tmp_path)
         agent._setup_job_tools = AsyncMock()
         metadata = {"description": "list the files"}
@@ -356,16 +375,14 @@ def pinned_job(tmp_path, monkeypatch):
                 return_value=SimpleNamespace(get_latest_snapshot=lambda: None),
             ),
         ):
-            if not stop_at_tool_call:
+            if pause_after is None:
                 return await agent.process_job(job_id, metadata, **kwargs)
-            # A pause between supersteps: the stream stops right after the
-            # assistant asked for a tool, so the checkpoint's next node is
-            # ``tools``.
+            # A pinned pause: the stream stops between supersteps, right
+            # after the node ``pause_after`` ran.
             stream = await agent.process_job(job_id, metadata, stream=True, **kwargs)
             try:
-                async for state in stream:
-                    last = (state.get("messages") or [None])[-1]
-                    if isinstance(last, AIMessage) and last.tool_calls:
+                async for _state in stream:
+                    if trace and trace[-1] == pause_after:
                         break
             finally:
                 await stream.aclose()
@@ -373,10 +390,12 @@ def pinned_job(tmp_path, monkeypatch):
         async with aiosqlite.connect(
             get_checkpoints_path() / f"job_{job_id}.db"
         ) as conn:
-            return await _graph_with_tools(AsyncSqliteSaver(conn)).aget_state(
-                {"configurable": {"thread_id": job_id}}
-            )
+            return await _graph_with_tools(
+                AsyncSqliteSaver(conn), calls=calls
+            ).aget_state({"configurable": {"thread_id": job_id}})
 
+    run.job_id = job_id
+    run.trace = trace
     return run
 
 
@@ -392,7 +411,7 @@ async def test_a_pending_tool_call_still_runs_after_the_notice(pinned_job):
     """Appended after the call, the notice would make ``route_after_execute``
     route to ``check_todos`` and the call would never run."""
 
-    paused = await pinned_job(stop_at_tool_call=True)
+    paused = await pinned_job(pause_after="execute")
     assert paused.next == ("tools",)
 
     result = await pinned_job(notice=True, resume=True, previous_status="paused")
@@ -403,9 +422,136 @@ async def test_a_pending_tool_call_still_runs_after_the_notice(pinned_job):
     assert result["should_stop"] is True
 
 
+async def _inject_at_the_pause(job_id, calls):
+    """The notice on the paused job's checkpoint file; (before, after)."""
+
+    config = {"configurable": {"thread_id": job_id}}
+    async with aiosqlite.connect(get_checkpoints_path() / f"job_{job_id}.db") as conn:
+        graph = _graph_with_tools(AsyncSqliteSaver(conn), calls=calls)
+        before = await graph.aget_state(config)
+        key = await _inject(
+            _agent_on(graph),
+            thread_config=config,
+            checkpoint_values=dict(before.values),
+        )
+        after = await graph.aget_state(config)
+    assert key == NOTICE_KEY
+    return before, after
+
+
+ONE_CALL = ("call-1",)
+PARALLEL_CALLS = ("call-1", "call-2", "call-3")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calls", [ONE_CALL, PARALLEL_CALLS], ids=["one", "parallel"])
+@pytest.mark.parametrize(
+    ("pause_after", "pending", "in_front_of_the_call"),
+    [
+        # The last message is the call: route_after_execute reads it.
+        ("execute", ("tools",), True),
+        # The last message is a result; the next node's choice reads no
+        # message, and a notice in front of it would split the call from
+        # its results.
+        ("tools", ("check_todos",), False),
+        ("check_todos", ("execute",), False),
+    ],
+)
+async def test_the_notice_keeps_the_next_node_and_each_result_behind_its_call(
+    pinned_job, calls, pause_after, pending, in_front_of_the_call
+):
+    paused = await pinned_job(pause_after=pause_after, calls=calls)
+    assert paused.next == pending
+
+    before, after = await _inject_at_the_pause(pinned_job.job_id, calls)
+
+    assert after.next == pending
+    messages = after.values["messages"]
+    assert repair_tool_result_adjacency(messages) == messages
+    old = _contents(before.values)
+    if in_front_of_the_call:
+        assert _contents(after.values) == [*old[:-1], RESTORED_NOTICE, old[-1]]
+    else:
+        assert _contents(after.values) == [*old, RESTORED_NOTICE]
+    assert NOTICE_KEY in after.values["delivered_feedback_keys"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pause_after", "runs_next"),
+    [("tools", "check_todos"), ("check_todos", "execute")],
+)
+async def test_a_resume_after_the_results_runs_on_with_the_notice_behind_them(
+    pinned_job, pause_after, runs_next
+):
+    calls = PARALLEL_CALLS
+    await pinned_job(pause_after=pause_after, calls=calls)
+    ran_before = len(pinned_job.trace)
+
+    result = await pinned_job(
+        notice=True, resume=True, previous_status="paused", calls=calls
+    )
+
+    assert pinned_job.trace[ran_before] == runs_next
+    assert _contents(result) == [
+        f"<calls {list(calls)}>",
+        "ran",
+        "ran",
+        "ran",
+        RESTORED_NOTICE,
+        "done",
+    ]
+    assert repair_tool_result_adjacency(result["messages"]) == result["messages"]
+    assert result["should_stop"] is True
+
+
+def _graph_with_a_rejected_transition(checkpointer):
+    """``handle_transition`` rejects; the real ``route_after_transition``
+    sends the job back to ``execute`` because of that last message."""
+
+    def handle_transition(_state):
+        result = reject_transition({}, "the todo list is not finished")
+        return result.state_updates
+
+    graph = StateGraph(UniversalAgentState)
+    graph.add_node("handle_transition", handle_transition)
+    graph.add_node("execute", lambda _state: {})
+    graph.add_node("check_goal", lambda _state: {})
+    graph.set_entry_point("handle_transition")
+    graph.add_conditional_edges(
+        "handle_transition",
+        create_route_after_transition(None),
+        {"execute": "execute", "check_goal": "check_goal"},
+    )
+    graph.add_edge("execute", END)
+    graph.add_edge("check_goal", END)
+    return graph.compile(
+        checkpointer=checkpointer, interrupt_after=["handle_transition"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_transition_stays_the_last_message():
+    graph = _graph_with_a_rejected_transition(InMemorySaver())
+    await graph.ainvoke(
+        {"messages": [HumanMessage(content="go")], "delivered_feedback_keys": []},
+        THREAD,
+    )
+    before = await graph.aget_state(THREAD)
+    assert before.next == ("execute",)
+
+    await _inject(_agent_on(graph), checkpoint_values=dict(before.values))
+
+    after = await graph.aget_state(THREAD)
+    assert after.next == ("execute",)
+    contents = _contents(after.values)
+    assert contents[:2] == ["go", RESTORED_NOTICE]
+    assert contents[-1].startswith("[TRANSITION_REJECTED]")
+
+
 @pytest.mark.asyncio
 async def test_a_replayed_resume_does_not_repeat_the_notice(pinned_job):
-    await pinned_job(stop_at_tool_call=True)
+    await pinned_job(pause_after="execute")
     await pinned_job(notice=True, resume=True, previous_status="paused")
 
     again = await pinned_job(
@@ -437,7 +583,7 @@ async def test_the_notice_comes_right_before_the_persons_feedback(pinned_job):
 
 @pytest.mark.asyncio
 async def test_a_resume_without_a_notice_is_unchanged(pinned_job):
-    await pinned_job(stop_at_tool_call=True)
+    await pinned_job(pause_after="execute")
 
     result = await pinned_job(resume=True, previous_status="paused")
 
@@ -446,8 +592,12 @@ async def test_a_resume_without_a_notice_is_unchanged(pinned_job):
 
 
 # =============================================================================
-# Through a stateless claim: only an update that goes through START takes it
+# Through a stateless claim and the real arm: only an update through START
+# takes it
 # =============================================================================
+
+
+RESUME_ID = "resume-generation-2"
 
 
 @pytest.fixture
@@ -455,24 +605,25 @@ def stateless_claim(tmp_path, monkeypatch):
     """A worker claim of one job on a shared in-memory checkpoint.
 
     ``seed`` writes the checkpoint the claim finds; ``claim`` runs
-    ``process_job`` as a worker up to the arm and returns the arm's
-    arguments (the arm itself is a stub, as in the claim tests of
-    ``test_checkpoint_credential_strip``).
+    ``process_job`` as a worker through the real ``_arm_worker_batch`` and
+    returns the arm's arguments, its result and the checkpoint right after
+    it. The claim stops after the arm, so the batch's graph run is not part
+    of it; ``run_on`` runs the graph from that checkpoint.
     """
 
     monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
     saver = InMemorySaver()
     job_id = str(uuid4())
     config = {"configurable": {"thread_id": job_id}}
+    trace: list[str] = []
 
-    async def seed(*, stop_at_tool_call=False, freeze_type=None):
-        graph = _graph_with_tools(saver)
+    async def seed(*, pause_after=None, freeze_type=None):
+        graph = _graph_with_tools(saver, trace=trace)
         initial = {"initialized": False, "messages": [], "delivered_feedback_keys": []}
-        async for state in graph.astream(
+        async for _state in graph.astream(
             initial, config, stream_mode="values", durability="sync"
         ):
-            last = (state.get("messages") or [None])[-1]
-            if stop_at_tool_call and isinstance(last, AIMessage) and last.tool_calls:
+            if pause_after and trace and trace[-1] == pause_after:
                 break
         if freeze_type:
             await graph.aupdate_state(
@@ -480,7 +631,7 @@ def stateless_claim(tmp_path, monkeypatch):
             )
         return await graph.aget_state(config)
 
-    async def claim(**kwargs):
+    async def claim(*, notice=True, **kwargs):
         agent = _pinned_agent(tmp_path)
         agent._setup_job_tools = AsyncMock()
 
@@ -489,12 +640,22 @@ def stateless_claim(tmp_path, monkeypatch):
 
         agent._make_checkpointer = make_checkpointer
         agent._retain_compiled_worker_checkpointer = Mock()
-        agent._arm_worker_batch = AsyncMock(return_value={"should_stop": True})
-        metadata = {
-            "description": "list the files",
-            "workspace_notice": RESTORED_NOTICE,
-            "workspace_notice_id": NOTICE_ID,
-        }
+        real_arm = agent._arm_worker_batch
+        seen: dict = {}
+
+        async def arm(**arm_kwargs):
+            seen["kwargs"] = arm_kwargs
+            seen["result"] = await real_arm(**arm_kwargs)
+            seen["checkpoint"] = await agent._graph.aget_state(config)
+            # End the claim here: the batch's graph run is not under test.
+            return {"should_stop": True}
+
+        agent._arm_worker_batch = arm
+        metadata = {"description": "list the files"}
+        if notice:
+            metadata.update(
+                workspace_notice=RESTORED_NOTICE, workspace_notice_id=NOTICE_ID
+            )
         try:
             with (
                 patch(
@@ -513,61 +674,202 @@ def stateless_claim(tmp_path, monkeypatch):
                 )
         finally:
             agent._restore_worker_environment()
-        return agent._arm_worker_batch.await_args.kwargs
+        return SimpleNamespace(**seen)
 
-    return SimpleNamespace(seed=seed, claim=claim)
+    async def run_on():
+        ran_before = len(trace)
+        result = await _graph_with_tools(saver, trace=trace).ainvoke(None, config)
+        return result, trace[ran_before:]
+
+    return SimpleNamespace(seed=seed, claim=claim, run_on=run_on, job_id=job_id)
+
+
+async def _acked_notice_ids(job_id, checkpoint):
+    """What the worker's checkpoint ack sends, read back as notice ids."""
+
+    client = AsyncMock()
+    client.ack_job_guidance.return_value = True
+    acker = CheckpointSteeringAcker(job_id, client)
+    checkpoint_id = checkpoint.config["configurable"]["checkpoint_id"]
+    assert await acker.reconcile_values(checkpoint.values, checkpoint_id=checkpoint_id)
+    if not client.ack_job_guidance.await_count:
+        return []
+    kwargs = client.ack_job_guidance.await_args.kwargs
+    assert kwargs["checkpoint_id"] == checkpoint_id
+    return delivered_notice_ids(kwargs["feedback_keys"])
 
 
 @pytest.mark.asyncio
-async def test_a_stateless_claim_with_feedback_stages_the_notice(stateless_claim):
-    await stateless_claim.seed()
+@pytest.mark.parametrize(
+    ("pause_after", "freeze_type"),
+    [
+        # The job finished its turn and waits for a person (pending_review).
+        (None, None),
+        # A freeze a person has to lift.
+        (None, "budget_exceeded"),
+        # A pause mid-loop: the claim finds a pending node.
+        ("execute", None),
+        ("check_todos", None),
+    ],
+    ids=["review_end", "human_freeze_end", "tools_frontier", "execute_frontier"],
+)
+async def test_a_plain_resume_takes_the_notice_in_its_start_update(
+    stateless_claim, pause_after, freeze_type
+):
+    """Every Resume mints ``worker_resume_id``; the arm re-enters through
+    START with it, and the notice is part of that one update."""
 
-    arm = await stateless_claim.claim(
-        resume=True, feedback=FEEDBACK, feedback_reason="human reply"
+    before = await stateless_claim.seed(
+        pause_after=pause_after, freeze_type=freeze_type
     )
 
-    assert arm["resume_as_node"] == "__start__"
-    staged = arm["resume_updates"]
-    assert [m.content for m in staged["messages"]] == [RESTORED_NOTICE]
-    assert staged["resume_feedback"] == FEEDBACK
-    assert NOTICE_KEY in staged["delivered_feedback_keys"]
-    assert len(staged["delivered_feedback_keys"]) == 2
+    claimed = await stateless_claim.claim(resume=True, worker_resume_id=RESUME_ID)
+
+    # Nothing was staged before the arm: no feedback, no auto-continue.
+    assert (
+        claimed.kwargs["resume_updates"],
+        claimed.kwargs["resume_as_node"],
+    ) == ({}, None)
+    assert claimed.result is None
+    after = claimed.checkpoint
+    assert after.metadata["source"] == "update"
+    assert after.next == ("restore_todo_state",)
+    assert after.values["worker_resume_id"] == RESUME_ID
+    assert _contents(after.values) == [*_contents(before.values), RESTORED_NOTICE]
+    assert after.values["delivered_feedback_keys"] == [NOTICE_KEY]
+    messages = after.values["messages"]
+    assert repair_tool_result_adjacency(messages) == messages
+    assert await _acked_notice_ids(stateless_claim.job_id, after) == [NOTICE_ID]
 
 
 @pytest.mark.asyncio
-async def test_a_stateless_batch_boundary_stages_the_notice(stateless_claim):
-    await stateless_claim.seed(freeze_type="batch_boundary")
-
-    arm = await stateless_claim.claim(resume=True)
-
-    assert arm["resume_as_node"] == "__start__"
-    assert [m.content for m in arm["resume_updates"]["messages"]] == [RESTORED_NOTICE]
-    assert arm["resume_updates"]["delivered_feedback_keys"] == [NOTICE_KEY]
-
-
-@pytest.mark.asyncio
-async def test_a_stateless_pending_node_leaves_the_notice_for_a_later_claim(
+async def test_a_resume_with_feedback_takes_the_notice_before_the_feedback(
     stateless_claim,
 ):
-    """The arm keeps the pending ``tools`` node; nothing is staged, no key is
-    recorded, so no ack clears the notice and the next claim brings it."""
+    await stateless_claim.seed()
 
-    paused = await stateless_claim.seed(stop_at_tool_call=True)
+    claimed = await stateless_claim.claim(
+        resume=True,
+        worker_resume_id=RESUME_ID,
+        feedback=FEEDBACK,
+        feedback_reason="human reply",
+    )
+
+    after = claimed.checkpoint
+    assert after.next == ("restore_from_feedback",)
+    assert after.values["resume_feedback"] == FEEDBACK
+    keys = after.values["delivered_feedback_keys"]
+    assert NOTICE_KEY in keys and len(keys) == 2
+    assert await _acked_notice_ids(stateless_claim.job_id, after) == [NOTICE_ID]
+
+    result, ran = await stateless_claim.run_on()
+
+    assert ran[0] == "restore_from_feedback"
+    contents = _contents(result)
+    assert contents.count(RESTORED_NOTICE) == 1
+    notice_at = contents.index(RESTORED_NOTICE)
+    assert contents[notice_at + 1] == f"[FEEDBACK_RESUME]\n\n{FEEDBACK}"
+
+
+@pytest.mark.asyncio
+async def test_an_auto_continue_takes_the_notice_in_its_start_update(
+    stateless_claim,
+):
+    await stateless_claim.seed(freeze_type="batch_boundary")
+
+    claimed = await stateless_claim.claim(resume=True)
+
+    assert claimed.kwargs["resume_as_node"] == "__start__"
+    after = claimed.checkpoint
+    assert after.next == ("restore_todo_state",)
+    assert _contents(after.values)[-1] == RESTORED_NOTICE
+    assert after.values["delivered_feedback_keys"] == [NOTICE_KEY]
+
+
+@pytest.mark.asyncio
+async def test_a_crash_recovery_claim_adopts_the_arm_with_its_notice(
+    stateless_claim,
+):
+    """The first claim's START update is durable, then the worker dies before
+    a node ran and before the ack. The next claim brings the same Resume and
+    the same notice; it adopts that update as it is, which already holds the
+    notice once, and its claim-time ack clears it."""
+
+    await stateless_claim.seed()
+    first = await stateless_claim.claim(resume=True, worker_resume_id=RESUME_ID)
+
+    again = await stateless_claim.claim(resume=True, worker_resume_id=RESUME_ID)
+
+    assert again.result is None
+    assert again.checkpoint.config == first.checkpoint.config
+    assert _contents(again.checkpoint.values).count(RESTORED_NOTICE) == 1
+    assert await _acked_notice_ids(stateless_claim.job_id, again.checkpoint) == [
+        NOTICE_ID
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_that_adopts_an_arm_made_without_the_notice_leaves_it_pending(
+    stateless_claim,
+):
+    """The notice was armed after the first claim's START update was
+    written. A second update would consume the task that update selected, so
+    the adopting claim adds nothing and records no key; the notice stays
+    pending for the next update through START."""
+
+    await stateless_claim.seed()
+    first = await stateless_claim.claim(
+        notice=False, resume=True, worker_resume_id=RESUME_ID
+    )
+
+    again = await stateless_claim.claim(resume=True, worker_resume_id=RESUME_ID)
+
+    assert again.result is None
+    assert again.checkpoint.config == first.checkpoint.config
+    assert RESTORED_NOTICE not in _contents(again.checkpoint.values)
+    assert await _acked_notice_ids(stateless_claim.job_id, again.checkpoint) == []
+
+
+@pytest.mark.asyncio
+async def test_an_end_that_is_only_reported_again_leaves_the_notice_pending(
+    stateless_claim,
+):
+    """No new Resume: the arm re-reports the END and runs nothing."""
+
+    ended = await stateless_claim.seed()
+
+    claimed = await stateless_claim.claim(resume=True)
+
+    assert claimed.result is not None
+    assert claimed.checkpoint.config == ended.config
+    assert RESTORED_NOTICE not in _contents(claimed.checkpoint.values)
+
+
+@pytest.mark.asyncio
+async def test_a_claim_that_continues_a_pending_node_leaves_the_notice_pending(
+    stateless_claim,
+):
+    """No new Resume: the arm keeps the pending ``tools`` node; nothing is
+    added, no key is recorded, so no ack clears the notice."""
+
+    paused = await stateless_claim.seed(pause_after="execute")
     assert paused.next == ("tools",)
 
-    arm = await stateless_claim.claim(resume=True)
+    claimed = await stateless_claim.claim(resume=True)
 
-    assert arm["resume_as_node"] is None
-    assert arm["resume_updates"] == {}
+    after = claimed.checkpoint
+    assert after.next == ("tools",)
+    assert _contents(after.values) == _contents(paused.values)
+    assert after.values["delivered_feedback_keys"] == []
 
 
 @pytest.mark.asyncio
 async def test_a_stateless_claim_without_a_checkpoint_starts_with_the_notice(
     stateless_claim,
 ):
-    arm = await stateless_claim.claim(resume=True)
+    claimed = await stateless_claim.claim(resume=True)
 
-    graph_input = arm["graph_input"]
+    graph_input = claimed.kwargs["graph_input"]
     assert [m.content for m in graph_input["messages"]] == [RESTORED_NOTICE]
     assert graph_input["delivered_feedback_keys"] == [NOTICE_KEY]
 
