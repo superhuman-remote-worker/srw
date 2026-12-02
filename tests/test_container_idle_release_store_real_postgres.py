@@ -2,19 +2,23 @@
 
 import asyncio
 import json
-from dataclasses import asdict
-from datetime import datetime, timedelta
+import logging
+from dataclasses import asdict, replace
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
 
 from orchestrator.services.container_idle_release_store import (
+    IDLE_RELEASE_PHASES,
     IdleReleaseRecord,
     abandon_idle_release,
     advance_idle_release,
     due_idle_release_job_ids,
     finish_idle_release,
     idle_release_authority,
+    idle_release_from_context,
+    idle_release_snapshot,
     record_idle_release,
 )
 from orchestrator.services.workspace_access_leases import (
@@ -39,6 +43,12 @@ db = _db_fixture
 
 # Tests that need an elapsed wait use a wait of one second and sleep this long.
 ELAPSED = 1.1
+# A "not yet" assertion never relies on the test finishing within a second:
+# it uses a wait far above any runner delay, or, when "not yet" and "now"
+# must be measured on the same clock, this wait and sleep.
+SAME_CLOCK_WAIT = 2
+SAME_CLOCK_ELAPSED = 2.2
+FAR_WAIT = 900
 
 SNAPSHOT = {
     "checksum_sha256": "a" * 64,
@@ -91,6 +101,28 @@ async def open_lease(db, job_id, holder="ide-tab"):
 
 def without(mapping, *keys):
     return {key: value for key, value in mapping.items() if key not in keys}
+
+
+async def set_record_phase(db, job_id, phase):
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{idle_release,phase}',"
+        "to_jsonb($2::text)) WHERE id=$1",
+        job_id,
+        phase,
+    )
+
+
+async def set_workspace(db, job_id, **fields):
+    """Change the job's workspace record past the runtime-authority guards."""
+    for key, value in fields.items():
+        await write_past_the_guards(
+            db,
+            "UPDATE jobs SET context=jsonb_set(context,"
+            "ARRAY['workspace_container',$2::text],to_jsonb($3::text)) WHERE id=$1",
+            job_id,
+            key,
+            value,
+        )
 
 
 # --- record_idle_release ---------------------------------------------------
@@ -164,14 +196,18 @@ async def test_refuses_a_live_access_lease(db):
 @pytest.mark.asyncio
 async def test_refuses_soon_after_the_last_access(db):
     # The episode alone is past the wait; the IDE was closed a moment ago.
-    job_id = await eligible_job(db)
+    job_id = await entered_job(db)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
     await close_access_lease(db, await open_lease(db, job_id))
-    assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == "warm"
-    assert await record_idle_release(db, job_id=job_id, wait_seconds=900) == "warm"
+    assert (
+        await record_idle_release(db, job_id=job_id, wait_seconds=SAME_CLOCK_WAIT)
+        == "warm"
+    )
+    assert await record_idle_release(db, job_id=job_id, wait_seconds=FAR_WAIT) == "warm"
 
-    await asyncio.sleep(ELAPSED)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
     assert isinstance(
-        await record_idle_release(db, job_id=job_id, wait_seconds=1),
+        await record_idle_release(db, job_id=job_id, wait_seconds=SAME_CLOCK_WAIT),
         IdleReleaseRecord,
     )
 
@@ -305,7 +341,9 @@ async def test_records_again_once_the_wait_has_passed_since_a_dropped_release(db
         reason="capture_failed",
         durations_ms={},
     )
-    assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == "backoff"
+    assert (
+        await record_idle_release(db, job_id=job_id, wait_seconds=FAR_WAIT) == "backoff"
+    )
 
     await asyncio.sleep(ELAPSED)
     again = await record_idle_release(db, job_id=job_id, wait_seconds=1)
@@ -315,17 +353,30 @@ async def test_records_again_once_the_wait_has_passed_since_a_dropped_release(db
 
 @pytest.mark.asyncio
 async def test_a_released_record_is_replaced(db):
-    job_id = await eligible_job(db)
-    old_id = str(uuid4())
-    await set_context_key(
-        db, job_id, "idle_release", {"release_id": old_id, "phase": "released"}
-    )
+    job_id, first = await recorded_job(db)
+    await set_record_phase(db, job_id, "released")
 
     record = await record_idle_release(db, job_id=job_id, wait_seconds=1)
 
     assert isinstance(record, IdleReleaseRecord)
-    assert record.release_id != old_id
+    assert record.release_id != first.release_id
     assert record.phase == "recorded"
+    assert (await job_row(db, job_id))["context"]["idle_release"] == asdict(record)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored",
+    ["not a record", None, {"phase": "recorded"}, {"release_id": "r", "phase": 1}],
+    ids=["text", "null", "no_release_id", "wrong_types"],
+)
+async def test_an_unreadable_record_is_replaced(db, stored):
+    job_id = await eligible_job(db)
+    await set_context_key(db, job_id, "idle_release", stored)
+
+    record = await record_idle_release(db, job_id=job_id, wait_seconds=1)
+
+    assert isinstance(record, IdleReleaseRecord)
     assert (await job_row(db, job_id))["context"]["idle_release"] == asdict(record)
 
 
@@ -335,20 +386,19 @@ async def test_a_released_record_is_replaced(db):
 @pytest.mark.asyncio
 async def test_due_ids_are_oldest_first_and_leave_out_the_warm(db):
     job_a = await entered_job(db)
-    await asyncio.sleep(ELAPSED)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
     job_b = await entered_job(db)
     no_episode = await waiting_job(db, "pending_review")
     ids = [str(job_b), str(no_episode), str(job_a)]
 
-    assert await due_idle_release_job_ids(db, job_ids=ids, wait_seconds=1) == [
-        str(job_a)
-    ]
+    assert await due_idle_release_job_ids(
+        db, job_ids=ids, wait_seconds=SAME_CLOCK_WAIT
+    ) == [str(job_a)]
 
-    await asyncio.sleep(ELAPSED)
-    assert await due_idle_release_job_ids(db, job_ids=ids, wait_seconds=1) == [
-        str(job_a),
-        str(job_b),
-    ]
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+    assert await due_idle_release_job_ids(
+        db, job_ids=ids, wait_seconds=SAME_CLOCK_WAIT
+    ) == [str(job_a), str(job_b)]
 
 
 @pytest.mark.asyncio
@@ -370,11 +420,7 @@ async def test_due_ids_put_an_open_record_first(db):
     ]
 
     # A record in phase `released` is history, not an open release.
-    await db.execute(
-        "UPDATE jobs SET context=jsonb_set(context,'{idle_release,phase}',"
-        "'\"released\"') WHERE id=$1",
-        job_c,
-    )
+    await set_record_phase(db, job_c, "released")
     assert await due_idle_release_job_ids(db, job_ids=ids, wait_seconds=1) == [
         str(job_a),
         str(job_b),
@@ -383,30 +429,74 @@ async def test_due_ids_put_an_open_record_first(db):
 
 
 @pytest.mark.asyncio
+async def test_due_ids_return_an_open_record_whatever_its_leases(db):
+    job_id, _ = await recorded_job(db)
+    await open_lease(db, job_id)
+    assert await due_idle_release_job_ids(
+        db, job_ids=[str(job_id)], wait_seconds=FAR_WAIT
+    ) == [str(job_id)]
+
+
+@pytest.mark.asyncio
+async def test_due_ids_do_not_count_an_unreadable_record_as_open(db):
+    job_a = await entered_job(db)
+    await asyncio.sleep(ELAPSED)
+    job_b = await eligible_job(db)
+    await set_context_key(db, job_b, "idle_release", {"phase": "recorded"})
+    assert await due_idle_release_job_ids(
+        db, job_ids=[str(job_b), str(job_a)], wait_seconds=1
+    ) == [str(job_a), str(job_b)]
+
+
+@pytest.mark.asyncio
 async def test_due_ids_leave_out_a_live_lease_and_a_fresh_drop(db):
     job_a = await entered_job(db)
-    job_b = await eligible_job(db)
+    job_b = await entered_job(db)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
     ids = [str(job_a), str(job_b)]
     await open_lease(db, job_a)
-    assert await due_idle_release_job_ids(db, job_ids=ids, wait_seconds=1) == [
-        str(job_b)
-    ]
+    assert await due_idle_release_job_ids(
+        db, job_ids=ids, wait_seconds=SAME_CLOCK_WAIT
+    ) == [str(job_b)]
 
-    record = await record_idle_release(db, job_id=job_b, wait_seconds=1)
+    record = await record_idle_release(db, job_id=job_b, wait_seconds=SAME_CLOCK_WAIT)
     assert isinstance(record, IdleReleaseRecord)
-    await abandon_idle_release(
+    assert await abandon_idle_release(
         db,
         job_id=job_b,
         release_id=record.release_id,
         reason="verify_failed",
         durations_ms={},
     )
-    assert await due_idle_release_job_ids(db, job_ids=ids, wait_seconds=1) == []
+    assert (
+        await due_idle_release_job_ids(db, job_ids=ids, wait_seconds=SAME_CLOCK_WAIT)
+        == []
+    )
 
-    await asyncio.sleep(ELAPSED)
-    assert await due_idle_release_job_ids(db, job_ids=ids, wait_seconds=1) == [
-        str(job_b)
-    ]
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+    assert await due_idle_release_job_ids(
+        db, job_ids=ids, wait_seconds=SAME_CLOCK_WAIT
+    ) == [str(job_b)]
+
+
+@pytest.mark.asyncio
+async def test_due_ids_leave_out_a_job_soon_after_its_last_access(db):
+    job_id = await entered_job(db)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+    await close_access_lease(db, await open_lease(db, job_id))
+    ids = [str(job_id)]
+
+    assert await due_idle_release_job_ids(db, job_ids=ids, wait_seconds=FAR_WAIT) == []
+    # The episode alone is due on this clock; the access just now is not.
+    assert (
+        await due_idle_release_job_ids(db, job_ids=ids, wait_seconds=SAME_CLOCK_WAIT)
+        == []
+    )
+
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+    assert await due_idle_release_job_ids(
+        db, job_ids=ids, wait_seconds=SAME_CLOCK_WAIT
+    ) == [str(job_id)]
 
 
 @pytest.mark.asyncio
@@ -473,6 +563,112 @@ async def test_authority_is_for_one_release_only(db):
     assert await idle_release_authority(db, job_id=job_id, release_id=record.release_id)
 
 
+async def authority(db, job_id, record):
+    return await idle_release_authority(db, job_id=job_id, release_id=record.release_id)
+
+
+@pytest.mark.asyncio
+async def test_authority_ends_when_the_episode_moves_to_another_pod(db):
+    job_id, record = await recorded_job(db)
+    await move_to_a_new_pod(db, job_id)
+    assert await reconcile(db, job_id) == "rebound"
+    row = await job_row(db, job_id)
+    assert row["status"] == record.wait_status
+    assert row["workspace_idle_revision"] == record.episode_revision + 1
+    assert not await authority(db, job_id, record)
+
+
+@pytest.mark.asyncio
+async def test_authority_ends_when_the_switch_goes_off(db, monkeypatch):
+    # The tick ends the episode; status, Pod and wait stay as they were, so
+    # only the revision tells.
+    job_id, record = await recorded_job(db)
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "false")
+    assert await reconcile(db, job_id) == "exited"
+    row = await job_row(db, job_id)
+    assert row["status"] == record.wait_status
+    assert row["workspace_idle_episode"] is None
+    assert (
+        row["context"]["workspace_container"]["_runtime_incarnation"]
+        == record.runtime_incarnation
+    )
+    assert not await authority(db, job_id, record)
+
+
+@pytest.mark.asyncio
+async def test_authority_ends_when_an_agent_is_assigned(db):
+    job_id, record = await recorded_job(db)
+    agent = await db.fetchval(
+        "INSERT INTO agents(config_name,hostname,status) "
+        "VALUES('worker_base',$1,'ready') RETURNING id",
+        "idle-release-" + uuid4().hex,
+    )
+    await db.execute("UPDATE jobs SET assigned_agent_id=$2 WHERE id=$1", job_id, agent)
+    row = await job_row(db, job_id)
+    assert row["status"] == record.wait_status
+    assert row["workspace_idle_revision"] == record.episode_revision
+    assert not await authority(db, job_id, record)
+
+
+@pytest.mark.asyncio
+async def test_authority_ends_when_a_paused_wait_is_no_longer_for_a_person(db):
+    job_id = await waiting_job(db, "paused")
+    await set_context_key(
+        db,
+        job_id,
+        "_operator_pause_hold",
+        {"version": 1, "source": "public_pause", "hold_id": "hold-" + uuid4().hex},
+    )
+    assert await reconcile(db, job_id) == "entered"
+    await asyncio.sleep(ELAPSED)
+    record = await record_idle_release(db, job_id=job_id, wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord)
+    assert record.wait_status == "paused"
+    assert await authority(db, job_id, record)
+
+    # A worker execution hold ends the wait for a person; the status stays
+    # `paused` and nothing has reconciled the episode yet.
+    await set_context_key(
+        db, job_id, "_worker_execution_hold", {"reason": "idle-release-test"}
+    )
+    row = await job_row(db, job_id)
+    assert row["status"] == "paused"
+    assert row["workspace_idle_revision"] == record.episode_revision
+    assert not await authority(db, job_id, record)
+
+
+@pytest.mark.asyncio
+async def test_authority_ends_when_the_pod_changes_without_a_reconcile(db):
+    job_id, record = await recorded_job(db)
+    await move_to_a_new_pod(db, job_id)
+    assert (await job_row(db, job_id))["workspace_idle_revision"] == (
+        record.episode_revision
+    )
+    assert not await authority(db, job_id, record)
+
+
+@pytest.mark.asyncio
+async def test_authority_ends_when_the_workspace_is_not_ready(db):
+    job_id, record = await recorded_job(db)
+    await set_workspace(db, job_id, status="failed")
+    assert (await job_row(db, job_id))["workspace_idle_revision"] == (
+        record.episode_revision
+    )
+    assert not await authority(db, job_id, record)
+
+
+@pytest.mark.asyncio
+async def test_authority_ends_once_the_release_is_finished(db):
+    job_id, record = await recorded_job(db)
+    await finish(db, job_id, record.release_id)
+    assert not await authority(db, job_id, record)
+
+    # A `released` record has none even while nothing else moved.
+    job_id, record = await recorded_job(db)
+    await set_record_phase(db, job_id, "released")
+    assert not await authority(db, job_id, record)
+
+
 # --- advance_idle_release --------------------------------------------------
 
 
@@ -533,7 +729,7 @@ async def test_abandon_moves_the_record(db):
     job_id, record = await recorded_job(db)
     before = await job_row(db, job_id)
 
-    await abandon_idle_release(
+    assert not await abandon_idle_release(
         db,
         job_id=job_id,
         release_id=str(uuid4()),
@@ -542,7 +738,7 @@ async def test_abandon_moves_the_record(db):
     )
     assert await job_row(db, job_id) == before
 
-    await abandon_idle_release(
+    assert await abandon_idle_release(
         db,
         job_id=job_id,
         release_id=record.release_id,
@@ -591,7 +787,7 @@ async def test_abandon_after_the_job_was_cancelled(db):
     assert await db.cancel_job(str(job_id))
     assert (await job_row(db, job_id))["status"] == "cancelled"
 
-    await abandon_idle_release(
+    assert await abandon_idle_release(
         db,
         job_id=job_id,
         release_id=record.release_id,
@@ -604,6 +800,70 @@ async def test_abandon_after_the_job_was_cancelled(db):
     assert context["last_idle_release"]["outcome"] == "abandoned"
     assert context["last_idle_release"]["reason"] == "owner_ended"
     assert context["last_idle_release"]["release_id"] == record.release_id
+
+
+async def abandon(db, job_id, record):
+    return await abandon_idle_release(
+        db,
+        job_id=job_id,
+        release_id=record.release_id,
+        reason="interrupted",
+        durations_ms={},
+    )
+
+
+@pytest.mark.asyncio
+async def test_abandon_refuses_a_released_record(db):
+    job_id, record = await recorded_job(db)
+    await finish(db, job_id, record.release_id)
+    before = await job_row(db, job_id)
+
+    assert not await abandon(db, job_id, record)
+
+    assert await job_row(db, job_id) == before
+    assert before["context"]["last_idle_release"]["outcome"] == "released"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["retiring_process_zero", "suspended"])
+async def test_abandon_refuses_once_the_settle_is_admitted(db, status):
+    # The database admitted the settle for the record's Pod: the Pod is being
+    # (or has been) deleted, so the release can no longer be dropped.
+    job_id, record = await recorded_job(db)
+    assert await advance_idle_release(
+        db, job_id=job_id, release_id=record.release_id, phase="settling"
+    )
+    await set_workspace(db, job_id, status=status)
+    before = await job_row(db, job_id)
+
+    assert not await abandon(db, job_id, record)
+
+    after = await job_row(db, job_id)
+    assert after == before
+    assert after["context"]["idle_release"]["phase"] == "settling"
+    assert "last_idle_release" not in after["context"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("workspace", ["still_ready", "suspended_on_another_pod"])
+async def test_abandon_drops_a_settling_record_whose_settle_was_not_admitted(
+    db, workspace
+):
+    job_id, record = await recorded_job(db)
+    assert await advance_idle_release(
+        db, job_id=job_id, release_id=record.release_id, phase="settling"
+    )
+    if workspace == "suspended_on_another_pod":
+        await set_workspace(
+            db, job_id, status="suspended", _runtime_incarnation=str(uuid4())
+        )
+
+    assert await abandon(db, job_id, record)
+
+    context = (await job_row(db, job_id))["context"]
+    assert "idle_release" not in context
+    assert context["last_idle_release"]["outcome"] == "abandoned"
+    assert context["last_idle_release"]["phase"] == "settling"
 
 
 # --- finish_idle_release ---------------------------------------------------
@@ -695,3 +955,155 @@ async def test_finish_leaves_the_episode_of_another_pod(db):
     assert row["context"]["idle_release"]["phase"] == "released"
     assert row["workspace_idle_episode"] == rebound["workspace_idle_episode"]
     assert row["workspace_idle_revision"] == rebound["workspace_idle_revision"]
+
+
+@pytest.mark.asyncio
+async def test_a_second_finish_changes_nothing(db):
+    job_id, record = await recorded_job(db)
+    await finish(db, job_id, record.release_id)
+    first = await job_row(db, job_id)
+    assert first["workspace_idle_revision"] == record.episode_revision + 1
+
+    await finish_idle_release(
+        db,
+        job_id=job_id,
+        release_id=record.release_id,
+        snapshot={"checksum_sha256": "b" * 64},
+        durations_ms={"settle": 99},
+    )
+
+    assert await job_row(db, job_id) == first
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("passed", "kept"),
+    [
+        ({}, SNAPSHOT),
+        ({"size_compressed_bytes": 8192}, {**SNAPSHOT, "size_compressed_bytes": 8192}),
+    ],
+    ids=["nothing_passed", "one_key_passed"],
+)
+async def test_finish_keeps_the_verified_snapshot(db, passed, kept):
+    job_id, record = await recorded_job(db)
+    assert await advance_idle_release(
+        db,
+        job_id=job_id,
+        release_id=record.release_id,
+        phase="verified",
+        detail={"snapshot": SNAPSHOT},
+    )
+
+    await finish_idle_release(
+        db,
+        job_id=job_id,
+        release_id=record.release_id,
+        snapshot=passed,
+        durations_ms=DURATIONS,
+    )
+
+    context = (await job_row(db, job_id))["context"]
+    assert context["idle_release"]["snapshot"] == kept
+    assert context["last_idle_release"]["snapshot"] == kept
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("damage", "refusal"),
+    [
+        ("entered_later_than_now", "invalid_idle_time"),
+        ("unreadable", "invalid_idle_state"),
+    ],
+)
+async def test_finish_writes_the_record_when_the_episode_store_refuses(
+    db, caplog, damage, refusal
+):
+    job_id, record = await recorded_job(db)
+    if damage == "entered_later_than_now":
+        # The database clock is behind the episode's start (as after a
+        # failover to a node whose clock is late): the episode store refuses
+        # the exit before it writes anything.
+        later = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        await write_past_the_guards(
+            db,
+            "UPDATE jobs SET workspace_idle_episode=jsonb_set("
+            "workspace_idle_episode,'{entered_at}',to_jsonb($2::text)) WHERE id=$1",
+            job_id,
+            later,
+        )
+    else:
+        await write_past_the_guards(
+            db,
+            "UPDATE jobs SET workspace_idle_episode='{\"version\": 1}'::jsonb "
+            "WHERE id=$1",
+            job_id,
+        )
+    before = await job_row(db, job_id)
+    caplog.set_level(
+        logging.WARNING, logger="orchestrator.services.container_idle_release_store"
+    )
+
+    await finish(db, job_id, record.release_id)
+
+    row = await job_row(db, job_id)
+    assert row["context"]["idle_release"]["phase"] == "released"
+    assert row["context"]["last_idle_release"]["outcome"] == "released"
+    assert row["workspace_idle_episode"] == before["workspace_idle_episode"]
+    assert row["workspace_idle_revision"] == before["workspace_idle_revision"]
+    logged = [
+        entry.getMessage()
+        for entry in caplog.records
+        if entry.name == "orchestrator.services.container_idle_release_store"
+    ]
+    assert len(logged) == 1
+    assert str(job_id) in logged[0] and refusal in logged[0]
+
+
+# --- reading a stored record ------------------------------------------------
+
+STORED = IdleReleaseRecord(
+    release_id="0d7c1f3e-2b9a-4f6e-8a41-5c3d2e1f0a9b",
+    phase="recorded",
+    wait_status="pending_review",
+    episode_id="6a2b4c8d-1e3f-4a5b-9c7d-8e0f1a2b3c4d",
+    episode_revision=3,
+    runtime_incarnation="3f0c9a52-7d4e-4b1a-9c55-0a6f2e8d1b77",
+    workspace_generation="9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+    ssh_host_key_fingerprint="SHA256:stored-record",
+    recorded_at="2026-12-02T01:00:00+00:00",
+)
+
+
+@pytest.mark.parametrize("phase", IDLE_RELEASE_PHASES)
+def test_a_stored_record_is_read_in_any_phase(phase):
+    context = {"idle_release": {**asdict(STORED), "phase": phase, "snapshot": SNAPSHOT}}
+    assert idle_release_from_context(context) == replace(STORED, phase=phase)
+    snapshot = idle_release_snapshot(context)
+    assert snapshot == SNAPSHOT
+    snapshot["checksum_sha256"] = "changed"
+    assert context["idle_release"]["snapshot"] == SNAPSHOT
+    assert idle_release_snapshot({"idle_release": asdict(STORED)}) == {}
+
+
+@pytest.mark.parametrize(
+    "context",
+    [
+        None,
+        [],
+        {},
+        {"idle_release": None},
+        {"idle_release": "not a record"},
+        {"idle_release": {**asdict(STORED), "release_id": ""}},
+        {"idle_release": without(asdict(STORED), "ssh_host_key_fingerprint")},
+        {"idle_release": {**asdict(STORED), "episode_revision": "3"}},
+        {"idle_release": {**asdict(STORED), "episode_revision": True}},
+        {"idle_release": {**asdict(STORED), "phase": "bogus"}},
+        {"idle_release": {**asdict(STORED), "recorded_at": "yesterday"}},
+        {"idle_release": {**asdict(STORED), "recorded_at": "2026-12-02T01:00:00"}},
+    ],
+)
+def test_what_does_not_parse_is_no_record(context):
+    assert idle_release_from_context(context) is None
+    if isinstance(context, dict) and isinstance(context.get("idle_release"), dict):
+        context = {"idle_release": {**context["idle_release"], "snapshot": SNAPSHOT}}
+    assert idle_release_snapshot(context) == {}

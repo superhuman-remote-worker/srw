@@ -53,6 +53,8 @@ IDLE_RELEASE_STALE_SECONDS = 900
 _REASON_MAX_CHARS = 200
 _DURATION_KEYS = ("quiesce", "capture", "verify", "settle")
 _SNAPSHOT_KEYS = ("checksum_sha256", "size_compressed_bytes", "created_at")
+# Workspace statuses an admitted settle writes for the record's Pod.
+_SETTLE_ADMITTED_STATUSES = ("retiring_process_zero", "suspended")
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,7 +70,7 @@ class IdleReleaseRecord:
     recorded_at: str  # ISO 8601, UTC
 
 
-_RECORD_FIELDS = frozenset(field.name for field in fields(IdleReleaseRecord))
+_RECORD_FIELDS = tuple(field.name for field in fields(IdleReleaseRecord))
 
 
 def _decoded(value: Any) -> Any:
@@ -100,12 +102,68 @@ def _stored_time(value: Any) -> datetime | None:
     return moment if moment.utcoffset() is not None else None
 
 
+def idle_release_from_context(context: dict) -> IdleReleaseRecord | None:
+    """The job's stored release record, in whatever phase.
+
+    None when ``context`` holds no ``idle_release``, or a value that does not
+    parse as a record (not an object, a field missing or of the wrong type,
+    an unknown phase, an unreadable ``recorded_at``). Such a value counts as
+    no open release: the pre-filter does not offer the job for it and
+    :func:`record_idle_release` replaces it.
+    """
+    if not isinstance(context, dict):
+        return None
+    document = context.get(IDLE_RELEASE_KEY)
+    if not isinstance(document, dict):
+        return None
+    values = {}
+    for name in _RECORD_FIELDS:
+        value = document.get(name)
+        if name == "episode_revision":
+            if type(value) is not int:
+                return None
+        elif not isinstance(value, str) or not value:
+            return None
+        values[name] = value
+    if (
+        values["phase"] not in IDLE_RELEASE_PHASES
+        or _stored_time(values["recorded_at"]) is None
+    ):
+        return None
+    return IdleReleaseRecord(**values)
+
+
+def idle_release_snapshot(context: dict) -> dict:
+    """The snapshot stored on the job's release record; empty when none.
+
+    Written from phase ``verified`` on: ``checksum_sha256``,
+    ``size_compressed_bytes`` and ``created_at``.
+    """
+    if idle_release_from_context(context) is None:
+        return {}
+    snapshot = context[IDLE_RELEASE_KEY].get("snapshot")
+    return dict(snapshot) if isinstance(snapshot, dict) else {}
+
+
 def _record_is_open(context: dict) -> bool:
-    """A record is present whose phase is not ``released``."""
-    if IDLE_RELEASE_KEY not in context:
-        return False
-    record = context[IDLE_RELEASE_KEY]
-    return not isinstance(record, dict) or record.get("phase") != "released"
+    """A record is stored whose phase is not ``released``."""
+    record = idle_release_from_context(context)
+    return record is not None and record.phase != "released"
+
+
+def _settle_admitted(record: IdleReleaseRecord, workspace: Any) -> bool:
+    """The database admitted this release's settle; it cannot be undone.
+
+    The record is ``settling`` and the job's workspace record names the
+    record's Pod with a status the admitted settle writes: the Pod is being
+    deleted (``retiring_process_zero``) or is gone (``suspended``).
+    """
+    return (
+        record.phase == "settling"
+        and isinstance(workspace, dict)
+        and workspace.get("_runtime_incarnation") == record.runtime_incarnation
+        and workspace.get("status") in _SETTLE_ADMITTED_STATUSES
+    )
 
 
 def _durations(durations_ms: Any) -> dict[str, int]:
@@ -120,21 +178,26 @@ def _durations(durations_ms: Any) -> dict[str, int]:
 
 async def _locked_release(
     conn, job_uuid: UUID, release_id: str
-) -> tuple[dict, Any] | None:
-    """The job's record and idle columns under the row lock.
+) -> tuple[IdleReleaseRecord, dict, Any] | None:
+    """The job's record, its stored document and the row, under the row lock.
 
-    ``(record, row)``, or ``None`` when the stored record is not
+    ``None`` when the stored record does not parse or is not
     ``release_id``'s.
     """
     row = await conn.fetchrow(
-        "SELECT context->'idle_release' AS record,workspace_idle_revision,"
-        "workspace_idle_episode FROM jobs WHERE id=$1 FOR UPDATE",
+        "SELECT context->'idle_release' AS record,"
+        "context->'workspace_container' AS workspace,"
+        "workspace_idle_revision,workspace_idle_episode "
+        "FROM jobs WHERE id=$1 FOR UPDATE",
         job_uuid,
     )
-    record = _decoded(row["record"]) if row is not None else None
-    if not isinstance(record, dict) or record.get("release_id") != str(release_id):
+    if row is None:
         return None
-    return record, row
+    document = _decoded(row["record"])
+    record = idle_release_from_context({IDLE_RELEASE_KEY: document})
+    if record is None or record.release_id != str(release_id):
+        return None
+    return record, document, row
 
 
 async def _shared_child_exists(conn, job_uuid: UUID, pod_name: Any) -> bool:
@@ -281,11 +344,15 @@ async def record_idle_release(
 
 
 async def idle_release_authority(pool, *, job_id: str, release_id: str) -> bool:
-    """Whether the release ``release_id`` may still go on; one statement.
+    """Whether the release ``release_id`` may still go on.
 
-    True only while the stored record is this release, the idle revision is
-    the record's, the job's status is the one it was recorded under, no agent
-    is assigned and no access lease is live. For the steps before the settle
+    One statement reads the job's row and whether a lease is live; the
+    answer is True only while, on that row: the stored record is this
+    release and not yet ``released``, the idle revision is the record's, the
+    job's status is the one it was recorded under, no agent is assigned, no
+    access lease is live, the job still waits for a person
+    (``container_job_wait_kind``), and its ready Pod is the record's
+    (``container_job_runtime_identity``). For the steps before the settle
     only: a finished release ends the episode, which moves the revision.
     """
     try:
@@ -293,29 +360,48 @@ async def idle_release_authority(pool, *, job_id: str, release_id: str) -> bool:
     except ValueError:
         return False
     async with pool.acquire() as conn:
-        return bool(
-            await conn.fetchval(
-                """
-                SELECT EXISTS (
-                    SELECT 1 FROM jobs j
-                     WHERE j.id = $1
-                       AND j.context->'idle_release'->>'release_id' = $2
-                       AND j.context->'idle_release'->'episode_revision'
-                           = to_jsonb(j.workspace_idle_revision)
-                       AND j.status::text = j.context->'idle_release'->>'wait_status'
-                       AND j.assigned_agent_id IS NULL
-                       AND NOT EXISTS (
-                           SELECT 1 FROM workspace_access_leases l
-                            WHERE l.owner_kind = 'job' AND l.owner_id = j.id
-                              AND l.closed_at IS NULL
-                              AND l.expires_at > clock_timestamp()
-                       )
-                )
-                """,
-                job_uuid,
-                str(release_id),
-            )
+        row = await conn.fetchrow(
+            """
+            SELECT j.id, j.status, j.assigned_agent_id, j.context,
+                   j.workspace_idle_revision,
+                   EXISTS (
+                       SELECT 1 FROM workspace_access_leases l
+                        WHERE l.owner_kind = 'job' AND l.owner_id = j.id
+                          AND l.closed_at IS NULL
+                          AND l.expires_at > clock_timestamp()
+                   ) AS lease_live
+              FROM jobs j
+             WHERE j.id = $1
+            """,
+            job_uuid,
         )
+    if row is None:
+        return False
+    context = _decoded(row["context"])
+    if not isinstance(context, dict):
+        return False
+    record = idle_release_from_context(context)
+    if (
+        record is None
+        or record.release_id != str(release_id)
+        or record.phase == "released"
+        or row["workspace_idle_revision"] != record.episode_revision
+        or row["status"] != record.wait_status
+        or row["assigned_agent_id"] is not None
+        or row["lease_live"]
+    ):
+        return False
+    if (
+        container_job_wait_kind(
+            status=row["status"],
+            assigned_agent_id=row["assigned_agent_id"],
+            context=context,
+        )
+        is None
+    ):
+        return False
+    identity = container_job_runtime_identity(row["id"], context)
+    return identity is not None and identity.runtime_uid == record.runtime_incarnation
 
 
 async def advance_idle_release(
@@ -336,7 +422,7 @@ async def advance_idle_release(
     if phase not in IDLE_RELEASE_PHASES or phase == "released":
         raise ValueError(f"not a phase a release can advance to: {phase!r}")
     detail = dict(detail or {})
-    clashing = sorted(_RECORD_FIELDS.intersection(detail))
+    clashing = [name for name in _RECORD_FIELDS if name in detail]
     if clashing:
         raise ValueError(f"detail may not replace record fields: {clashing}")
     detail["phase"] = phase
@@ -370,23 +456,32 @@ async def abandon_idle_release(
     release_id: str,
     reason: str,
     durations_ms: dict[str, int],
-) -> None:
+) -> bool:
     """Drop the release: move the record to ``last_idle_release``.
 
     The stored record gains ``outcome="abandoned"``, ``reason`` (at most
-    200 characters), ``finished_at`` and ``durations_ms``. Nothing happens
-    when the stored record is not ``release_id``'s. Also works once the job
-    has ended.
+    200 characters), ``finished_at`` and ``durations_ms``. Returns whether
+    the record moved. Under the row lock it writes nothing and returns False
+    when the stored record is not ``release_id``'s, is already
+    ``released``, or is ``settling`` with its settle admitted by the
+    database (the job's workspace record names the record's Pod as
+    ``retiring_process_zero`` or ``suspended``): a release whose Pod is
+    being or has been deleted can no longer be dropped. Also works once the
+    job has ended.
     """
     job_uuid = _job_uuid(job_id)
     async with pool.acquire() as conn, conn.transaction():
         locked = await _locked_release(conn, job_uuid, release_id)
         if locked is None:
-            return
-        record, _ = locked
+            return False
+        record, document, row = locked
+        if record.phase == "released" or _settle_admitted(
+            record, _decoded(row["workspace"])
+        ):
+            return False
         now = await conn.fetchval("SELECT clock_timestamp()")
         last = {
-            **record,
+            **document,
             "outcome": "abandoned",
             "reason": str(reason)[:_REASON_MAX_CHARS],
             "finished_at": _iso_utc(now),
@@ -398,6 +493,7 @@ async def abandon_idle_release(
             job_uuid,
             json.dumps(last),
         )
+        return True
 
 
 async def finish_idle_release(
@@ -415,8 +511,10 @@ async def finish_idle_release(
     ``finished_at`` and ``durations_ms`` becomes ``last_idle_release``. An
     open ``kubernetes`` episode on the record's own Pod ends through
     :func:`apply_idle_transition_on_conn`; no episode, or the episode of
-    another Pod, is left as it is. Nothing happens when the stored record is
-    not ``release_id``'s.
+    another Pod, is left as it is. ``snapshot``'s keys replace the stored
+    ones; a stored key it does not pass (the snapshot written at
+    ``verified``) is kept. Nothing happens when the stored record is not
+    ``release_id``'s or is already ``released``.
     """
     job_uuid = _job_uuid(job_id)
     snapshot = snapshot if isinstance(snapshot, dict) else {}
@@ -424,19 +522,25 @@ async def finish_idle_release(
         locked = await _locked_release(conn, job_uuid, release_id)
         if locked is None:
             return
-        record, idle = locked
+        record, document, row = locked
+        if record.phase == "released":
+            return
         await _end_the_released_pods_episode(
             conn,
             job_uuid,
-            revision=idle["workspace_idle_revision"],
-            document=_decoded(idle["workspace_idle_episode"]),
-            pod_uid=record.get("runtime_incarnation"),
+            revision=row["workspace_idle_revision"],
+            document=_decoded(row["workspace_idle_episode"]),
+            pod_uid=record.runtime_incarnation,
         )
         now = await conn.fetchval("SELECT clock_timestamp()")
+        stored_snapshot = document.get("snapshot")
         released = {
-            **record,
+            **document,
             "phase": "released",
-            "snapshot": {key: snapshot.get(key) for key in _SNAPSHOT_KEYS},
+            "snapshot": {
+                **(stored_snapshot if isinstance(stored_snapshot, dict) else {}),
+                **{key: snapshot[key] for key in _SNAPSHOT_KEYS if key in snapshot},
+            },
         }
         last = {
             **released,
@@ -498,15 +602,17 @@ async def due_idle_release_job_ids(
 ) -> list[str]:
     """Which of ``job_ids`` get a release turn, in the order to offer them.
 
-    First the jobs holding an open record (phase other than ``released``),
-    oldest record first, so an interrupted release is finished or dropped.
-    Then the jobs whose ``kubernetes`` episode was entered at least
-    ``wait_seconds`` ago, oldest first, leaving out a job with a live access
-    lease and one whose last release was dropped less than ``wait_seconds``
-    ago. One read-only statement without locks; ids that are not UUIDs are
-    left out, and without a valid id there is no query. A pre-filter only:
-    :func:`record_idle_release` stays the authority. The ids are returned as
-    the caller gave them.
+    First the jobs holding an open record (one that parses and whose phase is
+    not ``released``), oldest record first, whatever their leases, so an
+    interrupted release is finished or dropped. Then the jobs whose
+    ``kubernetes`` episode was entered at least ``wait_seconds`` ago, oldest
+    first, leaving out a job with a live access lease, one whose last access
+    (``max(COALESCE(closed_at, expires_at))`` over its leases) is less than
+    ``wait_seconds`` ago, and one whose last release was dropped less than
+    ``wait_seconds`` ago. One read-only statement without locks; ids that
+    are not UUIDs are left out, and without a valid id there is no query. A
+    pre-filter only: :func:`record_idle_release` stays the authority. The
+    ids are returned as the caller gave them.
     """
     wait = _wait(wait_seconds)
     given: dict[UUID, str] = {}
@@ -521,34 +627,37 @@ async def due_idle_release_job_ids(
         rows = await conn.fetch(
             """
             SELECT j.id,
-                   j.context ? 'idle_release' AS has_record,
-                   j.context->'idle_release'->>'phase' AS record_phase,
-                   j.context->'idle_release'->>'recorded_at' AS recorded_at,
+                   j.context->'idle_release' AS record,
                    j.workspace_idle_episode#>>'{runtime_identity,backend}'
                        AS episode_backend,
                    j.workspace_idle_episode->>'entered_at' AS entered_at,
                    j.context->'last_idle_release'->>'outcome' AS last_outcome,
                    j.context->'last_idle_release'->>'finished_at' AS last_finished_at,
-                   EXISTS (
-                       SELECT 1 FROM workspace_access_leases l
-                        WHERE l.owner_kind = 'job' AND l.owner_id = j.id
-                          AND l.closed_at IS NULL AND l.expires_at > c.now
-                   ) AS lease_live,
+                   leases.live AS lease_live,
+                   leases.last_access_at,
                    c.now
-              FROM jobs j CROSS JOIN (SELECT clock_timestamp() AS now) c
+              FROM jobs j
+             CROSS JOIN (SELECT clock_timestamp() AS now) c
+             CROSS JOIN LATERAL (
+                   SELECT COALESCE(bool_or(l.closed_at IS NULL
+                                           AND l.expires_at > c.now), false) AS live,
+                          max(COALESCE(l.closed_at, l.expires_at)) AS last_access_at
+                     FROM workspace_access_leases l
+                    WHERE l.owner_kind = 'job' AND l.owner_id = j.id
+                   ) leases
              WHERE j.id = ANY($1::uuid[])
                AND (j.context ? 'idle_release'
                     OR j.workspace_idle_episode IS NOT NULL)
             """,
             list(given),
         )
-    latest = datetime.max.replace(tzinfo=timezone.utc)
     open_records: list[tuple[datetime, str, str]] = []
     due: list[tuple[datetime, str, str]] = []
     for row in rows:
         job_id = given[row["id"]]
-        if row["has_record"] and row["record_phase"] != "released":
-            recorded_at = _stored_time(row["recorded_at"]) or latest
+        record = idle_release_from_context({IDLE_RELEASE_KEY: _decoded(row["record"])})
+        if record is not None and record.phase != "released":
+            recorded_at = _stored_time(record.recorded_at)
             open_records.append((recorded_at, str(row["id"]), job_id))
             continue
         if row["episode_backend"] != "kubernetes":
@@ -556,6 +665,9 @@ async def due_idle_release_job_ids(
         entered_at = _stored_time(row["entered_at"])
         now = row["now"]
         if entered_at is None or now < entered_at + wait or row["lease_live"]:
+            continue
+        last_access_at = row["last_access_at"]
+        if last_access_at is not None and now < last_access_at + wait:
             continue
         if row["last_outcome"] == "abandoned":
             dropped_at = _stored_time(row["last_finished_at"])
@@ -576,5 +688,7 @@ __all__ = [
     "due_idle_release_job_ids",
     "finish_idle_release",
     "idle_release_authority",
+    "idle_release_from_context",
+    "idle_release_snapshot",
     "record_idle_release",
 ]
