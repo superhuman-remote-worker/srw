@@ -205,6 +205,10 @@ from orchestrator.services.cloud.protected_reader_authority import (
 from orchestrator.services.cloud_staging.source_identity import (
     ProtectedMountSourceIdentity,
 )
+from shared.container_idle_wait import (
+    container_job_runtime_identity,
+    container_job_wait_kind,
+)
 from shared.container_recovery import (
     CONTAINER_CREATING_STATUSES,
     ContainerRecoveryCleanup,
@@ -243,6 +247,7 @@ from shared.workspace_disk import (
 )
 from orchestrator.services.container_idle_release_store import (
     idle_release_from_context,
+    idle_release_snapshot,
 )
 from orchestrator.services.ssh_handles import is_valid_handle, mint_ssh_handle
 
@@ -22495,14 +22500,19 @@ class PostgresDB:
         lifecycle authority; suspend/recovery intents preserve those names.
 
         ``expected_idle_release`` is the settle of a job's idle release:
-        ``(release_id, idle revision)``.  Under the owner row lock, before
-        anything is written, the intent is refused (``None``, nothing written,
-        no older intent replayed) unless the owner is a job whose
-        ``context.idle_release`` is that release, in phase ``settling``, for
-        this Pod and this revision; ``workspace_idle_revision`` is still that
-        revision; the job's status is the record's ``wait_status``; no agent
-        is assigned; and no access lease is live.  A missing owner row and a
-        stale-predecessor call are refused as well.
+        ``(release_id, idle revision)``.  It admits only the release's shape
+        (``suspended``, ``snapshot_restore_required``, no shared reclaim).
+        Under the owner row lock, before anything is written, the intent is
+        refused (``None``, nothing written, no older intent replayed) unless
+        the owner is a job whose ``context.idle_release`` is that release, in
+        phase ``settling``, for this Pod and this revision, with the verified
+        snapshot's SHA-256; the job's current snapshot record
+        (``context.snapshot``) is ``available`` with that same SHA-256;
+        ``workspace_idle_revision`` is still that revision; the job's status
+        is the record's ``wait_status``, no agent is assigned and it still
+        waits for a person; its ready Pod is the record's; and no access
+        lease is live.  A missing owner row and a stale-predecessor call are
+        refused as well.
         """
 
         if owner_kind not in {"job", "thread"} or scope not in {
@@ -22537,6 +22547,9 @@ class PostgresDB:
         if expected_idle_release is not None and (
             owner_kind != "job"
             or scope != "workspace_container"
+            or target_disposition != "suspended"
+            or snapshot_restore_required is not True
+            or reclaim_shared_resources
             or type(expected_idle_release) is not tuple
             or len(expected_idle_release) != 2
             or type(expected_idle_release[1]) is not int
@@ -22771,6 +22784,36 @@ class PostgresDB:
                         or owner["workspace_idle_revision"] != expected_revision
                         or str(owner["owner_status"]) != release.wait_status
                         or owner["assigned_agent_id"] is not None
+                    ):
+                        return None
+                    # The verified snapshot is still the job's current one.
+                    # SnapshotService merges every capture outcome into
+                    # context.snapshot and keeps the last checksum when a
+                    # later capture fails, hence the status as well.
+                    verified_checksum = idle_release_snapshot(state).get(
+                        "checksum_sha256"
+                    )
+                    current_snapshot = state.get("snapshot")
+                    if (
+                        not isinstance(verified_checksum, str)
+                        or not verified_checksum
+                        or not isinstance(current_snapshot, dict)
+                        or current_snapshot.get("status") != "available"
+                        or current_snapshot.get("checksum_sha256") != verified_checksum
+                    ):
+                        return None
+                    # At least what idle_release_authority checks: the job
+                    # still waits for a person, on the record's ready Pod.
+                    ready_runtime = container_job_runtime_identity(owner_uuid, state)
+                    if (
+                        container_job_wait_kind(
+                            status=str(owner["owner_status"]),
+                            assigned_agent_id=owner["assigned_agent_id"],
+                            context=state,
+                        )
+                        is None
+                        or ready_runtime is None
+                        or ready_runtime.runtime_uid != release.runtime_incarnation
                     ):
                         return None
                     # Same transaction and clock as the lease store, which

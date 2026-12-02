@@ -78,6 +78,19 @@ async def recorded_job(db):
     return job_id, record
 
 
+async def advance_to(db, job_id, record, phase):
+    """Move a new record through every phase up to ``phase``, as the release
+    does; ``verified`` carries the snapshot the release checked."""
+    for step in IDLE_RELEASE_PHASES[1 : IDLE_RELEASE_PHASES.index(phase) + 1]:
+        assert await advance_idle_release(
+            db,
+            job_id=job_id,
+            release_id=record.release_id,
+            phase=step,
+            detail={"snapshot": SNAPSHOT} if step == "verified" else None,
+        )
+
+
 async def set_context_key(db, job_id, key, value):
     await db.execute(
         "UPDATE jobs SET context=jsonb_set(context,$2::text[],$3::jsonb) WHERE id=$1",
@@ -682,10 +695,18 @@ async def test_advance_goes_forward_only(db):
             db, job_id=job_id, release_id=release_id, phase=phase, detail=detail
         )
 
+    # A phase cannot be skipped: a record reaches each phase from the one
+    # before it.
+    assert not await advance("captured")
+    assert (await job_row(db, job_id))["context"]["idle_release"] == asdict(record)
+    assert await advance("quiesced")
     assert await advance("captured")
     assert not await advance("quiesced")
     assert not await advance("captured")
-    assert not await advance("verified", release_id=str(uuid4()))
+    assert not await advance("settling")
+    assert not await advance(
+        "verified", release_id=str(uuid4()), detail={"snapshot": SNAPSHOT}
+    )
     row = await job_row(db, job_id)
     assert row["context"]["idle_release"] == {**asdict(record), "phase": "captured"}
     assert row["workspace_idle_revision"] == revision
@@ -719,6 +740,39 @@ async def test_advance_refuses_what_it_cannot_store(db):
                 detail=detail,
             )
     assert (await job_row(db, job_id))["context"]["idle_release"] == asdict(record)
+
+
+@pytest.mark.asyncio
+async def test_advance_to_verified_needs_the_snapshot_checksum(db):
+    job_id, record = await recorded_job(db)
+    await advance_to(db, job_id, record, "captured")
+    before = await job_row(db, job_id)
+    for detail in (
+        None,
+        {},
+        {"snapshot": "a" * 64},
+        {"snapshot": {}},
+        {"snapshot": without(SNAPSHOT, "checksum_sha256")},
+        {"snapshot": {**SNAPSHOT, "checksum_sha256": ""}},
+        {"snapshot": {**SNAPSHOT, "checksum_sha256": 7}},
+    ):
+        with pytest.raises(ValueError):
+            await advance_idle_release(
+                db,
+                job_id=job_id,
+                release_id=record.release_id,
+                phase="verified",
+                detail=detail,
+            )
+    assert await job_row(db, job_id) == before
+
+    assert await advance_idle_release(
+        db,
+        job_id=job_id,
+        release_id=record.release_id,
+        phase="verified",
+        detail={"snapshot": SNAPSHOT},
+    )
 
 
 # --- abandon_idle_release --------------------------------------------------
@@ -830,9 +884,7 @@ async def test_abandon_refuses_once_the_settle_is_admitted(db, status):
     # The database admitted the settle for the record's Pod: the Pod is being
     # (or has been) deleted, so the release can no longer be dropped.
     job_id, record = await recorded_job(db)
-    assert await advance_idle_release(
-        db, job_id=job_id, release_id=record.release_id, phase="settling"
-    )
+    await advance_to(db, job_id, record, "settling")
     await set_workspace(db, job_id, status=status)
     before = await job_row(db, job_id)
 
@@ -850,9 +902,7 @@ async def test_abandon_drops_a_settling_record_whose_settle_was_not_admitted(
     db, workspace
 ):
     job_id, record = await recorded_job(db)
-    assert await advance_idle_release(
-        db, job_id=job_id, release_id=record.release_id, phase="settling"
-    )
+    await advance_to(db, job_id, record, "settling")
     if workspace == "suspended_on_another_pod":
         await set_workspace(
             db, job_id, status="suspended", _runtime_incarnation=str(uuid4())
@@ -986,13 +1036,7 @@ async def test_a_second_finish_changes_nothing(db):
 )
 async def test_finish_keeps_the_verified_snapshot(db, passed, kept):
     job_id, record = await recorded_job(db)
-    assert await advance_idle_release(
-        db,
-        job_id=job_id,
-        release_id=record.release_id,
-        phase="verified",
-        detail={"snapshot": SNAPSHOT},
-    )
+    await advance_to(db, job_id, record, "verified")
 
     await finish_idle_release(
         db,

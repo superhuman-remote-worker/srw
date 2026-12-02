@@ -412,12 +412,17 @@ async def advance_idle_release(
     phase: str,
     detail: dict | None = None,
 ) -> bool:
-    """Move the record to a later phase, adding ``detail``'s keys to it.
+    """Move the record to the next phase, adding ``detail``'s keys to it.
 
-    Writes only when the stored record is ``release_id``'s and ``phase``
-    comes after its stored phase. Returns whether the row changed. A
-    release reaches ``released`` only through :func:`finish_idle_release`,
-    and ``detail`` may not replace a field of the record.
+    Writes only when the stored record is ``release_id``'s and ``phase`` is
+    the one that directly follows its stored phase in
+    :data:`IDLE_RELEASE_PHASES`: no phase can be skipped, so a record in
+    ``settling`` went through ``verified``. Returns whether the row changed.
+    ``verified`` needs ``detail["snapshot"]["checksum_sha256"]`` (the
+    verified snapshot's SHA-256), which the settle's database fence compares
+    with the job's current snapshot. A release reaches ``released`` only
+    through :func:`finish_idle_release`, and ``detail`` may not replace a
+    field of the record.
     """
     if phase not in IDLE_RELEASE_PHASES or phase == "released":
         raise ValueError(f"not a phase a release can advance to: {phase!r}")
@@ -425,6 +430,13 @@ async def advance_idle_release(
     clashing = [name for name in _RECORD_FIELDS if name in detail]
     if clashing:
         raise ValueError(f"detail may not replace record fields: {clashing}")
+    if phase == "verified":
+        snapshot = detail.get("snapshot")
+        checksum = (
+            snapshot.get("checksum_sha256") if isinstance(snapshot, dict) else None
+        )
+        if not isinstance(checksum, str) or not checksum:
+            raise ValueError("verified needs the snapshot's checksum_sha256")
     detail["phase"] = phase
     job_uuid = _job_uuid(job_id)
     async with pool.acquire() as conn:
@@ -436,8 +448,8 @@ async def advance_idle_release(
              WHERE id = $1
                AND jsonb_typeof(context->'idle_release') = 'object'
                AND context->'idle_release'->>'release_id' = $2
-               AND array_position($4::text[], context->'idle_release'->>'phase')
-                   < array_position($4::text[], $5::text)
+               AND array_position($4::text[], context->'idle_release'->>'phase') + 1
+                   = array_position($4::text[], $5::text)
             RETURNING id
             """,
             job_uuid,
