@@ -3672,6 +3672,7 @@
     },
     "driversLink": "Treiber-Fähigkeiten",
     "driversLinkHint": "Was jeder Konnektortreiber anbietet und was es durchsetzt",
+    "toolNameShown": "Agent sieht: {{name}}",
     "driverEnvNames": "Setzt:",
     "generic": {
       "previewToggle": "Diesen Konnektor im generischen Formular anzeigen",
@@ -3792,6 +3793,10 @@
       "newTitle": "Neuer Konnektor",
       "nameLabel": "Name",
       "namePlaceholder": "z. B. Production Analytics DB",
+      "toolNameLabel": "Name, den der Agent sieht",
+      "toolNameHint": "Unter diesem Namen kennt der Agent den Connector: Seine Werkzeuge heißen mcp__<Name>__…, und die README seines Arbeitsordners nennt ihn. Mehrere Connectoren dürfen ihn teilen, zum Beispiel einer pro Projekt. Leer: der Name des Connectors.",
+      "toolNameInvalid": "Kleinbuchstaben und Ziffern mit einzelnem - oder _ dazwischen, beginnend mit einem Buchstaben, höchstens 16 Zeichen.",
+      "toolNamePlaceholder": "z. B. graph",
       "typeLabel": "Konnektortyp",
       "typeGroupCli": "CLI-basiert",
       "typeGroupKnowledge": "Wissen und Repositorys",

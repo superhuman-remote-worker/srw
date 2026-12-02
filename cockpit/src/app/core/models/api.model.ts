@@ -476,6 +476,10 @@ export interface DatasourceReindexResult {
 export interface Datasource {
   id: string;
   name: string;
+  /** Name the agent sees (not unique; several connectors may share it):
+   *  delivered instead of `name`, so it names the MCP tools and the README
+   *  line. null = the connector's own name. */
+  tool_name?: string | null;
   description: string | null;
   /** The catalog's: the name of the project a connector SRW keeps belongs
    *  to; null for any other connector. */
@@ -624,6 +628,8 @@ export interface DatasourceCatalogFilters {
  */
 export interface DatasourceCreateRequest {
   name: string;
+  /** Name the agent sees; left out = the connector's name. */
+  tool_name?: string;
   type: DatasourceType;
   connection_url?: string;
   description?: string;
@@ -646,6 +652,8 @@ export interface DatasourceCreateRequest {
  */
 export interface DatasourceUpdateRequest {
   name?: string;
+  /** Name the agent sees; null clears it, left out = unchanged. */
+  tool_name?: string | null;
   description?: string;
   connection_url?: string;
   credentials?: Record<string, unknown>;

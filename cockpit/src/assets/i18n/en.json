@@ -3672,6 +3672,7 @@
     },
     "driversLink": "Driver capabilities",
     "driversLinkHint": "What each connector driver offers, and what enforces it",
+    "toolNameShown": "agent sees: {{name}}",
     "driverEnvNames": "Sets:",
     "generic": {
       "previewToggle": "Show this connector through the generic form",
@@ -3792,6 +3793,10 @@
       "newTitle": "New Connector",
       "nameLabel": "Name",
       "namePlaceholder": "e.g. Production Analytics DB",
+      "toolNameLabel": "Name the agent sees",
+      "toolNameHint": "The agent knows this connector by this name: its tools are called mcp__<name>__…, and its working folder's README names it. Several connectors may share it, one per project for example. Empty: the connector's name.",
+      "toolNameInvalid": "Lower-case letters and digits with single - or _ between them, starting with a letter, at most 16 characters.",
+      "toolNamePlaceholder": "e.g. graph",
       "typeLabel": "Connector Type",
       "typeGroupCli": "CLI-based",
       "typeGroupKnowledge": "Knowledge and repositories",
