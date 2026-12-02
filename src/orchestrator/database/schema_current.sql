@@ -28816,9 +28816,11 @@ CREATE TABLE public.datasources (
     policy_revision bigint DEFAULT 1 NOT NULL,
     manifest_resource_id uuid,
     managed_key text,
+    tool_name text,
     CONSTRAINT datasources_managed_key_shape CHECK (((managed_key IS NULL) OR (managed_key ~ '^[a-z][a-z0-9-]{0,62}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text))),
     CONSTRAINT datasources_policy_revision_positive CHECK ((policy_revision > 0)),
-    CONSTRAINT datasources_scope_mode_check CHECK ((scope_mode = ANY (ARRAY['all'::text, 'projects'::text])))
+    CONSTRAINT datasources_scope_mode_check CHECK ((scope_mode = ANY (ARRAY['all'::text, 'projects'::text]))),
+    CONSTRAINT datasources_tool_name_check CHECK (((tool_name IS NULL) OR ((length(tool_name) <= 16) AND (tool_name ~ '^[a-z][a-z0-9]*([_-][a-z0-9]+)*$'::text))))
 );
 
 
@@ -28869,6 +28871,13 @@ COMMENT ON COLUMN public.datasources.manifest_resource_id IS 'The manifest Conne
 --
 
 COMMENT ON COLUMN public.datasources.managed_key IS 'Stable platform identity of a connector SRW provisions itself (project-kb:<project>, ...). Platform-owned rows refuse policy edits, deletes, links and unlinks through the API.';
+
+
+--
+-- Name: COLUMN datasources.tool_name; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.datasources.tool_name IS 'Name the agent sees (optional, not unique): delivered instead of name, so it names the MCP tools and the README line. NULL = name.';
 
 
 --
