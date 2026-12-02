@@ -9,6 +9,7 @@ from fastapi import HTTPException
 
 from orchestrator.services.datasource_policy import (
     DatasourceExecutionKindError,
+    DatasourceNameClashError,
     DatasourceUnavailableError,
     DatasourceWorkspaceTierError,
     ItemVerdict,
@@ -1107,3 +1108,145 @@ async def test_corrupt_policy_revision_alone_is_a_generic_denial():
             [],
             None,
         )
+
+
+# ---------------------------------------------------------------------------
+# The name the agent sees (tool_name, connector_names_per_project, D3)
+# ---------------------------------------------------------------------------
+
+DS_GRAPH_1 = "99999999-9999-4999-8999-999999999991"
+DS_GRAPH_2 = "99999999-9999-4999-8999-999999999992"
+DS_GRAPH_ENV = "99999999-9999-4999-8999-999999999993"
+
+
+def _named(datasource_id: str, name: str, tool_name: str | None, **over) -> dict:
+    row = _row(datasource_id, **over)
+    row.update(name=name, tool_name=tool_name)
+    return row
+
+
+def _graphs(**over) -> list[dict]:
+    return [
+        _named(DS_GRAPH_1, "graph-c01", "graph", ds_type="mcp", **over),
+        _named(DS_GRAPH_2, "graph-c02", "graph", ds_type="mcp", **over),
+        # Another type may share the name, as two account names may today.
+        _named(DS_GRAPH_ENV, "graph", None, ds_type="credentials", **over),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["job", "session"])
+async def test_a_new_selection_refuses_two_connectors_the_agent_sees_as_one(kind):
+    db = _db(_graphs())
+
+    with pytest.raises(DatasourceNameClashError) as refused:
+        await authorize_datasource_selection(
+            db,
+            {"id": OWNER},
+            OWNER,
+            [DS_GRAPH_1, DS_GRAPH_2],
+            [],
+            "sandbox",
+            execution_kind=kind,
+        )
+    assert str(refused.value) == (
+        "Two mcp connectors would both reach the agent as 'graph': 'graph-c01' "
+        "and 'graph-c02'. Pick one, or give one of them another name the agent "
+        "sees (tool_name)."
+    )
+    selected, revisions = await authorize_datasource_selection(
+        db,
+        {"id": OWNER},
+        OWNER,
+        [DS_GRAPH_1, DS_GRAPH_ENV],
+        [],
+        "sandbox",
+        execution_kind=kind,
+    )
+    assert selected == [DS_GRAPH_1, DS_GRAPH_ENV]
+    assert set(revisions) == {DS_GRAPH_1, DS_GRAPH_ENV}
+
+
+@pytest.mark.asyncio
+async def test_the_name_clash_compares_the_name_the_agent_sees_in_lower_case():
+    db = _db(
+        [
+            _named(DS_GRAPH_1, "Graph", None, ds_type="mcp"),
+            _named(DS_GRAPH_2, "graph-c02", "graph", ds_type="mcp"),
+        ]
+    )
+    verdicts, revisions = await classify_datasource_selection(
+        db,
+        {"id": OWNER},
+        OWNER,
+        [DS_GRAPH_1, DS_GRAPH_2],
+        [],
+        "sandbox",
+        execution_kind="job",
+        refuse_name_clash=True,
+    )
+    assert [(v.datasource_id, v.denied, v.reason) for v in verdicts] == [
+        (DS_GRAPH_1, False, None),
+        (DS_GRAPH_2, True, "name_clash"),
+    ]
+    assert revisions == {DS_GRAPH_1: 1}
+
+
+@pytest.mark.asyncio
+async def test_work_that_already_runs_keeps_a_selection_with_one_name_twice():
+    db = _db(_graphs())
+    pair = [DS_GRAPH_1, DS_GRAPH_2]
+
+    # A revalidation or an inherited selection names no execution kind.
+    selected, _ = await authorize_datasource_selection(
+        db, {"id": OWNER}, OWNER, pair, [], "sandbox"
+    )
+    assert selected == pair
+    # Trusted reuse of a materialized selection is not a new choice either.
+    selected, _ = await authorize_datasource_selection(
+        db,
+        None,
+        None,
+        pair,
+        [],
+        "sandbox",
+        trusted_system_inheritance=True,
+        execution_kind="job",
+    )
+    assert selected == pair
+    # The reporting callers never see the new reason.
+    verdicts, _ = await classify_datasource_selection(
+        db, {"id": OWNER}, OWNER, pair, [], "sandbox", execution_kind="job"
+    )
+    assert [v.denied for v in verdicts] == [False, False]
+
+
+@pytest.mark.asyncio
+async def test_the_thread_funnel_answers_400_for_a_name_clash():
+    dependencies = thread_datasource_authorization_module.ThreadDatasourceAuthorizationDependencies(
+        store=_db(_graphs()),
+        thread_project_ids=AsyncMock(return_value=[]),
+    )
+    with pytest.raises(HTTPException) as refused:
+        await thread_datasource_authorization_module.authorize_thread_datasource_selection(
+            {"id": OWNER},
+            [DS_GRAPH_1, DS_GRAPH_2],
+            workspace_backend="sandbox",
+            execution_kind="session",
+            dependencies=dependencies,
+        )
+    assert refused.value.status_code == 400
+    assert "would both reach the agent as 'graph'" in refused.value.detail
+
+
+@pytest.mark.asyncio
+async def test_defaults_leave_out_a_second_connector_with_the_same_agent_name():
+    db = _db(_graphs(automatic=True))
+
+    selected, revisions = await default_datasource_selection(
+        db, OWNER, [], "sandbox", execution_kind="job"
+    )
+
+    # Implicit, so left out like one the tier cannot serve, not refused.
+    assert selected == [DS_GRAPH_1, DS_GRAPH_ENV]
+    assert set(revisions) == {DS_GRAPH_1, DS_GRAPH_ENV}

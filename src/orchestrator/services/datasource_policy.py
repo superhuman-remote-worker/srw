@@ -10,6 +10,7 @@ and only then use the ordinary explicit datasource resolver to deliver secrets.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Iterable, Literal, Mapping
 from uuid import UUID
@@ -18,11 +19,14 @@ from shared.connectors.builtin import spec_for_row
 from shared.connectors.contract import read_only_ceiling
 from shared.connectors.platform import (
     CLOUD_OUTBOX,
+    connector_name_for_agent,
     managed_kind,
     native_cloud_project,
     native_project,
     native_user,
 )
+
+logger = logging.getLogger(__name__)
 
 LITE_WORKSPACE_BACKENDS = frozenset({"virtual", "none"})
 GENERIC_UNAVAILABLE_DETAIL = "One or more selected connectors are unavailable"
@@ -47,6 +51,31 @@ class DatasourceWorkspaceTierError(ValueError):
 class DatasourceExecutionKindError(ValueError):
     """An explicit connector whose driver serves another kind of execution
     (a cloud folder mounts into sessions only); the message says which."""
+
+
+class DatasourceNameClashError(ValueError):
+    """Two connectors of one type in a new selection would reach the agent
+    under the same name (``tool_name``, else ``name``); the message names
+    both. Without the refusal the agent would quietly get the second one as
+    ``<name>_2``."""
+
+
+def agent_name_key(row: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The (type, name) the agent tells a connector apart by, compared in
+    lower case; ``None`` for a row without a name."""
+    name = connector_name_for_agent(row).strip().lower()
+    if not name:
+        return None
+    return str(row.get("type") or ""), name
+
+
+def agent_name_clash_detail(first: Mapping[str, Any], second: Mapping[str, Any]) -> str:
+    return (
+        f"Two {second.get('type')} connectors would both reach the agent as "
+        f"'{connector_name_for_agent(second)}': '{first.get('name')}' and "
+        f"'{second.get('name')}'. Pick one, or give one of them another name "
+        "the agent sees (tool_name)."
+    )
 
 
 def _normalized_ids(values: Iterable[str] | None) -> list[str]:
@@ -264,6 +293,7 @@ async def classify_datasource_selection(
     trusted_system_inheritance: bool = False,
     legacy_job_id: str | None = None,
     execution_kind: str | None = None,
+    refuse_name_clash: bool = False,
 ) -> tuple[list[ItemVerdict], dict[str, int]]:
     """Per-item availability verdicts plus the policy snapshot of allowed rows.
 
@@ -276,7 +306,9 @@ async def classify_datasource_selection(
     drift — it is not an acknowledgeable reason.
 
     ``workspace_tier`` is returned as a verdict rather than raised so the caller
-    controls precedence; see the wrapper.
+    controls precedence; see the wrapper. ``refuse_name_clash`` (a new
+    selection) denies, as ``name_clash``, an allowed connector whose type and
+    agent name (:func:`agent_name_key`) an earlier allowed one already has.
     """
     normalized_ids = _normalized_ids(datasource_ids)
     normalized_projects = _normalized_ids(target_project_ids)
@@ -397,7 +429,40 @@ async def classify_datasource_selection(
                 ),
             )
         )
+    if refuse_name_clash:
+        verdicts = _deny_name_clashes(verdicts, by_id, revisions)
     return verdicts, revisions
+
+
+def _deny_name_clashes(
+    verdicts: list[ItemVerdict],
+    rows: Mapping[str, Mapping[str, Any]],
+    revisions: dict[str, int],
+) -> list[ItemVerdict]:
+    """Deny each allowed connector whose (type, agent name) an earlier
+    allowed one in the list already has, and drop its revision."""
+    first_by_key: dict[tuple[str, str], Mapping[str, Any]] = {}
+    checked: list[ItemVerdict] = []
+    for verdict in verdicts:
+        row = rows.get(verdict.datasource_id)
+        key = agent_name_key(row) if row is not None and not verdict.denied else None
+        if key is None:
+            checked.append(verdict)
+            continue
+        first = first_by_key.setdefault(key, row)
+        if first is row:
+            checked.append(verdict)
+            continue
+        revisions.pop(verdict.datasource_id, None)
+        checked.append(
+            ItemVerdict(
+                verdict.datasource_id,
+                True,
+                "name_clash",
+                agent_name_clash_detail(first, row),
+            )
+        )
+    return checked
 
 
 async def authorize_datasource_selection(
@@ -434,6 +499,10 @@ async def authorize_datasource_selection(
         trusted_system_inheritance=trusted_system_inheritance,
         legacy_job_id=legacy_job_id,
         execution_kind=execution_kind,
+        # A new selection, the only one that names an execution kind: work
+        # that already runs (a resume, a revalidation, inherited reuse) keeps
+        # what it was admitted with.
+        refuse_name_clash=execution_kind is not None and not trusted_system_inheritance,
     )
     # Missing rows were rejected by a len() check that ran BEFORE the per-item
     # loop, so "deleted" is position-independent and outranks everything else.
@@ -448,6 +517,8 @@ async def authorize_datasource_selection(
             raise DatasourceWorkspaceTierError(SHELL_WORKSPACE_DETAIL)
         if verdict.reason == "execution_kind":
             raise DatasourceExecutionKindError(verdict.detail)
+        if verdict.reason == "name_clash":
+            raise DatasourceNameClashError(verdict.detail)
         raise DatasourceUnavailableError()
     return [v.datasource_id for v in verdicts], revisions
 
@@ -531,6 +602,7 @@ async def default_datasource_selection(
 
     selected: list[str] = []
     revisions: dict[str, int] = {}
+    agent_names: dict[tuple[str, str], Mapping[str, Any]] = {}
     for row in rows:
         if (
             not _scope_matches(row, target_set)
@@ -564,9 +636,22 @@ async def default_datasource_selection(
                 raise ValueError
         except (KeyError, TypeError, ValueError) as exc:
             raise DatasourceUnavailableError() from exc
-        if datasource_id not in revisions:
-            selected.append(datasource_id)
-            revisions[datasource_id] = policy_revision
+        if datasource_id in revisions:
+            continue
+        key = agent_name_key(row)
+        if key is not None and key in agent_names:
+            # An implicit default, so left out like one the tier cannot serve:
+            # the agent would get it as <name>_2 next to the first.
+            logger.warning(
+                "Default connector %s left out: %s",
+                datasource_id,
+                agent_name_clash_detail(agent_names[key], row),
+            )
+            continue
+        if key is not None:
+            agent_names[key] = row
+        selected.append(datasource_id)
+        revisions[datasource_id] = policy_revision
     return selected, revisions
 
 
@@ -593,6 +678,7 @@ async def default_datasource_ids(
 
 __all__ = [
     "DatasourceExecutionKindError",
+    "DatasourceNameClashError",
     "DatasourceUnavailableError",
     "DatasourceWorkspaceTierError",
     "GENERIC_UNAVAILABLE_DETAIL",
