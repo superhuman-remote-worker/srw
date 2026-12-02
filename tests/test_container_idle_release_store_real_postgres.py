@@ -332,6 +332,72 @@ async def test_refuses_while_a_child_job_shares_the_pod(db):
     )
 
 
+#: What a scholar or a critic carries: the flag, and no workspace record of
+#: its own. It rides its parent's Pod.
+INHERITS = {"inherits_parent_workspace": True}
+
+
+async def insert_job(db, *, parent_id=None, context=None, status="paused"):
+    job_id = uuid4()
+    await db.execute(
+        "INSERT INTO jobs(id,description,status,parent_job_id,context) "
+        "VALUES($1,'job',$2,$3,$4::jsonb)",
+        job_id,
+        status,
+        parent_id,
+        json.dumps(context or {}),
+    )
+    return job_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished", ["completed", "failed", "cancelled"])
+async def test_refuses_while_a_child_inherits_the_workspace(db, finished):
+    job_id = await eligible_job(db)
+    child = await insert_job(db, parent_id=job_id, context=INHERITS)
+    assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == (
+        "shared_child"
+    )
+
+    # A finished child does not refuse.
+    await set_status(db, child, finished)
+    assert isinstance(
+        await record_idle_release(db, job_id=job_id, wait_seconds=1),
+        IdleReleaseRecord,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_child_that_inherits_another_jobs_workspace_does_not_refuse(db):
+    job_id = await eligible_job(db)
+    other = await insert_job(db, status="waiting")
+    await insert_job(db, parent_id=other, context=INHERITS)
+
+    assert isinstance(
+        await record_idle_release(db, job_id=job_id, wait_seconds=1),
+        IdleReleaseRecord,
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_inherit_flag_refuses_without_a_pod_name(db):
+    job_id = await eligible_job(db)
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=context #- '{workspace_container,pod_name}' "
+        "WHERE id=$1",
+        job_id,
+    )
+    assert (
+        "pod_name" not in (await job_row(db, job_id))["context"]["workspace_container"]
+    )
+    await insert_job(db, parent_id=job_id, context=INHERITS)
+
+    assert await record_idle_release(db, job_id=job_id, wait_seconds=1) == (
+        "shared_child"
+    )
+
+
 @pytest.mark.asyncio
 async def test_refuses_soon_after_a_dropped_release(db):
     job_id, record = await recorded_job(db)

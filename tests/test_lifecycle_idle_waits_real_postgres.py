@@ -2,10 +2,12 @@
 
 ``WorkspaceInstanceManager.reconcile_idle_waits`` reconciles the listed job
 workspaces (switch on, no volume) and every job that holds a container idle
-episode, each in its own transaction.
+episode, each in its own transaction. The reaper's shared-child guard
+(``_live_shared_child_exists``) runs its query here too.
 """
 
 import asyncio
+import json
 import logging
 from unittest.mock import MagicMock
 from uuid import uuid4
@@ -21,6 +23,7 @@ from tests.test_container_idle_wait_real_postgres import (
     postgres_db_fixture,  # noqa: F401
     pg_dsn,  # noqa: F401
     _schema_applied,  # noqa: F401
+    set_status,
     waiting_job,
     write_past_the_guards,
 )
@@ -205,3 +208,64 @@ async def test_the_holder_query_uses_the_partial_index(db):
                 r[0] for r in await conn.fetch("EXPLAIN " + _CONTAINER_EPISODE_HOLDERS)
             )
     assert name in plan, plan
+
+
+# --- the reaper's shared-child guard ---------------------------------------
+
+#: What a scholar or a critic carries: the flag, and no workspace record of
+#: its own. It rides its parent's Pod.
+INHERITS = {"inherits_parent_workspace": True}
+POD_NAME = "workspace-parent"
+
+
+async def insert_job(db, *, parent_id=None, context=None, status="paused"):
+    job_id = uuid4()
+    await db.execute(
+        "INSERT INTO jobs(id,description,status,parent_job_id,context) "
+        "VALUES($1,'job',$2,$3,$4::jsonb)",
+        job_id,
+        status,
+        parent_id,
+        json.dumps(context or {}),
+    )
+    return job_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pod_name", [POD_NAME, None], ids=["pod-name", "no-pod-name"])
+async def test_the_reaper_guard_sees_a_child_that_inherits_the_workspace(db, pod_name):
+    parent = await insert_job(db, status="pending_review")
+    child = await insert_job(db, parent_id=parent, context=INHERITS)
+    guard = manager(db)._live_shared_child_exists
+
+    assert await guard(str(parent), pod_name) is True
+
+    # A finished child does not hold the Pod.
+    for finished in ("completed", "failed", "cancelled"):
+        await set_status(db, child, finished)
+        assert await guard(str(parent), pod_name) is False
+
+
+@pytest.mark.asyncio
+async def test_the_reaper_guard_ignores_a_child_of_another_job(db):
+    parent = await insert_job(db, status="pending_review")
+    other = await insert_job(db, status="waiting")
+    await insert_job(db, parent_id=other, context=INHERITS)
+
+    assert await manager(db)._live_shared_child_exists(str(parent), POD_NAME) is False
+
+
+@pytest.mark.asyncio
+async def test_the_reaper_guard_still_matches_a_child_by_its_pod_name(db):
+    parent = await insert_job(db, status="pending_review")
+    child = await insert_job(
+        db,
+        parent_id=parent,
+        context={"workspace_container": {"pod_name": POD_NAME}},
+    )
+    guard = manager(db)._live_shared_child_exists
+
+    assert await guard(str(parent), POD_NAME) is True
+    assert await guard(str(parent), "workspace-another") is False
+    await set_status(db, child, "completed")
+    assert await guard(str(parent), POD_NAME) is False

@@ -237,17 +237,21 @@ async def _locked_release(
 async def _shared_child_exists(conn, job_uuid: UUID, pod_name: Any) -> bool:
     """A child job that is not finished runs on this job's Pod.
 
-    The question ``WorkspaceInstanceManager._live_shared_child_exists`` asks.
+    The question ``WorkspaceInstanceManager._live_shared_child_exists`` asks:
+    a child that inherits this job's workspace (``inherits_parent_workspace``,
+    which scholars and critics carry with no workspace record of their own),
+    or one whose own workspace record names this Pod. The flag needs no Pod
+    name; without one only the flag can match.
     """
-    if not isinstance(pod_name, str) or not pod_name:
-        return False
+    name = pod_name if isinstance(pod_name, str) and pod_name else None
     return bool(
         await conn.fetchval(
             "SELECT EXISTS (SELECT 1 FROM jobs WHERE parent_job_id=$1 "
             "AND status NOT IN ('completed','failed','cancelled') "
-            "AND context->'workspace_container'->>'pod_name'=$2)",
+            "AND (context->>'inherits_parent_workspace'='true' "
+            "OR context->'workspace_container'->>'pod_name'=$2::text))",
             job_uuid,
-            pod_name,
+            name,
         )
     )
 

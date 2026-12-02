@@ -655,6 +655,12 @@ RESTORED_PARENT_WORKSPACE = {
     "_runtime_incarnation": PARENT_POD_UID,
     "_snapshot_restore_required": False,
 }
+#: A running parent Pod that was never released.
+RUNNING_PARENT_WORKSPACE = {
+    **READY_CONTAINER,
+    "provisioner": "k8s",
+    "_runtime_incarnation": PARENT_POD_UID,
+}
 RESTORE_FAILURE = "snapshot extraction failed on restore"
 
 
@@ -781,68 +787,219 @@ class TestParentWorkspaceWake:
             == parent["context"]["workspace_container"]
         )
 
+    @staticmethod
+    def _parent_rows(monkeypatch, before, after, answer):
+        """The parent's row reads ``before`` until the wake is asked and
+        ``after`` from then on; the wake answers ``answer``."""
+        rows = {"current": _stamp_workspace(before)}
+
+        async def get_job(job_id):
+            assert job_id == "parent-uuid"
+            return deepcopy(rows["current"])
+
+        async def wake_job_workspace(job_id, **kwargs):
+            rows["current"] = _stamp_workspace(after)
+            return answer
+
+        woken = AsyncMock(side_effect=wake_job_workspace)
+        monkeypatch.setattr(
+            main.app.state.resources.postgres_db,
+            "get_job",
+            AsyncMock(side_effect=get_job),
+        )
+        monkeypatch.setattr(job_workspace_authority_module, "wake_job_workspace", woken)
+        return woken
+
     @pytest.mark.asyncio
     async def test_subjob_goes_on_when_the_parents_release_record_was_dropped(
-        self, patch_get_job, wake
+        self, monkeypatch
     ):
-        running = {
-            key: value
-            for key, value in RESTORED_PARENT_WORKSPACE.items()
-            if key != "_snapshot_restore_required"
-        }
-        parent = patch_get_job(
-            _parent_row(running, idle_release=_open_release_record("captured"))
-        ).return_value
-        woken = wake(WakeResult(WakeState.READY))
+        # The wake dropped the open record of the running Pod.
+        woken = self._parent_rows(
+            monkeypatch,
+            _parent_row(
+                RUNNING_PARENT_WORKSPACE,
+                idle_release=_open_release_record("captured"),
+            ),
+            _parent_row(RUNNING_PARENT_WORKSPACE),
+            WakeResult(WakeState.READY),
+        )
         job = _subjob(_inherited())
 
         assert await self._resolve(job) == ("proceed", None)
 
         self._assert_parent_woken_in_the_background(woken)
-        assert (
-            job["context"]["workspace_container"]
-            == parent["context"]["workspace_container"]
-        )
+        assert job["context"]["workspace_container"] == RUNNING_PARENT_WORKSPACE
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("state", [WakeState.WAKING, WakeState.RELEASING])
-    async def test_a_subjob_waits_for_its_parents_wake_within_the_inherit_limit(
-        self, patch_get_job, wake, state
+    async def test_after_a_ready_wake_the_overlay_comes_from_the_fresh_row(
+        self, monkeypatch
     ):
-        patch_get_job(_parent_row(SUSPENDED_PARENT_WORKSPACE))
-        wake(WakeResult(state))
-        young = _subjob(_inherited(), age_s=5.0)
-        old = _subjob(
+        fresh = {**RUNNING_PARENT_WORKSPACE, "pod_ip": "10.42.3.219"}
+        self._parent_rows(
+            monkeypatch,
+            _parent_row(
+                RUNNING_PARENT_WORKSPACE,
+                idle_release=_open_release_record("verified"),
+            ),
+            _parent_row(fresh),
+            WakeResult(WakeState.READY),
+        )
+        job = _subjob(_inherited())
+
+        assert await self._resolve(job) == ("proceed", None)
+
+        assert job["context"]["workspace_container"] == fresh
+
+    @pytest.mark.asyncio
+    async def test_a_fresh_row_that_needs_the_wake_again_waits(self, monkeypatch):
+        self._parent_rows(
+            monkeypatch,
+            _parent_row(
+                RUNNING_PARENT_WORKSPACE,
+                idle_release=_open_release_record("captured"),
+            ),
+            _parent_row(NOT_RESTORED_PARENT_WORKSPACE),
+            WakeResult(WakeState.READY),
+        )
+        # Older than the limit: a wait for the wake is not timed out.
+        job = _subjob(
             _inherited(),
             age_s=job_workspace_authority_module.INHERIT_WORKSPACE_MAX_WAIT_S + 60,
         )
 
-        assert await self._resolve(young) == ("wait", None)
-        action, message = await self._resolve(old)
-        assert action == "fail"
-        assert "Timed out" in message
+        assert await self._resolve(job) == ("wait", None)
+
+        assert "workspace_container" not in job["context"]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+    @pytest.mark.parametrize("state", [WakeState.WAKING, WakeState.RELEASING])
     @pytest.mark.parametrize(
         "workspace",
         [SUSPENDED_PARENT_WORKSPACE, NOT_RESTORED_PARENT_WORKSPACE],
         ids=["suspended", "ready-with-marker"],
     )
-    async def test_a_finished_parent_is_not_woken(
-        self, patch_get_job, wake, workspace, status
+    async def test_a_subjob_waits_for_its_parents_wake_past_the_inherit_limit(
+        self, patch_get_job, wake, state, workspace
     ):
-        patch_get_job(_parent_row(workspace, status=status))
+        patch_get_job(_parent_row(workspace))
+        woken = wake(WakeResult(state))
+        old = _subjob(
+            _inherited(),
+            age_s=job_workspace_authority_module.INHERIT_WORKSPACE_MAX_WAIT_S + 60,
+        )
+
+        # The subjob's fate follows the wake, not its age.
+        assert await self._resolve(old) == ("wait", None)
+
+        self._assert_parent_woken_in_the_background(woken)
+        assert "workspace_container" not in old["context"]
+
+    @pytest.mark.asyncio
+    async def test_a_subjob_whose_parent_needs_no_wake_fails_at_the_limit(
+        self, patch_get_job, wake
+    ):
+        patch_get_job(_parent_row({"provisioner": "k8s", "status": "creating"}))
+        woken = wake(WakeResult(WakeState.WAKING))
+        old = _subjob(
+            _inherited(),
+            age_s=job_workspace_authority_module.INHERIT_WORKSPACE_MAX_WAIT_S + 60,
+        )
+
+        action, message = await self._resolve(old)
+
+        assert action == "fail"
+        assert "Timed out" in message
+        woken.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("workspace", "expected"),
+        [
+            (
+                {
+                    "provisioner": "k8s",
+                    "status": "failed",
+                    "_snapshot_restore_required": True,
+                },
+                "fail",
+            ),
+            ({"provisioner": "k8s", "status": "suspended"}, "wait"),
+        ],
+        ids=["failed-with-marker", "suspended-without-marker"],
+    )
+    async def test_nothing_to_wake_leaves_the_answer_to_the_existing_code(
+        self, patch_get_job, wake, workspace, expected
+    ):
+        patch_get_job(_parent_row(workspace))
+        woken = wake(WakeResult(WakeState.UNAVAILABLE, workspace["status"]))
+        job = _subjob(_inherited())
+
+        action, message = await self._resolve(job)
+
+        self._assert_parent_woken_in_the_background(woken)
+        # As at base: a dead parent workspace fails the subjob, any other
+        # that is not ready keeps it waiting under the limit.
+        assert action == expected
+        if expected == "fail":
+            assert "workspace is unavailable" in message
+        else:
+            assert message is None
+        assert "workspace_container" not in job["context"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+    @pytest.mark.parametrize(
+        ("workspace", "context"),
+        [
+            (SUSPENDED_PARENT_WORKSPACE, {}),
+            (NOT_RESTORED_PARENT_WORKSPACE, {}),
+            (
+                RUNNING_PARENT_WORKSPACE,
+                {"idle_release": _open_release_record("captured")},
+            ),
+        ],
+        ids=["suspended", "ready-with-marker", "running-with-open-record"],
+    )
+    async def test_a_finished_parent_is_not_woken(
+        self, patch_get_job, wake, workspace, context, status
+    ):
+        patch_get_job(_parent_row(workspace, status=status, **context))
         woken = wake(WakeResult(WakeState.WAKING))
         job = _subjob(_inherited())
 
         action, message = await self._resolve(job)
 
-        # What a finished parent's subjob gets today when the parent's
-        # workspace is not ready.
+        # What a finished parent's subjob gets when the parent's workspace is
+        # not ready; base handed on a ready Pod whatever its marker or record.
         assert action == "fail"
         assert f"workspace is unavailable (parent status={status}" in message
         woken.assert_not_awaited()
+        assert "workspace_container" not in job["context"]
+
+    @pytest.mark.asyncio
+    async def test_a_vm_parent_with_a_sleeping_leftover_container_is_not_woken(
+        self, patch_get_job, wake
+    ):
+        # The parent was upgraded to a VM; the container it ran in before was
+        # put to sleep and is left until the parent ends.
+        patch_get_job(
+            {
+                "status": "reviewing",
+                "context": {
+                    "vm": READY_VM,
+                    "workspace_container": dict(SUSPENDED_PARENT_WORKSPACE),
+                },
+            }
+        )
+        woken = wake(WakeResult(WakeState.WAKING))
+        job = _subjob(_inherited(vm={"status": "creating", "requested": True}))
+
+        # The VM projection, as at base.
+        assert await self._resolve(job) == ("proceed", None)
+
+        woken.assert_not_awaited()
+        assert job["context"]["vm"] == READY_VM
         assert "workspace_container" not in job["context"]
 
 

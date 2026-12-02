@@ -18,6 +18,7 @@ import pytest
 import pytest_asyncio
 
 from orchestrator.services import job_workspace_wake as wake_module
+from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.job_workspace_wake import (
     QUIESCE_WINDOW_SECONDS,
     RESTORE_KEY,
@@ -691,6 +692,84 @@ def test_a_workspace_inherited_from_a_parent_is_not_the_jobs_own():
     # Without a parent the flag names no other owner: the workspace is its own.
     del subjob["parent_job_id"]
     assert job_workspace_needs_wake(subjob) is True
+
+
+#: The contract ``_upgrade_job_to_vm_internal`` writes.
+VM_UPGRADE_CONTRACT = {
+    "version": 1,
+    "requested_backend": "vm",
+    "assigned_backend": "vm",
+    "assignment_source": "operator_vm_upgrade",
+}
+
+
+def upgraded_job(*, ws, **context):
+    """A job after its VM upgrade: the contract assigns the VM tier, the VM
+    is requested, and the container the job ran in before is left over."""
+    row = job(
+        ws=ws,
+        _workspace_contract=VM_UPGRADE_CONTRACT,
+        vm={"requested": True, "upgrade_from": "container"},
+        **context,
+    )
+    row["config_override"] = {"workspace": {"backend": "vm"}}
+    return row
+
+
+#: What the container left over by a VM upgrade can look like: it may have
+#: been put to sleep while the job waited for the upgrade in pending_review.
+VM_LEFTOVERS = [
+    pytest.param({"ws": workspace("suspended", marker=True)}, id="asleep"),
+    pytest.param({"ws": workspace("ready", marker=True)}, id="not-restored"),
+    pytest.param({"ws": workspace("retiring_process_zero")}, id="retiring"),
+    pytest.param(
+        {
+            "ws": workspace("suspended", marker=True),
+            RESTORE_KEY: {"attempts": 5, "held": True, "last_error": "boom"},
+        },
+        id="held",
+    ),
+    pytest.param(
+        {"ws": workspace("ready"), "idle_release": release_record("captured")},
+        id="open-record",
+    ),
+]
+
+
+@pytest.mark.parametrize("leftover", VM_LEFTOVERS)
+def test_a_job_in_a_vm_has_no_container_to_wake(leftover):
+    row = upgraded_job(**leftover)
+    assert job_needs_vm(row) is True
+
+    assert job_workspace_needs_wake(row) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inline", [True, False])
+@pytest.mark.parametrize("leftover", VM_LEFTOVERS)
+async def test_the_wake_of_a_job_in_a_vm_is_ready_and_touches_nothing(
+    writes, leftover, inline
+):
+    store = FakeStore(upgraded_job(**leftover))
+    restorer = suspension()
+
+    # Even a person's retry of a hold restores and resets nothing.
+    result = await wake(store, restorer, inline=inline, retry_held=True)
+
+    assert result == WakeResult(WakeState.READY)
+    restorer.restore.assert_not_awaited()
+    assert store.reads == 1
+    for write in vars(writes).values():
+        write.assert_not_awaited()
+
+
+def test_a_malformed_contract_keeps_the_containers_wake():
+    # No contract and no configured backend, with both a VM request and a
+    # container: the contract is ambiguous, and job_needs_vm says False.
+    row = job(ws=workspace("suspended", marker=True), vm={"requested": True})
+    assert job_needs_vm(row) is False
+
+    assert job_workspace_needs_wake(row) is True
 
 
 @pytest.mark.asyncio

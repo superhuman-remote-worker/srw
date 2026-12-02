@@ -3,7 +3,8 @@
 Every path that needs a released job's workspace back asks
 :func:`wake_job_workspace`. It reads the job once and answers:
 
-- ``READY``: the workspace runs and is restored; go on.
+- ``READY``: the workspace runs and is restored, or the job runs in a VM and
+  has no container to wake; go on.
 - ``WAKING``: a restore was started or continued, or the Pod is being
   created; ask again later.
 - ``RELEASING``: a release is taking the workspace down, or a quiesce may
@@ -63,6 +64,7 @@ from orchestrator.services.job_workspace_restore_record import (
     reset_restore_hold,
 )
 from orchestrator.services.job_workspace_runtime import (
+    job_needs_vm,
     stateless_worker_workspace_owner,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
@@ -133,9 +135,15 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     ``released``). A subjob that rides its parent's workspace owns none: a
     workspace a caller overlaid onto its context is the parent's, and so are
     its records, so the answer is False (``stateless_worker_workspace_owner``
-    names the owner).
+    names the owner). A job whose contract assigns the VM tier has no
+    container to wake: the container it ran in before a VM upgrade is left
+    until the job ends, and a hold or release record on it is the release's
+    own to settle, so the answer is False (``job_needs_vm``; a malformed
+    contract is not the VM tier).
     """
     if stateless_worker_workspace_owner(dict(job)).id != str(job.get("id")):
+        return False
+    if job_needs_vm(dict(job)):
         return False
     context = _context(job)
     workspace = context.get("workspace_container")
@@ -222,6 +230,10 @@ async def wake_job_workspace(
     job = await store.get_job(job_id)
     if not job:
         return WakeResult(WakeState.UNAVAILABLE, "no job")
+    if job_needs_vm(dict(job)):
+        # The job runs in a VM: a container left from before its VM upgrade
+        # is not its workspace, and nothing is read or written for it.
+        return WakeResult(WakeState.READY)
     context = _context(job)
     workspace = context.get("workspace_container")
     if not isinstance(workspace, dict) or workspace.get("provisioner") != "k8s":

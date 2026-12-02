@@ -396,11 +396,14 @@ async def resolve_subjob_inherited_workspace(
     ``job_workspace_needs_wake`` names (asleep, not restored, held, or under
     an open release record) goes through ``wake_job_workspace`` before it can
     be overlaid, so a subjob never rides a parent Pod whose restore marker is
-    set. The callers (the dispatcher's ready lane, the claim, control and
-    delivery paths) are not the dispatcher's mutation lane: a restore the
-    wake starts runs in the background. The wake restores the workspace
-    only; it neither resumes the parent's agent nor changes its status. A
-    finished parent's workspace is not woken.
+    set. While the wake answers ``WAKING`` or ``RELEASING`` the subjob waits,
+    and ``INHERIT_WORKSPACE_MAX_WAIT_S`` does not fail it; after ``READY``
+    the parent's row is read again. The wake is asked with ``inline=False``:
+    most callers (the dispatcher's ready lane, the claim, control and
+    delivery paths) are not the dispatcher's mutation lane, and the one that
+    is (a promoted scholar's step) does not need the restore awaited. The
+    wake restores the workspace only; it neither resumes the parent's agent
+    nor changes its status. A finished parent's workspace is not woken.
 
     Returns one of:
       ``("proceed", None)`` — not an inheriting subjob, or the parent workspace
@@ -487,19 +490,33 @@ async def resolve_subjob_inherited_workspace(
                 _parent_workspace_not_restored_message(parent_id, wake.reason),
             )
         if wake.state in (WakeState.WAKING, WakeState.RELEASING):
+            # The subjob's fate follows the wake: INHERIT_WORKSPACE_MAX_WAIT_S
+            # does not fail it while its parent's workspace is woken.
             dependencies.logger.info(
                 "Dispatcher: subjob %s waits while parent %s's workspace is woken (%s)",
                 job.get("id"),
                 parent_id,
                 wake.state.value,
             )
-            return _bounded_parent_workspace_wait(
-                job, ctx, parent_id, parent_container, parent_vm
-            )
-        # READY: the wake dropped an open release record of the running Pod,
-        # or found the workspace restored. UNAVAILABLE: there is nothing to
-        # wake, and the projection answers as for any parent workspace that is
-        # not usable.
+            return ("wait", None)
+        if wake.state is WakeState.READY:
+            # The wake dropped an open release record of the running Pod, or
+            # found the workspace restored: go on with the row as it is now.
+            try:
+                parent = await dependencies.store.get_job(str(parent_id))
+            except Exception as e:
+                dependencies.logger.warning(
+                    "Dispatcher: subjob %s — failed to re-read parent %s after "
+                    "its wake: %s (waiting)",
+                    job.get("id"),
+                    parent_id,
+                    e,
+                )
+                return ("wait", None)
+            if parent and job_workspace_needs_wake(parent):
+                return ("wait", None)
+        # UNAVAILABLE: there is nothing to wake, and the projection answers as
+        # for any parent workspace that is not usable.
 
     result = project_inherited_workspace(job, parent)
     if result[0] == "proceed":
@@ -613,23 +630,7 @@ def project_inherited_workspace(
             ),
         )
 
-    # Still provisioning.
-    return _bounded_parent_workspace_wait(
-        job, ctx, parent_id, parent_container, parent_vm
-    )
-
-
-def _bounded_parent_workspace_wait(
-    job: dict[str, Any],
-    ctx: dict[str, Any],
-    parent_id: Any,
-    parent_container: dict[str, Any],
-    parent_vm: dict[str, Any],
-) -> tuple[str, str | None]:
-    """``("wait", None)`` within ``INHERIT_WORKSPACE_MAX_WAIT_S``, then the
-    time-out failure; for a parent workspace that is provisioning or being
-    woken alike."""
-    # Bounded wait keyed on the subjob's age, re-anchored
+    # Still provisioning — bounded wait keyed on the subjob's age, re-anchored
     # on the outage's scheduled wake for a resumed subjob: an outage-paused
     # subjob re-dispatched hours after spawn has long exhausted a created_at
     # budget, and would insta-fail on any transiently non-ready parent
@@ -843,36 +844,22 @@ async def provision_parent_workspace_for_scholar(
     """
     scholar_id = str(job["id"])
     parent = await dependencies.store.get_job(parent_id)
-    if not parent:
-        await dependencies.fail_subjob_and_unblock_parent(
-            job,
-            f"Parent job {parent_id} no longer exists; cannot provision its "
-            "shared workspace for the research phase.",
-        )
-        return "fail"
 
-    parent_ctx = parent.get("context") or {}
-    if isinstance(parent_ctx, str):
-        try:
-            parent_ctx = json.loads(parent_ctx)
-        except (json.JSONDecodeError, ValueError):
-            parent_ctx = {}
-    parent_container = parent_ctx.get("workspace_container") or {}
-
-    if job_workspace_needs_wake(parent):
+    if parent and job_workspace_needs_wake(parent):
         # The parent's own row decides before ``ensure_workspace``, which
         # answers READY for a ready Pod whatever its restore marker says. A
         # provisioning scholar's step runs only in the dispatcher's mutation
         # lane, so a restore the wake starts is awaited there. The wake
         # restores the workspace only; a finished parent's is not woken.
+        woken_ctx = _row_context(parent)
         if parent.get("status") in _FINISHED_JOB_STATUSES:
             await dependencies.fail_subjob_and_unblock_parent(
                 job,
                 _parent_workspace_unavailable_message(
                     parent_id,
                     parent.get("status"),
-                    parent_container,
-                    parent_ctx.get("vm") or {},
+                    woken_ctx.get("workspace_container") or {},
+                    woken_ctx.get("vm") or {},
                 ),
             )
             return "fail"
@@ -895,9 +882,30 @@ async def provision_parent_workspace_for_scholar(
                 wake.state.value,
             )
             return "wait"
-        # READY: the wake dropped an open release record of the running Pod,
-        # or found the workspace restored. UNAVAILABLE: there is nothing to
-        # wake, and ``ensure_workspace`` answers as for any parent.
+        if wake.state is WakeState.READY:
+            # The wake dropped an open release record of the running Pod, or
+            # found the workspace restored: go on with the row as it is now.
+            parent = await dependencies.store.get_job(parent_id)
+            if parent and job_workspace_needs_wake(parent):
+                return "wait"
+        # UNAVAILABLE: there is nothing to wake, and ``ensure_workspace``
+        # answers as for any parent.
+
+    if not parent:
+        await dependencies.fail_subjob_and_unblock_parent(
+            job,
+            f"Parent job {parent_id} no longer exists; cannot provision its "
+            "shared workspace for the research phase.",
+        )
+        return "fail"
+
+    parent_ctx = parent.get("context") or {}
+    if isinstance(parent_ctx, str):
+        try:
+            parent_ctx = json.loads(parent_ctx)
+        except (json.JSONDecodeError, ValueError):
+            parent_ctx = {}
+    parent_container = parent_ctx.get("workspace_container") or {}
 
     res = await dependencies.ensure_workspace(
         WorkspaceOwner.job(parent_id),

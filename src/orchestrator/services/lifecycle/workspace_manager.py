@@ -2145,19 +2145,21 @@ class WorkspaceInstanceManager:
     ) -> bool:
         """True if a non-terminal child job shares this parent's workspace pod.
 
-        A critic verification subjob inherits the parent's ``workspace_container``
-        at spawn (``_trigger_verification_on_complete`` copies it) and SSHes into
-        the *parent's* pod instead of getting its own. While such a child is
-        alive, reaping the parent pod strands it (headless Service with zero
-        endpoints → NXDOMAIN), which is the P0 bug. Match on the inherited
-        ``pod_name`` — stable (unlike ``pod_ip``, which churns on restore) and
-        exact: the critic's copy equals this pod's name, whereas a delegation
-        child (which gets its own pod) does not, so the guard stays narrow.
+        Scholars and critics carry ``inherits_parent_workspace`` and no
+        ``workspace_container`` of their own: the dispatch resolves the
+        parent's workspace for them, and they SSH into the *parent's* pod
+        instead of getting their own. While such a child is alive, reaping the
+        parent pod strands it (headless Service with zero endpoints →
+        NXDOMAIN), which is the P0 bug. A child is matched by that flag, which
+        needs no pod name, or by its own workspace record naming this pod
+        (``pod_name`` — stable, unlike ``pod_ip``, which churns on restore, and
+        exact). A delegation child gets its own pod and its record names that
+        one, so the guard stays narrow.
 
         Fail-safe: on a DB error, assume a child is present (do not reap) —
         mirrors ``reap_orphans``' "DB error → don't delete" stance.
         """
-        if self._db is None or not pod_name:
+        if self._db is None:
             return False
         try:
             async with self._db.acquire() as conn:
@@ -2168,11 +2170,15 @@ class WorkspaceInstanceManager:
                             SELECT 1 FROM jobs
                             WHERE parent_job_id = $1::uuid
                               AND status NOT IN ('completed', 'failed', 'cancelled')
-                              AND context->'workspace_container'->>'pod_name' = $2
+                              AND (
+                                context->>'inherits_parent_workspace' = 'true'
+                                OR context->'workspace_container'->>'pod_name'
+                                   = $2::text
+                              )
                         )
                         """,
                         parent_job_id,
-                        pod_name,
+                        pod_name or None,
                     )
                 )
         except Exception:

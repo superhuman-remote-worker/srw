@@ -1708,6 +1708,69 @@ class TestWorkspaceWake:
             await job_workspace_wake.cancel_background_restores()
 
     @pytest.mark.asyncio
+    async def test_a_job_upgraded_to_a_vm_is_not_woken_and_gets_its_vm(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        # A job frozen for a VM upgrade waited in pending_review, where its
+        # container was put to sleep. The upgrade assigned the VM tier and
+        # left the container; it is cleaned when the job ends.
+        job = _job(
+            "j1",
+            status="paused",
+            config_override={"workspace": {"backend": "vm"}},
+            context={
+                "_workspace_contract": {
+                    "version": 1,
+                    "requested_backend": "vm",
+                    "assigned_backend": "vm",
+                    "assignment_source": "operator_vm_upgrade",
+                },
+                "vm": {"requested": True, "upgrade_from": "container"},
+                "workspace_container": {
+                    "provisioner": "k8s",
+                    "_runtime_incarnation": POD_UID,
+                    "status": "suspended",
+                    "_snapshot_restore_required": True,
+                },
+            },
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        restore = AsyncMock(return_value=True)
+        create_vm = AsyncMock(return_value=True)
+        permission = AsyncMock(return_value=None)
+        # The real wake, and the dispatcher's own VM branch.
+        deps = dataclasses.replace(
+            _deps(store),
+            job_needs_sandbox=_production_job_needs_sandbox(),
+            workspace_suspension=SimpleNamespace(restore=restore),
+            vm_provisioner=SimpleNamespace(
+                mode="external", is_available=True, create_vm=create_vm
+            ),
+            check_vm_permission=permission,
+        )
+        monkeypatch.setattr(
+            job_dispatcher, "vm_provisioning_options", AsyncMock(return_value={})
+        )
+        ensure = AsyncMock()
+        monkeypatch.setattr(job_dispatcher, "ensure_workspace", ensure)
+        assert job_workspace_runtime.job_needs_vm(job) is True
+
+        try:
+            await dispatch_pending_jobs(dependencies=deps)
+            await _drain_tasks()
+
+            restore.assert_not_awaited()
+            # The VM branch ran: the permission check, then the VM create.
+            permission.assert_awaited_once()
+            create_vm.assert_awaited_once()
+            assert create_vm.await_args.kwargs["job_id"] == "j1"
+            assert store.called("claim_job_for_agent") == []
+            assert store.called("update_job_status") == []
+            ensure.assert_not_awaited()
+        finally:
+            await job_workspace_wake.cancel_background_restores()
+
+    @pytest.mark.asyncio
     async def test_dispatcher_asks_the_wake_before_the_preassigned_branch_for_an_open_record(
         self, monkeypatch, no_dispatcher_error
     ):

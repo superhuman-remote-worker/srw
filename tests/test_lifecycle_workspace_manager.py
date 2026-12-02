@@ -589,11 +589,17 @@ class TestLiveSharedChildGuard:
         assert args[2] == "workspace-parent1"
 
     @pytest.mark.asyncio
-    async def test_query_false_without_pod_name(self):
-        # No pod name → nothing to match on; don't even hit the DB.
+    @pytest.mark.parametrize("pod_name", [None, ""])
+    async def test_query_runs_without_pod_name(self, pod_name):
+        # A child that inherits the workspace is matched by its flag, which
+        # needs no pod name: the query still runs, with no name to match.
         mgr, _, _, _, db = _make_manager(shared_child_exists=True)
-        assert await mgr._live_shared_child_exists("parent1", None) is False
-        self._conn(db).fetchval.assert_not_called()
+        assert await mgr._live_shared_child_exists("parent1", pod_name) is True
+        conn = self._conn(db)
+        conn.fetchval.assert_awaited_once()
+        args = conn.fetchval.await_args.args
+        assert args[1] == "parent1"
+        assert args[2] is None
 
     @pytest.mark.asyncio
     async def test_query_fails_safe_on_db_error(self):
