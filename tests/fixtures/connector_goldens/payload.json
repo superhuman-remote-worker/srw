@@ -625,6 +625,43 @@
   "mcp_stdio/read_only": {
     "payload": null
   },
+  "mcp/tool_name": {
+    "payload": [
+      {
+        "type": "mcp",
+        "name": "graph",
+        "description": "Documentation search",
+        "connection_url": "https://mcp.example.test/mcp",
+        "credentials": {
+          "transport": "http",
+          "auth": {
+            "type": "bearer",
+            "token": "mcp-secret"
+          }
+        },
+        "project_read_only": false,
+        "datasource_id": "d500000f-0000-0000-0000-00000000000f",
+        "server_questions": "decline"
+      }
+    ]
+  },
+  "credentials/tool_name": {
+    "payload": [
+      {
+        "type": "credentials",
+        "name": "run-query-env",
+        "description": "Vendor portal account",
+        "connection_url": null,
+        "credentials": {
+          "env_vars": {
+            "VENDOR_USER": "alice",
+            "VENDOR_PASSWORD": "vendor-secret"
+          }
+        },
+        "project_read_only": false
+      }
+    ]
+  },
   "postgresql/unlinked": {
     "payload": [
       {

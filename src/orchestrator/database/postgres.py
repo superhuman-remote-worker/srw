@@ -281,6 +281,8 @@ if PINNED_K8S_CREATE_FENCE_HORIZON_SECONDS < 600:
     raise RuntimeError("PINNED_K8S_CREATE_FENCE_HORIZON_SECONDS must be at least 600")
 
 _WORKSPACE_REQUEST_UNSET = object()
+#: ``tool_name`` left out of a connector update: unchanged (``None`` clears it).
+TOOL_NAME_UNCHANGED: Any = object()
 
 # Connector types whose driver spec refuses a live detach, and a delete
 # while attached to unfinished work (the credentials connector), and the
@@ -52739,7 +52741,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT id, name, description, type, connection_url, credentials,
+                SELECT id, name, tool_name, description, type, connection_url, credentials,
                        config, cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
                        managed_key, created_at, updated_at
@@ -52857,6 +52859,7 @@ class PostgresDB:
         if q and q.strip():
             add_condition(
                 "(d.name ILIKE '%' || {param} || '%' "
+                "OR COALESCE(d.tool_name, '') ILIKE '%' || {param} || '%' "
                 "OR COALESCE(d.description, '') ILIKE '%' || {param} || '%')",
                 q.strip(),
             )
@@ -52916,7 +52919,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT d.id, d.name, d.description, d.type, d.connection_url,
+                SELECT d.id, d.name, d.tool_name, d.description, d.type, d.connection_url,
                        d.config, d.cli_hint, d.default_branch, d.job_id,
                        d.created_by, d.is_global, d.read_only, d.scope_mode,
                        d.auto_attach, d.policy_revision, d.managed_key,
@@ -53046,7 +53049,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT d.id, d.name, d.description, d.type, d.connection_url,
+                SELECT d.id, d.name, d.tool_name, d.description, d.type, d.connection_url,
                        d.config, d.cli_hint, d.default_branch, d.job_id,
                        d.created_by, d.is_global, d.read_only, d.scope_mode,
                        d.auto_attach, d.policy_revision, d.created_at,
@@ -53225,7 +53228,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT id, name, description, type, connection_url, credentials,
+                SELECT id, name, tool_name, description, type, connection_url, credentials,
                        config, cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
                        managed_key, created_at, updated_at
@@ -53245,7 +53248,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT id, name, description, type, connection_url, config,
+                SELECT id, name, tool_name, description, type, connection_url, config,
                        cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
                        managed_key, created_at, updated_at
@@ -53404,6 +53407,7 @@ class PostgresDB:
         authority_is_admin: bool = False,
         driver_registration_id: str | None = None,
         managed_key: str | None = None,
+        tool_name: str | None = None,
     ) -> Dict[str, Any] | None:
         """Create a new datasource.
 
@@ -53436,6 +53440,8 @@ class PostgresDB:
             managed_key: The platform identity of a connector SRW provisions
                 itself (``shared.connectors.platform``). The row is created
                 only if no row holds the key yet; the API never sets it
+            tool_name: The name the agent sees (``None`` = ``name``); not
+                unique, checked by the column's CHECK
 
         Returns:
             Created datasource dict, or ``None`` when ``managed_key`` is set
@@ -53479,11 +53485,11 @@ class PostgresDB:
                                              credentials, config, job_id, cli_hint,
                                              default_branch, created_by, is_global,
                                              read_only, scope_mode, auto_attach,
-                                             managed_key)
+                                             managed_key, tool_name)
                     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10,
-                            $11, $12, $13, $14, $15)
+                            $11, $12, $13, $14, $15, $16)
                     {on_conflict}
-                    RETURNING id, name, description, type, connection_url, credentials,
+                    RETURNING id, name, tool_name, description, type, connection_url, credentials,
                               config, job_id, cli_hint, default_branch, created_by,
                               is_global, read_only, scope_mode, auto_attach,
                               policy_revision, managed_key, created_at, updated_at
@@ -53503,6 +53509,7 @@ class PostgresDB:
                     scope_mode,
                     auto_attach,
                     managed_key,
+                    tool_name,
                 )
                 if row is None:
                     return None
@@ -53547,7 +53554,7 @@ class PostgresDB:
                     # committed policy token rather than the INSERT snapshot.
                     row = await conn.fetchrow(
                         """
-                        SELECT id, name, description, type, connection_url,
+                        SELECT id, name, tool_name, description, type, connection_url,
                                credentials, config, job_id, cli_hint,
                                default_branch, created_by, is_global, read_only,
                                scope_mode, auto_attach, policy_revision,
@@ -53574,6 +53581,7 @@ class PostgresDB:
         is_global: bool | None = None,
         read_only: bool | None = None,
         authority_project_scope_id: str | None = None,
+        tool_name: Any = TOOL_NAME_UNCHANGED,
     ) -> bool:
         """Update a datasource.
 
@@ -53588,6 +53596,8 @@ class PostgresDB:
             config: New non-secret type-specific configuration
             is_global: Publish (True) / unpublish (False); None = unchanged
             read_only: The creator's read-only tag; None = unchanged
+            tool_name: The name the agent sees; ``None`` clears it, left out
+                (``TOOL_NAME_UNCHANGED``) = unchanged
 
         Returns:
             True if updated, False if not found
@@ -53662,6 +53672,12 @@ class PostgresDB:
             updates.append(f"read_only = ${param_count}")
             values.append(read_only)
 
+        tool_name_changed = tool_name is not TOOL_NAME_UNCHANGED
+        if tool_name_changed:
+            param_count += 1
+            updates.append(f"tool_name = ${param_count}")
+            values.append(tool_name)
+
         if not updates:
             return False
 
@@ -53674,18 +53690,23 @@ class PostgresDB:
         # asks the connector's driver (``DatasourceDriver.knowledge_note``).
         # Credential *values* never enter the note, but generic connectors
         # expose their environment variable names.
-        note_content_changed = connection_url is not None or any(
-            value is not None
-            for value in (
-                name,
-                description,
-                credentials,
-                cli_hint,
-                default_branch,
-                config,
-                # The bound access the note states (bound_read_only).
-                is_global,
-                read_only,
+        note_content_changed = (
+            connection_url is not None
+            # The note names the connector the way the agent sees it.
+            or tool_name_changed
+            or any(
+                value is not None
+                for value in (
+                    name,
+                    description,
+                    credentials,
+                    cli_hint,
+                    default_branch,
+                    config,
+                    # The bound access the note states (bound_read_only).
+                    is_global,
+                    read_only,
+                )
             )
         )
 
@@ -53808,6 +53829,7 @@ class PostgresDB:
         authority_user_id: str | None = None,
         authority_is_admin: bool = False,
         authority_project_scope_id: str | None = None,
+        tool_name: Any = TOOL_NAME_UNCHANGED,
     ) -> Dict[str, Any] | None:
         """Atomically update connector content, policy, and project links.
 
@@ -53847,7 +53869,7 @@ class PostgresDB:
             async with conn.transaction():
                 current = await conn.fetchrow(
                     """
-                    SELECT id, name, description, type, connection_url,
+                    SELECT id, name, tool_name, description, type, connection_url,
                            credentials, config, job_id, cli_hint,
                            default_branch, created_by, is_global, read_only,
                            scope_mode, auto_attach, policy_revision,
@@ -53964,6 +53986,8 @@ class PostgresDB:
                     add_update("is_global", is_global)
                 if read_only is not None:
                     add_update("read_only", read_only)
+                if tool_name is not TOOL_NAME_UNCHANGED:
+                    add_update("tool_name", tool_name)
                 if row_policy_changed:
                     add_update("scope_mode", resulting_scope)
                     add_update("auto_attach", resulting_auto_attach)
@@ -54022,18 +54046,23 @@ class PostgresDB:
                 # driver (``DatasourceDriver.knowledge_note``). Credential
                 # values stay secret; generic note content only exposes ENV
                 # names.
-                note_content_changed = connection_url is not None or any(
-                    value is not None
-                    for value in (
-                        name,
-                        description,
-                        credentials,
-                        cli_hint,
-                        default_branch,
-                        config,
-                        # The bound access the note states (bound_read_only).
-                        is_global,
-                        read_only,
+                note_content_changed = (
+                    connection_url is not None
+                    # The note names the connector the way the agent sees it.
+                    or tool_name is not TOOL_NAME_UNCHANGED
+                    or any(
+                        value is not None
+                        for value in (
+                            name,
+                            description,
+                            credentials,
+                            cli_hint,
+                            default_branch,
+                            config,
+                            # The bound access the note states (bound_read_only).
+                            is_global,
+                            read_only,
+                        )
                     )
                 )
                 if note_content_changed:
@@ -54066,7 +54095,7 @@ class PostgresDB:
 
                 updated = await conn.fetchrow(
                     """
-                    SELECT id, name, description, type, connection_url,
+                    SELECT id, name, tool_name, description, type, connection_url,
                            credentials, config, job_id, cli_hint,
                            default_branch, created_by, is_global, read_only,
                            scope_mode, auto_attach, policy_revision,
@@ -54354,7 +54383,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT DISTINCT d.id, d.name, {description} AS description, d.type,
+                SELECT DISTINCT d.id, d.name, d.tool_name, {description} AS description, d.type,
                     d.connection_url, d.credentials, d.config,
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
@@ -54365,7 +54394,7 @@ class PostgresDB:
                 LEFT JOIN project_datasources pd
                     ON pd.datasource_id = d.id AND pd.project_id = $2::uuid
                 WHERE jd.job_id = $1
-                ORDER BY d.type, d.name
+                ORDER BY d.type, d.name, d.id
                 """,
                 job_uuid,
                 project_uuid,
@@ -54431,7 +54460,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT d.id, d.name, {description} AS description, d.type,
+                SELECT d.id, d.name, d.tool_name, {description} AS description, d.type,
                     d.connection_url, d.credentials, d.config,
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
@@ -54567,7 +54596,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT d.id, d.name, d.description, d.type,
+                SELECT d.id, d.name, d.tool_name, d.description, d.type,
                        d.connection_url, d.credentials, d.config, d.cli_hint,
                        d.default_branch, d.created_by, d.is_global, d.read_only,
                        d.scope_mode, d.auto_attach, d.policy_revision,
@@ -54763,7 +54792,7 @@ class PostgresDB:
                 """
                 SELECT d.id, d.type, d.created_by, d.is_global, d.config, d.job_id,
                        d.scope_mode, d.auto_attach, d.policy_revision,
-                       d.managed_key,
+                       d.managed_key, d.name, d.tool_name,
                        COALESCE(
                            array_agg(pd.project_id ORDER BY pd.project_id)
                                FILTER (WHERE pd.project_id IS NOT NULL),
@@ -54833,7 +54862,7 @@ class PostgresDB:
                 )
                 SELECT d.id, d.type, d.created_by, d.is_global, d.config,
                        d.scope_mode, d.auto_attach, d.policy_revision,
-                       d.managed_key,
+                       d.managed_key, d.name, d.tool_name,
                        COALESCE(
                            array_agg(pd.project_id ORDER BY pd.project_id)
                                FILTER (WHERE pd.project_id IS NOT NULL),
@@ -55096,7 +55125,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT d.id, d.name,
+                SELECT d.id, d.name, d.tool_name,
                        COALESCE(pd.description, d.description) AS description,
                        d.type, d.connection_url, d.credentials, d.config,
                        d.cli_hint, d.default_branch,
@@ -55640,7 +55669,7 @@ class PostgresDB:
                     config = EXCLUDED.config,
                     is_global = TRUE,
                     read_only = TRUE
-                RETURNING id, name, description, type, connection_url, credentials,
+                RETURNING id, name, tool_name, description, type, connection_url, credentials,
                           config, created_by, is_global, read_only, scope_mode,
                           auto_attach, policy_revision, created_at, updated_at
                 """,

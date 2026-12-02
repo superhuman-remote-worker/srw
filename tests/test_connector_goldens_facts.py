@@ -62,6 +62,16 @@ README_CASES: dict[str, ReadmeCase] = {
         [resolved_row("mcp_remote")],
         annotate={"mcp": {"_mcp_status": "connected", "_mcp_tools": _mcp_tools(3)}},
     ),
+    # The README names a connector the way the agent knows it (tool_name),
+    # with no description line when neither the link nor the row has one.
+    "mcp_tool_name_no_description": ReadmeCase(
+        [
+            resolved_row(
+                "mcp_remote", name="graph-c03", tool_name="graph", description=None
+            )
+        ],
+        annotate={"mcp": {"_mcp_status": "connected", "_mcp_tools": ["graph__cypher"]}},
+    ),
     "mcp_connected_no_tools": ReadmeCase(
         [resolved_row("mcp_remote")],
         annotate={"mcp": {"_mcp_status": "connected", "_mcp_tools": []}},
@@ -222,6 +232,10 @@ NOTE_CASES.update(
                 "generic",
                 credentials=json.dumps({"env_vars": {"BILLING_TOKEN": "x"}}),
             )
+        ),
+        # The project's knowledge note names a connector as its agents see it.
+        "mcp_remote/tool_name": NoteCase(
+            resolved_row("mcp_remote", name="graph-c03", tool_name="graph")
         ),
         "generic/no_url_no_hint_no_env": NoteCase(
             resolved_row(

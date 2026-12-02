@@ -117,6 +117,15 @@
       ""
     ]
   },
+  "readme/mcp_tool_name_no_description": {
+    "lines": [
+      "## Connectors",
+      "",
+      "### MCP Servers",
+      "- **graph** (mcp, 1 tools) — http; `graph__cypher`",
+      ""
+    ]
+  },
   "readme/mcp_connected_no_tools": {
     "lines": [
       "## Connectors",
@@ -934,6 +943,25 @@
       "Billing API connection",
       "How to access Billing API",
       "available connectors"
+    ]
+  },
+  "kb_note/mcp_remote/tool_name": {
+    "note_id": "ds-d500000f",
+    "project_id": "00000000-0000-0000-0000-0000000000b1",
+    "title": "Connector: graph (mcp)",
+    "tags": [
+      "datasource",
+      "mcp"
+    ],
+    "content": [
+      "## Connector: graph",
+      "Documentation search"
+    ],
+    "retrieval_messages": [
+      "graph database connection",
+      "mcp access",
+      "How do I connect to graph?",
+      "What databases are available?"
     ]
   },
   "kb_note/generic/no_url_no_hint_no_env": {

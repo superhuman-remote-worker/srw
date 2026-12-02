@@ -4,11 +4,31 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from shared.runtime.core.datasource_catalog import DATASOURCE_TYPE_IDS
 
+#: A connector's ``tool_name``: lower case, a letter first, single ``-`` or
+#: ``_`` between letters and digits, at most 16 characters. The agent's MCP
+#: slug is then the name with ``-`` shown as ``_`` (``agent.tools.mcp.naming``);
+#: the same rule is the column's CHECK (migration 0584).
+TOOL_NAME_PATTERN = r"^[a-z][a-z0-9]*([_-][a-z0-9]+)*$"
+TOOL_NAME_MAX_LENGTH = 16
+_TOOL_NAME_DESCRIPTION = (
+    "Name the agent sees: the agent is told this name instead of the "
+    "connector's own, in its tool names (mcp__<tool_name>__<tool>, - shown "
+    "as _) and its README. Not unique, so several connectors can share it; "
+    "lower case, a letter first, single - or _ between letters and digits, "
+    "at most 16 characters. Null or left out: the connector's name."
+)
+
 
 class DatasourceCreate(BaseModel):
     """Request body for creating a connector through the datasource API."""
 
     name: str = Field(..., description="User-provided label")
+    tool_name: str | None = Field(
+        None,
+        max_length=TOOL_NAME_MAX_LENGTH,
+        pattern=TOOL_NAME_PATTERN,
+        description=_TOOL_NAME_DESCRIPTION,
+    )
     type: str = Field(
         ...,
         description=f"Connector type: {', '.join(DATASOURCE_TYPE_IDS)}",
@@ -91,6 +111,14 @@ class DatasourceUpdate(BaseModel):
     """Request body for updating a connector through the datasource API."""
 
     name: str | None = Field(None, description="New label")
+    tool_name: str | None = Field(
+        None,
+        max_length=TOOL_NAME_MAX_LENGTH,
+        pattern=TOOL_NAME_PATTERN,
+        description=(
+            _TOOL_NAME_DESCRIPTION + " On update: null clears it, left out = unchanged."
+        ),
+    )
     description: str | None = Field(None, description="New description")
     connection_url: str | None = Field(None, description="New connection string")
     credentials: dict[str, Any] | None = Field(None, description="New auth details")

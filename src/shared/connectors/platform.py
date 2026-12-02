@@ -240,6 +240,16 @@ def connector_description_for_agent_sql(alias: str, note: str) -> str:
     )
 
 
+def connector_name_for_agent(row: Mapping[str, Any]) -> str:
+    """The name an agent knows a connector by: its ``tool_name`` ("Name the
+    agent sees", not unique), else its own ``name``.
+
+    It is the wire ``name`` of the connector's payload entry, so it names the
+    agent's MCP tools, its README line and its repository folder.
+    """
+    return str(row.get("tool_name") or row.get("name") or "")
+
+
 def native_project_sql(alias: str | None = None) -> str:
     """:func:`native_project` as a SQL expression over a ``datasources`` row:
     the project id as text, or NULL.
@@ -354,6 +364,7 @@ __all__ = [
     "native_user_sql",
     "platform_owned",
     "connector_description_for_agent_sql",
+    "connector_name_for_agent",
     "platform_owned_sql",
     "project_cloud_key",
     "project_kb_key",

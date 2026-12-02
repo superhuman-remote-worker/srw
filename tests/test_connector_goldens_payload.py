@@ -59,6 +59,19 @@ for _kind in KINDS:
     )
 CASES.update(
     {
+        # The name the agent sees: ``tool_name`` replaces the connector's own
+        # name on the wire, so it names the MCP tools and the README line
+        # (connector_names_per_project). Two connectors can share it.
+        "mcp/tool_name": PayloadCase(
+            [resolved_row("mcp_remote", name="graph-c03", tool_name="graph")]
+        ),
+        "credentials/tool_name": PayloadCase(
+            [
+                resolved_row(
+                    "credentials", name="run-query-env-c03", tool_name="run-query-env"
+                )
+            ]
+        ),
         # No project link: the LEFT JOIN yields NULL and the entry carries
         # ``project_read_only: null`` rather than false.
         "postgresql/unlinked": PayloadCase(
