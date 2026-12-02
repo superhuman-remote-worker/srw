@@ -1128,6 +1128,72 @@ async def test_the_worker_claim_refuses_a_job_under_restore(monkeypatch, marker,
     assert authorizations == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("container", "extra"),
+    [
+        ({"_snapshot_restore_required": True}, {}),
+        ({}, {"idle_release": OPEN_IDLE_RELEASE}),
+    ],
+    ids=["restore_marker", "release_record"],
+)
+async def test_the_worker_claim_refuses_a_job_that_needs_the_wake_by_its_final_read(
+    monkeypatch, container, extra
+):
+    """A restore marker or a release record written while the bundle is
+    assembled is caught by the final re-read of the job's own row: nothing
+    else in the row changes, so no other check of that read refuses it."""
+    from orchestrator import main as orch_main
+
+    row = dict(LEASED_ROW, unit_kind="worker_batch")
+    job = {
+        "id": UNIT_ID,
+        "execution_lane": "stateless",
+        "config_override": {"workspace": {"backend": "sandbox"}},
+        "context": _worker_job_context(
+            {"status": "ready", "provisioner": "k8s", "pod_ip": "10.0.0.8"}
+        ),
+    }
+    db = FakeDB(run_queue_row=row, thread=None, job=job)
+    monkeypatch.setattr(access_module, "require_internal", AsyncMock())
+    monkeypatch.setattr(orch_main.app.state.resources, "postgres_db", db)
+    built = job_runtime_module.JobStartRequest(job_id=UNIT_ID, description="work")
+
+    async def build(*_args, **_kwargs):
+        # The first read of the row has passed every fence; the release or
+        # the restore lands while the bundle is built.
+        changed = deepcopy(job)
+        changed["context"]["workspace_container"].update(container)
+        changed["context"].update(extra)
+        db._job = changed
+        return built
+
+    builder = AsyncMock(side_effect=build)
+    monkeypatch.setattr(job_start_bundle, "build_job_start_request", builder)
+    monkeypatch.setattr(
+        job_workspace_authority,
+        "resolve_subjob_inherited_workspace",
+        AsyncMock(return_value=("proceed", None)),
+    )
+    _patch_worker_attestation(monkeypatch, orch_main)
+
+    with pytest.raises(HTTPException) as exc:
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=7,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            dependencies=sessions_composition.unit_claim_bundle_dependencies(
+                orch_main.app.state.resources
+            ),
+        )
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "Job workspace contract changed during bundle assembly"
+    builder.assert_awaited_once()
+    db.conn.fetchval.assert_not_awaited()
+
+
 def _refusing_worker_claim(
     monkeypatch, orch_main, built, *, checkpoint=False, commands_on=True
 ):

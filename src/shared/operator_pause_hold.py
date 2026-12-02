@@ -134,9 +134,33 @@ def operator_pause_hold_merged_feedback_sql(
     Returns ``'{}'`` (no overlay) otherwise.
     """
 
-    held = operator_pause_hold_present_sql(context_expression)
+    return appended_queued_feedback_sql(
+        context_expression,
+        merge_expression,
+        reason_parameter,
+        when=operator_pause_hold_present_sql(context_expression),
+    )
+
+
+def appended_queued_feedback_sql(
+    context_expression: str,
+    merge_expression: str,
+    reason_parameter: str,
+    *,
+    when: str,
+) -> str:
+    """SQL ``jsonb`` overlay that appends queued feedback when ``when`` holds.
+
+    ``when`` is an SQL predicate on the pre-update row. While it holds and
+    both the row and the merge carry a ``queued_feedback`` string, the merged
+    value is the row's feedback, a ``---`` separator and the merge's feedback,
+    with ``reason_parameter`` as its ``queued_feedback_reason``. The row's
+    feedback is the one not delivered yet: a delivery removes it. Returns
+    ``'{}'`` (no overlay) otherwise.
+    """
+
     return (
-        f"CASE WHEN {held} "
+        f"CASE WHEN {when} "
         f"AND jsonb_typeof(({context_expression})->'queued_feedback') = 'string' "
         f"AND jsonb_typeof(({merge_expression})->'queued_feedback') = 'string' "
         "THEN jsonb_build_object("
@@ -265,6 +289,7 @@ def operator_pause_lift_token(job: Mapping[str, Any] | None) -> str:
 
 __all__ = [
     "HELD_FEEDBACK_REASON",
+    "appended_queued_feedback_sql",
     "LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY",
     "OPERATOR_PAUSE_HOLD_CONTEXT_KEY",
     "OPERATOR_PAUSE_HOLD_VERSION",

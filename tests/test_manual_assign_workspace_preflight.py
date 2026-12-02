@@ -413,6 +413,8 @@ POD_UID = "11111111-1111-4111-8111-111111111111"
 ASLEEP = "Workspace asleep — queued; it is restored before the agent continues"
 HELD_MESSAGE = "Workspace could not be restored — Resume the job to try again"
 KEPT = "Workspace was being put to sleep — queued; it is kept"
+#: As the answer for a job without a live workspace says.
+NOT_RESERVED = "The requested agent was not reserved."
 
 LIVE_POD = {
     "provisioner": "k8s",
@@ -510,7 +512,11 @@ class TestManualAssignmentThroughTheWake:
                 MagicMock(), JOB_ID, AGENT_ID
             )
 
-        assert result == {"status": "queued", "job_id": JOB_ID, "message": message}
+        assert result == {
+            "status": "queued",
+            "job_id": JOB_ID,
+            "message": f"{message}. {NOT_RESERVED}",
+        }
         db.claim_job_for_agent.assert_not_awaited()
         collaborators.dispatch.assert_not_awaited()
         collaborators.resume.assert_not_awaited()

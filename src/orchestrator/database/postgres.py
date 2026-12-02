@@ -224,6 +224,7 @@ from shared.operator_pause_hold import (
     HELD_FEEDBACK_REASON,
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     OPERATOR_PAUSE_HOLD_VERSION,
+    appended_queued_feedback_sql,
     operator_pause_held_ancestor_sql,
     operator_pause_hold_jsonb_sql,
     operator_pause_hold_lift_sql,
@@ -36796,6 +36797,7 @@ class PostgresDB:
         completion_owner: str | None = None,
         completion_control_claim_id: str | None = None,
         lift_operator_pause_hold: str | None = None,
+        append_queued_feedback_reason: str | None = None,
     ):
         """The Class-A resume write, reusable inside a caller transaction.
 
@@ -36813,6 +36815,13 @@ class PostgresDB:
         behind it. Only an explicit resume passes ``lift_operator_pause_hold``
         (the token of the row it authorized); the CAS then also requires that
         exact hold, so a stale resume cannot lift a newer pause.
+
+        ``append_queued_feedback_reason`` appends the merge's
+        ``queued_feedback`` to feedback the row still holds (not delivered
+        yet: a delivery removes it) instead of replacing it, oldest first, the
+        way feedback behind a hold is appended, and gives the joined text this
+        reason. A job queued for its workspace's wake passes it: it may wait
+        long, and nothing a person wrote may be overwritten while it waits.
         """
         context_merge = dict(context_merge or {})
         context_merge.pop(WORKER_EXECUTION_HOLD_KEY, None)
@@ -36919,6 +36928,14 @@ class PostgresDB:
         held_feedback = operator_pause_hold_merged_feedback_sql(
             "context", "$2::jsonb", f"${len(args)}"
         )
+        # Before the hold's overlay: when both append, the text is the same
+        # and the hold's reason is the one kept.
+        if append_queued_feedback_reason is not None:
+            args += (str(append_queued_feedback_reason),)
+            appended_feedback = appended_queued_feedback_sql(
+                "context", "$2::jsonb", f"${len(args)}", when="TRUE"
+            )
+            held_feedback = f"{appended_feedback} || {held_feedback}"
         return await conn.fetchrow(
             f"""
             UPDATE jobs
@@ -37114,6 +37131,7 @@ class PostgresDB:
         completion_owner: str | None = None,
         completion_control_claim_id: str | None = None,
         lift_operator_pause_hold: str | None = None,
+        append_queued_feedback_reason: str | None = None,
     ) -> bool:
         """Park a job as 'paused' (dispatchable) in ONE statement.
 
@@ -37150,6 +37168,9 @@ class PostgresDB:
         :meth:`_queue_job_for_resume_on_conn`); a held job stays out of
         dispatch with its queued feedback until then.
 
+        ``append_queued_feedback_reason`` appends queued feedback instead of
+        replacing it (see :meth:`_queue_job_for_resume_on_conn`).
+
         Returns True iff a row was updated.
         """
         try:
@@ -37178,6 +37199,7 @@ class PostgresDB:
                         completion_owner=completion_owner,
                         completion_control_claim_id=completion_control_claim_id,
                         lift_operator_pause_hold=lift_operator_pause_hold,
+                        append_queued_feedback_reason=append_queued_feedback_reason,
                     )
             else:
                 row = await self._queue_job_for_resume_on_conn(
@@ -37189,6 +37211,7 @@ class PostgresDB:
                     expected_route_id=expected_route_id,
                     completion_control_claim_id=completion_control_claim_id,
                     lift_operator_pause_hold=lift_operator_pause_hold,
+                    append_queued_feedback_reason=append_queued_feedback_reason,
                 )
             return row is not None
 
@@ -37322,6 +37345,15 @@ class PostgresDB:
         records its resume intent and feedback behind the hold, and the wake is
         closed before commit so no runnable unit is exposed; the worker claim
         refuses held rows as a backstop.
+
+        A job whose own workspace needs the wake (asleep, not restored, held,
+        or under an open release record) as its row stands under this
+        transaction's lock is queued the same way, with its worker batch
+        held for the leader's preflight instead of made runnable: the caller
+        decided on a row it read earlier, and a release recorded since then
+        (``record_idle_release`` takes the same lock) is seen here. The
+        dispatcher's preflight asks the wake and admits the job once its
+        workspace is back. The answer is True as for any queued resume.
         """
         try:
             job_uuid = UUID(job_id)
@@ -37339,10 +37371,12 @@ class PostgresDB:
         # START, so a report retry cannot accidentally continue the job.
         context_merge = _stateless_resume_context(context_merge)
 
+        from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
         from shared.run_queue import unpark_unit
         from shared.worker_queue import (
             cancel_queued_worker_batch,
             enqueue_worker_batch_wake,
+            hold_worker_batch_for_preflight,
             reset_worker_batch_attempts,
         )
 
@@ -37488,6 +37522,19 @@ class PostgresDB:
                         # resume, or admission once the parent runs again,
                         # enqueues a fresh wake.
                         await cancel_queued_worker_batch(conn, job_id=job_uuid)
+                    else:
+                        locked = await conn.fetchrow(
+                            "SELECT * FROM jobs WHERE id=$1 FOR UPDATE", job_uuid
+                        )
+                        if locked is not None and job_workspace_needs_wake(
+                            dict(locked)
+                        ):
+                            # The job's own workspace needs the wake on the
+                            # row as this transaction locked it. Close the
+                            # wake just enqueued for the leader's preflight,
+                            # as a Resume of such a job does; the dispatcher
+                            # admits the job once its workspace is back.
+                            await hold_worker_batch_for_preflight(conn, job_id=job_uuid)
             return True
         except _ResumeCASLostError:
             return False
@@ -37507,6 +37554,7 @@ class PostgresDB:
         completion_owner_command_id: str | None = None,
         completion_owner: str | None = None,
         completion_control_claim_id: str | None = None,
+        append_queued_feedback_reason: str | None = None,
     ) -> bool:
         """Prepare an explicit worker resume that needs K8s reprovisioning.
 
@@ -37523,7 +37571,9 @@ class PostgresDB:
         ``expected_route_id``, the completion owner and the control claim id
         are the fences of :meth:`queue_stateless_job_for_resume`, for a reply,
         an approval or a command-owned resume that queues through this
-        preflight instead.
+        preflight instead. ``append_queued_feedback_reason`` appends queued
+        feedback instead of replacing it (see
+        :meth:`_queue_job_for_resume_on_conn`).
         """
 
         if workspace_context_key not in {"vm", "workspace_container"}:
@@ -37650,6 +37700,7 @@ class PostgresDB:
                         completion_owner=completion_owner,
                         completion_control_claim_id=completion_control_claim_id,
                         lift_operator_pause_hold=lift_operator_pause_hold,
+                        append_queued_feedback_reason=append_queued_feedback_reason,
                     )
                     if queued is None:
                         raise _ResumeCASLostError

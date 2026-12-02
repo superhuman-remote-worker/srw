@@ -25,7 +25,8 @@ second one. Across processes the restore's own creation reservation and
 restore-work lease keep it to one.
 
 :func:`job_workspace_needs_wake` is the one test every caller uses to decide
-whether to ask the wake at all.
+whether to ask the wake at all; :func:`workspace_wake_message` is the answer
+a control gives for a job it queued for the wake.
 """
 
 from __future__ import annotations
@@ -125,6 +126,56 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
         return True
     record = idle_release_from_context(context)
     return record is not None and record.phase != "released"
+
+
+#: Answers for a job queued because its own workspace goes through the wake
+#: first. The retry answer is the Resume control's alone: only it resets a
+#: hold; any other control that queues a held job answers the held one.
+WORKSPACE_RESTORE_RETRY_MESSAGE = "Workspace could not be restored — trying again"
+WORKSPACE_HELD_MESSAGE = "Workspace could not be restored — Resume the job to try again"
+WORKSPACE_ASLEEP_MESSAGE = (
+    "Workspace asleep — queued; it is restored before the agent continues"
+)
+WORKSPACE_RELEASE_KEPT_MESSAGE = "Workspace was being put to sleep — queued; it is kept"
+
+#: The reason the agent reads when several texts were queued for a job while
+#: it waited for the wake: a reply, a message or a Resume note queued behind
+#: one that was not delivered yet is appended to it, oldest first.
+QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON = (
+    "This job waited for its workspace before it could continue. Every message "
+    "that arrived while it waited is included below, oldest first."
+)
+
+# Release phases after which the workspace is not kept: a settling release
+# has captured and verified the snapshot and is taking the Pod down.
+_RELEASE_PHASES_NOT_KEPT = frozenset({"settling", "released"})
+
+
+def workspace_wake_message(job: Mapping[str, Any], *, hold_reset: bool) -> str:
+    """The answer for a job queued because its own workspace needs the wake.
+
+    ``hold_reset`` says the caller (the Resume control) reset a held restore.
+    "Kept" is said only of an open release record before it settles, on a
+    workspace that still runs (``ready``, restore marker not set): the wake
+    drops the record and the workspace stays. Every other row is asleep, being
+    put to sleep, being restored or being retired, and is restored before the
+    agent continues.
+    """
+    context = _context(job)
+    restore = context.get(RESTORE_KEY)
+    if isinstance(restore, dict) and restore.get("held") is True:
+        return WORKSPACE_RESTORE_RETRY_MESSAGE if hold_reset else WORKSPACE_HELD_MESSAGE
+    workspace = context.get("workspace_container")
+    release = idle_release_from_context(context)
+    if (
+        release is not None
+        and release.phase not in _RELEASE_PHASES_NOT_KEPT
+        and isinstance(workspace, dict)
+        and workspace.get("status") == "ready"
+        and workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is not True
+    ):
+        return WORKSPACE_RELEASE_KEPT_MESSAGE
+    return WORKSPACE_ASLEEP_MESSAGE
 
 
 async def wake_job_workspace(
@@ -315,11 +366,17 @@ def _context(job: Mapping[str, Any]) -> dict:
 
 
 __all__ = [
+    "QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON",
     "QUIESCE_WINDOW_SECONDS",
     "RESTORE_KEY",
+    "WORKSPACE_ASLEEP_MESSAGE",
+    "WORKSPACE_HELD_MESSAGE",
+    "WORKSPACE_RELEASE_KEPT_MESSAGE",
+    "WORKSPACE_RESTORE_RETRY_MESSAGE",
     "WakeDependencies",
     "WakeResult",
     "WakeState",
     "job_workspace_needs_wake",
     "wake_job_workspace",
+    "workspace_wake_message",
 ]

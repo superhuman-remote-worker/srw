@@ -20,6 +20,7 @@ import asyncio
 import dataclasses
 import functools
 import hashlib
+import json
 import threading
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -31,15 +32,21 @@ import pytest
 from kubernetes.client.exceptions import ApiException
 
 from orchestrator.services import container_idle_release as release_module
+from orchestrator.services import job_dispatcher as job_dispatcher_module
 from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import job_workspace_runtime, thread_retirement
 from orchestrator.services import workspace_suspension as suspension_module
 from orchestrator.services.container_idle_release import ReleaseOutcome
+from orchestrator.services.container_idle_release_store import (
+    IdleReleaseRecord,
+    record_idle_release,
+)
 from orchestrator.services.job_workspace_authority import prepare_job_workspace_runtime
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
     WakeResult,
     WakeState,
+    job_workspace_needs_wake,
     wake_job_workspace,
 )
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
@@ -56,7 +63,11 @@ from tests.test_container_idle_release_real_postgres import (
     waiting_pod_job,
 )
 from tests import test_b11_job_dispatcher as dispatch_tests
-from tests.test_container_idle_wait_real_postgres import job_row, set_status
+from tests.test_container_idle_wait_real_postgres import (
+    job_row,
+    set_status,
+    write_past_the_guards,
+)
 from tests.test_dispatcher_workspace_isolation_real_postgres import DispatchStore
 from tests.test_container_provisioner import _pod_from_manifest
 from tests.test_sandbox_workspace_provisioner import stub_plan_inputs
@@ -954,3 +965,312 @@ async def test_a_reply_during_a_running_restore_starts_no_worker(
     assert row["context"]["queued_feedback"] == REPLY
     assert row["context"]["workspace_container"][MARKER] is False
     assert len(extract.calls) == 1
+
+
+# =============================================================================
+# Text queued behind the wake, and the stateless queue's own check
+# =============================================================================
+
+SECOND_REPLY = "Keep the old index until the backfill has run."
+NOTE = "Resumed: check the migration before you continue."
+#: Texts queued for a job waiting for the wake are appended with this reason.
+APPENDED = (
+    "This job waited for its workspace before it could continue. Every message "
+    "that arrived while it waited is included below, oldest first."
+)
+SEPARATOR = "\n\n---\n\n"
+
+
+async def admit_and_claim_the_stateless_job(db, w, service, monkeypatch):
+    """Run the dispatcher until it restores the workspace and admits the job;
+    then claim it as a worker. Returns the row the worker's bundle reads."""
+    monkeypatch.setattr(w.provisioner, "_in_cluster", True)
+    dispatcher = await dispatcher_for(db, w, service, monkeypatch)
+    deps = dataclasses.replace(
+        dispatcher.deps, auto_assign_enabled=False, stateless_worker_enabled=True
+    )
+    try:
+        for _ in range(8):
+            await step_past_the_restore_backoff(db, w)
+            await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+            if (await worker_unit(db, w))["state"] == "queued":
+                break
+            await asyncio.sleep(0.05)
+        assert (await worker_unit(db, w))["state"] == "queued"
+    finally:
+        await deps.state.drain()
+    claim = await claim_as_a_worker(db)
+    assert claim is not None and claim.unit_id == w.job_id
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "processing"
+    return row
+
+
+async def delivered_to_the_pinned_agent(db, w, service, monkeypatch):
+    """Run the dispatcher until it restores the workspace and delivers the
+    job to its agent. Returns the job the delivery was given."""
+    dispatcher = await dispatcher_for(db, w, service, monkeypatch)
+    delivery = dispatcher.delivery
+    try:
+        for _ in range(8):
+            await step_past_the_restore_backoff(db, w)
+            await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
+            if delivery.dispatch.await_count + delivery.resume.await_count:
+                break
+        assert delivery.dispatch.await_count + delivery.resume.await_count == 1
+    finally:
+        await dispatcher.deps.state.drain()
+    send = delivery.resume if delivery.resume.await_count else delivery.dispatch
+    return send.await_args.args[0]
+
+
+def _context_of_row(job) -> dict:
+    context = job["context"]
+    return json.loads(context) if isinstance(context, str) else context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+async def test_a_second_reply_to_a_held_job_keeps_the_first(
+    db, monkeypatch, tmp_path, no_dispatcher_error, lane
+):
+    from orchestrator.schemas.job_controls import JobResumeRequest
+    from tests.test_job_control_operations import _operations
+
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+    w = await released_job(db, monkeypatch)
+    await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", w.job_id, lane)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    await wake(db, w, service, inline=True)
+    assert (await context_of(db, w))["workspace_restore"]["held"] is True
+
+    # Two replies while the restore is held: each is queued, neither resets
+    # the hold, and the second is appended to the first.
+    for message in (REPLY, SECOND_REPLY):
+        assert await reply_to(db, tmp_path, w.job_id, message) == "immediate_interrupt"
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["context"]["workspace_restore"]["held"] is True
+    assert row["context"]["queued_feedback"] == SEPARATOR.join([REPLY, SECOND_REPLY])
+    assert row["context"]["queued_feedback_reason"] == APPENDED
+    if lane == "stateless":
+        assert (await worker_unit(db, w))["state"] == "done"
+
+    # Resume with a note: the hold is reset and the note is appended too.
+    operations = _operations(tmp_path, store=db)
+    result = await operations.resume_job_internal(
+        str(w.job_id),
+        user={"id": str(uuid4())},
+        job=await db.get_job(str(w.job_id)),
+        request=JobResumeRequest(feedback=NOTE),
+    )
+    operations.dependencies.resume_job_on_agent.assert_not_awaited()
+    assert result == {"status": "queued", "message": RETRYING, "job_id": str(w.job_id)}
+    queued = SEPARATOR.join([REPLY, SECOND_REPLY, NOTE])
+    context = await context_of(db, w)
+    assert context["workspace_restore"]["held"] is False
+    assert context["queued_feedback"] == queued
+    assert context["queued_feedback_reason"] == APPENDED
+
+    # After the restore the delivery carries the three texts, once each.
+    if lane == "stateless":
+        delivered = _context_of_row(
+            await admit_and_claim_the_stateless_job(db, w, service, monkeypatch)
+        )
+    else:
+        delivered = _context_of_row(
+            await delivered_to_the_pinned_agent(db, w, service, monkeypatch)
+        )
+    assert delivered["workspace_container"][MARKER] is False
+    assert delivered["queued_feedback"] == queued
+    assert len(extract.calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "recorded", [True, False], ids=["a_release_record_appeared", "no_record"]
+)
+async def test_the_stateless_queue_holds_the_batch_when_a_release_record_appeared(
+    db, monkeypatch, no_dispatcher_error, recorded
+):
+    w = await waiting_pod_job(db)
+    await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", w.job_id)
+    # A control reads the row: its workspace runs and needs no wake.
+    assert not job_workspace_needs_wake(await db.get_job(str(w.job_id)))
+    if recorded:
+        # The release is recorded before the control writes.
+        record = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+        assert isinstance(record, IdleReleaseRecord)
+
+    assert await db.queue_stateless_job_for_resume(
+        str(w.job_id),
+        {"queued_feedback": REPLY},
+        expected_status="pending_review",
+    )
+
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["assigned_agent_id"] is None
+    assert row["context"]["queued_feedback"] == REPLY
+    if not recorded:
+        # As before: the worker batch is runnable at once.
+        assert (await worker_unit(db, w))["state"] == "queued"
+        return
+
+    # Held for the leader's preflight: no worker can claim the job.
+    assert row["context"]["idle_release"]["phase"] == "recorded"
+    assert (await worker_unit(db, w))["state"] == "done"
+    assert await claim_as_a_worker(db) is None
+
+    # The next dispatcher pass asks the wake, which keeps the job waiting
+    # while the release's quiesce may still run.
+    asked: list[tuple[str, WakeResult]] = []
+
+    async def recorded_wake(job_id, **kwargs):
+        answer = await wake_job_workspace(job_id, **kwargs)
+        asked.append((str(job_id), answer))
+        return answer
+
+    monkeypatch.setattr(job_dispatcher_module, "wake_job_workspace", recorded_wake)
+    monkeypatch.setattr(w.provisioner, "_in_cluster", True)
+    service = suspension_for(db, w, FakeExtract(db))
+    dispatcher = await dispatcher_for(db, w, service, monkeypatch)
+    deps = dataclasses.replace(
+        dispatcher.deps, auto_assign_enabled=False, stateless_worker_enabled=True
+    )
+    try:
+        await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+    finally:
+        await deps.state.drain()
+    assert asked == [
+        (str(w.job_id), WakeResult(WakeState.RELEASING, "quiesce may be running"))
+    ]
+    assert (await worker_unit(db, w))["state"] == "done"
+    assert (await job_row(db, w.job_id))["status"] == "paused"
+
+
+@pytest.mark.asyncio
+async def test_resume_waiting_for_attestation_holds_the_batch_of_a_job_under_a_release(
+    db, monkeypatch, tmp_path
+):
+    """Resume's adoption branch queues through the stateless queue, before the
+    wake branch is reached: an adopted Pod whose Kubernetes attestation is
+    unavailable answers ``wait``. Under an open release record the queue
+    holds the worker batch for the leader's preflight."""
+    from orchestrator.services.job_workspace_authority import (
+        prepare_job_workspace_runtime,
+    )
+    from shared.workspace_contract import LEGACY_K8S_RUNTIME_ADOPTION_KEY
+    from tests.test_job_control_operations import _operations
+
+    w = await waiting_pod_job(db)
+    # An adopted historical Pod: its adoption marker names this runtime.
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,$2::text[],$3::jsonb) WHERE id=$1",
+        w.job_id,
+        ["workspace_container", LEGACY_K8S_RUNTIME_ADOPTION_KEY],
+        json.dumps(
+            {
+                "version": 1,
+                "runtime_incarnation": w.runtime,
+                "workspace_generation": str(uuid4()),
+                "ssh_host_key_fingerprint": HOST_KEY,
+            }
+        ),
+    )
+    record = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord)
+    await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", w.job_id)
+    job = await db.get_job(str(w.job_id))
+    assert job_workspace_needs_wake(job)
+
+    unattested = SimpleNamespace(
+        attest_workspace_runtime=AsyncMock(side_effect=RuntimeError("API unavailable"))
+    )
+    authority = SimpleNamespace(store=db, workspace_provisioner=unattested)
+    operations = _operations(tmp_path, store=db)
+    operations = type(operations)(
+        dataclasses.replace(
+            operations.dependencies,
+            prepare_job_workspace_runtime=lambda job: prepare_job_workspace_runtime(
+                job, dependencies=authority
+            ),
+        )
+    )
+
+    result = await operations.resume_job_internal(
+        str(w.job_id), user={"id": str(uuid4())}, job=job
+    )
+
+    assert result == {
+        "status": "queued",
+        "message": "Workspace authority recovery is pending live Kubernetes attestation",
+        "job_id": str(w.job_id),
+    }
+    unattested.attest_workspace_runtime.assert_awaited()
+    operations.dependencies.resume_job_on_agent.assert_not_awaited()
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["context"]["idle_release"]["phase"] == "recorded"
+    assert (await worker_unit(db, w))["state"] == "done"
+    assert await claim_as_a_worker(db) is None
+
+
+@pytest.mark.asyncio
+async def test_a_stateless_approval_with_commands_on_consumes_its_claim_and_holds_the_batch(
+    db, monkeypatch, tmp_path
+):
+    from tests.test_vm_idle_terminal_review_real_postgres import controls_for
+
+    w = await released_job(db, monkeypatch)
+    service = suspension_for(db, w, FakeExtract(db, answers=[False]))
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    await db.execute(
+        "UPDATE jobs SET execution_lane='stateless', freeze_data=$2::jsonb WHERE id=$1",
+        w.job_id,
+        json.dumps(
+            {
+                "freeze_type": "phase_boundary",
+                "summary": "phase 1 done",
+                "phase_type": "build",
+                "phase_number": 1,
+            }
+        ),
+    )
+    from shared.worker_queue import hold_worker_batch_for_preflight
+
+    async with db.acquire() as conn, conn.transaction():
+        # The closed worker batch a stateless job keeps after its last run.
+        await hold_worker_batch_for_preflight(conn, job_id=w.job_id)
+    before = (await context_of(db, w))["workspace_container"]
+    assert before["status"] == "ready" and before[MARKER] is True
+
+    controls = await controls_for(db, monkeypatch, tmp_path)
+    boundary = controls.dependencies.completion_control
+    boundary.runtime.dependencies.commands_enabled = lambda: True
+    controls.dependencies.forge.is_initialized = False
+    aborted = AsyncMock(wraps=boundary.abort)
+    monkeypatch.setattr(boundary, "abort", aborted)
+
+    result = await controls.approve_job(
+        str(w.job_id),
+        user={"id": "reviewer"},
+        job=await db.get_job(str(w.job_id)),
+        request=None,
+    )
+
+    assert result["status"] == "approved_continue"
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["freeze_data"] is None
+    # The approval's control claim was consumed by the write, not left open
+    # and not aborted.
+    assert "_completion_control_claim" not in row["context"]
+    aborted.assert_not_awaited()
+    # Held for the leader's preflight, the unrestored Pod kept for the wake.
+    assert (await worker_unit(db, w))["state"] == "done"
+    assert row["context"]["workspace_container"] == before
+    assert await claim_as_a_worker(db) is None
+    controls.dependencies.trigger_dispatch.assert_called_once_with()

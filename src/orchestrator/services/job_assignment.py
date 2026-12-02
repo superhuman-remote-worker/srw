@@ -9,9 +9,11 @@ from typing import Any, Awaitable, Callable, Protocol
 from fastapi import HTTPException
 
 from orchestrator.services.dispatch_guards import resume_lane_applies
-from orchestrator.services.job_controls import workspace_wake_message
 from orchestrator.services.job_workspace_runtime import WORKSPACE_CONTEXT_KEYS
-from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
+from orchestrator.services.job_workspace_wake import (
+    job_workspace_needs_wake,
+    workspace_wake_message,
+)
 from orchestrator.services.manifest_runtime_ownership import require_srw_runtime
 from shared.operator_pause_hold import operator_pause_lift_token
 from shared.workspace_contract import resolve_workspace_runtime
@@ -299,5 +301,8 @@ class JobAssignmentOperations:
         return {
             "status": "queued",
             "job_id": job_id,
-            "message": workspace_wake_message(job, hold_reset=False),
+            "message": (
+                f"{workspace_wake_message(job, hold_reset=False)}. "
+                "The requested agent was not reserved."
+            ),
         }

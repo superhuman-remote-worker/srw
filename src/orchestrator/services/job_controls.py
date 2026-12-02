@@ -35,16 +35,15 @@ from orchestrator.services.job_projection import (
     public_live_vm_status,
     public_vm_status,
 )
-from orchestrator.services.container_idle_release_store import (
-    idle_release_from_context,
-)
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
     reset_restore_hold,
 )
-from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
-from orchestrator.services.workspace_suspension import (
-    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+from orchestrator.services.job_workspace_wake import (
+    QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON,
+    WORKSPACE_ASLEEP_MESSAGE,
+    job_workspace_needs_wake,
+    workspace_wake_message,
 )
 from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
@@ -100,17 +99,6 @@ async def _no_mint_gate(_job: Any) -> tuple[str, str | None]:
     return "dispatch", None
 
 
-#: Answers for a job queued because its own workspace goes through the wake
-#: first. The retry answer is the Resume control's alone: only it resets a
-#: hold; any other control that queues a held job answers the held one.
-WORKSPACE_RESTORE_RETRY_MESSAGE = "Workspace could not be restored — trying again"
-WORKSPACE_HELD_MESSAGE = "Workspace could not be restored — Resume the job to try again"
-WORKSPACE_ASLEEP_MESSAGE = (
-    "Workspace asleep — queued; it is restored before the agent continues"
-)
-WORKSPACE_RELEASE_KEPT_MESSAGE = "Workspace was being put to sleep — queued; it is kept"
-
-
 def _job_context(job: Mapping[str, Any]) -> dict[str, Any]:
     context = job.get("context") or {}
     if isinstance(context, str):
@@ -119,32 +107,6 @@ def _job_context(job: Mapping[str, Any]) -> dict[str, Any]:
         except (TypeError, ValueError):
             return {}
     return context if isinstance(context, dict) else {}
-
-
-def workspace_wake_message(job: Mapping[str, Any], *, hold_reset: bool) -> str:
-    """The answer for a job queued because its own workspace needs the wake.
-
-    ``hold_reset`` says the caller (the Resume control) reset a held restore.
-    "Kept" is said only of an open release record on a workspace that still
-    runs (``ready``, restore marker not set): the wake drops the record and
-    the workspace stays. Every other row is asleep, being restored or being
-    retired, and is restored before the agent continues.
-    """
-    context = _job_context(job)
-    restore = context.get(RESTORE_KEY)
-    if isinstance(restore, dict) and restore.get("held") is True:
-        return WORKSPACE_RESTORE_RETRY_MESSAGE if hold_reset else WORKSPACE_HELD_MESSAGE
-    workspace = context.get("workspace_container")
-    release = idle_release_from_context(context)
-    if (
-        release is not None
-        and release.phase != "released"
-        and isinstance(workspace, dict)
-        and workspace.get("status") == "ready"
-        and workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is not True
-    ):
-        return WORKSPACE_RELEASE_KEPT_MESSAGE
-    return WORKSPACE_ASLEEP_MESSAGE
 
 
 @dataclass(frozen=True, slots=True)
@@ -1136,7 +1098,10 @@ class JobControlOperations:
         dispatcher's wake answers READY and the leader admits the job; on the
         pinned lane with the guarded resume write, behind the dispatcher's
         gate. ``context_merge`` (the person's text) is delivered when the job
-        is dispatched.
+        is dispatched; its ``queued_feedback`` is appended to feedback the
+        row still holds (queued by an earlier control, not delivered yet),
+        never written over it, on both lanes: a job waiting for the wake may
+        wait long, a held one until a person resumes it.
 
         Only the Resume control (``resume_control``) resets a held restore,
         before the write: a reply, an approval or an automatic resume queues
@@ -1156,7 +1121,10 @@ class JobControlOperations:
             if isinstance(restore, dict) and restore.get("held") is True:
                 await reset_restore_hold(store, job_id=job_id)
         message = workspace_wake_message(job, hold_reset=resume_control)
-        fences: dict[str, Any] = {"expected_status": expected_status}
+        fences: dict[str, Any] = {
+            "expected_status": expected_status,
+            "append_queued_feedback_reason": QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON,
+        }
         if lift_operator_pause_hold is not None:
             fences["lift_operator_pause_hold"] = lift_operator_pause_hold
         if expected_route_id is not None:

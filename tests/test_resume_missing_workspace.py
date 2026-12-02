@@ -222,6 +222,11 @@ RESTORE_POD = "00000000-0000-0000-0000-000000000902"
 ASLEEP = "Workspace asleep — queued; it is restored before the agent continues"
 RETRYING = "Workspace could not be restored — trying again"
 KEPT = "Workspace was being put to sleep — queued; it is kept"
+#: Text queued for a job waiting for the wake is appended, with this reason.
+APPENDED = (
+    "This job waited for its workspace before it could continue. Every message "
+    "that arrived while it waited is included below, oldest first."
+)
 
 SUSPENDED_CONTAINER = {
     "provisioner": "k8s",
@@ -312,6 +317,7 @@ def _assert_queued_for_the_wake(operations, job: dict, *, lane: str) -> None:
             "workspace_container",
             None,
             expected_status=job["status"],
+            append_queued_feedback_reason=APPENDED,
             lift_operator_pause_hold="",
             keep_workspace_container=True,
         )
@@ -321,6 +327,7 @@ def _assert_queued_for_the_wake(operations, job: dict, *, lane: str) -> None:
             JOB_ID,
             None,
             expected_status=job["status"],
+            append_queued_feedback_reason=APPENDED,
             lift_operator_pause_hold="",
         )
         store.prepare_stateless_job_for_workspace_resume.assert_not_awaited()
@@ -452,6 +459,15 @@ class TestResumeThroughTheWake:
                 },
                 KEPT,
             ),
+            # A settling release has captured the workspace and is taking its
+            # Pod down: the wake finishes it, and the workspace is restored.
+            (
+                {
+                    "workspace_container": LIVE_CONTAINER,
+                    "idle_release": _open_release("settling"),
+                },
+                ASLEEP,
+            ),
         ],
         ids=[
             "restoring",
@@ -459,6 +475,7 @@ class TestResumeThroughTheWake:
             "restoring_under_a_release",
             "not_restored_under_a_release",
             "running_under_a_release",
+            "running_under_a_settling_release",
         ],
     )
     async def test_only_a_running_workspace_under_a_release_is_kept(
@@ -604,7 +621,11 @@ def _assert_queued_through_the_wake(
     store.connection.execute.assert_not_awaited()
     # This queue makes the stateless worker batch runnable at once.
     store.queue_stateless_job_for_resume.assert_not_awaited()
-    expected = {"expected_status": job["status"]}
+    # Text queued behind one not delivered yet is appended to it.
+    expected = {
+        "expected_status": job["status"],
+        "append_queued_feedback_reason": APPENDED,
+    }
     if control == "reply":
         expected["expected_route_id"] = ROUTE_ID
     if commands:
