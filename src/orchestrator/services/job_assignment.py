@@ -9,7 +9,9 @@ from typing import Any, Awaitable, Callable, Protocol
 from fastapi import HTTPException
 
 from orchestrator.services.dispatch_guards import resume_lane_applies
+from orchestrator.services.job_controls import workspace_wake_message
 from orchestrator.services.job_workspace_runtime import WORKSPACE_CONTEXT_KEYS
+from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
 from orchestrator.services.manifest_runtime_ownership import require_srw_runtime
 from shared.operator_pause_hold import operator_pause_lift_token
 from shared.workspace_contract import resolve_workspace_runtime
@@ -139,6 +141,11 @@ class JobAssignmentOperations:
                     },
                 )
 
+            if job_workspace_needs_wake({**job, "id": job_id}):
+                return await self._queue_for_workspace_wake(
+                    job_id, job, operator_pause_lift=operator_pause_lift
+                )
+
             missing_workspace = dependencies.resume_missing_workspace(job)
             if missing_workspace:
                 if dependencies.completion_commands_enabled():
@@ -260,3 +267,37 @@ class JobAssignmentOperations:
             raise
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    async def _queue_for_workspace_wake(
+        self, job_id: str, job: dict[str, Any], *, operator_pause_lift: str
+    ) -> dict[str, str]:
+        """Hand a job whose own workspace needs the wake to the dispatcher.
+
+        Its workspace is asleep, not restored (a failed restore leaves a
+        ``ready`` Pod with an address, which the live path would claim and
+        post to the agent), held, or under an open release record. This is
+        the path of a job without a live workspace, except that the workspace
+        record is kept for the wake (moving a restore's live Pod out of the
+        context is refused) and no completion-control claim is taken, as the
+        Resume control does. The requested agent is not reserved, and a held
+        restore stays held: only Resume restores it again.
+        """
+        dependencies = self.dependencies
+        if dependencies.completion_commands_enabled() or job["status"] != "created":
+            queued = await dependencies.store.queue_job_for_resume(
+                job_id,
+                expected_status=str(job["status"]),
+                lift_operator_pause_hold=operator_pause_lift,
+                **dependencies.completion_resume_guard_kwargs(),
+            )
+            if not queued:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Job changed while it was being queued for provisioning",
+                )
+        dependencies.trigger_dispatch()
+        return {
+            "status": "queued",
+            "job_id": job_id,
+            "message": workspace_wake_message(job, hold_reset=False),
+        }

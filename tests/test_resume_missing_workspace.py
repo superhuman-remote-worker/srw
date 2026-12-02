@@ -20,6 +20,8 @@ Mirrors the plain-unit style of tests/test_resume_stale_agent_requeue.py.
 from __future__ import annotations
 
 import json
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -289,6 +291,7 @@ def _resume_operations(tmp_path, *, commands: bool = False):
     store.prepare_pinned_job_for_workspace_resume = AsyncMock(return_value=True)
     store.prepare_stateless_job_for_workspace_resume = AsyncMock(return_value=True)
     store.queue_stateless_job_for_resume = AsyncMock(return_value=True)
+    store.resume_pinned_job_in_process = AsyncMock(return_value=True)
     return _operations(tmp_path, store=store, completion_commands_enabled=commands)
 
 
@@ -410,3 +413,384 @@ class TestResumeThroughTheWake:
         assert result == {"status": "queued", "message": ASLEEP, "job_id": JOB_ID}
         reset.assert_not_awaited()
         _assert_queued_for_the_wake(operations, job, lane=lane)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("context", "message"),
+        [
+            (
+                {"workspace_container": {**LIVE_CONTAINER, "status": "restoring"}},
+                ASLEEP,
+            ),
+            (
+                {
+                    "workspace_container": {
+                        **LIVE_CONTAINER,
+                        "status": "retiring_process_zero",
+                    }
+                },
+                ASLEEP,
+            ),
+            (
+                {
+                    "workspace_container": {**LIVE_CONTAINER, "status": "restoring"},
+                    "idle_release": _open_release(),
+                },
+                ASLEEP,
+            ),
+            (
+                {
+                    "workspace_container": UNRESTORED_CONTAINER,
+                    "idle_release": _open_release(),
+                },
+                ASLEEP,
+            ),
+            (
+                {
+                    "workspace_container": LIVE_CONTAINER,
+                    "idle_release": _open_release(),
+                },
+                KEPT,
+            ),
+        ],
+        ids=[
+            "restoring",
+            "retiring_process_zero",
+            "restoring_under_a_release",
+            "not_restored_under_a_release",
+            "running_under_a_release",
+        ],
+    )
+    async def test_only_a_running_workspace_under_a_release_is_kept(
+        self, tmp_path, context, message
+    ):
+        operations = _resume_operations(tmp_path)
+        job = _waiting_job(**context)
+
+        result = await operations.resume_job_internal(
+            JOB_ID, user={"id": "user-a"}, job=job
+        )
+
+        assert result == {"status": "queued", "message": message, "job_id": JOB_ID}
+        _assert_queued_for_the_wake(operations, job, lane="pinned")
+
+
+# =============================================================================
+# A reply, an approval or an automatic resume goes through the dispatcher too
+# =============================================================================
+
+ROUTE_ID = "6d1f3b8e-2f4a-4c1e-9b7d-3a5e8c0f1d44"
+CLAIM_ID = "0b6f4f2e-8a1d-4e4b-9c3a-1f2e3d4c5b66"
+REPLY = "Use the staging database, not production."
+REPLY_REASON = (
+    "This job froze waiting for a reply to its outbound message; the reply "
+    "below answers it."
+)
+
+
+def _job_for(control: str, lane: str, **context) -> dict:
+    """A released job's row as each control finds it: no agent assigned."""
+    job = {**_waiting_job(lane, **context), "assigned_agent_id": None}
+    if control == "reply":
+        job["status"] = "waiting_for_reply"
+        job["freeze_data"] = {"thread_id": "thread-1", "route_id": ROUTE_ID}
+    elif control == "approval":
+        job["freeze_data"] = {"freeze_type": "phase_boundary", "phase_number": 2}
+    else:
+        job["freeze_data"] = {
+            "freeze_type": "vm_upgrade_required",
+            "command": "sudo apt-get install jq",
+        }
+    return job
+
+
+def _control_operations(tmp_path, job: dict, *, commands: bool):
+    """Resume's operations, with what the three other controls read."""
+    operations = _resume_operations(tmp_path, commands=commands)
+    store = operations.dependencies.store
+    store.get_job = AsyncMock(return_value=job)
+    # The pinned "resume without VM" writes its row through a raw statement.
+    store.connection = AsyncMock()
+    store.connection.execute = AsyncMock(return_value="UPDATE 1")
+
+    @asynccontextmanager
+    async def acquire():
+        yield store.connection
+
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    store.acquire = acquire
+    store.connection.transaction = transaction
+    store._completion_resume_blocked_on_conn = AsyncMock(return_value=False)
+    operations.dependencies.subjob_output.resolve_job_repo = AsyncMock(
+        return_value=("repo", "job/branch")
+    )
+    if commands:
+        control = operations.dependencies.completion_control
+        control.claim = AsyncMock(return_value=SimpleNamespace(claim_id=CLAIM_ID))
+
+        def guard(command_id=None, owner=None, control_claim=None):
+            # The real boundary's answer with completion commands on.
+            values = {"completion_commands_enabled": True}
+            if control_claim is not None:
+                values["completion_control_claim_id"] = str(control_claim.claim_id)
+            return values
+
+        control.resume_guard_kwargs = MagicMock(side_effect=guard)
+    return operations
+
+
+async def _run_control(control: str, operations, job: dict):
+    with patch(
+        "orchestrator.services.vm_idle_lifecycle.VMIdleLifecycleStore.schema_available",
+        AsyncMock(return_value=False),
+    ):
+        if control == "reply":
+            return await operations.internal_resume_job(
+                JOB_ID,
+                REPLY,
+                REPLY_REASON,
+                expected_status=job["status"],
+                expected_route_id=ROUTE_ID,
+            )
+        if control == "approval":
+            return await operations.approve_job_internal(
+                JOB_ID, user={"id": "reviewer"}, job=job
+            )
+        return await operations.resume_job_without_vm_internal(
+            JOB_ID, decided_by="alice", reason="not needed", denied=False
+        )
+
+
+def _answered(control: str, result) -> None:
+    """Each control answers what it answers today for a job it queued."""
+    if control == "reply":
+        assert result is True
+    elif control == "approval":
+        assert result["status"] == "approved_continue"
+    else:
+        assert result["status"] == "resumed_without_vm"
+
+
+def _write_args(write, *, preflight: bool = False) -> tuple[dict | None, dict]:
+    """The context merge and the keywords of one queue write.
+
+    ``preflight``: the write is the stateless workspace preflight, whose
+    second argument names the workspace record.
+    """
+    args = write.await_args.args
+    assert args[0] == JOB_ID
+    if preflight:
+        assert args[1] == "workspace_container"
+        args = args[1:]
+    return (args[1] if len(args) > 1 else None), write.await_args.kwargs
+
+
+def _assert_queued_through_the_wake(
+    operations, job: dict, *, control: str, lane: str, commands: bool
+) -> dict | None:
+    """Queued for the dispatcher with the workspace record kept; nothing runs.
+
+    Returns the context merge the job was queued with.
+    """
+    store = operations.dependencies.store
+    operations.dependencies.resume_job_on_agent.assert_not_awaited()
+    store.claim_job_for_agent.assert_not_awaited()
+    store.resume_pinned_job_in_process.assert_not_awaited()
+    store.shed_workspace_context.assert_not_awaited()
+    store.prepare_pinned_job_for_workspace_resume.assert_not_awaited()
+    store.connection.execute.assert_not_awaited()
+    # This queue makes the stateless worker batch runnable at once.
+    store.queue_stateless_job_for_resume.assert_not_awaited()
+    expected = {"expected_status": job["status"]}
+    if control == "reply":
+        expected["expected_route_id"] = ROUTE_ID
+    if commands:
+        expected["completion_commands_enabled"] = True
+        if control != "reply":
+            expected["completion_control_claim_id"] = CLAIM_ID
+    if lane == "stateless":
+        # The workspace preflight: the worker batch stays closed until the
+        # dispatcher's wake has restored the workspace and admitted the job.
+        write = store.prepare_stateless_job_for_workspace_resume
+        expected["keep_workspace_container"] = True
+        store.queue_job_for_resume.assert_not_awaited()
+    else:
+        write = store.queue_job_for_resume
+        store.prepare_stateless_job_for_workspace_resume.assert_not_awaited()
+    write.assert_awaited_once()
+    merge, kwargs = _write_args(write, preflight=lane == "stateless")
+    assert kwargs == expected
+    operations.dependencies.trigger_dispatch.assert_called_once_with()
+    operations.dependencies.completion_control.abort.assert_not_awaited()
+    return merge
+
+
+def _assert_text_kept(control: str, merge: dict | None) -> None:
+    if control == "reply":
+        assert merge["queued_feedback"] == REPLY
+        assert merge["queued_feedback_reason"] == REPLY_REASON
+    elif control == "approval":
+        assert merge is None
+    else:
+        assert "WITHOUT a VM" in merge["queued_feedback"]
+        assert merge["sudo_denial"]["denied"] is False
+
+
+CONTROLS = ["reply", "approval", "resume_without_vm"]
+
+
+class TestOtherControlsThroughTheWake:
+    async def _under_restore(self, tmp_path, control, lane, commands, **context):
+        job = _job_for(control, lane, **context)
+        operations = _control_operations(tmp_path, job, commands=commands)
+        reset = AsyncMock()
+        with patch("orchestrator.services.job_controls.reset_restore_hold", reset):
+            result = await _run_control(control, operations, job)
+        _answered(control, result)
+        reset.assert_not_awaited()
+        merge = _assert_queued_through_the_wake(
+            operations, job, control=control, lane=lane, commands=commands
+        )
+        _assert_text_kept(control, merge)
+        return job, merge
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("lane", "commands"), LANES)
+    async def test_a_reply_to_a_job_under_restore_goes_through_the_dispatcher(
+        self, tmp_path, lane, commands
+    ):
+        await self._under_restore(
+            tmp_path,
+            "reply",
+            lane,
+            commands,
+            workspace_container=UNRESTORED_CONTAINER,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("lane", "commands"), LANES)
+    async def test_an_approval_of_a_job_under_restore_goes_through_the_dispatcher(
+        self, tmp_path, lane, commands
+    ):
+        await self._under_restore(
+            tmp_path,
+            "approval",
+            lane,
+            commands,
+            workspace_container=UNRESTORED_CONTAINER,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("lane", "commands"), LANES)
+    async def test_resume_without_vm_of_a_job_under_restore_goes_through_the_dispatcher(
+        self, tmp_path, lane, commands
+    ):
+        await self._under_restore(
+            tmp_path,
+            "resume_without_vm",
+            lane,
+            commands,
+            workspace_container=UNRESTORED_CONTAINER,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("control", CONTROLS)
+    @pytest.mark.parametrize(("lane", "commands"), LANES)
+    async def test_a_reply_does_not_reset_a_hold(
+        self, tmp_path, control, lane, commands
+    ):
+        # Only the Resume control resets a hold: an automatic resume that did
+        # would retry a failing restore for ever.
+        job, merge = await self._under_restore(
+            tmp_path,
+            control,
+            lane,
+            commands,
+            workspace_container=UNRESTORED_CONTAINER,
+            workspace_restore=HELD,
+        )
+        assert "workspace_restore" not in (merge or {})
+        assert job["context"]["workspace_restore"]["held"] is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("lane", "commands"), LANES)
+    async def test_a_reply_during_a_possible_quiesce_goes_through_the_dispatcher(
+        self, tmp_path, lane, commands
+    ):
+        await self._under_restore(
+            tmp_path,
+            "reply",
+            lane,
+            commands,
+            workspace_container=LIVE_CONTAINER,
+            idle_release=_open_release(),
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("control", CONTROLS)
+    @pytest.mark.parametrize(("lane", "commands"), LANES)
+    async def test_a_healthy_job_is_unchanged(self, tmp_path, control, lane, commands):
+        # A released record of another Pod leaves no open record.
+        job = _job_for(
+            control,
+            lane,
+            workspace_container=LIVE_CONTAINER,
+            idle_release={**_open_release(), "phase": "released"},
+        )
+        operations = _control_operations(tmp_path, job, commands=commands)
+
+        result = await _run_control(control, operations, job)
+
+        _answered(control, result)
+        store = operations.dependencies.store
+        store.prepare_stateless_job_for_workspace_resume.assert_not_awaited()
+        guard = {"completion_commands_enabled": True} if commands else {}
+        claimed = {"completion_control_claim_id": CLAIM_ID} if commands else {}
+        if lane == "stateless":
+            queued = store.queue_stateless_job_for_resume
+            queued.assert_awaited_once()
+            merge, kwargs = _write_args(queued)
+            assert kwargs["expected_status"] == job["status"]
+            assert (kwargs["priority"], kwargs["fair_key"]) == (0, "user-a")
+            if control == "reply":
+                assert merge == {
+                    "queued_feedback": REPLY,
+                    "queued_feedback_reason": REPLY_REASON,
+                }
+                assert kwargs["expected_route_id"] == ROUTE_ID
+            elif control == "approval":
+                assert kwargs == {
+                    "priority": 0,
+                    "fair_key": "user-a",
+                    "expected_status": "pending_review",
+                    "idle_phase_source_snapshot": None,
+                    **guard,
+                    **claimed,
+                }
+            else:
+                assert merge["sudo_denial"]["denied"] is False
+            store.queue_job_for_resume.assert_not_awaited()
+        elif control == "reply":
+            store.queue_job_for_resume.assert_awaited_once()
+            merge, kwargs = _write_args(store.queue_job_for_resume)
+            assert merge["queued_feedback"] == REPLY
+            assert kwargs == {
+                "expected_status": "waiting_for_reply",
+                "expected_route_id": ROUTE_ID,
+                **guard,
+            }
+        elif control == "approval" and not commands:
+            # The pinned agent is still parked in-process and resumes directly.
+            store.resume_pinned_job_in_process.assert_awaited_once_with(JOB_ID)
+            store.queue_job_for_resume.assert_not_awaited()
+        elif control == "approval":
+            store.queue_job_for_resume.assert_awaited_once_with(
+                JOB_ID, expected_status="pending_review", **guard, **claimed
+            )
+        else:
+            # One raw statement parks the pinned job for the dispatcher.
+            store.connection.execute.assert_awaited_once()
+            store.queue_job_for_resume.assert_not_awaited()

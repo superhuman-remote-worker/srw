@@ -37503,6 +37503,10 @@ class PostgresDB:
         lift_operator_pause_hold: str | None = None,
         owner_resume_user_id: UUID | str | None = None,
         keep_workspace_container: bool = False,
+        expected_route_id: str | None = None,
+        completion_owner_command_id: str | None = None,
+        completion_owner: str | None = None,
+        completion_control_claim_id: str | None = None,
     ) -> bool:
         """Prepare an explicit worker resume that needs K8s reprovisioning.
 
@@ -37515,6 +37519,11 @@ class PostgresDB:
         it is (every other guard still applies): a workspace the dispatcher's
         wake must restore or settle first is the record the wake works from,
         and a live one cannot be moved aside.
+
+        ``expected_route_id``, the completion owner and the control claim id
+        are the fences of :meth:`queue_stateless_job_for_resume`, for a reply,
+        an approval or a command-owned resume that queues through this
+        preflight instead.
         """
 
         if workspace_context_key not in {"vm", "workspace_container"}:
@@ -37580,7 +37589,10 @@ class PostgresDB:
                     if (
                         completion_commands_enabled
                         and await self._completion_resume_blocked_on_conn(
-                            conn, job_uuid
+                            conn,
+                            job_uuid,
+                            completion_owner_command_id=completion_owner_command_id,
+                            completion_owner=completion_owner,
                         )
                     ):
                         raise _ResumeCASLostError
@@ -37632,7 +37644,11 @@ class PostgresDB:
                         void_completion_decision=True,
                         stateless_only=True,
                         expected_status=expected_status,
+                        expected_route_id=expected_route_id,
                         completion_commands_enabled=completion_commands_enabled,
+                        completion_owner_command_id=completion_owner_command_id,
+                        completion_owner=completion_owner,
+                        completion_control_claim_id=completion_control_claim_id,
                         lift_operator_pause_hold=lift_operator_pause_hold,
                     )
                     if queued is None:

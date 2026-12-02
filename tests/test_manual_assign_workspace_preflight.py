@@ -2,7 +2,7 @@
 
 from tests import _b09_control_seams as control_seams
 
-from unittest.mock import ANY, AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from types import SimpleNamespace
 
 import pytest
@@ -403,3 +403,156 @@ class TestPinnedDispatchDefenseInDepth:
             "unchanged_recoveries": 3,
         }
         assert await control_seams.resume_job_on_agent(job, _agent()) is False
+
+
+# =============================================================================
+# A job whose own workspace needs the wake goes to the dispatcher, not an agent
+# =============================================================================
+
+POD_UID = "11111111-1111-4111-8111-111111111111"
+ASLEEP = "Workspace asleep — queued; it is restored before the agent continues"
+HELD_MESSAGE = "Workspace could not be restored — Resume the job to try again"
+KEPT = "Workspace was being put to sleep — queued; it is kept"
+
+LIVE_POD = {
+    "provisioner": "k8s",
+    "status": "ready",
+    "host": "workspace-test.svc",
+    "pod_ip": "10.42.0.17",
+    "port": 30022,
+    "_runtime_incarnation": POD_UID,
+}
+# The row a failed restore leaves: the new Pod as its creation published it.
+UNRESTORED_POD = {**LIVE_POD, "_snapshot_restore_required": True}
+SUSPENDED = {
+    "provisioner": "k8s",
+    "status": "suspended",
+    "suspended_at": "2026-12-01T10:00:00+00:00",
+    "_runtime_incarnation": POD_UID,
+    "_snapshot_restore_required": True,
+}
+HELD = {
+    "attempts": 5,
+    "last_error": "snapshot extraction failed on restore",
+    "held": True,
+    "held_at": "2026-12-01T11:00:00+00:00",
+}
+OPEN_RELEASE = {
+    "release_id": "8a3f0f53-5a10-4c5e-9d43-6f1c2f0d0a11",
+    "phase": "quiesced",
+    "wait_status": "paused",
+    "episode_id": "1f0c6a59-3a38-4c63-8d7c-0b1d0e9f2b22",
+    "episode_revision": 3,
+    "runtime_incarnation": POD_UID,
+    "workspace_generation": "5d0b5d1e-4c0e-4a4b-9a4e-2c9c3f1e3b33",
+    "ssh_host_key_fingerprint": "SHA256:fixture",
+    "recorded_at": "2026-12-01T10:00:00+00:00",
+}
+
+
+def _assignable(collaborators, monkeypatch, *, commands: bool, **context) -> dict:
+    """A paused pinned job and a ready agent; the live authority adopted."""
+    job = _job("paused")
+    job["context"].update(context)
+    db = main.app.state.resources.postgres_db
+    db.get_job.return_value = job
+    db.get_agent.return_value = _agent()
+    monkeypatch.setattr(db, "job_has_checkpoint", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        main.app.state.resources.settings, "completion_commands_enabled", commands
+    )
+    boundary = main.app.state.resources.completion_control_boundary
+    monkeypatch.setattr(boundary, "guard", AsyncMock())
+    monkeypatch.setattr(
+        boundary,
+        "claim",
+        AsyncMock(return_value=SimpleNamespace(claim_id=POD_UID)),
+    )
+    monkeypatch.setattr(
+        job_workspace_authority_module,
+        "prepare_job_workspace_runtime",
+        AsyncMock(side_effect=lambda job, **_: ("proceed", job, None)),
+    )
+    return job
+
+
+class TestManualAssignmentThroughTheWake:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("commands", [False, True], ids=["commands_off", "on"])
+    @pytest.mark.parametrize(
+        ("context", "message"),
+        [
+            ({"workspace_container": UNRESTORED_POD}, ASLEEP),
+            ({"workspace_container": SUSPENDED}, ASLEEP),
+            (
+                {"workspace_container": UNRESTORED_POD, "workspace_restore": HELD},
+                HELD_MESSAGE,
+            ),
+            ({"workspace_container": LIVE_POD, "idle_release": OPEN_RELEASE}, KEPT),
+        ],
+        ids=["not_restored", "asleep", "held", "under_a_release"],
+    )
+    async def test_manual_assignment_does_not_claim_a_job_under_restore(
+        self, collaborators, monkeypatch, context, message, commands
+    ):
+        job = _assignable(collaborators, monkeypatch, commands=commands, **context)
+        db = main.app.state.resources.postgres_db
+        reset = AsyncMock()
+
+        with (
+            patch("orchestrator.services.job_controls.reset_restore_hold", reset),
+            patch(
+                "orchestrator.services.job_workspace_restore_record.reset_restore_hold",
+                reset,
+            ),
+        ):
+            result = await control_seams.assign_job_to_agent(
+                MagicMock(), JOB_ID, AGENT_ID
+            )
+
+        assert result == {"status": "queued", "job_id": JOB_ID, "message": message}
+        db.claim_job_for_agent.assert_not_awaited()
+        collaborators.dispatch.assert_not_awaited()
+        collaborators.resume.assert_not_awaited()
+        # The workspace record is kept: the dispatcher's wake works from it.
+        db.shed_workspace_context.assert_not_awaited()
+        db.prepare_pinned_job_for_workspace_resume.assert_not_awaited()
+        main.app.state.resources.completion_control_boundary.claim.assert_not_awaited()
+        db.queue_job_for_resume.assert_awaited_once_with(
+            JOB_ID,
+            expected_status="paused",
+            lift_operator_pause_hold="",
+            **({"completion_commands_enabled": True} if commands else {}),
+        )
+        # Only the Resume control resets a hold.
+        reset.assert_not_awaited()
+        if "workspace_restore" in context:
+            assert job["context"]["workspace_restore"]["held"] is True
+        job_dispatcher_module.trigger_dispatch.assert_called_once_with(dependencies=ANY)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("commands", [False, True], ids=["commands_off", "on"])
+    async def test_a_healthy_job_is_unchanged(
+        self, collaborators, monkeypatch, commands
+    ):
+        _assignable(
+            collaborators,
+            monkeypatch,
+            commands=commands,
+            workspace_container=LIVE_POD,
+            idle_release={**OPEN_RELEASE, "phase": "released"},
+        )
+        db = main.app.state.resources.postgres_db
+
+        result = await control_seams.assign_job_to_agent(MagicMock(), JOB_ID, AGENT_ID)
+
+        assert result == {"status": "assigned", "agent_id": AGENT_ID, "job_id": JOB_ID}
+        db.claim_job_for_agent.assert_awaited_once_with(
+            JOB_ID,
+            AGENT_ID,
+            completion_commands_enabled=commands,
+            allow_failed=True,
+            lift_operator_pause_hold="",
+        )
+        collaborators.resume.assert_awaited_once()
+        db.queue_job_for_resume.assert_not_awaited()

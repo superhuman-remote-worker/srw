@@ -1039,6 +1039,95 @@ async def test_worker_bundle_reuses_job_start_builder_and_rechecks_lease(monkeyp
     }
 
 
+RESTORE_RECORD_HELD = {
+    "attempts": 5,
+    "last_error": "snapshot extraction failed on restore",
+    "held": True,
+    "held_at": "2026-12-01T11:00:00+00:00",
+}
+OPEN_IDLE_RELEASE = {
+    "release_id": "8a3f0f53-5a10-4c5e-9d43-6f1c2f0d0a11",
+    "phase": "quiesced",
+    "wait_status": "pending_review",
+    "episode_id": "1f0c6a59-3a38-4c63-8d7c-0b1d0e9f2b22",
+    "episode_revision": 3,
+    "runtime_incarnation": WORKSPACE_RUNTIME,
+    "workspace_generation": WORKSPACE_GENERATION,
+    "ssh_host_key_fingerprint": WORKSPACE_FINGERPRINT,
+    "recorded_at": "2026-12-01T10:00:00+00:00",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("marker", "extra"),
+    [
+        (True, {}),
+        (True, {"workspace_restore": RESTORE_RECORD_HELD}),
+        (False, {"idle_release": OPEN_IDLE_RELEASE}),
+    ],
+    ids=["not_restored", "held", "under_a_release"],
+)
+async def test_the_worker_claim_refuses_a_job_under_restore(monkeypatch, marker, extra):
+    """The last fence: a runnable unit of a job whose own workspace needs the
+    wake (not restored, held, or under a release whose quiesce may still be
+    stopping its processes) gets no bundle and no authorization."""
+    from orchestrator import main as orch_main
+
+    row = dict(LEASED_ROW, unit_kind="worker_batch")
+    job = {
+        "id": UNIT_ID,
+        "execution_lane": "stateless",
+        "config_override": {"workspace": {"backend": "sandbox"}},
+        "context": _worker_job_context(
+            {
+                "status": "ready",
+                "provisioner": "k8s",
+                "pod_ip": "10.0.0.8",
+                "_snapshot_restore_required": marker,
+            },
+            **extra,
+        ),
+    }
+    db = FakeDB(run_queue_row=row, thread=None, job=job)
+    monkeypatch.setattr(access_module, "require_internal", AsyncMock())
+    monkeypatch.setattr(orch_main.app.state.resources, "postgres_db", db)
+    builder = AsyncMock(
+        return_value=job_runtime_module.JobStartRequest(
+            job_id=UNIT_ID, description="work"
+        )
+    )
+    monkeypatch.setattr(job_start_bundle, "build_job_start_request", builder)
+    monkeypatch.setattr(
+        job_workspace_authority,
+        "resolve_subjob_inherited_workspace",
+        AsyncMock(return_value=("proceed", None)),
+    )
+    attest = _patch_worker_attestation(monkeypatch, orch_main)
+
+    with pytest.raises(HTTPException) as exc:
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=7,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            dependencies=sessions_composition.unit_claim_bundle_dependencies(
+                orch_main.app.state.resources
+            ),
+        )
+
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "Job workspace authority is not ready"
+    builder.assert_not_awaited()
+    attest.assert_not_awaited()
+    authorizations = [
+        call
+        for call in db.conn.fetchval.await_args_list
+        if "worker_batch_attempts" in call.args[0]
+    ]
+    assert authorizations == []
+
+
 def _refusing_worker_claim(
     monkeypatch, orch_main, built, *, checkpoint=False, commands_on=True
 ):

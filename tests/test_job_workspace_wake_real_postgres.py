@@ -825,3 +825,132 @@ async def test_resume_of_a_stateless_job_keeps_the_unrestored_pod_and_its_unit_c
         await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", w.job_id)
         == "done"
     )
+
+
+# =============================================================================
+# The other ways a waiting job becomes runnable
+# =============================================================================
+
+REPLY = "Use the staging database, not production."
+
+
+class WaitingExtract(FakeExtract):
+    """An extract that waits for ``proceed`` before it answers."""
+
+    def __init__(self, db):
+        super().__init__(db)
+        self.started = asyncio.Event()
+        self.proceed = asyncio.Event()
+
+    async def __call__(self, job_id, ssh_host, **kwargs):
+        self.started.set()
+        await self.proceed.wait()
+        return await super().__call__(job_id, ssh_host, **kwargs)
+
+
+async def reply_to(db, tmp_path, job_id, message):
+    """The real reply path of a Cockpit message to a job that is not running."""
+    from orchestrator.services.inbound_reply import (
+        InboundReplyDependencies,
+        route_inbound_reply,
+    )
+    from tests.test_job_control_operations import _operations
+
+    operations = _operations(tmp_path, store=db)
+    strategy, _sequence = await route_inbound_reply(
+        str(job_id),
+        "thread-under-restore",
+        message,
+        urgent=True,
+        dependencies=InboundReplyDependencies(
+            store=db,
+            notifier=SimpleNamespace(resolve_source=AsyncMock()),
+            guard_completion_control=AsyncMock(),
+            completion_dispatch_guard_kwargs=lambda: {},
+            internal_resume_job=operations.internal_resume_job,
+            kick_officer_event_drain=lambda _store: None,
+        ),
+    )
+    operations.dependencies.resume_job_on_agent.assert_not_awaited()
+    return strategy
+
+
+async def worker_unit(db, w):
+    return await db.fetchrow(
+        "SELECT state, attempts_since_completion FROM run_queue WHERE unit_id=$1",
+        w.job_id,
+    )
+
+
+async def claim_as_a_worker(db):
+    from shared.worker_queue import claim_worker_batch
+
+    return await claim_worker_batch(db, pod_name="stateless-worker-under-test")
+
+
+@pytest.mark.asyncio
+async def test_a_reply_during_a_running_restore_starts_no_worker(
+    db, monkeypatch, tmp_path, no_dispatcher_error
+):
+    w = await waiting_pod_job(db)
+    await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", w.job_id)
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "released", "ok"
+    )
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    w.restore = restorable(w, monkeypatch)
+    extract = WaitingExtract(db)
+    service = suspension_for(db, w, extract)
+    waking = asyncio.create_task(wake(db, w, service, inline=True))
+    try:
+        async with asyncio.timeout(10):
+            await extract.started.wait()
+        # The restore's new Pod is published and its extract runs.
+        restoring = (await context_of(db, w))["workspace_container"]
+        assert restoring["status"] == "ready" and restoring[MARKER] is True
+
+        assert await reply_to(db, tmp_path, w.job_id, REPLY) == "immediate_interrupt"
+
+        row = await job_row(db, w.job_id)
+        assert row["status"] == "paused"
+        assert row["assigned_agent_id"] is None
+        assert row["context"]["queued_feedback"] == REPLY
+        assert row["context"]["workspace_container"] == restoring
+        assert "last_workspace_container" not in row["context"]
+        # No runnable worker unit, and no worker can claim the job.
+        assert (await worker_unit(db, w))["state"] == "done"
+        assert await claim_as_a_worker(db) is None
+        assert (await job_row(db, w.job_id))["status"] == "paused"
+
+        extract.proceed.set()
+        assert await asyncio.wait_for(waking, 20) == WakeResult(WakeState.WAKING)
+        assert_restored(await context_of(db, w), w)
+        assert (await worker_unit(db, w))["state"] == "done"
+    finally:
+        extract.proceed.set()
+        await asyncio.gather(waking, return_exceptions=True)
+
+    # The dispatcher admits the restored job to the worker queue.
+    monkeypatch.setattr(w.provisioner, "_in_cluster", True)
+    dispatcher = await dispatcher_for(db, w, service, monkeypatch)
+    deps = dataclasses.replace(
+        dispatcher.deps, auto_assign_enabled=False, stateless_worker_enabled=True
+    )
+    try:
+        for _ in range(5):
+            await dispatch_tests.dispatch_pending_jobs(dependencies=deps)
+            if (await worker_unit(db, w))["state"] == "queued":
+                break
+            await asyncio.sleep(0.05)
+        assert (await worker_unit(db, w))["state"] == "queued"
+    finally:
+        await deps.state.drain()
+
+    claim = await claim_as_a_worker(db)
+    assert claim is not None and claim.unit_id == w.job_id
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "processing"
+    # What the worker's bundle is built from carries the reply, once.
+    assert row["context"]["queued_feedback"] == REPLY
+    assert row["context"]["workspace_container"][MARKER] is False
+    assert len(extract.calls) == 1
