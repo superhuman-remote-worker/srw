@@ -511,8 +511,8 @@ async def require_personal_scope(
 _TOKEN_AUTH_METHODS = frozenset({token_scopes.PAT_AUTH_METHOD, "mcp"})
 
 TOKENS_CANNOT_MANAGE_TOKENS = (
-    "Access tokens cannot create, list, rotate or revoke access tokens. "
-    "Sign in to the Cockpit to manage them."
+    "Access tokens cannot create, list, rotate or revoke access tokens or SSH "
+    "keys. Sign in to the Cockpit to manage them."
 )
 
 
@@ -524,7 +524,7 @@ async def require_signed_in_session(
     resource_type: str,
     resource_id: str | None = None,
 ) -> None:
-    """Refuse every access token on a route that manages access tokens.
+    """Refuse every access token on a route that manages access tokens or SSH keys.
 
     Tokens never create tokens: only a signed-in session creates, lists,
     rotates or revokes one. A token minted with a token is a separate row that
