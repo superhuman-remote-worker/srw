@@ -1,0 +1,683 @@
+"""One wake for a job's workspace, on a fake store and a fake restore.
+
+The record and release writes are replaced by recorders on the wake module;
+their SQL runs in ``tests/test_job_workspace_wake_real_postgres.py``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import logging
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+import pytest
+import pytest_asyncio
+
+from orchestrator.services import job_workspace_wake as wake_module
+from orchestrator.services.job_workspace_wake import (
+    QUIESCE_WINDOW_SECONDS,
+    RESTORE_KEY,
+    WakeDependencies,
+    WakeResult,
+    WakeState,
+    wake_job_workspace,
+)
+from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+
+JOB_ID = "6f1f2a51-58d3-4c55-9a3c-1d6a7c2b9e01"
+POD = "0b5a4c1e-4f7e-4e0e-9a51-2c1a3d4e5f60"
+OTHER_POD = "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a"
+RELEASE_ID = "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d"
+CHECKSUM = "c" * 64
+MARKER = "_snapshot_restore_required"
+
+
+def workspace(status, *, marker=None, pod=POD, provisioner="k8s"):
+    projection = {"status": status, "provisioner": provisioner}
+    if pod is not None:
+        projection["_runtime_incarnation"] = pod
+    if marker is not None:
+        projection[MARKER] = marker
+    return projection
+
+
+def release_record(phase, *, pod=POD, checksum=CHECKSUM):
+    """A whole release record, as the store writes it."""
+    record = {
+        "release_id": RELEASE_ID,
+        "phase": phase,
+        "wait_status": "pending_review",
+        "episode_id": str(uuid4()),
+        "episode_revision": 1,
+        "runtime_incarnation": pod,
+        "workspace_generation": str(uuid4()),
+        "ssh_host_key_fingerprint": "SHA256:" + "R" * 43,
+        "recorded_at": "2026-12-02T01:00:00+00:00",
+    }
+    if phase in ("verified", "settling", "released"):
+        record["snapshot"] = {
+            "checksum_sha256": checksum,
+            "size_compressed_bytes": 4096,
+            "created_at": "2026-12-02T01:00:30+00:00",
+        }
+    return record
+
+
+def job(*, status="paused", ws=None, **context):
+    full = dict(context)
+    if ws is not None:
+        full["workspace_container"] = ws
+    return {"id": JOB_ID, "status": status, "context": full}
+
+
+class FakeStore:
+    """``get_job`` only; every read is counted and returns a copy."""
+
+    def __init__(self, row):
+        self.row = row
+        self.reads = 0
+
+    async def get_job(self, job_id):
+        self.reads += 1
+        if self.row is None or str(self.row["id"]) != str(job_id):
+            return None
+        return copy.deepcopy(self.row)
+
+
+def suspension(restore=None):
+    return SimpleNamespace(restore=restore or AsyncMock(return_value=True))
+
+
+@pytest.fixture
+def writes(monkeypatch):
+    """The store's record and release functions, replaced by recorders."""
+    calls = SimpleNamespace(
+        finish=AsyncMock(return_value=None),
+        abandon=AsyncMock(return_value=True),
+        age=AsyncMock(return_value=10 * QUIESCE_WINDOW_SECONDS),
+        read_record=AsyncMock(return_value=None),
+        reset=AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(wake_module, "finish_idle_release", calls.finish)
+    monkeypatch.setattr(wake_module, "abandon_idle_release", calls.abandon)
+    monkeypatch.setattr(wake_module, "idle_release_age_seconds", calls.age)
+    monkeypatch.setattr(wake_module, "read_restore_record", calls.read_record)
+    monkeypatch.setattr(wake_module, "reset_restore_hold", calls.reset)
+    return calls
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def no_restore_outlives_its_test():
+    yield
+    left = list(wake_module._restore_tasks.values())
+    for task in left:
+        task.cancel()
+    await asyncio.gather(*left, return_exceptions=True)
+    wake_module._restore_tasks.clear()
+
+
+async def restores_ended():
+    """Wait for every background restore the wake started to end."""
+    async with asyncio.timeout(5):
+        while wake_module._restore_tasks:
+            await asyncio.gather(
+                *list(wake_module._restore_tasks.values()), return_exceptions=True
+            )
+            await asyncio.sleep(0)
+
+
+async def wake(store, restorer, **kwargs):
+    deps = WakeDependencies(store=store, workspace_suspension=restorer)
+    result = await wake_job_workspace(JOB_ID, dependencies=deps, **kwargs)
+    await restores_ended()
+    return result
+
+
+def test_the_restore_key_is_the_record_modules():
+    from orchestrator.services.job_workspace_restore_record import (
+        RESTORE_KEY as RECORD_KEY,
+    )
+
+    assert RESTORE_KEY == RECORD_KEY == "workspace_restore"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "expected", "restored"),
+    [
+        # 1. No job, or no Kubernetes workspace.
+        pytest.param(
+            None, WakeResult(WakeState.UNAVAILABLE, "no job"), False, id="1-no-job"
+        ),
+        pytest.param(
+            job(),
+            WakeResult(WakeState.UNAVAILABLE, "no Kubernetes workspace"),
+            False,
+            id="1-no-workspace",
+        ),
+        pytest.param(
+            job(ws=workspace("suspended", marker=True, provisioner="docker")),
+            WakeResult(WakeState.UNAVAILABLE, "no Kubernetes workspace"),
+            False,
+            id="1-docker-workspace",
+        ),
+        # 2. Held.
+        pytest.param(
+            job(
+                ws=workspace("suspended", marker=True),
+                **{
+                    RESTORE_KEY: {
+                        "attempts": 5,
+                        "held": True,
+                        "last_error": "snapshot extraction failed on restore",
+                    }
+                },
+            ),
+            WakeResult(WakeState.HELD, "snapshot extraction failed on restore"),
+            False,
+            id="2-held",
+        ),
+        # 4. Ready and restored.
+        pytest.param(
+            job(ws=workspace("ready")), WakeResult(WakeState.READY), False, id="4-ready"
+        ),
+        pytest.param(
+            job(ws=workspace("ready", marker=False)),
+            WakeResult(WakeState.READY),
+            False,
+            id="4-ready-marker-false",
+        ),
+        pytest.param(
+            job(
+                ws=workspace("ready"),
+                **{RESTORE_KEY: {"attempts": 2, "held": False}},
+            ),
+            WakeResult(WakeState.READY),
+            False,
+            id="4-ready-with-counted-attempts",
+        ),
+        # 5. A settle deletes the Pod.
+        pytest.param(
+            job(ws=workspace("retiring_process_zero")),
+            WakeResult(WakeState.RELEASING),
+            False,
+            id="5-retiring",
+        ),
+        # 6. Restore, or continue a restore.
+        pytest.param(
+            job(ws=workspace("suspended", marker=True)),
+            WakeResult(WakeState.WAKING),
+            True,
+            id="6-suspended",
+        ),
+        pytest.param(
+            job(ws=workspace("ready", marker=True)),
+            WakeResult(WakeState.WAKING),
+            True,
+            id="6-ready-not-restored",
+        ),
+        pytest.param(
+            job(ws=workspace("restoring", marker=True)),
+            WakeResult(WakeState.WAKING),
+            True,
+            id="6-restoring",
+        ),
+        # 7. The Pod is being created.
+        pytest.param(
+            job(ws=workspace("created")),
+            WakeResult(WakeState.WAKING),
+            False,
+            id="7-created",
+        ),
+        pytest.param(
+            job(ws=workspace("creating", marker=True)),
+            WakeResult(WakeState.WAKING),
+            False,
+            id="7-creating",
+        ),
+        pytest.param(
+            job(ws=workspace("pending")),
+            WakeResult(WakeState.WAKING),
+            False,
+            id="7-pending",
+        ),
+        # 8. Anything else.
+        pytest.param(
+            job(ws=workspace("failed")),
+            WakeResult(WakeState.UNAVAILABLE, "failed"),
+            False,
+            id="8-failed",
+        ),
+        pytest.param(
+            job(ws=workspace("suspended")),
+            WakeResult(WakeState.UNAVAILABLE, "suspended"),
+            False,
+            id="8-suspended-without-marker",
+        ),
+        pytest.param(
+            job(ws=workspace("deleted", pod=None)),
+            WakeResult(WakeState.UNAVAILABLE, "deleted"),
+            False,
+            id="8-deleted",
+        ),
+    ],
+)
+async def test_states(writes, row, expected, restored):
+    store = FakeStore(row)
+    restorer = suspension()
+
+    assert await wake(store, restorer) == expected
+
+    assert store.reads == 1
+    if restored:
+        restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
+    else:
+        restorer.restore.assert_not_awaited()
+    writes.finish.assert_not_awaited()
+    writes.abandon.assert_not_awaited()
+    writes.reset.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("job_status", ["paused", "pending_review", "created"])
+async def test_open_release_records(writes, job_status):
+    # A finished release whose last write is missing: finished, then restored.
+    store = FakeStore(
+        job(
+            status=job_status,
+            ws=workspace("suspended", marker=True),
+            idle_release=release_record("settling"),
+            snapshot={"status": "available", "checksum_sha256": CHECKSUM},
+        )
+    )
+    restorer = suspension()
+    assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
+    writes.finish.assert_awaited_once_with(
+        store,
+        job_id=JOB_ID,
+        release_id=RELEASE_ID,
+        snapshot={},
+        durations_ms={},
+    )
+    restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
+    writes.abandon.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        {"status": "available", "checksum_sha256": "d" * 64},
+        {"status": "capturing", "checksum_sha256": CHECKSUM},
+        {"status": "capture_failed", "checksum_sha256": CHECKSUM},
+        None,
+    ],
+    ids=["another-archive", "capturing", "capture-failed", "no-snapshot-record"],
+)
+async def test_a_release_whose_archive_was_replaced_is_not_finished(writes, snapshot):
+    context = {"idle_release": release_record("settling")}
+    if snapshot is not None:
+        context["snapshot"] = snapshot
+    store = FakeStore(job(ws=workspace("suspended", marker=True), **context))
+    restorer = suspension()
+
+    # The record stays; the restore then runs without an expected checksum.
+    assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
+
+    writes.finish.assert_not_awaited()
+    writes.abandon.assert_not_awaited()
+    restorer.restore.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_young_recorded_release_may_still_be_quiescing(writes):
+    writes.age.return_value = QUIESCE_WINDOW_SECONDS - 1
+    store = FakeStore(
+        job(ws=workspace("ready"), idle_release=release_record("recorded"))
+    )
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(
+        WakeState.RELEASING, "quiesce may be running"
+    )
+
+    writes.age.assert_awaited_once_with(store, job_id=JOB_ID, release_id=RELEASE_ID)
+    writes.abandon.assert_not_awaited()
+    restorer.restore.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_older_recorded_release_is_dropped_as_interrupted(writes):
+    writes.age.return_value = QUIESCE_WINDOW_SECONDS
+    store = FakeStore(
+        job(ws=workspace("ready"), idle_release=release_record("recorded"))
+    )
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(WakeState.READY)
+
+    writes.abandon.assert_awaited_once_with(
+        store,
+        job_id=JOB_ID,
+        release_id=RELEASE_ID,
+        reason="interrupted",
+        durations_ms={},
+    )
+    restorer.restore.assert_not_awaited()
+    assert store.reads == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["quiesced", "captured", "verified", "settling"])
+async def test_a_later_release_on_a_ready_workspace_is_dropped_as_person_acted(
+    writes, phase
+):
+    store = FakeStore(job(ws=workspace("ready"), idle_release=release_record(phase)))
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(WakeState.READY)
+
+    writes.abandon.assert_awaited_once_with(
+        store,
+        job_id=JOB_ID,
+        release_id=RELEASE_ID,
+        reason="person_acted",
+        durations_ms={},
+    )
+    # The phase arms the notice; the age is not asked.
+    writes.age.assert_not_awaited()
+    restorer.restore.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", ["recorded", "captured"])
+async def test_a_refused_drop_is_releasing(writes, phase):
+    writes.abandon.return_value = False
+    store = FakeStore(job(ws=workspace("ready"), idle_release=release_record(phase)))
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(WakeState.RELEASING)
+
+    writes.abandon.assert_awaited_once()
+    restorer.restore.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_release_that_is_gone_is_no_release(writes):
+    writes.age.return_value = None
+    store = FakeStore(
+        job(ws=workspace("ready"), idle_release=release_record("recorded"))
+    )
+
+    assert await wake(store, suspension()) == WakeResult(WakeState.READY)
+
+    writes.abandon.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(
+            job(
+                ws=workspace("ready"),
+                idle_release=release_record("captured", pod=OTHER_POD),
+            ),
+            id="another-pod-ready",
+        ),
+        pytest.param(
+            job(
+                status="cancelled",
+                ws=workspace("ready"),
+                idle_release=release_record("settling"),
+            ),
+            id="cancelled-job-ready",
+        ),
+        pytest.param(
+            job(
+                status="completed",
+                ws=workspace("ready"),
+                idle_release=release_record("recorded"),
+            ),
+            id="completed-job-ready",
+        ),
+        pytest.param(
+            job(
+                status="failed",
+                ws=workspace("ready"),
+                idle_release=release_record("captured"),
+            ),
+            id="failed-job-ready",
+        ),
+        pytest.param(
+            job(ws=workspace("ready"), idle_release=release_record("released")),
+            id="released-record",
+        ),
+    ],
+)
+async def test_records_the_wake_leaves_alone(writes, row):
+    store = FakeStore(row)
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(WakeState.READY)
+
+    writes.finish.assert_not_awaited()
+    writes.abandon.assert_not_awaited()
+    writes.age.assert_not_awaited()
+    restorer.restore.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_record_of_another_pod_is_not_finished(writes):
+    store = FakeStore(
+        job(
+            ws=workspace("suspended", marker=True),
+            idle_release=release_record("settling", pod=OTHER_POD),
+            snapshot={"status": "available", "checksum_sha256": CHECKSUM},
+        )
+    )
+    restorer = suspension()
+
+    # Left alone by rule 3; rule 6 restores the workspace it names.
+    assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
+
+    writes.finish.assert_not_awaited()
+    writes.abandon.assert_not_awaited()
+    restorer.restore.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_rules_four_to_eight_apply_to_a_finished_job(writes):
+    store = FakeStore(
+        job(
+            status="completed",
+            ws=workspace("suspended", marker=True),
+            idle_release=release_record("settling"),
+            snapshot={"status": "available", "checksum_sha256": CHECKSUM},
+        )
+    )
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
+
+    # Rule 3 is skipped for a job that ended; rule 6 still restores.
+    writes.finish.assert_not_awaited()
+    restorer.restore.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_settling_record_alone_is_not_releasing(writes):
+    store = FakeStore(
+        job(
+            ws=workspace("ready"),
+            idle_release=release_record("settling", pod=OTHER_POD),
+        )
+    )
+
+    assert await wake(store, suspension()) == WakeResult(WakeState.READY)
+
+    writes.abandon.assert_not_awaited()
+    writes.finish.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inline", [False, True], ids=["background", "inline"])
+async def test_two_concurrent_wakes_extract_once(writes, inline):
+    store = FakeStore(job(ws=workspace("suspended", marker=True)))
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def restore(owner):
+        entered.set()
+        await release.wait()
+        return True
+
+    restorer = suspension(AsyncMock(side_effect=restore))
+    deps = WakeDependencies(store=store, workspace_suspension=restorer)
+
+    first = asyncio.create_task(
+        wake_job_workspace(JOB_ID, dependencies=deps, inline=inline)
+    )
+    await asyncio.wait_for(entered.wait(), 5)
+    second = await wake_job_workspace(JOB_ID, dependencies=deps, inline=inline)
+
+    assert second == WakeResult(WakeState.WAKING)
+    if inline:
+        # The first call still waits for its own restore.
+        assert not first.done()
+    release.set()
+    assert await asyncio.wait_for(first, 5) == WakeResult(WakeState.WAKING)
+    await restores_ended()
+    assert restorer.restore.await_count == 1
+    assert wake_module._restore_tasks == {}
+
+    # The restore ended; its Pod is published but not restored yet: a new wake
+    # continues it with a second task.
+    store.row["context"]["workspace_container"] = workspace("ready", marker=True)
+    assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
+    assert restorer.restore.await_count == 2
+
+    # Restored: no further task.
+    store.row["context"]["workspace_container"] = workspace("ready", marker=False)
+    assert await wake(store, restorer) == WakeResult(WakeState.READY)
+    assert restorer.restore.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch", [None, "false"])
+async def test_wake_needs_no_switch(writes, monkeypatch, switch):
+    if switch is None:
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", switch)
+    store = FakeStore(job(ws=workspace("suspended", marker=True)))
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
+
+    restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
+
+
+@pytest.mark.asyncio
+async def test_a_held_workspace_is_not_retried_without_the_flag(writes):
+    held = {
+        "attempts": 5,
+        "held": True,
+        "held_at": "2026-12-02T02:00:00+00:00",
+        "last_error": "restore exception",
+    }
+    store = FakeStore(
+        job(ws=workspace("suspended", marker=True), **{RESTORE_KEY: held})
+    )
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(
+        WakeState.HELD, "restore exception"
+    )
+    restorer.restore.assert_not_awaited()
+    writes.reset.assert_not_awaited()
+
+    assert await wake(store, restorer, retry_held=True) == WakeResult(WakeState.WAKING)
+    writes.reset.assert_awaited_once_with(store, job_id=JOB_ID)
+    restorer.restore.assert_awaited_once_with(WorkspaceOwner.job(JOB_ID))
+
+
+@pytest.mark.asyncio
+async def test_inline_awaits_the_restore(writes):
+    store = FakeStore(job(ws=workspace("suspended", marker=True)))
+    finished = []
+
+    async def restore(owner):
+        for _ in range(5):
+            await asyncio.sleep(0)
+        finished.append(owner)
+        return True
+
+    restorer = suspension(AsyncMock(side_effect=restore))
+    deps = WakeDependencies(store=store, workspace_suspension=restorer)
+
+    result = await wake_job_workspace(JOB_ID, dependencies=deps, inline=True)
+
+    # Restored, and still WAKING: the caller finds READY on its next pass.
+    assert result == WakeResult(WakeState.WAKING)
+    assert finished == [WorkspaceOwner.job(JOB_ID)]
+    assert store.reads == 1
+    writes.read_record.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        (None, WakeResult(WakeState.WAKING)),
+        (
+            {"attempts": 1, "held": False, "last_error": "x"},
+            WakeResult(WakeState.WAKING),
+        ),
+        (
+            {
+                "attempts": 5,
+                "held": True,
+                "last_error": "snapshot extraction failed on restore",
+            },
+            WakeResult(WakeState.HELD, "snapshot extraction failed on restore"),
+        ),
+    ],
+    ids=["no-record", "counted", "held-now"],
+)
+async def test_a_failed_inline_restore_reads_the_record_once(writes, record, expected):
+    writes.read_record.return_value = record
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+    restorer = suspension(AsyncMock(return_value=False))
+    deps = WakeDependencies(store=store, workspace_suspension=restorer)
+
+    assert await wake_job_workspace(JOB_ID, dependencies=deps, inline=True) == expected
+
+    writes.read_record.assert_awaited_once_with(store, job_id=JOB_ID)
+    assert store.reads == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inline", [False, True], ids=["background", "inline"])
+async def test_a_failing_restore_task_does_not_raise(writes, caplog, inline):
+    caplog.set_level(logging.ERROR, logger=wake_module.__name__)
+    store = FakeStore(job(ws=workspace("suspended", marker=True)))
+    restorer = suspension(AsyncMock(side_effect=RuntimeError("apiserver gone")))
+    deps = WakeDependencies(store=store, workspace_suspension=restorer)
+    loop = asyncio.get_running_loop()
+    unretrieved = []
+    loop.set_exception_handler(lambda _loop, context: unretrieved.append(context))
+    try:
+        result = await wake_job_workspace(JOB_ID, dependencies=deps, inline=inline)
+        await restores_ended()
+    finally:
+        loop.set_exception_handler(None)
+
+    assert result == WakeResult(WakeState.WAKING)
+    restorer.restore.assert_awaited_once()
+    assert wake_module._restore_tasks == {}
+    assert unretrieved == []
+    [logged] = [r for r in caplog.records if r.name == wake_module.__name__]
+    assert str(logged.exc_info[1]) == "apiserver gone"

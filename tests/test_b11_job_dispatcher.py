@@ -23,7 +23,12 @@ import pytest
 
 from orchestrator.database.dispatch_discovery import discovery_order
 from orchestrator.security.access import vm_workspaces_on_pod_network
-from orchestrator.services import job_dispatcher, job_workspace_authority
+from orchestrator.services import (
+    job_dispatcher,
+    job_workspace_authority,
+    workspace_lifecycle,
+)
+from orchestrator.services.job_workspace_wake import WakeResult, WakeState
 from orchestrator.services.job_dispatcher import (
     JobDispatchDependencies,
     JobDispatchState,
@@ -1335,6 +1340,245 @@ class TestHarnessImagePairing:
 
         delivery.initiate_pause.assert_not_awaited()
         assert state.pause_pending_job_ids == set()
+
+
+# =============================================================================
+# The workspace step wakes a released workspace
+# =============================================================================
+
+POD_UID = "0b5a4c1e-4f7e-4e0e-9a51-2c1a3d4e5f60"
+
+
+def _sandbox_job(job_id: str, workspace: dict, **context: Any) -> dict[str, Any]:
+    """A Kubernetes sandbox job whose workspace record is ``workspace``."""
+    return _job(
+        job_id,
+        config_override={"workspace": {"backend": "sandbox"}},
+        context={
+            "workspace_container": {
+                "provisioner": "k8s",
+                "_runtime_incarnation": POD_UID,
+                **workspace,
+            },
+            **context,
+        },
+    )
+
+
+def _open_record(phase: str) -> dict[str, Any]:
+    return {
+        "release_id": "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d",
+        "phase": phase,
+        "wait_status": "pending_review",
+        "episode_id": "5b4c3d2e-1f0a-4b9c-8d7e-6f5a4b3c2d1e",
+        "episode_revision": 1,
+        "runtime_incarnation": POD_UID,
+        "workspace_generation": "6c5d4e3f-2a1b-4c0d-9e8f-7a6b5c4d3e2f",
+        "ssh_host_key_fingerprint": "SHA256:" + "R" * 43,
+        "recorded_at": "2026-12-02T01:00:00+00:00",
+    }
+
+
+class TestWorkspaceWake:
+    """The step asks ``wake_job_workspace`` for every workspace that may not
+    be whole, before ``ensure_workspace`` is asked about it."""
+
+    @staticmethod
+    def _wired(monkeypatch, store: FakeStore, answer: WakeResult):
+        deps = dataclasses.replace(_deps(store), job_needs_sandbox=lambda job: True)
+        lanes: list[bool] = []
+
+        async def wake(job_id, *, dependencies, retry_held=False, inline=False):
+            lanes.append(dependencies.state.active[job_id][1])
+            return answer
+
+        wake_mock = AsyncMock(side_effect=wake)
+        ensure = AsyncMock(
+            return_value=workspace_lifecycle.EnsureResult(
+                workspace_lifecycle.EnsureOutcome.READY, status="ready"
+            )
+        )
+        monkeypatch.setattr(job_dispatcher, "wake_job_workspace", wake_mock)
+        monkeypatch.setattr(job_dispatcher, "ensure_workspace", ensure)
+        return deps, wake_mock, ensure, lanes
+
+    @staticmethod
+    def _kept_queued(store: FakeStore, ensure: AsyncMock) -> None:
+        assert store.called("claim_job_for_agent") == []
+        assert store.called("update_job_status") == []
+        ensure.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_wakes_a_suspended_job_and_keeps_it_queued(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job(
+            "j1",
+            {"status": "suspended", "_snapshot_restore_required": True},
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, lanes = self._wired(
+            monkeypatch, store, WakeResult(WakeState.WAKING)
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        assert lanes == [True]
+        self._kept_queued(store, ensure)
+        assert job["status"] == "created"
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_continues_an_interrupted_restore(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        # A restore that failed or was cut off: the new Pod is published
+        # ready, and its marker says it is not restored.
+        job = _sandbox_job(
+            "j1",
+            {
+                "status": "ready",
+                "pod_ip": "10.42.0.100",
+                "_snapshot_restore_required": True,
+            },
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, lanes = self._wired(
+            monkeypatch, store, WakeResult(WakeState.WAKING)
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        # A restore creates and extracts: only the mutation lane runs it.
+        assert lanes == [True]
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "workspace",
+        [
+            {"status": "suspended", "_snapshot_restore_required": True},
+            {"status": "ready", "pod_ip": "10.42.0.100"},
+        ],
+        ids=["suspended", "ready"],
+    )
+    async def test_dispatcher_does_not_fail_a_held_job(
+        self, monkeypatch, no_dispatcher_error, workspace
+    ):
+        held = {
+            "attempts": 5,
+            "held": True,
+            "last_error": "snapshot extraction failed on restore",
+        }
+        job = _sandbox_job("j1", workspace, workspace_restore=held)
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch,
+            store,
+            WakeResult(WakeState.HELD, "snapshot extraction failed on restore"),
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        assert not [
+            call
+            for call in store.called("update_job_status")
+            if call[1].get("status") == "failed"
+        ]
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_waits_while_a_release_settles(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job("j1", {"status": "retiring_process_zero"})
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch, store, WakeResult(WakeState.RELEASING)
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_drops_an_open_release_record_before_it_dispatches(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job(
+            "j1",
+            {"status": "ready", "pod_ip": "10.42.0.100"},
+            idle_release=_open_record("captured"),
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch, store, WakeResult(WakeState.READY)
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        # READY: the step goes on with its normal path.
+        ensure.assert_awaited_once()
+        assert ensure.await_args.kwargs["current_status"] == "ready"
+        assert store.called("claim_job_for_agent") == [(("j1", "a1"), GUARD_KWARGS)]
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_waits_out_a_possible_quiesce(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job(
+            "j1",
+            {"status": "ready", "pod_ip": "10.42.0.100"},
+            idle_release=_open_record("recorded"),
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch,
+            store,
+            WakeResult(WakeState.RELEASING, "quiesce may be running"),
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "context",
+        [
+            {},
+            {"idle_release": {**_open_record("settling"), "phase": "released"}},
+            {"workspace_restore": {"attempts": 2, "held": False}},
+        ],
+        ids=["plain", "released-record", "counted-attempts"],
+    )
+    async def test_dispatcher_does_not_wake_a_restored_workspace(
+        self, monkeypatch, no_dispatcher_error, context
+    ):
+        job = _sandbox_job(
+            "j1",
+            {
+                "status": "ready",
+                "pod_ip": "10.42.0.100",
+                "_snapshot_restore_required": False,
+            },
+            **context,
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch, store, WakeResult(WakeState.WAKING)
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_not_awaited()
+        ensure.assert_awaited_once()
+        assert store.called("claim_job_for_agent") == [(("j1", "a1"), GUARD_KWARGS)]
 
 
 # =============================================================================
