@@ -48,7 +48,7 @@ async def test_authorized_ide_start_requests_access_only_idle_wake(db, monkeypat
         store=db,
         ide_sessions=ide_sessions,
         ide_proxy=MagicMock(),
-        require_job_access=AsyncMock(return_value=({"id": user_id}, job)),
+        require_job_control=AsyncMock(return_value=({"id": user_id}, job)),
         vm_ide_transport=transport,
     )
     request = MagicMock()
@@ -56,7 +56,7 @@ async def test_authorized_ide_start_requests_access_only_idle_wake(db, monkeypat
 
     assert result["status"] == "restoring"
     assert result["code_server_url"] is None
-    dependencies.require_job_access.assert_awaited_once_with(request, db, job_id)
+    dependencies.require_job_control.assert_awaited_once_with(request, db, job_id)
     lease = await db.fetchrow(
         "SELECT * FROM vm_idle_access_leases WHERE id=$1",
         UUID(result["access_lease_id"]),

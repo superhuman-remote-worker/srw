@@ -2,7 +2,10 @@ import {ProjectMemberRole} from '../models/api.model';
 
 /**
  * Whether the Cockpit offers the controls that change a job: rename, pause,
- * resume, cancel, approve, reply, retry, promote.
+ * resume, cancel, approve, reply, retry, promote, the IDE (it edits the job's
+ * workspace) and the cloud export or re-sync (it writes into the owner's
+ * folder). A viewer keeps what changes nothing shared: reading, opening an
+ * exported folder, a review session of their own.
  *
  * The server decides (`require_job_control`: the job's owner, an admin, or a
  * project member with editor or above). This only keeps a project viewer from

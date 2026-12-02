@@ -771,6 +771,22 @@ async def require_job_access(
 JOB_CONTROL_MIN_ROLE: Role = "editor"
 
 
+async def _may_change_job(user: dict[str, Any], db, job: dict[str, Any]) -> bool:
+    """The job's owner, an admin, or a project member at ``JOB_CONTROL_MIN_ROLE``.
+
+    Visibility and an MCP ``project:`` scope are the caller's to check first.
+    """
+    if user.get("is_admin"):
+        return True
+    if str(job.get("user_id") or "") == str(user["id"]):
+        return True
+    project_id = job.get("project_id")
+    if not project_id:
+        return False
+    role = await db.get_user_role_in_project(str(project_id), str(user["id"]))
+    return _role_satisfies(role, JOB_CONTROL_MIN_ROLE)
+
+
 async def require_job_control(
     request: Request,
     db,
@@ -788,15 +804,8 @@ async def require_job_control(
     applies as it does there.
     """
     user, job = await require_job_access(request, db, job_id)
-    if user.get("is_admin"):
+    if await _may_change_job(user, db, job):
         return user, job
-    if str(job.get("user_id") or "") == str(user["id"]):
-        return user, job
-    project_id = job.get("project_id")
-    if project_id:
-        role = await db.get_user_role_in_project(str(project_id), str(user["id"]))
-        if _role_satisfies(role, JOB_CONTROL_MIN_ROLE):
-            return user, job
     raise await _denied(
         request,
         db,
@@ -968,11 +977,24 @@ async def user_can_access_ide_entity(user: dict[str, Any], db, entity_id: str) -
     """Whether ``user`` can open the embedded IDE for ``entity_id``.
 
     The IDE proxy accepts either a job UUID or a thread UUID in the URL
-    (see ``ide_proxy_service._load_context``). Thin alias over
-    :func:`user_can_access_job_or_thread` (job-first, then thread), kept as a
-    named seam for the ``ide_proxy_http`` / ``ide_proxy_ws`` call sites and the
-    tests that assert the IDE-proxy access behavior.
+    (see ``ide_proxy_service._load_context``). A thread's IDE is its owner's
+    (:func:`user_can_access_job_or_thread`). A job's IDE is an editor and a
+    terminal on the job's workspace: on a running VM job the live one the
+    agent works in, on a finished job a restored copy that can push to the
+    job's repository. So it asks what changing the job asks
+    (:func:`require_job_control`): the job's owner, an admin, or a project
+    editor. A project viewer reads the job and does not open its IDE.
     """
+    if user.get("is_admin") and _scope_project_id(user) is None:
+        return True
+    if not entity_id:
+        return False
+    entity_id = str(entity_id)
+    job = await db.get_job(entity_id)
+    if job:
+        if not _scope_permits_project(user, job.get("project_id")):
+            return False
+        return await _may_change_job(user, db, job)
     return await user_can_access_job_or_thread(user, db, entity_id)
 
 

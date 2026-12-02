@@ -375,6 +375,25 @@ describe('JobReviewComponent delivery section', () => {
     expect(text).not.toContain('Approve');
   });
 
+  it('offers a project viewer no IDE and no cloud export, and an editor both', async () => {
+    // A job in review with a repository: the IDE button and the cloud export
+    // are both on offer to whoever may change the job.
+    const job = {project_id: 'project-1', user_id: 'someone-else'};
+
+    memberships = [{id: 'project-1', user_role: 'viewer'}];
+    let root = await render(undefined, OPEN_STATUS, undefined, job);
+    let text = (root.textContent ?? '').replace(/\s+/g, ' ');
+    expect(text).not.toContain('Open in Web IDE');
+    expect(root.querySelector('[data-testid="review-export"]')).toBeNull();
+
+    TestBed.resetTestingModule();
+    memberships = [{id: 'project-1', user_role: 'editor'}];
+    root = await render(undefined, OPEN_STATUS, undefined, job);
+    text = (root.textContent ?? '').replace(/\s+/g, ' ');
+    expect(text).toContain('Open in Web IDE');
+    expect(root.querySelector('[data-testid="review-export"]')).not.toBeNull();
+  });
+
   it.each([
     ['a project editor', {id: 'user-1'}, 'editor', 'someone-else'],
     ['the job owner who only views the project', {id: 'user-1'}, 'viewer', 'user-1'],

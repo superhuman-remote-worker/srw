@@ -366,7 +366,8 @@ export function selectDeliveryRepository(
                     {{ 'jobReview.links.jobWorkspace' | transloco }}
                   </app-button>
                 }
-                @if (hasSnapshot()) {
+                @if (hasSnapshot() && canChange()) {
+                  <!-- The IDE edits the job's workspace: not for a viewer. -->
                   <app-button
                     variant="ghost"
                     size="sm"
@@ -426,23 +427,27 @@ export function selectDeliveryRepository(
                   {{ 'jobReview.links.openCloudFolder' | transloco }}
                 </app-button>
               }
-              <app-button
-                [variant]="job()!.exported_at ? 'secondary' : 'info'"
-                size="sm"
-                [loading]="isExportingToCloud()"
-                (clicked)="exportToCloud()"
-              >
-                @if (isExportingToCloud()) {
-                  {{ 'jobReview.actions.exportingToCloud' | transloco }}
-                } @else if (job()!.exported_at) {
-                  {{ 'jobReview.actions.resyncCloudFolder' | transloco }}
-                } @else {
-                  {{ 'jobReview.actions.exportToCloud' | transloco }}
-                }
-              </app-button>
-              <div class="cloud-folder-hint">
-                {{ 'jobReview.cloudFolderDisclaimer' | transloco }}
-              </div>
+              @if (canChange()) {
+                <!-- The re-sync writes into the owner's cloud folder: not for a viewer. -->
+                <app-button
+                  [variant]="job()!.exported_at ? 'secondary' : 'info'"
+                  size="sm"
+                  [loading]="isExportingToCloud()"
+                  (clicked)="exportToCloud()"
+                  data-testid="review-export"
+                >
+                  @if (isExportingToCloud()) {
+                    {{ 'jobReview.actions.exportingToCloud' | transloco }}
+                  } @else if (job()!.exported_at) {
+                    {{ 'jobReview.actions.resyncCloudFolder' | transloco }}
+                  } @else {
+                    {{ 'jobReview.actions.exportToCloud' | transloco }}
+                  }
+                </app-button>
+                <div class="cloud-folder-hint">
+                  {{ 'jobReview.cloudFolderDisclaimer' | transloco }}
+                </div>
+              }
             </div>
           }
 

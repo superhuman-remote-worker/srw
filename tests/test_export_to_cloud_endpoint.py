@@ -147,7 +147,8 @@ def _deps(user: dict, job: dict):
         workspace_composition.job_review_dependencies(
             orchestrator.main.app.state.resources
         ),
-        require_job_access=AsyncMock(return_value=(user, job)),
+        require_job_access=(gate := AsyncMock(return_value=(user, job))),
+        require_job_control=gate,
     )
 
 

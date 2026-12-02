@@ -1,7 +1,11 @@
 """HTTP adapters for job delivery review — outbox re-sync, PR status, review session.
 
-All three routes are gated by ``require_job_access``, which enforces both user
-visibility AND the MCP/officer ``project:<uuid>`` scope. The export and the
+The PR status and the review session are gated by ``require_job_access``,
+which enforces both user visibility AND the MCP/officer ``project:<uuid>``
+scope: a project viewer may read the delivery and review it in a session of
+their own, which changes nothing shared. The export writes into the owner's
+cloud folder and re-creates its share, so it asks ``require_job_control``
+(owner, admin or project editor) on top of the same visibility. The export and the
 review session need the authenticated *user* as well as the row (the export
 names who re-synced the job owner's outbox; the review session is the
 caller's, and attaches only the job's connectors a session of theirs may), so
@@ -16,7 +20,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
-from orchestrator.security.access import require_job_access
+from orchestrator.security.access import require_job_access, require_job_control
 from orchestrator.services import job_export, job_review_session
 
 router = APIRouter()
@@ -30,6 +34,7 @@ class JobReviewDependencies:
     export: job_export.JobExportDependencies
     review_session: job_review_session.JobReviewSessionDependencies
     require_job_access: Callable[..., Awaitable[Any]] = require_job_access
+    require_job_control: Callable[..., Awaitable[Any]] = require_job_control
 
 
 def get_job_review_dependencies(request: Request) -> JobReviewDependencies:
@@ -59,9 +64,11 @@ async def export_job_to_shared_folder(
     **except** for the leading directories every deliverable shares, which
     are collapsed (``_common_dir_prefix``).
     """
+    # Writes into the owner's cloud folder and re-creates its share, so the
+    # caller must be allowed to change the job; a project viewer may not.
     # Design: knowledge-history/done/job_cloud_export.md §3.2 and
     # knowledge-base/knowledge/features/main_cloud_as_connectors.md, slice 6.2.
-    user, job = await dependencies.require_job_access(
+    user, job = await dependencies.require_job_control(
         request, dependencies.store, job_id
     )
     return await job_export.export_job_to_shared_folder(

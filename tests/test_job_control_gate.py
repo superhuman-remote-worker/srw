@@ -295,6 +295,63 @@ def test_the_role_that_changes_a_job_is_the_role_that_creates_one():
 
 
 # =============================================================================
+# The IDE of a job
+# =============================================================================
+#
+# The IDE proxy (HTTP and WebSocket) and the SSH gateway ask
+# ``user_can_access_ide_entity``. A job's IDE edits its workspace (on a
+# running VM job the live one), so it asks what changing the job asks.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_id", "allowed"),
+    [
+        (JOB_OWNER, True),
+        (EDITOR, True),
+        (PROJECT_OWNER, True),
+        (ADMIN, True),
+        (VIEWER, False),
+        (ODD_ROLE, False),
+        (STRANGER, False),
+    ],
+)
+async def test_a_jobs_ide_is_for_who_may_change_the_job(user_id, allowed):
+    user = {"id": user_id, "is_admin": user_id == ADMIN, "is_approved": True}
+
+    assert await access.user_can_access_ide_entity(user, _store(), JOB_ID) is allowed
+
+
+@pytest.mark.asyncio
+async def test_a_project_scoped_token_of_another_project_gets_no_ide():
+    user = {
+        "id": EDITOR,
+        "is_admin": False,
+        "scopes": [f"project:{OTHER_PROJECT_ID}"],
+    }
+
+    assert await access.user_can_access_ide_entity(user, _store(), JOB_ID) is False
+
+
+@pytest.mark.asyncio
+async def test_a_sessions_ide_stays_its_owners():
+    thread_id = "00000000-0000-0000-0000-00000000d001"
+    store = _store()
+    store.get_thread = AsyncMock(
+        side_effect=lambda tid: {"id": tid, "user_id": VIEWER}
+        if tid == thread_id
+        else None
+    )
+
+    owner = {"id": VIEWER, "is_admin": False}
+    other = {"id": EDITOR, "is_admin": False}
+    assert await access.user_can_access_ide_entity(owner, store, thread_id) is True
+    assert await access.user_can_access_ide_entity(other, store, thread_id) is False
+
+
+# =============================================================================
+# Which routes carry the gate
+# =============================================================================# =============================================================================
 # Which routes carry the gate
 # =============================================================================
 
@@ -318,6 +375,12 @@ CONTROL_ROUTES = {
     ("DELETE", "/api/jobs/{job_id}/snapshot"): "require_job_control",
     ("PUT", "/api/jobs/{job_id}/snapshot/pin"): "require_job_control",
     ("POST", "/api/jobs/{job_id}/promote"): "require_job_control",
+    # Owner 12-02: a viewer makes no change that could reach the agent or
+    # another member's things. The IDE edits the job's workspace; the re-sync
+    # overwrites the owner's cloud folder and re-creates its share.
+    ("POST", "/api/jobs/{job_id}/ide"): "require_job_control",
+    ("DELETE", "/api/jobs/{job_id}/ide"): "require_job_control",
+    ("POST", "/api/jobs/{job_id}/export-to-shared-folder"): "require_job_control",
 }
 
 #: Writing job routes that check visibility at the route, each with the reason.
@@ -338,17 +401,9 @@ VISIBILITY_ONLY_WRITES = {
     ("POST", "/api/jobs/{job_id}/ensure-workspace-access"): (
         "grants the caller read access to the job's repository: a reader's route"
     ),
-    ("POST", "/api/jobs/{job_id}/export-to-shared-folder"): (
-        "copies the job's own deliverables again; open question for viewers"
-    ),
     ("POST", "/api/jobs/{job_id}/review-session"): (
-        "opens the caller's own session on the delivered work; open question"
-    ),
-    ("POST", "/api/jobs/{job_id}/ide"): (
-        "workspace access for a viewer is its own open question (IDE and SSH)"
-    ),
-    ("DELETE", "/api/jobs/{job_id}/ide"): (
-        "closes the caller's own IDE access; decided with the route above"
+        "the caller's own read-only session on the delivered work; it changes "
+        "nothing shared (owner 12-02: viewers keep it)"
     ),
 }
 

@@ -255,6 +255,33 @@ describe('a project viewer on job rows', () => {
     expect(menu(viewed)).not.toContain('jobs.action.cancel');
   });
 
+  it('offers a viewer no IDE and no cloud export or re-sync, and keeps them for an editor', async () => {
+    const {fixture} = mountLogic({rendered: true, api: {
+      getProjects: vi.fn().mockReturnValue(of([
+        {id: 'p-view', name: 'Viewed', user_role: 'viewer'},
+        {id: 'p-edit', name: 'Edited', user_role: 'editor'},
+      ])),
+      getJobsPage: vi.fn().mockReturnValue(of(page([
+        job('viewed-done', {status: 'completed', project_id: 'p-view', user_id: 'someone-else', repo_name: 'job-a', exported_at: '2026-12-01T00:00:00Z', exported_folder_url: 'https://cloud.example/f/1'}),
+        job('edited-done', {status: 'completed', project_id: 'p-edit', user_id: 'someone-else', repo_name: 'job-b', exported_at: '2026-12-01T00:00:00Z', exported_folder_url: 'https://cloud.example/f/2'}),
+      ]))),
+    }});
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    const rows = new Map<string, string>();
+    for (const row of (fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row)')) {
+      const id = row.querySelector('.job-id')?.textContent?.trim();
+      if (id) rows.set(id, [...row.querySelectorAll('app-menu-item')].map((item) => item.textContent?.trim()).join(' | '));
+    }
+
+    expect(rows.get('viewed-done')).not.toContain('jobs.action.ide');
+    expect(rows.get('viewed-done')).not.toContain('jobs.action.resyncCloudFolder');
+    expect(rows.get('viewed-done')).not.toContain('jobs.action.exportToCloud');
+    expect(rows.get('edited-done')).toContain('jobs.action.ide');
+    expect(rows.get('edited-done')).toMatch(/jobs\.action\.(resyncCloudFolder|exportToCloud)/);
+  });
+
   it('keeps them for an editor and for the job owner', async () => {
     const {byJob} = await rows();
 

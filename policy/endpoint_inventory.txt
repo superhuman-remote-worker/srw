@@ -316,12 +316,12 @@ GET    /api/jobs/{job_id}/diff/{file_path:path}                                 
 POST   /api/jobs/{job_id}/ensure-workspace-access                                       pat=jobs:write      gated:require_job_access
 GET    /api/jobs/{job_id}/evidence                                                      pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/evidence/{evidence_id}                                        pat=jobs:read       gated:require_job_access
-POST   /api/jobs/{job_id}/export-to-shared-folder                                       pat=jobs:write      gated:require_job_access
+POST   /api/jobs/{job_id}/export-to-shared-folder                                       pat=jobs:write      gated:require_job_control
 GET    /api/jobs/{job_id}/frozen                                                        pat=jobs:read       gated:require_job_access
 POST   /api/jobs/{job_id}/guidance/ack                                                  pat=refused         internal:require_internal
-DELETE /api/jobs/{job_id}/ide                                                           pat=jobs:write      gated:require_job_access
+DELETE /api/jobs/{job_id}/ide                                                           pat=jobs:write      gated:require_job_control
 GET    /api/jobs/{job_id}/ide                                                           pat=jobs:read       gated:require_job_access
-POST   /api/jobs/{job_id}/ide                                                           pat=jobs:write      gated:require_job_access
+POST   /api/jobs/{job_id}/ide                                                           pat=jobs:write      gated:require_job_control
 GET    /api/jobs/{job_id}/live-sessions                                                 pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/live-sessions/{session_id}/events                             pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/live-sessions/{session_id}/stream                             pat=jobs:read       gated:require_job_access

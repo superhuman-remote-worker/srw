@@ -527,7 +527,7 @@ export type {JobCloudAction};
                       @if (getWorkspaceUrl(row.job)) {
                         <app-menu-item (activated)="openWorkspace(row.job)">{{ 'jobs.action.workspace' | transloco }}</app-menu-item>
                       }
-                      @if (canOpenIde(row.job)) {
+                      @if (canOpenIde(row.job) && canChange(row.job)) {
                         <app-menu-item (activated)="openIde(row.job.id)">
                           @if (ideLoadingJobIds().has(row.job.id)) {
                             {{ 'jobs.action.starting' | transloco }}
@@ -542,16 +542,24 @@ export type {JobCloudAction};
                       @if (row.job.status === 'completed' && !row.job.project_id) {
                         <app-menu-item (activated)="togglePromote(row.job.id)">{{ 'jobs.action.promote' | transloco }}</app-menu-item>
                       }
+                      <!-- Exporting or re-syncing writes into the owner's cloud folder:
+                           not for a viewer, who may still open an exported folder. -->
                       @switch (cloudAction(row.job)) {
                         @case ('export') {
-                          <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.exportToCloud' | transloco }}</app-menu-item>
+                          @if (canChange(row.job)) {
+                            <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.exportToCloud' | transloco }}</app-menu-item>
+                          }
                         }
                         @case ('open') {
                           <app-menu-item (activated)="openExportedFolder(row.job)">{{ 'jobs.action.openCloudFolder' | transloco }}</app-menu-item>
-                          <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.resyncCloudFolder' | transloco }}</app-menu-item>
+                          @if (canChange(row.job)) {
+                            <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.resyncCloudFolder' | transloco }}</app-menu-item>
+                          }
                         }
                         @case ('exported') {
-                          <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.resyncCloudFolder' | transloco }}</app-menu-item>
+                          @if (canChange(row.job)) {
+                            <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.resyncCloudFolder' | transloco }}</app-menu-item>
+                          }
                         }
                       }
                       @if (row.job.status !== 'processing' && row.job.status !== 'paused' && row.job.status !== 'reviewing' && row.job.status !== 'waiting') {
