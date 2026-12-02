@@ -997,6 +997,26 @@ async def test_abandon_drops_a_settling_record_whose_settle_was_not_admitted(
     assert context["last_idle_release"]["phase"] == "settling"
 
 
+@pytest.mark.asyncio
+async def test_abandon_drops_an_early_record_on_a_pod_another_cleanup_retires(db):
+    # Another cleanup of the same Pod was admitted: the workspace record says
+    # retiring_process_zero for the record's Pod. The release never reached
+    # its settle, so nothing of it is being deleted and it can be dropped.
+    job_id, record = await recorded_job(db)
+    await advance_to(db, job_id, record, "captured")
+    await set_workspace(db, job_id, status="retiring_process_zero")
+    workspace = (await job_row(db, job_id))["context"]["workspace_container"]
+    assert workspace["_runtime_incarnation"] == record.runtime_incarnation
+
+    assert await abandon(db, job_id, record)
+
+    context = (await job_row(db, job_id))["context"]
+    assert "idle_release" not in context
+    last = context["last_idle_release"]
+    assert (last["release_id"], last["phase"]) == (record.release_id, "captured")
+    assert (last["outcome"], last["reason"]) == ("abandoned", "interrupted")
+
+
 # --- finish_idle_release ---------------------------------------------------
 
 DURATIONS = {"quiesce": 1, "capture": 2, "verify": 3, "settle": 4}
