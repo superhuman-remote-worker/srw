@@ -1,0 +1,239 @@
+"""The restore record of a job's workspace, kept on the job's row.
+
+``jobs.context.workspace_restore`` counts the failed restores of a job's
+container workspace and carries a one-time notice for the job's agent:
+
+- ``attempts``, ``last_error``, ``held`` and ``held_at``: the restores that
+  failed since the last success. At the attempt limit the record is held: no
+  further restore runs until a person retries (:func:`reset_restore_hold`).
+- ``notice_pending``, ``notice_id`` and ``source``: the agent is told once
+  that its workspace was restored from a snapshot (``source="snapshot"``) or
+  that its processes were stopped while the files were kept
+  (``source="kept"``). ``restored_at`` is the last successful restore.
+
+A failed restore is counted here and never marks the workspace ``failed``.
+
+Every write is one statement or one short transaction under the job's row
+lock and changes only this key; :func:`record_restore_success` also removes a
+release record in phase ``released``. Every time is the database's clock
+(``clock_timestamp()``), stored as ISO 8601 in UTC. Nothing here reads a
+switch, talks to a Pod or decides whether a restore runs.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from typing import Any
+from uuid import UUID, uuid4
+
+RESTORE_KEY = "workspace_restore"
+
+_ERROR_MAX_CHARS = 300
+_ZERO_RECORD = {"attempts": 0, "last_error": None, "held": False, "held_at": None}
+
+
+def _job_uuid(job_id: Any) -> UUID:
+    return UUID(str(job_id))
+
+
+def _iso_utc(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat()
+
+
+def _stored(value: Any) -> dict | None:
+    """The stored record as a dict, or None when there is none."""
+    if isinstance(value, str):
+        value = json.loads(value)
+    return dict(value) if isinstance(value, dict) else None
+
+
+async def _locked_record(conn, job_uuid: UUID):
+    """The job's stored record and the database's clock, under the row lock.
+
+    None when the job does not exist.
+    """
+    return await conn.fetchrow(
+        "SELECT context->'workspace_restore' AS record,"
+        "clock_timestamp() AS now FROM jobs WHERE id=$1 FOR UPDATE",
+        job_uuid,
+    )
+
+
+async def _write_record(conn, job_uuid: UUID, record: dict) -> None:
+    await conn.execute(
+        "UPDATE jobs SET context=jsonb_set(COALESCE(context,'{}'::jsonb),"
+        "'{workspace_restore}',$2::jsonb) WHERE id=$1",
+        job_uuid,
+        json.dumps(record),
+    )
+
+
+async def read_restore_record(pool, *, job_id: str) -> dict | None:
+    """The job's restore record; None when it has none."""
+    try:
+        job_uuid = _job_uuid(job_id)
+    except ValueError:
+        return None
+    async with pool.acquire() as conn:
+        value = await conn.fetchval(
+            "SELECT context->'workspace_restore' FROM jobs WHERE id=$1", job_uuid
+        )
+    return _stored(value)
+
+
+async def record_restore_attempt(
+    pool, *, job_id: str, error: str, max_attempts: int
+) -> dict:
+    """Count one failed restore; at ``max_attempts`` the record is held.
+
+    ``attempts`` goes up by one from the stored record (the zero record when
+    the job has none) and ``last_error`` becomes ``error``, cut to 300
+    characters. Once ``attempts`` reaches ``max_attempts`` (below 1 counts as
+    1) the record is ``held``; ``held_at`` is the moment it first became
+    held. Returns the stored record, or an empty dict when the job does not
+    exist.
+    """
+    job_uuid = _job_uuid(job_id)
+    limit = max(1, int(max_attempts))
+    async with pool.acquire() as conn, conn.transaction():
+        row = await _locked_record(conn, job_uuid)
+        if row is None:
+            return {}
+        record = {**_ZERO_RECORD, **(_stored(row["record"]) or {})}
+        previous = record["attempts"]
+        attempts = (previous if type(previous) is int and previous > 0 else 0) + 1
+        record["attempts"] = attempts
+        record["last_error"] = str(error)[:_ERROR_MAX_CHARS]
+        if attempts >= limit:
+            if record.get("held") is not True or not record.get("held_at"):
+                record["held_at"] = _iso_utc(row["now"])
+            record["held"] = True
+        await _write_record(conn, job_uuid, record)
+        return record
+
+
+async def record_restore_success(
+    pool, *, job_id: str, source: str = "snapshot"
+) -> None:
+    """Record a finished restore and arm the agent's notice.
+
+    The record becomes the zero record with ``restored_at``,
+    ``notice_pending=True``, a new ``notice_id`` and ``source``. A release
+    record in phase ``released`` is removed with it (its last attempt stays
+    in ``last_idle_release``); an open release record is never removed.
+    """
+    job_uuid = _job_uuid(job_id)
+    async with pool.acquire() as conn, conn.transaction():
+        row = await _locked_record(conn, job_uuid)
+        if row is None:
+            return
+        record = {
+            **_ZERO_RECORD,
+            "restored_at": _iso_utc(row["now"]),
+            "notice_pending": True,
+            "notice_id": str(uuid4()),
+            "source": source,
+        }
+        await conn.execute(
+            """
+            UPDATE jobs
+               SET context = jsonb_set(
+                       CASE WHEN context->'idle_release'->>'phase' = 'released'
+                            THEN context - 'idle_release'
+                            ELSE COALESCE(context, '{}'::jsonb) END,
+                       '{workspace_restore}', $2::jsonb)
+             WHERE id = $1
+            """,
+            job_uuid,
+            json.dumps(record),
+        )
+
+
+async def record_kept_after_release_on_conn(conn, *, job_id: str) -> None:
+    """Arm the "kept" notice inside the caller's transaction.
+
+    The stored record (the zero record when the job has none) gains
+    ``notice_pending=True``, a new ``notice_id`` and ``source="kept"``; its
+    counters are left as they are. One statement.
+    """
+    notice = {"notice_pending": True, "notice_id": str(uuid4()), "source": "kept"}
+    await conn.execute(
+        """
+        UPDATE jobs
+           SET context = jsonb_set(
+                   COALESCE(context, '{}'::jsonb), '{workspace_restore}',
+                   CASE WHEN jsonb_typeof(context->'workspace_restore') = 'object'
+                        THEN context->'workspace_restore'
+                        ELSE $2::jsonb END || $3::jsonb)
+         WHERE id = $1
+        """,
+        _job_uuid(job_id),
+        json.dumps(_ZERO_RECORD),
+        json.dumps(notice),
+    )
+
+
+async def record_kept_after_release(pool, *, job_id: str) -> None:
+    """Arm the "kept" notice: processes were stopped, the files were kept."""
+    async with pool.acquire() as conn:
+        await record_kept_after_release_on_conn(conn, job_id=job_id)
+
+
+async def reset_restore_hold(pool, *, job_id: str) -> bool:
+    """Start counting failed restores again; True when the record was held.
+
+    Sets ``attempts=0``, ``held=False`` and ``held_at=None`` and keeps the
+    rest. A job without a record is left as it is (False).
+    """
+    try:
+        job_uuid = _job_uuid(job_id)
+    except ValueError:
+        return False
+    async with pool.acquire() as conn, conn.transaction():
+        row = await _locked_record(conn, job_uuid)
+        stored = _stored(row["record"]) if row is not None else None
+        if stored is None:
+            return False
+        await _write_record(
+            conn,
+            job_uuid,
+            {**stored, "attempts": 0, "held": False, "held_at": None},
+        )
+        return stored.get("held") is True
+
+
+async def clear_restore_notice(pool, *, job_id: str, notice_id: str) -> bool:
+    """The agent was told: ``notice_pending=False`` when ``notice_id`` is the
+    stored one. Returns whether it was written."""
+    try:
+        job_uuid = _job_uuid(job_id)
+    except ValueError:
+        return False
+    async with pool.acquire() as conn:
+        changed = await conn.fetchval(
+            """
+            UPDATE jobs
+               SET context = jsonb_set(
+                       context, '{workspace_restore,notice_pending}', 'false'::jsonb)
+             WHERE id = $1
+               AND jsonb_typeof(context->'workspace_restore') = 'object'
+               AND context->'workspace_restore'->>'notice_id' = $2
+            RETURNING id
+            """,
+            job_uuid,
+            str(notice_id),
+        )
+    return changed is not None
+
+
+__all__ = [
+    "RESTORE_KEY",
+    "clear_restore_notice",
+    "read_restore_record",
+    "record_kept_after_release",
+    "record_kept_after_release_on_conn",
+    "record_restore_attempt",
+    "record_restore_success",
+    "reset_restore_hold",
+]

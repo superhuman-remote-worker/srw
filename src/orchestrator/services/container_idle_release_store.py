@@ -12,8 +12,11 @@ it is not an open release, and the next :func:`record_idle_release` replaces
 it.
 
 Every time here is the database's clock (``clock_timestamp()``), read in the
-transaction that uses it. Writes touch only these two keys of ``context``.
-The idle episode and ``workspace_idle_revision`` move only through
+transaction that uses it. Writes touch only these two keys of ``context``,
+except that a drop which may have stopped the workspace's processes also arms
+the agent's notice in ``context.workspace_restore``
+(:mod:`orchestrator.services.job_workspace_restore_record`). The idle episode
+and ``workspace_idle_revision`` move only through
 :func:`shared.workspace_idle_store.apply_idle_transition_on_conn`, and only
 when a finished release ends its own Pod's episode. Nothing here reads the
 switch, talks to a Pod or deletes anything.
@@ -28,6 +31,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
+from orchestrator.services.job_workspace_restore_record import (
+    record_kept_after_release_on_conn,
+)
 from orchestrator.services.workspace_access_leases import read_access_state_on_conn
 from shared.container_idle_wait import (
     container_job_runtime_identity,
@@ -178,6 +184,19 @@ def _settle_admitted(record: IdleReleaseRecord, workspace: Any) -> bool:
         and workspace.get("_runtime_incarnation") == record.runtime_incarnation
         and workspace.get("status") in _SETTLE_ADMITTED_STATUSES
     )
+
+
+def _processes_may_have_been_stopped(phase: str, reason: str) -> bool:
+    """A dropped release may have stopped the workspace's processes.
+
+    From phase ``quiesced`` on the quiesce stopped them. A ``recorded``
+    release dropped for a quiesce reason may have too: the quiesce program
+    keeps running in the workspace after the orchestrator gives up. A
+    ``quiesce_refused`` drop stopped nothing.
+    """
+    if phase != "recorded":
+        return True
+    return reason.startswith("quiesce_") and reason != "quiesce_refused"
 
 
 def _durations(durations_ms: Any) -> dict[str, int]:
@@ -526,6 +545,11 @@ async def abandon_idle_release(
     ``retiring_process_zero`` or ``suspended``): a release whose Pod is
     being or has been deleted can no longer be dropped. Also works once the
     job has ended.
+
+    When the drop may have stopped the workspace's processes (phase
+    ``quiesced`` or later, or a ``quiesce_`` reason other than
+    ``quiesce_refused``), the same transaction arms the agent's "kept"
+    notice (:func:`record_kept_after_release_on_conn`).
     """
     job_uuid = _job_uuid(job_id)
     async with pool.acquire() as conn, conn.transaction():
@@ -551,6 +575,8 @@ async def abandon_idle_release(
             job_uuid,
             json.dumps(last),
         )
+        if _processes_may_have_been_stopped(record.phase, str(reason)):
+            await record_kept_after_release_on_conn(conn, job_id=str(job_uuid))
         return True
 
 

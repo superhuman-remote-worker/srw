@@ -894,7 +894,10 @@ async def test_abandon_moves_the_record(db):
     finished_at = datetime.fromisoformat(last["finished_at"])
     assert finished_at.utcoffset() == timedelta(0)
     assert finished_at >= datetime.fromisoformat(record.recorded_at)
-    assert without(context, "last_idle_release") == without(
+    # A quiesce reason may have stopped processes: the drop also arms the
+    # agent's "kept" notice (tests/test_job_workspace_restore_record_real_postgres.py).
+    assert context["workspace_restore"]["source"] == "kept"
+    assert without(context, "last_idle_release", "workspace_restore") == without(
         before["context"], "idle_release"
     )
     assert after["workspace_idle_revision"] == before["workspace_idle_revision"]

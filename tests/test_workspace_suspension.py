@@ -8,11 +8,20 @@ Tests cover:
 """
 
 import asyncio
+import logging
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
+from uuid import uuid4
 
 import pytest
 
+from orchestrator.services.container_idle_release_store import (  # noqa: E402
+    IdleReleaseRecord,
+    idle_release_from_context,
+)
+from orchestrator.services import workspace_suspension as suspension_module  # noqa: E402
 from orchestrator.services.workspace_suspension import (  # noqa: E402
     WorkspaceSuspensionService,
     _strict_session_restore_authority,
@@ -58,6 +67,22 @@ def legacy_resource_cleanup(monkeypatch):
     monkeypatch.setattr(
         recovery, "prepare_vm_cleanup_resource", AsyncMock(return_value=None)
     )
+
+
+@pytest.fixture(autouse=True)
+def restore_record(monkeypatch):
+    """The restore record's writes, as recorders.
+
+    The mock database cannot run them; their SQL is tested on real PostgreSQL
+    in tests/test_job_workspace_restore_record_real_postgres.py.
+    """
+    writes = SimpleNamespace(
+        attempt=AsyncMock(return_value={}),
+        success=AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(suspension_module, "record_restore_attempt", writes.attempt)
+    monkeypatch.setattr(suspension_module, "record_restore_success", writes.success)
+    return writes
 
 
 # =============================================================================
@@ -262,6 +287,41 @@ def configure_job_restore(
         creation_receipt=True,
     )
     svc._db.get_job.side_effect = [before, after]
+    return before, after
+
+
+def idle_release_record(*, phase="released", checksum="abc"):
+    """A whole release record in the store's shape, with its snapshot."""
+
+    record = asdict(
+        IdleReleaseRecord(
+            release_id=str(uuid4()),
+            phase=phase,
+            wait_status="paused",
+            episode_id=str(uuid4()),
+            episode_revision=1,
+            runtime_incarnation=WORKSPACE_RUNTIME,
+            workspace_generation=str(uuid4()),
+            ssh_host_key_fingerprint="SHA256:" + "A" * 43,
+            recorded_at="2026-12-02T01:00:00+00:00",
+        )
+    )
+    record["snapshot"] = {
+        "checksum_sha256": checksum,
+        "size_compressed_bytes": 4096,
+        "created_at": "2026-12-02T01:00:05+00:00",
+    }
+    return record
+
+
+def configure_released_job_restore(svc, *, phase="released", checksum="abc"):
+    """A restore of a job whose release record is in ``phase``."""
+
+    before, after = configure_job_restore(svc)
+    before["context"]["idle_release"] = idle_release_record(
+        phase=phase, checksum=checksum
+    )
+    assert idle_release_from_context(before["context"]).phase == phase
     return before, after
 
 
@@ -557,6 +617,7 @@ class TestRestoreWorkspace:
                 "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             ),
             mutation_authority=ANY,
+            expected_checksum_sha256=None,
         )
         # Only B is published ready, atomically with its durable work receipt;
         # retired A never becomes restoring.
@@ -581,17 +642,39 @@ class TestRestoreWorkspace:
         svc._db.merge_workspace_container_context_if_runtime.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_restore_no_pod_ip(self):
-        """If pod has no IP after creation, status is set to failed."""
+    async def test_restore_no_pod_ip(self, restore_record):
+        """A Pod without an address after creation is a counted failed attempt.
+
+        No status is written: B keeps the one its creation gave it.
+        """
         svc = make_service()
-        configure_job_restore(svc, final_pod_ip=None)
+        configure_job_restore(svc)
+        svc._container_provisioner.attest_workspace_runtime.return_value = (
+            WorkspaceRuntimeAttestation(
+                backing_id=("k8s-pod:test:" + SUCCESSOR_RUNTIME),
+                workspace_generation=SUCCESSOR_RUNTIME,
+                runtime_incarnation=SUCCESSOR_RUNTIME,
+                ssh_host_key_fingerprint=(
+                    "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                ),
+                host="",
+                pod_ip="",
+            )
+        )
+        svc._extract_snapshot = AsyncMock(return_value=True)
 
         result = await svc.restore_workspace("some-job-id")
 
         assert result is False
-        call = svc._db.merge_workspace_container_context_if_runtime.await_args
-        assert call.args[1]["status"] == "failed"
-        assert call.kwargs == {"expected_runtime_incarnation": SUCCESSOR_RUNTIME}
+        svc._extract_snapshot.assert_not_awaited()
+        svc._db.merge_workspace_container_context_if_runtime.assert_not_awaited()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="no SSH host after provisioning for restore",
+            max_attempts=ANY,
+        )
+        svc._container_provisioner.release_workspace_restore_work.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_lost_create_response_recovers_from_exact_settled_result(self):
@@ -859,6 +942,156 @@ class TestRestoreWorkspace:
                 "snapshot extract (unsupported in same-cluster mode v1)"
             ),
         }
+
+    @pytest.mark.asyncio
+    async def test_failed_extract_of_a_released_job_does_not_write_failed(
+        self, monkeypatch, restore_record
+    ):
+        monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "3")
+        svc = make_service()
+        configure_released_job_restore(svc)
+        svc._extract_snapshot = AsyncMock(return_value=False)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        # No status at all is written, so no "failed".
+        svc._db.merge_workspace_container_context_if_runtime.assert_not_awaited()
+        svc._db.merge_workspace_container_context.assert_not_awaited()
+        svc._db.merge_vm_context.assert_not_awaited()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="snapshot extraction failed on restore",
+            max_attempts=3,
+        )
+        restore_record.success.assert_not_awaited()
+        provisioner = svc._container_provisioner
+        provisioner.complete_workspace_restore_work.assert_not_awaited()
+        provisioner.release_workspace_restore_work.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_restore_exception_of_a_released_job_does_not_write_failed(
+        self, monkeypatch, restore_record
+    ):
+        monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "3")
+        svc = make_service()
+        configure_released_job_restore(svc)
+        svc._extract_snapshot = AsyncMock(side_effect=RuntimeError("stream reset"))
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        svc._db.merge_workspace_container_context_if_runtime.assert_not_awaited()
+        svc._db.merge_vm_context.assert_not_awaited()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="restore exception",
+            max_attempts=3,
+        )
+        restore_record.success.assert_not_awaited()
+        provisioner = svc._container_provisioner
+        provisioner.complete_workspace_restore_work.assert_not_awaited()
+        provisioner.release_workspace_restore_work.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_successful_restore_records_success(self, restore_record):
+        svc = make_service()
+        configure_released_job_restore(svc)
+        svc._extract_snapshot = AsyncMock(return_value=True)
+        order = []
+
+        async def complete(*_args, **_kwargs):
+            order.append("restore work completed")
+            return True
+
+        async def success(*_args, **_kwargs):
+            order.append("success recorded")
+
+        svc._container_provisioner.complete_workspace_restore_work.side_effect = (
+            complete
+        )
+        restore_record.success.side_effect = success
+
+        assert await svc.restore_workspace("some-job-id") is True
+
+        restore_record.success.assert_awaited_once_with(svc._db, job_id="some-job-id")
+        assert order == ["restore work completed", "success recorded"]
+        restore_record.attempt.assert_not_awaited()
+        svc._container_provisioner.release_workspace_restore_work.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_restore_whose_success_write_fails_is_still_a_restore(
+        self, restore_record
+    ):
+        # The Pod is restored and published ready; a lost bookkeeping write
+        # must not count it as a failed attempt.
+        svc = make_service()
+        configure_released_job_restore(svc)
+        svc._extract_snapshot = AsyncMock(return_value=True)
+        restore_record.success.side_effect = RuntimeError("connection reset")
+
+        assert await svc.restore_workspace("some-job-id") is True
+
+        restore_record.attempt.assert_not_awaited()
+        svc._container_provisioner.complete_workspace_restore_work.assert_awaited_once()
+        svc._container_provisioner.release_workspace_restore_work.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("release", "expected"),
+        [
+            ("released", "abc"),
+            ("none", None),
+            ("settling", None),
+            ("captured", None),
+        ],
+    )
+    async def test_restore_checks_the_checksum_recorded_at_release(
+        self, release, expected
+    ):
+        svc = make_service()
+        if release == "none":
+            configure_job_restore(svc)
+        else:
+            configure_released_job_restore(svc, phase=release, checksum="abc")
+        svc._extract_snapshot = AsyncMock(return_value=True)
+
+        assert await svc.restore_workspace("some-job-id") is True
+
+        assert (
+            svc._extract_snapshot.await_args.kwargs["expected_checksum_sha256"]
+            == expected
+        )
+
+    @pytest.mark.asyncio
+    async def test_vm_restore_failure_still_writes_failed(self, restore_record):
+        svc, vm_prov = make_vm_service()
+        vm_prov.create_vm = AsyncMock(return_value=False)
+        svc._db.get_job.return_value = {
+            "id": "job-vm",
+            "context": {
+                "vm": {"status": "suspended"},
+                "idle_release": idle_release_record(),
+            },
+        }
+
+        assert await svc.restore_workspace("job-vm") is False
+
+        assert svc._db.merge_vm_context.await_args_list[-1].args[1] == {
+            "status": "failed",
+            "error": "VM creation failed on restore",
+        }
+        restore_record.attempt.assert_not_awaited()
+
+        vm_prov.create_vm = AsyncMock(side_effect=RuntimeError("apiserver gone"))
+
+        assert await svc.restore_workspace("job-vm") is False
+
+        assert svc._db.merge_vm_context.await_args_list[-1].args[1] == {
+            "status": "failed",
+            "error": "restore exception",
+        }
+        restore_record.attempt.assert_not_awaited()
 
 
 # =============================================================================
@@ -1194,15 +1427,18 @@ class TestSuspendClearsMetadata:
 
 class TestRestoreExtractionFailure:
     @pytest.mark.asyncio
-    async def test_restore_snapshot_download_failure_is_not_reported_ready(self):
+    async def test_restore_snapshot_download_failure_is_not_reported_ready(
+        self, restore_record
+    ):
         """A failed extract is a failed restore — it must never stamp 'ready'.
 
         The pod comes up either way, which is exactly the trap: 'ready' over an
         empty or half-populated tree hands the dispatcher a workspace that looks
         healthy, and the agent goes to work on nothing. "The agent can
         reinitialize from Gitea" only covers tracked files — uncommitted work,
-        and any workspace with no repo behind it, is simply gone. Fail visibly
-        and let the caller decide.
+        and any workspace with no repo behind it, is simply gone. The restore
+        reports False, counts the attempt on the job's restore record and
+        leaves the restore work unfinished; it writes no status.
         """
         svc = make_service()
         configure_job_restore(svc)
@@ -1212,10 +1448,15 @@ class TestRestoreExtractionFailure:
 
         assert result is False
         svc._db.merge_workspace_container_context.assert_not_awaited()
-        calls = svc._db.merge_workspace_container_context_if_runtime.call_args_list
-        assert calls[-1].args[1]["status"] == "failed"
-        assert calls[-1].kwargs == {"expected_runtime_incarnation": SUCCESSOR_RUNTIME}
-        assert not any(c.args[1].get("status") == "ready" for c in calls)
+        svc._db.merge_workspace_container_context_if_runtime.assert_not_awaited()
+        svc._container_provisioner.complete_workspace_restore_work.assert_not_awaited()
+        restore_record.success.assert_not_awaited()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            error="snapshot extraction failed on restore",
+            max_attempts=ANY,
+        )
 
     @pytest.mark.asyncio
     async def test_extract_snapshot_reports_failure_instead_of_none(self):
@@ -1231,6 +1472,133 @@ class TestRestoreExtractionFailure:
         ok = await svc._extract_snapshot("job-1", "10.0.0.99", ssh_port=30022)
 
         assert ok is False
+
+    @pytest.mark.asyncio
+    async def test_extract_refuses_a_snapshot_that_changed(self, caplog):
+        svc = make_service()
+        svc._snapshot_service.get_manifest = AsyncMock(
+            return_value={"checksum_sha256": "zzz"}
+        )
+
+        with caplog.at_level(logging.WARNING):
+            ok = await svc._extract_snapshot(
+                "job-1",
+                "10.0.0.99",
+                ssh_port=30022,
+                scoped_home=True,
+                expected_checksum_sha256="abc",
+            )
+
+        assert ok is False
+        svc._snapshot_service.get_manifest.assert_awaited_once_with(
+            "job-1", entity_type="jobs"
+        )
+        svc._snapshot_service.download_snapshot.assert_not_awaited()
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert "checksum" in warning.getMessage()
+        assert "abc" in warning.getMessage() and "zzz" in warning.getMessage()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "manifest",
+        [None, {}, {"checksum_sha256": None}, RuntimeError("store unreachable")],
+    )
+    async def test_extract_refuses_when_the_manifest_cannot_be_read(self, manifest):
+        svc = make_service()
+        if isinstance(manifest, Exception):
+            svc._snapshot_service.get_manifest = AsyncMock(side_effect=manifest)
+        else:
+            svc._snapshot_service.get_manifest = AsyncMock(return_value=manifest)
+
+        ok = await svc._extract_snapshot(
+            "job-1", "10.0.0.99", ssh_port=30022, expected_checksum_sha256="abc"
+        )
+
+        assert ok is False
+        svc._snapshot_service.download_snapshot.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_extract_goes_on_with_the_snapshot_recorded_at_release(self):
+        svc = make_service()
+        svc._snapshot_service.get_manifest = AsyncMock(
+            return_value={"checksum_sha256": "abc"}
+        )
+        with patch(
+            "orchestrator.services.workspace_suspension.stream_extract_snapshot",
+            new=AsyncMock(return_value=(0, b"")),
+        ) as stream:
+            ok = await svc._extract_snapshot(
+                "job-1",
+                "10.0.0.99",
+                ssh_port=30022,
+                scoped_home=True,
+                expected_checksum_sha256="abc",
+            )
+
+        assert ok is True
+        svc._snapshot_service.download_snapshot.assert_awaited_once()
+        stream.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_extract_without_an_expected_checksum_reads_no_manifest(self):
+        svc = make_service()
+        svc._snapshot_service.get_manifest = AsyncMock(
+            return_value={"checksum_sha256": "zzz"}
+        )
+        with patch(
+            "orchestrator.services.workspace_suspension.stream_extract_snapshot",
+            new=AsyncMock(return_value=(0, b"")),
+        ):
+            assert await svc._extract_snapshot("job-1", "10.0.0.99", ssh_port=30022)
+
+        svc._snapshot_service.get_manifest.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_downloads_and_extracts_are_bounded(self, monkeypatch):
+        monkeypatch.setenv("SNAPSHOT_RESTORE_CONCURRENCY", "2")
+        svc = make_service()
+        running = 0
+        most = 0
+        release = asyncio.Event()
+
+        async def download(*_args, **_kwargs):
+            nonlocal running, most
+            running += 1
+            most = max(most, running)
+            await release.wait()
+            running -= 1
+            return True
+
+        svc._snapshot_service.download_snapshot.side_effect = download
+        with patch(
+            "orchestrator.services.workspace_suspension.stream_extract_snapshot",
+            new=AsyncMock(return_value=(0, b"")),
+        ):
+            tasks = [
+                asyncio.create_task(
+                    svc._extract_snapshot(f"job-{n}", "10.0.0.99", ssh_port=30022)
+                )
+                for n in range(5)
+            ]
+            for _ in range(20):
+                await asyncio.sleep(0)
+            assert running == 2
+            release.set()
+            assert await asyncio.gather(*tasks) == [True] * 5
+
+        assert most == 2
+
+    @pytest.mark.parametrize(
+        ("value", "slots"),
+        [(None, 2), ("4", 4), ("1", 1), ("0", 1), ("-3", 1), ("many", 2), ("", 2)],
+    )
+    def test_the_restore_limit_reads_its_setting(self, monkeypatch, value, slots):
+        if value is None:
+            monkeypatch.delenv("SNAPSHOT_RESTORE_CONCURRENCY", raising=False)
+        else:
+            monkeypatch.setenv("SNAPSHOT_RESTORE_CONCURRENCY", value)
+
+        assert suspension_module.snapshot_restore_concurrency() == slots
 
     @pytest.mark.asyncio
     async def test_strict_extract_forwards_host_pin_and_pipefail(self):
@@ -1287,8 +1655,11 @@ class TestRestoreExtractionFailure:
         create.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_restore_exception_during_extract(self):
-        """If extraction throws, restore fails and status is set to failed."""
+    async def test_restore_exception_during_extract(self, restore_record):
+        """If extraction throws, the restore fails and the attempt is counted.
+
+        No status is written over B, nor over retired A or any successor C.
+        """
         svc = make_service()
         configure_job_restore(svc)
 
@@ -1301,15 +1672,14 @@ class TestRestoreExtractionFailure:
             result = await svc.restore_workspace("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
 
         assert result is False
-        # The exception path marks only exact B; retired A and any successor C
-        # remain outside the CAS.
         svc._db.merge_workspace_container_context.assert_not_awaited()
-        failure = svc._db.merge_workspace_container_context_if_runtime.await_args
-        assert failure.args[1] == {
-            "status": "failed",
-            "error": "restore exception",
-        }
-        assert failure.kwargs == {"expected_runtime_incarnation": SUCCESSOR_RUNTIME}
+        svc._db.merge_workspace_container_context_if_runtime.assert_not_awaited()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            error="restore exception",
+            max_attempts=ANY,
+        )
 
 
 # =============================================================================
@@ -1479,6 +1849,7 @@ class TestSuspendRestoreRoundTrip:
                 "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             ),
             mutation_authority=ANY,
+            expected_checksum_sha256=None,
         )
 
         # Final status and receipt settle in one exact-B transaction.

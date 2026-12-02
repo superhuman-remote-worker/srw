@@ -8,6 +8,7 @@ Requires both ContainerProvisioner (K8s) and SnapshotService (S3) to be
 available. Gracefully degrades: when S3 is unavailable, containers stay alive.
 """
 
+import asyncio
 import inspect
 import json
 import logging
@@ -19,6 +20,13 @@ from typing import Any, Awaitable, Callable, Optional
 from uuid import UUID, uuid4
 
 from orchestrator.services import resolve_ssh_key_path
+from orchestrator.services.container_idle_release_store import (
+    idle_release_from_context,
+    idle_release_snapshot,
+)
+from orchestrator.services.container_idle_settings import (
+    container_restore_max_attempts,
+)
 from orchestrator.services.container_provisioner import (
     WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
     WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
@@ -27,6 +35,10 @@ from orchestrator.services.container_provisioner import (
     WorkspaceRuntimeAttestation,
     WorkspaceRuntimeAuthorityError,
     WorkspaceTeardownIdentity,
+)
+from orchestrator.services.job_workspace_restore_record import (
+    record_restore_attempt,
+    record_restore_success,
 )
 from orchestrator.services.snapshot_service import snapshot_tmp_dir
 from orchestrator.services.ssh_helpers import (
@@ -272,6 +284,36 @@ def _reclaim_on_idle_enabled() -> bool:
     )
 
 
+DEFAULT_SNAPSHOT_RESTORE_CONCURRENCY = 2
+
+
+def snapshot_restore_concurrency() -> int:
+    """How many snapshot downloads and extracts one service runs at once.
+
+    ``SNAPSHOT_RESTORE_CONCURRENCY``: a whole number, at least 1 (a smaller
+    one counts as 1); 2 when unset or unreadable. Each restore holds a whole
+    archive in the bounded snapshot temp directory while it streams.
+    """
+    try:
+        value = int(os.environ.get("SNAPSHOT_RESTORE_CONCURRENCY", "").strip())
+    except ValueError:
+        return DEFAULT_SNAPSHOT_RESTORE_CONCURRENCY
+    return max(1, value)
+
+
+def _released_archive_checksum(context: Any) -> str | None:
+    """The SHA-256 a finished idle release recorded for the job's archive.
+
+    Only a whole release record in phase ``released`` names one; the restore
+    of any other suspension has no expected checksum.
+    """
+    record = idle_release_from_context(context)
+    if record is None or record.phase != "released":
+        return None
+    checksum = idle_release_snapshot(context).get("checksum_sha256")
+    return checksum if isinstance(checksum, str) and checksum else None
+
+
 def _thread_is_vm_tier(metadata: dict, ws_ctx: dict, vm_ctx: dict) -> bool:
     """Is this THREAD's workspace a VM rather than a container?
 
@@ -404,6 +446,9 @@ class WorkspaceSuspensionService:
         self._vm_provisioner: Optional[Any] = None
         self._agent_provisioner: Optional[Any] = None
         self._workspace_recovery_store: Optional[Any] = None
+        # Per instance: a module-level semaphore binds to the first event loop
+        # that waits on it.
+        self._restore_slots = asyncio.Semaphore(snapshot_restore_concurrency())
 
     def connect(
         self,
@@ -1089,6 +1134,13 @@ class WorkspaceSuspensionService:
         - VM: create VM → SSH extract
 
         Returns True if provisioning + snapshot extraction succeeded.
+
+        A failed K8s container restore writes no workspace status: it is
+        counted on the job's restore record (``record_restore_attempt``),
+        which holds further restores at ``container_restore_max_attempts()``.
+        A finished one resets that record and arms the agent's notice
+        (``record_restore_success``). The archive of a released workspace must
+        still be the one its release verified (``expected_checksum_sha256``).
         """
         if not self.is_enabled or not self._db:
             return False
@@ -1106,6 +1158,7 @@ class WorkspaceSuspensionService:
 
         ws_ctx = ctx.get("workspace_container", {})
         vm_ctx = ctx.get("vm", {})
+        expected_checksum = _released_archive_checksum(ctx)
         provisioner_type = ws_ctx.get("provisioner")
         if provisioner_type == "docker":
             logger.warning(
@@ -1163,8 +1216,8 @@ class WorkspaceSuspensionService:
             else:
                 # K8s restore starts from one exact, settled suspension of A.
                 # No ``restoring`` write is made over A: creation reserves and
-                # publishes a distinct B, and only B may receive extraction
-                # status below.
+                # publishes a distinct B, and only B's restore-work completion
+                # below changes its status. A failed attempt writes none.
                 owner = WorkspaceOwner.job(job_id)
                 retired_runtime: str | None = None
                 creation: dict[str, Any] | None = None
@@ -1282,15 +1335,17 @@ class WorkspaceSuspensionService:
                     if not ssh_host:
                         error_msg = "no SSH host after provisioning for restore"
                         logger.error("%s (job %s)", error_msg, job_id)
-                        await self._db.merge_workspace_container_context_if_runtime(
-                            job_id,
-                            {"status": "failed", "error": error_msg},
-                            expected_runtime_incarnation=restored_runtime,
+                        await record_restore_attempt(
+                            self._db,
+                            job_id=job_id,
+                            error=error_msg,
+                            max_attempts=container_restore_max_attempts(),
                         )
                         return False
 
                     # Extract snapshot into the workspace. A failed extract is a
                     # failed restore: the workspace is empty or half-populated.
+                    # B keeps its restore marker and the work stays unfinished.
                     ssh_port = attestation.port
                     if not await self._extract_snapshot(
                         job_id,
@@ -1301,13 +1356,15 @@ class WorkspaceSuspensionService:
                             attestation.ssh_host_key_fingerprint
                         ),
                         mutation_authority=mutation_authority,
+                        expected_checksum_sha256=expected_checksum,
                     ):
                         error_msg = "snapshot extraction failed on restore"
                         logger.error("%s (job %s)", error_msg, job_id)
-                        await self._db.merge_workspace_container_context_if_runtime(
-                            job_id,
-                            {"status": "failed", "error": error_msg},
-                            expected_runtime_incarnation=restored_runtime,
+                        await record_restore_attempt(
+                            self._db,
+                            job_id=job_id,
+                            error=error_msg,
+                            max_attempts=container_restore_max_attempts(),
                         )
                         return False
 
@@ -1335,6 +1392,16 @@ class WorkspaceSuspensionService:
             ):
                 return False
             restore_work_finished = True
+            try:
+                await record_restore_success(self._db, job_id=job_id)
+            except Exception:
+                # B is restored and published ready; a lost bookkeeping write
+                # must not count it as a failed attempt.
+                logger.exception(
+                    "Workspace of job %s is restored, but its restore record "
+                    "was not written",
+                    job_id,
+                )
 
             logger.info(
                 "Workspace restored from S3 for job %s (ssh_host=%s)",
@@ -1350,10 +1417,11 @@ class WorkspaceSuspensionService:
                     job_id, {"status": "failed", "error": "restore exception"}
                 )
             elif restored_runtime is not None:
-                await self._db.merge_workspace_container_context_if_runtime(
-                    job_id,
-                    {"status": "failed", "error": "restore exception"},
-                    expected_runtime_incarnation=restored_runtime,
+                await record_restore_attempt(
+                    self._db,
+                    job_id=job_id,
+                    error="restore exception",
+                    max_attempts=container_restore_max_attempts(),
                 )
             return False
         finally:
@@ -1681,6 +1749,7 @@ class WorkspaceSuspensionService:
         | None = None,
         remote_cmd: Optional[str] = None,
         require_pipefail: bool = False,
+        expected_checksum_sha256: Optional[str] = None,
     ) -> bool:
         """Download snapshot from S3 and extract into the pod via SSH.
 
@@ -1697,6 +1766,15 @@ class WorkspaceSuspensionService:
         ``ide_session`` k8s-pod path. VMs (root, the snapshot IS the disk) keep
         the full extract. See knowledge-base/knowledge/features/workspace_durability_tiering.md §C1.
 
+        ``expected_checksum_sha256`` names the archive the caller recorded
+        (the one a release verified). The snapshot's manifest must name the
+        same SHA-256; otherwise, or when the manifest cannot be read, nothing
+        is downloaded and the extract fails. The older archive stays in the
+        store's ``history/``; nothing falls back to it.
+
+        At most :func:`snapshot_restore_concurrency` downloads and extracts
+        of this service run at once.
+
         Returns:
             True when the snapshot was downloaded AND unpacked cleanly; False
             when the download failed or tar exited non-zero. Callers MUST NOT
@@ -1705,79 +1783,107 @@ class WorkspaceSuspensionService:
             ``status: "ready"`` and the agent went to work on an empty or
             half-populated tree.
         """
-        with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst",
-            delete=True,
-            prefix="restore_",
-            dir=snapshot_tmp_dir(),
-        ) as tmp:
-            tar_path = tmp.name
-
-            ok = await self._snapshot_service.download_snapshot(
-                entity_id,
-                tar_path,
-                entity_type=entity_type,
-                require_strict_terminal=require_pipefail,
-            )
-            if not ok:
+        if expected_checksum_sha256 is not None:
+            try:
+                manifest = await self._snapshot_service.get_manifest(
+                    entity_id, entity_type=entity_type
+                )
+            except Exception:
                 logger.warning(
-                    "Failed to download snapshot for %s %s",
+                    "Snapshot manifest for %s %s could not be read",
                     entity_type.rstrip("s"),
                     entity_id,
+                    exc_info=True,
+                )
+                manifest = None
+            found = (
+                manifest.get("checksum_sha256") if isinstance(manifest, dict) else None
+            )
+            if found != expected_checksum_sha256:
+                logger.warning(
+                    "Snapshot checksum mismatch for %s %s: the store's manifest "
+                    "names %s, the caller recorded %s; the archive is not "
+                    "restored",
+                    entity_type.rstrip("s"),
+                    entity_id,
+                    found,
+                    expected_checksum_sha256,
                 )
                 return False
+        async with self._restore_slots:
+            with tempfile.NamedTemporaryFile(
+                suffix=".tar.zst",
+                delete=True,
+                prefix="restore_",
+                dir=snapshot_tmp_dir(),
+            ) as tmp:
+                tar_path = tmp.name
 
-            # The download is local. Freshly attest and re-lock exact B at
-            # the boundary where archive bytes can leave for a reusable IP.
-            if mutation_authority is not None:
-                attestation = await mutation_authority()
-                ssh_host = attestation.pod_ip
-                ssh_port = attestation.port
-                expected_host_key_fingerprint = attestation.ssh_host_key_fingerprint
-
-            key_path = resolve_ssh_key_path()
-            if not key_path:
-                logger.warning(
-                    "No SSH key available for snapshot extraction (%s %s)",
-                    entity_type.rstrip("s"),
+                ok = await self._snapshot_service.download_snapshot(
                     entity_id,
+                    tar_path,
+                    entity_type=entity_type,
+                    require_strict_terminal=require_pipefail,
                 )
-            extract_kwargs: dict[str, Any] = {
-                "key_path": key_path,
-                "require_pipefail": require_pipefail,
-            }
-            if expected_host_key_fingerprint is not None:
-                extract_kwargs.update(
-                    {
-                        "expected_host_key_fingerprint": (
-                            expected_host_key_fingerprint
-                        ),
-                    }
-                )
-            if remote_cmd is not None:
-                extract_kwargs["remote_cmd"] = remote_cmd
-            elif scoped_home is not None:
-                extract_kwargs["remote_cmd"] = (
-                    EXTRACT_HOME_REMOTE_CMD if scoped_home else EXTRACT_REMOTE_CMD
-                )
-            rc, stderr = await stream_extract_snapshot(
-                ssh_host,
-                ssh_port,
-                tar_path,
-                **extract_kwargs,
-            )
+                if not ok:
+                    logger.warning(
+                        "Failed to download snapshot for %s %s",
+                        entity_type.rstrip("s"),
+                        entity_id,
+                    )
+                    return False
 
-            if rc != 0:
-                logger.warning(
-                    "Snapshot extraction had errors for %s %s (rc=%d): %s",
-                    entity_type.rstrip("s"),
-                    entity_id,
-                    rc,
-                    stderr.decode(errors="replace")[:500],
-                )
-                return False
+                # The download is local. Freshly attest and re-lock exact B at
+                # the boundary where archive bytes can leave for a reusable IP.
+                if mutation_authority is not None:
+                    attestation = await mutation_authority()
+                    ssh_host = attestation.pod_ip
+                    ssh_port = attestation.port
+                    expected_host_key_fingerprint = attestation.ssh_host_key_fingerprint
 
-            return True
+                key_path = resolve_ssh_key_path()
+                if not key_path:
+                    logger.warning(
+                        "No SSH key available for snapshot extraction (%s %s)",
+                        entity_type.rstrip("s"),
+                        entity_id,
+                    )
+                extract_kwargs: dict[str, Any] = {
+                    "key_path": key_path,
+                    "require_pipefail": require_pipefail,
+                }
+                if expected_host_key_fingerprint is not None:
+                    extract_kwargs.update(
+                        {
+                            "expected_host_key_fingerprint": (
+                                expected_host_key_fingerprint
+                            ),
+                        }
+                    )
+                if remote_cmd is not None:
+                    extract_kwargs["remote_cmd"] = remote_cmd
+                elif scoped_home is not None:
+                    extract_kwargs["remote_cmd"] = (
+                        EXTRACT_HOME_REMOTE_CMD if scoped_home else EXTRACT_REMOTE_CMD
+                    )
+                rc, stderr = await stream_extract_snapshot(
+                    ssh_host,
+                    ssh_port,
+                    tar_path,
+                    **extract_kwargs,
+                )
+
+                if rc != 0:
+                    logger.warning(
+                        "Snapshot extraction had errors for %s %s (rc=%d): %s",
+                        entity_type.rstrip("s"),
+                        entity_id,
+                        rc,
+                        stderr.decode(errors="replace")[:500],
+                    )
+                    return False
+
+                return True
 
     async def restore(
         self,
