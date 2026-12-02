@@ -133,7 +133,7 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     ``suspended``, ``restoring`` or ``retiring_process_zero``, or its restore
     marker is ``True`` whatever the status; or ``context.workspace_restore``
     is held (with or without a workspace); or ``context.idle_release`` holds
-    an open record of the current Pod (:func:`_open_release_of_current_pod`,
+    an open record of the current Pod (:func:`open_release_of_current_pod`,
     the test the wake settles records by). A record of another Pod, or a
     record without a Kubernetes workspace, holds nothing: the wake leaves it
     alone and answers ``READY`` for a restored ``ready`` Pod, so a caller
@@ -166,10 +166,10 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     restore_record = context.get(RESTORE_KEY)
     if isinstance(restore_record, dict) and restore_record.get("held") is True:
         return True
-    return _open_release_of_current_pod(context) is not None
+    return open_release_of_current_pod(context) is not None
 
 
-def _open_release_of_current_pod(context: dict) -> IdleReleaseRecord | None:
+def open_release_of_current_pod(context: dict) -> IdleReleaseRecord | None:
     """The job's open release record when it names its current Pod.
 
     ``context`` is the job's decoded context. None without a Kubernetes
@@ -179,7 +179,8 @@ def _open_release_of_current_pod(context: dict) -> IdleReleaseRecord | None:
     (a restore made a new Pod after the release deleted the one it names).
     :func:`job_workspace_needs_wake` and the wake's ``_settle_open_release``
     both ask this, so a record holds a job that has not ended exactly when
-    the wake settles it.
+    the wake settles it; the job API asks it before it shows a release
+    (``container_lifecycle_view``).
     """
     workspace = context.get("workspace_container")
     if not isinstance(workspace, dict) or workspace.get("provisioner") != "k8s":
@@ -316,9 +317,9 @@ async def _settle_open_release(
 
     Returns the answer when the wake must wait, None when it goes on. A
     record of another Pod, or one in phase ``released``, is left alone
-    (:func:`_open_release_of_current_pod`, which the predicate asks too).
+    (:func:`open_release_of_current_pod`, which the predicate asks too).
     """
-    record = _open_release_of_current_pod(context)
+    record = open_release_of_current_pod(context)
     if record is None:
         return None
     status = workspace.get("status")
@@ -551,6 +552,7 @@ __all__ = [
     "WakeState",
     "cancel_background_restores",
     "job_workspace_needs_wake",
+    "open_release_of_current_pod",
     "wake_job_workspace",
     "workspace_wake_message",
 ]

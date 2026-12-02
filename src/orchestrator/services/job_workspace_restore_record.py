@@ -6,6 +6,9 @@ container workspace and carries a one-time notice for the job's agent:
 - ``attempts``, ``last_error``, ``held`` and ``held_at``: the restores that
   failed since the last success. At the attempt limit the record is held: no
   further restore runs until a person retries (:func:`reset_restore_hold`).
+  ``last_error`` is a fixed string, never exception text; the job API tells
+  some of them apart (:data:`RESTORE_STORE_UNAVAILABLE`,
+  :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`).
 - ``notice_pending``, ``notice_id`` and ``source``: the agent is told once
   that its workspace was restored from a snapshot (``source="snapshot"``) or
   that its processes were stopped while the files were kept
@@ -48,6 +51,13 @@ from shared.workspace_restore_notice import (
 )
 
 RESTORE_KEY = "workspace_restore"
+
+#: ``last_error`` of a restore that could not reach the snapshot store.
+RESTORE_STORE_UNAVAILABLE = "snapshot store unavailable"
+#: ``last_error`` of a restore whose new Pod was not created.
+RESTORE_POD_NOT_CREATED = "workspace pod was not created"
+#: ``last_error`` of a restore whose new Pod failed or went away.
+RESTORE_POD_FAILED_TO_START = "workspace pod failed to start"
 
 _ERROR_MAX_CHARS = 300
 _ZERO_RECORD = {"attempts": 0, "last_error": None, "held": False, "held_at": None}
@@ -293,6 +303,9 @@ def delivered_notice_ids(delivery_keys: Iterable[Any] | None) -> list[str]:
 __all__ = [
     "NOTICE_DELIVERY_KIND",
     "RESTORE_KEY",
+    "RESTORE_POD_FAILED_TO_START",
+    "RESTORE_POD_NOT_CREATED",
+    "RESTORE_STORE_UNAVAILABLE",
     "clear_restore_notice",
     "delivered_notice_ids",
     "pending_notice_fields",

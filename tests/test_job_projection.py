@@ -3,7 +3,7 @@
 from copy import deepcopy
 import json
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import AsyncMock, Mock, call
 from uuid import UUID
 
 import pytest
@@ -273,49 +273,191 @@ def test_job_projection_preserves_shape_extensions_and_input(as_text):
     }
 
 
-@pytest.mark.parametrize("as_text", [False, True])
-def test_release_records_are_not_public(as_text):
-    pod_uid = "3f0c9a52-7d4e-4b1a-9c55-0a6f2e8d1b77"
-    fingerprint = "SHA256:release-record-host-key"
+RELEASED_POD_UID = "3f0c9a52-7d4e-4b1a-9c55-0a6f2e8d1b77"
+RELEASED_HOST_KEY = "SHA256:release-record-host-key"
+SUSPENDED_AT = "2026-12-02T01:02:00.512301+00:00"
+HELD_AT = "2026-12-02T03:10:00+00:00"
+
+
+def released_job(*, as_text=False, **context):
+    """A job whose waiting workspace a release put to sleep, as its row reads
+    after the settle (tests/test_container_idle_release_real_postgres.py)."""
     record = {
         "release_id": "0d7c1f3e-2b9a-4f6e-8a41-5c3d2e1f0a9b",
         "phase": "released",
         "wait_status": "pending_review",
         "episode_id": "6a2b4c8d-1e3f-4a5b-9c7d-8e0f1a2b3c4d",
         "episode_revision": 3,
-        "runtime_incarnation": pod_uid,
+        "runtime_incarnation": RELEASED_POD_UID,
         "workspace_generation": "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
-        "ssh_host_key_fingerprint": fingerprint,
+        "ssh_host_key_fingerprint": RELEASED_HOST_KEY,
         "recorded_at": "2026-12-02T01:00:00+00:00",
-        "snapshot": {"checksum_sha256": "a" * 64},
+        "snapshot": {
+            "checksum_sha256": "a" * 64,
+            "size_compressed_bytes": 4096,
+            "created_at": "2026-12-02T01:01:00+00:00",
+        },
     }
-    context = {
+    full = {
+        "workspace_container": {
+            "status": "suspended",
+            "provisioner": "k8s",
+            "_runtime_incarnation": RELEASED_POD_UID,
+            "_creation_reservation_id": "5e4d3c2b-1a09-4f8e-9d7c-6b5a4f3e2d1c",
+            "_creation_claim_token": "7",
+            "pod_name": None,
+            "namespace": "agent-workspaces",
+            "pod_ip": None,
+            "host": "10.42.0.31",
+            "port": 30022,
+            "_canvas_workspace_generation": "1b2c3d4e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+            "host_key_fingerprint": RELEASED_HOST_KEY,
+            "_snapshot_restore_required": True,
+            "suspended_at": SUSPENDED_AT,
+        },
+        "snapshot": {
+            "status": "available",
+            "source_type": "pod",
+            "created_at": "2026-12-02T01:01:00+00:00",
+            "size_compressed_bytes": 4096,
+            "phase_number": None,
+            "checksum_sha256": "a" * 64,
+        },
         "idle_release": record,
         "last_idle_release": {
             **record,
             "outcome": "released",
             "reason": "ok",
-            "finished_at": "2026-12-02T01:02:00+00:00",
-            "durations_ms": {"capture": 1000},
+            "finished_at": "2026-12-02T01:02:01+00:00",
+            "durations_ms": {"quiesce": 900, "capture": 1000, "verify": 300},
         },
-        "workspace_container": {"status": "suspended", "_runtime_incarnation": pod_uid},
         "ordinary": "kept",
+        **context,
     }
-    source = {
-        "id": "job",
+    return {
+        "id": "7c6b5a49-3827-4615-8f4e-3d2c1b0a9f8e",
         "status": "pending_review",
-        "context": json.dumps(context) if as_text else context,
+        "workspace_idle_episode": None,
+        "workspace_idle_revision": 2,
+        "updated_at": "2026-12-02T04:00:00+00:00",
+        "context": json.dumps(full) if as_text else full,
     }
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_public_job_carries_the_container_lifecycle_view(as_text):
+    result = redact(released_job(as_text=as_text))
+
+    assert result["workspace_lifecycle"] == {
+        "state": "suspended",
+        "since": SUSPENDED_AT,
+        "reason_code": None,
+        "idle_expires_at": None,
+        "next_retry_at": None,
+    }
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_release_and_restore_records_are_not_public(as_text):
+    # The restore failed at the attempt limit after the release. A real row
+    # also carries context._workspace_binding, which still names the Pod and
+    # its host key and is still public: an open question, not this test's.
+    source = released_job(
+        as_text=as_text,
+        workspace_restore={
+            "attempts": 4,
+            "held": True,
+            "held_at": HELD_AT,
+            "last_error": "snapshot store unavailable",
+            "notice_pending": False,
+            "notice_id": "2e3f4a5b-6c7d-4e8f-9a0b-1c2d3e4f5a6b",
+            "source": "snapshot",
+        },
+    )
 
     result = redact(source)
 
     public = json.loads(result["context"]) if as_text else result["context"]
     assert "idle_release" not in public
     assert "last_idle_release" not in public
+    assert "workspace_restore" not in public
     assert public["ordinary"] == "kept"
+    assert result["workspace_lifecycle"] == {
+        "state": "wake_held",
+        "since": HELD_AT,
+        "reason_code": "snapshot_store_unavailable",
+        "idle_expires_at": None,
+        "next_retry_at": None,
+    }
     text = json.dumps(result, default=str)
-    assert pod_uid not in text
-    assert fingerprint not in text
+    assert RELEASED_POD_UID not in text
+    assert RELEASED_HOST_KEY not in text
+
+
+VM_STATE = {"state": "warm", "idle_expires_at": "2026-12-02T04:15:00+00:00"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("vm_state", [VM_STATE, None])
+async def test_vm_lifecycle_state_wins(monkeypatch, vm_state):
+    from orchestrator.routers import job_reads as job_reads_router
+    from orchestrator.services import job_queries
+    from orchestrator.services.job_reads import JobReadDependencies
+
+    row = released_job()
+    job_id = row["id"]
+    asked = []
+
+    async def read_vm_idle_states(store, *, owner_kind, owner_ids):
+        asked.append((owner_kind, list(owner_ids)))
+        return {job_id: dict(vm_state)} if vm_state else {}
+
+    async def list_jobs(**_kwargs):
+        return {"jobs": [redact(deepcopy(row))]}
+
+    monkeypatch.setattr(job_reads_router, "read_vm_idle_states", read_vm_idle_states)
+    monkeypatch.setattr(job_queries, "list_jobs", list_jobs)
+    user = {"id": "user", "is_admin": False}
+    store = SimpleNamespace(
+        container_workspace_creation_views=AsyncMock(return_value={})
+    )
+    dependencies = SimpleNamespace(
+        store=store,
+        queries=None,
+        reads=JobReadDependencies(
+            store=store,
+            audit_reader=SimpleNamespace(is_available=False),
+            redact_job=redact,
+            with_cloud_review_mode=lambda job: job,
+            status_filter_values=(),
+        ),
+        require_approved_user=AsyncMock(return_value=user),
+        require_job_access=AsyncMock(return_value=(user, deepcopy(row))),
+    )
+
+    detail = await job_reads_router.get_job(object(), job_id, dependencies=dependencies)
+    page = await job_reads_router.list_jobs(
+        object(),
+        status=None,
+        origin=None,
+        project_id=None,
+        has_project=None,
+        include_archived_projects=False,
+        search=None,
+        as_of=None,
+        user_id=None,
+        limit=100,
+        offset=0,
+        include_total=True,
+        dependencies=dependencies,
+    )
+
+    assert asked == [("job", [job_id]), ("job", [job_id])]
+    container_view = redact(row)["workspace_lifecycle"]
+    assert container_view["state"] == "suspended"
+    expected = vm_state or container_view
+    assert detail["workspace_lifecycle"] == expected
+    assert page["jobs"][0]["workspace_lifecycle"] == expected
 
 
 @pytest.mark.parametrize("existing", [None, "opaque", {}, {"extension": "old"}])

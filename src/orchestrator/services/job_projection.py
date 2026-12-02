@@ -18,6 +18,10 @@ from orchestrator.services.container_idle_release_store import (
     IDLE_RELEASE_KEY,
     LAST_IDLE_RELEASE_KEY,
 )
+from orchestrator.services.container_lifecycle_view import (
+    container_job_lifecycle_view,
+)
+from orchestrator.services.job_workspace_restore_record import RESTORE_KEY
 from orchestrator.services.vm_creation_progress import vm_creation_projection
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
@@ -203,6 +207,10 @@ def redact_job_config_override(
     """Strip credentials and private workspace lease identity from a job."""
 
     job = dict(job)
+    # Read before anything is stripped: the view compares the Pod a release
+    # record names with the workspace's, both of which go below. It holds
+    # only its state, a time and a fixed reason code.
+    lifecycle = container_job_lifecycle_view(job)
     # get_job loads native idle authority for approval's route-load fence; it
     # is not part of the public Job projection.
     job.pop("workspace_idle_episode", None)
@@ -220,6 +228,7 @@ def redact_job_config_override(
     creation = vm_creation_projection(job)
     job.pop("_vm_creation", None)
     job["vm_creation"] = creation
+    job["workspace_lifecycle"] = lifecycle
     job = redact_nested_workspace_state(
         job, field="context", runtime_incarnation_key=runtime_incarnation_key
     )
@@ -244,7 +253,8 @@ def redact_job_config_override(
         # public contract. Provisioner branches contain SSH hosts, pod/service
         # coordinates and generation authority needed only by server and
         # worker paths; never return them from the user-facing job API. The
-        # idle release records carry the Pod UID and its host key.
+        # idle release records carry the Pod UID and its host key; the
+        # restore record is shown as workspace_lifecycle.
         public_context = dict(context)
         for key in (
             "vm",
@@ -258,6 +268,7 @@ def redact_job_config_override(
             "workspace_backend",
             IDLE_RELEASE_KEY,
             LAST_IDLE_RELEASE_KEY,
+            RESTORE_KEY,
         ):
             public_context.pop(key, None)
         job["context"] = (

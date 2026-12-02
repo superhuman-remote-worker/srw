@@ -42,6 +42,9 @@ from orchestrator.services.container_provisioner import (
     WorkspaceTeardownIdentity,
 )
 from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_POD_FAILED_TO_START,
+    RESTORE_POD_NOT_CREATED,
+    RESTORE_STORE_UNAVAILABLE,
     record_restore_attempt,
     record_restore_success,
 )
@@ -1594,7 +1597,7 @@ class WorkspaceSuspensionService:
                                     job_id,
                                 )
                                 return False
-                            error_msg = "workspace pod failed to start"
+                            error_msg = RESTORE_POD_FAILED_TO_START
                             logger.error(
                                 "%s (job %s): Pod %s of its open restore "
                                 "reservation is gone or being deleted",
@@ -1677,7 +1680,7 @@ class WorkspaceSuspensionService:
                     await record_restore_attempt(
                         self._db,
                         job_id=job_id,
-                        error="workspace pod was not created",
+                        error=RESTORE_POD_NOT_CREATED,
                         max_attempts=container_restore_max_attempts(),
                     )
                     return False
@@ -1748,7 +1751,7 @@ class WorkspaceSuspensionService:
                                 exc,
                             )
                             return False
-                        error_msg = "workspace pod failed to start"
+                        error_msg = RESTORE_POD_FAILED_TO_START
                         logger.error("%s (job %s): %s", error_msg, job_id, exc)
                         attempt_recorded = True
                         await record_restore_attempt(
@@ -1812,7 +1815,7 @@ class WorkspaceSuspensionService:
                         error_msg = (
                             "snapshot extraction failed on restore"
                             if store_reached
-                            else "snapshot store unavailable"
+                            else RESTORE_STORE_UNAVAILABLE
                         )
                         logger.error("%s (job %s)", error_msg, job_id)
                         attempt_recorded = True
