@@ -9,6 +9,7 @@ available. Gracefully degrades: when S3 is unavailable, containers stay alive.
 """
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -288,17 +289,27 @@ DEFAULT_SNAPSHOT_RESTORE_CONCURRENCY = 2
 
 
 def snapshot_restore_concurrency() -> int:
-    """How many snapshot downloads and extracts one service runs at once.
+    """How many job container restores one service extracts at once.
 
     ``SNAPSHOT_RESTORE_CONCURRENCY``: a whole number, at least 1 (a smaller
     one counts as 1); 2 when unset or unreadable. Each restore holds a whole
-    archive in the bounded snapshot temp directory while it streams.
+    archive in the bounded snapshot temp directory while it streams. Session
+    restores are not counted: they share no slot with jobs.
     """
     try:
         value = int(os.environ.get("SNAPSHOT_RESTORE_CONCURRENCY", "").strip())
     except ValueError:
         return DEFAULT_SNAPSHOT_RESTORE_CONCURRENCY
     return max(1, value)
+
+
+def _archive_sha256(path: str) -> str:
+    """The SHA-256 of a local archive file, read in 1 MiB chunks."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as archive:
+        for chunk in iter(lambda: archive.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _released_archive_checksum(context: Any) -> str | None:
@@ -446,8 +457,8 @@ class WorkspaceSuspensionService:
         self._vm_provisioner: Optional[Any] = None
         self._agent_provisioner: Optional[Any] = None
         self._workspace_recovery_store: Optional[Any] = None
-        # Per instance: a module-level semaphore binds to the first event loop
-        # that waits on it.
+        # Job container restores only (restore_workspace). Per instance: a
+        # module-level semaphore binds to the first event loop that waits on it.
         self._restore_slots = asyncio.Semaphore(snapshot_restore_concurrency())
 
     def connect(
@@ -1346,18 +1357,22 @@ class WorkspaceSuspensionService:
                     # Extract snapshot into the workspace. A failed extract is a
                     # failed restore: the workspace is empty or half-populated.
                     # B keeps its restore marker and the work stays unfinished.
+                    # At most snapshot_restore_concurrency() job restores of
+                    # this service download and extract at once.
                     ssh_port = attestation.port
-                    if not await self._extract_snapshot(
-                        job_id,
-                        ssh_host,
-                        ssh_port=ssh_port,
-                        scoped_home=True,
-                        expected_host_key_fingerprint=(
-                            attestation.ssh_host_key_fingerprint
-                        ),
-                        mutation_authority=mutation_authority,
-                        expected_checksum_sha256=expected_checksum,
-                    ):
+                    async with self._restore_slots:
+                        extracted = await self._extract_snapshot(
+                            job_id,
+                            ssh_host,
+                            ssh_port=ssh_port,
+                            scoped_home=True,
+                            expected_host_key_fingerprint=(
+                                attestation.ssh_host_key_fingerprint
+                            ),
+                            mutation_authority=mutation_authority,
+                            expected_checksum_sha256=expected_checksum,
+                        )
+                    if not extracted:
                         error_msg = "snapshot extraction failed on restore"
                         logger.error("%s (job %s)", error_msg, job_id)
                         await record_restore_attempt(
@@ -1768,12 +1783,11 @@ class WorkspaceSuspensionService:
 
         ``expected_checksum_sha256`` names the archive the caller recorded
         (the one a release verified). The snapshot's manifest must name the
-        same SHA-256; otherwise, or when the manifest cannot be read, nothing
-        is downloaded and the extract fails. The older archive stays in the
-        store's ``history/``; nothing falls back to it.
-
-        At most :func:`snapshot_restore_concurrency` downloads and extracts
-        of this service run at once.
+        same SHA-256, or nothing is downloaded (also when the manifest cannot
+        be read); the downloaded file must hash to it, or no byte reaches the
+        Pod and the mutation authority is not asked. Either way the extract
+        fails. The older archive stays in the store's ``history/``; nothing
+        falls back to it. Without the keyword nothing is checked.
 
         Returns:
             True when the snapshot was downloaded AND unpacked cleanly; False
@@ -1810,80 +1824,96 @@ class WorkspaceSuspensionService:
                     expected_checksum_sha256,
                 )
                 return False
-        async with self._restore_slots:
-            with tempfile.NamedTemporaryFile(
-                suffix=".tar.zst",
-                delete=True,
-                prefix="restore_",
-                dir=snapshot_tmp_dir(),
-            ) as tmp:
-                tar_path = tmp.name
+        with tempfile.NamedTemporaryFile(
+            suffix=".tar.zst",
+            delete=True,
+            prefix="restore_",
+            dir=snapshot_tmp_dir(),
+        ) as tmp:
+            tar_path = tmp.name
 
-                ok = await self._snapshot_service.download_snapshot(
+            ok = await self._snapshot_service.download_snapshot(
+                entity_id,
+                tar_path,
+                entity_type=entity_type,
+                require_strict_terminal=require_pipefail,
+            )
+            if not ok:
+                logger.warning(
+                    "Failed to download snapshot for %s %s",
+                    entity_type.rstrip("s"),
                     entity_id,
-                    tar_path,
-                    entity_type=entity_type,
-                    require_strict_terminal=require_pipefail,
                 )
-                if not ok:
+                return False
+
+            # The manifest check above is only the early exit: another capture
+            # may have replaced the archive since. The bytes decide, before the
+            # Pod is asked for or sent anything.
+            if expected_checksum_sha256 is not None:
+                downloaded = await asyncio.to_thread(_archive_sha256, tar_path)
+                if downloaded != expected_checksum_sha256:
                     logger.warning(
-                        "Failed to download snapshot for %s %s",
+                        "Snapshot checksum mismatch for %s %s: the downloaded "
+                        "archive hashes to %s, the caller recorded %s; it is "
+                        "not restored",
                         entity_type.rstrip("s"),
                         entity_id,
+                        downloaded,
+                        expected_checksum_sha256,
                     )
                     return False
 
-                # The download is local. Freshly attest and re-lock exact B at
-                # the boundary where archive bytes can leave for a reusable IP.
-                if mutation_authority is not None:
-                    attestation = await mutation_authority()
-                    ssh_host = attestation.pod_ip
-                    ssh_port = attestation.port
-                    expected_host_key_fingerprint = attestation.ssh_host_key_fingerprint
+            # The download is local. Freshly attest and re-lock exact B at
+            # the boundary where archive bytes can leave for a reusable IP.
+            if mutation_authority is not None:
+                attestation = await mutation_authority()
+                ssh_host = attestation.pod_ip
+                ssh_port = attestation.port
+                expected_host_key_fingerprint = attestation.ssh_host_key_fingerprint
 
-                key_path = resolve_ssh_key_path()
-                if not key_path:
-                    logger.warning(
-                        "No SSH key available for snapshot extraction (%s %s)",
-                        entity_type.rstrip("s"),
-                        entity_id,
-                    )
-                extract_kwargs: dict[str, Any] = {
-                    "key_path": key_path,
-                    "require_pipefail": require_pipefail,
-                }
-                if expected_host_key_fingerprint is not None:
-                    extract_kwargs.update(
-                        {
-                            "expected_host_key_fingerprint": (
-                                expected_host_key_fingerprint
-                            ),
-                        }
-                    )
-                if remote_cmd is not None:
-                    extract_kwargs["remote_cmd"] = remote_cmd
-                elif scoped_home is not None:
-                    extract_kwargs["remote_cmd"] = (
-                        EXTRACT_HOME_REMOTE_CMD if scoped_home else EXTRACT_REMOTE_CMD
-                    )
-                rc, stderr = await stream_extract_snapshot(
-                    ssh_host,
-                    ssh_port,
-                    tar_path,
-                    **extract_kwargs,
+            key_path = resolve_ssh_key_path()
+            if not key_path:
+                logger.warning(
+                    "No SSH key available for snapshot extraction (%s %s)",
+                    entity_type.rstrip("s"),
+                    entity_id,
                 )
+            extract_kwargs: dict[str, Any] = {
+                "key_path": key_path,
+                "require_pipefail": require_pipefail,
+            }
+            if expected_host_key_fingerprint is not None:
+                extract_kwargs.update(
+                    {
+                        "expected_host_key_fingerprint": (
+                            expected_host_key_fingerprint
+                        ),
+                    }
+                )
+            if remote_cmd is not None:
+                extract_kwargs["remote_cmd"] = remote_cmd
+            elif scoped_home is not None:
+                extract_kwargs["remote_cmd"] = (
+                    EXTRACT_HOME_REMOTE_CMD if scoped_home else EXTRACT_REMOTE_CMD
+                )
+            rc, stderr = await stream_extract_snapshot(
+                ssh_host,
+                ssh_port,
+                tar_path,
+                **extract_kwargs,
+            )
 
-                if rc != 0:
-                    logger.warning(
-                        "Snapshot extraction had errors for %s %s (rc=%d): %s",
-                        entity_type.rstrip("s"),
-                        entity_id,
-                        rc,
-                        stderr.decode(errors="replace")[:500],
-                    )
-                    return False
+            if rc != 0:
+                logger.warning(
+                    "Snapshot extraction had errors for %s %s (rc=%d): %s",
+                    entity_type.rstrip("s"),
+                    entity_id,
+                    rc,
+                    stderr.decode(errors="replace")[:500],
+                )
+                return False
 
-                return True
+            return True
 
     async def restore(
         self,

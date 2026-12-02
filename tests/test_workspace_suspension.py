@@ -8,9 +8,11 @@ Tests cover:
 """
 
 import asyncio
+import hashlib
 import logging
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
 from uuid import uuid4
@@ -323,6 +325,29 @@ def configure_released_job_restore(svc, *, phase="released", checksum="abc"):
     )
     assert idle_release_from_context(before["context"]).phase == phase
     return before, after
+
+
+def downloading(archive: bytes):
+    """A download that writes ``archive`` to the temporary path it is given."""
+
+    async def download(_entity_id, path, **_kwargs):
+        Path(path).write_bytes(archive)
+        return True
+
+    return download
+
+
+def b_attestation():
+    """The attestation of restore Pod B, as the default fake provisioner gives."""
+
+    return WorkspaceRuntimeAttestation(
+        backing_id=("k8s-pod:test:" + SUCCESSOR_RUNTIME),
+        workspace_generation=SUCCESSOR_RUNTIME,
+        runtime_incarnation=SUCCESSOR_RUNTIME,
+        ssh_host_key_fingerprint="SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        host="10.0.0.99",
+        pod_ip="10.0.0.99",
+    )
 
 
 # =============================================================================
@@ -1518,11 +1543,17 @@ class TestRestoreExtractionFailure:
         svc._snapshot_service.download_snapshot.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_extract_goes_on_with_the_snapshot_recorded_at_release(self):
+    async def test_extract_goes_on_when_the_downloaded_bytes_are_the_recorded_ones(
+        self,
+    ):
         svc = make_service()
+        archive = b"the archive the release verified"
+        expected = hashlib.sha256(archive).hexdigest()
         svc._snapshot_service.get_manifest = AsyncMock(
-            return_value={"checksum_sha256": "abc"}
+            return_value={"checksum_sha256": expected}
         )
+        svc._snapshot_service.download_snapshot.side_effect = downloading(archive)
+        authority = AsyncMock(return_value=b_attestation())
         with patch(
             "orchestrator.services.workspace_suspension.stream_extract_snapshot",
             new=AsyncMock(return_value=(0, b"")),
@@ -1532,61 +1563,71 @@ class TestRestoreExtractionFailure:
                 "10.0.0.99",
                 ssh_port=30022,
                 scoped_home=True,
-                expected_checksum_sha256="abc",
+                mutation_authority=authority,
+                expected_checksum_sha256=expected,
             )
 
         assert ok is True
         svc._snapshot_service.download_snapshot.assert_awaited_once()
+        authority.assert_awaited_once()
         stream.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_extract_without_an_expected_checksum_reads_no_manifest(self):
+    async def test_extract_refuses_downloaded_bytes_that_changed(self, caplog):
+        # The manifest still names the released archive; another capture
+        # replaced the archive itself before the download.
+        svc = make_service()
+        expected = hashlib.sha256(b"the archive the release verified").hexdigest()
+        replaced = b"an archive written by a later capture"
+        svc._snapshot_service.get_manifest = AsyncMock(
+            return_value={"checksum_sha256": expected}
+        )
+        svc._snapshot_service.download_snapshot.side_effect = downloading(replaced)
+        authority = AsyncMock(return_value=b_attestation())
+        with (
+            caplog.at_level(logging.WARNING),
+            patch(
+                "orchestrator.services.workspace_suspension.stream_extract_snapshot",
+                new=AsyncMock(return_value=(0, b"")),
+            ) as stream,
+        ):
+            ok = await svc._extract_snapshot(
+                "job-1",
+                "10.0.0.99",
+                ssh_port=30022,
+                scoped_home=True,
+                mutation_authority=authority,
+                expected_checksum_sha256=expected,
+            )
+
+        assert ok is False
+        svc._snapshot_service.download_snapshot.assert_awaited_once()
+        authority.assert_not_awaited()
+        stream.assert_not_awaited()
+        [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert "checksum mismatch" in warning.getMessage()
+        assert hashlib.sha256(replaced).hexdigest() in warning.getMessage()
+
+    @pytest.mark.asyncio
+    async def test_extract_without_an_expected_checksum_checks_nothing(self):
         svc = make_service()
         svc._snapshot_service.get_manifest = AsyncMock(
             return_value={"checksum_sha256": "zzz"}
         )
-        with patch(
-            "orchestrator.services.workspace_suspension.stream_extract_snapshot",
-            new=AsyncMock(return_value=(0, b"")),
+        svc._snapshot_service.download_snapshot.side_effect = downloading(b"any")
+        with (
+            patch(
+                "orchestrator.services.workspace_suspension.stream_extract_snapshot",
+                new=AsyncMock(return_value=(0, b"")),
+            ),
+            patch(
+                "orchestrator.services.workspace_suspension._archive_sha256"
+            ) as hashing,
         ):
             assert await svc._extract_snapshot("job-1", "10.0.0.99", ssh_port=30022)
 
         svc._snapshot_service.get_manifest.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_downloads_and_extracts_are_bounded(self, monkeypatch):
-        monkeypatch.setenv("SNAPSHOT_RESTORE_CONCURRENCY", "2")
-        svc = make_service()
-        running = 0
-        most = 0
-        release = asyncio.Event()
-
-        async def download(*_args, **_kwargs):
-            nonlocal running, most
-            running += 1
-            most = max(most, running)
-            await release.wait()
-            running -= 1
-            return True
-
-        svc._snapshot_service.download_snapshot.side_effect = download
-        with patch(
-            "orchestrator.services.workspace_suspension.stream_extract_snapshot",
-            new=AsyncMock(return_value=(0, b"")),
-        ):
-            tasks = [
-                asyncio.create_task(
-                    svc._extract_snapshot(f"job-{n}", "10.0.0.99", ssh_port=30022)
-                )
-                for n in range(5)
-            ]
-            for _ in range(20):
-                await asyncio.sleep(0)
-            assert running == 2
-            release.set()
-            assert await asyncio.gather(*tasks) == [True] * 5
-
-        assert most == 2
+        hashing.assert_not_called()
 
     @pytest.mark.parametrize(
         ("value", "slots"),
@@ -3169,6 +3210,92 @@ class TestSessionRestoreRidesTheReattachedVolume:
         )
         svc._db.merge_thread_workspace_context_if_runtime.assert_not_awaited()
         svc._db.merge_thread_workspace_context.assert_not_awaited()
+
+
+async def eventually(predicate):
+    for _ in range(200):
+        if predicate():
+            return
+        await asyncio.sleep(0)
+    assert predicate()
+
+
+class TestJobRestoreLimit:
+    """``SNAPSHOT_RESTORE_CONCURRENCY`` bounds job container restores only."""
+
+    @pytest.mark.asyncio
+    async def test_job_restores_take_turns_at_a_limit_of_one(self, monkeypatch):
+        monkeypatch.setenv("SNAPSHOT_RESTORE_CONCURRENCY", "1")
+        svc = make_service()
+        reads = {
+            job_id: list(configure_job_restore(svc)) for job_id in ("job-a", "job-b")
+        }
+        svc._db.get_job.side_effect = lambda job_id: reads[job_id].pop(0)
+        events = []
+        gates = {"job-a": asyncio.Event(), "job-b": asyncio.Event()}
+
+        async def extract(job_id, *_args, **_kwargs):
+            events.append(("start", job_id))
+            await gates[job_id].wait()
+            events.append(("end", job_id))
+            return True
+
+        svc._extract_snapshot = AsyncMock(side_effect=extract)
+        restores = [
+            asyncio.create_task(svc.restore_workspace(job_id))
+            for job_id in ("job-a", "job-b")
+        ]
+        await eventually(lambda: events)
+        first = events[0][1]
+        second = "job-b" if first == "job-a" else "job-a"
+        for _ in range(50):
+            await asyncio.sleep(0)
+        assert events == [("start", first)]
+
+        gates[first].set()
+        await eventually(lambda: len(events) == 3)
+        assert events == [("start", first), ("end", first), ("start", second)]
+        gates[second].set()
+
+        assert await asyncio.gather(*restores) == [True, True]
+
+    @pytest.mark.asyncio
+    async def test_a_session_restore_is_not_held_by_the_job_limit(self, monkeypatch):
+        # Both restores run the real _extract_snapshot; the job's download
+        # blocks while it holds the only slot.
+        monkeypatch.setenv("SNAPSHOT_RESTORE_CONCURRENCY", "1")
+        sessions = TestSessionRestoreRidesTheReattachedVolume
+        svc = sessions()._svc(
+            sessions._thread("k8s-pod:srw:aaaa"), sessions._thread("k8s-pod:srw:bbbb")
+        )
+        del svc._extract_snapshot
+        configure_job_restore(svc)
+        job_gate = asyncio.Event()
+        downloads = []
+
+        async def download(entity_id, path, *, entity_type="jobs", **_kwargs):
+            downloads.append((entity_type, entity_id))
+            if entity_type == "jobs":
+                await job_gate.wait()
+            return True
+
+        svc._snapshot_service.download_snapshot.side_effect = download
+        with patch(
+            "orchestrator.services.workspace_suspension.stream_extract_snapshot",
+            new=AsyncMock(return_value=(0, b"")),
+        ) as stream:
+            job = asyncio.create_task(svc.restore_workspace("some-job-id"))
+            await eventually(lambda: downloads)
+            assert downloads == [("jobs", "some-job-id")]
+
+            assert await asyncio.wait_for(svc.restore_thread_workspace("tid-pod"), 5)
+            assert downloads == [("jobs", "some-job-id"), ("threads", "tid-pod")]
+            assert stream.await_count == 1
+            assert not job.done()
+
+            job_gate.set()
+            assert await job is True
+            assert stream.await_count == 2
 
 
 class TestStrictTerminalSessionRestore:
