@@ -41,7 +41,11 @@ from orchestrator.services.job_workspace_restore_record import (
     record_restore_attempt,
     record_restore_success,
 )
-from orchestrator.services.snapshot_service import snapshot_tmp_dir
+from orchestrator.services.snapshot_service import (
+    SnapshotStoreUnreachable,
+    snapshot_store_unreachable,
+    snapshot_tmp_dir,
+)
 from orchestrator.services.ssh_helpers import (
     EXTRACT_HOME_REMOTE_CMD,
     EXTRACT_REMOTE_CMD,
@@ -348,6 +352,26 @@ def _restore_operation_id(creation: Any) -> str | None:
         return str(UUID(claimant[len(prefix) :]))
     except ValueError:
         return None
+
+
+def _cut_off_restore_operation_id(workspace: Any, creation: Any) -> str | None:
+    """The suspension whose restore creation a restart cut off, or None.
+
+    ``creation`` is the restore reservation the job's projection names (B's).
+    It was cut off when it is still open and nobody asked to cancel it, while
+    the restore marker is set: the projection shows B, but the creation never
+    settled it.
+    """
+    if (
+        not isinstance(workspace, dict)
+        or not isinstance(creation, dict)
+        or workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is not True
+        or str(creation.get("operation_kind") or "") != "restore"
+        or creation.get("settled_at") is not None
+        or creation.get("cancel_requested_at") is not None
+    ):
+        return None
+    return _restore_operation_id(creation)
 
 
 def _thread_is_vm_tier(metadata: dict, ws_ctx: dict, vm_ctx: dict) -> bool:
@@ -756,6 +780,60 @@ class WorkspaceSuspensionService:
                 "workspace restore authority changed after runtime attestation"
             )
         return attestation
+
+    async def _restore_creation_in_progress(self, job_id: str) -> bool:
+        """Whether another caller is creating the job's workspace Pod now.
+
+        The provisioner holds its mutation guard of the job's workspace (a
+        session lock of the database) across a creation's Kubernetes calls;
+        a creation that waited for it would wait up to two minutes. This asks
+        the same lock without waiting and lets it go at once.
+        """
+        lock = getattr(type(self._db), "workspace_runtime_mutation_lock", None)
+        if not callable(lock):
+            return False
+        async with lock(
+            self._db,
+            job_id,
+            owner_kind="job",
+            scope="workspace_container",
+            wait=False,
+        ) as acquired:
+            return not acquired
+
+    async def _restore_pod_failed_to_start(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        runtime_incarnation: str,
+        error: WorkspaceRuntimeAuthorityError,
+    ) -> bool:
+        """Whether restore Pod B failed to start or no longer exists.
+
+        Asked when B's first attestation refused it. The attestation's error
+        says when its read found no Pod; otherwise B is read once more with
+        the attestation's own client call. B in phase ``Failed`` or
+        ``Succeeded`` (its container exited; workspace Pods never restart
+        it), B gone, or another Pod under B's name is a failed start.
+        ``Pending``, ``Running`` but not Ready, ``Unknown`` and a read that
+        fails are not: B may still start.
+        """
+        if getattr(error.__cause__, "status", None) == 404:
+            return True
+        provisioner = self._container_provisioner
+        try:
+            pod = await provisioner._bounded_kubernetes_call(
+                provisioner._core_api.read_namespaced_pod,
+                name=owner.pod_name,
+                namespace=provisioner._namespace,
+            )
+        except Exception as exc:
+            return getattr(exc, "status", None) == 404
+        uid = str(getattr(getattr(pod, "metadata", None), "uid", "") or "")
+        if uid != runtime_incarnation:
+            return True
+        phase = getattr(getattr(pod, "status", None), "phase", None)
+        return phase in {"Failed", "Succeeded"}
 
     # =========================================================================
     # Suspend: snapshot → delete pod
@@ -1210,6 +1288,14 @@ class WorkspaceSuspensionService:
         suspension being restored, the archive must still be the one that
         release verified (``expected_checksum_sha256``). One call counts at
         most one attempt.
+
+        For a K8s container: a creation that gives no settled new Pod counts
+        ("workspace pod was not created"), unless another caller is creating
+        the Pod right now (nothing counted). A creation a restart cut off is
+        continued in its own reservation. A new Pod that may still start
+        (``Pending``) counts nothing; one that failed or is gone counts
+        ("workspace pod failed to start"). A snapshot store that cannot be
+        reached counts as "snapshot store unavailable".
         """
         if not self.is_enabled or not self._db:
             return False
@@ -1292,6 +1378,9 @@ class WorkspaceSuspensionService:
                 owner = WorkspaceOwner.job(job_id)
                 retired_runtime: str | None = None
                 creation: dict[str, Any] | None = None
+                # The settled suspension whose restore creation this call
+                # asks for (a first creation, or one a restart cut off).
+                operation_id: str | None = None
                 if ws_ctx.get("status") == "suspended":
                     retired_runtime = _captured_workspace_runtime(ws_ctx)
                     if (
@@ -1310,6 +1399,26 @@ class WorkspaceSuspensionService:
                         operation_id = str(UUID(str(suspension["id"])))
                     except (KeyError, TypeError, ValueError):
                         return False
+                else:
+                    # A retry after process restart sees B, not retired A.  It
+                    # continues B's restore when B's current projection names
+                    # the exact settled restore reservation, and B's creation
+                    # when a restart cut it off before it settled.
+                    creation = await self._container_provisioner.get_current_workspace_creation_result(
+                        owner,
+                        operation_kind="restore",
+                    )
+                    operation_id = _cut_off_restore_operation_id(ws_ctx, creation)
+                if operation_id is not None:
+                    if await self._restore_creation_in_progress(job_id):
+                        logger.info(
+                            "The workspace Pod of job %s is being created by "
+                            "another caller; its restore waits",
+                            job_id,
+                        )
+                        return False
+                    # The same claimant re-enters the same reservation: a
+                    # creation that was cut off takes over the Pod it made.
                     try:
                         await self._container_provisioner.create_workspace(
                             owner,
@@ -1332,14 +1441,6 @@ class WorkspaceSuspensionService:
                             operation_id=operation_id,
                         )
                     )
-                else:
-                    # A retry after process restart sees B, not retired A.  It
-                    # may continue only when B's current projection names the
-                    # exact settled restore reservation.
-                    creation = await self._container_provisioner.get_current_workspace_creation_result(
-                        owner,
-                        operation_kind="restore",
-                    )
                 job = await self._db.get_job(job_id)
                 if not job:
                     return False
@@ -1356,7 +1457,16 @@ class WorkspaceSuspensionService:
                     retired_runtime=retired_runtime,
                 )
                 if restored_runtime is None:
+                    # No settled new Pod: the cluster refused it, its image
+                    # could not be pulled or its SSH key was refused.
                     logger.error("Failed to create pod for restore of job %s", job_id)
+                    attempt_recorded = True
+                    await record_restore_attempt(
+                        self._db,
+                        job_id=job_id,
+                        error="workspace pod was not created",
+                        max_attempts=container_restore_max_attempts(),
+                    )
                     return False
                 ssh_host = ws_ctx.get("pod_ip")
                 # The archive a release verified, when the job's released
@@ -1397,12 +1507,41 @@ class WorkspaceSuspensionService:
                     # authority and never reach exact-B work leasing.
                     return False
                 async with heartbeat:
-                    attestation = await self._attest_claimed_workspace_restore_target(
-                        restore_owner,
-                        runtime_incarnation=str(restored_runtime),
-                        restore_work=restore_work,
-                        claimant=restore_claimant,
-                    )
+                    try:
+                        attestation = (
+                            await self._attest_claimed_workspace_restore_target(
+                                restore_owner,
+                                runtime_incarnation=str(restored_runtime),
+                                restore_work=restore_work,
+                                claimant=restore_claimant,
+                            )
+                        )
+                    except WorkspaceRuntimeAuthorityError as exc:
+                        # B is not Running and Ready. A B that failed or is
+                        # gone is a failed attempt; one that may still start
+                        # is continued by a later wake.
+                        if not await self._restore_pod_failed_to_start(
+                            restore_owner,
+                            runtime_incarnation=str(restored_runtime),
+                            error=exc,
+                        ):
+                            logger.info(
+                                "The workspace Pod of job %s is not ready for "
+                                "its restore yet: %s",
+                                job_id,
+                                exc,
+                            )
+                            return False
+                        error_msg = "workspace pod failed to start"
+                        logger.error("%s (job %s): %s", error_msg, job_id, exc)
+                        attempt_recorded = True
+                        await record_restore_attempt(
+                            self._db,
+                            job_id=job_id,
+                            error=error_msg,
+                            max_attempts=container_restore_max_attempts(),
+                        )
+                        return False
 
                     async def mutation_authority() -> WorkspaceRuntimeAttestation:
                         return await self._attest_claimed_workspace_restore_target(
@@ -1431,20 +1570,34 @@ class WorkspaceSuspensionService:
                     # At most snapshot_restore_concurrency() job restores of
                     # this service download and extract at once.
                     ssh_port = attestation.port
+                    store_reached = True
                     async with self._restore_slots:
-                        extracted = await self._extract_snapshot(
-                            job_id,
-                            ssh_host,
-                            ssh_port=ssh_port,
-                            scoped_home=True,
-                            expected_host_key_fingerprint=(
-                                attestation.ssh_host_key_fingerprint
-                            ),
-                            mutation_authority=mutation_authority,
-                            expected_checksum_sha256=expected_checksum,
-                        )
+                        try:
+                            extracted = await self._extract_snapshot(
+                                job_id,
+                                ssh_host,
+                                ssh_port=ssh_port,
+                                scoped_home=True,
+                                expected_host_key_fingerprint=(
+                                    attestation.ssh_host_key_fingerprint
+                                ),
+                                mutation_authority=mutation_authority,
+                                expected_checksum_sha256=expected_checksum,
+                                raise_store_unreachable=True,
+                            )
+                        except SnapshotStoreUnreachable as exc:
+                            logger.warning(
+                                "Snapshot store unreachable for job %s: %s",
+                                job_id,
+                                exc.__cause__ or exc,
+                            )
+                            store_reached = extracted = False
                     if not extracted:
-                        error_msg = "snapshot extraction failed on restore"
+                        error_msg = (
+                            "snapshot extraction failed on restore"
+                            if store_reached
+                            else "snapshot store unavailable"
+                        )
                         logger.error("%s (job %s)", error_msg, job_id)
                         attempt_recorded = True
                         await record_restore_attempt(
@@ -1837,6 +1990,7 @@ class WorkspaceSuspensionService:
         remote_cmd: Optional[str] = None,
         require_pipefail: bool = False,
         expected_checksum_sha256: Optional[str] = None,
+        raise_store_unreachable: bool = False,
     ) -> bool:
         """Download snapshot from S3 and extract into the pod via SSH.
 
@@ -1861,6 +2015,12 @@ class WorkspaceSuspensionService:
         fails. The older archive stays in the store's ``history/``; nothing
         falls back to it. Without the keyword nothing is checked.
 
+        ``raise_store_unreachable`` (a job container restore): a manifest or
+        archive that cannot be fetched because the snapshot store cannot be
+        reached (``snapshot_store_unreachable``) raises
+        :class:`SnapshotStoreUnreachable` instead of returning False. Without
+        it (every Session restore) the store is asked exactly as before.
+
         Returns:
             True when the snapshot was downloaded AND unpacked cleanly; False
             when the download failed or tar exited non-zero. Callers MUST NOT
@@ -1869,12 +2029,19 @@ class WorkspaceSuspensionService:
             ``status: "ready"`` and the agent went to work on an empty or
             half-populated tree.
         """
+        store_kwargs: dict[str, Any] = (
+            {"raise_unreachable": True} if raise_store_unreachable else {}
+        )
         if expected_checksum_sha256 is not None:
             try:
                 manifest = await self._snapshot_service.get_manifest(
-                    entity_id, entity_type=entity_type
+                    entity_id, entity_type=entity_type, **store_kwargs
                 )
-            except Exception:
+            except Exception as exc:
+                if raise_store_unreachable and snapshot_store_unreachable(exc):
+                    raise SnapshotStoreUnreachable(
+                        "snapshot manifest could not be fetched"
+                    ) from exc
                 logger.warning(
                     "Snapshot manifest for %s %s could not be read",
                     entity_type.rstrip("s"),
@@ -1904,12 +2071,20 @@ class WorkspaceSuspensionService:
         ) as tmp:
             tar_path = tmp.name
 
-            ok = await self._snapshot_service.download_snapshot(
-                entity_id,
-                tar_path,
-                entity_type=entity_type,
-                require_strict_terminal=require_pipefail,
-            )
+            try:
+                ok = await self._snapshot_service.download_snapshot(
+                    entity_id,
+                    tar_path,
+                    entity_type=entity_type,
+                    require_strict_terminal=require_pipefail,
+                    **store_kwargs,
+                )
+            except Exception as exc:
+                if raise_store_unreachable and snapshot_store_unreachable(exc):
+                    raise SnapshotStoreUnreachable(
+                        "snapshot archive could not be fetched"
+                    ) from exc
+                raise
             if not ok:
                 logger.warning(
                     "Failed to download snapshot for %s %s",

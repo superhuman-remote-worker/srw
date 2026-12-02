@@ -18,12 +18,15 @@ from unittest.mock import ANY, AsyncMock, MagicMock, PropertyMock, patch
 from uuid import uuid4
 
 import pytest
+from botocore.exceptions import ClientError, EndpointConnectionError
+from kubernetes.client.exceptions import ApiException
 
 from orchestrator.services.container_idle_release_store import (  # noqa: E402
     IdleReleaseRecord,
     idle_release_from_context,
 )
 from orchestrator.services import workspace_suspension as suspension_module  # noqa: E402
+from orchestrator.services.snapshot_service import SnapshotStoreUnreachable  # noqa: E402
 from orchestrator.services.workspace_suspension import (  # noqa: E402
     WorkspaceSuspensionService,
     _strict_session_restore_authority,
@@ -652,6 +655,7 @@ class TestRestoreWorkspace:
             ),
             mutation_authority=ANY,
             expected_checksum_sha256=None,
+            raise_store_unreachable=True,
         )
         # Only B is published ready, atomically with its durable work receipt;
         # retired A never becomes restoring.
@@ -1204,6 +1208,449 @@ class TestRestoreWorkspace:
             "error": "restore exception",
         }
         restore_record.attempt.assert_not_awaited()
+
+
+# =============================================================================
+# Test: a restore's Pod creation that fails, is in progress, or was cut off
+# =============================================================================
+
+
+def mutation_guard(svc, *, free):
+    """The provisioner's mutation guard of the job's workspace, as the
+    database's session lock answers a caller that does not wait."""
+
+    calls = []
+
+    def lock(_db, owner_id, **kwargs):
+        calls.append((owner_id, kwargs))
+        return _MockAsyncCtx(free)
+
+    type(svc._db).workspace_runtime_mutation_lock = lock
+    return calls
+
+
+def open_restore_reservation(**overrides):
+    """The restore reservation a creation left unsettled."""
+
+    return {
+        "id": CREATION_ID,
+        "operation_kind": "restore",
+        "result_kind": None,
+        "settled_at": None,
+        "cancel_requested_at": None,
+        "phase": "runtime_bound",
+        "runtime_incarnation": SUCCESSOR_RUNTIME,
+        "claim_token": CREATION_TOKEN,
+        "claimed_by": f"container-restore:{CLEANUP_ID}",
+        **overrides,
+    }
+
+
+def restore_pod(*, phase, uid=SUCCESSOR_RUNTIME):
+    return SimpleNamespace(
+        metadata=SimpleNamespace(uid=uid), status=SimpleNamespace(phase=phase)
+    )
+
+
+class TestRestoreCreation:
+    @pytest.mark.asyncio
+    async def test_a_creation_that_gives_no_settled_pod_is_counted(
+        self, restore_record, caplog
+    ):
+        svc = make_service()
+        before, _after = configure_job_restore(svc)
+        svc._db.get_job.side_effect = [before, before]
+        provisioner = svc._container_provisioner
+        provisioner.create_workspace.return_value = False
+        provisioner.get_workspace_creation_result.return_value = (
+            open_restore_reservation(phase="mutating", runtime_incarnation=None)
+        )
+        svc._extract_snapshot = AsyncMock(return_value=True)
+
+        with caplog.at_level(logging.INFO, logger=suspension_module.__name__):
+            assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod was not created",
+            max_attempts=ANY,
+        )
+        provisioner.claim_workspace_restore_work.assert_not_awaited()
+        svc._extract_snapshot.assert_not_awaited()
+        svc._db.merge_workspace_container_context.assert_not_awaited()
+        svc._db.merge_workspace_container_context_if_runtime.assert_not_awaited()
+        [error] = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert (
+            error.getMessage() == "Failed to create pod for restore of job some-job-id"
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_creation_whose_attempt_write_fails_is_counted_once(
+        self, restore_record
+    ):
+        svc = make_service()
+        before, _after = configure_job_restore(svc)
+        svc._db.get_job.side_effect = [before, before]
+        provisioner = svc._container_provisioner
+        provisioner.create_workspace.return_value = False
+        provisioner.get_workspace_creation_result.return_value = None
+        restore_record.attempt.side_effect = RuntimeError("response lost")
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod was not created",
+            max_attempts=ANY,
+        )
+        provisioner.release_workspace_restore_work.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_creation_in_progress_under_another_caller_counts_nothing(
+        self, restore_record, caplog
+    ):
+        svc = make_service()
+        configure_job_restore(svc)
+        guard = mutation_guard(svc, free=False)
+
+        with caplog.at_level(logging.INFO, logger=suspension_module.__name__):
+            assert await svc.restore_workspace("some-job-id") is False
+
+        assert guard == [
+            (
+                "some-job-id",
+                {"owner_kind": "job", "scope": "workspace_container", "wait": False},
+            )
+        ]
+        svc._container_provisioner.create_workspace.assert_not_awaited()
+        restore_record.attempt.assert_not_awaited()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert any(
+            "being created by another caller" in r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.INFO
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_free_guard_lets_the_creation_run(self, restore_record):
+        svc = make_service()
+        configure_job_restore(svc)
+        mutation_guard(svc, free=True)
+        svc._extract_snapshot = AsyncMock(return_value=True)
+
+        assert await svc.restore_workspace("some-job-id") is True
+
+        svc._container_provisioner.create_workspace.assert_awaited_once()
+        restore_record.attempt.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["created", "creating", "ready"])
+    async def test_a_cut_off_creation_is_continued_in_its_reservation(
+        self, restore_record, status
+    ):
+        svc = make_service()
+        current = make_job(
+            job_id="some-job-id",
+            ws_status=status,
+            pod_ip="10.0.0.99",
+            runtime=SUCCESSOR_RUNTIME,
+            snapshot_restore_required=True,
+            creation_receipt=True,
+        )
+        svc._db.get_job.side_effect = [current, current]
+        provisioner = svc._container_provisioner
+        provisioner.get_current_workspace_creation_result.return_value = (
+            open_restore_reservation()
+        )
+        settled = dict(provisioner.get_workspace_creation_result.return_value)
+        provisioner.get_workspace_creation_result.return_value = settled
+        svc._extract_snapshot = AsyncMock(return_value=True)
+
+        assert await svc.restore_workspace("some-job-id") is True
+
+        provisioner.create_workspace.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id"),
+            operation_kind="restore",
+            operation_id=CLEANUP_ID,
+        )
+        provisioner.get_workspace_creation_result.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id"),
+            operation_kind="restore",
+            operation_id=CLEANUP_ID,
+        )
+        restore_record.attempt.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_creation_is_not_continued(self, restore_record):
+        svc = make_service()
+        current = make_job(
+            job_id="some-job-id",
+            ws_status="created",
+            runtime=SUCCESSOR_RUNTIME,
+            snapshot_restore_required=True,
+            creation_receipt=True,
+        )
+        svc._db.get_job.side_effect = [current, current]
+        provisioner = svc._container_provisioner
+        provisioner.get_current_workspace_creation_result.return_value = (
+            open_restore_reservation(cancel_requested_at=datetime.now(timezone.utc))
+        )
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        provisioner.create_workspace.assert_not_awaited()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod was not created",
+            max_attempts=ANY,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("pod", "counted"),
+        [
+            (restore_pod(phase="Failed"), True),
+            (restore_pod(phase="Succeeded"), True),
+            (restore_pod(phase="Running", uid=WORKSPACE_RUNTIME), True),
+            (SimpleNamespace(status=404), True),
+            (restore_pod(phase="Pending"), False),
+            (restore_pod(phase="Unknown"), False),
+            (restore_pod(phase="Running"), False),
+            (SimpleNamespace(status=500), False),
+        ],
+        ids=[
+            "failed",
+            "succeeded",
+            "another-pod",
+            "gone",
+            "pending",
+            "unknown",
+            "running-not-ready",
+            "api-error",
+        ],
+    )
+    async def test_a_new_pod_that_failed_to_start_is_counted(
+        self, restore_record, caplog, pod, counted
+    ):
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = svc._container_provisioner
+        provisioner.attest_workspace_runtime.side_effect = (
+            suspension_module.WorkspaceRuntimeAuthorityError(
+                "workspace Pod is not exactly Kubernetes-ready"
+            )
+        )
+        reads = []
+
+        async def read_pod(call, /, **kwargs):
+            reads.append((call, kwargs))
+            if isinstance(pod.status, int):
+                raise ApiException(status=pod.status)
+            return pod
+
+        provisioner._bounded_kubernetes_call = read_pod
+        provisioner._namespace = "srw"
+        svc._extract_snapshot = AsyncMock(return_value=True)
+
+        with caplog.at_level(logging.INFO, logger=suspension_module.__name__):
+            assert await svc.restore_workspace("some-job-id") is False
+
+        # The attestation's own read, once more: the job's Pod by name.
+        assert reads == [
+            (
+                provisioner._core_api.read_namespaced_pod,
+                {
+                    "name": WorkspaceOwner.job("some-job-id").pod_name,
+                    "namespace": "srw",
+                },
+            )
+        ]
+        if counted:
+            restore_record.attempt.assert_awaited_once_with(
+                svc._db,
+                job_id="some-job-id",
+                error="workspace pod failed to start",
+                max_attempts=ANY,
+            )
+        else:
+            restore_record.attempt.assert_not_awaited()
+            assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+        svc._extract_snapshot.assert_not_awaited()
+        provisioner.release_workspace_restore_work.assert_awaited_once()
+        provisioner.complete_workspace_restore_work.assert_not_awaited()
+        svc._db.merge_workspace_container_context.assert_not_awaited()
+        svc._db.merge_workspace_container_context_if_runtime.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_new_pod_the_attestation_found_gone_failed_to_start(
+        self, restore_record
+    ):
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = svc._container_provisioner
+        try:
+            raise ApiException(status=404)
+        except ApiException as missing:
+            failure = suspension_module.WorkspaceRuntimeAuthorityError(
+                "workspace Pod authority probe failed"
+            )
+            failure.__cause__ = missing
+        provisioner.attest_workspace_runtime.side_effect = failure
+        provisioner._bounded_kubernetes_call = AsyncMock()
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        # The attestation's error says the Pod is gone: no second read.
+        provisioner._bounded_kubernetes_call.assert_not_awaited()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod failed to start",
+            max_attempts=ANY,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_later_authority_change_is_not_a_failed_start(self, restore_record):
+        # Only the first attestation, before any byte moves, is asked
+        # whether the new Pod started. A change during the extract stays an
+        # uncounted authority change, as before.
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = svc._container_provisioner
+        provisioner.attest_workspace_runtime.side_effect = [
+            b_attestation(),
+            suspension_module.WorkspaceRuntimeAuthorityError(
+                "workspace restore Pod UID changed"
+            ),
+        ]
+        provisioner._bounded_kubernetes_call = AsyncMock()
+
+        async def extract(*_args, mutation_authority, **_kwargs):
+            await mutation_authority()
+            return True
+
+        svc._extract_snapshot = AsyncMock(side_effect=extract)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        provisioner._bounded_kubernetes_call.assert_not_awaited()
+        restore_record.attempt.assert_not_awaited()
+        provisioner.release_workspace_restore_work.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "unreachable",
+        [
+            SnapshotStoreUnreachable("snapshot store unreachable"),
+            EndpointConnectionError(endpoint_url="http://srw-garage:3900"),
+            ConnectionResetError("connection reset by peer"),
+        ],
+        ids=["service", "botocore", "reset"],
+    )
+    async def test_an_unreachable_store_is_named(self, restore_record, unreachable):
+        svc = make_service()
+        configure_released_job_restore(svc, checksum="abc")
+        svc._snapshot_service.get_manifest = AsyncMock(side_effect=unreachable)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        svc._snapshot_service.get_manifest.assert_awaited_once_with(
+            "some-job-id", entity_type="jobs", raise_unreachable=True
+        )
+        svc._snapshot_service.download_snapshot.assert_not_awaited()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="snapshot store unavailable",
+            max_attempts=ANY,
+        )
+        svc._container_provisioner.release_workspace_restore_work.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_an_unreachable_store_during_the_download_is_named(
+        self, restore_record
+    ):
+        svc = make_service()
+        configure_job_restore(svc)
+        svc._snapshot_service.download_snapshot.side_effect = SnapshotStoreUnreachable(
+            "snapshot store unreachable"
+        )
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        assert (
+            svc._snapshot_service.download_snapshot.await_args.kwargs[
+                "raise_unreachable"
+            ]
+            is True
+        )
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="snapshot store unavailable",
+            max_attempts=ANY,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "answer",
+        [
+            None,
+            ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"),
+            RuntimeError("manifest is not JSON"),
+        ],
+        ids=["missing", "access-denied", "other"],
+    )
+    async def test_a_store_that_answered_is_not_named_unreachable(
+        self, restore_record, answer
+    ):
+        svc = make_service()
+        configure_released_job_restore(svc, checksum="abc")
+        if isinstance(answer, Exception):
+            svc._snapshot_service.get_manifest = AsyncMock(side_effect=answer)
+        else:
+            svc._snapshot_service.get_manifest = AsyncMock(return_value=answer)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="snapshot extraction failed on restore",
+            max_attempts=ANY,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_session_extract_is_unchanged_when_the_store_is_down(self):
+        # Sessions call the shared extract without the keyword: the store
+        # is asked as before, an unreadable manifest is a mismatch, and a
+        # download error propagates as it always did.
+        svc = make_service()
+        down = EndpointConnectionError(endpoint_url="http://srw-garage:3900")
+        svc._snapshot_service.get_manifest = AsyncMock(side_effect=down)
+
+        assert (
+            await svc._extract_snapshot(
+                "thread-1",
+                "10.0.0.99",
+                entity_type="threads",
+                expected_checksum_sha256="abc",
+            )
+            is False
+        )
+        svc._snapshot_service.get_manifest.assert_awaited_once_with(
+            "thread-1", entity_type="threads"
+        )
+
+        svc._snapshot_service.download_snapshot.side_effect = down
+        with pytest.raises(EndpointConnectionError):
+            await svc._extract_snapshot("thread-1", "10.0.0.99", entity_type="threads")
+        assert "raise_unreachable" not in (
+            svc._snapshot_service.download_snapshot.await_args.kwargs
+        )
 
 
 # =============================================================================
@@ -1978,6 +2425,7 @@ class TestSuspendRestoreRoundTrip:
             ),
             mutation_authority=ANY,
             expected_checksum_sha256=None,
+            raise_store_unreachable=True,
         )
 
         # Final status and receipt settle in one exact-B transaction.

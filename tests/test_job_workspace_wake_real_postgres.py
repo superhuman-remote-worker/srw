@@ -739,10 +739,11 @@ async def test_unreachable_store_counts_as_a_failed_attempt_and_recovers(
             await step_past_the_restore_backoff(db, w)
         restore = await wake_once()
         # With the released archive's checksum the manifest is read first:
-        # a store that is down fails there, before any download.
+        # a store that is down fails there, before any download, and is
+        # named as such (not as a broken archive).
         assert store.calls == ["get_manifest"] * attempt
         assert (restore["attempts"], restore["held"]) == (attempt, False)
-        assert restore["last_error"] == EXTRACT_FAILED
+        assert restore["last_error"] == "snapshot store unavailable"
         assert extracted == []
 
     store.down = False

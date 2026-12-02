@@ -242,6 +242,8 @@ try:
     import boto3
     from botocore.config import Config as BotoConfig
     from botocore.exceptions import ClientError
+    from botocore.exceptions import ConnectionError as _BotoConnectionError
+    from botocore.exceptions import HTTPClientError as _BotoHTTPClientError
 
     BOTO3_AVAILABLE = True
 except ImportError:
@@ -249,6 +251,45 @@ except ImportError:
     boto3 = None  # type: ignore[assignment]
     BotoConfig = None  # type: ignore[misc,assignment]
     ClientError = Exception  # type: ignore[misc,assignment]
+
+    class _BotoConnectionError(Exception):  # type: ignore[no-redef]
+        """Never raised without botocore."""
+
+    class _BotoHTTPClientError(Exception):  # type: ignore[no-redef]
+        """Never raised without botocore."""
+
+
+class SnapshotStoreUnreachable(RuntimeError):
+    """The snapshot store could not be reached.
+
+    Raised only to a caller that asks for it (``raise_unreachable=True``);
+    the S3 client's own exception is its ``__cause__``.
+    """
+
+
+def snapshot_store_unreachable(exc: BaseException) -> bool:
+    """Whether ``exc`` says the snapshot store could not be reached.
+
+    True for the S3 client's connection and time-out errors: botocore's
+    ``ConnectionError`` family (``EndpointConnectionError``,
+    ``ConnectTimeoutError``, ``ProxyConnectionError``, ``SSLError``), its
+    ``HTTPClientError`` family (``ReadTimeoutError``,
+    ``ConnectionClosedError``, ``ResponseStreamingError``), Python's
+    ``ConnectionError`` (a reset or a refused connection) and
+    ``TimeoutError``; and for :class:`SnapshotStoreUnreachable`. An answer of
+    the store (``ClientError``: access denied, no such bucket or key, a 5xx)
+    is not one.
+    """
+    return isinstance(
+        exc,
+        (
+            SnapshotStoreUnreachable,
+            _BotoConnectionError,
+            _BotoHTTPClientError,
+            ConnectionError,
+            TimeoutError,
+        ),
+    )
 
 
 class SnapshotService:
@@ -759,9 +800,18 @@ class SnapshotService:
             return False
 
     async def get_blob(
-        self, key: str, *, max_bytes: int = DEFAULT_BLOB_READ_MAX_BYTES
+        self,
+        key: str,
+        *,
+        max_bytes: int = DEFAULT_BLOB_READ_MAX_BYTES,
+        raise_unreachable: bool = False,
     ) -> Optional[bytes]:
-        """Fetch the raw bytes for a blob ``key``; ``None`` if missing/unavailable."""
+        """Fetch the raw bytes for a blob ``key``; ``None`` if missing/unavailable.
+
+        With ``raise_unreachable`` a store that cannot be reached
+        (:func:`snapshot_store_unreachable`) raises
+        :class:`SnapshotStoreUnreachable` instead.
+        """
         if not self._available or not key:
             return None
         try:
@@ -787,6 +837,10 @@ class SnapshotService:
 
             return await _joined_blocking_call(_read)
         except Exception as e:
+            if raise_unreachable and snapshot_store_unreachable(e):
+                raise SnapshotStoreUnreachable(
+                    f"snapshot store unreachable reading {key}"
+                ) from e
             logger.debug("get_blob miss (key=%s): %s", key, e)
             return None
 
@@ -809,9 +863,20 @@ class SnapshotService:
             return False
 
     async def download_blob_file(
-        self, key: str, local_path: str, *, max_bytes: int
+        self,
+        key: str,
+        local_path: str,
+        *,
+        max_bytes: int,
+        raise_unreachable: bool = False,
     ) -> bool:
-        """Stream one S3 object to disk with a hard cap and owned cleanup."""
+        """Stream one S3 object to disk with a hard cap and owned cleanup.
+
+        With ``raise_unreachable`` a store that cannot be reached
+        (:func:`snapshot_store_unreachable`) raises
+        :class:`SnapshotStoreUnreachable` instead of returning False; the
+        partial file is removed either way.
+        """
 
         if not self._available or not key or max_bytes <= 0:
             return False
@@ -849,6 +914,10 @@ class SnapshotService:
                 pass
             if isinstance(exc, asyncio.CancelledError):
                 raise
+            if raise_unreachable and snapshot_store_unreachable(exc):
+                raise SnapshotStoreUnreachable(
+                    f"snapshot store unreachable reading {key}"
+                ) from exc
             return False
 
     async def delete_blob(self, key: str) -> bool:
@@ -1508,6 +1577,8 @@ class SnapshotService:
         job_id: str,
         phase_number: Optional[int] = None,
         entity_type: str = "jobs",
+        *,
+        raise_unreachable: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Retrieve the manifest for a snapshot.
 
@@ -1515,6 +1586,8 @@ class SnapshotService:
             job_id: Job or thread UUID.
             phase_number: If set, get the phase-specific manifest.
             entity_type: S3 prefix namespace ("jobs" or "threads").
+            raise_unreachable: A store that cannot be reached raises
+                :class:`SnapshotStoreUnreachable` instead of giving None.
 
         Returns:
             Parsed manifest dict, or None if not found.
@@ -1528,7 +1601,11 @@ class SnapshotService:
             key = f"{entity_type}/{job_id}/manifest.json"
 
         try:
-            body = await self.get_blob(key, max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES)
+            body = await self.get_blob(
+                key,
+                max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES,
+                raise_unreachable=raise_unreachable,
+            )
             if body is None:
                 return None
             parsed = json.loads(body)
@@ -1677,6 +1754,8 @@ class SnapshotService:
         phase_number: Optional[int] = None,
         entity_type: str = "jobs",
         require_strict_terminal: bool = False,
+        *,
+        raise_unreachable: bool = False,
     ) -> bool:
         """Download a snapshot tarball from S3.
 
@@ -1685,6 +1764,9 @@ class SnapshotService:
             dest_path: Local path to write the tarball.
             phase_number: If set, download the phase-specific snapshot.
             entity_type: S3 prefix namespace ("jobs" or "threads").
+            raise_unreachable: A store that cannot be reached, for the
+                manifest or the archive, raises
+                :class:`SnapshotStoreUnreachable` instead of giving False.
 
         Returns:
             True if download succeeded.
@@ -1703,6 +1785,7 @@ class SnapshotService:
                 job_id,
                 phase_number=phase_number,
                 entity_type=entity_type,
+                raise_unreachable=raise_unreachable,
             )
             archive_cap = _snapshot_archive_max_bytes()
             expected_size = (
@@ -1721,7 +1804,12 @@ class SnapshotService:
                     job_id,
                 )
                 return False
-            if not await self.download_blob_file(key, dest_path, max_bytes=archive_cap):
+            if not await self.download_blob_file(
+                key,
+                dest_path,
+                max_bytes=archive_cap,
+                raise_unreachable=raise_unreachable,
+            ):
                 return False
             actual_size = await _joined_blocking_call(os.path.getsize, dest_path)
             if expected_size is not None and actual_size != expected_size:

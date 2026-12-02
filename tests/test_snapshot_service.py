@@ -30,9 +30,19 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 
-from orchestrator.services.snapshot_service import SnapshotService
+from orchestrator.services.snapshot_service import (
+    SnapshotService,
+    SnapshotStoreUnreachable,
+    snapshot_store_unreachable,
+)
 
 # A payload bigger than one 1 MB read-chunk, so a correct streaming
 # implementation is forced to call .read() more than once — a single
@@ -1183,3 +1193,135 @@ class TestGcSoftDeleteUnfinishedJobs:
         stats = await self._run_gc(fake_svc)
 
         assert stats["soft_deleted"] == 1
+
+
+class TestStoreUnreachable:
+    """A caller that asks (``raise_unreachable=True``) learns that the store
+    could not be reached: the S3 client's connection and time-out errors
+    raise ``SnapshotStoreUnreachable``. An answer of the store (a missing
+    object, access denied, a 5xx) is not one, and a caller that does not
+    ask sees exactly what it saw before: ``None`` or ``False``."""
+
+    _JOB_ID = "11111111-2222-4333-8444-555555555555"
+    _ARCHIVE = b"an archive"
+
+    @staticmethod
+    def _answers(svc, **by_name):
+        """``get_object`` answers each object name with bytes or raises."""
+
+        reads = []
+
+        def get_object(*, Bucket, Key):
+            name = Key.rsplit("/", 1)[-1]
+            reads.append(name)
+            answer = by_name[name]
+            if isinstance(answer, Exception):
+                raise answer
+            body = MagicMock()
+            chunks = [answer, b""]
+            body.read.side_effect = lambda _size: chunks.pop(0)
+            return {"Body": body}
+
+        svc._s3.get_object.side_effect = get_object
+        return reads
+
+    def _manifest(self) -> bytes:
+        return json.dumps(
+            {
+                "checksum_sha256": hashlib.sha256(self._ARCHIVE).hexdigest(),
+                "size_compressed_bytes": len(self._ARCHIVE),
+            }
+        ).encode()
+
+    @pytest.mark.parametrize(
+        ("error", "unreachable"),
+        [
+            (EndpointConnectionError(endpoint_url="http://garage:3900"), True),
+            (ConnectTimeoutError(endpoint_url="http://garage:3900"), True),
+            (ReadTimeoutError(endpoint_url="http://garage:3900"), True),
+            (ConnectionClosedError(endpoint_url="http://garage:3900"), True),
+            (ConnectionResetError("connection reset by peer"), True),
+            (TimeoutError("timed out"), True),
+            (SnapshotStoreUnreachable("down"), True),
+            (ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"), False),
+            (ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"), False),
+            (ClientError({"Error": {"Code": "NoSuchBucket"}}, "GetObject"), False),
+            (ClientError({"Error": {"Code": "503"}}, "GetObject"), False),
+            (ValueError("S3 object exceeds download cap"), False),
+            (OSError(28, "No space left on device"), False),
+        ],
+    )
+    def test_which_errors_say_the_store_cannot_be_reached(self, error, unreachable):
+        assert snapshot_store_unreachable(error) is unreachable
+
+    @pytest.mark.asyncio
+    async def test_a_manifest_the_store_does_not_answer(self, svc):
+        reads = self._answers(
+            svc,
+            **{"manifest.json": EndpointConnectionError(endpoint_url="http://g")},
+        )
+
+        assert await svc.get_manifest(self._JOB_ID) is None
+        with pytest.raises(SnapshotStoreUnreachable):
+            await svc.get_manifest(self._JOB_ID, raise_unreachable=True)
+        assert reads == ["manifest.json", "manifest.json"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["NoSuchKey", "AccessDenied", "NoSuchBucket"])
+    async def test_a_manifest_the_store_refused_is_none(self, svc, code):
+        self._answers(
+            svc,
+            **{"manifest.json": ClientError({"Error": {"Code": code}}, "GetObject")},
+        )
+
+        assert await svc.get_manifest(self._JOB_ID, raise_unreachable=True) is None
+
+    @pytest.mark.asyncio
+    async def test_an_archive_the_store_stops_answering(self, svc, tmp_path):
+        reads = self._answers(
+            svc,
+            **{
+                "manifest.json": self._manifest(),
+                "env.tar.zst": ReadTimeoutError(endpoint_url="http://g"),
+            },
+        )
+        dest = tmp_path / "restore.tar.zst"
+
+        assert await svc.download_snapshot(self._JOB_ID, str(dest)) is False
+        assert not dest.exists()
+        with pytest.raises(SnapshotStoreUnreachable):
+            await svc.download_snapshot(self._JOB_ID, str(dest), raise_unreachable=True)
+        assert not dest.exists()
+        assert reads == ["manifest.json", "env.tar.zst"] * 2
+
+    @pytest.mark.asyncio
+    async def test_a_missing_archive_is_false(self, svc, tmp_path):
+        self._answers(
+            svc,
+            **{
+                "manifest.json": self._manifest(),
+                "env.tar.zst": ClientError(
+                    {"Error": {"Code": "NoSuchKey"}}, "GetObject"
+                ),
+            },
+        )
+        dest = tmp_path / "restore.tar.zst"
+
+        assert (
+            await svc.download_snapshot(self._JOB_ID, str(dest), raise_unreachable=True)
+            is False
+        )
+        assert not dest.exists()
+
+    @pytest.mark.asyncio
+    async def test_an_archive_the_store_serves(self, svc, tmp_path):
+        self._answers(
+            svc,
+            **{"manifest.json": self._manifest(), "env.tar.zst": self._ARCHIVE},
+        )
+        dest = tmp_path / "restore.tar.zst"
+
+        assert await svc.download_snapshot(
+            self._JOB_ID, str(dest), raise_unreachable=True
+        )
+        assert dest.read_bytes() == self._ARCHIVE
