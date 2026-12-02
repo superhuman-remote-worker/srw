@@ -12,7 +12,7 @@ journey_ids:
 
 An ordinary writable cloud mount is **live**: an agent's write or delete can
 reach the real folder immediately. **Protected** is a project cloud folder's
-access level that gives one persistent session a read-only view of that folder
+access level that gives one session a read-only view of that folder
 plus a private staging layer. Files under `cloud/` look writable to the agent,
 but additions, edits, and deletions remain staged until the user explicitly
 applies the whole diff.

@@ -1012,13 +1012,13 @@ agent:
   # -- Emergency operator-only withdrawal of the managed in-product App Guide.
   # Default OFF. This is not a user preference or normal feature gate; enable
   # only to contain a broken guide/reader, then disable it after rollback or
-  # repair. Persistent-agent health reports operator_break_glass while active.
+  # repair. Session-agent health reports operator_break_glass while active.
   appGuideBreakGlassDisabled: "false"
   # -- Dark-launch gate for the authenticated, read-only M2 product-capability
   # endpoint. This is an operator rollout control, not a user preference.
   # Keep false until the shadow comparison/acceptance gates pass.
   productCapabilitiesEndpointEnabled: "false"
-  # -- Separate canary gate for the persistent-session capability tool.
+  # -- Separate canary gate for the session capability tool.
   # Operators must also enable the endpoint gate for controlled live probes.
   productCapabilitiesToolEnabled: "false"
   # -- Enable user-added MCP servers (http or sse) as datasources. Off by

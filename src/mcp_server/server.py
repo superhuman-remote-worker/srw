@@ -1323,7 +1323,7 @@ async def get_thread_log(
     grep: str | None = None,
     level: str | None = None,
 ) -> str:
-    """Read the archived agent-pod log for a persistent session.
+    """Read the archived agent-pod log for a session.
 
     Post-mortem debugging for sessions whose agent pod has been torn down
     (idle timeout, session end, crash + reap): the pod's full log is archived
@@ -2716,11 +2716,12 @@ async def create_persistent_thread(
     workspace: str | dict[str, Any] | None = None,
     datasource_access: dict[str, str] | None = None,
 ) -> str:
-    """Create a new persistent thread (interactive agent session).
+    """Create a new session (an interactive agent conversation; the API calls it
+    a persistent thread).
 
-    MUTATION: This creates a persistent thread, provisions a workspace
-    container and agent pod. The thread starts in 'created' status and
-    waits for an agent to connect.
+    MUTATION: This creates the session and provisions a workspace container
+    and agent pod. The session starts in 'created' status and waits for an
+    agent to connect.
 
     **Deliberately exposes no ``config_override``, and adding one is a
     security decision, not a convenience.** Session create accepts any tool
@@ -2816,9 +2817,9 @@ async def list_persistent_threads(
     project_id: str | None = None,
     status: Literal["created", "active", "ended"] | None = None,
 ) -> str:
-    """List persistent threads for the authenticated user.
+    """List the authenticated user's sessions.
 
-    Returns all persistent sessions with status, config, and activity info.
+    Returns every session with its status, config, and activity info.
     Use filters to narrow results.
 
     Args:
@@ -2826,7 +2827,7 @@ async def list_persistent_threads(
         status: Filter by thread status (created, active, ended)
 
     Returns:
-        Formatted list of persistent threads
+        Formatted list of sessions
     """
     client = _get_client()
     data = await client.list_persistent_threads(project_id=project_id, status=status)
@@ -2835,7 +2836,7 @@ async def list_persistent_threads(
 
 @mcp_tool
 async def get_persistent_thread(thread_id: str) -> str:
-    """Get detailed information about a specific persistent thread.
+    """Get detailed information about one session.
 
     Returns full thread details including status, config, workspace state,
     and metadata.
@@ -2853,7 +2854,7 @@ async def get_persistent_thread(thread_id: str) -> str:
 
 @mcp_tool
 async def end_persistent_thread(thread_id: str, permanent: bool = False) -> str:
-    """End or permanently delete a persistent thread.
+    """End a session, or delete it permanently.
 
     MUTATION: If permanent=False (default), the thread is soft-ended and
     can be resumed later. If permanent=True, the thread and ALL its
@@ -2881,7 +2882,7 @@ async def end_persistent_thread(thread_id: str, permanent: bool = False) -> str:
 async def resume_persistent_thread(
     thread_id: str, acknowledge: list[str] | None = None
 ) -> str:
-    """Resume an ended persistent thread.
+    """Resume an ended session.
 
     MUTATION: Resets the thread status to 'created', clears the stale
     agent binding, and re-provisions the agent pod. The thread must be
@@ -2917,7 +2918,7 @@ async def get_persistent_thread_messages(
     full_content: bool = False,
     newest_first: bool = False,
 ) -> str:
-    """Get message history for a persistent thread session.
+    """Get the message history of a session.
 
     Returns conversation messages in chronological order with role,
     content preview, and tool call info. Paginated.
@@ -2960,7 +2961,7 @@ async def get_persistent_thread_messages(
 
 @mcp_tool
 async def get_persistent_thread_ide(thread_id: str) -> str:
-    """Get IDE/workspace session status for a persistent thread.
+    """Get the IDE/workspace status of a session.
 
     Returns the workspace container or VM status with a code-server URL
     when the workspace is ready.

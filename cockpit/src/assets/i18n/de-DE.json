@@ -834,7 +834,7 @@
     },
     "create": {
       "title": "Neue Sitzung",
-      "hint": "Erstellt einen Thread über den Orchestrator und verbindet sich über dessen WebSocket-Proxy. Erfordert einen registrierten persistenten Agent-Pod, der an den Thread gebunden ist.",
+      "hint": "Erstellt eine Sitzung über den Orchestrator und verbindet sich über dessen WebSocket-Proxy. Erfordert einen registrierten Sitzungs-Agent-Pod, der an die Sitzung gebunden ist.",
       "titleLabel": "Titel",
       "titlePlaceholder": "Unbenannte Sitzung",
       "configLabel": "Konfiguration",
@@ -1734,8 +1734,8 @@
       "scopes": {
         "jobsRead": "Jobs, Projekte und Audit-Trail einsehen; Manifeste validieren, als Vorschau prüfen und exportieren.",
         "jobsWrite": "Jobs erstellen, abbrechen, fortsetzen; Nachrichten senden; Dateien anhängen.",
-        "chatRead": "Persistente Threads und Nachrichtenverlauf lesen.",
-        "chatWrite": "Threads erstellen, Nachrichten senden, Slash-Befehle ausführen.",
+        "chatRead": "Sitzungen und ihren Nachrichtenverlauf lesen.",
+        "chatWrite": "Sitzungen erstellen, Nachrichten senden, Slash-Befehle ausführen.",
         "knowledgeRead": "Wissen durchsuchen, Quellen und Zitate auflisten.",
         "knowledgeWrite": "Wissensnotizen und Zitate erstellen, ändern, löschen.",
         "resourcesWrite": "Manifeste anwenden und löschen: die Konfiguration deines Kontos und der Projekte ändern, die du bearbeiten darfst. Das ändert, was spätere Jobs ausführen.",
@@ -1894,8 +1894,8 @@
       }
     },
     "persistent": {
-      "title": "Persistenter Agent",
-      "desc": "Standardwerte für interaktive persistente Agent-Sitzungen. Können pro Sitzung überschrieben werden.",
+      "title": "Sitzungen",
+      "desc": "Standardwerte für deine Sitzungen. Du kannst sie in jeder Sitzung überschreiben.",
       "model": "Modell",
       "modelPlaceholder": "z. B. claude-sonnet-4-6",
       "defaultPrefix": "Standard:",
@@ -1912,7 +1912,7 @@
       "headlessModePolite": "Höflich — pausiert zwischen Runden bis zur Rückkehr",
       "attentionSleep": "Aufmerksamkeits-Timeout (Minuten)",
       "attentionSleepHint": "Wie lange der Arbeitsbereich warm bleibt, nachdem der Agent eine natürliche Pause erreicht hat und niemand zuschaut. Leer lassen für den Systemstandard (60 Min).",
-      "save": "Einstellungen für persistenten Agent speichern"
+      "save": "Sitzungseinstellungen speichern"
     },
     "communication": {
       "title": "Kommunikation",
@@ -2383,7 +2383,7 @@
   },
   "chat": {
     "personalMemoryOff": "Das persönliche Gedächtnis ist in diesem Projekt ausgeschaltet.",
-    "defaultTitle": "Persistenter Agent",
+    "defaultTitle": "Neue Sitzung",
     "attachment": {
       "openPreview": "{{name}} öffnen"
     },

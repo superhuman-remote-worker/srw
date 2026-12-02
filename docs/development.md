@@ -17,7 +17,7 @@ For contribution scope and pull-request expectations, read
 | Path | Responsibility |
 |---|---|
 | `src/orchestrator/` | FastAPI API, authentication, dispatch, provisioning, persistence, and migrations |
-| `src/agent/` | LangGraph worker and persistent-session runtime, tools, and graph execution |
+| `src/agent/` | LangGraph worker and session runtime, tools, and graph execution |
 | `src/mcp_server/` | MCP API client and service |
 | `src/vm_controller/` | Workspace VM lifecycle controller |
 | `src/shared/` | Framework-free contracts and helpers; `runtime/` holds common configuration, LLM, memory, and transport support for agent and orchestrator |
@@ -131,7 +131,7 @@ The agent is an HTTP service driven by the orchestrator; job descriptions and
 feedback are not command-line inputs.
 
 ```bash
-# Jobs and persistent sessions (default)
+# Jobs and sessions (default)
 python -m agent --port 8001 --loop
 
 # Jobs only

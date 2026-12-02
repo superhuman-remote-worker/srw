@@ -62,11 +62,12 @@ externally managed equivalents.
 
 ### Sessions
 
-A session is an interactive conversation backed by a persistent thread. The
-orchestrator provisions or claims an eligible agent runtime, resolves its
-expert, model, grants, tools, and workspace, then returns a short-lived
-connection credential for the browser-to-agent WebSocket. The user can steer
-work while it happens and resume the thread later.
+A session is an interactive conversation; the API and the code call it a
+persistent thread (`/api/persistent/threads`). The orchestrator provisions or
+claims an eligible agent runtime, resolves its expert, model, grants, tools,
+and workspace, then returns a short-lived connection credential for the
+browser-to-agent WebSocket. The user can steer work while it happens and
+resume the session later.
 
 Sessions use a continuous tool-calling loop rather than the worker job's
 strategic/tactical phase cycle.

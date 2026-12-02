@@ -21,7 +21,7 @@ server, etc.) — see [Production install](#production-install-bring-your-own).
 | Component | Purpose | Toggle |
 |---|---|---|
 | `orchestrator` | FastAPI control plane (REST API, job dispatch, MCP) | always on |
-| `agent` | LangGraph job executor (worker + persistent session pools) | always on |
+| `agent` | LangGraph job executor (worker + session pools) | always on |
 | `cockpit` | Angular web UI | always on |
 | `mcp` | MCP server for Claude Code / AI platform integration | `mcp.enabled` |
 | `workspace` | Per-job isolated PVC + SSH workspace pods | always on |
@@ -1048,7 +1048,7 @@ Secret that agent pods load.
 - `MCP_INTERNAL_KEY` (when `mcp.enabled` or delegated Dynamic Canvas tools are
   enabled). External-Secret and pre-existing-Secret deployments must provide
   this independently generated shared secret. If it is absent, the
-  orchestrator remains available, but persistent agents withhold the Canvas
+  orchestrator remains available, but session agents withhold the Canvas
   tools and the `present-with-canvas` companion skill rather than advertising
   a broken capability; an enabled MCP pod also requires the key to start.
   Chart-created mode generates and preserves it automatically.

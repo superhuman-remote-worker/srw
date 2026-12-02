@@ -52,8 +52,8 @@ because an earlier capability snapshot said `can_execute`.
 - **Drive a browser** step by step for pages that need real interaction when
   direct browser tools are loaded. Web research can exist without them.
 - **Present files on Canvas** and, on deployments that enable it, share the
-  workspace browser. Those are persistent-session capabilities with their own
-  workspace and deployment requirements.
+  workspace browser. Those are session capabilities with their own workspace
+  and deployment requirements.
 - **Cite as it writes** — sources are tracked and shown inline as numbered
   chips you can click; each says whether its source checked out.
 - **Read and write project knowledge** when the project and Knowledge tools are
@@ -166,7 +166,7 @@ or None. Expert, project, and Protected Cloud mode are set at creation.
 Most eligible connectors can be added or removed live; some attachments are
 fixed for the session. Read `datasources` for attachment limits. Session
 Settings changes this conversation; account defaults for future sessions
-live under **Settings → Persistent Agent**.
+live under **Settings → Sessions**.
 
 ## Session lifecycle
 

@@ -34,7 +34,7 @@ alone into a diagnosis.
 
 ## Permission mode is the approval policy
 
-Persistent sessions have three modes, from most to least careful. Each tool
+Sessions have three modes, from most to least careful. Each tool
 declares what kind of effect it has, and the mode decides which kinds ask:
 
 - **Read-only** runs reads freely — files, search, git history, the knowledge
@@ -62,7 +62,7 @@ setting. The `datasources` topic has the details.
 New session experts default to Read-only unless an account, expert, or
 per-session setting overrides it. Change the current session from its header
 **Settings** panel; change the account fallback under
-**Settings → Persistent Agent → Permission Mode**.
+**Settings → Sessions → Permission Mode**.
 
 Permission mode does not add tools, attach connectors, make a service healthy,
 or bypass authorization. Autonomous means “do not ask for each tool,” not
@@ -125,7 +125,7 @@ or user grant set to off. The current grant catalog covers:
   allows none;
 - `autonomy_ceiling` — cap worker-job autonomy. A Job still starts at Review
   unless the user or the expert picks more; and
-- `permission_mode` — cap persistent-session permission mode.
+- `permission_mode` — cap session permission mode.
 
 An unavailable choice may be greyed out with **Requires a capability grant**.
 Model pickers are the exception: a model you may not use is not listed at all.

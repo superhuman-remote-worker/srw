@@ -130,12 +130,12 @@ class TestFormatPersistentThreads:
         self.fmt = format_persistent_threads
 
     def test_empty_list(self):
-        assert self.fmt([]) == "No persistent threads found."
+        assert self.fmt([]) == "No sessions found."
 
     def test_single_thread(self):
         threads = [_make_thread(title="My Session", status="active")]
         result = self.fmt(threads)
-        assert "1 persistent thread(s)" in result
+        assert "1 session(s)" in result
         assert "My Session" in result
         assert "[active]" in result
         assert "defaults" in result
@@ -147,7 +147,7 @@ class TestFormatPersistentThreads:
             _make_thread(status="ended"),
         ]
         result = self.fmt(threads)
-        assert "3 persistent thread(s)" in result
+        assert "3 session(s)" in result
         assert "[active]" in result
         assert "[idle]" in result
         assert "[ended]" in result
@@ -948,7 +948,7 @@ class TestMcpPersistentThreadTools:
         mock_client.list_persistent_threads.assert_awaited_once_with(
             project_id=None, status="active"
         )
-        assert "2 persistent thread(s)" in result
+        assert "2 session(s)" in result
 
     @pytest.mark.asyncio
     async def test_list_persistent_threads_empty(self, mock_client):
@@ -958,7 +958,7 @@ class TestMcpPersistentThreadTools:
 
         result = await list_persistent_threads()
 
-        assert "No persistent threads found" in result
+        assert "No sessions found" in result
 
     @pytest.mark.asyncio
     async def test_get_persistent_thread(self, mock_client):

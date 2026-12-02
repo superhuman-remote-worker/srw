@@ -22,7 +22,7 @@ CANVAS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "module": "canvas",
         "function": "get_canvas",
         "description": (
-            "Inspect the persistent thread's shared Canvas before replacing its "
+            "Inspect the session's shared Canvas before replacing its "
             "stage or changing a file the user may be viewing. Returns logical "
             "presentation metadata, not source bytes or credentials."
         ),
@@ -56,7 +56,7 @@ CANVAS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "module": "canvas",
         "function": "clear_canvas",
         "description": (
-            "Clear the persistent thread's shared Canvas presentation. This does "
+            "Clear the session's shared Canvas presentation. This does "
             "not delete its source file or stop any workspace process."
         ),
         "category": "canvas",
@@ -1011,7 +1011,7 @@ ORCHESTRATOR_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "module": "orchestrator.jobs",
         "function": "get_session_context",
         "description": (
-            "Summarize the current persistent session context: thread ID, user "
+            "Summarize the current session context: thread ID, user "
             "ID, project scope, workspace availability, backend capabilities, "
             "cloud mount status, knowledge/connector availability, the chat "
             "models this deployment routes, and the caller's effective grants."

@@ -136,7 +136,7 @@ config/
 ├── expert_base.yaml             # The ONE shared root every expert resolves on (every role)
 ├── overlays/                    # Role overlays — each `$extends: expert_base`
 │   ├── worker.yaml              #   public name `worker_base`  (job / phase-loop experts)
-│   ├── session.yaml             #   public name `session_base` (interactive / persistent experts)
+│   ├── session.yaml             #   public name `session_base` (interactive session experts)
 │   └── subagent.yaml            #   public name `subagent_base` (roster entries; declares `$ignore_keys`)
 ├── schema.json                  # JSON Schema for config validation
 ├── model_config_matrix.yaml     # Per model family: prompt/instruction filenames, inference params, context limits, reasoning, guardrails
@@ -171,7 +171,7 @@ config/
 │   ├── persona_minimax_m3.txt             # MiniMax M3 persona
 │   ├── summarization_prompt_minimax_m3.txt # MiniMax M3 summarization
 │   ├── systemprompt_glm.txt                # GLM-5.2 worker system prompt
-│   ├── systemprompt_interactive_glm.txt    # GLM-5.2 persistent-chat system prompt
+│   ├── systemprompt_interactive_glm.txt    # GLM-5.2 session system prompt
 │   ├── persona_glm.txt                     # GLM-5.2 persona
 │   ├── systemprompt_glm_5_3.txt            # GLM-5.3 / Flash worker prompt
 │   ├── systemprompt_interactive_glm_5_3.txt # GLM-5.3 / Flash chat prompt
@@ -344,7 +344,7 @@ Save as `config/my_agent.yaml` and run:
 python -m agent --config my_agent
 ```
 
-Persistent/session experts use `$extends: session_base` instead; a shared
+Session experts use `$extends: session_base` instead; a shared
 "small expert" meant for rosters uses `$extends: subagent_base`. The legacy
 names `default`, `defaults`, `persistent_default`, and `persistent_defaults`
 remain accepted as compatibility aliases, but new configs should use the

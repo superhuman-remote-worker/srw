@@ -834,7 +834,7 @@
     },
     "create": {
       "title": "New Session",
-      "hint": "Creates a thread via the orchestrator and connects through its WebSocket proxy. Requires a persistent agent pod to be registered and bound to the thread.",
+      "hint": "Creates a session through the orchestrator and connects through its WebSocket proxy. Needs a session agent pod that is registered and bound to the session.",
       "titleLabel": "Title",
       "titlePlaceholder": "Untitled Session",
       "configLabel": "Config",
@@ -1734,8 +1734,8 @@
       "scopes": {
         "jobsRead": "List and inspect jobs, projects, audit trail; validate, preview and export manifests.",
         "jobsWrite": "Create, cancel, resume jobs; send messages; attach files.",
-        "chatRead": "Read persistent threads and message history.",
-        "chatWrite": "Create threads, send messages, run slash commands.",
+        "chatRead": "Read sessions and their message history.",
+        "chatWrite": "Create sessions, send messages, run slash commands.",
         "knowledgeRead": "Search knowledge, list sources and citations.",
         "knowledgeWrite": "Create, update, delete knowledge notes and citations.",
         "resourcesWrite": "Apply and delete manifests: change the configuration of your account and of projects you can edit. This changes what later jobs run.",
@@ -1894,8 +1894,8 @@
       }
     },
     "persistent": {
-      "title": "Persistent Agent",
-      "desc": "Default settings for interactive persistent agent sessions. Can be overridden per-session.",
+      "title": "Sessions",
+      "desc": "Default settings for your sessions. You can override them in each session.",
       "model": "Model",
       "modelPlaceholder": "e.g. claude-sonnet-4-6",
       "defaultPrefix": "Default:",
@@ -1912,7 +1912,7 @@
       "headlessModePolite": "Polite — park between turns until you return",
       "attentionSleep": "Attention Sleep (minutes)",
       "attentionSleepHint": "How long to keep the workspace warm after the agent reaches a natural pause and no one is watching. Leave blank for the system default (60 min).",
-      "save": "Save Persistent Agent Settings"
+      "save": "Save session settings"
     },
     "communication": {
       "title": "Communication",
@@ -2383,7 +2383,7 @@
   },
   "chat": {
     "personalMemoryOff": "Personal memory is off in this project.",
-    "defaultTitle": "Persistent Agent",
+    "defaultTitle": "New session",
     "attachment": {
       "openPreview": "Open {{name}}"
     },

@@ -3296,11 +3296,11 @@ def format_thread_messages(messages: list[dict[str, Any]], thread_id: str) -> st
 
 
 def format_persistent_threads(threads: list[dict[str, Any]]) -> str:
-    """Format persistent thread list for display."""
+    """Format the session (persistent thread) list for display."""
     if not threads:
-        return "No persistent threads found."
+        return "No sessions found."
 
-    lines = [f"Found {len(threads)} persistent thread(s):\n"]
+    lines = [f"Found {len(threads)} session(s):\n"]
     for t in threads:
         tid = t.get("id", "?")
         title = t.get("title", "Untitled")
