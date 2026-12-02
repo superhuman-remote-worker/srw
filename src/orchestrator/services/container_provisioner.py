@@ -355,6 +355,15 @@ _WORKSPACE_CLEANUP_RETRYABLE = WorkspaceCleanupOutcome("retryable")
 
 
 @dataclass(frozen=True)
+class WorkspacePodObservation:
+    """One read of a workspace owner's Pod by name; grants no authority."""
+
+    runtime_incarnation: str
+    phase: str | None
+    terminating: bool
+
+
+@dataclass(frozen=True)
 class WorkspaceRuntimeAttestation:
     """Exact control-plane identity for one live workspace SSH endpoint."""
 
@@ -13293,6 +13302,40 @@ class ContainerProvisioner:
         if phase in ("Running", "Pending"):
             return "exact_live"
         return "unknown"
+
+    async def read_workspace_pod(
+        self, owner: "WorkspaceOwner"
+    ) -> WorkspacePodObservation | None:
+        """Read the owner's workspace Pod once, as its attestation reads it.
+
+        The same client call as :meth:`attest_workspace_runtime`: the Pod by
+        the owner's deterministic name in this namespace. Returns its UID, its
+        phase and whether it is being deleted; ``None`` when no Pod has that
+        name (404). Any other API error, a time-out or a connection error is
+        raised. No owner, endpoint or SSH check is made: the caller compares
+        the UID with the runtime it expects.
+        """
+
+        if not self._k8s_available or self._core_api is None:
+            raise WorkspaceRuntimeAuthorityError(
+                "workspace Kubernetes authority is unavailable"
+            )
+        try:
+            pod = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_pod,
+                name=owner.pod_name,
+                namespace=self._namespace,
+            )
+        except Exception as exc:
+            if getattr(exc, "status", None) == 404:
+                return None
+            raise
+        metadata = getattr(pod, "metadata", None)
+        return WorkspacePodObservation(
+            runtime_incarnation=str(getattr(metadata, "uid", "") or ""),
+            phase=getattr(getattr(pod, "status", None), "phase", None),
+            terminating=getattr(metadata, "deletion_timestamp", None) is not None,
+        )
 
     async def wait_for_workspace_code_server(
         self,

@@ -20,6 +20,9 @@ from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Optional
 from uuid import UUID, uuid4
 
+from urllib3.exceptions import MaxRetryError, ProtocolError
+from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
+
 from orchestrator.services import resolve_ssh_key_path
 from orchestrator.services.container_idle_release_store import (
     idle_release_from_context,
@@ -33,6 +36,7 @@ from orchestrator.services.container_provisioner import (
     WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
     WORKSPACE_RUNTIME_INCARNATION_KEY,
     WorkspaceCleanupOutcome,
+    WorkspacePodObservation,
     WorkspaceRuntimeAttestation,
     WorkspaceRuntimeAuthorityError,
     WorkspaceTeardownIdentity,
@@ -74,7 +78,27 @@ from orchestrator.services.workspace_lifecycle import (
     WorkspaceOwner,
 )
 
+try:
+    from kubernetes.client.exceptions import ApiException as _KubernetesApiError
+except ImportError:  # pragma: no cover - the orchestrator image has the client
+
+    class _KubernetesApiError(Exception):  # type: ignore[no-redef]
+        """Never raised without the Kubernetes client."""
+
+
 logger = logging.getLogger(__name__)
+
+#: How a read of a workspace Pod fails when the Kubernetes API could not
+#: answer it: an API error, a time-out or a connection error. Anything else
+#: (a bug) propagates.
+_POD_READ_ERRORS: tuple[type[BaseException], ...] = (
+    _KubernetesApiError,
+    TimeoutError,
+    ConnectionError,
+    Urllib3TimeoutError,
+    MaxRetryError,
+    ProtocolError,
+)
 
 
 # Durable thread-workspace intent.  A restore can fail after creating a fresh
@@ -372,6 +396,32 @@ def _cut_off_restore_operation_id(workspace: Any, creation: Any) -> str | None:
     ):
         return None
     return _restore_operation_id(creation)
+
+
+def _open_restore_runtime(creation: Any) -> str | None:
+    """The Pod an open, uncancelled restore reservation has bound, or None."""
+    if (
+        not isinstance(creation, dict)
+        or str(creation.get("operation_kind") or "") != "restore"
+        or creation.get("settled_at") is not None
+        or creation.get("cancel_requested_at") is not None
+        or creation.get("runtime_incarnation") is None
+    ):
+        return None
+    try:
+        return str(UUID(str(creation["runtime_incarnation"])))
+    except (TypeError, ValueError):
+        return None
+
+
+def _restore_pod_lost(
+    pod: WorkspacePodObservation | None, runtime_incarnation: str
+) -> bool:
+    """Restore Pod B no longer exists: no Pod, another Pod under its name,
+    or B being deleted."""
+    return (
+        pod is None or pod.runtime_incarnation != runtime_incarnation or pod.terminating
+    )
 
 
 def _thread_is_vm_tier(metadata: dict, ws_ctx: dict, vm_ctx: dict) -> bool:
@@ -812,28 +862,22 @@ class WorkspaceSuspensionService:
 
         Asked when B's first attestation refused it. The attestation's error
         says when its read found no Pod; otherwise B is read once more with
-        the attestation's own client call. B in phase ``Failed`` or
-        ``Succeeded`` (its container exited; workspace Pods never restart
-        it), B gone, or another Pod under B's name is a failed start.
-        ``Pending``, ``Running`` but not Ready, ``Unknown`` and a read that
-        fails are not: B may still start.
+        the attestation's own client call (``read_workspace_pod``). B in phase
+        ``Failed`` or ``Succeeded`` (its container exited; workspace Pods
+        never restart it), B gone or being deleted, or another Pod under B's
+        name is a failed start. ``Pending``, ``Running`` but not Ready,
+        ``Unknown`` and a read the API could not answer are not: B may still
+        start. Any other error of the read propagates.
         """
         if getattr(error.__cause__, "status", None) == 404:
             return True
-        provisioner = self._container_provisioner
         try:
-            pod = await provisioner._bounded_kubernetes_call(
-                provisioner._core_api.read_namespaced_pod,
-                name=owner.pod_name,
-                namespace=provisioner._namespace,
-            )
-        except Exception as exc:
-            return getattr(exc, "status", None) == 404
-        uid = str(getattr(getattr(pod, "metadata", None), "uid", "") or "")
-        if uid != runtime_incarnation:
-            return True
-        phase = getattr(getattr(pod, "status", None), "phase", None)
-        return phase in {"Failed", "Succeeded"}
+            pod = await self._container_provisioner.read_workspace_pod(owner)
+        except _POD_READ_ERRORS:
+            return False
+        return _restore_pod_lost(pod, runtime_incarnation) or (
+            pod is not None and pod.phase in {"Failed", "Succeeded"}
+        )
 
     # =========================================================================
     # Suspend: snapshot → delete pod
@@ -1399,6 +1443,15 @@ class WorkspaceSuspensionService:
                         operation_id = str(UUID(str(suspension["id"])))
                     except (KeyError, TypeError, ValueError):
                         return False
+                    # The restore reservation of this suspension, when an
+                    # earlier creation made one.
+                    creation = (
+                        await self._container_provisioner.get_workspace_creation_result(
+                            owner,
+                            operation_kind="restore",
+                            operation_id=operation_id,
+                        )
+                    )
                 else:
                     # A retry after process restart sees B, not retired A.  It
                     # continues B's restore when B's current projection names
@@ -1417,6 +1470,58 @@ class WorkspaceSuspensionService:
                             job_id,
                         )
                         return False
+                    # A reservation that already bound its Pod B is re-entered
+                    # only while B exists: with B gone, the re-entry would
+                    # create a Pod the reservation can never bind.
+                    bound_runtime = _open_restore_runtime(creation)
+                    if bound_runtime is not None:
+                        try:
+                            pod = await self._container_provisioner.read_workspace_pod(
+                                owner
+                            )
+                        except _POD_READ_ERRORS as exc:
+                            logger.info(
+                                "The workspace Pod of job %s could not be read "
+                                "before its restore creation continues: %s",
+                                job_id,
+                                exc,
+                            )
+                            return False
+                        if _restore_pod_lost(pod, bound_runtime):
+                            # The reservation was read before the probe. It is
+                            # counted only while it is still open and bound to
+                            # the lost Pod: one another caller settled or
+                            # cancelled since is not this call's to count. A
+                            # lost Pod never comes back, so nothing settles the
+                            # reservation with it after this read.
+                            current = await self._container_provisioner.get_workspace_creation_result(
+                                owner,
+                                operation_kind="restore",
+                                operation_id=operation_id,
+                            )
+                            if _open_restore_runtime(current) != bound_runtime:
+                                logger.info(
+                                    "The restore creation of job %s was settled "
+                                    "or cancelled by another caller",
+                                    job_id,
+                                )
+                                return False
+                            error_msg = "workspace pod failed to start"
+                            logger.error(
+                                "%s (job %s): Pod %s of its open restore "
+                                "reservation is gone or being deleted",
+                                error_msg,
+                                job_id,
+                                bound_runtime,
+                            )
+                            attempt_recorded = True
+                            await record_restore_attempt(
+                                self._db,
+                                job_id=job_id,
+                                error=error_msg,
+                                max_attempts=container_restore_max_attempts(),
+                            )
+                            return False
                     # The same claimant re-enters the same reservation: a
                     # creation that was cut off takes over the Pod it made.
                     try:
@@ -1425,7 +1530,19 @@ class WorkspaceSuspensionService:
                             operation_kind="restore",
                             operation_id=operation_id,
                         )
-                    except Exception:
+                    except Exception as exc:
+                        # The provisioner's guard is waited for up to two
+                        # minutes; a caller that took it after the probe
+                        # above is still creating.
+                        if isinstance(
+                            exc, TimeoutError
+                        ) and await self._restore_creation_in_progress(job_id):
+                            logger.info(
+                                "The workspace Pod of job %s is being created "
+                                "by another caller; its restore waits",
+                                job_id,
+                            )
+                            return False
                         # The response may be lost after the reservation
                         # settled. Read the durable exact result before deciding
                         # failure.
@@ -1457,6 +1574,14 @@ class WorkspaceSuspensionService:
                     retired_runtime=retired_runtime,
                 )
                 if restored_runtime is None:
+                    if ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is not True:
+                        # Another caller finished this restore since the row
+                        # this call started from was read.
+                        logger.info(
+                            "The workspace of job %s needs no restore any more",
+                            job_id,
+                        )
+                        return False
                     # No settled new Pod: the cluster refused it, its image
                     # could not be pulled or its SSH key was refused.
                     logger.error("Failed to create pod for restore of job %s", job_id)

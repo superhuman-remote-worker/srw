@@ -35,7 +35,12 @@ from botocore.exceptions import (
     ConnectionClosedError,
     ConnectTimeoutError,
     EndpointConnectionError,
+    HTTPClientError,
+    IncompleteReadError,
+    ProxyConnectionError,
     ReadTimeoutError,
+    ResponseStreamingError,
+    SSLError,
 )
 
 from orchestrator.services.snapshot_service import (
@@ -1238,11 +1243,17 @@ class TestStoreUnreachable:
         [
             (EndpointConnectionError(endpoint_url="http://garage:3900"), True),
             (ConnectTimeoutError(endpoint_url="http://garage:3900"), True),
+            (ProxyConnectionError(proxy_url="http://proxy:3128"), True),
             (ReadTimeoutError(endpoint_url="http://garage:3900"), True),
             (ConnectionClosedError(endpoint_url="http://garage:3900"), True),
+            (ResponseStreamingError(error="connection broken"), True),
+            (IncompleteReadError(actual_bytes=10, expected_bytes=4096), True),
+            (SSLError(endpoint_url="https://garage:3900", error="bad cert"), True),
             (ConnectionResetError("connection reset by peer"), True),
+            (ConnectionRefusedError("connection refused"), True),
             (TimeoutError("timed out"), True),
             (SnapshotStoreUnreachable("down"), True),
+            (HTTPClientError(error="Invalid URL 'http//garage'"), False),
             (ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"), False),
             (ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"), False),
             (ClientError({"Error": {"Code": "NoSuchBucket"}}, "GetObject"), False),

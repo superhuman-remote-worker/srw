@@ -241,22 +241,28 @@ def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) ->
 try:
     import boto3
     from botocore.config import Config as BotoConfig
+    from botocore import exceptions as _botocore_errors
     from botocore.exceptions import ClientError
-    from botocore.exceptions import ConnectionError as _BotoConnectionError
-    from botocore.exceptions import HTTPClientError as _BotoHTTPClientError
 
     BOTO3_AVAILABLE = True
+    # The S3 client's connection and time-out errors, one by one: a base class
+    # such as HTTPClientError would also name a malformed request unreachable.
+    _BOTO_STORE_UNREACHABLE: tuple[type[BaseException], ...] = (
+        _botocore_errors.EndpointConnectionError,
+        _botocore_errors.ConnectTimeoutError,
+        _botocore_errors.ProxyConnectionError,
+        _botocore_errors.ReadTimeoutError,
+        _botocore_errors.ConnectionClosedError,
+        _botocore_errors.ResponseStreamingError,
+        _botocore_errors.IncompleteReadError,
+        _botocore_errors.SSLError,
+    )
 except ImportError:
     BOTO3_AVAILABLE = False
     boto3 = None  # type: ignore[assignment]
     BotoConfig = None  # type: ignore[misc,assignment]
     ClientError = Exception  # type: ignore[misc,assignment]
-
-    class _BotoConnectionError(Exception):  # type: ignore[no-redef]
-        """Never raised without botocore."""
-
-    class _BotoHTTPClientError(Exception):  # type: ignore[no-redef]
-        """Never raised without botocore."""
+    _BOTO_STORE_UNREACHABLE = ()
 
 
 class SnapshotStoreUnreachable(RuntimeError):
@@ -270,25 +276,21 @@ class SnapshotStoreUnreachable(RuntimeError):
 def snapshot_store_unreachable(exc: BaseException) -> bool:
     """Whether ``exc`` says the snapshot store could not be reached.
 
-    True for the S3 client's connection and time-out errors: botocore's
-    ``ConnectionError`` family (``EndpointConnectionError``,
-    ``ConnectTimeoutError``, ``ProxyConnectionError``, ``SSLError``), its
-    ``HTTPClientError`` family (``ReadTimeoutError``,
-    ``ConnectionClosedError``, ``ResponseStreamingError``), Python's
-    ``ConnectionError`` (a reset or a refused connection) and
-    ``TimeoutError``; and for :class:`SnapshotStoreUnreachable`. An answer of
-    the store (``ClientError``: access denied, no such bucket or key, a 5xx)
-    is not one.
+    True for the S3 client's connection and time-out errors, named one by
+    one: botocore's ``EndpointConnectionError``, ``ConnectTimeoutError``,
+    ``ProxyConnectionError``, ``ReadTimeoutError``, ``ConnectionClosedError``,
+    ``ResponseStreamingError``, ``IncompleteReadError`` (a body cut short) and
+    ``SSLError`` (the store cannot be used); Python's ``ConnectionError`` (a
+    reset or a refused connection) and ``TimeoutError``; and
+    :class:`SnapshotStoreUnreachable`. An answer of the store
+    (``ClientError``: access denied, no such bucket or key, a 5xx) is not one,
+    nor is any other client error (``HTTPClientError`` itself, a malformed
+    request).
     """
     return isinstance(
         exc,
-        (
-            SnapshotStoreUnreachable,
-            _BotoConnectionError,
-            _BotoHTTPClientError,
-            ConnectionError,
-            TimeoutError,
-        ),
+        (SnapshotStoreUnreachable, ConnectionError, TimeoutError)
+        + _BOTO_STORE_UNREACHABLE,
     )
 
 

@@ -1452,6 +1452,74 @@ class TestWorkspacePodAuthority:
         )
 
 
+class TestReadWorkspacePod:
+    """``read_workspace_pod`` reads the owner's Pod by name, as the
+    attestation does, and reports its UID, phase and deletion; a missing Pod
+    is None and every other failure of the read is raised."""
+
+    RUNTIME = "22222222-2222-4222-8222-222222222222"
+
+    @staticmethod
+    def _provisioner():
+        from orchestrator.services.container_provisioner import ContainerProvisioner
+
+        provisioner = ContainerProvisioner()
+        provisioner._k8s_available = True
+        provisioner._core_api = MagicMock()
+        provisioner._namespace = "srw"
+        return provisioner
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("phase", "deleted"), [("Pending", None), ("Failed", "2026-12-02T10:00:00Z")]
+    )
+    async def test_the_pod_is_described(self, phase, deleted):
+        from orchestrator.services.container_provisioner import (
+            WorkspacePodObservation,
+        )
+
+        provisioner = self._provisioner()
+        provisioner._core_api.read_namespaced_pod.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(uid=self.RUNTIME, deletion_timestamp=deleted),
+            status=SimpleNamespace(phase=phase),
+        )
+        owner = WorkspaceOwner.job("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+
+        assert await provisioner.read_workspace_pod(owner) == (
+            WorkspacePodObservation(
+                runtime_incarnation=self.RUNTIME,
+                phase=phase,
+                terminating=deleted is not None,
+            )
+        )
+        provisioner._core_api.read_namespaced_pod.assert_called_once_with(
+            name=owner.pod_name, namespace="srw", _request_timeout=(5, 30)
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_missing_pod_is_none(self):
+        provisioner = self._provisioner()
+        provisioner._core_api.read_namespaced_pod.side_effect = ApiException(status=404)
+
+        assert (
+            await provisioner.read_workspace_pod(WorkspaceOwner.job(str(uuid4())))
+            is None
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [ApiException(status=500), ProtocolError("connection aborted"), TimeoutError()],
+        ids=["api", "transport", "time-out"],
+    )
+    async def test_a_failed_read_is_raised(self, failure):
+        provisioner = self._provisioner()
+        provisioner._core_api.read_namespaced_pod.side_effect = failure
+
+        with pytest.raises(type(failure)):
+            await provisioner.read_workspace_pod(WorkspaceOwner.job(str(uuid4())))
+
+
 class TestReleaseWorkspace:
     """Owner-keyed release_workspace: snapshot (if ready) then delete pod, and —
     only when the caller says the work is truly over — its PVC."""

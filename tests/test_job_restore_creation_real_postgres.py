@@ -18,6 +18,7 @@ import asyncio
 import io
 import json
 import threading
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -26,6 +27,7 @@ from kubernetes.client.exceptions import ApiException
 
 from orchestrator.services import workspace_suspension as suspension_module
 from orchestrator.services.container_idle_release import ReleaseOutcome
+from orchestrator.services.container_provisioner import WorkspaceImagePullError
 from orchestrator.services.job_workspace_wake import WakeResult, WakeState
 from orchestrator.services.snapshot_service import SnapshotService
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
@@ -152,26 +154,40 @@ def short_ready_wait(w, monkeypatch):
     monkeypatch.setattr(w.provisioner, "_prepared_ready_timeout", lambda _: 1)
 
 
-def cut_after_write(w, status):
-    """Stop the restore's creation for good right after the projection write
-    of ``status``; the test cancels it there, as a restart cuts a process."""
+def cut_creation(w, after):
+    """Stop the restore's creation for good at ``after``: right after it
+    bound its new Pod to the reservation (``"bound"``, before the projection
+    names it), or right after the projection write of ``"created"`` or
+    ``"ready"``. The test cancels it there, as a restart cuts a process."""
     provisioner = w.provisioner
-    real = provisioner._set_context
     cut = SimpleNamespace(reached=asyncio.Event())
 
-    async def set_context(owner, updates):
-        written = await real(owner, updates)
-        if updates.get("status") == status and not cut.reached.is_set():
-            cut.reached.set()
-            await asyncio.Event().wait()
-        return written
+    async def stop_here():
+        cut.reached.set()
+        await asyncio.Event().wait()
 
-    provisioner._set_context = set_context
+    if after == "bound":
+        name = "_authorize_workspace_creation_runtime"
+        real = provisioner._authorize_workspace_creation_runtime
 
-    def undo():
-        del provisioner._set_context
+        async def wrapped(*args, **kwargs):
+            bound = await real(*args, **kwargs)
+            if bound and not cut.reached.is_set():
+                await stop_here()
+            return bound
 
-    cut.undo = undo
+    else:
+        name = "_set_context"
+        real = provisioner._set_context
+
+        async def wrapped(owner, updates):
+            written = await real(owner, updates)
+            if updates.get("status") == after and not cut.reached.is_set():
+                await stop_here()
+            return written
+
+    setattr(provisioner, name, wrapped)
+    cut.undo = lambda: delattr(provisioner, name)
     return cut
 
 
@@ -286,13 +302,10 @@ async def test_refused_creations_end_in_a_hold(db, monkeypatch):
 # =============================================================================
 
 
-async def cut_off_and_continue(db, w, *, after, lease):
-    """Cut the first restore's creation right after the projection write of
-    ``after``, then continue it on a second service, as a restarted
-    orchestrator would. ``lease`` says whether the cut-off reservation's
-    lease is still running or ran out before the continuation."""
-    extract = FakeExtract(db)
-    cut = cut_after_write(w, after)
+async def cut_off(db, w, extract, *, after):
+    """Cut the first restore's creation at ``after`` (:func:`cut_creation`).
+    Returns the new Pod's UID and the open reservation it left."""
+    cut = cut_creation(w, after)
     first = suspension_for(db, w, extract)
     restoring = asyncio.create_task(first.restore_workspace(str(w.job_id)))
     try:
@@ -303,22 +316,36 @@ async def cut_off_and_continue(db, w, *, after, lease):
         cut.undo()
     assert restoring.cancelled()
 
-    # What the cut left: the new Pod named by the projection, with the
-    # marker, and its reservation bound to it and open.
+    # What the cut left: the new Pod, bound to the open reservation, and the
+    # marker. The projection names the Pod once ``created`` was written.
     [created] = w.restore.created
-    workspace = (await context_of(db, w))["workspace_container"]
-    assert workspace["status"] == after
-    assert workspace[MARKER] is True
-    assert workspace["_runtime_incarnation"] == created
     [cut_off] = await restore_reservations(db, w)
     assert cut_off["settled_at"] is None
     assert cut_off["phase"] == "runtime_bound"
     assert str(cut_off["runtime_incarnation"]) == created
-    assert workspace["_creation_reservation_id"] == str(cut_off["id"])
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert workspace[MARKER] is True
+    if after == "bound":
+        assert workspace["status"] == "suspended"
+        assert workspace["_runtime_incarnation"] == w.runtime
+    else:
+        assert workspace["status"] == after
+        assert workspace["_runtime_incarnation"] == created
+        assert workspace["_creation_reservation_id"] == str(cut_off["id"])
     assert extract.calls == []
     # The first process's mutation guard ended with it: its session lock
     # lives on a connection of its own, which the cancelled guard closed.
     assert await guard_is_free(db, w)
+    return created, cut_off
+
+
+async def cut_off_and_continue(db, w, *, after, lease):
+    """Cut the first restore's creation at ``after``, then continue it on a
+    second service, as a restarted orchestrator would. ``lease`` says whether
+    the cut-off reservation's lease is still running or ran out before the
+    continuation."""
+    extract = FakeExtract(db)
+    created, cut_off_reservation = await cut_off(db, w, extract, after=after)
     if lease == "expired":
         # The orchestrator came back after the reservation's 30-minute lease.
         await write_past_the_guards(
@@ -326,7 +353,7 @@ async def cut_off_and_continue(db, w, *, after, lease):
             "UPDATE managed_repository_workspace_creation_reservations "
             "SET created_at=created_at - interval '1 hour', "
             "expires_at=now() - interval '1 second' WHERE id=$1",
-            cut_off["id"],
+            cut_off_reservation["id"],
         )
 
     # The restarted orchestrator's restore continues the same reservation and
@@ -338,14 +365,14 @@ async def cut_off_and_continue(db, w, *, after, lease):
     # The continuation's create was answered "already exists" and adopted.
     assert w.provisioner._core_api.create_namespaced_pod.call_count == 2
     [reservation] = await restore_reservations(db, w)
-    assert reservation["id"] == cut_off["id"]
+    assert reservation["id"] == cut_off_reservation["id"]
     assert reservation["settled_at"] is not None
     assert reservation["result_kind"] == "settled"
     assert str(reservation["runtime_incarnation"]) == created
     if lease == "expired":
-        assert reservation["claim_token"] != cut_off["claim_token"]
+        assert reservation["claim_token"] != cut_off_reservation["claim_token"]
     else:
-        assert reservation["claim_token"] == cut_off["claim_token"]
+        assert reservation["claim_token"] == cut_off_reservation["claim_token"]
     assert len(extract.calls) == 1
     context = await context_of(db, w)
     assert_restored(context, w)
@@ -372,6 +399,110 @@ async def test_a_creation_cut_off_after_the_ready_write_is_continued(
 ):
     w = await released_job(db, monkeypatch)
     await cut_off_and_continue(db, w, after="ready", lease=lease)
+
+
+@pytest.mark.asyncio
+async def test_a_creation_cut_off_after_the_bind_is_continued(db, monkeypatch):
+    # The projection still says `suspended`: the restore starts over from the
+    # suspension, finds its reservation bound to a Pod that exists, and
+    # re-enters it.
+    w = await released_job(db, monkeypatch)
+    await cut_off_and_continue(db, w, after="bound", lease="running")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("after", "pod"),
+    [("created", "deleted"), ("created", "terminating"), ("bound", "deleted")],
+)
+async def test_a_cut_off_creation_whose_pod_is_gone_is_counted_and_not_re_entered(
+    db, monkeypatch, after, pod
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "5")
+    w = await released_job(db, monkeypatch)
+    extract = FakeExtract(db)
+    created, cut_off_reservation = await cut_off(db, w, extract, after=after)
+    if pod == "deleted":
+        del w.cluster.resources["pod"]
+    else:
+        w.cluster.resources["pod"].metadata.deletion_timestamp = datetime.now(
+            timezone.utc
+        )
+
+    second = suspension_for(db, w, extract)
+    assert await second.restore_workspace(str(w.job_id)) is False
+
+    restore = await restore_record(db, w)
+    assert (restore["attempts"], restore["held"]) == (1, False)
+    assert restore["last_error"] == FAILED_TO_START
+    # Not re-entered: the fake cluster was asked for one Pod, ever.
+    assert w.provisioner._core_api.create_namespaced_pod.call_count == 1
+    assert w.restore.created == [created]
+    [reservation] = await restore_reservations(db, w)
+    assert reservation["id"] == cut_off_reservation["id"]
+    assert reservation["settled_at"] is None
+    assert extract.calls == []
+    assert (await job_row(db, w.job_id))["status"] == "pending_review"
+
+
+@pytest.mark.asyncio
+async def test_a_custom_image_that_cannot_be_pulled_is_counted_on_each_pass(
+    db, monkeypatch
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
+    w = await released_job(db, monkeypatch)
+    pods_start_as(w, "Pending")
+    message = (
+        "Workspace image registry.example/team/workspace:7 could not be "
+        "pulled: ErrImagePull (manifest unknown)"
+    )
+    waits = []
+
+    async def wait_for_ready(pod_name, **kwargs):
+        # The readiness wait's classified pull failure (WorkspaceImagePullError).
+        waits.append(kwargs["expected_runtime_incarnation"])
+        raise WorkspaceImagePullError(message)
+
+    monkeypatch.setattr(w.provisioner, "_wait_for_ready", wait_for_ready)
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+
+    # The first pass creates the Pod; its creation ends without a settled Pod.
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    row = await job_row(db, w.job_id)
+    [created] = w.restore.created
+    workspace = row["context"]["workspace_container"]
+    assert workspace["status"] == "created"
+    assert workspace[MARKER] is True
+    assert workspace["_runtime_incarnation"] == created
+    assert workspace["error"] == message
+    restore = row["context"]["workspace_restore"]
+    assert (restore["attempts"], restore["held"]) == (1, False)
+    assert restore["last_error"] == NOT_CREATED
+    [reservation] = await restore_reservations(db, w)
+    assert reservation["settled_at"] is None
+
+    # The second pass re-enters the open reservation (the create is answered
+    # "already exists"), the pull fails again, and the hold is reached.
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, NOT_CREATED
+    )
+
+    row = await job_row(db, w.job_id)
+    restore = row["context"]["workspace_restore"]
+    assert (restore["attempts"], restore["held"]) == (2, True)
+    assert restore["last_error"] == NOT_CREATED
+    assert row["context"]["workspace_container"]["error"] == message
+    assert row["status"] == "pending_review"
+    assert w.restore.created == [created]
+    assert w.provisioner._core_api.create_namespaced_pod.call_count == 2
+    assert waits == [created, created]
+    assert extract.calls == []
+    # The same reservation, still open: each pass re-entered it.
+    [still_open] = await restore_reservations(db, w)
+    assert still_open["id"] == reservation["id"]
+    assert still_open["settled_at"] is None
 
 
 # =============================================================================
