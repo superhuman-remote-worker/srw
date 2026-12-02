@@ -190,11 +190,12 @@ def _processes_may_have_been_stopped(phase: str, reason: str) -> bool:
     """A dropped release may have stopped the workspace's processes.
 
     From phase ``quiesced`` on the quiesce stopped them. A ``recorded``
-    release dropped for a quiesce reason may have too: the quiesce program
-    keeps running in the workspace after the orchestrator gives up. A
-    ``quiesce_refused`` drop stopped nothing.
+    release may have too when it was dropped for a quiesce reason, or as
+    ``interrupted`` (the orchestrator stopped during the quiesce): the
+    quiesce program keeps running in the workspace after the orchestrator
+    gives up. A ``quiesce_refused`` drop stopped nothing.
     """
-    if phase != "recorded":
+    if phase != "recorded" or reason == "interrupted":
         return True
     return reason.startswith("quiesce_") and reason != "quiesce_refused"
 
@@ -547,9 +548,9 @@ async def abandon_idle_release(
     job has ended.
 
     When the drop may have stopped the workspace's processes (phase
-    ``quiesced`` or later, or a ``quiesce_`` reason other than
-    ``quiesce_refused``), the same transaction arms the agent's "kept"
-    notice (:func:`record_kept_after_release_on_conn`).
+    ``quiesced`` or later, the reason ``interrupted``, or a ``quiesce_``
+    reason other than ``quiesce_refused``), the same transaction arms the
+    agent's "kept" notice (:func:`record_kept_after_release_on_conn`).
     """
     job_uuid = _job_uuid(job_id)
     async with pool.acquire() as conn, conn.transaction():

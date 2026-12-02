@@ -292,8 +292,11 @@ def configure_job_restore(
     return before, after
 
 
-def idle_release_record(*, phase="released", checksum="abc"):
-    """A whole release record in the store's shape, with its snapshot."""
+def idle_release_record(*, phase="released", checksum="abc", runtime=WORKSPACE_RUNTIME):
+    """A whole release record in the store's shape, with its snapshot.
+
+    ``runtime`` is the Pod the release retired.
+    """
 
     record = asdict(
         IdleReleaseRecord(
@@ -302,7 +305,7 @@ def idle_release_record(*, phase="released", checksum="abc"):
             wait_status="paused",
             episode_id=str(uuid4()),
             episode_revision=1,
-            runtime_incarnation=WORKSPACE_RUNTIME,
+            runtime_incarnation=runtime,
             workspace_generation=str(uuid4()),
             ssh_host_key_fingerprint="SHA256:" + "A" * 43,
             recorded_at="2026-12-02T01:00:00+00:00",
@@ -316,12 +319,18 @@ def idle_release_record(*, phase="released", checksum="abc"):
     return record
 
 
-def configure_released_job_restore(svc, *, phase="released", checksum="abc"):
-    """A restore of a job whose release record is in ``phase``."""
+def configure_released_job_restore(
+    svc, *, phase="released", checksum="abc", runtime=WORKSPACE_RUNTIME
+):
+    """A restore of a job whose release record is in ``phase``.
+
+    The suspended projection names Pod A (``WORKSPACE_RUNTIME``); the record
+    names ``runtime``.
+    """
 
     before, after = configure_job_restore(svc)
     before["context"]["idle_release"] = idle_release_record(
-        phase=phase, checksum=checksum
+        phase=phase, checksum=checksum, runtime=runtime
     )
     assert idle_release_from_context(before["context"]).phase == phase
     return before, after
@@ -1063,22 +1072,26 @@ class TestRestoreWorkspace:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("release", "expected"),
+        ("release", "record_runtime", "expected"),
         [
-            ("released", "abc"),
-            ("none", None),
-            ("settling", None),
-            ("captured", None),
+            ("released", WORKSPACE_RUNTIME, "abc"),
+            # A record left over from an earlier suspension of another Pod.
+            ("released", "99999999-0000-4000-8000-000000000001", None),
+            ("none", None, None),
+            ("settling", WORKSPACE_RUNTIME, None),
+            ("captured", WORKSPACE_RUNTIME, None),
         ],
     )
     async def test_restore_checks_the_checksum_recorded_at_release(
-        self, release, expected
+        self, release, record_runtime, expected
     ):
         svc = make_service()
         if release == "none":
             configure_job_restore(svc)
         else:
-            configure_released_job_restore(svc, phase=release, checksum="abc")
+            configure_released_job_restore(
+                svc, phase=release, checksum="abc", runtime=record_runtime
+            )
         svc._extract_snapshot = AsyncMock(return_value=True)
 
         assert await svc.restore_workspace("some-job-id") is True
@@ -1087,6 +1100,80 @@ class TestRestoreWorkspace:
             svc._extract_snapshot.await_args.kwargs["expected_checksum_sha256"]
             == expected
         )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("claimant", "suspension", "expected"),
+        [
+            # The reservation was made for the record's own suspension.
+            (f"container-restore:{CLEANUP_ID}", {"id": CLEANUP_ID}, "abc"),
+            # The record's Pod was suspended by another suspension.
+            (
+                f"container-restore:{CLEANUP_ID}",
+                {"id": "55555555-0000-4000-8000-000000000002"},
+                None,
+            ),
+            # The record's Pod has no settled suspension.
+            (f"container-restore:{CLEANUP_ID}", None, None),
+            # The reservation does not say which suspension it restores.
+            (None, {"id": CLEANUP_ID}, None),
+        ],
+    )
+    async def test_a_continued_restore_checks_the_checksum_of_its_own_suspension(
+        self, claimant, suspension, expected
+    ):
+        # The projection already shows B; A is known only through the record
+        # and the restore reservation.
+        svc = make_service()
+        current = make_job(
+            job_id="some-job-id",
+            ws_status="ready",
+            pod_ip="10.0.0.99",
+            runtime=SUCCESSOR_RUNTIME,
+            snapshot_restore_required=True,
+            creation_receipt=True,
+        )
+        current["context"]["idle_release"] = idle_release_record(checksum="abc")
+        svc._db.get_job.side_effect = [current, current]
+        provisioner = svc._container_provisioner
+        receipt = dict(provisioner.get_current_workspace_creation_result.return_value)
+        if claimant is not None:
+            receipt["claimed_by"] = claimant
+        provisioner.get_current_workspace_creation_result.return_value = receipt
+        provisioner.get_settled_workspace_suspension.return_value = suspension
+        svc._extract_snapshot = AsyncMock(return_value=True)
+
+        assert await svc.restore_workspace("some-job-id") is True
+
+        provisioner.create_workspace.assert_not_awaited()
+        assert (
+            svc._extract_snapshot.await_args.kwargs["expected_checksum_sha256"]
+            == expected
+        )
+        if claimant is not None:
+            provisioner.get_settled_workspace_suspension.assert_awaited_once_with(
+                WorkspaceOwner.job("some-job-id"),
+                expected_runtime_incarnation=WORKSPACE_RUNTIME,
+            )
+
+    @pytest.mark.asyncio
+    async def test_a_failing_attempt_write_is_not_counted_again(self, restore_record):
+        svc = make_service()
+        configure_released_job_restore(svc)
+        svc._extract_snapshot = AsyncMock(return_value=False)
+        restore_record.attempt.side_effect = RuntimeError("response lost")
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="snapshot extraction failed on restore",
+            max_attempts=ANY,
+        )
+        svc._container_provisioner.release_workspace_restore_work.assert_awaited_once()
+        svc._container_provisioner.complete_workspace_restore_work.assert_not_awaited()
+        svc._db.merge_workspace_container_context_if_runtime.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_vm_restore_failure_still_writes_failed(self, restore_record):

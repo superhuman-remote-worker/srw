@@ -312,17 +312,42 @@ def _archive_sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def _released_archive_checksum(context: Any) -> str | None:
-    """The SHA-256 a finished idle release recorded for the job's archive.
+def _released_archive_checksum(
+    context: Any, *, restored_from: str | None
+) -> str | None:
+    """The SHA-256 a finished idle release recorded for the archive restored.
 
-    Only a whole release record in phase ``released`` names one; the restore
-    of any other suspension has no expected checksum.
+    Only a whole release record in phase ``released`` whose Pod is
+    ``restored_from``, the runtime the restored suspension retired, names
+    one. A record left over from an earlier suspension, and the restore of
+    any other suspension, have no expected checksum.
     """
     record = idle_release_from_context(context)
-    if record is None or record.phase != "released":
+    if (
+        record is None
+        or record.phase != "released"
+        or restored_from is None
+        or record.runtime_incarnation != restored_from
+    ):
         return None
     checksum = idle_release_snapshot(context).get("checksum_sha256")
     return checksum if isinstance(checksum, str) and checksum else None
+
+
+def _restore_operation_id(creation: Any) -> str | None:
+    """The suspension a job restore's creation reservation was made for.
+
+    ``create_workspace`` names a restore's claimant
+    ``container-restore:<settled suspension id>``.
+    """
+    claimant = creation.get("claimed_by") if isinstance(creation, dict) else None
+    prefix = "container-restore:"
+    if not isinstance(claimant, str) or not claimant.startswith(prefix):
+        return None
+    try:
+        return str(UUID(claimant[len(prefix) :]))
+    except ValueError:
+        return None
 
 
 def _thread_is_vm_tier(metadata: dict, ws_ctx: dict, vm_ctx: dict) -> bool:
@@ -457,8 +482,10 @@ class WorkspaceSuspensionService:
         self._vm_provisioner: Optional[Any] = None
         self._agent_provisioner: Optional[Any] = None
         self._workspace_recovery_store: Optional[Any] = None
-        # Job container restores only (restore_workspace). Per instance: a
-        # module-level semaphore binds to the first event loop that waits on it.
+        # Job container restores only (restore_workspace). One limit per
+        # service instance, read once when the service is built: for the
+        # application's module-level singleton that is at import, so a new
+        # SNAPSHOT_RESTORE_CONCURRENCY needs a restart.
         self._restore_slots = asyncio.Semaphore(snapshot_restore_concurrency())
 
     def connect(
@@ -1137,6 +1164,35 @@ class WorkspaceSuspensionService:
     # Restore: create pod → extract snapshot
     # =========================================================================
 
+    async def _continued_restore_source(
+        self,
+        owner: WorkspaceOwner,
+        creation: Any,
+        context: Any,
+    ) -> str | None:
+        """The runtime a continued job restore's suspension retired.
+
+        A continued restore starts from B and no longer sees A. The job's
+        released record names A; it is this restore's when A's settled
+        suspension is the one the restore reservation was made for. None
+        otherwise.
+        """
+        record = idle_release_from_context(context)
+        operation_id = _restore_operation_id(creation)
+        if record is None or record.phase != "released" or operation_id is None:
+            return None
+        suspension = await self._container_provisioner.get_settled_workspace_suspension(
+            owner,
+            expected_runtime_incarnation=record.runtime_incarnation,
+        )
+        if not isinstance(suspension, dict):
+            return None
+        try:
+            suspension_id = str(UUID(str(suspension["id"])))
+        except (KeyError, TypeError, ValueError):
+            return None
+        return record.runtime_incarnation if suspension_id == operation_id else None
+
     async def restore_workspace(self, job_id: str) -> bool:
         """Provision a fresh workspace and extract the S3 snapshot into it.
 
@@ -1150,8 +1206,10 @@ class WorkspaceSuspensionService:
         counted on the job's restore record (``record_restore_attempt``),
         which holds further restores at ``container_restore_max_attempts()``.
         A finished one resets that record and arms the agent's notice
-        (``record_restore_success``). The archive of a released workspace must
-        still be the one its release verified (``expected_checksum_sha256``).
+        (``record_restore_success``). When the job's released record is the
+        suspension being restored, the archive must still be the one that
+        release verified (``expected_checksum_sha256``). One call counts at
+        most one attempt.
         """
         if not self.is_enabled or not self._db:
             return False
@@ -1169,7 +1227,6 @@ class WorkspaceSuspensionService:
 
         ws_ctx = ctx.get("workspace_container", {})
         vm_ctx = ctx.get("vm", {})
-        expected_checksum = _released_archive_checksum(ctx)
         provisioner_type = ws_ctx.get("provisioner")
         if provisioner_type == "docker":
             logger.warning(
@@ -1183,9 +1240,12 @@ class WorkspaceSuspensionService:
             await self._db.merge_vm_context(job_id, {"status": "restoring"})
 
         restored_runtime: str | None = None
+        expected_checksum: str | None = None
         restore_work: dict[str, Any] | None = None
         restore_claimant: str | None = None
         restore_work_finished = False
+        # One counted attempt per call, even when its own write fails.
+        attempt_recorded = False
         restore_owner: WorkspaceOwner | None = None
         try:
             ssh_host = None
@@ -1299,6 +1359,16 @@ class WorkspaceSuspensionService:
                     logger.error("Failed to create pod for restore of job %s", job_id)
                     return False
                 ssh_host = ws_ctx.get("pod_ip")
+                # The archive a release verified, when the job's released
+                # record is this restore's own suspension (first read).
+                expected_checksum = _released_archive_checksum(
+                    ctx,
+                    restored_from=(
+                        retired_runtime
+                        if retired_runtime is not None
+                        else await self._continued_restore_source(owner, creation, ctx)
+                    ),
+                )
 
             if not restoring_vm:
                 restore_owner = WorkspaceOwner.job(job_id)
@@ -1346,6 +1416,7 @@ class WorkspaceSuspensionService:
                     if not ssh_host:
                         error_msg = "no SSH host after provisioning for restore"
                         logger.error("%s (job %s)", error_msg, job_id)
+                        attempt_recorded = True
                         await record_restore_attempt(
                             self._db,
                             job_id=job_id,
@@ -1375,6 +1446,7 @@ class WorkspaceSuspensionService:
                     if not extracted:
                         error_msg = "snapshot extraction failed on restore"
                         logger.error("%s (job %s)", error_msg, job_id)
+                        attempt_recorded = True
                         await record_restore_attempt(
                             self._db,
                             job_id=job_id,
@@ -1431,7 +1503,7 @@ class WorkspaceSuspensionService:
                 await self._db.merge_vm_context(
                     job_id, {"status": "failed", "error": "restore exception"}
                 )
-            elif restored_runtime is not None:
+            elif restored_runtime is not None and not attempt_recorded:
                 await record_restore_attempt(
                     self._db,
                     job_id=job_id,

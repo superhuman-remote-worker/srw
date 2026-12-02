@@ -6,10 +6,12 @@ build jobs that hold a release record; the switch is on only while such a job
 is built, never while a restore record is written.
 """
 
+import asyncio
 import json
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
+import asyncpg
 import pytest
 
 from orchestrator.services.container_idle_release_store import abandon_idle_release
@@ -49,6 +51,18 @@ async def plain_job(db, context=None):
         job_id,
         json.dumps(context if context is not None else {"keep": {"me": 1}}),
     )
+    return job_id
+
+
+async def null_context_job(db):
+    """A job row whose ``context`` is SQL NULL.
+
+    An INSERT stores ``{}`` for NULL (``enforce_job_deliverable_authority``);
+    only an UPDATE can store NULL.
+    """
+    job_id = await plain_job(db)
+    await db.execute("UPDATE jobs SET context=NULL WHERE id=$1", job_id)
+    assert await db.fetchval("SELECT context IS NULL FROM jobs WHERE id=$1", job_id)
     return job_id
 
 
@@ -120,6 +134,74 @@ async def test_an_attempt_keeps_a_bounded_error_and_a_limit_of_at_least_one(db):
     assert stored["last_error"] == "x" * 300
     assert (stored["attempts"], stored["held"]) == (1, True)
     assert_utc_time(stored["held_at"])
+
+
+@pytest.mark.asyncio
+async def test_concurrent_attempts_are_all_counted(db):
+    job_id = await plain_job(db)
+
+    stored = await asyncio.gather(
+        *(attempt(db, job_id, max_attempts=100) for _ in range(8))
+    )
+
+    assert sorted(record["attempts"] for record in stored) == list(range(1, 9))
+    restore = await read_restore_record(db, job_id=str(job_id))
+    assert (restore["attempts"], restore["held"]) == (8, False)
+
+
+# --- a job whose context is NULL ---------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_null_context_reads_as_no_record(db):
+    job_id = await null_context_job(db)
+
+    assert await read_restore_record(db, job_id=str(job_id)) is None
+    assert await reset_restore_hold(db, job_id=str(job_id)) is False
+    assert await clear_restore_notice(db, job_id=str(job_id), notice_id="x") is False
+    assert (await job_row(db, job_id))["context"] is None
+
+
+@pytest.mark.asyncio
+async def test_no_update_of_a_null_context_row_is_accepted(db):
+    # Why the writes below cannot meet their contract on such a row: the
+    # database refuses every UPDATE of it, whatever the statement changes.
+    job_id = await null_context_job(db)
+    for query in (
+        "UPDATE jobs SET status='paused' WHERE id=$1",
+        "UPDATE jobs SET context='{}'::jsonb WHERE id=$1",
+    ):
+        with pytest.raises(
+            asyncpg.InvalidParameterValueError, match="cannot delete from scalar"
+        ):
+            await db.execute(query, job_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(
+    strict=True,
+    raises=asyncpg.InvalidParameterValueError,
+    reason=(
+        "vm_ide_heartbeat_cleanup_is_authorized refuses every UPDATE of a job "
+        "whose context is NULL (cannot delete from scalar); a fix needs a "
+        "migration"
+    ),
+)
+@pytest.mark.parametrize("write", ["attempt", "success", "kept"])
+async def test_writes_on_a_null_context_start_from_the_zero_record(db, write):
+    job_id = await null_context_job(db)
+
+    if write == "attempt":
+        stored = await attempt(db, job_id)
+        assert (stored["attempts"], stored["held"]) == (1, False)
+    elif write == "success":
+        await record_restore_success(db, job_id=str(job_id))
+    else:
+        await record_kept_after_release(db, job_id=str(job_id))
+
+    context = (await job_row(db, job_id))["context"]
+    assert list(context) == [RESTORE_KEY]
+    assert context[RESTORE_KEY]["attempts"] == (1 if write == "attempt" else 0)
 
 
 # --- record_restore_success --------------------------------------------------
@@ -276,6 +358,8 @@ async def test_kept_after_release_arms_the_other_notice(db):
         ("recorded", "quiesce_ssh_failed", True),
         ("recorded", "quiesce_unproven", True),
         ("recorded", "quiesce_credentials", True),
+        # The orchestrator stopped during the quiesce; the program may not have.
+        ("recorded", "interrupted", True),
         ("recorded", "quiesce_refused", False),
         ("recorded", "person_acted", False),
         ("recorded", "authority_unavailable", False),
