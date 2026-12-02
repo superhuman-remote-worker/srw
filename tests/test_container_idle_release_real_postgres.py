@@ -483,6 +483,124 @@ async def test_a_cancels_reclaim_is_not_carried_out_by_the_release(db, cancel):
     assert stored["release_id"] == record.release_id
 
 
+async def job_intents(db, job_id):
+    return await db.fetch(
+        "SELECT intent_generation,admission_source,target_disposition,"
+        "resource_policy,result_kind,claimed_by,settled_at "
+        "FROM managed_repository_workspace_cleanup_intents "
+        "WHERE owner_kind='job' AND owner_id=$1 ORDER BY intent_generation",
+        job_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_pending_automatic_suspension_is_not_carried_out_by_the_release(db):
+    """A release left in ``settling`` whose own settle was never admitted;
+    the lifecycle reaper then admitted its automatic suspension of the same
+    Pod. That intent has the release's shape (suspended, preserve, restore
+    required) and the workspace record says ``retiring_process_zero`` for it
+    too, but it is not the release's: finish_interrupted must not carry it
+    out."""
+    w = await waiting_pod_job(db)
+    record = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+    await db.merge_snapshot_context(
+        str(w.job_id),
+        {"status": "available", "source_type": "pod", **SNAPSHOT},
+    )
+    await advance_to(db, w.job_id, record, "settling")
+    # What the reaper's prepare_workspace_cleanup_intent writes at the
+    # database once the cleanup flag lets it admit (WorkspaceInstanceManager.
+    # _delete_owned), with its capture claim since lapsed.
+    reaped = await db.prepare_managed_repository_workspace_cleanup_intent(
+        str(w.job_id),
+        owner_kind="job",
+        scope="workspace_container",
+        runtime_incarnation=w.runtime,
+        target_disposition="suspended",
+        reclaim_shared_resources=False,
+        pod_uid=w.runtime,
+        resources_captured=False,
+        suspended_at=datetime.now(timezone.utc).isoformat(),
+        snapshot_restore_required=True,
+        admission_source="automatic",
+        automatic_admission_enabled=True,
+        require_idle_owner=True,
+    )
+    assert reaped["admission_source"] == "automatic"
+    context = (await job_row(db, w.job_id))["context"]
+    assert context["workspace_container"]["status"] == "retiring_process_zero"
+
+    outcome = await w.service.finish_interrupted(str(w.job_id))
+
+    assert outcome.state != "released"
+    assert outcome == ReleaseOutcome("skipped", "settle_pending")
+    assert w.cluster.delete_attempts == 0
+    [intent] = await job_intents(db, w.job_id)
+    assert intent["intent_generation"] == reaped["intent_generation"]
+    assert intent["admission_source"] == "automatic"
+    assert intent["result_kind"] is None
+    assert intent["claimed_by"] is None and intent["settled_at"] is None
+    stored = (await job_row(db, w.job_id))["context"]["idle_release"]
+    assert (stored["release_id"], stored["phase"]) == (record.release_id, "settling")
+
+
+@pytest.mark.asyncio
+async def test_a_newer_reclaim_after_the_own_settle_is_not_carried_out(db):
+    """The release's settle was admitted and its Pod delete failed, so the
+    release waits in ``settling``. Between finish_interrupted's read of that
+    intent and its reconcile, the pending-intent sweep settles the intent and
+    a cancel admits a newer reclaim generation for the same runtime. The
+    release finishes on its own settled intent and leaves the reclaim."""
+    w = await waiting_pod_job(db)
+    w.cluster.fail_deletes = True
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "skipped", "settle_pending"
+    )
+    release_id = (await job_row(db, w.job_id))["context"]["idle_release"]["release_id"]
+    [own] = await job_intents(db, w.job_id)
+    assert (own["admission_source"], own["target_disposition"]) == (
+        "explicit",
+        "suspended",
+    )
+    w.cluster.fail_deletes = False
+    reconcile = w.provisioner.reconcile_workspace_cleanup_intent
+    interleaved = []
+
+    async def sweep_and_cancel_first(owner, **kwargs):
+        if not interleaved:
+            interleaved.append(kwargs)
+            swept = await reconcile(
+                owner,
+                expected_runtime_incarnation=w.runtime,
+                intent_generation=own["intent_generation"],
+            )
+            assert swept.settled
+            assert await db.cancel_job(str(w.job_id))
+        return await reconcile(owner, **kwargs)
+
+    w.provisioner.reconcile_workspace_cleanup_intent = sweep_and_cancel_first
+
+    outcome = await w.service.finish_interrupted(str(w.job_id))
+
+    assert interleaved, "the reconcile was not reached"
+    # The release's own settle is what deleted the Pod, once.
+    [delete] = w.cluster.deletes
+    assert delete["body"]["preconditions"]["uid"] == w.runtime
+    own_now, reclaim = await job_intents(db, w.job_id)
+    assert own_now["intent_generation"] == own["intent_generation"]
+    assert own_now["result_kind"] == "settled"
+    assert reclaim["intent_generation"] > own["intent_generation"]
+    assert (reclaim["target_disposition"], reclaim["resource_policy"]) == (
+        "deleted",
+        "terminal_reclaim",
+    )
+    assert reclaim["result_kind"] is None
+    assert reclaim["claimed_by"] is None and reclaim["settled_at"] is None
+    assert outcome == ReleaseOutcome("released", "resumed")
+    stored = (await job_row(db, w.job_id))["context"]["idle_release"]
+    assert (stored["release_id"], stored["phase"]) == (release_id, "released")
+
+
 @pytest.mark.asyncio
 async def test_a_second_attempt_waits_for_the_backoff(db, monkeypatch):
     w = await waiting_pod_job(db)

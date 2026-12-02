@@ -91,21 +91,30 @@ def _decoded(value: Any) -> Any:
     return json.loads(value) if isinstance(value, str) else value
 
 
-def _is_release_settle_intent(intent: Any) -> bool:
-    """A pending cleanup intent with the shape of a release's settle.
+def _release_settle_generation(intent: Any) -> int | None:
+    """The generation of a pending cleanup intent shaped like a release's
+    settle; None for any other intent.
 
     The workspace record says ``retiring_process_zero`` for every admitted
     cleanup of the Pod, and a job's terminal transition turns a pending
-    suspension into a reclaim; only the intent itself tells them apart.
+    suspension into a reclaim; only the intent itself tells them apart. The
+    release admits its settle explicitly; the lifecycle reaper's suspension
+    of the same Pod has the same shape but is admitted ``automatic``.
     """
-    return (
+    if not (
         isinstance(intent, dict)
         and intent.get("result_kind") is None
+        and intent.get("admission_source") == "explicit"
         and intent.get("target_disposition") == "suspended"
         and intent.get("resource_policy") == "preserve"
         and intent.get("snapshot_restore_required") is True
         and not intent.get("reclaim_shared_resources")
-    )
+    ):
+        return None
+    generation = intent.get("intent_generation")
+    if type(generation) is not int or generation <= 0:
+        return None
+    return generation
 
 
 class ContainerIdleReleaseService:
@@ -441,14 +450,21 @@ class ContainerIdleReleaseService:
             return await self._finish(job_id, record, durations)
 
         # The row decides what may be reconciled: only this release's own
-        # admitted settle.
+        # admitted settle, pinned to the generation that was judged so. A
+        # generation that settled since answers ``settled``; one that was
+        # superseded settles nothing.
         job = await self._read_job(job_id)
-        if job is not None and await self._own_settle_admitted(
-            job_id, job["context"], record
-        ):
+        generation = (
+            await self._own_settle_generation(job_id, job["context"], record)
+            if job is not None
+            else None
+        )
+        if generation is not None:
             try:
                 outcome = await self._provisioner.reconcile_workspace_cleanup_intent(
-                    owner, expected_runtime_incarnation=record.runtime_incarnation
+                    owner,
+                    expected_runtime_incarnation=record.runtime_incarnation,
+                    intent_generation=generation,
                 )
             except asyncio.CancelledError:
                 raise
@@ -493,24 +509,26 @@ class ContainerIdleReleaseService:
             and idle_release_settle_admitted(context)
         )
 
-    async def _own_settle_admitted(
+    async def _own_settle_generation(
         self, job_id: str, context: dict, record: IdleReleaseRecord
-    ) -> bool:
-        """This release's settle was admitted, and its intent is still one.
+    ) -> int | None:
+        """The generation of this release's admitted settle; None when the
+        settle was not admitted or the newest intent is not one.
 
         The store's check reads only the workspace record, which a job's
         terminal reclaim or another cleanup of the Pod also sets; the
-        pending intent must still have the shape of a release's settle.
+        newest intent for the Pod must still be pending, admitted
+        explicitly and shaped like a release's settle.
         """
         if not self._own_record_admitted(context, record):
-            return False
+            return None
         intent = await self._db.get_managed_repository_workspace_cleanup_intent(
             job_id,
             owner_kind="job",
             scope="workspace_container",
             runtime_incarnation=record.runtime_incarnation,
         )
-        return _is_release_settle_intent(intent)
+        return _release_settle_generation(intent)
 
     # --- helpers ---------------------------------------------------------------
 

@@ -60,7 +60,9 @@ VERIFIED = {
 DURATION_KEYS = {"quiesce", "capture", "verify", "settle"}
 # The pending intent a release's admitted settle leaves.
 SETTLE_INTENT = {
+    "intent_generation": 7,
     "result_kind": None,
+    "admission_source": "explicit",
     "target_disposition": "suspended",
     "resource_policy": "preserve",
     "snapshot_restore_required": True,
@@ -68,12 +70,17 @@ SETTLE_INTENT = {
 }
 # What a job's terminal transition admits, or turns a pending suspension into.
 TERMINAL_RECLAIM = {
+    "intent_generation": 8,
     "result_kind": None,
+    "admission_source": "explicit",
     "target_disposition": "deleted",
     "resource_policy": "terminal_reclaim",
     "snapshot_restore_required": False,
     "reclaim_shared_resources": True,
 }
+# The lifecycle reaper's suspension of the same Pod: the release's shape,
+# admitted automatically.
+AUTOMATIC_SUSPENSION = {**SETTLE_INTENT, "admission_source": "automatic"}
 
 
 def _iso(moment):
@@ -150,6 +157,7 @@ class World:
         self.pending_intent: dict | None = dict(SETTLE_INTENT)
         self.reconcile_outcome: object = WorkspaceCleanupOutcome("retryable")
         self.reconcile_error: BaseException | None = None
+        self.reconcile_generations: list = []
         self.advanced: list[tuple[str, dict | None]] = []
         self.abandoned: list[tuple[str, dict]] = []
         self.finished: list[tuple[dict, dict]] = []
@@ -234,6 +242,7 @@ class FakeProvisioner:
         self, owner, *, expected_runtime_incarnation, intent_generation=None
     ):
         self.world.calls.append("reconcile")
+        self.world.reconcile_generations.append(intent_generation)
         assert expected_runtime_incarnation == POD_UID
         if self.world.reconcile_error is not None:
             raise self.world.reconcile_error
@@ -1072,6 +1081,13 @@ def _reconciled(world, **kwargs):
     world.reconcile_outcome = WorkspaceCleanupOutcome("settled", 1)
 
 
+def _superseded(world):
+    _settling(world, workspace_status="retiring_process_zero")
+    world.reconcile_outcome = WorkspaceCleanupOutcome(
+        "superseded", SETTLE_INTENT["intent_generation"]
+    )
+
+
 def _reconcile_raises(world):
     _settling(world, age=OLD, workspace_status="retiring_process_zero")
     world.reconcile_error = RuntimeError("apiserver")
@@ -1162,6 +1178,32 @@ FINISH_CASES = {
         ["settled?", "intent?", "age"],
         None,
     ),
+    "automatic_suspension_not_reconciled": (
+        lambda w: _settling(
+            w, workspace_status="retiring_process_zero", intent=AUTOMATIC_SUSPENSION
+        ),
+        ("skipped", "settle_pending"),
+        ["settled?", "intent?", "age"],
+        None,
+    ),
+    "intent_without_generation_not_reconciled": (
+        lambda w: _settling(
+            w,
+            workspace_status="retiring_process_zero",
+            intent={**SETTLE_INTENT, "intent_generation": None},
+        ),
+        ("skipped", "settle_pending"),
+        ["settled?", "intent?", "age"],
+        None,
+    ),
+    # The reconcile acts on the generation that was read; superseded since,
+    # it settles nothing.
+    "admitted_generation_superseded": (
+        _superseded,
+        ("skipped", "settle_pending"),
+        ["settled?", "intent?", "reconcile"],
+        None,
+    ),
     # settling, not admitted.
     "not_admitted_terminal_job": (
         lambda w: _settling(w, status="failed"),
@@ -1220,6 +1262,10 @@ def test_finish_interrupted_branches(world, case):
     assert world.calls == calls
     assert [reason for reason, _ in world.abandoned] == (
         [abandoned] if abandoned else []
+    )
+    # Only the intent that was judged the release's own is reconciled.
+    assert world.reconcile_generations == (
+        [world.pending_intent["intent_generation"]] if "reconcile" in calls else []
     )
     if "finish" in calls:
         # The verified snapshot stays as stored; nothing is measured here.
