@@ -25,7 +25,8 @@ Whenever a step fails, or a person acts in between, the release is dropped
 (:func:`~orchestrator.services.container_idle_release_store.abandon_idle_release`)
 and the Pod stays. A release whose settle the database admitted cannot be
 dropped any more; :meth:`ContainerIdleReleaseService.finish_interrupted`
-finishes it once the Pod is gone.
+finishes it once the Pod is gone, and never carries out a cleanup that is
+not that settle's.
 
 One worker (:meth:`ContainerIdleReleaseService.run`) runs one release at a
 time from a small queue (:meth:`ContainerIdleReleaseService.submit`). The
@@ -50,6 +51,7 @@ from orchestrator.services.container_idle_release_store import (
     abandon_idle_release,
     advance_idle_release,
     finish_idle_release,
+    idle_release_age_seconds,
     idle_release_authority,
     idle_release_from_context,
     idle_release_settle_admitted,
@@ -62,6 +64,7 @@ from orchestrator.services.container_idle_settings import (
 )
 from orchestrator.services.container_provisioner import (
     WorkspaceCleanupOutcome,
+    WorkspaceRuntimeAuthorityError,
     WorkspaceTeardownIdentity,
 )
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
@@ -86,6 +89,23 @@ def _elapsed_ms(started: float) -> int:
 
 def _decoded(value: Any) -> Any:
     return json.loads(value) if isinstance(value, str) else value
+
+
+def _is_release_settle_intent(intent: Any) -> bool:
+    """A pending cleanup intent with the shape of a release's settle.
+
+    The workspace record says ``retiring_process_zero`` for every admitted
+    cleanup of the Pod, and a job's terminal transition turns a pending
+    suspension into a reclaim; only the intent itself tells them apart.
+    """
+    return (
+        isinstance(intent, dict)
+        and intent.get("result_kind") is None
+        and intent.get("target_disposition") == "suspended"
+        and intent.get("resource_policy") == "preserve"
+        and intent.get("snapshot_restore_required") is True
+        and not intent.get("reclaim_shared_resources")
+    )
 
 
 class ContainerIdleReleaseService:
@@ -125,11 +145,16 @@ class ContainerIdleReleaseService:
         return True
 
     async def run(self, shutdown_event: asyncio.Event) -> None:
-        """Run queued releases one at a time until ``shutdown_event`` is set."""
+        """Run queued releases one at a time until ``shutdown_event`` is set.
+
+        A taken item leaves the queued set on every path: after its release,
+        and when it is not run because of the shutdown or a cancellation.
+        """
         while not shutdown_event.is_set():
             item = await self._next_item(shutdown_event)
             if item is None:
                 return
+            # No await between taking the item and this ``try``.
             kind, owner_id = item
             try:
                 if kind == _JOB:
@@ -142,22 +167,24 @@ class ContainerIdleReleaseService:
                 self._queued.discard(item)
 
     async def _next_item(self, shutdown_event: asyncio.Event) -> tuple[str, str] | None:
-        """The next queued item, or None once ``shutdown_event`` is set."""
+        """The next queued item, or None once ``shutdown_event`` is set.
+
+        Nothing is awaited after the getter has taken an item: the item is
+        returned, or it leaves the queued set before this returns or raises.
+        A getter cancelled while it still waits takes no item.
+        """
         getter = asyncio.ensure_future(self._queue.get())
         stopper = asyncio.ensure_future(shutdown_event.wait())
         try:
             await asyncio.wait({getter, stopper}, return_when=asyncio.FIRST_COMPLETED)
         except BaseException:
-            # Cancelled after the item was taken: it is not run, so it may be
-            # submitted again.
             if getter.done() and not getter.cancelled():
                 self._queued.discard(getter.result())
             raise
         finally:
             getter.cancel()
             stopper.cancel()
-            await asyncio.gather(getter, stopper, return_exceptions=True)
-        if getter.cancelled():
+        if not getter.done() or getter.cancelled():
             return None
         item = getter.result()
         if shutdown_event.is_set():
@@ -171,9 +198,12 @@ class ContainerIdleReleaseService:
         """Save the waiting job's home folder, verify it, and retire its Pod.
 
         The switch is read here, once; a later step reads it only to name why
-        it failed.
+        it failed. Returns an outcome for anything but a cancellation.
         """
         job_id = str(job_id)
+        return await self._reported(job_id, self._release_job(job_id), {})
+
+    async def _release_job(self, job_id: str) -> ReleaseOutcome:
         if not container_idle_release_enabled():
             return self._outcome(job_id, "skipped", "switch_off", {})
         if not self._snapshot_service.is_available:
@@ -184,7 +214,7 @@ class ContainerIdleReleaseService:
         )
         if isinstance(recorded, str):
             if recorded == "release_open":
-                return await self.finish_interrupted(job_id)
+                return await self._finish_interrupted(job_id, {})
             return self._outcome(job_id, "skipped", recorded, {})
 
         durations: dict[str, int] = {}
@@ -204,7 +234,6 @@ class ContainerIdleReleaseService:
     ) -> ReleaseOutcome:
         """Steps 2 to 6 of one release; every failure drops it."""
         owner = WorkspaceOwner.job(job_id)
-        authority = self._capture_authority(job_id, record)
 
         identity = await self._pod_identity(owner, record)
         if identity is None:
@@ -214,7 +243,18 @@ class ContainerIdleReleaseService:
 
         # The quiesce stops a person's processes: it runs only while the
         # record is still the authority.
-        if not await authority():
+        try:
+            allowed = await self._read_authority(job_id, record)
+        except Exception:
+            logger.warning(
+                "Idle release authority of job %s could not be read before the quiesce",
+                job_id,
+                exc_info=True,
+            )
+            return await self._abandon(
+                job_id, record, "authority_unavailable", durations
+            )
+        if not allowed:
             reason = await self._stopped_reason(job_id, record, authority=False)
             return await self._abandon(job_id, record, reason, durations)
         started = time.monotonic()
@@ -240,7 +280,7 @@ class ContainerIdleReleaseService:
             entity_type="jobs",
             expected_host_key_fingerprint=record.ssh_host_key_fingerprint,
             strict_terminal=True,
-            capture_authority=authority,
+            capture_authority=self._capture_authority(job_id, record),
         )
         durations["capture"] = _elapsed_ms(started)
         if captured is not True:
@@ -310,14 +350,11 @@ class ContainerIdleReleaseService:
         # False is both "refused" and "admitted, the Pod is not gone yet";
         # the job's row tells them apart.
         job = await self._read_job(job_id)
-        context = job["context"] if job is not None else {}
-        stored = idle_release_from_context(context)
-        if (
-            stored is not None
-            and stored.release_id == record.release_id
-            and idle_release_settle_admitted(context)
-        ):
-            return await self._finish_interrupted(job_id, durations)
+        if job is not None and self._own_record_admitted(job["context"], record):
+            # The state after an error there is not known: nothing is dropped.
+            return await self._reported(
+                job_id, self._finish_interrupted(job_id, durations), durations
+            )
         if job is None or job["status"] in _TERMINAL_JOB_STATUSES:
             return await self._abandon(job_id, record, "owner_ended", durations)
         reason = await self._stopped_reason(job_id, record, fallback="settle_refused")
@@ -330,14 +367,24 @@ class ContainerIdleReleaseService:
 
         The teardown identity (Pod, claim, Service) carries no address and no
         host key; the runtime attestation reads both from the running Pod.
-        Each raises on an ambiguous answer.
+        A Pod that was replaced, is gone or is not ready makes either call
+        refuse (``WorkspaceRuntimeAuthorityError``): that is a changed
+        identity too. Any other error is raised.
         """
-        identity = await self._provisioner.capture_workspace_teardown_identity(
-            owner, expected_runtime_incarnation=record.runtime_incarnation
-        )
-        if not isinstance(identity, WorkspaceTeardownIdentity):
+        try:
+            identity = await self._provisioner.capture_workspace_teardown_identity(
+                owner, expected_runtime_incarnation=record.runtime_incarnation
+            )
+            if not isinstance(identity, WorkspaceTeardownIdentity):
+                return None
+            attestation = await self._provisioner.attest_workspace_runtime(owner)
+        except WorkspaceRuntimeAuthorityError as exc:
+            logger.info(
+                "Pod of job %s is not the one its release recorded: %s",
+                owner.id,
+                exc,
+            )
             return None
-        attestation = await self._provisioner.attest_workspace_runtime(owner)
         if attestation.runtime_incarnation != identity.pod_uid:
             return None
         identity = replace(
@@ -359,29 +406,30 @@ class ContainerIdleReleaseService:
     async def finish_interrupted(self, job_id: str) -> ReleaseOutcome:
         """Finish or drop the release a job's record says is open.
 
-        A settle the database admitted is finished, never dropped, however
-        old. An earlier phase is left alone while it is younger than
-        :data:`IDLE_RELEASE_STALE_SECONDS` and dropped as ``interrupted``
-        after that. The switch is not read.
+        A settle the database admitted for this release is finished, never
+        dropped, however old; no other cleanup is carried out. A release
+        that was not admitted is dropped once its job has ended or it is
+        :data:`IDLE_RELEASE_STALE_SECONDS` old (on the database's clock).
+        The switch is not read. Returns an outcome for anything but a
+        cancellation.
         """
-        return await self._finish_interrupted(str(job_id), {})
+        job_id = str(job_id)
+        return await self._reported(job_id, self._finish_interrupted(job_id, {}), {})
 
     async def _finish_interrupted(
         self, job_id: str, durations: dict[str, int]
     ) -> ReleaseOutcome:
         job = await self._read_job(job_id)
-        context = job["context"] if job is not None else {}
-        record = idle_release_from_context(context)
+        record = idle_release_from_context(job["context"] if job is not None else {})
         if record is None:
             return self._outcome(job_id, "skipped", "no_record", durations)
         if record.phase == "released":
             return self._outcome(job_id, "skipped", "already_released", durations)
-        if job["status"] in _TERMINAL_JOB_STATUSES:
-            return await self._abandon(job_id, record, "owner_ended", durations)
-        young = self._is_young(record)
 
         if record.phase != "settling":
-            if young:
+            if job["status"] in _TERMINAL_JOB_STATUSES:
+                return await self._abandon(job_id, record, "owner_ended", durations)
+            if await self._is_young(job_id, record):
                 return self._outcome(job_id, "skipped", "release_open", durations)
             return await self._abandon(job_id, record, "interrupted", durations)
 
@@ -389,7 +437,15 @@ class ContainerIdleReleaseService:
         settled = await self._provisioner.get_settled_workspace_suspension(
             owner, expected_runtime_incarnation=record.runtime_incarnation
         )
-        if not isinstance(settled, dict):
+        if isinstance(settled, dict):
+            return await self._finish(job_id, record, durations)
+
+        # The row decides what may be reconciled: only this release's own
+        # admitted settle.
+        job = await self._read_job(job_id)
+        if job is not None and await self._own_settle_admitted(
+            job_id, job["context"], record
+        ):
             try:
                 outcome = await self._provisioner.reconcile_workspace_cleanup_intent(
                     owner, expected_runtime_incarnation=record.runtime_incarnation
@@ -398,18 +454,24 @@ class ContainerIdleReleaseService:
                 raise
             except Exception:
                 logger.warning(
-                    "Cleanup of released job %s could not be reconciled",
+                    "Settle of the idle release of job %s could not be reconciled",
                     job_id,
                     exc_info=True,
                 )
                 outcome = None
-            if not (isinstance(outcome, WorkspaceCleanupOutcome) and outcome.settled):
-                job = await self._read_job(job_id)
-                context = job["context"] if job is not None else {}
-                if idle_release_settle_admitted(context) or young:
-                    # Admitted: the pending-intent sweep deletes the Pod.
-                    return self._outcome(job_id, "skipped", "settle_pending", durations)
-                return await self._abandon(job_id, record, "interrupted", durations)
+            if isinstance(outcome, WorkspaceCleanupOutcome) and outcome.settled:
+                return await self._finish(job_id, record, durations)
+            # Admitted: the pending-intent sweep deletes the Pod.
+            return self._outcome(job_id, "skipped", "settle_pending", durations)
+        if job is None or job["status"] in _TERMINAL_JOB_STATUSES:
+            return await self._abandon(job_id, record, "owner_ended", durations)
+        if await self._is_young(job_id, record):
+            return self._outcome(job_id, "skipped", "settle_pending", durations)
+        return await self._abandon(job_id, record, "interrupted", durations)
+
+    async def _finish(
+        self, job_id: str, record: IdleReleaseRecord, durations: dict[str, int]
+    ) -> ReleaseOutcome:
         # The verified snapshot stays as stored at ``verified``.
         await finish_idle_release(
             self._db,
@@ -420,23 +482,77 @@ class ContainerIdleReleaseService:
         )
         return self._outcome(job_id, "released", "resumed", durations)
 
+    @staticmethod
+    def _own_record_admitted(context: dict, record: IdleReleaseRecord) -> bool:
+        """The stored record is ``record`` and the store counts its settle as
+        admitted (its Pod is being or has been deleted)."""
+        stored = idle_release_from_context(context)
+        return (
+            stored is not None
+            and stored.release_id == record.release_id
+            and idle_release_settle_admitted(context)
+        )
+
+    async def _own_settle_admitted(
+        self, job_id: str, context: dict, record: IdleReleaseRecord
+    ) -> bool:
+        """This release's settle was admitted, and its intent is still one.
+
+        The store's check reads only the workspace record, which a job's
+        terminal reclaim or another cleanup of the Pod also sets; the
+        pending intent must still have the shape of a release's settle.
+        """
+        if not self._own_record_admitted(context, record):
+            return False
+        intent = await self._db.get_managed_repository_workspace_cleanup_intent(
+            job_id,
+            owner_kind="job",
+            scope="workspace_container",
+            runtime_incarnation=record.runtime_incarnation,
+        )
+        return _is_release_settle_intent(intent)
+
     # --- helpers ---------------------------------------------------------------
+
+    async def _reported(
+        self,
+        job_id: str,
+        work: Awaitable[ReleaseOutcome],
+        durations: dict[str, int],
+    ) -> ReleaseOutcome:
+        """``work``'s outcome; an unexpected error is reported, not raised.
+
+        The state such an error left is not known, so nothing is dropped:
+        the outcome is ``skipped`` / ``error_<type>``.
+        """
+        try:
+            return await work
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Idle release of job %s stopped on an error", job_id)
+            return self._outcome(
+                job_id, "skipped", "error_" + type(exc).__name__, durations
+            )
+
+    async def _read_authority(self, job_id: str, record: IdleReleaseRecord) -> bool:
+        return (
+            await idle_release_authority(
+                self._db, job_id=job_id, release_id=record.release_id
+            )
+            is True
+        )
 
     def _capture_authority(
         self, job_id: str, record: IdleReleaseRecord
     ) -> Callable[[], Awaitable[bool]]:
-        """Whether the release may go on; False when it cannot be read."""
+        """The authority for the capture: False when it cannot be read."""
         logged = False
 
         async def authority() -> bool:
             nonlocal logged
             try:
-                return (
-                    await idle_release_authority(
-                        self._db, job_id=job_id, release_id=record.release_id
-                    )
-                    is True
-                )
+                return await self._read_authority(job_id, record)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -444,7 +560,7 @@ class ContainerIdleReleaseService:
                     logged = True
                     logger.warning(
                         "Idle release authority of job %s could not be read; "
-                        "the release stops",
+                        "the capture stops",
                         job_id,
                         exc_info=True,
                     )
@@ -463,12 +579,21 @@ class ContainerIdleReleaseService:
         """Why a step that needed the authority did not go on.
 
         The switch goes first: turned off, the tick ends the episode, which
-        also takes the authority away.
+        also takes the authority away. An authority that cannot be read is
+        ``authority_unavailable``, not a person's act.
         """
         if not container_idle_release_enabled():
             return "switch_off"
         if authority is None:
-            authority = await self._capture_authority(job_id, record)()
+            try:
+                authority = await self._read_authority(job_id, record)
+            except Exception:
+                logger.warning(
+                    "Idle release authority of job %s could not be read",
+                    job_id,
+                    exc_info=True,
+                )
+                return "authority_unavailable"
         return fallback if authority else "person_acted"
 
     async def _advance(
@@ -494,10 +619,13 @@ class ContainerIdleReleaseService:
         reason: str,
         durations: dict[str, int],
     ) -> ReleaseOutcome:
-        """Drop the release; a record the store will not drop stays.
+        """Drop the release; when the store refuses, say why from the row.
 
-        The store refuses a record whose settle the database admitted:
-        ``finish_interrupted`` finishes it later.
+        Refused with this release's record still stored and its settle
+        admitted, the release waits for ``finish_interrupted``
+        (``settle_pending``). Refused otherwise, the record is no longer
+        this release's: replaced, dropped by someone else, or its job's row
+        is gone (``record_gone``).
         """
         if await abandon_idle_release(
             self._db,
@@ -507,7 +635,12 @@ class ContainerIdleReleaseService:
             durations_ms=durations,
         ):
             return self._outcome(job_id, "abandoned", reason, durations)
-        return self._outcome(job_id, "skipped", "settle_pending", durations)
+        job = await self._read_job(job_id)
+        if job is not None and self._own_record_admitted(job["context"], record):
+            state = "settle_pending"
+        else:
+            state = "record_gone"
+        return self._outcome(job_id, "skipped", state, durations, not_dropped=reason)
 
     async def _read_job(self, job_id: str) -> dict | None:
         """The job's status and decoded ``context``; None when it is gone."""
@@ -525,21 +658,32 @@ class ContainerIdleReleaseService:
         snapshot = job["context"].get("snapshot") if job is not None else None
         return snapshot if isinstance(snapshot, dict) else {}
 
-    @staticmethod
-    def _is_young(record: IdleReleaseRecord) -> bool:
-        recorded_at = datetime.fromisoformat(record.recorded_at)
-        age = (datetime.now(timezone.utc) - recorded_at).total_seconds()
-        return age < IDLE_RELEASE_STALE_SECONDS
+    async def _is_young(self, job_id: str, record: IdleReleaseRecord) -> bool:
+        """Younger than the stale age on the database's clock.
+
+        A record that is no longer this release's counts as old: the drop
+        that follows is refused and says so.
+        """
+        age = await idle_release_age_seconds(
+            self._db, job_id=job_id, release_id=record.release_id
+        )
+        return age is not None and age < IDLE_RELEASE_STALE_SECONDS
 
     @staticmethod
     def _outcome(
-        job_id: str, state: str, reason: str, durations: dict[str, int]
+        job_id: str,
+        state: str,
+        reason: str,
+        durations: dict[str, int],
+        *,
+        not_dropped: str | None = None,
     ) -> ReleaseOutcome:
         logger.info(
-            "Idle release of job %s: %s (%s), durations_ms=%s",
+            "Idle release of job %s: %s (%s)%s, durations_ms=%s",
             job_id,
             state,
             reason,
+            f", not dropped as {not_dropped}" if not_dropped else "",
             dict(durations),
         )
         return ReleaseOutcome(state, reason)

@@ -1,9 +1,11 @@
 """The release service's order of steps and its reasons, every collaborator faked.
 
 The store functions, the provisioner, the snapshot service, the suspension
-service and the quiesce are recorders that share one call list. The quiesce
-is always the recorder: no test here runs the real quiesce, its program or
-its remote command.
+service and the quiesce are recorders that share one call list. The store
+fakes answer as the real store does: an advance or an abandon of a record
+that is not this release's is refused, and so is the abandon of a settle the
+database admitted. The quiesce is always the recorder: no test here runs the
+real quiesce, its program or its remote command.
 """
 
 from __future__ import annotations
@@ -23,12 +25,16 @@ from orchestrator.services.container_idle_release import (
     ReleaseOutcome,
 )
 from orchestrator.services.container_idle_release_store import (
+    IDLE_RELEASE_PHASES,
     IDLE_RELEASE_STALE_SECONDS,
     IdleReleaseRecord,
+    idle_release_from_context,
+    idle_release_settle_admitted,
 )
 from orchestrator.services.container_provisioner import (
     WorkspaceCleanupOutcome,
     WorkspaceRuntimeAttestation,
+    WorkspaceRuntimeAuthorityError,
     WorkspaceTeardownIdentity,
 )
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
@@ -52,6 +58,22 @@ VERIFIED = {
     "created_at": "2026-12-02T03:00:00+00:00",
 }
 DURATION_KEYS = {"quiesce", "capture", "verify", "settle"}
+# The pending intent a release's admitted settle leaves.
+SETTLE_INTENT = {
+    "result_kind": None,
+    "target_disposition": "suspended",
+    "resource_policy": "preserve",
+    "snapshot_restore_required": True,
+    "reclaim_shared_resources": False,
+}
+# What a job's terminal transition admits, or turns a pending suspension into.
+TERMINAL_RECLAIM = {
+    "result_kind": None,
+    "target_disposition": "deleted",
+    "resource_policy": "terminal_reclaim",
+    "snapshot_restore_required": False,
+    "reclaim_shared_resources": True,
+}
 
 
 def _iso(moment):
@@ -78,6 +100,7 @@ class World:
     def __init__(self):
         self.calls: list[str] = []
         self.reads = 0
+        self.job_missing = False
         self.status = "pending_review"
         self.context = {
             "workspace_container": {
@@ -87,14 +110,15 @@ class World:
             }
         }
         self.record = a_record()
-        self.record_answer: IdleReleaseRecord | str = self.record
+        self.record_answer: IdleReleaseRecord | str | BaseException = self.record
         # Answers of idle_release_authority, in order; the last one repeats.
-        self.authority = [True]
+        # An exception in the list is raised.
+        self.authority: list = [True]
         self.authority_calls: list[tuple[str, str]] = []
-        self.authority_error: BaseException | None = None
         self.identity = WorkspaceTeardownIdentity(
             pod_uid=POD_UID, pvc_uid=None, service_uid=None
         )
+        self.identity_error: BaseException | None = None
         self.identity_calls: list[dict] = []
         self.during_identity = None
         self.attestation = WorkspaceRuntimeAttestation(
@@ -106,9 +130,11 @@ class World:
             pod_ip=POD_IP,
             port=30022,
         )
+        self.attest_error: BaseException | None = None
         self.quiesce_answer = QuiesceResult(True, "ok", 0)
         self.quiesce_error: BaseException | None = None
         self.quiesce_calls: list[dict] = []
+        self.during_quiesce = None
         self.during_capture = None
         self.capture_result = True
         self.capture_writes: dict | None = dict(SNAPSHOT)
@@ -120,11 +146,11 @@ class World:
         self.settle_result = True
         self.settle_calls: list[dict] = []
         self.settled_intent: dict | None = None
+        self.settled_error: BaseException | None = None
+        self.pending_intent: dict | None = dict(SETTLE_INTENT)
         self.reconcile_outcome: object = WorkspaceCleanupOutcome("retryable")
         self.reconcile_error: BaseException | None = None
-        self.advance_result = True
         self.advanced: list[tuple[str, dict | None]] = []
-        self.abandon_result = True
         self.abandoned: list[tuple[str, dict]] = []
         self.finished: list[tuple[dict, dict]] = []
         self.finish_error: BaseException | None = None
@@ -135,6 +161,10 @@ class World:
     def set_workspace(self, **fields):
         self.context["workspace_container"].update(fields)
 
+    def stored_is(self, release_id):
+        stored = idle_release_from_context(self.context)
+        return stored is not None and stored.release_id == release_id
+
 
 class FakeDB:
     def __init__(self, world):
@@ -143,11 +173,25 @@ class FakeDB:
     async def get_job(self, job_id):
         self.world.reads += 1
         assert job_id == JOB_ID
+        if self.world.job_missing:
+            return None
         return {
             "id": job_id,
             "status": self.world.status,
             "context": copy.deepcopy(self.world.context),
         }
+
+    async def get_managed_repository_workspace_cleanup_intent(
+        self, owner_id, *, owner_kind, scope, runtime_incarnation
+    ):
+        self.world.calls.append("intent?")
+        assert (owner_id, owner_kind, scope, runtime_incarnation) == (
+            JOB_ID,
+            "job",
+            "workspace_container",
+            POD_UID,
+        )
+        return self.world.pending_intent
 
 
 class FakeProvisioner:
@@ -166,11 +210,15 @@ class FakeProvisioner:
         )
         if self.world.during_identity is not None:
             self.world.during_identity()
+        if self.world.identity_error is not None:
+            raise self.world.identity_error
         return self.world.identity
 
     async def attest_workspace_runtime(self, owner):
         self.world.calls.append("attest")
         assert owner == WorkspaceOwner.job(JOB_ID)
+        if self.world.attest_error is not None:
+            raise self.world.attest_error
         return self.world.attestation
 
     async def get_settled_workspace_suspension(
@@ -178,6 +226,8 @@ class FakeProvisioner:
     ):
         self.world.calls.append("settled?")
         assert expected_runtime_incarnation == POD_UID
+        if self.world.settled_error is not None:
+            raise self.world.settled_error
         return self.world.settled_intent
 
     async def reconcile_workspace_cleanup_intent(
@@ -240,6 +290,8 @@ def world(monkeypatch):
     async def record_idle_release(pool, *, job_id, wait_seconds):
         world.calls.append("record")
         assert job_id == JOB_ID and wait_seconds == 900
+        if isinstance(world.record_answer, BaseException):
+            raise world.record_answer
         if isinstance(world.record_answer, IdleReleaseRecord):
             world.store_record(world.record_answer)
         return world.record_answer
@@ -247,36 +299,62 @@ def world(monkeypatch):
     async def idle_release_authority(pool, *, job_id, release_id):
         world.calls.append("authority")
         world.authority_calls.append((job_id, release_id))
-        if world.authority_error is not None:
-            raise world.authority_error
-        return (
+        answer = (
             world.authority.pop(0) if len(world.authority) > 1 else world.authority[0]
         )
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
 
+    async def idle_release_age_seconds(pool, *, job_id, release_id):
+        world.calls.append("age")
+        if not world.stored_is(release_id):
+            return None
+        recorded_at = datetime.fromisoformat(
+            world.context["idle_release"]["recorded_at"]
+        )
+        return (datetime.now(timezone.utc) - recorded_at).total_seconds()
+
+    # As the store: only the record's own next phase is written.
     async def advance_idle_release(pool, *, job_id, release_id, phase, detail=None):
         world.calls.append(f"advance:{phase}")
         world.advanced.append((phase, detail))
-        if world.advance_result:
-            world.context["idle_release"].update({**(detail or {}), "phase": phase})
-        return world.advance_result
+        if not world.stored_is(release_id):
+            return False
+        stored = world.context["idle_release"]
+        if IDLE_RELEASE_PHASES.index(stored["phase"]) + 1 != IDLE_RELEASE_PHASES.index(
+            phase
+        ):
+            return False
+        stored.update({**(detail or {}), "phase": phase})
+        return True
 
+    # As the store: refused for a record that is not this release's, a
+    # released one, a settle the database admitted, and a row that is gone.
     async def abandon_idle_release(pool, *, job_id, release_id, reason, durations_ms):
         world.calls.append("abandon")
         world.abandoned.append((reason, dict(durations_ms)))
-        if world.abandon_result:
-            world.context["last_idle_release"] = {
-                **world.context.pop("idle_release"),
-                "outcome": "abandoned",
-                "reason": reason,
-            }
-        return world.abandon_result
+        if (
+            world.job_missing
+            or not world.stored_is(release_id)
+            or world.context["idle_release"]["phase"] == "released"
+            or idle_release_settle_admitted(world.context)
+        ):
+            return False
+        world.context["last_idle_release"] = {
+            **world.context.pop("idle_release"),
+            "outcome": "abandoned",
+            "reason": reason,
+        }
+        return True
 
     async def finish_idle_release(pool, *, job_id, release_id, snapshot, durations_ms):
         world.calls.append("finish")
         world.finished.append((dict(snapshot), dict(durations_ms)))
         if world.finish_error is not None:
             raise world.finish_error
-        world.context["idle_release"]["phase"] = "released"
+        if world.stored_is(release_id):
+            world.context["idle_release"]["phase"] = "released"
 
     async def quiesce_job_workspace(
         *, host, port, host_key_fingerprint, timeout_seconds=60.0
@@ -285,6 +363,8 @@ def world(monkeypatch):
         world.quiesce_calls.append(
             {"host": host, "port": port, "host_key_fingerprint": host_key_fingerprint}
         )
+        if world.during_quiesce is not None:
+            world.during_quiesce()
         if world.quiesce_error is not None:
             raise world.quiesce_error
         return world.quiesce_answer
@@ -292,6 +372,7 @@ def world(monkeypatch):
     for name, fake in (
         ("record_idle_release", record_idle_release),
         ("idle_release_authority", idle_release_authority),
+        ("idle_release_age_seconds", idle_release_age_seconds),
         ("advance_idle_release", advance_idle_release),
         ("abandon_idle_release", abandon_idle_release),
         ("finish_idle_release", finish_idle_release),
@@ -312,6 +393,10 @@ def service_for(world):
 
 def run(coro):
     return asyncio.run(coro)
+
+
+def errors_logged(caplog):
+    return [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 # --- before the record -------------------------------------------------------
@@ -347,7 +432,7 @@ def test_an_open_record_is_handed_to_finish_interrupted(world):
     world.record_answer = "release_open"
     outcome = run(service_for(world).release_job(JOB_ID))
     assert outcome == ReleaseOutcome("skipped", "release_open")
-    assert world.calls == ["record"]
+    assert world.calls == ["record", "age"]
 
 
 # --- the whole release ---------------------------------------------------------
@@ -396,6 +481,7 @@ def test_steps_run_in_the_fixed_order(world):
     assert set(durations) == DURATION_KEYS
     assert all(type(value) is int and value >= 0 for value in durations.values())
     assert world.abandoned == []
+    assert world.context["idle_release"]["phase"] == "released"
 
 
 def test_capture_is_strict_from_the_exact_pod(world):
@@ -434,7 +520,7 @@ def test_the_capture_authority_says_no_when_it_cannot_be_read(world, caplog):
     run(service_for(world).release_job(JOB_ID))
     authority = world.capture_calls[0]["capture_authority"]
 
-    world.authority_error = ConnectionError("database gone")
+    world.authority = [ConnectionError("database gone")]
     with caplog.at_level(logging.WARNING, logger=release_module.logger.name):
         assert run(authority()) is False
         assert run(authority()) is False
@@ -467,6 +553,22 @@ def _no_identity(world):
     world.identity = None
 
 
+def _capture_refuses(world):
+    world.identity_error = WorkspaceRuntimeAuthorityError(
+        "workspace Pod changed before cleanup intent capture"
+    )
+
+
+def _attestation_refuses(world):
+    world.attest_error = WorkspaceRuntimeAuthorityError(
+        "workspace Pod is not exactly Kubernetes-ready"
+    )
+
+
+def _attestation_breaks(world):
+    world.attest_error = RuntimeError("Kubernetes exec transport is unavailable")
+
+
 def _a_volume(world):
     world.identity = replace(world.identity, pvc_uid=str(uuid4()))
 
@@ -487,6 +589,10 @@ def _switch_off_before_quiesce(world, monkeypatch):
     world.during_identity = switch_off
 
 
+def _authority_unreadable_before_quiesce(world):
+    world.authority = [ConnectionError("database gone")]
+
+
 def _capture_failed(world):
     world.capture_result = False
     world.capture_writes = {"status": "capture_failed", "error": "rc=2"}
@@ -495,6 +601,12 @@ def _capture_failed(world):
 def _person_during_capture(world):
     # The check before the quiesce passes; the person acts during the capture.
     world.authority = [True, False]
+    world.capture_result = False
+    world.capture_writes = {"status": "capturing"}
+
+
+def _authority_unreadable_after_capture(world):
+    world.authority = [True, ConnectionError("database gone")]
     world.capture_result = False
     world.capture_writes = {"status": "capturing"}
 
@@ -573,11 +685,22 @@ def _quiesce_raises(world):
     world.quiesce_error = RuntimeError("ssh exploded")
 
 
+def _phase_moved_during_quiesce(world):
+    # The record is still this release's, in a phase the advance does not
+    # follow from.
+    world.during_quiesce = lambda: world.context["idle_release"].update(
+        phase="captured"
+    )
+
+
 AFTER_IDENTITY = ["record", "identity", "attest"]
 AFTER_QUIESCE = AFTER_IDENTITY + ["authority", "quiesce", "advance:quiesced"]
 AFTER_CAPTURE = AFTER_QUIESCE + ["capture"]
 AFTER_VERIFY = AFTER_CAPTURE + ["advance:captured", "verify"]
 AT_SETTLE = AFTER_VERIFY + ["advance:verified", "advance:settling", "settle"]
+QUIESCE_ONLY = {"quiesce"}
+UP_TO_CAPTURE = {"quiesce", "capture"}
+UP_TO_VERIFY = {"quiesce", "capture", "verify"}
 
 ABANDON_CASES = {
     # id: (setup, reason, calls before the abandon, duration keys)
@@ -606,6 +729,24 @@ ABANDON_CASES = {
         ["record", "identity"],
         set(),
     ),
+    "identity_changed_capture_refused": (
+        _capture_refuses,
+        "identity_changed",
+        ["record", "identity"],
+        set(),
+    ),
+    "identity_changed_attestation_refused": (
+        _attestation_refuses,
+        "identity_changed",
+        AFTER_IDENTITY,
+        set(),
+    ),
+    "error_from_attestation": (
+        _attestation_breaks,
+        "error_RuntimeError",
+        AFTER_IDENTITY,
+        set(),
+    ),
     "has_volume": (_a_volume, "has_volume", AFTER_IDENTITY, set()),
     "person_acted_before_quiesce": (
         _person_before_quiesce,
@@ -619,59 +760,72 @@ ABANDON_CASES = {
         AFTER_IDENTITY + ["authority"],
         set(),
     ),
+    "authority_unavailable_before_quiesce": (
+        _authority_unreadable_before_quiesce,
+        "authority_unavailable",
+        AFTER_IDENTITY + ["authority"],
+        set(),
+    ),
     "quiesce_survivors": (
         _quiesce_survivors,
         "quiesce_survivors",
         AFTER_IDENTITY + ["authority", "quiesce"],
-        {"quiesce"},
+        QUIESCE_ONLY,
+    ),
+    "record_changed": (
+        _phase_moved_during_quiesce,
+        "record_changed",
+        AFTER_QUIESCE,
+        QUIESCE_ONLY,
     ),
     "capture_failed": (
         _capture_failed,
         "capture_failed",
         AFTER_CAPTURE + ["authority"],
-        {"quiesce", "capture"},
+        UP_TO_CAPTURE,
     ),
     "person_acted": (
         _person_during_capture,
         "person_acted",
         AFTER_CAPTURE + ["authority"],
-        {"quiesce", "capture"},
+        UP_TO_CAPTURE,
+    ),
+    "authority_unavailable_after_capture": (
+        _authority_unreadable_after_capture,
+        "authority_unavailable",
+        AFTER_CAPTURE + ["authority"],
+        UP_TO_CAPTURE,
     ),
     "switch_off": (
         _switch_off_during_capture,
         "switch_off",
         AFTER_CAPTURE,
-        {"quiesce", "capture"},
+        UP_TO_CAPTURE,
     ),
     "capture_failed_no_available_record": (
         _capture_left_no_available_record,
         "capture_failed",
         AFTER_CAPTURE + ["advance:captured"],
-        {"quiesce", "capture"},
+        UP_TO_CAPTURE,
     ),
     "capture_failed_no_checksum": (
         _capture_left_no_checksum,
         "capture_failed",
         AFTER_CAPTURE + ["advance:captured"],
-        {"quiesce", "capture"},
+        UP_TO_CAPTURE,
     ),
-    "verify_failed": (
-        _verify_failed,
-        "verify_failed",
-        AFTER_VERIFY,
-        {"quiesce", "capture", "verify"},
-    ),
+    "verify_failed": (_verify_failed, "verify_failed", AFTER_VERIFY, UP_TO_VERIFY),
     "snapshot_changed": (
         _snapshot_changed,
         "snapshot_changed",
         AFTER_VERIFY,
-        {"quiesce", "capture", "verify"},
+        UP_TO_VERIFY,
     ),
     "snapshot_changed_gone": (
         _snapshot_gone_after_verify,
         "snapshot_changed",
         AFTER_VERIFY,
-        {"quiesce", "capture", "verify"},
+        UP_TO_VERIFY,
     ),
     "settle_refused": (
         _settle_refused,
@@ -726,6 +880,19 @@ def test_a_release_is_dropped_with_its_reason(world, monkeypatch, case):
     settled = "settle" in world.calls
     assert settled == (duration_keys == DURATION_KEYS)
     assert "finish" not in world.calls
+    assert "idle_release" not in world.context
+    assert world.context["last_idle_release"]["reason"] == reason
+
+
+def test_a_refused_identity_is_logged_without_a_traceback(world, caplog):
+    _attestation_refuses(world)
+    with caplog.at_level(logging.INFO, logger=release_module.logger.name):
+        outcome = run(service_for(world).release_job(JOB_ID))
+    assert outcome == ReleaseOutcome("abandoned", "identity_changed")
+    [refused] = [r for r in caplog.records if "not the one" in r.getMessage()]
+    assert refused.levelno == logging.INFO and refused.exc_info is None
+    assert "not exactly Kubernetes-ready" in refused.getMessage()
+    assert errors_logged(caplog) == []
 
 
 def test_an_exception_is_logged_with_its_traceback(world, caplog):
@@ -733,7 +900,7 @@ def test_an_exception_is_logged_with_its_traceback(world, caplog):
     with caplog.at_level(logging.INFO, logger=release_module.logger.name):
         outcome = run(service_for(world).release_job(JOB_ID))
     assert outcome == ReleaseOutcome("abandoned", "error_RuntimeError")
-    [error] = [r for r in caplog.records if r.levelno == logging.ERROR]
+    [error] = errors_logged(caplog)
     assert error.exc_info is not None and error.exc_info[0] is RuntimeError
 
 
@@ -745,11 +912,14 @@ def test_cancellation_is_not_a_failure(world):
     assert world.context["idle_release"]["release_id"] == world.record.release_id
 
 
-def test_an_abandon_the_store_refuses_leaves_the_record(world):
-    # The settle was admitted, then the last write failed: the store will not
-    # drop the record, so the release waits for finish_interrupted.
+# --- an abandon the store refuses ---------------------------------------------
+
+
+def test_an_abandon_refused_after_an_admitted_settle_is_settle_pending(world):
+    # The settle was admitted and the Pod deleted, then the last write
+    # failed: the store will not drop the record.
+    world.during_settle = lambda: world.set_workspace(status="suspended")
     world.finish_error = ConnectionError("database gone")
-    world.abandon_result = False
 
     outcome = run(service_for(world).release_job(JOB_ID))
 
@@ -759,11 +929,56 @@ def test_an_abandon_the_store_refuses_leaves_the_record(world):
     assert world.context["idle_release"]["phase"] == "settling"
 
 
-def test_a_record_that_moved_stops_the_release(world):
-    world.advance_result = False
+def test_a_replaced_record_is_record_gone(world):
+    # Someone dropped this release and a new one was recorded: the advance
+    # and the abandon are refused, because the record is not this release's.
+    other = a_record(phase="recorded")
+    world.during_quiesce = lambda: world.store_record(other)
+
     outcome = run(service_for(world).release_job(JOB_ID))
-    assert outcome == ReleaseOutcome("abandoned", "record_changed")
+
+    assert outcome == ReleaseOutcome("skipped", "record_gone")
     assert world.calls == AFTER_QUIESCE + ["abandon"]
+    assert world.abandoned[0][0] == "record_changed"
+    assert world.context["idle_release"] == asdict(other)
+
+
+def test_a_record_dropped_by_someone_else_is_record_gone(world):
+    world.capture_result = False
+    world.capture_writes = {"status": "capturing"}
+    world.during_capture = lambda: world.context.pop("idle_release")
+    world.authority = [True, False]
+
+    outcome = run(service_for(world).release_job(JOB_ID))
+
+    assert outcome == ReleaseOutcome("skipped", "record_gone")
+    assert world.abandoned[0][0] == "person_acted"
+
+
+def test_a_job_row_gone_at_the_settle_is_record_gone(world):
+    world.settle_result = False
+
+    def deleted():
+        world.job_missing = True
+
+    world.during_settle = deleted
+
+    outcome = run(service_for(world).release_job(JOB_ID))
+
+    assert outcome == ReleaseOutcome("skipped", "record_gone")
+    assert world.calls == AT_SETTLE + ["abandon"]
+    assert world.abandoned[0][0] == "owner_ended"
+
+
+def test_a_refused_abandon_is_logged_with_the_reason_it_tried(world, caplog):
+    world.during_quiesce = lambda: world.store_record(a_record())
+    with caplog.at_level(logging.INFO, logger=release_module.logger.name):
+        run(service_for(world).release_job(JOB_ID))
+    [line] = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert "skipped (record_gone), not dropped as record_changed" in line
+
+
+# --- the settle that returned False --------------------------------------------
 
 
 def test_a_pending_settle_is_not_abandoned(world):
@@ -776,7 +991,7 @@ def test_a_pending_settle_is_not_abandoned(world):
     outcome = run(service_for(world).release_job(JOB_ID))
 
     assert outcome == ReleaseOutcome("skipped", "settle_pending")
-    assert world.calls == AT_SETTLE + ["settled?", "reconcile"]
+    assert world.calls == AT_SETTLE + ["settled?", "intent?", "reconcile"]
     assert world.abandoned == []
     assert world.context["idle_release"]["phase"] == "settling"
 
@@ -792,10 +1007,44 @@ def test_a_pending_settle_that_finishes_at_once_is_released(world):
     outcome = run(service_for(world).release_job(JOB_ID))
 
     assert outcome == ReleaseOutcome("released", "resumed")
-    assert world.calls == AT_SETTLE + ["settled?", "reconcile", "finish"]
+    assert world.calls == AT_SETTLE + ["settled?", "intent?", "reconcile", "finish"]
     [(snapshot, durations)] = world.finished
     assert snapshot == {}
     assert set(durations) == DURATION_KEYS
+
+
+def test_a_cancels_reclaim_is_never_reconciled_by_the_release(world):
+    # The settle was refused; a cancel then admitted its own reclaim of the
+    # Pod, which also says ``retiring_process_zero`` on the workspace record.
+    def cancelled():
+        world.status = "cancelled"
+        world.set_workspace(status="retiring_process_zero")
+        world.pending_intent = dict(TERMINAL_RECLAIM)
+
+    world.settle_result = False
+    world.during_settle = cancelled
+
+    outcome = run(service_for(world).release_job(JOB_ID))
+
+    assert "reconcile" not in world.calls
+    assert world.calls == AT_SETTLE + ["settled?", "intent?", "abandon"]
+    assert world.abandoned[0][0] == "owner_ended"
+    # The store will not drop a record whose Pod is being retired.
+    assert outcome == ReleaseOutcome("skipped", "settle_pending")
+
+
+def test_an_error_in_the_handover_after_the_settle_is_not_dropped(world, caplog):
+    world.settle_result = False
+    world.during_settle = lambda: world.set_workspace(status="retiring_process_zero")
+    world.settled_error = ConnectionError("database gone")
+
+    with caplog.at_level(logging.INFO, logger=release_module.logger.name):
+        outcome = run(service_for(world).release_job(JOB_ID))
+
+    assert outcome == ReleaseOutcome("skipped", "error_ConnectionError")
+    assert "abandon" not in world.calls
+    [error] = errors_logged(caplog)
+    assert error.exc_info is not None
 
 
 # --- finish_interrupted ------------------------------------------------------
@@ -803,108 +1052,158 @@ def test_a_pending_settle_that_finishes_at_once_is_released(world):
 OLD = IDLE_RELEASE_STALE_SECONDS + 60
 
 
-def _settling(world, *, age=0.0, workspace_status="ready", status=None):
+def _settling(world, *, age=0.0, workspace_status="ready", status=None, intent=None):
     world.store_record(a_record(phase="settling", age_seconds=age))
     world.context["idle_release"]["snapshot"] = dict(VERIFIED)
     world.set_workspace(status=workspace_status)
     if status is not None:
         world.status = status
+    if intent is not None:
+        world.pending_intent = dict(intent)
+
+
+def _settled(world, **kwargs):
+    _settling(world, workspace_status="suspended", **kwargs)
+    world.settled_intent = {"id": 1, "result_kind": "settled"}
+
+
+def _reconciled(world, **kwargs):
+    _settling(world, workspace_status="retiring_process_zero", **kwargs)
+    world.reconcile_outcome = WorkspaceCleanupOutcome("settled", 1)
+
+
+def _reconcile_raises(world):
+    _settling(world, age=OLD, workspace_status="retiring_process_zero")
+    world.reconcile_error = RuntimeError("apiserver")
+
+
+def _other_pod_suspended(world):
+    _settling(world, age=OLD, workspace_status="suspended")
+    world.set_workspace(_runtime_incarnation=str(uuid4()))
+
+
+def _early(phase, *, age=0.0, status=None):
+    def setup(world):
+        world.store_record(a_record(phase=phase, age_seconds=age))
+        if status is not None:
+            world.status = status
+
+    return setup
+
+
+def _released(world):
+    world.store_record(a_record(phase="released"))
 
 
 FINISH_CASES = {
     # id: (setup, outcome, calls, abandoned reason or None)
     "no_record": (lambda w: None, ("skipped", "no_record"), [], None),
-    "already_released": (
-        lambda w: w.store_record(a_record(phase="released")),
-        ("skipped", "already_released"),
-        [],
-        None,
-    ),
-    "owner_ended": (
-        lambda w: (
-            w.store_record(a_record(phase="captured")),
-            setattr(w, "status", "cancelled"),
-        ),
-        ("abandoned", "owner_ended"),
-        ["abandon"],
-        "owner_ended",
-    ),
-    "owner_ended_while_settling": (
-        lambda w: _settling(w, status="failed"),
-        ("abandoned", "owner_ended"),
-        ["abandon"],
-        "owner_ended",
-    ),
-    "settled_suspension": (
-        lambda w: (
-            _settling(w, workspace_status="suspended"),
-            setattr(w, "settled_intent", {"id": 1}),
-        ),
+    "already_released": (_released, ("skipped", "already_released"), [], None),
+    # settling: a settled suspension is finished first, whatever the job.
+    "settled": (_settled, ("released", "resumed"), ["settled?", "finish"], None),
+    "settled_terminal_job": (
+        lambda w: _settled(w, status="cancelled"),
         ("released", "resumed"),
         ["settled?", "finish"],
         None,
     ),
-    "settled_by_reconcile": (
-        lambda w: (
-            _settling(w, workspace_status="retiring_process_zero"),
-            setattr(w, "reconcile_outcome", WorkspaceCleanupOutcome("settled", 1)),
-        ),
+    # settling, this release's settle admitted: reconciled, never dropped.
+    "admitted_reconcile_settles": (
+        _reconciled,
         ("released", "resumed"),
-        ["settled?", "reconcile", "finish"],
+        ["settled?", "intent?", "reconcile", "finish"],
         None,
     ),
-    "admitted_old_not_abandoned": (
+    "admitted_not_settled_old": (
         lambda w: _settling(w, age=OLD, workspace_status="retiring_process_zero"),
         ("skipped", "settle_pending"),
-        ["settled?", "reconcile"],
+        ["settled?", "intent?", "reconcile"],
         None,
     ),
-    "admitted_suspended_old_not_abandoned": (
+    "admitted_suspended_old": (
         lambda w: _settling(w, age=OLD, workspace_status="suspended"),
         ("skipped", "settle_pending"),
-        ["settled?", "reconcile"],
+        ["settled?", "intent?", "reconcile"],
         None,
     ),
     "admitted_reconcile_raises": (
-        lambda w: (
-            _settling(w, age=OLD, workspace_status="retiring_process_zero"),
-            setattr(w, "reconcile_error", RuntimeError("apiserver")),
+        _reconcile_raises,
+        ("skipped", "settle_pending"),
+        ["settled?", "intent?", "reconcile"],
+        None,
+    ),
+    "admitted_terminal_job": (
+        lambda w: _settling(
+            w, workspace_status="retiring_process_zero", status="failed"
         ),
         ("skipped", "settle_pending"),
-        ["settled?", "reconcile"],
+        ["settled?", "intent?", "reconcile"],
         None,
+    ),
+    # settling, retiring for another cleanup's sake: not this release's.
+    "terminal_reclaim_not_reconciled": (
+        lambda w: _settling(
+            w,
+            workspace_status="retiring_process_zero",
+            status="cancelled",
+            intent=TERMINAL_RECLAIM,
+        ),
+        ("skipped", "settle_pending"),
+        ["settled?", "intent?", "abandon"],
+        "owner_ended",
+    ),
+    "foreign_intent_young": (
+        lambda w: _settling(
+            w,
+            workspace_status="retiring_process_zero",
+            intent={**SETTLE_INTENT, "target_disposition": "deleted"},
+        ),
+        ("skipped", "settle_pending"),
+        ["settled?", "intent?", "age"],
+        None,
+    ),
+    # settling, not admitted.
+    "not_admitted_terminal_job": (
+        lambda w: _settling(w, status="failed"),
+        ("abandoned", "owner_ended"),
+        ["settled?", "abandon"],
+        "owner_ended",
     ),
     "not_admitted_young": (
         lambda w: _settling(w),
         ("skipped", "settle_pending"),
-        ["settled?", "reconcile"],
+        ["settled?", "age"],
         None,
     ),
     "not_admitted_old": (
         lambda w: _settling(w, age=OLD),
         ("abandoned", "interrupted"),
-        ["settled?", "reconcile", "abandon"],
+        ["settled?", "age", "abandon"],
         "interrupted",
     ),
     "not_admitted_other_pod_old": (
-        lambda w: (
-            _settling(w, age=OLD, workspace_status="suspended"),
-            w.set_workspace(_runtime_incarnation=str(uuid4())),
-        ),
+        _other_pod_suspended,
         ("abandoned", "interrupted"),
-        ["settled?", "reconcile", "abandon"],
+        ["settled?", "age", "abandon"],
         "interrupted",
     ),
+    # earlier phases.
+    "early_phase_terminal_job": (
+        _early("captured", status="cancelled"),
+        ("abandoned", "owner_ended"),
+        ["abandon"],
+        "owner_ended",
+    ),
     "early_phase_young": (
-        lambda w: w.store_record(a_record(phase="quiesced")),
+        _early("quiesced"),
         ("skipped", "release_open"),
-        [],
+        ["age"],
         None,
     ),
     "early_phase_old": (
-        lambda w: w.store_record(a_record(phase="verified", age_seconds=OLD)),
+        _early("verified", age=OLD),
         ("abandoned", "interrupted"),
-        ["abandon"],
+        ["age", "abandon"],
         "interrupted",
     ),
 }
@@ -929,10 +1228,58 @@ def test_finish_interrupted_branches(world, case):
 
 def test_finish_interrupted_does_not_read_the_switch(world, monkeypatch):
     monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
-    _settling(world, workspace_status="suspended")
-    world.settled_intent = {"id": 1}
+    _settled(world)
     outcome = run(service_for(world).finish_interrupted(JOB_ID))
     assert outcome == ReleaseOutcome("released", "resumed")
+
+
+def test_an_error_in_finish_interrupted_is_an_outcome(world, caplog):
+    _settling(world, age=OLD)
+    world.settled_error = RuntimeError("database gone")
+
+    with caplog.at_level(logging.INFO, logger=release_module.logger.name):
+        outcome = run(service_for(world).finish_interrupted(JOB_ID))
+
+    assert outcome == ReleaseOutcome("skipped", "error_RuntimeError")
+    assert world.abandoned == []
+    assert world.context["idle_release"]["phase"] == "settling"
+    [error] = errors_logged(caplog)
+    assert error.exc_info is not None and error.exc_info[0] is RuntimeError
+    lines = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert lines == [
+        f"Idle release of job {JOB_ID}: skipped (error_RuntimeError), durations_ms={{}}"
+    ]
+
+
+def test_an_error_while_an_open_record_is_finished_is_an_outcome(world):
+    _settling(world, age=OLD)
+    world.record_answer = "release_open"
+    world.settled_error = RuntimeError("database gone")
+
+    outcome = run(service_for(world).release_job(JOB_ID))
+
+    assert outcome == ReleaseOutcome("skipped", "error_RuntimeError")
+    assert world.abandoned == []
+
+
+def test_an_error_before_the_record_is_an_outcome(world):
+    world.record_answer = ConnectionError("database gone")
+    outcome = run(service_for(world).release_job(JOB_ID))
+    assert outcome == ReleaseOutcome("skipped", "error_ConnectionError")
+    assert world.calls == ["record"]
+
+
+def test_an_abandon_that_fails_is_an_outcome(world, monkeypatch):
+    world.quiesce_error = RuntimeError("ssh exploded")
+
+    async def broken_abandon(pool, **kwargs):
+        world.calls.append("abandon")
+        raise ConnectionError("database gone")
+
+    monkeypatch.setattr(release_module, "abandon_idle_release", broken_abandon)
+    outcome = run(service_for(world).release_job(JOB_ID))
+    assert outcome == ReleaseOutcome("skipped", "error_ConnectionError")
+    assert world.calls[-1] == "abandon"
 
 
 # --- logging ------------------------------------------------------------------
@@ -1039,3 +1386,38 @@ def test_run_does_not_start_after_shutdown(world, monkeypatch):
 
     run(scenario())
     assert called == []
+
+
+@pytest.mark.parametrize("steps", range(10))
+def test_a_cancelled_worker_never_keeps_a_taken_id(world, monkeypatch, steps):
+    """Cancel ``run`` after the item was put, at each of the next scheduling
+    points: before the getter took it, between the getter and the release,
+    and during the release. Whatever was taken and not finished must leave
+    the queued set, so the id can be submitted again."""
+    service = service_for(world)
+    started = []
+
+    async def release_job(job_id):
+        started.append(job_id)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(service, "release_job", release_job)
+
+    async def scenario():
+        shutdown = asyncio.Event()
+        worker = asyncio.create_task(service.run(shutdown))
+        await asyncio.sleep(0)
+        assert service.submit(JOB_ID)
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        worker.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await worker
+        taken = service._queue.empty()
+        # Taken and not run to the end: free again. Not taken: still queued.
+        assert service.submit(JOB_ID) is taken
+        return taken
+
+    taken = run(scenario())
+    if not taken:
+        assert started == []

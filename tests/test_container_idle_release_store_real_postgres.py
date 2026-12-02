@@ -16,6 +16,7 @@ from orchestrator.services.container_idle_release_store import (
     advance_idle_release,
     due_idle_release_job_ids,
     finish_idle_release,
+    idle_release_age_seconds,
     idle_release_authority,
     idle_release_from_context,
     idle_release_snapshot,
@@ -803,6 +804,56 @@ async def test_advance_takes_a_snapshot_only_at_verified(db):
     stored = (await job_row(db, job_id))["context"]["idle_release"]
     assert stored["phase"] == "settling"
     assert stored["snapshot"] == SNAPSHOT
+
+
+# --- idle_release_age_seconds ---------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_the_age_of_a_record_is_read_on_the_database_clock(db):
+    job_id, record = await recorded_job(db)
+    age = await idle_release_age_seconds(
+        db, job_id=job_id, release_id=record.release_id
+    )
+    assert 0 <= age < 60
+
+    # Twenty minutes before the database's own clock, written with it.
+    await db.execute(
+        "UPDATE jobs SET context=jsonb_set(context,'{idle_release,recorded_at}',"
+        "to_jsonb(to_char((clock_timestamp() - interval '20 minutes') "
+        "AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'))) "
+        "WHERE id=$1",
+        job_id,
+    )
+    age = await idle_release_age_seconds(
+        db, job_id=job_id, release_id=record.release_id
+    )
+    assert 1200 <= age < 1260
+
+    # Only for this release's stored record, and only a readable time.
+    assert (
+        await idle_release_age_seconds(db, job_id=job_id, release_id=str(uuid4()))
+        is None
+    )
+    await set_context_key(
+        db, job_id, "idle_release", {**asdict(record), "recorded_at": "soon"}
+    )
+    assert (
+        await idle_release_age_seconds(db, job_id=job_id, release_id=record.release_id)
+        is None
+    )
+    assert (
+        await idle_release_age_seconds(
+            db, job_id=str(uuid4()), release_id=record.release_id
+        )
+        is None
+    )
+    assert (
+        await idle_release_age_seconds(
+            db, job_id="not-a-job", release_id=record.release_id
+        )
+        is None
+    )
 
 
 # --- abandon_idle_release --------------------------------------------------

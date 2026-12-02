@@ -357,6 +357,35 @@ async def record_idle_release(
         return record
 
 
+async def idle_release_age_seconds(
+    pool, *, job_id: str, release_id: str
+) -> float | None:
+    """How long ago the release ``release_id`` was recorded, in seconds.
+
+    On the database's clock, the one ``recorded_at`` was written with, read
+    in one statement. None when the job's stored record is not that
+    release's or its ``recorded_at`` cannot be read.
+    """
+    try:
+        job_uuid = _job_uuid(job_id)
+    except ValueError:
+        return None
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT clock_timestamp() AS now,"
+            "context->'idle_release'->>'release_id' AS release_id,"
+            "context->'idle_release'->>'recorded_at' AS recorded_at "
+            "FROM jobs WHERE id=$1",
+            job_uuid,
+        )
+    if row is None or row["release_id"] != str(release_id):
+        return None
+    recorded_at = _stored_time(row["recorded_at"])
+    if recorded_at is None:
+        return None
+    return (row["now"] - recorded_at).total_seconds()
+
+
 async def idle_release_authority(pool, *, job_id: str, release_id: str) -> bool:
     """Whether the release ``release_id`` may still go on.
 
@@ -716,6 +745,7 @@ __all__ = [
     "advance_idle_release",
     "due_idle_release_job_ids",
     "finish_idle_release",
+    "idle_release_age_seconds",
     "idle_release_authority",
     "idle_release_from_context",
     "idle_release_settle_admitted",

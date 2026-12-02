@@ -36,6 +36,7 @@ from orchestrator.services.workspace_suspension import WorkspaceSuspensionServic
 from tests.test_container_idle_release_store_real_postgres import (
     ELAPSED,
     FAR_WAIT,
+    SNAPSHOT,
     _schema_applied,  # noqa: F401
     advance_to,
     db as _db_fixture,
@@ -111,6 +112,7 @@ class FakeSnapshots:
         self.checksums: list[str] = []
         self.authority_answers: list[bool] = []
         self.verify_answer = (True, "ok")
+        self.verify_hook = None
         self.verifies: list[tuple] = []
 
     async def capture_vm_snapshot(
@@ -146,6 +148,8 @@ class FakeSnapshots:
 
     async def verify_snapshot(self, job_id, *, entity_type="jobs", deep=None):
         self.verifies.append((job_id, entity_type, deep))
+        if self.verify_hook is not None:
+            await self.verify_hook(job_id)
         return self.verify_answer
 
 
@@ -386,7 +390,97 @@ async def test_switch_off_during_capture_drops_the_release(db, monkeypatch):
     outcome = await w.service.release_job(str(w.job_id))
 
     assert outcome == ReleaseOutcome("abandoned", "switch_off")
+    # The capture stopped: the authority said no and nothing was published.
+    assert w.snapshots.authority_answers == [False]
+    assert w.snapshots.checksums == []
+    snapshot = (await job_row(db, w.job_id))["context"]["snapshot"]
+    assert snapshot["status"] == "capturing"
     await assert_nothing_deleted(db, w)
+
+
+@pytest.mark.asyncio
+async def test_resume_after_the_verify_deletes_nothing(db):
+    w = await waiting_pod_job(db)
+
+    async def resume(job_id):
+        assert await db.queue_job_for_resume(job_id)
+
+    w.snapshots.verify_hook = resume
+
+    outcome = await w.service.release_job(str(w.job_id))
+
+    # Saved and verified; the database's check refused the settle.
+    assert len(w.snapshots.checksums) == 1 and len(w.snapshots.verifies) == 1
+    assert outcome == ReleaseOutcome("abandoned", "person_acted")
+    await assert_nothing_deleted(db, w)
+    last = (await job_row(db, w.job_id))["context"]["last_idle_release"]
+    assert last["phase"] == "settling"
+    assert set(last["durations_ms"]) == {"quiesce", "capture", "verify", "settle"}
+
+
+@pytest.mark.asyncio
+async def test_ide_attach_after_the_verify_deletes_nothing(db):
+    w = await waiting_pod_job(db)
+
+    async def attach(job_id):
+        await open_lease(db, w.job_id)
+
+    w.snapshots.verify_hook = attach
+
+    outcome = await w.service.release_job(str(w.job_id))
+
+    assert len(w.snapshots.checksums) == 1 and len(w.snapshots.verifies) == 1
+    assert outcome == ReleaseOutcome("abandoned", "person_acted")
+    await assert_nothing_deleted(db, w)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel", ["before", "between_the_read_and_the_reconcile"])
+async def test_a_cancels_reclaim_is_not_carried_out_by_the_release(db, cancel):
+    """A release left in ``settling`` without an admitted settle; the job is
+    cancelled, and its terminal transition admits its own reclaim of the Pod
+    (the workspace record says ``retiring_process_zero`` for it too).
+    finish_interrupted must not carry that reclaim out, whether the cancel
+    came before it or after it read the job."""
+    w = await waiting_pod_job(db)
+    record = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+    await db.merge_snapshot_context(
+        str(w.job_id),
+        {"status": "available", "source_type": "pod", **SNAPSHOT},
+    )
+    await advance_to(db, w.job_id, record, "settling")
+    if cancel == "before":
+        assert await db.cancel_job(str(w.job_id))
+        context = (await job_row(db, w.job_id))["context"]
+        assert context["workspace_container"]["status"] == "retiring_process_zero"
+    else:
+        read_settled = w.provisioner.get_settled_workspace_suspension
+
+        async def cancel_then_read(owner, **kwargs):
+            assert await db.cancel_job(str(w.job_id))
+            return await read_settled(owner, **kwargs)
+
+        w.provisioner.get_settled_workspace_suspension = cancel_then_read
+
+    outcome = await w.service.finish_interrupted(str(w.job_id))
+
+    # The store keeps a record whose Pod is being retired; nothing here
+    # touched the reclaim.
+    assert outcome == ReleaseOutcome("skipped", "settle_pending")
+    assert w.cluster.delete_attempts == 0
+    [intent] = await db.fetch(
+        "SELECT target_disposition,resource_policy,claimed_by,settled_at "
+        "FROM managed_repository_workspace_cleanup_intents "
+        "WHERE owner_kind='job' AND owner_id=$1",
+        w.job_id,
+    )
+    assert (intent["target_disposition"], intent["resource_policy"]) == (
+        "deleted",
+        "terminal_reclaim",
+    )
+    assert intent["claimed_by"] is None and intent["settled_at"] is None
+    stored = (await job_row(db, w.job_id))["context"]["idle_release"]
+    assert stored["release_id"] == record.release_id
 
 
 @pytest.mark.asyncio
@@ -442,8 +536,8 @@ async def test_a_replaced_record_stops_the_publication(db):
     context = (await job_row(db, w.job_id))["context"]
     assert context["snapshot"]["status"] == "capturing"
     # The stored record is not this release's: the store refuses to drop it,
-    # so the outcome is the one for a record that could not be dropped.
-    assert outcome == ReleaseOutcome("skipped", "settle_pending")
+    # and the release says so.
+    assert outcome == ReleaseOutcome("skipped", "record_gone")
     assert context["idle_release"]["release_id"] == foreign
     assert w.cluster.delete_attempts == 0
     assert await cleanup_intents(db, w.job_id) == 0
