@@ -35,6 +35,7 @@ import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {ConnectorDriversService} from '../../core/services/connector-drivers.service';
 import {ModelService} from '../../core/services/model.service';
 import {Datasource} from '../../core/models/api.model';
+import {NetworkFact, networkFactOf} from '../../core/util/network-tier';
 import {AppIconComponent} from '../../ui/icon';
 import {AppIconButtonComponent} from '../../ui/icon-button';
 import {AppButtonComponent} from '../../ui/button';
@@ -137,6 +138,7 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
             [upgradeInProgress]="chat.workspaceUpgradeInProgress()"
             [expertName]="expertLabel()"
             [projectName]="projectLabel()"
+            [network]="networkFact()"
             [lockedConfig]="lockedConfig()"
             (settingsChange)="onSettingsChange()"
             (retryDatasources)="retryDatasourceLoad()"
@@ -315,6 +317,8 @@ export class SettingsPaneComponent {
         () => this.projectPersonalMemoryOff() && this.capabilities.personalMemoryAvailable(),
     );
     readonly lockedConfig = signal<Record<string, unknown> | null>(null);
+    /** The session's network, fixed at creation; null when the read has none. */
+    readonly networkFact = signal<NetworkFact | null>(null);
     private labelRequestSerial = 0;
     /** Thread id the pane last prefilled for (re-prefill on session switch). */
     private prefilledThread: string | null = null;
@@ -513,6 +517,7 @@ export class SettingsPaneComponent {
         this.projectLabel.set('');
         this.projectPersonalMemoryOff.set(false);
         this.lockedConfig.set(null);
+        this.networkFact.set(null);
         // Honest "unknown" while loading: the tools surface degrades to its
         // static list until the server answers, so nothing is shown as
         // measured that has not been measured.
@@ -533,6 +538,7 @@ export class SettingsPaneComponent {
             if (this.chat.threadId() !== threadId) return;
             this.loadingThread.set(false);
             this.resolvedToolset.set(toolGroups);
+            this.networkFact.set(networkFactOf(thread));
             const metadata = (thread?.['metadata'] ?? {}) as Record<string, unknown>;
             const override = (metadata['config_override'] ?? {}) as Record<string, unknown>;
             this.threadOverride.set(override);

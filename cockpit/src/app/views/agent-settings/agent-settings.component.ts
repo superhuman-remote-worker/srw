@@ -15,6 +15,7 @@ import {DatasourceAccessMode, DatasourcesGroupComponent} from './datasources-gro
 import {InstructionsTabComponent} from './instructions-tab.component';
 import {AdvancedAccordionComponent} from './advanced-accordion.component';
 import {WorkspacePickerComponent} from './workspace-picker.component';
+import {NetworkFact, networkFactText} from '../../core/util/network-tier';
 import {AppExpanderComponent} from '../../ui/expander';
 import {AppIconComponent} from '../../ui/icon';
 import type {BadgeTone} from '../../ui/badge';
@@ -247,6 +248,15 @@ import type {BadgeTone} from '../../ui/badge';
               </span>
               <span class="locked-value">{{ (liveUpgrade() === 'available' ? 'agentSettings.locked.templateAndResourcesHint' : 'agentSettings.locked.resourcesFixedHint') | transloco }}</span>
             </div>
+            @if (networkText(); as text) {
+              <div class="locked-field" data-testid="network-locked">
+                <span class="locked-label">
+                  {{ 'network.label' | transloco }}
+                  <span class="locked-reason"><app-icon size="xs">lock</app-icon>{{ 'agentSettings.locked.atCreation' | transloco }}</span>
+                </span>
+                <span class="locked-value">{{ text }}</span>
+              </div>
+            }
           } @else {
             <ng-content select="[workspacePicker]" />
           }
@@ -522,6 +532,14 @@ export class AgentSettingsComponent {
   lockedConfig = input<Record<string, unknown> | null>(null);
   /** Live mode: the session's project, shown locked. */
   projectName = input('');
+  /** Live mode: the session's network, shown locked (it is fixed when the
+   *  session is created). Null for a session from before sessions had one. */
+  network = input<NetworkFact | null>(null);
+  readonly networkText = computed(() => {
+    this.activeLang();
+    const fact = this.network();
+    return fact ? networkFactText(fact, (key, params) => this.transloco.translate(key, params)) : '';
+  });
 
   protected isLite(backend: string | null): boolean {
     return backend === 'virtual' || backend === 'none';

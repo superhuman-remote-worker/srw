@@ -3,7 +3,8 @@ import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {Observable, Subject, catchError, map, of, switchMap, tap} from 'rxjs';
 import {ApiService} from '../../core/services/api.service';
 import {UserService} from '../../core/services/user.service';
-import {ProjectWorkspaceDefaults} from '../../core/models/api.model';
+import {NetworkDefaults, NetworkTier, ProjectWorkspaceDefaults} from '../../core/models/api.model';
+import {isNetworkTier, networkChoiceAllowed, networkOptions, networkTierKey} from '../../core/util/network-tier';
 import {WorkspacePreview} from '../../core/models/workspace.model';
 import {
   ACCOUNT_ME, WorkspaceChoice, WorkspaceTemplateItem, WorkspaceTemplateSpec,
@@ -46,7 +47,11 @@ function builtinsFirst(items: WorkspaceTemplateItem[]): WorkspaceTemplateItem[] 
 let nextPickerId = 0;
 
 /** The create forms' workspace choice (spec §4). Loads the templates it offers
- *  and the Project's defaults itself, so every create surface embeds it the same way. */
+ *  and the Project's defaults itself, so every create surface embeds it the same way.
+ *
+ *  With `showNetwork`, it also offers the run's Network beside the workspace:
+ *  the default and the choices come from the same Project defaults read (or,
+ *  without a Project, from the form's preview), so no second request is made. */
 @Component({
   selector: 'app-workspace-picker',
   standalone: true,
@@ -78,6 +83,20 @@ let nextPickerId = 0;
     @if (recommendationNote()) {
       <p class="note">{{ recommendationNote() }}</p>
     }
+    <!-- A form's own note on the template (New Job's no-shell warning) stays
+         with the template, above the Network. -->
+    <ng-content />
+    @if (showNetwork() && network()) {
+      <app-form-field class="network-field" [label]="'network.label' | transloco" [hint]="networkNote()">
+        <app-select [value]="networkTier() ?? ''" [disabled]="disabled()" [ariaLabel]="'network.label' | transloco"
+          (changed)="selectNetwork($event)">
+          <option value="">{{ networkDefaultLabel() }}</option>
+          @for (o of networkChoices(); track o.value) {
+            <option [value]="o.value" [disabled]="o.disabled">{{ o.label }}</option>
+          }
+        </app-select>
+      </app-form-field>
+    }
 
     <app-dialog [open]="customizing()" size="lg" [title]="'agentSettings.workspacePicker.customizeTitle' | transloco"
       (closed)="customizing.set(false)">
@@ -99,6 +118,8 @@ let nextPickerId = 0;
   styles: [`
     :host { display: block; }
     .note { margin: 0.25rem 0 0; color: var(--text-muted); font-size: 0.85rem; }
+    /* The same gap as between the fields of the section the picker sits in. */
+    .network-field { display: block; margin-top: 16px; }
   `],
 })
 export class WorkspacePickerComponent {
@@ -117,6 +138,13 @@ export class WorkspacePickerComponent {
    *  section already says "Workspace", so they label the field "Template". */
   readonly labelKey = input('agentSettings.workspacePicker.label');
   readonly choice = model<WorkspaceChoice>({kind: 'default'});
+  /** Offer the Network select (the create forms; not the automation editor,
+   *  whose request does not carry it from here). */
+  readonly showNetwork = input(false);
+  /** The preview's `network` block, for a form without a Project. */
+  readonly networkPreview = input<NetworkDefaults | null>(null);
+  /** The run's Network; null is the default, and sends no field. */
+  readonly networkTier = model<NetworkTier | null>(null);
 
   readonly shared = signal<WorkspaceTemplateItem[]>([]);
   readonly mine = signal<WorkspaceTemplateItem[]>([]);
@@ -227,6 +255,40 @@ export class WorkspacePickerComponent {
     ].filter(Boolean).join(' · ');
   });
 
+  /** Where the Network default and choices come from: the Project's defaults
+   *  once loaded, else the form's preview. Null (an older server): no select. */
+  readonly network = computed<NetworkDefaults | null>(() => this.defaults()?.network ?? this.networkPreview() ?? null);
+
+  /** "Default: Internet only (project default)", in the workspace default's words. */
+  readonly networkDefaultLabel = computed(() => {
+    const n = this.network();
+    if (!n) return '';
+    return this.transloco.translate('agentSettings.workspacePicker.default', {
+      what: this.transloco.translate(networkTierKey(n.effective.tier)),
+      layer: this.transloco.translate(`agentSettings.workspacePicker.layer.${n.effective.source === 'project' ? 'project' : 'installation'}`),
+    });
+  });
+
+  readonly networkChoices = computed(() =>
+    networkOptions(this.network()?.choices, (key, params) => this.transloco.translate(key, params)));
+
+  /** The workspace mode this run gets, as far as the picker can tell. */
+  private readonly effectiveMode = computed<Mode | null>(() => {
+    const c = this.choice();
+    switch (c.kind) {
+      case 'none': return 'none';
+      case 'default': return this.resolvedDefault().mode;
+      case 'ref': return modeOf(c.backend);
+      case 'inline': return modeOf(c.spec.backend);
+    }
+  });
+
+  /** Without a workspace pod the Network has nothing to fence but the web tools. */
+  readonly networkNote = computed(() => {
+    const mode = this.effectiveMode();
+    return mode === 'virtual' || mode === 'none' ? this.transloco.translate('network.noWorkspacePod') : '';
+  });
+
   readonly recommendationNote = computed(() => {
     const rec = this.recommendation();
     if (!rec) return '';
@@ -265,6 +327,13 @@ export class WorkspacePickerComponent {
     effect(() => {
       const p = this.preview();
       if (p && untracked(() => this.choice().kind === 'default')) this.lastDefaultPreview.set(p);
+    });
+    // A Network chosen under one Project may be wider than the next one allows:
+    // back to the default rather than a request the server refuses.
+    effect(() => {
+      const n = this.network();
+      const tier = this.networkTier();
+      if (n && tier && !networkChoiceAllowed(n.choices, tier)) untracked(() => this.networkTier.set(null));
     });
   }
 
@@ -336,6 +405,10 @@ export class WorkspacePickerComponent {
       const item = this.find(kind, name, rest.join('/'));
       if (item) this.choice.set(refChoice(item));
     }
+  }
+
+  selectNetwork(value: string | null): void {
+    this.networkTier.set(isNetworkTier(value) ? value : null);
   }
 
   openCustomize(): void {

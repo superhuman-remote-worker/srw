@@ -7,7 +7,7 @@ import {AppButtonComponent} from '../../../ui/button';
 import {WorkspacePickerComponent} from '../../agent-settings/workspace-picker.component';
 import type {WorkspaceChoice} from '../../../core/models/workspace-template.model';
 import type {WorkspacePreview} from '../../../core/models/workspace.model';
-import type {WorkspaceCreationView} from '../../../core/models/api.model';
+import type {NetworkDefaults, NetworkTier, WorkspaceCreationView} from '../../../core/models/api.model';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../../core/util/workspace-creation';
 
 /** One suggestion chip, already resolved to the active language. */
@@ -49,7 +49,9 @@ export interface DisplayedSuggestion {
         <div class="draft-workspace">
           @defer (on immediate) {
             <app-workspace-picker role="session" [projectId]="projectId()" [preview]="workspacePreview()"
-              [choice]="workspaceChoice()" (choiceChange)="workspaceChoiceChanged.emit($event)" />
+              [choice]="workspaceChoice()" (choiceChange)="workspaceChoiceChanged.emit($event)"
+              [showNetwork]="true" [networkPreview]="networkPreview()"
+              [networkTier]="networkTier()" (networkTierChange)="networkTierChanged.emit($event)" />
           }
         </div>
       }
@@ -115,11 +117,15 @@ export class ChatEmptyStateComponent {
   projectId = input<string | null>(null);
   workspacePreview = input<WorkspacePreview | null>(null);
   workspaceCreation = input<WorkspaceCreationView | null>(null);
+  /** The draft session's Network (recovery only); null is the default. */
+  networkTier = input<NetworkTier | null>(null);
+  networkPreview = input<NetworkDefaults | null>(null);
 
   suggestionPicked = output<DisplayedSuggestion>();
   connectorsToggled = output<boolean>();
   retryRequested = output<void>();
   workspaceChoiceChanged = output<WorkspaceChoice>();
+  networkTierChanged = output<NetworkTier | null>();
   sendRetried = output<void>();
 
   protected readonly titleKey = computed(() =>

@@ -276,6 +276,9 @@ export interface SessionSubagentRoster {
 
 export interface SessionToolGroupsResponse {
   workspace?: import("../models/workspace.model").WorkspacePreview;
+  /** The create forms' network default and choices (the preview only); absent
+   *  from an older server. */
+  network?: import("../models/api.model").NetworkDefaults | null;
   thread_id: string;
   /** Which agent path the PREDICTION models. Says nothing about `origin`. */
   source: 'resolved' | 'legacy' | 'error';

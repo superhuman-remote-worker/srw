@@ -9,7 +9,7 @@ import {WorkspacePickerComponent} from './workspace-picker.component';
 import {ApiService} from '../../core/services/api.service';
 import {UserService} from '../../core/services/user.service';
 import {CATALOG_SHARED, WorkspaceTemplateItem} from '../../core/models/workspace-template.model';
-import {ProjectWorkspaceDefaults} from '../../core/models/api.model';
+import {NetworkDefaults, ProjectWorkspaceDefaults} from '../../core/models/api.model';
 import {choiceRequestFields} from '../workspaces/workspace-template-utils';
 
 const USER = '0a1b2c3d-0000-4000-8000-000000000001';
@@ -29,12 +29,22 @@ const DEFAULTS = (over: Partial<ProjectWorkspaceDefaults> = {}): ProjectWorkspac
   template_problems: {}, installation_problems: [], vm_available: true, ...over,
 });
 
-function create(opts: {projectId?: string | null; defaults?: ProjectWorkspaceDefaults; canUseVm?: boolean; recommendation?: string | null; role?: 'job' | 'session'} = {}) {
+/** The `network` block for a non-admin in a project whose default is Internet only. */
+const NETWORK = (over: Partial<NetworkDefaults> = {}): NetworkDefaults => ({
+  stored: null,
+  effective: {tier: 'internet-only', source: 'installation'},
+  installation: 'internet-only',
+  choices: [{tier: 'no-internet', allowed: true}, {tier: 'internet-only', allowed: true}, {tier: 'home-allowed', allowed: false}],
+  project_choices: [{tier: 'no-internet', allowed: true}, {tier: 'internet-only', allowed: true}, {tier: 'home-allowed', allowed: false}],
+  ...over,
+});
+
+function create(opts: {projectId?: string | null; defaults?: ProjectWorkspaceDefaults | null; canUseVm?: boolean; recommendation?: string | null; role?: 'job' | 'session'; networkPreview?: NetworkDefaults | null} = {}) {
   TestBed.resetTestingModule();
   const api = {
     listWorkspaceTemplates: vi.fn().mockImplementation((kind: string, name: string) =>
       of({resources: kind === 'Catalog' ? SHARED : kind === 'Account' ? MINE : [t('web', 'sandbox', {kind: 'Project', name}, false)]})),
-    getProjectWorkspaceDefaults: vi.fn().mockReturnValue(of(opts.defaults ?? DEFAULTS())),
+    getProjectWorkspaceDefaults: vi.fn().mockReturnValue(of(opts.defaults === undefined ? DEFAULTS() : opts.defaults)),
     checkWorkspaceRecipe: vi.fn().mockReturnValue(of({})),
     applyManifest: vi.fn().mockReturnValue(of({resources: [{uid: 'u-new', resourceVersion: 1, changed: true}]})),
   };
@@ -51,6 +61,7 @@ function create(opts: {projectId?: string | null; defaults?: ProjectWorkspaceDef
   stub('recommendation', opts.recommendation ?? null);
   stub('recommendedBy', 'Engineer');
   stub('preview', null);
+  stub('networkPreview', opts.networkPreview ?? null);
   stub('disabled', false);
   TestBed.tick();
   TestBed.tick();
@@ -393,6 +404,89 @@ describe('WorkspacePickerComponent', () => {
   });
 });
 
+describe('WorkspacePickerComponent network', () => {
+  it("labels the default network in the workspace default's words, with where it comes from", () => {
+    const fromProject = create({projectId: 'p-1', defaults: DEFAULTS({network: NETWORK({stored: 'no-internet', effective: {tier: 'no-internet', source: 'project'}})})});
+    expect(fromProject.c.networkDefaultLabel()).toBe(
+      'agentSettings.workspacePicker.default{"what":"network.tier.no-internet","layer":"agentSettings.workspacePicker.layer.project"}');
+    const fromInstallation = create({projectId: 'p-1', defaults: DEFAULTS({network: NETWORK()})});
+    expect(fromInstallation.c.networkDefaultLabel()).toBe(
+      'agentSettings.workspacePicker.default{"what":"network.tier.internet-only","layer":"agentSettings.workspacePicker.layer.installation"}');
+  });
+
+  it('offers the choices the server allows and disables a wider one, saying who can choose it', () => {
+    const {c} = create({projectId: 'p-1', defaults: DEFAULTS({network: NETWORK()})});
+    expect(c.networkChoices().map((o) => [o.value, o.disabled])).toEqual([
+      ['no-internet', false], ['internet-only', false], ['home-allowed', true],
+    ]);
+    expect(c.networkChoices()[2].label).toBe('network.tier.home-allowed (network.adminOnly)');
+    expect(c.networkChoices()[0].label).toBe('network.tier.no-internet');
+  });
+
+  it("reads a form's preview when there is no Project, and the Project's defaults over it", () => {
+    const preview = NETWORK({effective: {tier: 'home-allowed', source: 'installation'}, installation: 'home-allowed'});
+    const noProject = create({networkPreview: preview});
+    expect(noProject.c.network()).toBe(preview);
+    const withProject = create({projectId: 'p-1', defaults: DEFAULTS({network: NETWORK()}), networkPreview: preview});
+    expect(withProject.c.network()?.effective.tier).toBe('internet-only');
+  });
+
+  it('has no network to offer from an older server', () => {
+    expect(create({projectId: 'p-1'}).c.network()).toBeNull();
+    expect(create().c.network()).toBeNull();
+  });
+
+  it('a choice is the tier; the default is null, which sends no field', () => {
+    const {c} = create({projectId: 'p-1', defaults: DEFAULTS({network: NETWORK()})});
+    expect(c.networkTier()).toBeNull();
+    c.selectNetwork('no-internet');
+    expect(c.networkTier()).toBe('no-internet');
+    c.selectNetwork('');
+    expect(c.networkTier()).toBeNull();
+    c.selectNetwork('somewhere');
+    expect(c.networkTier()).toBeNull();
+  });
+
+  it('drops a choice the next network block does not allow', () => {
+    const defaults$ = new Subject<ProjectWorkspaceDefaults>();
+    const {c, api} = create({projectId: 'p-1', defaults: DEFAULTS({network: NETWORK()})});
+    c.selectNetwork('internet-only');
+    TestBed.tick();
+    expect(c.networkTier()).toBe('internet-only');
+    // The next Project's default is No internet: Internet only is wider.
+    api.getProjectWorkspaceDefaults.mockReturnValue(defaults$);
+    (c as unknown as {projectChanges: Subject<string | null>}).projectChanges.next('p-2');
+    defaults$.next(DEFAULTS({network: NETWORK({
+      effective: {tier: 'no-internet', source: 'project'},
+      choices: [{tier: 'no-internet', allowed: true}, {tier: 'internet-only', allowed: false}, {tier: 'home-allowed', allowed: false}],
+    })}));
+    TestBed.tick();
+    expect(c.networkTier()).toBeNull();
+  });
+
+  it('keeps a choice the next block still allows', () => {
+    const {c} = create({projectId: 'p-1', defaults: DEFAULTS({network: NETWORK()})});
+    c.selectNetwork('no-internet');
+    TestBed.tick();
+    expect(c.networkTier()).toBe('no-internet');
+  });
+
+  it('says that without a workspace pod the network only blocks the web tools', () => {
+    const {c} = create({projectId: 'p-1', defaults: DEFAULTS({network: NETWORK()})});
+    // Jobs default to a Container here: a pod, so no line.
+    expect(c.networkNote()).toBe('');
+    c.select('none');
+    expect(c.networkNote()).toBe('network.noWorkspacePod');
+    c.select('ref:Catalog/shared/virtual');
+    expect(c.networkNote()).toBe('network.noWorkspacePod');
+    c.select('ref:Catalog/shared/container-full');
+    expect(c.networkNote()).toBe('');
+    // A session's default here is Virtual.
+    const session = create({projectId: 'p-1', role: 'session', defaults: DEFAULTS({network: NETWORK()})});
+    expect(session.c.networkNote()).toBe('network.noWorkspacePod');
+  });
+});
+
 // This vitest pipeline does not bind signal inputs on the real ui components, so these
 // stubs (decorator inputs) render the native `for` / `id` attributes the real ones do.
 @Component({selector: 'app-form-field', standalone: true,
@@ -443,9 +537,72 @@ class StubTemplateForm {
   @Output() valueChange = new EventEmitter<unknown>();
 }
 
+@Component({
+  standalone: true,
+  imports: [WorkspacePickerComponent],
+  template: '<app-workspace-picker><span id="template-note">no shell</span></app-workspace-picker>',
+})
+class NoteHost {}
+
 describe('WorkspacePickerComponent rendering', () => {
   beforeAll(async () => {
     await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  function renderNetwork(showNetwork: boolean, defaults: ProjectWorkspaceDefaults | null): HTMLElement {
+    TestBed.resetTestingModule();
+    TestBed.configureTestingModule({
+      imports: [WorkspacePickerComponent, TranslocoTestingModule.forRoot({langs: {en: {}}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}})],
+      providers: [
+        {provide: ApiService, useValue: {
+          listWorkspaceTemplates: vi.fn().mockReturnValue(of({resources: []})),
+          getProjectWorkspaceDefaults: vi.fn().mockReturnValue(of(defaults)),
+        }},
+        {provide: UserService, useValue: {currentUser: signal({id: USER, is_admin: false, can_use_vm: true}), currentUserId: signal(USER)}},
+      ],
+    });
+    TestBed.overrideComponent(WorkspacePickerComponent, {
+      set: {imports: [TranslocoPipe, StubFormField, StubInput, StubDialog, StubButton, StubSelect, StubTemplateForm]},
+    });
+    const fixture = TestBed.createComponent(WorkspacePickerComponent);
+    Object.defineProperty(fixture.componentInstance, 'projectId', {value: () => 'p-1'});
+    Object.defineProperty(fixture.componentInstance, 'showNetwork', {value: () => showNetwork});
+    fixture.detectChanges();
+    TestBed.tick();
+    fixture.detectChanges();
+    return fixture.nativeElement as HTMLElement;
+  }
+
+  const networkOptionsOf = (root: HTMLElement) =>
+    Array.from(root.querySelectorAll<HTMLOptionElement>('.network-field option')).map((o) => [o.value, o.disabled]);
+
+  it('renders the Network select with the default first and a wider network disabled', () => {
+    const root = renderNetwork(true, DEFAULTS({network: NETWORK()}));
+    expect(networkOptionsOf(root)).toEqual([
+      ['', false], ['no-internet', false], ['internet-only', false], ['home-allowed', true],
+    ]);
+  });
+
+  it('renders no Network select unless the form asks for one, or on an older server', () => {
+    expect(networkOptionsOf(renderNetwork(false, DEFAULTS({network: NETWORK()})))).toEqual([]);
+    expect(networkOptionsOf(renderNetwork(true, DEFAULTS()))).toEqual([]);
+  });
+
+  it("keeps a form's own note on the template above the Network", () => {
+    renderNetwork(true, DEFAULTS({network: NETWORK()}));
+    const fixture = TestBed.createComponent(NoteHost);
+    const picker = fixture.debugElement.children[0].componentInstance as WorkspacePickerComponent;
+    Object.defineProperty(picker, 'projectId', {value: () => 'p-1'});
+    Object.defineProperty(picker, 'showNetwork', {value: () => true});
+    fixture.detectChanges();
+    TestBed.tick();
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    const note = root.querySelector('#template-note');
+    const network = root.querySelector('.network-field');
+    expect(note).not.toBeNull();
+    expect(network).not.toBeNull();
+    expect(note!.compareDocumentPosition(network!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('associates the Save as label with the name input', () => {

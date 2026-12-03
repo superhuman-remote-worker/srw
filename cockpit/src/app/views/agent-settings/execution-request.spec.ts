@@ -92,6 +92,15 @@ describe('executionManifest', () => {
     expect(doc).toEqual({execution: {connectors: {}}});
   });
 
+  it('names a chosen network beside the workspace, and none for the default', () => {
+    const job = executionManifest({kind: 'job', expert: null, network: 'no-internet', connectors: []}) as
+      {spec: {execution: Record<string, unknown>}};
+    expect(job.spec.execution['network']).toBe('no-internet');
+    const session = executionManifest({kind: 'session', expert: null, network: null, connectors: []}) as
+      {execution: Record<string, unknown>};
+    expect(session.execution).not.toHaveProperty('network');
+  });
+
   it("names a cloud folder's chosen level, and none for one left at its default", () => {
     const doc = executionManifest({
       kind: 'session',

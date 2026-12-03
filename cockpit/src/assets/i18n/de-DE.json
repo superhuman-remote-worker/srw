@@ -2319,11 +2319,9 @@
         "notConnected": "Dieses Projekt hat keinen Cloud-Ordner: SRW ist noch nicht mit der Cloud verbunden (warum, sieht ein Administrator unter Einstellungen → Main Cloud). SRW legt den Ordner danach an, wenn das Projekt geöffnet wird, höchstens einmal pro Stunde.",
         "other": "Dieses Projekt hat keinen Cloud-Ordner: Das Anlegen ist fehlgeschlagen. SRW versucht es erneut, wenn das Projekt geöffnet wird, höchstens einmal pro Stunde."
       },
-      "workspaceNetwork": "Workspace-Netzwerk",
-      "networkTier": "Egress-Stufe",
-      "networkTierInternetOnly": "Nur Internet (Standard)",
-      "networkTierHomeAllowed": "Home-LAN erlaubt",
-      "networkTierDesc": "Steuert, welche Netzwerke die Workspaces dieses Projekts erreichen können. \"Nur Internet\" sperrt clusterinterne Hosts und das Home-LAN. \"Home-LAN erlaubt\" öffnet das Home-LAN wieder — nur für vertrauenswürdige Operator-Projekte im Homelab aktivieren.",
+      "workspaceNetwork": "Netzwerk",
+      "networkDefault": "Standard für Jobs und Sitzungen",
+      "networkDesc": "Das Netzwerk, das die Workspaces der Jobs und Sitzungen dieses Projekts bekommen, wenn sie kein eigenes wählen. \"Kein Internet\" erreicht nur die Dienste des eigenen Clusters, \"Nur Internet\" zusätzlich das öffentliche Internet, \"Home-LAN erlaubt\" zusätzlich private und LAN-Adressen. Bei \"Kein Internet\" bleiben der Modellanbieter, angehängte Konnektoren und die Dienste des Clusters erreichbar, Namen im Internet werden weiter aufgelöst, und die Web-Werkzeuge des Agenten verweigern. Ein engeres Netzwerk für einen Job oder eine Sitzung darf jeder wählen, ein weiteres nur ein Administrator.",
       "workspaceDefaults": "Arbeitsbereich-Standards",
       "workspaceDefaultsHint": "Was Jobs und Sitzungen in diesem Projekt bekommen, wenn sie keinen Arbeitsbereich wählen.",
       "workspaceDefaultsManaged": "Diese Standards verwaltet das Projektmanifest.",
@@ -5859,5 +5857,20 @@
       "not_read": "gelesen",
       "not_resolved": "erledigt"
     }
+  },
+  "network": {
+    "label": "Netzwerk",
+    "tier": {"no-internet": "Kein Internet", "internet-only": "Nur Internet", "home-allowed": "Home-LAN erlaubt"},
+    "source": {
+      "job": "für diesen Job gewählt",
+      "session": "für diese Sitzung gewählt",
+      "lineage": "vom Job oder der Sitzung, die ihn gestartet hat",
+      "project": "Projektstandard",
+      "installation": "Installationsstandard"
+    },
+    "value": "{{tier}} ({{source}})",
+    "adminOnly": "Nur ein Administrator kann ein weiteres Netzwerk wählen",
+    "notOffered": "auf dieser Installation nicht angeboten",
+    "noWorkspacePod": "\"Virtuell\" und \"Kein Workspace\" haben keinen Workspace-Pod; diese Einstellung sperrt dann nur die Web-Werkzeuge des Agenten."
   }
 }

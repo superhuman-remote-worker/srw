@@ -7,6 +7,7 @@ import {MarkdownComponent} from 'ngx-markdown';
 import {stripMarkdown} from '../../core/util/strip-markdown';
 import {effectiveJobStatus} from '../../core/util/job-status';
 import {jobDisplayName} from '../../core/util/job-name';
+import {isNetworkTier, networkOptions, networkTierKey} from '../../core/util/network-tier';
 import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {PersonalMemoryService} from '../../core/services/personal-memory.service';
@@ -59,6 +60,7 @@ import {
     KnowledgeNote,
     KnowledgeNoteDetail,
     KnowledgeSummary,
+    NetworkTier,
     Project,
     ProjectArchiveReport,
     ProjectDatasource,
@@ -1232,22 +1234,30 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                 }
               </div>
 
-              <!-- Workspace Network (admin-only) -->
-              @if (isAdmin()) {
-                <div class="settings-group">
+              <!-- Network: the default the project's jobs and sessions get
+                   unless they choose their own. Owners and admins; the server
+                   says which networks this caller may store (a wider one than
+                   the installation's default needs an admin). An older server
+                   sends no network block and gets no card. -->
+              @if (canSetNetwork() && projectNetwork(); as net) {
+                <div class="settings-group" data-testid="project-network">
                   <h3 class="settings-heading">{{ 'projectDetail.settings.workspaceNetwork' | transloco }}</h3>
-                  <app-form-field [label]="'projectDetail.settings.networkTier' | transloco">
+                  <app-form-field [label]="'projectDetail.settings.networkDefault' | transloco">
                     <app-select
-                      [value]="settingsNetworkTier()"
+                      [value]="settingsNetworkTier() ?? ''"
                       [disabled]="isArchived()"
-                      (changed)="onNetworkTierChange($event ?? '')"
+                      (changed)="onNetworkTierChange($event)"
                     >
-                      <option value="internet-only">{{ 'projectDetail.settings.networkTierInternetOnly' | transloco }}</option>
-                      <option value="home-allowed">{{ 'projectDetail.settings.networkTierHomeAllowed' | transloco }}</option>
+                      <option value="">{{
+                        'projectDetail.settings.installationDefault' | transloco: { value: networkTierLabel(net.installation) }
+                      }}</option>
+                      @for (o of networkChoices(); track o.value) {
+                        <option [value]="o.value" [disabled]="o.disabled">{{ o.label }}</option>
+                      }
                     </app-select>
                   </app-form-field>
                   <p class="text-muted setting-desc">
-                    {{ 'projectDetail.settings.networkTierDesc' | transloco }}
+                    {{ 'projectDetail.settings.networkDesc' | transloco }}
                   </p>
                 </div>
               }
@@ -2791,9 +2801,9 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
   // Settings tab
   readonly settingsName = signal('');
   readonly settingsConfigName = signal('');
-  readonly settingsNetworkTier = signal<'internet-only' | 'home-allowed'>('internet-only');
+  /** The project's own default network; null follows the installation's. */
+  readonly settingsNetworkTier = signal<NetworkTier | null>(null);
   readonly isSavingSettings = signal(false);
-  /** Admin-only fields (e.g. workspace network tier) are hidden unless this is true. */
   readonly isAdmin = computed(() => !!this.userService.currentUser()?.is_admin);
   /** The caller's role in this Project, from the member list (null = not a member). */
   readonly myProjectRole = computed<ProjectMemberRole | null>(() => {
@@ -2942,7 +2952,7 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
       if (p) {
         this.settingsName.set(p.name);
         this.settingsConfigName.set(p.default_config_name ?? '');
-        this.settingsNetworkTier.set(p.network_tier ?? 'internet-only');
+        this.settingsNetworkTier.set(p.network_tier ?? null);
       }
       this.loadWorkspaceDefaults();
     });
@@ -3681,6 +3691,25 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     () => this.isAdmin() || this.myProjectRole() === 'owner',
   );
 
+  /** Who sees the Network card: the project's owners and admins, the callers
+   *  `PATCH /api/projects/{id}` lets set it. */
+  readonly canSetNetwork = computed(() => this.isAdmin() || this.myProjectRole() === 'owner');
+  /** The workspace-defaults view's network block; null from an older server. */
+  readonly projectNetwork = computed(() => this.workspaceDefaults()?.network ?? null);
+  /** What this caller may store, a wider network than they may choose
+   *  disabled; the stored value stays listed even if no longer offered. */
+  readonly networkChoices = computed(() =>
+    networkOptions(
+      this.projectNetwork()?.project_choices,
+      (key, params) => this.transloco.translate(key, params),
+      this.settingsNetworkTier(),
+    ),
+  );
+
+  networkTierLabel(tier: NetworkTier): string {
+    return this.transloco.translate(networkTierKey(tier));
+  }
+
   togglePersonalMemory(checked: boolean): void {
     if (this.isArchived() || !this.canSetPersonalMemory()) return;
     this.editError.set(null);
@@ -3705,21 +3734,37 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     });
   }
 
-  onNetworkTierChange(value: string): void {
-    if (value !== 'internet-only' && value !== 'home-allowed') return;
+  /** Saves at once through `PATCH /api/projects/{id}`: a network, or the
+   *  empty option as an explicit null (back to the installation's default).
+   *  A refusal (422) names the networks this caller may store; it is shown
+   *  and the select goes back to what is stored. */
+  onNetworkTierChange(value: string | null): void {
+    const next = value ? value : null;
+    if (next !== null && !isNetworkTier(next)) return;
     if (this.isArchived()) return;
     const previous = this.settingsNetworkTier();
-    if (value === previous) return;
-    this.settingsNetworkTier.set(value);
+    if (next === previous) return;
+    this.settingsNetworkTier.set(next);
     this.editError.set(null);
-    this.api.updateProjectFields(this.projectId, { network_tier: value }).subscribe({
+    this.api.updateProjectFields(this.projectId, { network_tier: next }).subscribe({
       next: () => {
         this.api.getProject(this.projectId).subscribe((proj) => this.project.set(proj));
+        this.refreshNetwork();
       },
       error: (err: unknown) => {
         this.settingsNetworkTier.set(previous);
         this.reportEditFailure(err);
       },
+    });
+  }
+
+  /** The effective default and the choices follow a saved network. Only the
+   *  network block is replaced: the workspace defaults section may hold
+   *  unsaved edits that a whole reload would throw away. */
+  private refreshNetwork(): void {
+    this.api.getProjectWorkspaceDefaults(this.projectId).subscribe({
+      next: (wd) => this.workspaceDefaults.update((current) => (current ? {...current, network: wd.network} : current)),
+      error: () => undefined,
     });
   }
 

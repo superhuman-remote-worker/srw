@@ -2319,11 +2319,9 @@
         "notConnected": "This project has no cloud folder: SRW is not connected to the cloud yet (an administrator sees why under Settings → Main cloud). SRW creates the folder when the project is opened after that, at most once an hour.",
         "other": "This project has no cloud folder: creating it failed. SRW retries when the project is opened, at most once an hour."
       },
-      "workspaceNetwork": "Workspace Network",
-      "networkTier": "Egress Tier",
-      "networkTierInternetOnly": "Internet only (default)",
-      "networkTierHomeAllowed": "Home LAN allowed",
-      "networkTierDesc": "Controls which networks this project's workspaces can reach. \"Internet only\" denies cluster-internal hosts and the home LAN. \"Home LAN allowed\" adds the home LAN back — only enable for trusted operator projects on the homelab.",
+      "workspaceNetwork": "Network",
+      "networkDefault": "Default for jobs and sessions",
+      "networkDesc": "The network the workspaces of this project's jobs and sessions get unless they choose their own. \"No internet\" reaches the cluster's own services only, \"Internet only\" adds the public internet, \"Home LAN allowed\" adds private and LAN addresses. On \"No internet\" the model provider, attached connectors and the cluster's own services stay reachable, internet names still resolve, and the agent's web tools refuse. Anyone can choose a narrower network for a job or session; only an administrator can choose a wider one.",
       "workspaceDefaults": "Workspace defaults",
       "workspaceDefaultsHint": "What Jobs and Sessions in this Project get when they don't pick a workspace.",
       "workspaceDefaultsManaged": "These defaults are managed by the Project manifest.",
@@ -5859,5 +5857,20 @@
       "not_read": "read",
       "not_resolved": "settled"
     }
+  },
+  "network": {
+    "label": "Network",
+    "tier": {"no-internet": "No internet", "internet-only": "Internet only", "home-allowed": "Home LAN allowed"},
+    "source": {
+      "job": "set on this job",
+      "session": "set on this session",
+      "lineage": "from the job or session that started it",
+      "project": "project default",
+      "installation": "installation default"
+    },
+    "value": "{{tier}} ({{source}})",
+    "adminOnly": "Only an administrator can choose a wider network",
+    "notOffered": "not offered on this installation",
+    "noWorkspacePod": "\"Virtual\" and \"No workspace\" have no workspace pod, so this setting only blocks the agent's web tools."
   }
 }

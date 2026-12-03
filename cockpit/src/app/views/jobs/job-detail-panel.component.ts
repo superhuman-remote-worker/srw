@@ -31,6 +31,7 @@ import {asRecord, isTerminalJobStatus, jobStatusTone} from '../../core/util/job-
 import {workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {subagentStatusTone} from '../../core/util/subagent-status';
 import {jobPhases, phasesValueKey} from '../../core/util/phases';
+import {networkFactOf, networkSourceKey, networkTierKey} from '../../core/util/network-tier';
 import {jobDisplayName} from '../../core/util/job-name';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
 import {
@@ -225,6 +226,20 @@ export function jobPhasesFactKey(
   detail: Pick<Job, 'phases'> | null,
 ): string | null {
   return phasesValueKey(jobPhases(detail) ?? jobPhases(job));
+}
+
+/**
+ * The i18n keys of the "Network" value ("No internet (project default)"), or
+ * null when the job has no network of its own (a job from before jobs had
+ * one) and the row is left out. Read from the single-job read only: the list
+ * rows do not carry it, so the row appears once the detail has loaded.
+ */
+export function jobNetworkFactKeys(
+  detail: Pick<Job, 'network_tier' | 'network_tier_source'> | null,
+): {tier: string; source: string | null} | null {
+  const fact = networkFactOf(detail);
+  if (!fact) return null;
+  return {tier: networkTierKey(fact.tier), source: fact.source ? networkSourceKey(fact.source) : null};
 }
 
 function safeParse(value: string): Record<string, unknown> | null {
@@ -493,6 +508,18 @@ export function failureReason(
             }
           </span>
         </div>
+        @if (networkKeys(); as net) {
+          <div class="fact" data-testid="job-network-fact">
+            <span class="fact-label">{{ 'network.label' | transloco }}</span>
+            <span class="fact-value">
+              @if (net.source) {
+                {{ 'network.value' | transloco: {tier: (net.tier | transloco), source: (net.source | transloco)} }}
+              } @else {
+                {{ net.tier | transloco }}
+              }
+            </span>
+          </div>
+        }
         <div class="fact">
           <span class="fact-label">{{ 'jobs.detail.duration' | transloco }}</span>
           <span class="fact-value" [class.muted]="!durationLabel()">
@@ -1329,6 +1356,7 @@ export class JobDetailPanelComponent {
   });
   readonly expertLabel = computed(() => jobExpertLabel(this.job(), this.data()?.detail ?? null));
   readonly phasesKey = computed(() => jobPhasesFactKey(this.job(), this.data()?.detail ?? null));
+  readonly networkKeys = computed(() => jobNetworkFactKeys(this.data()?.detail ?? null));
 
   readonly durationLabel = computed(() =>
     formatDurationSeconds(this.data()?.progress?.elapsed_seconds),

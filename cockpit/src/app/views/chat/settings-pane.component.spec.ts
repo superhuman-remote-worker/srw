@@ -86,6 +86,8 @@ function createPane(options: {
   drivers?: ConnectorDriver[] | null;
   /** `metadata.datasource_access`: the levels the session bound. */
   access?: Record<string, unknown>;
+  /** The read's `network_tier` / `network_tier_source`. */
+  network?: Record<string, unknown>;
 } = {}) {
   const chat = {
     threadId: signal<string | null>('thread-1'),
@@ -119,6 +121,7 @@ function createPane(options: {
           ...(options.access ? {datasource_access: options.access} : {}),
         },
         project_ids: [],
+        ...(options.network ?? {}),
       }),
     ),
     getEligibleDatasources: vi.fn().mockReturnValue(of(options.eligible ?? [])),
@@ -986,6 +989,30 @@ describe('SettingsPaneComponent datasources (Slice B)', () => {
     });
     expect(component.pickerDatasources().find((d) => d.id === 'gone')?.unavailable).toBe(true);
     expect(component.lockedDatasourceIds()).toEqual([]);
+  });
+});
+
+describe('SettingsPaneComponent network', () => {
+  afterEach(() => TestBed.resetTestingModule());
+
+  it("reads the session's network and where it came from, for its locked row", () => {
+    const {component} = createPane({network: {network_tier: 'no-internet', network_tier_source: 'session'}});
+    expect(component.networkFact()).toEqual({tier: 'no-internet', source: 'session'});
+  });
+
+  it('has no network for a session from before sessions had one', () => {
+    const {component} = createPane({network: {network_tier: null, network_tier_source: null}});
+    expect(component.networkFact()).toBeNull();
+  });
+
+  it('drops the previous session\'s network on a thread switch', () => {
+    const toolGroups$ = new Subject<SessionToolGroupsResponse | null>();
+    const {component, chat, api} = createPane({network: {network_tier: 'home-allowed', network_tier_source: 'project'}});
+    expect(component.networkFact()?.tier).toBe('home-allowed');
+    api.getSessionToolGroups.mockReturnValue(toolGroups$);
+    chat.threadId.set('thread-2');
+    TestBed.tick();
+    expect(component.networkFact()).toBeNull();
   });
 });
 

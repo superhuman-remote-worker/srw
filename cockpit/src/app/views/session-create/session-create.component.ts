@@ -26,7 +26,7 @@ import {AppInputComponent} from '../../ui/input';
 import {AppChipComponent} from '../../ui/chip';
 import {AppIconComponent} from '../../ui/icon';
 import {AppFormFieldComponent} from '../../ui/form-field';
-import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertTemplateSource, ProjectMemberRole} from '../../core/models/api.model';
+import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertTemplateSource, NetworkTier, ProjectMemberRole} from '../../core/models/api.model';
 
 interface Project {
   id: string;
@@ -227,6 +227,10 @@ interface ExpertDetail extends Expert {
             [disabled]="creating()"
             [choice]="workspaceChoice()"
             (choiceChange)="onWorkspaceChoice($event)"
+            [showNetwork]="true"
+            [networkPreview]="toolPreview()?.network ?? null"
+            [networkTier]="networkTier()"
+            (networkTierChange)="onNetworkChoice($event)"
           />
         </app-agent-settings>
 
@@ -437,6 +441,16 @@ export class SessionCreateComponent implements OnInit {
   onWorkspaceChoice(choice: WorkspaceChoice): void {
     this.workspaceChoice.set(choice);
     this.loadToolPreview();
+    this.refreshManifest();
+  }
+
+  /** The session's Network; null (the default) sends no `network_tier`, so
+   *  the project's default, then the installation's, decides. */
+  readonly networkTier = signal<NetworkTier | null>(null);
+
+  /** The Network changes nothing the preview predicts, so it starts none. */
+  onNetworkChoice(tier: NetworkTier | null): void {
+    this.networkTier.set(tier);
     this.refreshManifest();
   }
 
@@ -1147,6 +1161,8 @@ export class SessionCreateComponent implements OnInit {
     if (permissionMode) body['permission_mode'] = permissionMode;
 
     if ("workspace" in workspaceFields) body["workspace"] = workspaceFields.workspace;
+    const network = this.networkTier();
+    if (network) body['network_tier'] = network;
 
     // Empty is an explicit opt-out; omission means "apply server defaults".
     body['datasource_ids'] = settings?.getSelectedDatasourceIds() ?? [];
@@ -1181,6 +1197,7 @@ export class SessionCreateComponent implements OnInit {
       kind: 'session',
       expert: (body['expert'] as never) ?? (body['expert_id'] as string) ?? (body['config_name'] as string) ?? null,
       workspace: body['workspace'],
+      network: body['network_tier'] as string | undefined,
       connectors: this.datasources()
         .filter((d) => selected.has(d.id))
         .map((d) => ({id: d.id, name: d.name, access: access[d.id] ?? null})),
