@@ -220,51 +220,73 @@ IDE_RESTORE_HELD_ERROR = (
 )
 
 
-def git_objects_repair_fragment(workspace_dir: str) -> str:
-    """Shell text that gives ``<workspace_dir>/.git`` back its ``objects/``
-    and drops the refs that named the objects it lost.
+def git_objects_repair_fragment(workspace_dir: str, branch: str) -> str:
+    """Shell text that gives ``<workspace_dir>/.git`` back its ``objects/``,
+    drops what named the objects it lost and puts ``HEAD`` on ``branch``.
 
     A job-end snapshot leaves ``.git/objects`` out (``snapshot_service``'s
-    exclude list) but keeps every ref, and Git does not take a ``.git``
-    folder without ``objects/`` for a repository: every Git command in it
-    fails until the folder exists again. Every ref named an object of the
-    store the snapshot left out, and the next ``git fetch`` of the job's
-    branch brings only that branch's objects: a ref outside it (the agent's
-    frozen-phase tag, another local branch, the stash) would still name a
-    missing object and fail the fetch's connectivity check. So the repair
-    also removes ``refs/`` and ``packed-refs`` and leaves empty
-    ``refs/heads`` and ``refs/tags``; ``git_fetch_and_repoint_fragment``
-    then fills the store and points ``HEAD`` at the fetched branch. What is
-    lost: local tags, other local branches and the stash. Their objects were
-    not in the archive, so they were unusable anyway.
+    exclude list) but keeps the rest of ``.git``, and Git does not take a
+    ``.git`` folder without ``objects/`` for a repository: every Git command
+    in it fails until the folder exists again. The refs, the packed refs and
+    the reflogs all name objects of the store the snapshot left out, and the
+    next ``git fetch`` of the job's branch brings only that branch's objects:
+    a ref outside it (the agent's frozen-phase tag, another local branch,
+    the stash) would still name a missing object and fail the fetch's
+    connectivity check, and a reflog would fail ``git gc``. So the repair
+    also removes ``refs/``, ``packed-refs`` and ``logs/``, leaves empty
+    ``refs/heads`` and ``refs/tags``, and points ``HEAD`` at the job's
+    branch, also where it was detached or on another branch (a Cancel in the
+    middle of a rebase or of a checkout of a tag): a detached ``HEAD`` would
+    name a lost commit too. ``git_fetch_and_repoint_fragment`` then fills
+    the store and creates the branch at the fetched tip.
+
+    What the person loses: local tags, other local branches and the stash.
+    Their objects were not in the archive, so they were unusable anyway;
+    unpushed commits were already lost with the store (their files stay in
+    the working tree).
 
     A whole repository (with ``objects/``) and a folder without ``.git`` are
-    left exactly as they are: the refs of a repository that has its objects
-    are never touched.
+    left exactly as they are: the refs and ``HEAD`` of a repository that has
+    its objects are never touched.
     """
     quoted = shlex.quote(workspace_dir)
     return (
         f"if test -d {quoted}/.git && ! test -d {quoted}/.git/objects; "
         f"then mkdir -p {quoted}/.git/objects; "
-        f"rm -rf {quoted}/.git/refs {quoted}/.git/packed-refs; "
-        f"mkdir -p {quoted}/.git/refs/heads {quoted}/.git/refs/tags; fi; "
+        f"rm -rf {quoted}/.git/refs {quoted}/.git/packed-refs {quoted}/.git/logs; "
+        f"mkdir -p {quoted}/.git/refs/heads {quoted}/.git/refs/tags; "
+        f"git -C {quoted} symbolic-ref HEAD {shlex.quote('refs/heads/' + branch)}; "
+        "fi; "
     )
 
 
 def git_fetch_and_repoint_fragment(workspace_dir: str, branch: str) -> str:
     """Shell text that fetches ``branch`` from ``origin`` into
-    ``<workspace_dir>`` and, when ``HEAD`` does not resolve, points it at the
-    fetched commit.
+    ``<workspace_dir>`` and, when ``HEAD`` does not resolve, creates
+    ``HEAD``'s branch at the fetched commit and rebuilds the index from it.
 
     ``HEAD`` resolves in a whole repository, and the second command then does
     nothing. It does not resolve after ``git_objects_repair_fragment``
-    dropped the refs: ``HEAD``'s branch is then created at ``FETCH_HEAD``.
+    dropped the refs. The index the snapshot kept names objects of the lost
+    store (an unpushed commit's files, staged files), and Git would refuse to
+    commit from it; ``git reset -q`` rebuilds it from the fetched tip and
+    leaves the working tree alone, so those files come back as untracked or
+    changed files that can be committed.
+
+    The condition is "``HEAD`` does not resolve", not "the repair ran in
+    this pass": a pass whose fetch fails after the repair leaves
+    ``objects/`` in place, so the next pass skips the repair, and this text
+    still finishes the work then. The accepted cost: a whole repository whose
+    ``HEAD`` is unborn (an orphan branch) gets that branch at the fetched
+    tip and its index rebuilt; its files are untouched, and its staged
+    files become untracked.
     """
     quoted = shlex.quote(workspace_dir)
     return (
         f"git -C {quoted} fetch origin {shlex.quote(branch)}; "
         f"git -C {quoted} rev-parse -q --verify HEAD >/dev/null "
-        f"|| git -C {quoted} update-ref HEAD FETCH_HEAD; "
+        f"|| {{ git -C {quoted} update-ref HEAD FETCH_HEAD; "
+        f"git -C {quoted} reset -q; }}; "
     )
 
 
@@ -2300,7 +2322,7 @@ class IdeSessionService:
             + "; "
             + f"mkdir -p {quoted_workspace}; "
             + existing_clause
-            + git_objects_repair_fragment(workspace_path)
+            + git_objects_repair_fragment(workspace_path, branch)
             + clone_clause
             + "; "
             + f'case "$(git -C {quoted_workspace} remote get-url origin)" '

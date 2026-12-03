@@ -3759,7 +3759,8 @@ def test_git_folder_without_objects_is_repaired(tmp_path):
         env,
         "bash",
         "-c",
-        git_objects_repair_fragment(str(ws))
+        "set -eu; "
+        + git_objects_repair_fragment(str(ws), "main")
         + git_fetch_and_repoint_fragment(str(ws), "main"),
     )
 
@@ -3774,67 +3775,202 @@ _FROZEN_TAG = "abcd1234-job-frozen-phase-0"
 _AUTHOR = ("-c", "user.name=t", "-c", "user.email=t@t")
 
 
-@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
-@pytest.mark.parametrize(
-    "shape",
-    ["pushed_tag_loose", "pushed_tag_packed", "local_tag", "unpushed_commit"],
-)
-def test_git_folder_without_objects_and_outside_refs_is_repaired(tmp_path, shape):
-    """A job-end snapshot keeps every ref but leaves ``.git/objects`` out.
-    ``fetch origin main`` brings only the branch's objects, so a ref outside
-    it (the agent's frozen-phase tag, a local tag, an unpushed commit) would
-    still name a missing object and fail the fetch's connectivity check."""
+def _repair_and_fetch(ws, branch="main"):
+    """The Git part of the IDE's managed Git command, under its ``set -eu``."""
     from orchestrator.services.ide_session import (
         git_fetch_and_repoint_fragment,
         git_objects_repair_fragment,
     )
 
-    env = _git_env(tmp_path)
-    ws = _repository_with_one_commit(env, tmp_path)
-    git = ("git", "-C", str(ws))
-    if shape == "unpushed_commit":
-        (ws / "b.txt").write_text("b\n")
-        steps = [
-            git + ("add", "b.txt"),
-            git + _AUTHOR + ("commit", "-q", "-m", "two"),
-        ]
-    else:
-        steps = [git + _AUTHOR + ("tag", "-a", "-m", "frozen", _FROZEN_TAG)]
-        if shape.startswith("pushed_tag"):
-            steps.append(git + ("push", "-q", "origin", f"refs/tags/{_FROZEN_TAG}"))
-        if shape == "pushed_tag_packed":
-            steps.append(git + ("pack-refs", "--all"))
-    for step in steps:
-        done = _run(env, *step)
-        assert done.returncode == 0, done.stderr
-    shutil.rmtree(ws / ".git" / "objects")
-
-    repaired = _run(
-        env,
-        "bash",
-        "-c",
+    return (
         "set -eu; "
-        + git_objects_repair_fragment(str(ws))
-        + git_fetch_and_repoint_fragment(str(ws), "main"),
+        + git_objects_repair_fragment(str(ws), branch)
+        + git_fetch_and_repoint_fragment(str(ws), branch)
     )
 
+
+def _git_ok(env, ws, *args):
+    done = _run(env, "git", "-C", str(ws), *args)
+    assert done.returncode == 0, done.stderr
+    return done.stdout.strip()
+
+
+def _origin_tip(env, tmp_path, branch="main"):
+    return _git_ok(env, tmp_path / "remote.git", "rev-parse", branch)
+
+
+def _write_older_than_the_index(path, text):
+    """Write a file whose mtime lies well before its index entry is written,
+    as in a restored snapshot. A file written in the same second as the index
+    is "racily clean", and ``git add`` would hash it again and so hide an
+    index that names lost objects."""
+    path.write_text(text)
+    os.utime(path, (1_577_836_800, 1_577_836_800))
+
+
+def _make_shape(env, ws, shape):
+    """Bring ``ws`` (one commit on ``main``, pushed) into ``shape``."""
+    if shape in ("pushed_tag_loose", "pushed_tag_packed", "local_tag"):
+        _git_ok(env, ws, *_AUTHOR, "tag", "-a", "-m", "frozen", _FROZEN_TAG)
+        if shape != "local_tag":
+            _git_ok(env, ws, "push", "-q", "origin", f"refs/tags/{_FROZEN_TAG}")
+        if shape == "pushed_tag_packed":
+            _git_ok(env, ws, "pack-refs", "--all")
+    elif shape in ("unpushed_commit", "detached_at_unpushed_commit"):
+        _write_older_than_the_index(ws / "b.txt", "b\n")
+        _git_ok(env, ws, "add", "b.txt")
+        _git_ok(env, ws, *_AUTHOR, "commit", "-q", "-m", "two")
+        if shape == "detached_at_unpushed_commit":
+            _git_ok(env, ws, "checkout", "-q", "--detach")
+    elif shape == "staged_file":
+        _write_older_than_the_index(ws / "c.txt", "c\n")
+        _git_ok(env, ws, "add", "c.txt")
+    elif shape == "detached_at_pushed_tag":
+        # A checkout of the agent's frozen-phase tag after the branch moved on.
+        _git_ok(env, ws, *_AUTHOR, "tag", "-a", "-m", "frozen", _FROZEN_TAG)
+        (ws / "a.txt").write_text("a2\n")
+        _git_ok(env, ws, *_AUTHOR, "commit", "-q", "-a", "-m", "two")
+        _git_ok(env, ws, "push", "-q", "origin", "main", f"refs/tags/{_FROZEN_TAG}")
+        _git_ok(env, ws, "checkout", "-q", "--detach", _FROZEN_TAG)
+    else:
+        raise AssertionError(shape)
+
+
+#: The file each shape leaves to rescue: (name, content).
+_RESCUED_FILE = {
+    "unpushed_commit": ("b.txt", "b\n"),
+    "staged_file": ("c.txt", "c\n"),
+    "detached_at_unpushed_commit": ("b.txt", "b\n"),
+}
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "pushed_tag_loose",
+        "pushed_tag_packed",
+        "local_tag",
+        "unpushed_commit",
+        "staged_file",
+        "detached_at_unpushed_commit",
+        "detached_at_pushed_tag",
+    ],
+)
+def test_git_folder_without_objects_and_outside_refs_is_repaired(tmp_path, shape):
+    """A job-end snapshot keeps every ref, the index and HEAD but leaves
+    ``.git/objects`` out. ``fetch origin main`` brings only the branch's
+    objects, so a ref outside it (the agent's frozen-phase tag, a local tag,
+    an unpushed commit, a detached HEAD) would still name a missing object
+    and fail the fetch's connectivity check, and an index that names lost
+    objects would refuse every commit."""
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    _make_shape(env, ws, shape)
+    shutil.rmtree(ws / ".git" / "objects")
+
+    repaired = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
     assert repaired.returncode == 0, repaired.stderr
-    every_object = _run(env, *git, "rev-list", "--all", "--objects", "--quiet")
+    every_object = _run(
+        env, "git", "-C", str(ws), "rev-list", "--all", "--objects", "--quiet"
+    )
     assert every_object.returncode == 0, every_object.stderr
-    origin_main = _run(
-        env, "git", "-C", str(tmp_path / "remote.git"), "rev-parse", "main"
-    ).stdout.strip()
-    assert _run(env, *git, "rev-parse", "HEAD").stdout.strip() == origin_main
-    status = _run(env, *git, "status", "--porcelain")
+    # After a repair the IDE's copy is on the job's branch at the fetched tip.
+    assert _git_ok(env, ws, "symbolic-ref", "HEAD") == "refs/heads/main"
+    assert _git_ok(env, ws, "rev-parse", "HEAD") == _origin_tip(env, tmp_path)
+    status = _run(env, "git", "-C", str(ws), "status", "--porcelain")
     assert status.returncode == 0, status.stderr
-    if shape == "unpushed_commit":
-        # The unpushed commit itself was already lost with the object store;
-        # its file is still in the working tree and shows as a change
-        # against the branch.
-        assert (ws / "b.txt").read_text() == "b\n"
-        assert "b.txt" in status.stdout
+    if shape in _RESCUED_FILE:
+        # The unpushed commit or the staged state itself was already lost
+        # with the object store; the file is still in the working tree, and
+        # it can be committed again.
+        name, content = _RESCUED_FILE[shape]
+        assert (ws / name).read_text() == content
+        _git_ok(env, ws, "add", "-A")
+        committed = _run(
+            env, "git", "-C", str(ws), *_AUTHOR, "commit", "-q", "-m", "rescue"
+        )
+        assert committed.returncode == 0, committed.stderr
+        collected = _run(env, "git", "-C", str(ws), "gc", "--quiet")
+        assert collected.returncode == 0, collected.stderr
+        # Before the commit the file showed as untracked, not as staged.
+        assert status.stdout == f"?? {name}\n"
+    elif shape == "detached_at_pushed_tag":
+        # The tag's files differ from the branch's tip: a change, not a loss.
+        assert (ws / "a.txt").read_text() == "a\n"
+        assert status.stdout == " M a.txt\n"
     else:
         assert status.stdout == ""
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_repair_whose_fetch_failed_is_finished_by_the_next_pass(tmp_path):
+    """Pins the ruling that the repoint is not gated on the repair: a pass
+    whose fetch failed after the repair leaves ``objects/`` in place, so the
+    next pass skips the repair, and its "HEAD does not resolve" repoint must
+    still finish the work."""
+    from orchestrator.services.ide_session import git_objects_repair_fragment
+
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    _make_shape(env, ws, "local_tag")
+    _make_shape(env, ws, "unpushed_commit")
+    shutil.rmtree(ws / ".git" / "objects")
+    # The first pass: the repair ran, its fetch failed.
+    first = _run(
+        env, "bash", "-c", "set -eu; " + git_objects_repair_fragment(str(ws), "main")
+    )
+    assert first.returncode == 0, first.stderr
+
+    following = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
+    assert following.returncode == 0, following.stderr
+    assert _git_ok(env, ws, "rev-parse", "HEAD") == _origin_tip(env, tmp_path)
+    _git_ok(env, ws, "add", "-A")
+    committed = _run(
+        env, "git", "-C", str(ws), *_AUTHOR, "commit", "-q", "-m", "rescue"
+    )
+    assert committed.returncode == 0, committed.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_an_unborn_head_in_a_whole_repository_is_pointed_at_the_fetched_tip(
+    tmp_path,
+):
+    """Pins the accepted cost of the same ruling: a whole repository whose
+    HEAD is unborn (an orphan branch) gets that branch at the fetched tip and
+    its index rebuilt; its files are untouched, a staged file becomes
+    untracked."""
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    _git_ok(env, ws, "checkout", "-q", "--orphan", "newb")
+    (ws / "z.txt").write_text("z\n")
+    _git_ok(env, ws, "add", "z.txt")
+
+    done = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
+    assert done.returncode == 0, done.stderr
+    assert (ws / "z.txt").read_text() == "z\n"
+    assert _git_ok(env, ws, "rev-parse", "HEAD") == _origin_tip(env, tmp_path)
+    assert _git_ok(env, ws, "symbolic-ref", "HEAD") == "refs/heads/newb"
+    assert _git_ok(env, ws, "status", "--porcelain") == "?? z.txt"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_the_repair_puts_head_on_a_job_branch_whose_name_has_a_slash(tmp_path):
+    branch = "job/abcd1234"
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    _git_ok(env, ws, "push", "-q", "origin", f"main:refs/heads/{branch}")
+    shutil.rmtree(ws / ".git" / "objects")
+
+    done = _run(env, "bash", "-c", _repair_and_fetch(ws, branch))
+
+    assert done.returncode == 0, done.stderr
+    assert _git_ok(env, ws, "symbolic-ref", "HEAD") == f"refs/heads/{branch}"
+    assert _git_ok(env, ws, "rev-parse", "HEAD") == _origin_tip(env, tmp_path, branch)
+    assert _git_ok(env, ws, "status", "--porcelain") == ""
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
@@ -3857,7 +3993,7 @@ def test_a_repository_with_its_objects_keeps_its_refs(tmp_path):
         "bash",
         "-c",
         "set -eu; "
-        + git_objects_repair_fragment(str(ws))
+        + git_objects_repair_fragment(str(ws), "main")
         + git_fetch_and_repoint_fragment(str(ws), "main"),
     )
 
@@ -3879,7 +4015,7 @@ def test_repair_fragment_leaves_a_whole_repository_alone(tmp_path):
     before = {folder: _listing(folder) for folder in (ws, plain)}
 
     for folder in (ws, plain):
-        done = _run(env, "bash", "-c", git_objects_repair_fragment(str(folder)))
+        done = _run(env, "bash", "-c", git_objects_repair_fragment(str(folder), "main"))
         assert done.returncode == 0, done.stderr
 
     assert {folder: _listing(folder) for folder in (ws, plain)} == before
@@ -3920,21 +4056,24 @@ def test_managed_git_command_contains_the_repair_before_its_git_branch(
         require_existing=require_existing,
     )
 
-    fragment = git_objects_repair_fragment(workspace)
+    fragment = git_objects_repair_fragment(workspace, "main")
     assert fragment == (
         "if test -d /home/agent-host/workspace/.git && "
         "! test -d /home/agent-host/workspace/.git/objects; "
         "then mkdir -p /home/agent-host/workspace/.git/objects; "
         "rm -rf /home/agent-host/workspace/.git/refs "
-        "/home/agent-host/workspace/.git/packed-refs; "
+        "/home/agent-host/workspace/.git/packed-refs "
+        "/home/agent-host/workspace/.git/logs; "
         "mkdir -p /home/agent-host/workspace/.git/refs/heads "
-        "/home/agent-host/workspace/.git/refs/tags; fi; "
+        "/home/agent-host/workspace/.git/refs/tags; "
+        "git -C /home/agent-host/workspace symbolic-ref HEAD refs/heads/main; fi; "
     )
     fetch = git_fetch_and_repoint_fragment(workspace, "main")
     assert fetch == (
         "git -C /home/agent-host/workspace fetch origin main; "
         "git -C /home/agent-host/workspace rev-parse -q --verify HEAD >/dev/null "
-        "|| git -C /home/agent-host/workspace update-ref HEAD FETCH_HEAD; "
+        "|| { git -C /home/agent-host/workspace update-ref HEAD FETCH_HEAD; "
+        "git -C /home/agent-host/workspace reset -q; }; "
     )
     assert command.count(fragment) == 1
     assert command.count(fetch) == 1
