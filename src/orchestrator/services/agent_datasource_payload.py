@@ -29,6 +29,11 @@ decides what of it crosses the wire.
 The deployment gate (``MCP_DATASOURCES_ENABLED``) arrives as an injected
 callable rather than being read here, so a test that steers the gate on the
 application module still steers this module.
+
+The run record's connector facts are built here too, in the same loop as the
+entries (:func:`build_datasources_payload_with_facts`), from the row, its
+driver and the entry, never from a copy of the entry
+(``connector_delivery_facts``).
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Callable
 
+from orchestrator.services import connector_delivery_facts
 from orchestrator.services.connector_credential_leases import (
     harness_credentials,
     lease_spec,
@@ -56,6 +62,8 @@ from shared.connectors.builtin import GIT_SWAP_SPEC
 from shared.connectors.contract import bound_read_only
 from shared.connectors.git_swap import FALLBACK_TOKEN_IN_URL
 from shared.datasource_policy import datasource_tool_categories
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -87,32 +95,47 @@ class DatasourcePayloadDependencies:
         )
 
 
-def forwarded_datasources(
+def forwarding_decisions(
     datasources: list[dict[str, Any]] | None,
     *,
     dependencies: DatasourcePayloadDependencies,
     log_skipped: bool = False,
-) -> list[dict[str, Any]]:
-    """The resolved rows an agent receives, in order.
+) -> list[tuple[dict[str, Any], str | None]]:
+    """Each resolved row, in order, with why it is not forwarded (``None``:
+    it is; the reasons are ``connector_delivery_facts.NOT_DELIVERED``).
 
-    A row whose driver's deployment gate is off is left out, and a driver
-    that allows only so many connectors per execution (email: one, because
-    the agent keys connections by type) keeps the first ones. Both the
-    payload and the tool categories are built from this, so a tool tier is
-    only granted for a connector that is delivered. A stored type no driver
-    serves is forwarded as stored.
-
-    A row its creator tagged read-only is forwarded as a copy whose
-    ``project_read_only`` is set (:func:`bound_read_only`): a read-write or
-    missing project link never lifts the tag, for whoever runs it.
+    A row whose driver does not let it reach an agent here is left out: its
+    deployment gate is off, it is delivered by a mount or a copy instead of
+    an entry, or it is a retired stdio MCP server. A driver that allows only
+    so many connectors per execution (email: one, because the agent keys
+    connections by type) keeps the first ones. A stored type no driver
+    serves is forwarded as stored. The row is returned as given: the
+    read-only copy is :func:`forwarded_datasources`'.
     """
     gates = dependencies.deployment_gates()
-    forwarded: list[dict[str, Any]] = []
+    decisions: list[tuple[dict[str, Any], str | None]] = []
     bound_per_driver: dict[str, int] = {}
     for ds in datasources or []:
         driver = dependencies.connector_drivers.for_type(ds.get("type"))
         if driver is not None:
             if not driver.runtime_allowed(ds, gates):
+                reason = connector_delivery_facts.withheld_reason(driver, ds, gates)
+                if (
+                    log_skipped
+                    and reason == connector_delivery_facts.DEPLOYMENT_GATE_OFF
+                ):
+                    # A selected connector the installation switched off
+                    # runs nowhere; say so once per delivery. The module's
+                    # logger: the injected one's lines are pinned with the
+                    # payload (tests/test_connector_goldens_payload.py).
+                    logger.warning(
+                        "Connector %s (%s) is not delivered: this deployment has "
+                        "its %s gate off",
+                        ds.get("id"),
+                        ds.get("type"),
+                        driver.spec.deployment_gate,
+                    )
+                decisions.append((ds, reason))
                 continue
             limit = driver.spec.max_per_execution
             if limit is not None:
@@ -128,12 +151,46 @@ def forwarded_datasources(
                             "one" if limit == 1 else limit,
                             ds_type,
                         )
+                    decisions.append(
+                        (ds, connector_delivery_facts.OVER_PER_EXECUTION_LIMIT)
+                    )
                     continue
                 bound_per_driver[driver.spec.name] = bound + 1
-        if bound_read_only(ds) and not ds.get("project_read_only"):
-            ds = {**ds, "project_read_only": True}
-        forwarded.append(ds)
-    return forwarded
+        decisions.append((ds, None))
+    return decisions
+
+
+def _bound_copy(ds: dict[str, Any]) -> dict[str, Any]:
+    """``ds`` as forwarded: a copy whose ``project_read_only`` is set when
+    its creator's tag makes it read-only (:func:`bound_read_only`)."""
+    if bound_read_only(ds) and not ds.get("project_read_only"):
+        return {**ds, "project_read_only": True}
+    return ds
+
+
+def forwarded_datasources(
+    datasources: list[dict[str, Any]] | None,
+    *,
+    dependencies: DatasourcePayloadDependencies,
+    log_skipped: bool = False,
+) -> list[dict[str, Any]]:
+    """The resolved rows an agent receives, in order
+    (:func:`forwarding_decisions`).
+
+    Both the payload and the tool categories are built from this, so a tool
+    tier is only granted for a connector that is delivered.
+
+    A row its creator tagged read-only is forwarded as a copy whose
+    ``project_read_only`` is set (:func:`bound_read_only`): a read-write or
+    missing project link never lifts the tag, for whoever runs it.
+    """
+    return [
+        _bound_copy(ds)
+        for ds, reason in forwarding_decisions(
+            datasources, dependencies=dependencies, log_skipped=log_skipped
+        )
+        if reason is None
+    ]
 
 
 def build_datasource_tool_override(
@@ -181,12 +238,20 @@ def apply_cloud_storage_override(
     job asks for it. A job cannot lift a read-only link the project owner set,
     nor the connector creator's read-only tag, which the payload applies
     after this (:func:`forwarded_datasources`). Mutates resolved_ds in place.
+
+    The link as resolved and the job's own ask stay on the row beside it,
+    for the delivery facts (``connector_delivery_facts``; no underscore key
+    reaches the wire).
     """
     override = job_context.get("cloud_storage_read_only")
     if override is None:
         return
     for ds in resolved_ds:
         if ds["type"] == "webdav":
+            ds.setdefault(
+                connector_delivery_facts.LINK_READ_ONLY_KEY, ds.get("project_read_only")
+            )
+            ds[connector_delivery_facts.JOB_READ_ONLY_KEY] = bool(override)
             ds["project_read_only"] = bool(ds.get("project_read_only")) or bool(
                 override
             )
@@ -210,6 +275,38 @@ def build_datasources_payload(
     Returns:
         List of datasource dicts for the agent, or None if empty
     """
+    return _build_payload(resolved_ds, dependencies=dependencies, facts=None)
+
+
+def build_datasources_payload_with_facts(
+    resolved_ds: list[dict[str, Any]],
+    *,
+    dependencies: DatasourcePayloadDependencies,
+) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]]]:
+    """:func:`build_datasources_payload` and the run record's connector facts,
+    from the same loop, so the two cannot disagree.
+
+    The payload is exactly :func:`build_datasources_payload`'s. The facts are
+    one per resolved row, in its order, delivered or not
+    (``connector_delivery_facts.row_fact``); each is built from the row, its
+    driver and its entry, never copied from the entry. A start finishes them
+    with ``connector_delivery_facts.finish_connector_facts`` once the implied
+    knowledge base and the lease step are done.
+    """
+    facts: list[dict[str, Any]] = []
+    payload = _build_payload(resolved_ds, dependencies=dependencies, facts=facts)
+    return payload, facts
+
+
+def _build_payload(
+    resolved_ds: list[dict[str, Any]],
+    *,
+    dependencies: DatasourcePayloadDependencies,
+    facts: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """The payload loop; with ``facts``, each row's fact is appended to it.
+    Without, nothing of the facts runs, so the plain payload path is what it
+    was."""
     if not resolved_ds:
         return None
 
@@ -221,10 +318,31 @@ def build_datasources_payload(
         git_swap=dependencies.connector_drivers.get(GIT_SWAP_SPEC.name),
         git_swap_fallback=dependencies.git_swap_fallback(),
     )
+    drivers = dependencies.connector_drivers
+
+    def record(
+        row: dict[str, Any], entry: dict[str, Any] | None, reason: str | None
+    ) -> None:
+        if facts is None:
+            return
+        facts.append(
+            connector_delivery_facts.row_fact(
+                row,
+                entry=entry,
+                reason=reason,
+                driver=drivers.for_type(row.get("type")),
+                registry=drivers,
+            )
+        )
+
     payload = []
-    for ds in forwarded_datasources(
+    for row, reason in forwarding_decisions(
         resolved_ds, dependencies=dependencies, log_skipped=True
     ):
+        if reason is not None:
+            record(row, None, reason)
+            continue
+        ds = _bound_copy(row)
         creds = ds.get("credentials") or {}
         if isinstance(creds, str):
             try:
@@ -232,20 +350,20 @@ def build_datasources_payload(
             except (json.JSONDecodeError, ValueError):
                 creds = {}
 
-        driver = dependencies.connector_drivers.for_type(ds["type"])
+        driver = drivers.for_type(ds["type"])
         if driver is None:
             # A stored type no driver serves is forwarded as stored, except
             # the upstream secret of a lease driver (connector drivers C2),
             # which never reaches an agent, installed or not.
             if lease_spec(ds) is not None:
                 creds = {}
-            payload.append(
-                payload_entry(
-                    ds,
-                    credentials=creds,
-                    read_only=ds.get("project_read_only", False),
-                )
+            entry = payload_entry(
+                ds,
+                credentials=creds,
+                read_only=ds.get("project_read_only", False),
             )
+            payload.append(entry)
+            record(row, entry, None)
             continue
         entry = driver.bind(ds, creds, ctx=ctx)
         if entry is not None:
@@ -257,6 +375,9 @@ def build_datasources_payload(
                 # step fills in the lease.
                 entry["credentials"] = harness_credentials(entry, spec)
             payload.append(entry)
+        record(
+            row, entry, None if entry is not None else connector_delivery_facts.NO_ENTRY
+        )
 
     return payload or None
 

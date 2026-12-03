@@ -37,6 +37,7 @@ from orchestrator.services import datasources as datasource_service
 from orchestrator.services.agent_datasource_payload import (
     DatasourcePayloadDependencies,
     build_datasources_payload,
+    build_datasources_payload_with_facts,
 )
 from orchestrator.services.connector_drivers import builtin_connector_drivers
 from orchestrator.services.connector_secrets import (
@@ -931,6 +932,112 @@ async def test_a_non_owners_job_gets_the_shared_connectors_secrets(database):
             job, dependencies=_job_dependencies(db)
         )
     assert refused.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_a_jobs_delivery_names_the_versions_it_read(database):
+    """The run record's connector facts: which resource version and which
+    secret version a delivery read, and whose note the agent saw, with no
+    credential, URL userinfo or query among them.
+
+    A project link's edit moves the connector row's ``updated_at`` (its
+    policy trigger) without writing the Connector resource, so until the
+    connector's next write its delivery reads the row's own credentials:
+    the facts say so and name no version."""
+    db = database
+    world = await _shared_connectors(db)
+    member_id = str(world.member["id"])
+    linked_id, public_id = world.ids["linked"], world.ids["public"]
+    assert await db.update_project_datasource(
+        world.project, linked_id, description="Use the replica"
+    )
+    selected, revisions = await authorize_datasource_selection(
+        db,
+        world.member,
+        member_id,
+        [public_id, linked_id],
+        [world.project],
+        "sandbox",
+    )
+    created = await db.create_job(
+        "Run record facts",
+        user_id=member_id,
+        project_id=world.project,
+        datasource_ids=selected,
+        datasource_policy_revisions=revisions,
+        datasource_selection_provenance={"origin": "user"},
+        authority_user_id=member_id,
+        authority_project_ids=[world.project],
+    )
+    await _mark_secrets(db, world, selected)
+    job = await db.get_job(str(created["id"]))
+    dependencies = DatasourcePayloadDependencies(
+        logger=MagicMock(),
+        mcp_datasources_enabled=lambda: True,
+        connector_drivers=REGISTRY,
+        workspace_ssh_known_hosts=lambda: "",
+    )
+
+    async def delivered():
+        rows = await resolve_authorized_job_datasources(
+            job, dependencies=_job_dependencies(db)
+        )
+        payload, facts = build_datasources_payload_with_facts(
+            rows, dependencies=dependencies
+        )
+        assert payload == _payload(rows)
+        text = json.dumps(facts)
+        assert "s3cret-pass" not in text and "from=secret" not in text
+        assert {fact["endpoint"] for fact in facts} == {"postgresql://db.internal"}
+        return (
+            {str(row["id"]): row for row in rows},
+            {fact["connector_id"]: fact for fact in facts},
+        )
+
+    async def assert_read_from_the_secret(row, fact, version):
+        resource = await _resource(db, str(row["id"]))
+        secret = await _secret(db, str(row["id"]))
+        assert row["_credential_source"] == "resource_secret"
+        assert row["_resource_version"] == resource["resource_version"]
+        assert row["_resource_revision"] == resource["revision"]
+        assert row["_secret_version"] == secret["version"] == version
+        assert row["_secret_updated_at"] == secret["updated_at"]
+        assert (
+            fact["credential_source"],
+            fact["resource_version"],
+            fact["resource_revision"],
+            fact["secret_version"],
+            fact["secret_updated_at"],
+        ) == (
+            "resource_secret",
+            resource["resource_version"],
+            resource["revision"],
+            version,
+            secret["updated_at"].isoformat(),
+        )
+
+    rows, facts = await delivered()
+    # Marking the secret changed its values: its second version.
+    await assert_read_from_the_secret(rows[public_id], facts[public_id], 2)
+    assert facts[public_id]["description_source"] == "none"
+    assert facts[public_id]["read_only_parts"] == {
+        "link": None,
+        "creator": True,
+        "job": False,
+    }
+    linked = facts[linked_id]
+    assert (linked["description_seen"], linked["description_source"]) == (
+        "Use the replica",
+        "project_note",
+    )
+    assert rows[linked_id]["_credential_source"] == "row"
+    assert linked["credential_source"] == "row"
+    assert linked["resource_version"] is linked["secret_version"] is None
+
+    # The connector's next write brings its resource in step again.
+    await _persist(db, linked_id)
+    rows, facts = await delivered()
+    await assert_read_from_the_secret(rows[linked_id], facts[linked_id], 3)
 
 
 @pytest.mark.asyncio

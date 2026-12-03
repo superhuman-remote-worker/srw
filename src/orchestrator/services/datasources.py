@@ -1010,7 +1010,12 @@ async def get_job_datasources(
         rows = await dependencies.store.resolve_datasources_for_job(job_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
-    return redact_datasources(rows)
+    # ``_project_note`` is the resolver's input to the run record's connector
+    # facts (which description the agent saw), not part of this response.
+    return [
+        {key: value for key, value in row.items() if key != "_project_note"}
+        for row in redact_datasources(rows)
+    ]
 
 
 # =============================================================================

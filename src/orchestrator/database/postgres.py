@@ -54526,7 +54526,9 @@ class PostgresDB:
         # What the agent is told about each connector (its README line): the
         # project's note on the link, else the connector's own description,
         # except for a connector SRW keeps, whose description is SRW's own
-        # wording of what its README entry already says.
+        # wording of what its README entry already says. The note also comes
+        # alone, so a run record can say which of the two the agent saw
+        # (``connector_delivery_facts``; it never reaches the wire).
         description = connector_description_for_agent_sql("d", "pd.description")
         async with self.acquire() as conn:
             rows = await conn.fetch(
@@ -54536,7 +54538,8 @@ class PostgresDB:
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
                     d.policy_revision, d.created_at, d.updated_at,
-                    pd.read_only AS project_read_only
+                    pd.read_only AS project_read_only,
+                    pd.description AS _project_note
                 FROM job_datasources jd
                 JOIN datasources d ON d.id = jd.datasource_id
                 LEFT JOIN project_datasources pd
@@ -54603,7 +54606,8 @@ class PostgresDB:
 
         native_project = native_project_sql("d")
         # The note the thread's projects agree on (one project, or several
-        # with the same note), as for the job path's README line.
+        # with the same note), as for the job path's README line; alone too,
+        # as there.
         description = connector_description_for_agent_sql("d", "project_policy.note")
         async with self.acquire() as conn:
             rows = await conn.fetch(
@@ -54614,6 +54618,7 @@ class PostgresDB:
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
                     d.policy_revision, d.created_at, d.updated_at,
                     project_policy.read_only AS project_read_only,
+                    project_policy.note AS _project_note,
                     CASE WHEN {native_project} IS NOT NULL THEN (
                         SELECT own_pd.access
                         FROM project_datasources own_pd
