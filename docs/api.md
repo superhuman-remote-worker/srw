@@ -64,9 +64,9 @@ The old token keeps working for 24 hours so you can switch your tool over.
 
 | Scope | Allows |
 |---|---|
-| `jobs:read` | Listing and reading jobs and automations; reading projects, experts, skills, connectors, models and manifests; validating, previewing and exporting manifests. |
+| `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading projects, experts, skills, connectors, models and manifests; validating, previewing and exporting manifests. |
 | `jobs:write` | Creating, renaming, pausing, resuming, cancelling, approving and deleting jobs; creating and changing automations. |
-| `chat:read` | Reading sessions and their message history. |
+| `chat:read` | Reading sessions, their message history and their run records. |
 | `chat:write` | Starting sessions and sending messages. |
 | `knowledge:read` | Searching knowledge, reading sources and citations. |
 | `knowledge:write` | Creating, changing and deleting knowledge notes and citations. |

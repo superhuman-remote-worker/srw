@@ -272,6 +272,9 @@ _RULES: tuple[_Rule, ...] = (
     _prefix("/api/jobs", _JOBS),
     _prefix(f"{_PROJECT}/jobs", _JOBS),
     _prefix(f"{_PROJECT}/job-records", _JOBS),
+    # A project's run record export reads its jobs' records; its session
+    # records also need chat:read, which the route checks.
+    _prefix(f"{_PROJECT}/run-records", _JOBS),
     _prefix(f"{_PROJECT}/backlog", _JOBS),
     _prefix(f"{_PROJECT}/loop", _JOBS),
     _prefix("/api/automations", _JOBS),

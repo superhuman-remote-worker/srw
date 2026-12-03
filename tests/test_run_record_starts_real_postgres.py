@@ -518,11 +518,19 @@ async def test_starts_are_listed_in_start_order_per_work(db):
 
 
 @pytest.mark.asyncio
-async def test_coverage_starts_from_the_first_row_else_the_migration(db):
+async def test_coverage_starts_from_the_migration_else_the_first_row(db):
     repository = RunRecordStartsRepository(db.acquire)
     assert await repository.earliest_started_at() is None
     assert await repository.migration_applied_at() is None
     assert await repository.starts_recorded_from() is None
+
+    job_id = await _job(db)
+    assert await record_start(db, _job_start(job_id, "first"))
+    assert await record_start(db, _job_start(job_id, "second"))
+    rows = await repository.list_job_starts(job_id)
+    assert await repository.earliest_started_at() == rows[0]["started_at"]
+    # Without a ledger row (a database built from the schema snapshot).
+    assert await repository.starts_recorded_from() == rows[0]["started_at"]
 
     applied = datetime(2026, 12, 4, 8, 0, tzinfo=timezone.utc)
     await db.execute(
@@ -532,14 +540,10 @@ async def test_coverage_starts_from_the_first_row_else_the_migration(db):
         applied,
     )
     assert await repository.migration_applied_at() == applied
+    # The migration time wins: it does not move when the first job is deleted.
     assert await repository.starts_recorded_from() == applied
-
-    job_id = await _job(db)
-    assert await record_start(db, _job_start(job_id, "first"))
-    assert await record_start(db, _job_start(job_id, "second"))
-    rows = await repository.list_job_starts(job_id)
-    assert await repository.earliest_started_at() == rows[0]["started_at"]
-    assert await repository.starts_recorded_from() == rows[0]["started_at"]
+    await db.execute("DELETE FROM jobs WHERE id = $1", job_id)
+    assert await repository.starts_recorded_from() == applied
 
 
 @pytest.mark.asyncio

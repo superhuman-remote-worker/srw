@@ -350,6 +350,7 @@ GET    /api/jobs/{job_id}/repo/file                                             
 GET    /api/jobs/{job_id}/repo/tags                                                     pat=jobs:read       gated:require_job_access
 POST   /api/jobs/{job_id}/resume                                                        pat=jobs:write      gated:require_internal_or_job_control
 POST   /api/jobs/{job_id}/review-session                                                pat=jobs:write      gated:require_job_access
+GET    /api/jobs/{job_id}/run-record                                                    pat=jobs:read       gated:require_job_access
 GET    /api/jobs/{job_id}/shell-state                                                   pat=jobs:read       gated:require_job_access
 DELETE /api/jobs/{job_id}/snapshot                                                      pat=jobs:write      gated:require_job_control
 GET    /api/jobs/{job_id}/snapshot                                                      pat=jobs:read       gated:require_job_access
@@ -452,6 +453,7 @@ POST   /api/persistent/threads/{thread_id}/resume                               
 POST   /api/persistent/threads/{thread_id}/rewinds                                      pat=chat:write      gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/rewinds/by-client-request/{client_request_id} pat=chat:read       gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/rewinds/preview                              pat=chat:read       gated:require_thread_owner
+GET    /api/persistent/threads/{thread_id}/run-record                                   pat=chat:read       gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/state                                        pat=chat:read       gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/stream                                       pat=chat:read       gated:require_thread_owner
 GET    /api/persistent/threads/{thread_id}/subagents                                    pat=chat:read       gated:require_thread_owner
@@ -524,6 +526,7 @@ GET    /api/projects/{project_id}/repositories                                  
 POST   /api/projects/{project_id}/repositories                                          pat=admin           gated:require_project_owner
 DELETE /api/projects/{project_id}/repositories/{repo_id}                                pat=admin           gated:require_project_owner
 PATCH  /api/projects/{project_id}/repositories/{repo_id}                                pat=admin           gated:require_project_owner
+GET    /api/projects/{project_id}/run-records                                           pat=jobs:read       gated:require_project_member
 GET    /api/projects/{project_id}/workspace-defaults                                    pat=jobs:read       gated:require_project_member
 PUT    /api/projects/{project_id}/workspace-defaults                                    pat=admin           gated:require_project_owner
 GET    /api/requests/{doc_id}                                                           pat=jobs:read       gated:require_job_access

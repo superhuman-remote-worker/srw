@@ -26,7 +26,7 @@ Rows come ordered by ``(started_at, id)``, the order a record lists them in.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime
 from typing import Any
@@ -178,6 +178,39 @@ class RunRecordStartsRepository:
             )
         return [_decode(row) for row in rows]
 
+    async def list_starts_of_jobs(
+        self, job_ids: Sequence[Any]
+    ) -> dict[UUID, list[dict[str, Any]]]:
+        """The starts of several jobs in one query (a bulk export's page),
+        each job's in ``(started_at, id)`` order; a job without starts is
+        absent from the result."""
+        return await self._list_starts_of("job_id", job_ids)
+
+    async def list_starts_of_threads(
+        self, thread_ids: Sequence[Any]
+    ) -> dict[UUID, list[dict[str, Any]]]:
+        """:meth:`list_starts_of_jobs` for sessions."""
+        return await self._list_starts_of("thread_id", thread_ids)
+
+    async def _list_starts_of(
+        self, column: str, owners: Sequence[Any]
+    ) -> dict[UUID, list[dict[str, Any]]]:
+        ids = [_uuid(owner) for owner in owners]
+        if not ids:
+            return {}
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                f"{_SELECT} WHERE {column} = ANY($1::uuid[]) "
+                f"ORDER BY {column}, started_at, id",
+                ids,
+            )
+        grouped: dict[UUID, list[dict[str, Any]]] = {}
+        for row in rows:
+            decoded = _decode(row)
+            # A plain ``uuid.UUID`` key, whatever UUID type the driver returns.
+            grouped.setdefault(UUID(str(decoded[column])), []).append(decoded)
+        return grouped
+
     async def earliest_started_at(self) -> datetime | None:
         """The first start recorded for any work; ``None`` while there is none."""
         async with self.acquire() as conn:
@@ -195,14 +228,18 @@ class RunRecordStartsRepository:
             )
 
     async def starts_recorded_from(self) -> datetime | None:
-        """``coverage.starts_recorded_from``: the first recorded start, else
-        the migration's ``applied_at``; ``None`` when neither exists."""
+        """``coverage.starts_recorded_from``: the migration's ``applied_at``,
+        else the first recorded start; ``None`` when neither exists.
+
+        The migration time comes first because it never moves: the first
+        start would, when its job is deleted, and with it the coverage and
+        the digest of every other record."""
         async with self.acquire() as conn:
             return await conn.fetchval(
                 "SELECT COALESCE("
-                "(SELECT min(started_at) FROM run_record_starts), "
                 "(SELECT applied_at FROM schema_migrations "
-                "  WHERE filename = $1 AND success))",
+                "  WHERE filename = $1 AND success), "
+                "(SELECT min(started_at) FROM run_record_starts))",
                 RUN_RECORD_STARTS_MIGRATION,
             )
 
