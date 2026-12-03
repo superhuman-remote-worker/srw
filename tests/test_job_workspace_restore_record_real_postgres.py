@@ -16,6 +16,7 @@ import pytest
 
 from orchestrator.services.container_idle_release_store import abandon_idle_release
 from orchestrator.services.job_workspace_restore_record import (
+    IDE_RESTORE_KEY,
     RESTORE_KEY,
     clear_restore_notice,
     read_restore_record,
@@ -282,6 +283,87 @@ async def test_reset_reports_whether_it_was_held(db):
     )
     assert restore["last_error"] == EXTRACT_FAILED
     assert await reset_restore_hold(db, job_id=str(job_id)) is False
+
+
+# --- the IDE's own record (ide_restore) --------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_second_key_is_independent(db):
+    job_id = await plain_job(db)
+    before = await job_row(db, job_id)
+
+    ide = [
+        await record_restore_attempt(
+            db,
+            job_id=str(job_id),
+            error="IDE restore failed",
+            max_attempts=2,
+            key=IDE_RESTORE_KEY,
+        )
+        for _ in range(2)
+    ]
+
+    assert [(record["attempts"], record["held"]) for record in ide] == [
+        (1, False),
+        (2, True),
+    ]
+    # Same shape, without the agent's notice.
+    assert set(ide[1]) == {"attempts", "last_error", "held", "held_at"}
+    assert await read_restore_record(db, job_id=str(job_id)) is None
+    assert (
+        await read_restore_record(db, job_id=str(job_id), key=IDE_RESTORE_KEY) == ide[1]
+    )
+    context = (await job_row(db, job_id))["context"]
+    assert context[IDE_RESTORE_KEY] == ide[1]
+    assert without(context, IDE_RESTORE_KEY) == before["context"]
+
+    # The reverse: the workspace's record leaves the IDE's as it is.
+    workspace = await attempt(db, job_id, max_attempts=1)
+    assert (workspace["attempts"], workspace["held"]) == (1, True)
+    assert (
+        await read_restore_record(db, job_id=str(job_id), key=IDE_RESTORE_KEY) == ide[1]
+    )
+
+    # A reset under one key leaves the other held.
+    assert await reset_restore_hold(db, job_id=str(job_id), key=IDE_RESTORE_KEY) is True
+    assert await read_restore_record(db, job_id=str(job_id)) == workspace
+    ide_reset = await read_restore_record(db, job_id=str(job_id), key=IDE_RESTORE_KEY)
+    assert (ide_reset["attempts"], ide_reset["held"], ide_reset["held_at"]) == (
+        0,
+        False,
+        None,
+    )
+    assert ide_reset["last_error"] == "IDE restore failed"
+
+    assert await reset_restore_hold(db, job_id=str(job_id)) is True
+    assert (
+        await read_restore_record(db, job_id=str(job_id), key=IDE_RESTORE_KEY)
+        == ide_reset
+    )
+    context = (await job_row(db, job_id))["context"]
+    assert without(context, RESTORE_KEY, IDE_RESTORE_KEY) == before["context"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call", ["read", "attempt", "reset"])
+@pytest.mark.parametrize("key", ["idle_release", "snapshot", ""])
+async def test_an_unknown_key_is_refused(db, call, key):
+    job_id = await plain_job(db, {"snapshot": {"status": "available"}})
+    before = await job_row(db, job_id)
+
+    for target in (str(job_id), "not-a-job-id"):
+        with pytest.raises(ValueError, match="restore record key"):
+            if call == "read":
+                await read_restore_record(db, job_id=target, key=key)
+            elif call == "attempt":
+                await record_restore_attempt(
+                    db, job_id=target, error="x", max_attempts=1, key=key
+                )
+            else:
+                await reset_restore_hold(db, job_id=target, key=key)
+
+    assert await job_row(db, job_id) == before
 
 
 # --- clear_restore_notice ----------------------------------------------------

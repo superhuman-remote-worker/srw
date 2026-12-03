@@ -21,7 +21,10 @@ from orchestrator.services.container_idle_release_store import (
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
-from orchestrator.services.job_workspace_restore_record import RESTORE_KEY
+from orchestrator.services.job_workspace_restore_record import (
+    IDE_RESTORE_KEY,
+    RESTORE_KEY,
+)
 from orchestrator.services.vm_creation_progress import vm_creation_projection
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
@@ -259,7 +262,8 @@ def redact_job_config_override(
         # coordinates and generation authority needed only by server and
         # worker paths; never return them from the user-facing job API. The
         # idle release records carry the Pod UID and its host key; the
-        # restore record is shown as workspace_lifecycle.
+        # restore record is shown as workspace_lifecycle, and the IDE's own
+        # restore record is internal (the IDE status says when it gave up).
         public_context = dict(context)
         for key in (
             "vm",
@@ -274,6 +278,7 @@ def redact_job_config_override(
             IDLE_RELEASE_KEY,
             LAST_IDLE_RELEASE_KEY,
             RESTORE_KEY,
+            IDE_RESTORE_KEY,
         ):
             public_context.pop(key, None)
         job["context"] = (

@@ -7,8 +7,8 @@ container workspace and carries a one-time notice for the job's agent:
   failed since the last success. At the attempt limit the record is held.
   This module only records the hold; the wake reads it and answers ``HELD``
   without starting a restore (``orchestrator.services.job_workspace_wake``),
-  until the Resume control, the only caller of :func:`reset_restore_hold`,
-  resets it.
+  until :func:`reset_restore_hold` resets it (the Resume control, and
+  opening the IDE through the wake's ``retry_held``).
   ``last_error`` is a fixed string, never exception text; the job API tells
   some of them apart (:data:`RESTORE_STORE_UNAVAILABLE`,
   :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`).
@@ -30,11 +30,20 @@ took it: on the pinned lane when the agent accepted the start or resume, on
 the stateless lane when the worker acknowledges the checkpoint that holds
 that key (:func:`delivered_notice_ids`).
 
+``jobs.context.ide_restore`` (:data:`IDE_RESTORE_KEY`) is a second record of
+the same shape, without the notice fields: it counts the failed preparations
+of the IDE's own Pod (``orchestrator.services.ide_session``), and opening the
+IDE again resets its hold. :func:`read_restore_record`,
+:func:`record_restore_attempt` and :func:`reset_restore_hold` take the record's
+``key`` (:data:`RESTORE_KEY` by default; any other key than these two raises
+``ValueError``). The notice functions and :func:`record_restore_success` stay
+on :data:`RESTORE_KEY`: they belong to the agent's notice.
+
 Every write is one statement or one short transaction under the job's row
-lock and changes only this key; :func:`record_restore_success` also removes a
-release record in phase ``released``. Every time is the database's clock
-(``clock_timestamp()``), stored as ISO 8601 in UTC. Nothing here reads a
-switch, talks to a Pod or decides whether a restore runs.
+lock and changes only its record's key; :func:`record_restore_success` also
+removes a release record in phase ``released``. Every time is the database's
+clock (``clock_timestamp()``), stored as ISO 8601 in UTC. Nothing here reads
+a switch, talks to a Pod or decides whether a restore runs.
 """
 
 from __future__ import annotations
@@ -54,6 +63,9 @@ from shared.workspace_restore_notice import (
 )
 
 RESTORE_KEY = "workspace_restore"
+#: The record of the IDE's own Pod: same shape, without the notice fields.
+IDE_RESTORE_KEY = "ide_restore"
+_RECORD_KEYS = frozenset({RESTORE_KEY, IDE_RESTORE_KEY})
 
 # Durable thread-workspace intent.  A restore can fail after creating a fresh
 # emptyDir/PVC-backed pod; a later reconcile must retry snapshot extraction,
@@ -77,6 +89,17 @@ def _job_uuid(job_id: Any) -> UUID:
     return UUID(str(job_id))
 
 
+def _record_key(key: str) -> str:
+    """``key`` when it names one of the two records; else ``ValueError``.
+
+    The key is written into the statements as a literal, so only these two
+    constants ever reach the SQL text.
+    """
+    if key not in _RECORD_KEYS:
+        raise ValueError(f"unknown restore record key: {key!r}")
+    return key
+
+
 def _iso_utc(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).isoformat()
 
@@ -88,42 +111,48 @@ def _stored(value: Any) -> dict | None:
     return dict(value) if isinstance(value, dict) else None
 
 
-async def _locked_record(conn, job_uuid: UUID):
-    """The job's stored record and the database's clock, under the row lock.
+async def _locked_record(conn, job_uuid: UUID, key: str = RESTORE_KEY):
+    """The job's stored record under ``key`` and the database's clock, under
+    the row lock.
 
     None when the job does not exist.
     """
     return await conn.fetchrow(
-        "SELECT context->'workspace_restore' AS record,"
+        "SELECT context->'" + _record_key(key) + "' AS record,"
         "clock_timestamp() AS now FROM jobs WHERE id=$1 FOR UPDATE",
         job_uuid,
     )
 
 
-async def _write_record(conn, job_uuid: UUID, record: dict) -> None:
+async def _write_record(
+    conn, job_uuid: UUID, record: dict, key: str = RESTORE_KEY
+) -> None:
     await conn.execute(
         "UPDATE jobs SET context=jsonb_set(COALESCE(context,'{}'::jsonb),"
-        "'{workspace_restore}',$2::jsonb) WHERE id=$1",
+        "'{" + _record_key(key) + "}',$2::jsonb) WHERE id=$1",
         job_uuid,
         json.dumps(record),
     )
 
 
-async def read_restore_record(pool, *, job_id: str) -> dict | None:
-    """The job's restore record; None when it has none."""
+async def read_restore_record(
+    pool, *, job_id: str, key: str = RESTORE_KEY
+) -> dict | None:
+    """The job's restore record under ``key``; None when it has none."""
+    key = _record_key(key)
     try:
         job_uuid = _job_uuid(job_id)
     except ValueError:
         return None
     async with pool.acquire() as conn:
         value = await conn.fetchval(
-            "SELECT context->'workspace_restore' FROM jobs WHERE id=$1", job_uuid
+            "SELECT context->'" + key + "' FROM jobs WHERE id=$1", job_uuid
         )
     return _stored(value)
 
 
 async def record_restore_attempt(
-    pool, *, job_id: str, error: str, max_attempts: int
+    pool, *, job_id: str, error: str, max_attempts: int, key: str = RESTORE_KEY
 ) -> dict:
     """Count one failed restore; at ``max_attempts`` the record is held.
 
@@ -132,14 +161,16 @@ async def record_restore_attempt(
     characters. Once ``attempts`` reaches ``max_attempts`` (below 1 counts as
     1) the record is ``held``; ``held_at`` is the moment it first became
     held. A held record stops restores only because the wake reads it and
-    answers ``HELD``; only the Resume control resets it
-    (:func:`reset_restore_hold`). Returns the stored record, or an empty dict
-    when the job does not exist.
+    answers ``HELD``, until :func:`reset_restore_hold` resets it. Under
+    :data:`IDE_RESTORE_KEY` the IDE reads the hold and opening the IDE again
+    resets it. Returns the stored record, or an empty dict when the job does
+    not exist.
     """
+    key = _record_key(key)
     job_uuid = _job_uuid(job_id)
     limit = max(1, int(max_attempts))
     async with pool.acquire() as conn, conn.transaction():
-        row = await _locked_record(conn, job_uuid)
+        row = await _locked_record(conn, job_uuid, key)
         if row is None:
             return {}
         record = {**_ZERO_RECORD, **(_stored(row["record"]) or {})}
@@ -151,7 +182,7 @@ async def record_restore_attempt(
             if record.get("held") is not True or not record.get("held_at"):
                 record["held_at"] = _iso_utc(row["now"])
             record["held"] = True
-        await _write_record(conn, job_uuid, record)
+        await _write_record(conn, job_uuid, record, key)
         return record
 
 
@@ -227,18 +258,20 @@ async def record_kept_after_release(pool, *, job_id: str) -> None:
         await record_kept_after_release_on_conn(conn, job_id=job_id)
 
 
-async def reset_restore_hold(pool, *, job_id: str) -> bool:
+async def reset_restore_hold(pool, *, job_id: str, key: str = RESTORE_KEY) -> bool:
     """Start counting failed restores again; True when the record was held.
 
-    Sets ``attempts=0``, ``held=False`` and ``held_at=None`` and keeps the
-    rest. A job without a record is left as it is (False).
+    Sets ``attempts=0``, ``held=False`` and ``held_at=None`` on the record
+    under ``key`` and keeps the rest. A job without that record is left as it
+    is (False).
     """
+    key = _record_key(key)
     try:
         job_uuid = _job_uuid(job_id)
     except ValueError:
         return False
     async with pool.acquire() as conn, conn.transaction():
-        row = await _locked_record(conn, job_uuid)
+        row = await _locked_record(conn, job_uuid, key)
         stored = _stored(row["record"]) if row is not None else None
         if stored is None:
             return False
@@ -246,6 +279,7 @@ async def reset_restore_hold(pool, *, job_id: str) -> bool:
             conn,
             job_uuid,
             {**stored, "attempts": 0, "held": False, "held_at": None},
+            key,
         )
         return stored.get("held") is True
 
@@ -313,6 +347,7 @@ def delivered_notice_ids(delivery_keys: Iterable[Any] | None) -> list[str]:
 
 
 __all__ = [
+    "IDE_RESTORE_KEY",
     "NOTICE_DELIVERY_KIND",
     "RESTORE_KEY",
     "RESTORE_POD_FAILED_TO_START",

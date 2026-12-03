@@ -396,6 +396,28 @@ def test_release_and_restore_records_are_not_public(as_text):
     assert RELEASED_HOST_KEY not in text
 
 
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_public_job_hides_the_ide_restore_record(as_text):
+    # The IDE's own Pod gave up: its record is internal like the workspace's,
+    # and it is not the workspace's hold.
+    source = released_job(
+        as_text=as_text,
+        ide_restore={
+            "attempts": 5,
+            "held": True,
+            "held_at": HELD_AT,
+            "last_error": "IDE restore failed",
+        },
+    )
+
+    result = redact(source)
+
+    public = json.loads(result["context"]) if as_text else result["context"]
+    assert "ide_restore" not in public
+    assert public["ordinary"] == "kept"
+    assert result["workspace_lifecycle"]["state"] == "suspended"
+
+
 def test_a_list_row_keeps_the_view_query_jobs_computed():
     # A list row carries no context: query_jobs read it before dropping it.
     computed = redact(released_job())["workspace_lifecycle"]

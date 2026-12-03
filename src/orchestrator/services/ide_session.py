@@ -28,6 +28,9 @@ from orchestrator.services.managed_repository_authority import (
 )
 
 from orchestrator.services import resolve_ssh_key_path
+from orchestrator.services.container_idle_settings import (
+    container_restore_max_attempts,
+)
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
@@ -39,6 +42,12 @@ from orchestrator.services.container_provisioner import (
     WorkspaceRuntimeAuthorityError,
 )
 from orchestrator.services.ide_proxy import contain_ide_status_for, contained_ide_status
+from orchestrator.services.job_workspace_restore_record import (
+    IDE_RESTORE_KEY,
+    read_restore_record,
+    record_restore_attempt,
+    reset_restore_hold,
+)
 from orchestrator.services.job_workspace_wake import (
     RESTORE_KEY,
     WakeDependencies,
@@ -194,6 +203,33 @@ IDE_WAKE_LEASE_HOLDER = "wake"
 IDE_WORKSPACE_HELD_ERROR = (
     "The saved workspace could not be restored. Open the IDE again to retry."
 )
+
+
+#: ``last_error`` of a failed pass of the IDE's own restore (never exception
+#: text).
+IDE_RESTORE_FAILED = "IDE restore failed"
+
+#: Why the IDE's own Pod is not prepared any more: its restore failed at the
+#: attempt limit (``container_restore_max_attempts``).
+IDE_RESTORE_HELD_ERROR = (
+    "The IDE could not be prepared from the saved workspace. Open it again to retry."
+)
+
+
+def git_objects_repair_fragment(workspace_dir: str) -> str:
+    """Shell text that gives ``<workspace_dir>/.git`` back its ``objects/``.
+
+    A snapshot leaves ``.git/objects`` out (``snapshot_service``'s exclude
+    list), and Git does not take a ``.git`` folder without ``objects/`` for a
+    repository: every Git command in it fails until the folder exists again.
+    With an empty ``objects/`` the next ``git fetch`` fills it. A whole
+    repository and a folder without ``.git`` are left as they are.
+    """
+    quoted = shlex.quote(workspace_dir)
+    return (
+        f"if test -d {quoted}/.git && ! test -d {quoted}/.git/objects; "
+        f"then mkdir -p {quoted}/.git/objects; fi; "
+    )
 
 
 def _ide_workspace_restoring() -> dict[str, Any]:
@@ -651,6 +687,12 @@ class IdeSessionService:
             )
             return current
 
+        # Opening the IDE again retries a restore of its own Pod that stopped
+        # at the attempt limit (``_restore_session``).
+        ide_restore = ctx.get(IDE_RESTORE_KEY)
+        if isinstance(ide_restore, dict) and ide_restore.get("held") is True:
+            await reset_restore_hold(self._db, job_id=job_id, key=IDE_RESTORE_KEY)
+
         # Determine restore method
         if snapshot_ctx.get("status") == "available":
             source = "snapshot"
@@ -1072,7 +1114,13 @@ class IdeSessionService:
             job = await self._get_job(job_id)
             if not isinstance(job, dict):
                 continue
-            ide = self._parse_context(job).get("ide_session")
+            context = self._parse_context(job)
+            ide_restore = context.get(IDE_RESTORE_KEY)
+            if isinstance(ide_restore, dict) and ide_restore.get("held") is True:
+                # The IDE's own restore stopped at the attempt limit; only
+                # opening the IDE again retries it.
+                continue
+            ide = context.get("ide_session")
             fingerprint = row.get("lifecycle_fingerprint")
             if isinstance(fingerprint, str):
                 try:
@@ -1688,10 +1736,22 @@ class IdeSessionService:
         - gitea: Spin up lightweight code-server container → git clone
 
         Updates context.ide_session as the restore progresses.
+
+        A pass that claimed the restore work of the IDE's Pod and ended
+        without success is counted on the job's ``ide_restore`` record after
+        its last step; at the attempt limit the IDE says so
+        (:data:`IDE_RESTORE_HELD_ERROR`) and no pass runs until opening the
+        IDE again resets the hold. A pass that starts on a held record writes
+        nothing. A Pod that is not ready yet, and work another replica holds,
+        are not failures.
         """
+        if await self._ide_restore_held(job_id):
+            return
         k8s_restore_kwargs: dict[str, Any] = {}
         managed_restore_claim: tuple[str, dict[str, Any]] | None = None
         managed_restore_finished = False
+        managed_restore_runtime: str | None = None
+        managed_restore_failed = False
         snapshot_type = str(
             (restore_context or {}).get("snapshot_type")
             or self._parse_context(job).get("snapshot", {}).get("source_type", "vm")
@@ -1735,6 +1795,7 @@ class IdeSessionService:
                     # Another replica owns the exact-B work lease. This local
                     # task exits; retry/restart observes the same durable B.
                     return
+                managed_restore_runtime = runtime
                 k8s_restore_kwargs = {
                     "restore_operation_id": restore_operation_id,
                     "restore_context": restore_context,
@@ -1801,6 +1862,10 @@ class IdeSessionService:
                         claimant=claimant,
                         success=True,
                     )
+                    if managed_restore_finished:
+                        await self._start_ide_restore_count_again(job_id)
+                else:
+                    managed_restore_failed = True
 
         except Exception as e:
             logger.exception("IDE session restore failed for job %s", job_id)
@@ -1808,6 +1873,7 @@ class IdeSessionService:
                 # Leave B in restoring and release its lease in ``finally``.
                 # The durable receipt plus current-runtime markers let a
                 # process restart retry without rebuilding or mutating A/C.
+                managed_restore_failed = True
                 return
             current_runtime = None
             if k8s_restore_kwargs:
@@ -1830,13 +1896,95 @@ class IdeSessionService:
                     expected_runtime_incarnation=runtime,
                 )
         finally:
-            if managed_restore_claim is not None and not managed_restore_finished:
-                claimant, restore_work = managed_restore_claim
-                await self._release_ide_restore_work(
-                    job_id,
-                    restore_work=restore_work,
-                    claimant=claimant,
-                )
+            try:
+                if managed_restore_failed and managed_restore_runtime is not None:
+                    # Counted after the pass's last step (the Gitea fallback),
+                    # while its work lease is still held: nothing writes
+                    # ``restoring`` over the held text.
+                    await self._count_failed_ide_restore(
+                        job_id, runtime=managed_restore_runtime
+                    )
+            finally:
+                if managed_restore_claim is not None and not managed_restore_finished:
+                    claimant, restore_work = managed_restore_claim
+                    await self._release_ide_restore_work(
+                        job_id,
+                        restore_work=restore_work,
+                        claimant=claimant,
+                    )
+
+    async def _ide_restore_held(self, job_id: str) -> bool:
+        """Whether the IDE's own restore stopped at the attempt limit.
+
+        Read from the row each pass: opening the IDE again resets the hold
+        after the pass was scheduled. A read that fails counts as no hold:
+        one WARNING, and the pass goes on.
+        """
+        try:
+            record = await read_restore_record(
+                self._db, job_id=job_id, key=IDE_RESTORE_KEY
+            )
+        except Exception as exc:
+            logger.warning(
+                "IDE restore record of job %s could not be read; the restore "
+                "goes on: %s",
+                job_id,
+                exc,
+            )
+            return False
+        return isinstance(record, dict) and record.get("held") is True
+
+    async def _count_failed_ide_restore(self, job_id: str, *, runtime: str) -> None:
+        """Count one failed pass; at the attempt limit the IDE says it gave up.
+
+        The held text is written only while ``runtime`` is the IDE's current
+        Pod. A count that cannot be written never breaks the pass: one
+        WARNING, and the work lease is released as before.
+        """
+        try:
+            record = await record_restore_attempt(
+                self._db,
+                job_id=job_id,
+                error=IDE_RESTORE_FAILED,
+                max_attempts=container_restore_max_attempts(),
+                key=IDE_RESTORE_KEY,
+            )
+        except Exception as exc:
+            logger.warning(
+                "The failed IDE restore of job %s could not be counted: %s",
+                job_id,
+                exc,
+            )
+            return
+        if record.get("held") is not True:
+            return
+        logger.warning(
+            "The IDE restore of job %s stopped after %s failed attempts; "
+            "opening the IDE again retries it",
+            job_id,
+            record.get("attempts"),
+        )
+        await self._set_session_context_if_runtime(
+            job_id,
+            {"status": "failed", "error": IDE_RESTORE_HELD_ERROR},
+            expected_runtime_incarnation=runtime,
+        )
+
+    async def _start_ide_restore_count_again(self, job_id: str) -> None:
+        """After a published restore, failed passes are counted from zero.
+
+        Never ``record_restore_success``: that arms the agent's notice and
+        removes a released release record. A reset that cannot be written
+        never breaks the IDE: one WARNING.
+        """
+        try:
+            await reset_restore_hold(self._db, job_id=job_id, key=IDE_RESTORE_KEY)
+        except Exception as exc:
+            logger.warning(
+                "IDE restore record of job %s could not be reset after its restore: %s",
+                job_id,
+                exc,
+            )
 
     async def _restore_vm_session(
         self,
@@ -2084,6 +2232,7 @@ class IdeSessionService:
             + "; "
             + f"mkdir -p {quoted_workspace}; "
             + existing_clause
+            + git_objects_repair_fragment(workspace_path)
             + clone_clause
             + "; "
             + f'case "$(git -C {quoted_workspace} remote get-url origin)" '

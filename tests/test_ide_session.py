@@ -3,6 +3,10 @@
 import asyncio
 import copy
 import logging
+import os
+import shlex
+import shutil
+import subprocess
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
@@ -58,6 +62,71 @@ class _ExactIdeRuntimeDB:
         return True
 
 
+class _RestoreRecords:
+    """The restore records the IDE service reads and writes, kept in memory.
+
+    The three functions of ``job_workspace_restore_record`` the IDE calls,
+    with that module's rules (proven on PostgreSQL in
+    ``tests/test_job_workspace_restore_record_real_postgres.py``): the unit
+    tests' store is an ``AsyncMock`` that cannot run their SQL.
+    """
+
+    def __init__(self):
+        self.records: dict[tuple[str, str], dict] = {}
+        self.calls: list[tuple[str, str, str]] = []
+
+    def of(self, job_id, key="ide_restore"):
+        record = self.records.get((job_id, key))
+        return dict(record) if record is not None else None
+
+    async def read(self, _pool, *, job_id, key="workspace_restore"):
+        self.calls.append(("read", job_id, key))
+        return self.of(job_id, key)
+
+    async def attempt(
+        self, _pool, *, job_id, error, max_attempts, key="workspace_restore"
+    ):
+        self.calls.append(("attempt", job_id, key))
+        record = {
+            "attempts": 0,
+            "last_error": None,
+            "held": False,
+            "held_at": None,
+            **self.records.get((job_id, key), {}),
+        }
+        record["attempts"] += 1
+        record["last_error"] = error
+        if record["attempts"] >= max(1, int(max_attempts)):
+            record["held_at"] = record["held_at"] or "2026-12-03T12:00:00+00:00"
+            record["held"] = True
+        self.records[(job_id, key)] = record
+        return dict(record)
+
+    async def reset(self, _pool, *, job_id, key="workspace_restore"):
+        self.calls.append(("reset", job_id, key))
+        stored = self.records.get((job_id, key))
+        if stored is None:
+            return False
+        self.records[(job_id, key)] = {
+            **stored,
+            "attempts": 0,
+            "held": False,
+            "held_at": None,
+        }
+        return stored.get("held") is True
+
+
+@pytest.fixture
+def ide_restore_records(monkeypatch):
+    import orchestrator.services.ide_session as ide_session_module
+
+    records = _RestoreRecords()
+    monkeypatch.setattr(ide_session_module, "read_restore_record", records.read)
+    monkeypatch.setattr(ide_session_module, "record_restore_attempt", records.attempt)
+    monkeypatch.setattr(ide_session_module, "reset_restore_hold", records.reset)
+    return records
+
+
 @pytest.fixture
 def browser_ide_transport_available(monkeypatch):
     """Present a deployment whose workspace is credential-bound.
@@ -82,7 +151,7 @@ def browser_ide_transport_available(monkeypatch):
 
 
 @pytest.fixture
-def service_factory():
+def service_factory(ide_restore_records):
     from orchestrator.services.ide_session import IdeSessionService
     from orchestrator.services.container_provisioner import (
         ContainerProvisioner,
@@ -2982,3 +3051,491 @@ async def test_after_an_unavailable_wake_an_active_ide_session_is_answered_activ
         and WAKE_JOB in record.getMessage()
     ]
     assert len(infos) == 1
+
+
+# =============================================================================
+# The IDE's own restore stops, and a .git folder without objects is repaired
+# =============================================================================
+
+IDE_JOB = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a"
+IDE_RESTORE_GAVE_UP = (
+    "The IDE could not be prepared from the saved workspace. Open it again to retry."
+)
+
+
+def _ide_pod_job(**ide_session):
+    """A finished job whose IDE Pod B is created (its receipt settled) and is
+    being prepared from the job's repository."""
+    return {
+        "id": IDE_JOB,
+        "status": "completed",
+        "repo_name": "demo/repo",
+        "branch_name": "main",
+        "context": {
+            "ide_session": {
+                "status": "restoring",
+                "source": "gitea",
+                "snapshot_type": "gitea",
+                "restore_type": "k8s_container",
+                "pod_ip": "10.0.0.10",
+                "_runtime_incarnation": IDE_RUNTIME,
+                "_creation_reservation_id": IDE_RESERVATION,
+                "_creation_claim_token": str(IDE_CLAIM_TOKEN),
+                **ide_session,
+            }
+        },
+    }
+
+
+class _IdeRow:
+    """The job row the IDE service reads, and every ``ide_session`` write.
+
+    A write lands only while the Pod UID it names is current, as
+    ``merge_ide_session_context_if_runtime`` does. The IDE's restore record
+    is served from ``records``.
+    """
+
+    def __init__(self, svc, records, row):
+        self.row = row
+        self.records = records
+        self.writes: list[dict] = []
+        svc._db.get_job = AsyncMock(side_effect=self.get_job)
+        svc._set_session_context_if_runtime = AsyncMock(side_effect=self.merge)
+
+    @property
+    def session(self) -> dict:
+        return self.row["context"]["ide_session"]
+
+    async def get_job(self, job_id):
+        if job_id != self.row["id"]:
+            return None
+        served = copy.deepcopy(self.row)
+        record = self.records.of(job_id)
+        if record is not None:
+            served["context"]["ide_restore"] = record
+        return served
+
+    async def merge(self, job_id, updates, *, expected_runtime_incarnation):
+        if (
+            job_id != self.row["id"]
+            or self.session.get("_runtime_incarnation") != expected_runtime_incarnation
+        ):
+            return False
+        self.writes.append(dict(updates))
+        self.session.update(updates)
+        return True
+
+
+def _settled_ide_attempt():
+    """The background pass's row for the job's settled IDE creation."""
+    return {
+        "id": IDE_RESERVATION,
+        "owner_id": IDE_JOB,
+        "reservation_generation": 9,
+        "claim_token": IDE_CLAIM_TOKEN,
+        "desired_manifest_digest": "a" * 64,
+        "lifecycle_fingerprint": {},
+        "runtime_incarnation": UUID(IDE_RUNTIME),
+        "result_kind": "settled",
+    }
+
+
+async def _ide_pass(svc, source="gitea", snapshot_type="gitea"):
+    """One pass of the IDE's own restore on Pod B, as the background pass
+    schedules it."""
+    await svc._restore_session(
+        IDE_JOB,
+        await svc._get_job(IDE_JOB),
+        source,
+        8,
+        "16Gi",
+        restore_context={"snapshot_type": snapshot_type},
+        expected_restore_runtime=IDE_RUNTIME,
+    )
+
+
+@pytest.mark.asyncio
+async def test_ide_restore_stops_after_the_attempt_limit(
+    service_factory, ide_restore_records, monkeypatch
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "3")
+    svc = service_factory
+    ide = _IdeRow(svc, ide_restore_records, _ide_pod_job())
+    svc._install_and_sync_managed_repository_over_ssh = AsyncMock(return_value=False)
+
+    for _ in range(3):
+        await _ide_pass(svc)
+
+    assert ide.session["status"] == "failed"
+    assert ide.session["error"] == IDE_RESTORE_GAVE_UP
+    record = ide_restore_records.of(IDE_JOB)
+    assert (record["attempts"], record["held"], record["last_error"]) == (
+        3,
+        True,
+        "IDE restore failed",
+    )
+    # The workspace's own record is not the IDE's.
+    assert ide_restore_records.of(IDE_JOB, "workspace_restore") is None
+    # The first two passes left B restoring for the next one; only the third
+    # wrote the held text, after its last step.
+    assert [write["status"] for write in ide.writes] == [
+        "restoring",
+        "restoring",
+        "restoring",
+        "failed",
+    ]
+    provisioner = svc._container_provisioner
+    assert provisioner.claim_ide_restore_work.await_count == 3
+    assert provisioner.release_ide_restore_work.await_count == 3
+    provisioner.complete_ide_restore_work.assert_not_awaited()
+
+    svc._db.list_pending_ide_restore_attempts = AsyncMock(
+        return_value=[_settled_ide_attempt()]
+    )
+    assert await svc.reconcile_pending_ide_restore_attempts(limit=1) == 0
+    # Nor when the held text did not land and B still reads restoring.
+    ide.session["status"] = "restoring"
+    assert await svc.reconcile_pending_ide_restore_attempts(limit=1) == 0
+    assert svc._restore_tasks == {}
+    assert provisioner.claim_ide_restore_work.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_opening_the_ide_again_retries(
+    service_factory, ide_restore_records, browser_ide_transport_available, monkeypatch
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "3")
+    svc = service_factory
+    ide = _IdeRow(svc, ide_restore_records, _ide_pod_job())
+    svc._install_and_sync_managed_repository_over_ssh = AsyncMock(return_value=False)
+    for _ in range(3):
+        await _ide_pass(svc)
+    assert (await svc.get_session_status(IDE_JOB))["error"] == IDE_RESTORE_GAVE_UP
+    del ide_restore_records.calls[:]
+
+    answer = await svc.start_session(IDE_JOB)
+    await svc._restore_tasks[IDE_JOB]
+
+    assert answer == {
+        "status": "restoring",
+        "snapshot_type": "gitea",
+        "estimated_seconds": 45,
+    }
+    # The hold was reset before the new attempt read it; that attempt ran and
+    # was counted from zero.
+    assert ide_restore_records.calls == [
+        ("reset", IDE_JOB, "ide_restore"),
+        ("read", IDE_JOB, "ide_restore"),
+        ("attempt", IDE_JOB, "ide_restore"),
+    ]
+    assert svc._install_and_sync_managed_repository_over_ssh.await_count == 4
+    record = ide_restore_records.of(IDE_JOB)
+    assert (record["attempts"], record["held"], record["held_at"]) == (1, False, None)
+    assert ide.session["status"] == "restoring"
+    assert ide.session["error"] is None
+
+
+@pytest.mark.asyncio
+async def test_the_pass_that_reaches_the_hold_ends_failed(
+    service_factory, ide_restore_records, monkeypatch
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+    svc = service_factory
+    row = _ide_pod_job(source="snapshot", snapshot_type="pod")
+    row["context"]["snapshot"] = {"status": "available", "source_type": "pod"}
+    ide = _IdeRow(svc, ide_restore_records, row)
+    svc._snapshot_service.is_available = True
+    svc._snapshot_service.download_snapshot = AsyncMock(return_value=False)
+    svc._install_and_sync_managed_repository_over_ssh = AsyncMock(return_value=False)
+
+    await _ide_pass(svc, "snapshot", "pod")
+
+    # The snapshot step fails and says so, the Gitea fallback starts over,
+    # and the count, written last, has the last word.
+    assert [(write["status"], write.get("error")) for write in ide.writes] == [
+        ("restoring", None),
+        ("failed", "Failed to download snapshot"),
+        ("restoring", None),
+        ("failed", IDE_RESTORE_GAVE_UP),
+    ]
+    assert ide.session["status"] == "failed"
+    assert ide_restore_records.of(IDE_JOB)["held"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_pass_on_a_held_record_writes_nothing(
+    service_factory, ide_restore_records
+):
+    svc = service_factory
+    held = {
+        "attempts": 5,
+        "last_error": "IDE restore failed",
+        "held": True,
+        "held_at": "2026-12-03T12:00:00+00:00",
+    }
+    ide_restore_records.records[(IDE_JOB, "ide_restore")] = dict(held)
+    ide = _IdeRow(svc, ide_restore_records, _ide_pod_job())
+    svc._install_and_sync_managed_repository_over_ssh = AsyncMock(return_value=True)
+
+    await _ide_pass(svc)
+
+    svc._set_session_context_if_runtime.assert_not_awaited()
+    svc._db.merge_ide_session_context.assert_not_awaited()
+    provisioner = svc._container_provisioner
+    provisioner.create_ide_pod.assert_not_awaited()
+    provisioner.claim_ide_restore_work.assert_not_awaited()
+    svc._install_and_sync_managed_repository_over_ssh.assert_not_awaited()
+    assert ide.writes == []
+    assert ide_restore_records.of(IDE_JOB) == held
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("why", ["pod-not-ready", "another-replica-holds-the-work"])
+async def test_a_pass_that_did_not_claim_the_work_is_not_counted(
+    service_factory, ide_restore_records, why
+):
+    svc = service_factory
+    _IdeRow(svc, ide_restore_records, _ide_pod_job())
+    if why == "pod-not-ready":
+        svc._create_or_resume_k8s_ide = AsyncMock(return_value=None)
+    else:
+        svc._container_provisioner.claim_ide_restore_work = AsyncMock(return_value=None)
+    svc._install_and_sync_managed_repository_over_ssh = AsyncMock(return_value=False)
+
+    await _ide_pass(svc)
+
+    svc._install_and_sync_managed_repository_over_ssh.assert_not_awaited()
+    assert ide_restore_records.of(IDE_JOB) is None
+    assert [call[0] for call in ide_restore_records.calls] == ["read"]
+
+
+@pytest.mark.asyncio
+async def test_an_exception_after_the_claim_is_counted_without_its_text(
+    service_factory, ide_restore_records
+):
+    svc = service_factory
+    ide = _IdeRow(svc, ide_restore_records, _ide_pod_job())
+    svc._restore_gitea_container = AsyncMock(
+        side_effect=RuntimeError("secret detail of the failure")
+    )
+
+    await _ide_pass(svc)
+
+    record = ide_restore_records.of(IDE_JOB)
+    assert (record["attempts"], record["held"], record["last_error"]) == (
+        1,
+        False,
+        "IDE restore failed",
+    )
+    assert ide.writes == []
+    svc._container_provisioner.release_ide_restore_work.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_successful_pass_starts_the_count_again(
+    service_factory, ide_restore_records
+):
+    svc = service_factory
+    ide_restore_records.records[(IDE_JOB, "ide_restore")] = {
+        "attempts": 2,
+        "last_error": "IDE restore failed",
+        "held": False,
+        "held_at": None,
+    }
+    _IdeRow(svc, ide_restore_records, _ide_pod_job())
+    svc._install_and_sync_managed_repository_over_ssh = AsyncMock(return_value=True)
+    svc._wait_for_code_server = AsyncMock(return_value=True)
+
+    await _ide_pass(svc)
+
+    svc._container_provisioner.complete_ide_restore_work.assert_awaited_once()
+    assert ide_restore_records.calls[-1] == ("reset", IDE_JOB, "ide_restore")
+    record = ide_restore_records.of(IDE_JOB)
+    assert (record["attempts"], record["held"]) == (0, False)
+    # Nothing was written under the workspace's record, which carries the
+    # agent's notice.
+    assert ide_restore_records.of(IDE_JOB, "workspace_restore") is None
+
+
+@pytest.mark.asyncio
+async def test_opening_the_ide_again_retries_after_a_wake_that_cannot_restore(
+    wake_service, wake_recorders, ide_restore_records, browser_ide_transport_available
+):
+    """An unfinished job reaches the IDE's own Pod when the wake cannot restore
+    its workspace: the IDE's hold is reset from the row as read after the
+    wake, and the workspace's record is the wake's alone."""
+    from orchestrator.services.job_workspace_wake import WakeResult, WakeState
+
+    svc = wake_service
+    ide_held = {
+        "attempts": 5,
+        "last_error": "IDE restore failed",
+        "held": True,
+        "held_at": "2026-12-03T12:00:00+00:00",
+    }
+    ide_restore_records.records[(WAKE_JOB, "ide_restore")] = dict(ide_held)
+    row = _waiting_job(
+        ws=_ws("deleted", marker=True),
+        workspace_restore=_hold(),
+        snapshot=POD_SNAPSHOT,
+        ide_restore=dict(ide_held),
+        ide_session={
+            "status": "failed",
+            "error": IDE_RESTORE_GAVE_UP,
+            "restore_type": "k8s_container",
+            "source": "snapshot",
+            "snapshot_type": "pod",
+        },
+    )
+    _serve(svc, row)
+    _admit_the_ide_pod(svc)
+    wake_recorders.result = WakeResult(WakeState.UNAVAILABLE, "deleted")
+    wake_recorders.resets = row
+
+    result = await svc.start_session(WAKE_JOB)
+    await asyncio.sleep(0)
+
+    assert result["status"] == "restoring"
+    assert ide_restore_records.calls == [("reset", WAKE_JOB, "ide_restore")]
+    assert ide_restore_records.of(WAKE_JOB)["held"] is False
+    # The wake reset the workspace's hold; the IDE's reset left it to the wake.
+    assert row["context"]["workspace_restore"]["held"] is False
+    svc._restore_session.assert_awaited_once()
+
+
+def _git_env(tmp_path):
+    """Git confined to ``tmp_path``: no user or system configuration, and no
+    search above ``tmp_path`` for a repository."""
+    env = {
+        key: value for key, value in os.environ.items() if not key.startswith("GIT_")
+    }
+    home = tmp_path / "home"
+    home.mkdir()
+    env.update(
+        HOME=str(home),
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CEILING_DIRECTORIES=str(tmp_path),
+    )
+    return env
+
+
+def _run(env, *command):
+    return subprocess.run(
+        list(command), env=env, capture_output=True, text=True, timeout=60
+    )
+
+
+def _repository_with_one_commit(env, tmp_path):
+    """``tmp_path/ws`` with one commit on ``main``, pushed to a local bare
+    remote ``origin``."""
+    remote = tmp_path / "remote.git"
+    ws = tmp_path / "ws"
+    for command in (
+        ("git", "init", "-q", "--bare", "-b", "main", str(remote)),
+        ("git", "init", "-q", "-b", "main", str(ws)),
+    ):
+        assert _run(env, *command).returncode == 0
+    (ws / "a.txt").write_text("a\n")
+    for command in (
+        ("git", "-C", str(ws), "add", "a.txt"),
+        ("git", "-C", str(ws), "-c", "user.name=t", "-c", "user.email=t@t")
+        + ("commit", "-q", "-m", "one"),
+        ("git", "-C", str(ws), "remote", "add", "origin", str(remote)),
+        ("git", "-C", str(ws), "push", "-q", "origin", "main"),
+    ):
+        done = _run(env, *command)
+        assert done.returncode == 0, done.stderr
+    return ws
+
+
+def _listing(folder):
+    return sorted(str(path.relative_to(folder)) for path in folder.rglob("*"))
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_git_folder_without_objects_is_repaired(tmp_path):
+    from orchestrator.services.ide_session import git_objects_repair_fragment
+
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    head = _run(env, "git", "-C", str(ws), "rev-parse", "HEAD").stdout.strip()
+    # A snapshot leaves .git/objects out: Git no longer sees a repository.
+    shutil.rmtree(ws / ".git" / "objects")
+    assert _run(env, "git", "-C", str(ws), "rev-parse", "HEAD").returncode == 128
+
+    repaired = _run(
+        env,
+        "bash",
+        "-c",
+        git_objects_repair_fragment(str(ws))
+        + f"git -C {shlex.quote(str(ws))} fetch origin main",
+    )
+
+    assert repaired.returncode == 0, repaired.stderr
+    status = _run(env, "git", "-C", str(ws), "status", "--porcelain")
+    assert status.returncode == 0, status.stderr
+    assert status.stdout == ""
+    assert _run(env, "git", "-C", str(ws), "rev-parse", "HEAD").stdout.strip() == head
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_repair_fragment_leaves_a_whole_repository_alone(tmp_path):
+    from orchestrator.services.ide_session import git_objects_repair_fragment
+
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "notes.txt").write_text("no repository here\n")
+    before = {folder: _listing(folder) for folder in (ws, plain)}
+
+    for folder in (ws, plain):
+        done = _run(env, "bash", "-c", git_objects_repair_fragment(str(folder)))
+        assert done.returncode == 0, done.stderr
+
+    assert {folder: _listing(folder) for folder in (ws, plain)} == before
+
+
+def _managed_repository_payload():
+    return {
+        "version": 1,
+        "authority_id": "2fd83ae5-f72c-41db-ae18-02e69d598aef",
+        "generation": 1,
+        "access_mode": "write",
+        "repo_name": "demo",
+        "repository_owner": "srw",
+        "alias": "srw-repo-2fd83ae5f72c41dbae1802e69d598aef",
+        "ssh_host": "srw-gitea",
+        "ssh_port": 2222,
+        "clone_url": ("ssh://srw-repo-2fd83ae5f72c41dbae1802e69d598aef/srw/demo.git"),
+        "public_key_fingerprint": f"SHA256:{'A' * 43}",
+        "private_key": "private-material",
+    }
+
+
+@pytest.mark.parametrize("require_existing", [True, False])
+def test_managed_git_command_contains_the_repair_before_its_git_branch(
+    require_existing,
+):
+    from orchestrator.services.ide_session import (
+        IdeSessionService,
+        git_objects_repair_fragment,
+    )
+
+    workspace = "/home/agent-host/workspace"
+    command, _secret = IdeSessionService._managed_git_command(
+        _managed_repository_payload(),
+        branch="main",
+        workspace_path=workspace,
+        require_existing=require_existing,
+    )
+
+    fragment = git_objects_repair_fragment(workspace)
+    assert fragment == (
+        "if test -d /home/agent-host/workspace/.git && "
+        "! test -d /home/agent-host/workspace/.git/objects; "
+        "then mkdir -p /home/agent-host/workspace/.git/objects; fi; "
+    )
+    assert command.count(fragment) == 1
+    assert command.index(fragment) < command.index("remote set-url origin")
+    assert command.index(fragment) < command.index(f"if test -d {workspace}/.git; then")
