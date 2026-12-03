@@ -1,11 +1,15 @@
 """Unit tests for IDE session restore routing and container clone behavior."""
 
 import asyncio
+import copy
 import logging
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from uuid import UUID
 
 import pytest
+import pytest_asyncio
 
 
 IDE_RUNTIME = "11111111-1111-4111-8111-111111111111"
@@ -2024,3 +2028,802 @@ async def test_start_session_refuses_before_it_can_spend(service_factory, monkey
     assert result["code"] == "ide_credential_key_unconfigured"
     svc._get_job.assert_not_awaited()
     svc._db.merge_ide_session_context.assert_not_awaited()
+
+
+# =============================================================================
+# The IDE on an unfinished job wakes its job's own workspace
+# =============================================================================
+#
+# Opening the IDE of a job whose workspace is asleep, being started or held
+# asks the job's wake (``wake_job_workspace``); it never builds the IDE's own
+# Pod for it, never resumes the agent and never changes the job's status.
+
+WAKE_JOB = "6f1f2a51-58d3-4c55-9a3c-1d6a7c2b9e01"
+WAKE_PARENT = "8e7d6c5b-4a39-4281-9f0e-1d2c3b4a5f6e"
+WAKE_POD = "0b5a4c1e-4f7e-4e0e-9a51-2c1a3d4e5f60"
+RESTORE_MARKER = "_snapshot_restore_required"
+
+WORKSPACE_RESTORING = {
+    "status": "restoring",
+    "code_server_url": None,
+    "restore_type": "workspace",
+    "estimated_seconds": 30,
+}
+WORKSPACE_HELD = {
+    "status": "failed",
+    "code_server_url": None,
+    "error": "The saved workspace could not be restored. Open the IDE again to retry.",
+}
+WORKSPACE_ASLEEP = {
+    "status": "available",
+    "code_server_url": None,
+    "snapshot_type": "workspace",
+}
+WAKE_LEASE = {
+    "owner_kind": "job",
+    "owner_id": WAKE_JOB,
+    "access_kind": "ide",
+    "holder": "wake",
+    "runtime_incarnation": None,
+}
+#: The contract ``_upgrade_job_to_vm_internal`` writes.
+VM_UPGRADE_CONTRACT = {
+    "version": 1,
+    "requested_backend": "vm",
+    "assigned_backend": "vm",
+    "assignment_source": "operator_vm_upgrade",
+}
+POD_SNAPSHOT = {"status": "available", "source_type": "pod"}
+
+
+def _ws(status, *, marker=None, provisioner="k8s", **fields):
+    projection = {
+        "status": status,
+        "provisioner": provisioner,
+        "_runtime_incarnation": WAKE_POD,
+        **fields,
+    }
+    if marker is not None:
+        projection[RESTORE_MARKER] = marker
+    return projection
+
+
+def _asleep(**fields):
+    """A workspace a release put to sleep, as the settle leaves it."""
+    return _ws(
+        "suspended",
+        marker=True,
+        **{"pod_ip": None, "suspended_at": "2026-12-02T09:30:00+00:00", **fields},
+    )
+
+
+def _hold():
+    return {
+        "attempts": 5,
+        "held": True,
+        "held_at": "2026-12-02T11:00:00+00:00",
+        "last_error": "restore timed out",
+    }
+
+
+def _open_release(*, seconds_ago=10):
+    """A release record of the current Pod, recorded ``seconds_ago``."""
+    recorded = datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
+    return {
+        "release_id": "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d",
+        "phase": "captured",
+        "wait_status": "pending_review",
+        "episode_id": "6a2b4c8d-1e3f-4a5b-9c7d-8e0f1a2b3c4d",
+        "episode_revision": 1,
+        "runtime_incarnation": WAKE_POD,
+        "workspace_generation": "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+        "ssh_host_key_fingerprint": "SHA256:" + "R" * 43,
+        "recorded_at": recorded.isoformat(),
+    }
+
+
+def _waiting_job(*, status="pending_review", ws=None, **context):
+    full = dict(context)
+    if ws is not None:
+        full["workspace_container"] = ws
+    return {
+        "id": WAKE_JOB,
+        "status": status,
+        "assigned_agent_id": None,
+        "context": full,
+    }
+
+
+def _subjob_on_its_parents_workspace():
+    row = _waiting_job(ws=_asleep(), inherits_parent_workspace=True)
+    row["parent_job_id"] = WAKE_PARENT
+    return row
+
+
+def _vm_tier_job():
+    """A job after its VM upgrade, with the container it ran in before."""
+    row = _waiting_job(
+        ws=_asleep(),
+        _workspace_contract=VM_UPGRADE_CONTRACT,
+        vm={"requested": True, "upgrade_from": "container"},
+    )
+    row["config_override"] = {"workspace": {"backend": "vm"}}
+    return row
+
+
+def _serve(svc, row):
+    """The store answers ``row`` (a fresh copy per read) and nothing else."""
+    svc._db.get_job = AsyncMock(
+        side_effect=lambda job_id: copy.deepcopy(row) if job_id == row["id"] else None
+    )
+
+
+def _store_saw_only_reads(svc):
+    """The store was asked for the job and a connection, nothing else.
+
+    ``__bool__`` is ``_get_job``'s ``if not self._db``.
+    """
+    names = [name for name, _args, _kwargs in svc._db.mock_calls]
+    assert names, "the store was never read"
+    return all(
+        name == "__bool__" or name.startswith(("get_job", "acquire")) for name in names
+    )
+
+
+def _admit_the_ide_pod(svc):
+    """Today's path up to the IDE's own Pod, with recorders at its effects."""
+    svc._container_provisioner._ide_creation_plan = AsyncMock(
+        return_value={"digest": "a" * 64}
+    )
+    svc._db.begin_managed_ide_restore_attempt = AsyncMock(
+        return_value={
+            "disposition": "accepted",
+            "reservation": {
+                "id": IDE_RESERVATION,
+                "claim_token": IDE_CLAIM_TOKEN,
+                "reservation_generation": 1,
+                "desired_manifest_digest": "a" * 64,
+            },
+        }
+    )
+    svc._restore_session = AsyncMock()
+    svc._restore_snapshot_container = AsyncMock()
+    svc._restore_gitea_container = AsyncMock()
+
+
+@pytest.fixture
+def wake_recorders(monkeypatch):
+    """The IDE module's wake, lease write and lease read, as recorders.
+
+    ``order`` lists ``(name, kwargs)`` per call; ``live`` is the lease read's
+    answer and ``result`` the wake's.
+    """
+    import orchestrator.services.ide_session as ide_session_module
+    from orchestrator.services.job_workspace_wake import WakeResult, WakeState
+    from orchestrator.services.workspace_access_leases import AccessState
+
+    rec = SimpleNamespace(order=[], live=False, result=WakeResult(WakeState.WAKING))
+
+    async def acquire(_pool, **kwargs):
+        rec.order.append(("lease", kwargs))
+        return "77777777-7777-4777-8777-777777777777"
+
+    async def wake(job_id, **kwargs):
+        rec.order.append(("wake", kwargs))
+        return rec.result
+
+    async def read(_conn, **kwargs):
+        rec.order.append(("read", kwargs))
+        return AccessState(live=rec.live, last_access_at=None)
+
+    rec.acquire = AsyncMock(side_effect=acquire)
+    rec.wake = AsyncMock(side_effect=wake)
+    rec.read = AsyncMock(side_effect=read)
+    monkeypatch.setattr(ide_session_module, "acquire_access_lease", rec.acquire)
+    monkeypatch.setattr(ide_session_module, "wake_job_workspace", rec.wake)
+    monkeypatch.setattr(ide_session_module, "read_access_state_on_conn", rec.read)
+    return rec
+
+
+@pytest.fixture
+def wake_service(service_factory, wake_recorders):
+    """The IDE service connected with wake dependencies, as the application does."""
+    from orchestrator.services.job_workspace_wake import WakeDependencies
+
+    svc = service_factory
+    recovery_store = svc._workspace_recovery_store
+    svc.connect(
+        db=svc._db,
+        snapshot_service=svc._snapshot_service,
+        vm_provisioner=svc._vm_provisioner,
+        gitea_client=None,
+        container_provisioner=svc._container_provisioner,
+        wake_dependencies=WakeDependencies(
+            store=svc._db,
+            workspace_suspension=SimpleNamespace(restore=AsyncMock(return_value=True)),
+            preflight_timeout_seconds=1800.0,
+        ),
+    )
+    svc._workspace_recovery_store = recovery_store
+    # A connection for the lease read; the read itself is a recorder.
+    svc._db.acquire = MagicMock()
+    return svc
+
+
+@pytest_asyncio.fixture
+async def no_wake_restore_outlives_its_test():
+    from orchestrator.services import job_workspace_wake as wake_module
+
+    yield
+    left = list(wake_module._restore_tasks.values())
+    for task in left:
+        task.cancel()
+    await asyncio.gather(*left, return_exceptions=True)
+    wake_module._restore_tasks.clear()
+
+
+def _calls(rec, name):
+    return [kwargs for called, kwargs in rec.order if called == name]
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        pytest.param(
+            _waiting_job(status="completed", ws=_asleep(), workspace_restore=_hold()),
+            None,
+            id="finished-job",
+        ),
+        pytest.param(_subjob_on_its_parents_workspace(), None, id="subjob"),
+        pytest.param(_vm_tier_job(), None, id="vm-tier"),
+        pytest.param(
+            _waiting_job(ws=_ws("ready", pod_ip="10.0.0.9")), None, id="ready"
+        ),
+        pytest.param(
+            _waiting_job(ws=_ws("ready", marker=True, pod_ip="10.0.0.9")),
+            "starting",
+            id="ready-marker",
+        ),
+        pytest.param(
+            _waiting_job(ws=_ws("creating", marker=True)),
+            "starting",
+            id="creating-marker",
+        ),
+        pytest.param(_waiting_job(ws=_asleep()), "asleep", id="suspended-marker"),
+        pytest.param(
+            _waiting_job(ws=_ws("retiring_process_zero")),
+            "starting",
+            id="retiring",
+        ),
+        # A restore whose new Pod was lost, being put back to sleep: the
+        # marker stays while the retirement waits for the Pod to stop.
+        pytest.param(
+            _waiting_job(ws=_ws("retiring_process_zero", marker=True)),
+            "starting",
+            id="retiring-marker",
+        ),
+        pytest.param(
+            _waiting_job(
+                ws=_ws("retiring_process_zero", marker=True),
+                idle_release=_open_release(),
+            ),
+            "starting",
+            id="retiring-under-a-release",
+        ),
+        pytest.param(
+            _waiting_job(
+                ws=_ws("ready", pod_ip="10.0.0.9"), idle_release=_open_release()
+            ),
+            None,
+            id="ready-under-an-open-release",
+        ),
+        pytest.param(
+            _waiting_job(
+                ws=_ws("ready", marker=True, pod_ip="10.0.0.9"),
+                workspace_restore=_hold(),
+            ),
+            "held",
+            id="held-ready-marker",
+        ),
+        pytest.param(
+            _waiting_job(workspace_restore=_hold()), "held", id="held-no-workspace"
+        ),
+        pytest.param(
+            _waiting_job(ws=_ws("deleted", marker=True)), None, id="deleted-marker"
+        ),
+        pytest.param(
+            _waiting_job(ws=_ws("restoring")), None, id="restoring-without-marker"
+        ),
+    ],
+)
+def test_the_ide_wake_state_follows_the_view_and_the_predicate(row, expected):
+    from orchestrator.services.container_lifecycle_view import (
+        container_job_lifecycle_view,
+    )
+    from orchestrator.services.ide_session import ide_workspace_wake_state
+    from orchestrator.services.job_workspace_runtime import job_needs_vm
+    from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
+
+    if "config_override" in row:
+        assert job_needs_vm(row) is True
+    if expected is None and row["status"] == "pending_review":
+        # None comes from the predicate or the view, never from a guess.
+        assert not job_workspace_needs_wake(row) or (
+            container_job_lifecycle_view(row) or {}
+        ).get("state") in ("releasing", "wake_held")
+
+    assert ide_workspace_wake_state(row) == expected
+
+
+@pytest.mark.asyncio
+async def test_status_of_a_sleeping_workspace_is_available(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    _serve(svc, _waiting_job(ws=_asleep()))
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    assert result == WORKSPACE_ASLEEP
+    assert _calls(wake_recorders, "read") == [
+        {"owner_kind": "job", "owner_id": WAKE_JOB}
+    ]
+    wake_recorders.acquire.assert_not_awaited()
+    wake_recorders.wake.assert_not_awaited()
+    assert _store_saw_only_reads(svc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ws", "restoring"),
+    [
+        pytest.param(_ws("ready", marker=True, pod_ip="10.0.0.9"), True, id="ready"),
+        pytest.param(_ws("creating", marker=True), True, id="creating"),
+        pytest.param(_ws("restoring"), False, id="restoring-without-marker"),
+    ],
+)
+async def test_status_of_a_starting_workspace_is_restoring(
+    wake_service, wake_recorders, browser_ide_transport_available, ws, restoring
+):
+    svc = wake_service
+    _serve(svc, _waiting_job(ws=ws))
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    if restoring:
+        assert result == WORKSPACE_RESTORING
+        wake_recorders.wake.assert_awaited_once()
+    else:
+        # The view's rule 7: the wake cannot restore it.
+        assert result["status"] != "restoring"
+        assert result["code_server_url"] is None
+        wake_recorders.wake.assert_not_awaited()
+        wake_recorders.acquire.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_status_of_a_held_workspace_is_failed_with_the_reason(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    _serve(svc, _waiting_job(ws=_asleep(), workspace_restore=_hold()))
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    assert result == WORKSPACE_HELD
+    wake_recorders.acquire.assert_not_awaited()
+    wake_recorders.wake.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_status_of_a_held_restores_ready_pod_is_not_active(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    _serve(
+        svc,
+        _waiting_job(
+            ws=_ws("ready", marker=True, pod_ip="10.0.0.9"),
+            workspace_restore=_hold(),
+        ),
+    )
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    assert result == WORKSPACE_HELD
+    assert result["code_server_url"] is None
+    wake_recorders.wake.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_status_without_the_wake_never_calls_a_pod_under_restore_live(
+    service_factory, browser_ide_transport_available
+):
+    # No wake dependencies: the wake state is not consulted, but a ready Pod
+    # with the restore marker is still not the live workspace (the proxy
+    # refuses it too).
+    svc = service_factory
+    _serve(svc, _waiting_job(ws=_ws("ready", marker=True, pod_ip="10.0.0.9")))
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    assert result["status"] != "active"
+    assert result["code_server_url"] is None
+
+
+@pytest.mark.asyncio
+async def test_status_without_the_wake_answers_as_before(
+    service_factory, browser_ide_transport_available
+):
+    svc = service_factory
+    _serve(svc, _waiting_job(ws=_asleep(), snapshot=POD_SNAPSHOT))
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    assert result == {
+        "status": "available",
+        "code_server_url": None,
+        "snapshot_type": "pod",
+    }
+
+
+@pytest.mark.asyncio
+async def test_start_on_a_sleeping_workspace_wakes_it(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    row = _waiting_job(ws=_asleep(), snapshot=POD_SNAPSHOT)
+    stored = copy.deepcopy(row)
+    _serve(svc, row)
+    _admit_the_ide_pod(svc)
+
+    result = await svc.start_session(WAKE_JOB)
+    await asyncio.sleep(0)
+
+    assert result == WORKSPACE_RESTORING
+    assert result["restore_type"] == "workspace"
+    wake_recorders.wake.assert_awaited_once_with(
+        WAKE_JOB, dependencies=svc._wake_dependencies, retry_held=True
+    )
+    assert [name for name, _ in wake_recorders.order if name != "read"] == [
+        "lease",
+        "wake",
+    ]
+    assert _calls(wake_recorders, "lease") == [WAKE_LEASE]
+    # Not the IDE's own Pod: no admission, no snapshot or Gitea restore.
+    svc._db.begin_managed_ide_restore_attempt.assert_not_awaited()
+    svc._container_provisioner._ide_creation_plan.assert_not_awaited()
+    svc._restore_session.assert_not_awaited()
+    svc._restore_snapshot_container.assert_not_awaited()
+    svc._restore_gitea_container.assert_not_awaited()
+    # The agent is not resumed: the store was only read, the job is as it was.
+    assert _store_saw_only_reads(svc)
+    assert row == stored
+    assert (row["status"], row["assigned_agent_id"]) == ("pending_review", None)
+
+
+@pytest.mark.asyncio
+async def test_start_on_a_held_workspace_retries_it(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    _serve(
+        svc,
+        _waiting_job(
+            ws=_ws("ready", marker=True, pod_ip="10.0.0.9"),
+            workspace_restore=_hold(),
+            snapshot=POD_SNAPSHOT,
+        ),
+    )
+    _admit_the_ide_pod(svc)
+
+    result = await svc.start_session(WAKE_JOB)
+
+    assert result == WORKSPACE_RESTORING
+    # The status read before it answered the hold and woke nothing.
+    wake_recorders.wake.assert_awaited_once_with(
+        WAKE_JOB, dependencies=svc._wake_dependencies, retry_held=True
+    )
+    assert _calls(wake_recorders, "lease") == [WAKE_LEASE]
+    svc._db.begin_managed_ide_restore_attempt.assert_not_awaited()
+    assert _store_saw_only_reads(svc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["releasing", "held", "ready"])
+async def test_start_answers_what_the_wake_answers(
+    wake_service, wake_recorders, browser_ide_transport_available, state
+):
+    from orchestrator.services.job_workspace_wake import WakeResult, WakeState
+
+    svc = wake_service
+    _serve(svc, _waiting_job(ws=_asleep(), snapshot=POD_SNAPSHOT))
+    _admit_the_ide_pod(svc)
+    wake_recorders.result = WakeResult(WakeState(state), "restore timed out")
+    svc.get_session_status = AsyncMock(
+        side_effect=[
+            WORKSPACE_ASLEEP,
+            {"status": "active", "code_server_url": "https://ide.invalid"},
+        ]
+    )
+
+    result = await svc.start_session(WAKE_JOB)
+
+    expected = {
+        "releasing": WORKSPACE_RESTORING,
+        "held": WORKSPACE_HELD,
+        "ready": {"status": "active", "code_server_url": "https://ide.invalid"},
+    }[state]
+    assert result == expected
+    # READY reads the status again, through the advertisement check.
+    assert svc.get_session_status.await_count == (2 if state == "ready" else 1)
+    svc._db.begin_managed_ide_restore_attempt.assert_not_awaited()
+    svc._restore_session.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "reason"),
+    [
+        pytest.param(
+            _waiting_job(ws=_asleep(), snapshot=POD_SNAPSHOT),
+            "job ended",
+            id="asleep",
+        ),
+        # Resume's hold reset happens in the wake, which then finds the
+        # workspace gone: the IDE prepares its own Pod, without the held text.
+        pytest.param(
+            _waiting_job(
+                ws=_ws("deleted", marker=True),
+                workspace_restore=_hold(),
+                snapshot=POD_SNAPSHOT,
+            ),
+            "deleted",
+            id="held-and-deleted",
+        ),
+    ],
+)
+async def test_start_falls_back_to_the_ide_pod_when_the_wake_cannot_restore(
+    wake_service, wake_recorders, browser_ide_transport_available, caplog, row, reason
+):
+    from orchestrator.services.job_workspace_wake import WakeResult, WakeState
+
+    svc = wake_service
+    _serve(svc, row)
+    _admit_the_ide_pod(svc)
+    wake_recorders.result = WakeResult(WakeState.UNAVAILABLE, reason)
+    caplog.set_level(logging.INFO, logger="orchestrator.services.ide_session")
+
+    result = await svc.start_session(WAKE_JOB)
+    await asyncio.sleep(0)
+
+    assert result["status"] == "restoring"
+    assert result.get("restore_type") != "workspace"
+    assert WORKSPACE_HELD["error"] not in str(result)
+    wake_recorders.wake.assert_awaited_once_with(
+        WAKE_JOB, dependencies=svc._wake_dependencies, retry_held=True
+    )
+    svc._db.begin_managed_ide_restore_attempt.assert_awaited_once()
+    svc._restore_session.assert_awaited_once()
+    infos = [
+        record
+        for record in caplog.records
+        if record.name == "orchestrator.services.ide_session"
+        and record.levelno == logging.INFO
+        and WAKE_JOB in record.getMessage()
+    ]
+    assert len(infos) == 1
+    assert reason in infos[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_two_starts_wake_once(
+    wake_service,
+    wake_recorders,
+    browser_ide_transport_available,
+    no_wake_restore_outlives_its_test,
+    monkeypatch,
+):
+    import orchestrator.services.ide_session as ide_session_module
+    from orchestrator.services import job_workspace_wake as wake_module
+
+    # The real wake, with a fake suspension whose restore waits.
+    monkeypatch.setattr(
+        ide_session_module, "wake_job_workspace", wake_module.wake_job_workspace
+    )
+    svc = wake_service
+    row = _waiting_job(ws=_asleep(), snapshot=POD_SNAPSHOT)
+    reads = []
+
+    async def get_job(job_id):
+        # Each read yields, so the two starts interleave: both have read the
+        # sleeping row before either wake starts a restore.
+        reads.append(job_id)
+        await asyncio.sleep(0)
+        return copy.deepcopy(row)
+
+    svc._db.get_job = AsyncMock(side_effect=get_job)
+    _admit_the_ide_pod(svc)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def restore(_owner):
+        entered.set()
+        await release.wait()
+        return True
+
+    suspension = svc._wake_dependencies.workspace_suspension
+    suspension.restore = AsyncMock(side_effect=restore)
+
+    first, second = await asyncio.gather(
+        svc.start_session(WAKE_JOB), svc.start_session(WAKE_JOB)
+    )
+    await asyncio.wait_for(entered.wait(), timeout=5)
+    await asyncio.sleep(0)
+
+    assert first == WORKSPACE_RESTORING
+    assert second == WORKSPACE_RESTORING
+    assert suspension.restore.await_count == 1
+    assert len(_calls(wake_recorders, "lease")) == 2
+    # Status, start and wake each read the row once per start.
+    assert len(reads) == 6
+    svc._db.begin_managed_ide_restore_attempt.assert_not_awaited()
+    release.set()
+
+
+@pytest.mark.asyncio
+async def test_start_on_a_finished_job_still_builds_the_ide_pod(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    _serve(
+        svc,
+        _waiting_job(
+            status="completed",
+            ws=_asleep(),
+            workspace_restore=_hold(),
+            snapshot=POD_SNAPSHOT,
+        ),
+    )
+    _admit_the_ide_pod(svc)
+
+    result = await svc.start_session(WAKE_JOB)
+    await asyncio.sleep(0)
+
+    assert result["status"] == "restoring"
+    assert result["snapshot_type"] == "pod"
+    svc._db.begin_managed_ide_restore_attempt.assert_awaited_once()
+    svc._restore_session.assert_awaited_once()
+    wake_recorders.wake.assert_not_awaited()
+    wake_recorders.acquire.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ws",
+    [
+        pytest.param(None, id="no-workspace"),
+        pytest.param(_asleep(provisioner="docker"), id="docker"),
+    ],
+)
+async def test_start_on_a_job_without_a_k8s_workspace_is_unchanged(
+    wake_service, wake_recorders, browser_ide_transport_available, ws
+):
+    svc = wake_service
+    _serve(svc, _waiting_job(ws=ws, snapshot=POD_SNAPSHOT))
+    _admit_the_ide_pod(svc)
+
+    result = await svc.start_session(WAKE_JOB)
+    await asyncio.sleep(0)
+
+    assert result == {
+        "status": "restoring",
+        "snapshot_type": "pod",
+        "estimated_seconds": 30,
+    }
+    svc._db.begin_managed_ide_restore_attempt.assert_awaited_once()
+    wake_recorders.wake.assert_not_awaited()
+    wake_recorders.acquire.assert_not_awaited()
+    wake_recorders.read.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_each_status_poll_while_starting_extends_the_wake_lease(
+    wake_service, wake_recorders
+):
+    svc = wake_service
+    _serve(svc, _waiting_job(ws=_ws("creating", marker=True)))
+
+    first = await svc._resolve_session_status(WAKE_JOB)
+    second = await svc._resolve_session_status(WAKE_JOB)
+
+    assert first == second == WORKSPACE_RESTORING
+    assert _calls(wake_recorders, "lease") == [WAKE_LEASE, WAKE_LEASE]
+    assert wake_recorders.wake.await_count == 2
+    for call in wake_recorders.wake.await_args_list:
+        assert call.args == (WAKE_JOB,)
+        assert call.kwargs == {"dependencies": svc._wake_dependencies, "inline": False}
+    assert [name for name, _ in wake_recorders.order] == [
+        "lease",
+        "wake",
+        "lease",
+        "wake",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_poll_after_the_workspace_fell_asleep_again_wakes_it(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    _serve(svc, _waiting_job(ws=_asleep()))
+    wake_recorders.live = True
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    assert result == WORKSPACE_RESTORING
+    wake_recorders.wake.assert_awaited_once_with(
+        WAKE_JOB, dependencies=svc._wake_dependencies, inline=False
+    )
+    assert _calls(wake_recorders, "lease") == [WAKE_LEASE]
+
+
+@pytest.mark.asyncio
+async def test_a_poll_of_a_sleeping_workspace_nobody_opened_wakes_nothing(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    _serve(svc, _waiting_job(ws=_asleep()))
+    wake_recorders.live = False
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    assert result == WORKSPACE_ASLEEP
+    wake_recorders.wake.assert_not_awaited()
+    wake_recorders.acquire.assert_not_awaited()
+    assert _store_saw_only_reads(svc)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_lease_or_wake_never_changes_the_ide_answer(
+    wake_service, wake_recorders, browser_ide_transport_available, caplog
+):
+    svc = wake_service
+    _serve(svc, _waiting_job(ws=_asleep()))
+    wake_recorders.read.side_effect = RuntimeError("store down")
+    wake_recorders.acquire.side_effect = RuntimeError("store down")
+    wake_recorders.wake.side_effect = RuntimeError("store down")
+    caplog.set_level(logging.WARNING, logger="orchestrator.services.ide_session")
+
+    polled = await svc.get_session_status(WAKE_JOB)
+    poll_warnings = len(caplog.records)
+    started = await svc.start_session(WAKE_JOB)
+
+    # A lease read that fails counts as no live lease.
+    assert polled == WORKSPACE_ASLEEP
+    assert started == WORKSPACE_RESTORING
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "orchestrator.services.ide_session"
+        and record.levelno == logging.WARNING
+    ]
+    # One per failure: the poll's lease read; the start's own poll's lease
+    # read, its lease write and its wake.
+    assert poll_warnings == 1
+    assert len(warnings) == 4
+    assert all(record.exc_info is None for record in warnings)
+
+
+@pytest.mark.asyncio
+async def test_a_failing_lease_write_still_wakes_a_starting_workspace(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    _serve(svc, _waiting_job(ws=_ws("ready", marker=True, pod_ip="10.0.0.9")))
+    wake_recorders.acquire.side_effect = RuntimeError("store down")
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    assert result == WORKSPACE_RESTORING
+    wake_recorders.wake.assert_awaited_once()

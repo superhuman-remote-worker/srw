@@ -64,6 +64,7 @@ from orchestrator.services.cloud import instance_registry
 from orchestrator.services.cloud.reload import fire_reload
 from orchestrator.services.cloud_pricing import CloudCostEstimator
 from orchestrator.services.infrastructure_metering import bootstrap
+from orchestrator.services.job_workspace_wake import WakeDependencies
 from orchestrator.services.persistent_recycler import PersistentThreadRecycler
 from orchestrator.services.usage_ledger import UsageLedger, UsageRates
 from orchestrator.services.usage_rollup import UsageRollup
@@ -629,13 +630,23 @@ async def bind_services(resources: ApplicationResources) -> None:
             "Jobs requiring workspaces will fail."
         )
 
-    # Initialize IDE session service
+    # Initialize IDE session service. Opening the IDE of an unfinished job
+    # wakes the job's own workspace through the dispatcher's wake: its store,
+    # suspension service and preflight timeout (a background restore without
+    # that bound would never be counted when it hangs).
     ide_session.ide_session_service.connect(
         db=resources.postgres_db,
         snapshot_service=snapshot_service_module.snapshot_service,
         vm_provisioner=vm_provisioner_module.vm_provisioner,
         gitea_client=resources.gitea_client,
         container_provisioner=container_provisioner_module.container_provisioner,
+        wake_dependencies=WakeDependencies(
+            store=resources.postgres_db,
+            workspace_suspension=workspace_suspension.workspace_suspension_service,
+            preflight_timeout_seconds=(
+                resources.settings.dispatch_preflight_timeout_seconds
+            ),
+        ),
     )
 
     # Initialize persistent agent provisioner (legacy, kept for backward compat)
