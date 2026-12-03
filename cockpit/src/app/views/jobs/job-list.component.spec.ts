@@ -1,5 +1,7 @@
-import {CUSTOM_ELEMENTS_SCHEMA, Pipe, PipeTransform, signal, ɵresolveComponentResources} from '@angular/core';
+import {CUSTOM_ELEMENTS_SCHEMA, EnvironmentProviders, Pipe, PipeTransform, Provider, signal, ɵresolveComponentResources} from '@angular/core';
 import {DatePipe} from '@angular/common';
+import {provideHttpClient} from '@angular/common/http';
+import {HttpTestingController, provideHttpClientTesting} from '@angular/common/http/testing';
 import {TestBed} from '@angular/core/testing';
 import {ActivatedRoute, Router} from '@angular/router';
 import {TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
@@ -12,6 +14,7 @@ import {LiveSessionService} from '../../core/services/live-session.service';
 import {DataService} from '../../core/services/data.service';
 import {UserService} from '../../core/services/user.service';
 import {ViewportService} from '../../core/services/viewport.service';
+import {AppToastService} from '../../ui/toast';
 import {JobSummary} from '../../core/models/audit.model';
 import {JobListComponent, jobCloudAction} from './job-list.component';
 
@@ -48,6 +51,8 @@ function mountLogic(overrides: {
   sessions?: Partial<LiveSessionService>;
   params?: BehaviorSubject<ReturnType<typeof paramMap>>;
   rendered?: boolean;
+  /** Added last, so they replace a default (a toast stub, the HTTP testing backend). */
+  providers?: Array<Provider | EnvironmentProviders>;
 } = {}) {
   const navigate = vi.fn().mockResolvedValue(true);
   const api = {
@@ -91,6 +96,7 @@ function mountLogic(overrides: {
           queryParamMap: overrides.params ?? new BehaviorSubject(paramMap({})),
         },
       },
+      ...(overrides.providers ?? []),
     ],
   });
   TestBed.overrideComponent(JobListComponent, overrides.rendered
@@ -354,6 +360,146 @@ function job(id: string, over: Partial<JobSummary> = {}): Partial<JobSummary> {
     ...over,
   };
 }
+
+/** The bytes of a blob, as plain numbers (jsdom's and Node's typed arrays
+ *  live in different realms and never compare equal). */
+function blobBytes(blob: Blob): Promise<number[]> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(Array.from(new Uint8Array(reader.result as ArrayBuffer)));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+/**
+ * The run record sits in the row menu, next to the cloud export: the other
+ * way a job's output leaves SRW. These go through the real `ApiService`
+ * request and the HTTP testing backend, so the URL, the blob response type
+ * and the saved bytes are what the browser would get.
+ */
+describe('run record from the job row menu', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  let toast: {danger: ReturnType<typeof vi.fn>; warning: ReturnType<typeof vi.fn>};
+  let saved: {href: string; download: string}[];
+  let objectBlobs: Blob[];
+
+  beforeEach(() => {
+    toast = {danger: vi.fn(), warning: vi.fn()};
+    saved = [];
+    objectBlobs = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob: Blob | MediaSource) => {
+      objectBlobs.push(blob as Blob);
+      return 'blob:record';
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      saved.push({href: this.href, download: this.download});
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    TestBed.resetTestingModule();
+  });
+
+  /** The list with the real run-record request behind its API stub. */
+  function mountWithHttp() {
+    let realApi: ApiService | undefined;
+    const mounted = mountLogic({
+      api: {
+        downloadRunRecord: (kind, id) => realApi!.downloadRunRecord(kind, id),
+      } as Partial<ApiService>,
+      providers: [
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        {provide: AppToastService, useValue: toast},
+      ],
+    });
+    realApi = TestBed.runInInjectionContext(() => new ApiService());
+    return {...mounted, http: TestBed.inject(HttpTestingController)};
+  }
+
+  it('is offered on every row, a viewer\'s too: reading the record changes nothing', async () => {
+    const {fixture} = mountLogic({rendered: true, api: {
+      getProjects: vi.fn().mockReturnValue(of([{id: 'p-view', name: 'Viewed', user_role: 'viewer'}])),
+      getJobsPage: vi.fn().mockReturnValue(of(page([
+        job('viewed-job', {status: 'processing', project_id: 'p-view', user_id: 'someone-else'}),
+        job('own-job', {status: 'completed', user_id: 'user-1'}),
+      ]))),
+    }});
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    const menus = new Map<string, string[]>();
+    for (const row of (fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row)')) {
+      const id = row.querySelector('.job-id')?.textContent?.trim();
+      if (id) menus.set(id, [...row.querySelectorAll('app-menu-item')].map((item) => item.textContent?.trim() ?? ''));
+    }
+
+    expect(menus.get('viewed-job')).toContain('jobs.action.downloadRunRecord');
+    expect(menus.get('own-job')).toContain('jobs.action.downloadRunRecord');
+    expect(en.jobs.action.downloadRunRecord).toBe('Download run record');
+    expect(de.jobs.action.downloadRunRecord).toBeTruthy();
+  });
+
+  it('fetches the job\'s record as a blob and saves the bytes as sent', async () => {
+    const {component, http} = mountWithHttp();
+    // Not what JSON.stringify(JSON.parse(...)) would give back.
+    const body = '{"digest":"sha256:ab","n":1.0e2,"name":"Größe ✓"}';
+
+    component.downloadRunRecord('job-1');
+    const request = http.expectOne((r) => r.url.endsWith('/api/jobs/job-1/run-record'));
+    expect(request.request.method).toBe('GET');
+    expect(request.request.responseType).toBe('blob');
+    expect(component.runRecords.isDownloading('job', 'job-1')).toBe(true);
+    request.flush(new Blob([new TextEncoder().encode(body)], {type: 'application/json'}), {
+      headers: {'Content-Disposition': 'attachment; filename="run-record-job-1.json"'},
+    });
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+
+    expect(saved[0]).toEqual({href: 'blob:record', download: 'run-record-job-1.json'});
+    expect(await blobBytes(objectBlobs[0])).toEqual(Array.from(new TextEncoder().encode(body)));
+    expect(component.runRecords.isDownloading('job', 'job-1')).toBe(false);
+    expect(toast.danger).not.toHaveBeenCalled();
+    http.verify();
+  });
+
+  it.each([
+    [404, 'Not Found', 'Run record not available.'],
+    [503, 'Service Unavailable', 'The audit store is unreachable; try again later.'],
+  ])('a %s says why and saves nothing', async (status, statusText, message) => {
+    const {component, http} = mountWithHttp();
+
+    component.downloadRunRecord('job-1');
+    http
+      .expectOne((r) => r.url.endsWith('/api/jobs/job-1/run-record'))
+      .flush(new Blob(['{"detail":"Not Found"}']), {status, statusText});
+    await vi.waitFor(() => expect(toast.warning).toHaveBeenCalledWith(message));
+
+    expect(saved).toEqual([]);
+    expect(toast.danger).not.toHaveBeenCalled();
+    http.verify();
+  });
+
+  it('any other failure takes the usual error toast', async () => {
+    const {component, http} = mountWithHttp();
+
+    component.downloadRunRecord('job-1');
+    http
+      .expectOne((r) => r.url.endsWith('/api/jobs/job-1/run-record'))
+      .flush(new Blob(['oops']), {status: 500, statusText: 'Internal Server Error'});
+    await vi.waitFor(() => expect(toast.danger).toHaveBeenCalledTimes(1));
+
+    expect(toast.danger).toHaveBeenCalledWith(en.errors.http['5xx']);
+    expect(saved).toEqual([]);
+  });
+});
 
 describe('phone sessions in lazy job detail', () => {
   beforeEach(() => vi.useFakeTimers());

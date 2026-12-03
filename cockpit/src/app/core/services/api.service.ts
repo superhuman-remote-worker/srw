@@ -342,6 +342,9 @@ export interface RepoFile {
   encoding?: 'utf-8' | 'base64';
 }
 
+/** Whose run record: a job's, or a session's (`/persistent/threads/` on the wire). */
+export type RunRecordKind = 'job' | 'session';
+
 /**
  * Client-side deadline for the tool-groups read, which the settings pane
  * blocks on. The server bounds its own agent probe at 3s; this sits above that
@@ -1597,6 +1600,21 @@ export class ApiService {
       `${this.baseUrl}/persistent/threads/${threadId}/files/${encodeUploadPath(path)}`,
       {params: {'ngsw-bypass': 'true'}, responseType: 'blob'},
     );
+  }
+
+  /**
+   * The run record of a job or a session: the server's canonical JSON as the
+   * bytes to save, with the response headers (its `Content-Disposition` names
+   * the file). Fetched as a blob, never parsed: the saved file must be
+   * byte-identical to the API body, so its digest can be checked.
+   */
+  downloadRunRecord(kind: RunRecordKind, id: string): Observable<HttpResponse<Blob>> {
+    const path = kind === 'job' ? `jobs/${id}` : `persistent/threads/${id}`;
+    return this.http.get(`${this.baseUrl}/${path}/run-record`, {
+      params: {'ngsw-bypass': 'true'},
+      observe: 'response',
+      responseType: 'blob',
+    });
   }
 
   deleteThreadUpload(threadId: string, name: string): Observable<void> {

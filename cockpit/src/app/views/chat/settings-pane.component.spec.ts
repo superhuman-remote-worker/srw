@@ -1,10 +1,14 @@
-import {Injector, runInInjectionContext, signal, ɵresolveComponentResources} from '@angular/core';
+import {EnvironmentProviders, Injector, Provider, runInInjectionContext, signal, ɵresolveComponentResources} from '@angular/core';
+import {provideHttpClient} from '@angular/common/http';
+import {HttpTestingController, provideHttpClientTesting} from '@angular/common/http/testing';
 import {TestBed} from '@angular/core/testing';
-import {TranslocoTestingModule} from '@jsverse/transloco';
+import {TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
 import {Observable, Subject, of} from 'rxjs';
 import {afterEach, beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 import en from '../../../assets/i18n/en.json';
-import {ApiService} from '../../core/services/api.service';
+import {ApiService, RunRecordKind} from '../../core/services/api.service';
+import {AppToastService} from '../../ui/toast';
+import {RunRecordDownloadService} from '../../core/services/run-record-download.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {ModelService} from '../../core/services/model.service';
 import {PersistentChatService} from '../../core/services/persistent-chat.service';
@@ -24,6 +28,13 @@ import {
 import driversFixture from '../../core/models/fixtures/connector-drivers.json';
 
 const BUILTIN_DRIVERS = (driversFixture as unknown as ConnectorDriverMatrix).drivers;
+
+/** The run-record download has its own suite below; elsewhere a stub keeps the
+ *  pane's harnesses free of Transloco and HTTP. */
+const RUN_RECORDS_STUB: Provider = {
+  provide: RunRecordDownloadService,
+  useValue: {isDownloading: () => false, download: vi.fn()},
+};
 
 /** The capability matrix as the pane reads it; null = not loaded (yet). */
 function driversStub(drivers: ConnectorDriver[] | null = null) {
@@ -88,6 +99,10 @@ function createPane(options: {
   access?: Record<string, unknown>;
   /** The read's `network_tier` / `network_tier_source`. */
   network?: Record<string, unknown>;
+  /** Replaces API stub methods. */
+  api?: Record<string, unknown>;
+  /** Added last, so they replace a default (a toast stub, the HTTP testing backend). */
+  providers?: Array<Provider | EnvironmentProviders>;
 } = {}) {
   const chat = {
     threadId: signal<string | null>('thread-1'),
@@ -132,6 +147,7 @@ function createPane(options: {
     getExperts: vi.fn().mockReturnValue(of([])),
     getProject: vi.fn().mockReturnValue(of(null)),
     getThreadResolvedConfig: vi.fn().mockReturnValue(of(null)),
+    ...options.api,
   };
   const capabilities = {
     grants: signal(options.grants ?? null),
@@ -148,6 +164,8 @@ function createPane(options: {
       {provide: CapabilitiesService, useValue: capabilities},
       {provide: ModelService, useValue: modelService},
       {provide: ConnectorDriversService, useValue: connectorDrivers},
+      RUN_RECORDS_STUB,
+      ...(options.providers ?? []),
     ],
   });
   const component = TestBed.inject(SettingsPaneComponent);
@@ -257,6 +275,7 @@ function createPaneWithRealToolsGroup(toolGroups: SessionToolGroupsResponse) {
       {provide: CapabilitiesService, useValue: capabilities},
       {provide: ModelService, useValue: modelService},
       {provide: ConnectorDriversService, useValue: driversStub()},
+      RUN_RECORDS_STUB,
     ],
   });
   const component = TestBed.inject(SettingsPaneComponent);
@@ -1459,5 +1478,133 @@ describe('SettingsPaneComponent session delegation cap', () => {
     component.onSettingsChange();
     vi.runAllTimers();
     expect(chat.updateConfig).toHaveBeenCalledTimes(1);
+  });
+});
+
+/** The bytes of a blob, as plain numbers (jsdom's and Node's typed arrays
+ *  live in different realms and never compare equal). */
+function blobBytes(blob: Blob): Promise<number[]> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(Array.from(new Uint8Array(reader.result as ArrayBuffer)));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+/**
+ * The pane's "Download run record": the real `ApiService` request through the
+ * HTTP testing backend, so the URL, the blob response type and the saved bytes
+ * are what the browser would get. The button's spinner (and disabled state)
+ * reads `runRecords.isDownloading`.
+ */
+describe('SettingsPaneComponent run record', () => {
+  let toast: {danger: ReturnType<typeof vi.fn>; warning: ReturnType<typeof vi.fn>};
+  let saved: {href: string; download: string}[];
+  let objectBlobs: Blob[];
+  /** English copy by key, the way the real catalogue resolves it. */
+  const transloco = {
+    translate: (key: string) =>
+      (key.split('.').reduce<unknown>((node, part) => (node as Record<string, unknown> | undefined)?.[part], en) as string | undefined) ?? key,
+  };
+
+  beforeEach(() => {
+    toast = {danger: vi.fn(), warning: vi.fn()};
+    saved = [];
+    objectBlobs = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((blob: Blob | MediaSource) => {
+      objectBlobs.push(blob as Blob);
+      return 'blob:record';
+    });
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => undefined);
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
+      this: HTMLAnchorElement,
+    ) {
+      saved.push({href: this.href, download: this.download});
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    TestBed.resetTestingModule();
+  });
+
+  function paneWithHttp() {
+    let realApi: ApiService | undefined;
+    const pane = createPane({
+      api: {
+        downloadRunRecord: (kind: RunRecordKind, id: string) => realApi!.downloadRunRecord(kind, id),
+      },
+      providers: [
+        provideHttpClient(),
+        provideHttpClientTesting(),
+        {provide: AppToastService, useValue: toast},
+        {provide: TranslocoService, useValue: transloco},
+        {provide: RunRecordDownloadService, useClass: RunRecordDownloadService},
+      ],
+    });
+    realApi = TestBed.runInInjectionContext(() => new ApiService());
+    return {...pane, http: TestBed.inject(HttpTestingController)};
+  }
+
+  it('fetches the session\'s record as a blob and saves the bytes as sent', async () => {
+    const {component, http} = paneWithHttp();
+    // Not what JSON.stringify(JSON.parse(...)) would give back.
+    const body = '{"digest":"sha256:ab","n":1.0e2,"name":"Größe ✓"}';
+
+    component.downloadRunRecord();
+    const request = http.expectOne((r) => r.url.endsWith('/api/persistent/threads/thread-1/run-record'));
+    expect(request.request.method).toBe('GET');
+    expect(request.request.responseType).toBe('blob');
+    expect(component.runRecords.isDownloading('session', 'thread-1')).toBe(true);
+    request.flush(new Blob([new TextEncoder().encode(body)], {type: 'application/json'}), {
+      headers: {'Content-Disposition': 'attachment; filename="run-record-thread-1.json"'},
+    });
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+
+    expect(saved[0]).toEqual({href: 'blob:record', download: 'run-record-thread-1.json'});
+    expect(await blobBytes(objectBlobs[0])).toEqual(Array.from(new TextEncoder().encode(body)));
+    expect(component.runRecords.isDownloading('session', 'thread-1')).toBe(false);
+    expect(toast.danger).not.toHaveBeenCalled();
+    http.verify();
+  });
+
+  it('names the file run-record-<id>.json when the header cannot be read', async () => {
+    const {component, http} = paneWithHttp();
+
+    component.downloadRunRecord();
+    http
+      .expectOne((r) => r.url.endsWith('/api/persistent/threads/thread-1/run-record'))
+      .flush(new Blob(['{}']));
+    await vi.waitFor(() => expect(saved).toHaveLength(1));
+
+    expect(saved[0].download).toBe('run-record-thread-1.json');
+  });
+
+  it.each([
+    [404, 'Not Found', 'Run record not available.'],
+    [503, 'Service Unavailable', 'The audit store is unreachable; try again later.'],
+  ])('a %s says why and saves nothing', async (status, statusText, message) => {
+    const {component, http} = paneWithHttp();
+
+    component.downloadRunRecord();
+    http
+      .expectOne((r) => r.url.endsWith('/api/persistent/threads/thread-1/run-record'))
+      .flush(new Blob(['{"detail":"x"}']), {status, statusText});
+    await vi.waitFor(() => expect(toast.warning).toHaveBeenCalledWith(message));
+
+    expect(saved).toEqual([]);
+    expect(toast.danger).not.toHaveBeenCalled();
+    expect(component.runRecords.isDownloading('session', 'thread-1')).toBe(false);
+    http.verify();
+  });
+
+  it('asks for nothing without a session', () => {
+    const {component, chat, http} = paneWithHttp();
+    chat.threadId.set(null);
+
+    component.downloadRunRecord();
+
+    http.expectNone((r) => r.url.includes('/run-record'));
   });
 });

@@ -1102,7 +1102,8 @@
       "openCloudFolder": "Open cloud folder",
       "resyncCloudFolder": "Re-sync cloud folder",
       "exported": "Exported",
-      "approveRequest": "Approve request"
+      "approveRequest": "Approve request",
+      "downloadRunRecord": "Download run record"
     },
     "tooltip": {
       "approveRequest": "This job is waiting on a sudo/VM-upgrade decision — open the request in the inbox",
@@ -2675,6 +2676,8 @@
       "title": "Session settings",
       "close": "Close settings",
       "fixedNote": "Expert and projects are set at session creation and shown in the session list.",
+      "downloadRunRecord": "Download run record",
+      "runRecordHint": "How this session ran: its settings, starts and model inputs, as one JSON file.",
       "upgradeConfirm": {
         "sandbox": {
           "title": "Upgrade to a container?",
@@ -5284,6 +5287,11 @@
       "rejectFailed": "Couldn't reject the diff.",
       "diffLoadFailed": "Couldn't load the job's changes.",
       "diffFileLoadFailed": "Couldn't load this file's changes."
+    },
+    "runRecord": {
+      "notAvailable": "Run record not available.",
+      "auditStoreUnreachable": "The audit store is unreachable; try again later.",
+      "downloadFailed": "Couldn't download the run record."
     },
     "ide": {
       "startFailed": "Couldn't start the IDE session.",

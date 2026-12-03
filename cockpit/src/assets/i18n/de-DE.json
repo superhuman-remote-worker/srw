@@ -1102,7 +1102,8 @@
       "openCloudFolder": "Cloud-Ordner öffnen",
       "resyncCloudFolder": "Cloud-Ordner neu synchronisieren",
       "exported": "Exportiert",
-      "approveRequest": "Anfrage freigeben"
+      "approveRequest": "Anfrage freigeben",
+      "downloadRunRecord": "Ausführungsprotokoll herunterladen"
     },
     "tooltip": {
       "approveRequest": "Dieser Auftrag wartet auf eine Sudo-/VM-Upgrade-Entscheidung — Anfrage im Posteingang öffnen",
@@ -2675,6 +2676,8 @@
       "title": "Sitzungseinstellungen",
       "close": "Einstellungen schließen",
       "fixedNote": "Experte und Projekte werden beim Erstellen der Sitzung festgelegt und in der Sitzungsliste angezeigt.",
+      "downloadRunRecord": "Ausführungsprotokoll herunterladen",
+      "runRecordHint": "Wie diese Sitzung lief: Einstellungen, Starts und Modelleingaben, als eine JSON-Datei.",
       "upgradeConfirm": {
         "sandbox": {
           "title": "Auf Container upgraden?",
@@ -5284,6 +5287,11 @@
       "rejectFailed": "Diff konnte nicht verworfen werden.",
       "diffLoadFailed": "Die Änderungen des Jobs konnten nicht geladen werden.",
       "diffFileLoadFailed": "Die Änderungen dieser Datei konnten nicht geladen werden."
+    },
+    "runRecord": {
+      "notAvailable": "Ausführungsprotokoll nicht verfügbar.",
+      "auditStoreUnreachable": "Der Audit-Speicher ist nicht erreichbar; versuch es später noch einmal.",
+      "downloadFailed": "Das Ausführungsprotokoll konnte nicht heruntergeladen werden."
     },
     "ide": {
       "startFailed": "IDE-Sitzung konnte nicht gestartet werden.",

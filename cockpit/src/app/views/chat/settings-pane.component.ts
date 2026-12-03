@@ -32,6 +32,7 @@ import {
 } from '../../core/services/persistent-chat.service';
 import {ApiService, SessionToolGroupsResponse} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
+import {RunRecordDownloadService} from '../../core/services/run-record-download.service';
 import {ConnectorDriversService} from '../../core/services/connector-drivers.service';
 import {ModelService} from '../../core/services/model.service';
 import {Datasource} from '../../core/models/api.model';
@@ -150,6 +151,19 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
               {{ 'chat.personalMemoryOff' | transloco }}
             </p>
           }
+          @if (chat.threadId(); as threadId) {
+            <!-- How this session ran, as one JSON file: its settings, starts
+                 and model inputs. Saved as the server sent it. -->
+            <div class="run-record" data-testid="run-record">
+              <app-button variant="secondary" size="sm"
+                          [loading]="runRecords.isDownloading('session', threadId)"
+                          (clicked)="downloadRunRecord()">
+                <app-icon size="sm">download</app-icon>
+                {{ 'chat.settingsPane.downloadRunRecord' | transloco }}
+              </app-button>
+              <p class="text-muted run-record-hint">{{ 'chat.settingsPane.runRecordHint' | transloco }}</p>
+            </div>
+          }
         </div>
       </div>
 
@@ -210,6 +224,16 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
         padding: 12px;
         min-height: 0;
       }
+      .run-record {
+        margin-top: 16px;
+        padding-top: 12px;
+        border-top: 1px solid var(--border-color);
+      }
+      .run-record-hint {
+        margin: 6px 0 0;
+        font-size: 12px;
+        line-height: 1.4;
+      }
       .upgrade-body {
         margin: 0 0 10px;
         font-size: 13px;
@@ -225,6 +249,7 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
 export class SettingsPaneComponent {
     readonly chat = inject(PersistentChatService);
     readonly capabilities = inject(CapabilitiesService);
+    readonly runRecords = inject(RunRecordDownloadService);
     private readonly api = inject(ApiService);
     private readonly modelService = inject(ModelService);
     private readonly connectorDrivers = inject(ConnectorDriversService);
@@ -446,6 +471,12 @@ export class SettingsPaneComponent {
         if (this.tierReachability()[tier] !== 'ok') return;
         if (this.chat.workspaceUpgradeInProgress()) return;
         this.pendingTier.set(tier);
+    }
+
+    /** Save this session's run record to the device; the service toasts a failure. */
+    downloadRunRecord(): void {
+        const threadId = this.chat.threadId();
+        if (threadId) void this.runRecords.download('session', threadId);
     }
 
     confirmUpgrade(): void {

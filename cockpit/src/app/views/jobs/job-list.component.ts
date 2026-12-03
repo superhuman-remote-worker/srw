@@ -16,6 +16,7 @@ import {DatePipe} from '@angular/common';
 import {ActivatedRoute, ParamMap, Router} from '@angular/router';
 import {ApiService} from '../../core/services/api.service';
 import {LiveSessionService} from '../../core/services/live-session.service';
+import {RunRecordDownloadService} from '../../core/services/run-record-download.service';
 import {DataService} from '../../core/services/data.service';
 import {UserService} from '../../core/services/user.service';
 import {environment} from '../../core/environment';
@@ -562,6 +563,12 @@ export type {JobCloudAction};
                           }
                         }
                       }
+                      <!-- What the job ran with, as one JSON file. Reading only:
+                           a viewer gets it too. -->
+                      <app-menu-item
+                        [disabled]="runRecords.isDownloading('job', row.job.id)"
+                        (activated)="downloadRunRecord(row.job.id)"
+                      >{{ 'jobs.action.downloadRunRecord' | transloco }}</app-menu-item>
                       @if (row.job.status !== 'processing' && row.job.status !== 'paused' && row.job.status !== 'reviewing' && row.job.status !== 'waiting') {
                         <app-menu-item tone="danger" (activated)="askDelete(row.job)">{{ 'jobs.action.delete' | transloco }}</app-menu-item>
                       }
@@ -1221,6 +1228,7 @@ export class JobListComponent implements OnInit, OnDestroy {
   private readonly destroyRef = inject(DestroyRef);
   private readonly pageSizePreference = inject(JobPageSizePreference);
   private readonly toast = inject(AppToastService);
+  readonly runRecords = inject(RunRecordDownloadService);
 
   /** Guards against a slow earlier response overwriting a newer one. */
   private requestSerial = 0;
@@ -2291,6 +2299,11 @@ export class JobListComponent implements OnInit, OnDestroy {
       },
       error: () => this.removeExporting(jobId),
     });
+  }
+
+  /** Save the job's run record to the device; the service toasts a failure. */
+  downloadRunRecord(jobId: string): void {
+    void this.runRecords.download('job', jobId);
   }
 
   /** Template binding for {@link jobCloudAction}. */
