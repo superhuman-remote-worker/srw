@@ -122,6 +122,14 @@ workspace alone never grants a tool.
 The platform default is Virtual. A live session can move only along supported
 upgrade paths; moving back to a lower tier requires a new session.
 
+Each job and session also has a network (`no-internet`, `internet-only` or
+`home-allowed`), decided in the same transaction that creates it and never
+changed afterwards. The orchestrator labels the workspace pod with it, and the
+chart's NetworkPolicy for that network applies; a network the installation
+renders no policy for is refused, never approximated. The orchestrator also
+writes the network into the run's frozen configuration, where the agent's web
+tools read it. See [Workspace networks](security-model.md#workspace-networks).
+
 Container and VM workspaces are shaped by WorkspaceTemplates, and admission
 freezes the selected template into the execution. For containers, the
 provisioner applies it to every pod it creates for that Job or Session.

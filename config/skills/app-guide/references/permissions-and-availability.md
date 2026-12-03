@@ -211,7 +211,9 @@ If the agent is lost before the copy is recorded, the next one copies again
 before the session is ready, leaving out files under a cloud folder (they stay
 in the cloud and in the old storage). If VMs are off
 the request is refused with "VM workspaces aren't available on this
-installation." If the upgrade fails or is interrupted, the chat says so and
+installation." A session on the **No internet** network can't move to a VM
+either: "A VM workspace can't run on the `no-internet` network yet. Choose a
+container workspace, or a network with internet access." If the upgrade fails or is interrupted, the chat says so and
 your files stay in the old storage: the session keeps working until its agent
 restarts, then End it and start a new one. Only one upgrade runs at a time, and
 nothing moves back down.

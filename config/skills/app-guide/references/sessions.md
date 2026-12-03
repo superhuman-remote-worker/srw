@@ -20,8 +20,13 @@ personal default, or operator-chosen application default can replace it.
 Start one from **Sessions → New Session**: pick a title, a **Project** (a
 session has one project or none; choose **No project** for none), an expert,
 and adjust the agent settings (model, permission mode, tools, connectors) if
-the defaults don't fit. On eligible deployments a non-default Nextcloud
-project's cloud folder can be attached at the **Protected** access level,
+the defaults don't fit. Below **Workspace**, **Network** decides what the
+session's workspace can reach: **No internet**, **Internet only** or **Home
+LAN allowed** (the jobs guide's **Choosing a network** explains each; on No
+internet the agent's web tools refuse every call). **Default** names the
+project's or the installation's network; anyone may choose a narrower one,
+only an administrator a wider one. On eligible deployments a non-default
+Nextcloud project's cloud folder can be attached at the **Protected** access level,
 which stages the agent's changes to it for review; the level is chosen at
 creation. Use the focused protected-cloud guide before relying on it.
 
@@ -162,7 +167,10 @@ start a new session with the needed workspace instead. Use the focused
 controls, and `canvas-and-browser` for browser setup and shared login.
 
 Workspace changes are upgrade-only; use a new session to move down to Virtual
-or None. Expert, project, and Protected Cloud mode are set at creation.
+or None. Expert, project, network, and Protected Cloud mode are set at
+creation; **Session settings** shows the network as a locked row. A session on
+**No internet** can't move to a VM; start a new session on a network with
+internet access when it needs one.
 Most eligible connectors can be added or removed live; some attachments are
 fixed for the session. Read `datasources` for attachment limits. Session
 Settings changes this conversation; account defaults for future sessions

@@ -61,7 +61,7 @@ the site; edit it on GitHub and the site follows.
 - [Versioning and upgrades](versioning.md) — release versions and how to
   upgrade an installation.
 - [Security model](security-model.md) — trust assumptions, isolation choices,
-  limitations and deployment guidance.
+  workspace networks, limitations and deployment guidance.
 - [Troubleshooting](troubleshooting.md) — symptoms, causes and fixes.
 
 ## Reference

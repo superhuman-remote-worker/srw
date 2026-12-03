@@ -67,8 +67,10 @@ The ZIP contains:
   memory of each VM.
 - **An existing cluster:** Kubernetes 1.28 or newer, an ingress controller, a
   default StorageClass, and a CNI that enforces NetworkPolicy (Calico, Cilium,
-  Antrea, OVN, or k3s with kube-router; Flannel alone ignores policies). Budget
-  the same 8 vCPU and 16 GiB for the namespace.
+  Antrea, OVN, or k3s with kube-router; Flannel alone ignores policies). On a
+  cluster that enforces no policy, container workspaces don't start (see
+  [The start-up check](security-model.md#the-start-up-check)). Budget the same
+  8 vCPU and 16 GiB for the namespace.
 - **CPU architecture:** x86-64 (`linux/amd64`) nodes. SRW's images are built
   for amd64 only, so ARM hosts (arm64, such as a Raspberry Pi or AWS Graviton)
   cannot run them.

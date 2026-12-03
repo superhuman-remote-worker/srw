@@ -349,6 +349,268 @@ guarantees it.
   is shown left out, with the reason, and the others mount anyway; SRW
   mounts no other folder in its stead.
 
+## Workspace networks
+
+Every job and session runs on one of three networks, its **Network**. The
+network decides what its workspace pod may reach. A Kubernetes NetworkPolicy,
+one per network, enforces it. The network is fixed when the job or session is
+created.
+
+| Network | API and values name | The workspace reaches |
+|---|---|---|
+| **No internet** | `no-internet` | The cluster's own services: SRW's Git server, the bundled cloud when it is installed, the connector driver pods that serve the workspace, and the cluster's DNS resolver. Also what the operator opens in `extraEgress`. Nothing on the internet. |
+| **Internet only** | `internet-only` | The same, plus the public internet on TCP ports 80, 443 and 22, and Tailscale. Private, shared (CGNAT), loopback and link-local addresses stay closed, so the LAN is out of reach. |
+| **Home LAN allowed** | `home-allowed` | The same, plus private and LAN addresses on the same ports. The cluster's pod and service ranges and link-local addresses stay closed. |
+
+Each network reaches everything the one above it reaches. The table
+describes the chart's shipped values; an operator can change what each
+network allows (see [Set up the networks](#set-up-the-networks)). On every
+network, workspaces can't reach one another.
+
+### Which network a job or session gets
+
+SRW decides the network once, when the job or session is created, in this
+order:
+
+1. **Its own choice.** The **Network** field under **Workspace** in **New
+   Job**, **New Session**, a new chat and the editor of an automation for
+   incoming live sessions; `network_tier` in the [API](api.md#network), in
+   the MCP tools and on any automation; `srw run --network`;
+   `spec.execution.network` in a Job manifest.
+2. **For a job that a job or session started** (a session's `create_job`, the
+   jobs of a project officer): the narrower of its creator's network and its
+   project's default. A sub-job that runs on its parent's workspace, such as a
+   Critic review or a Scholar research pass, gets exactly its parent's
+   network.
+3. **The project's default**, under **Network** in the project's settings
+   (`network_tier` on `PATCH /api/projects/{id}`).
+4. **The installation's default**, the Helm value `workspace.defaults.network`.
+   It is `internet-only` unless the operator changes it.
+
+Who may choose which network:
+
+- **Anyone** who may create the job or session may choose its default or a
+  narrower network.
+- **Only an administrator** may choose a wider network than the project's
+  default (the installation's default when the project has none).
+- **Work that other work starts** never gets a wider network than the job or
+  session that started it, or than its project's default. This holds for an
+  administrator's agent too: the agent acts as the administrator, and an
+  offline job must not start an online one.
+- **A project owner** may set the project's default to the installation's
+  default or a narrower network, or clear it so the project follows the
+  installation. Only an administrator may set a wider one.
+
+The Cockpit lists a network you may not choose as disabled, with the reason.
+The API refuses it with `422`, and the message names the networks you may
+choose, for example: "This job may run on `no-internet` or `internet-only`:
+the project's default is `internet-only`, and only an administrator can choose
+a wider network." These are refused with `422` as well:
+
+- a network the installation renders no policy for: "This installation has no
+  `no-internet` network policy.";
+- a network without internet for a VM workspace, which SRW can't yet hold to
+  it;
+- a network without internet for a Job manifest that runs a generic image
+  (manifest-hosted), whose own policy reaches the internet;
+- `network` in a job's `config_override`: the server writes that key itself.
+
+A job's or session's network can't change later. A session's settings refuse
+a change of it, and a session on a network without internet can move up to a
+Container but not to a VM. To run on another network, start new work. A
+project default that changes applies to new work only. The job's details,
+`srw describe job`, the session's settings and the API reads
+(`network_tier`, `network_tier_source`) show each one's network and where it
+came from. Jobs and sessions created before they had a network of their own
+follow their project's default, then the installation's.
+
+A project's default has no lock: a project owner may move a project that an
+administrator narrowed back to the installation's default. An installation
+that must stay offline sets `workspace.defaults.network: no-internet`.
+
+### What "No internet" does
+
+- **The workspace pod** gets no rule to the public internet and no Tailscale
+  rule, and it may send DNS queries only to the cluster's resolver. It keeps
+  SRW's in-cluster services and the operator's `extraEgress`. Package installs,
+  `git clone` from a public forge, repositories reached with an SSH key and
+  cloud folders on an external provider stop working there. Connectors whose
+  driver runs in a pod of its own keep working.
+- **The agent's web tools refuse.** The agent runs in a pod of its own, which
+  keeps its network for the model calls. The tools that fetch from the web
+  out of that pod (`web_search`, `extract_webpage`, `crawl_website`,
+  `map_website`, `research_topic`, `search_papers`, `download_paper`,
+  `get_paper_info` and `cite_web`) stay in the agent's tool list unchanged,
+  and every call returns an error that says the job or session has no
+  internet access. The agent's prompt is the same on every network.
+  `kb_lint` skips its URL check and says so.
+- **What stays reachable:** the model provider (from the agent's pod), the
+  attached connectors, the cluster's own services and the operator's
+  `extraEgress`.
+- **`llm.extra_body` from the work's own configuration is refused.** It
+  passes parameters into the model request, and some model providers then
+  search the web themselves. A job or session on `no-internet` whose expert,
+  project override, own override, user settings or request set
+  `llm.extra_body` is refused with `422`, and so is a session settings
+  change that sets it. An operator can allow it per network
+  (`allowCallerExtraBody`). The model catalog and the model-family settings
+  are the administrator's and always apply.
+- **Without a workspace pod** (Virtual and None) there is nothing to fence:
+  the setting only stops the agent's web tools.
+
+### What "No internet" does not cover
+
+- **The agent's own pod keeps its network.** It needs it for the model calls.
+  The web tools refuse because of a check in the agent's code, not a network
+  rule, so this half holds only as long as that code does.
+- **Public names still resolve.** The cluster's resolver forwards them, so a
+  workspace can look up any name, and data can leave in DNS queries to a
+  domain someone controls. A NetworkPolicy can't see query names.
+- **A store behind an attached connector may fetch the web itself.** Neo4j's
+  `LOAD CSV` and a SPARQL `SERVICE` clause are examples. Close that at the
+  store.
+- **A model that searches the web on the provider's side** is a path the
+  network can't see. Allowing `llm.extra_body` on `no-internet` accepts that
+  path.
+- **`extraEgress` is the operator's deliberate exception.** Whatever it opens,
+  an offline workspace reaches.
+- **Virtual and None workspaces have no workspace pod**, so only the web
+  tools are blocked there.
+- **The network is fixed when the work is created.** Narrowing a project's
+  default does not narrow its jobs and sessions that already exist.
+- **Indirect paths.** Offline work can still ask for online work: an
+  automation that an agent saves (with the `catalog_authoring` grant) starts
+  jobs that don't inherit the agent's network, a session that continues
+  another of its user's jobs with feedback steers that job on the job's own
+  network, and personal memory holds what other sessions learned.
+- **Enforcement is the cluster's.** NetworkPolicy works only when the
+  cluster's CNI enforces it. The start-up check below detects a cluster that
+  does not. It checks the start only: a policy that stops being enforced
+  later, for example after a CNI restart, goes unnoticed by running
+  workspaces.
+- **IPv6 and ICMP.** The policies name IPv4 ranges only. Whether a workspace
+  on a dual-stack cluster reaches anything over IPv6, and whether `ping`
+  gets through, depends on the cluster's policy implementation. Check both on
+  your cluster.
+
+### The start-up check
+
+A new pod's NetworkPolicy takes effect a moment after its containers start,
+and a connection opened in that moment stays open. So every container
+workspace (job, session and IDE pods) first runs an init container,
+`canary-wait`, and nothing of its own until that container has seen the pod's
+policy in force; a custom image's own start-up code waits too. A probe pod on
+every node accepts connections on two ports. Every network allows the first
+and none allows the second, so the check passes when the allow port answers
+and the deny port is refused, three rounds in a row.
+
+When the check has not passed after `timeoutSeconds` (60 by default), the
+workspace does not start, and the job or session gives the reason:
+
+- `network_policy_unenforced`: the deny port stayed reachable, so the cluster
+  did not enforce the workspace's network policy;
+- `network_gate_unreachable`: the probe on the workspace's node did not
+  answer.
+
+A cluster that enforces no NetworkPolicy therefore starts no container
+workspace. [Troubleshooting](troubleshooting.md#a-workspace-doesnt-start-its-network-policy-is-not-enforced)
+says what to do. The check is on by default while policies are enabled
+(`workspace.networkPolicy.startupGate.enabled`). VM workspaces and
+manifest-hosted workspaces are not checked.
+
+### Set up the networks
+
+This part is for operators. The values live under `workspace.networkPolicy`
+and `workspace.defaults`; the
+[Helm values](https://docs.superhuman-remote-worker.com/reference/helm-values/)
+reference describes every key, and the chart guide covers
+[network isolation](../helm/README.md#network-isolation) and the
+[start-up check](../helm/README.md#workspace-start-up-check) in detail.
+
+- **Policies must be on and enforced.** `workspace.networkPolicy.enabled`
+  (default `true`) renders them, and the cluster's CNI must enforce them (see
+  [Requirements](getting-started.md#requirements)). With policies off,
+  `no-internet` is not offered: work that asks for it is refused, and the
+  render fails when it is the default.
+- **The installation's default** is `workspace.defaults.network`
+  (`internet-only`). It must name a network the installation renders, or the
+  render fails. With `no-internet`, every job and session is offline unless an
+  administrator chooses a wider network for it or for its project.
+- **Values that redeclare the tiers need the `no-internet` entry.** The
+  chart's default values list three tiers under
+  `workspace.networkPolicy.tiers`. Helm replaces a list as a whole, so values
+  that set the list themselves (for example to deny a server's own address,
+  as the generated installer does for a single server) render only the tiers
+  they list. Without the third entry the installation has no `no-internet`
+  network: nothing changes for existing work, and work that asks for it is
+  refused. To offer it, add the entry:
+
+  ```yaml
+  workspace:
+    networkPolicy:
+      tiers:
+        # ... your internet-only and home-allowed entries, unchanged ...
+        - name: no-internet
+          publicEgress: false          # no public internet rule, no Tailscale rule
+          clusterDnsOnly: true         # DNS only to the cluster's resolver
+          allowCallerExtraBody: false
+          # Not read while publicEgress is false. With it, an older chart
+          # renders this entry like internet-only, not as an open rule.
+          except:
+            - 0.0.0.0/8
+            - 10.0.0.0/8
+            - 100.64.0.0/10
+            - 127.0.0.0/8
+            - 169.254.0.0/16
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+  ```
+
+  The names are fixed: an installation changes what `no-internet`,
+  `internet-only` and `home-allowed` allow, or leaves one out, but can't add
+  another. A misspelled key in an entry fails the render. Keep each network's
+  rules inside the next wider one's, so that the order above holds.
+- **`allowCallerExtraBody`** on a tier entry decides whether work on it may
+  carry `llm.extra_body` from its own configuration. It defaults to `true` on
+  a tier with public egress and to `false` on one without.
+- **DNS on clusters whose resolver is not CoreDNS in `kube-system`.** A tier
+  with `clusterDnsOnly` may query only the pods that
+  `workspace.networkPolicy.dnsNamespace` (`kube-system`) and `dnsPodSelector`
+  (`k8s-app: kube-dns`) select, on port 53. OpenShift and node-local resolvers
+  (NodeLocal DNSCache, GKE Cloud DNS, AKS LocalDNS) need other values, or
+  their address in `dnsExtraPeers`, for example
+  `- ipBlock: {cidr: 169.254.20.10/32}` for NodeLocal DNSCache. Helm merges
+  `dnsPodSelector` with the shipped one: set `k8s-app: null` next to your own
+  label to replace it. With wrong values, an offline workspace resolves no
+  name at all, in-cluster names included.
+- **`extraEgress`.** `workspace.networkPolicy.extraEgress` holds raw egress
+  rules added to every tier. A tier entry's own `extraEgress` replaces that
+  list for its tier, and `[]` removes it. The local k3d values open Traefik,
+  which serves the Cockpit and the API, to every tier; give `no-internet` its
+  own list to keep it narrower. Never open the start-up check's `denyPort`:
+  every workspace start then fails.
+- **Node and load-balancer addresses.** `home-allowed` subtracts only the
+  k3s pod and service ranges by default. Add your cluster's ranges and your
+  nodes' and load balancers' addresses to its `except` list, or its
+  workspaces reach the nodes' SSH and HTTP(S) ports. A node with a public
+  address is within reach of `internet-only` too until you add it there.
+- **The start-up check** is `workspace.networkPolicy.startupGate`: `enabled`
+  (`true`), `timeoutSeconds` (`60`, from 10 to 110), `allowPort` (`8090`) and
+  `denyPort` (`8091`). The two ports must differ and may not be 22, 53, 80
+  or 443; choose ports above 1023, because the probe runs without
+  privileges. Set `enabled: false` only on a cluster that you knowingly run
+  without enforcement. The probe (the DaemonSet
+  `<release>-workspace-gate`) and each workspace's init container run the
+  shim image `connectors.drivers.shim.image`: mirror it for an air-gapped
+  installation, and admit it where an image allow-list applies.
+- **Upgrade order.** Upgrade the chart and images first, with your existing
+  values; change the values in a second upgrade. An older chart's schema
+  refuses `workspace.defaults.network`, and an older chart renders a
+  `no-internet` entry like `internet-only`. Start work on `no-internet` only
+  after every orchestrator and agent pod runs the new images: an older
+  orchestrator labels a workspace from its project, and an older agent does
+  not refuse its web tools.
+
 ## Defense in depth
 
 The separation above is the primary architectural boundary. Other controls
@@ -366,9 +628,10 @@ limit impact when individual assumptions fail:
   user never to enter passwords or keys, a link opens only on click in a new
   tab that cannot reach SRW's page, and the model learns only that the user
   answered, not what they typed.
-- **NetworkPolicy tiers** constrain workspace egress and in-cluster reach. They
-  work only when the cluster CNI or paired controller actually enforces
-  Kubernetes NetworkPolicy.
+- **[Workspace networks](#workspace-networks)** constrain workspace egress and
+  in-cluster reach. They work only when the cluster CNI or paired controller
+  actually enforces Kubernetes NetworkPolicy, and the start-up check refuses to
+  start a container workspace where it does not.
 - **Scoped credentials** keep broad administrative and model credentials in the
   trusted plane where possible. Credentials intentionally delivered to a
   workspace must be treated as exposed to code in that workspace.
@@ -398,7 +661,11 @@ Before exposing a deployment or connecting valuable systems:
    do not rely on the source chart's moving development defaults.
 3. Put model, encryption, identity, and infrastructure credentials in a secret
    manager rather than values files.
-4. Confirm NetworkPolicy enforcement with the actual cluster CNI.
+4. Confirm NetworkPolicy enforcement with the actual cluster CNI, and keep the
+   workspace [start-up check](#the-start-up-check) on. Choose the
+   installation's default network (`workspace.defaults.network`) for the work
+   you run; `no-internet` keeps every workspace off the internet unless an
+   administrator chooses otherwise.
 5. Disable privileged FUSE workspaces unless the feature is required; isolate
    workspace nodes when it is enabled. The in-pod plane already removes it
    from most Session workspaces (see above). Keep `workspace.customImages.privileged`

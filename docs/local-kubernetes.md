@@ -612,6 +612,26 @@ kubectl --context k3d-srw --namespace kube-system \
   rollout restart deployment/traefik
 ```
 
+### Workspaces don't start after restarting k3d or Docker
+
+After `k3d cluster stop` and `start`, or a Docker restart, the k3d node can
+come back on another Docker IP. K3s's network-policy controller then starts
+with the old address, installs no rules for pods and enforces nothing,
+without an error. Every container workspace then fails to start after 60
+seconds: the workspace pod's `canary-wait` init container exits with code 1
+and `the default deny is not enforced`, and the job or session reports that
+the cluster did not enforce the workspace's network policy
+(`network_policy_unenforced`). Restart the node container; it keeps its
+address and the rules come back:
+
+```bash
+docker restart k3d-srw-server-0
+```
+
+Keep the check on, as the local values do. `workspace.networkPolicy.startupGate.enabled: false`
+is only for working without enforcement on purpose. See
+[The start-up check](security-model.md#the-start-up-check).
+
 ### Login loops between Cockpit and Keycloak
 
 The local overlay uses same-origin API routing so the BFF session cookie is

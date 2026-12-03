@@ -104,6 +104,84 @@ SRW prepares two workspaces at a time, so it cancels a preparation after
 `orchestrator.dispatcher.preflightTimeoutSeconds` and retries that job later
 instead of letting it block the others.
 
+## A workspace doesn't start: its network policy is not enforced
+
+**Symptom.** New jobs and sessions on a Container workspace don't start.
+After about a minute, the job or session says that its workspace was not
+started, for one of two reasons:
+
+- `network_policy_unenforced`: the cluster did not enforce the workspace's
+  network policy in time;
+- `network_gate_unreachable`: the workspace's network check could not reach
+  the start-up probe on its node.
+
+The workspace pod failed in its first init container, `canary-wait`:
+
+```bash
+kubectl -n srw get pods -l srw.io/component=agent-workspace
+kubectl -n srw logs <workspace-pod> -c canary-wait
+```
+
+**Cause.** A container workspace runs nothing of its own until its
+NetworkPolicy is in force (see
+[The start-up check](security-model.md#the-start-up-check)). The check failed:
+
+- `network_policy_unenforced` (the init container exits with code 1, and its
+  log ends with `the default deny is not enforced`): a port that no policy
+  allows stayed reachable. The cluster enforces no NetworkPolicy: its CNI
+  ignores policies (Flannel alone does), or its policy controller is not
+  running or lost its rules. An `extraEgress` rule that opens the deny port
+  (`startupGate.denyPort`, 8091) has the same effect.
+- `network_gate_unreachable` (exit code 3): the probe on the workspace's node
+  did not answer on the allowed port. The probe pod is not running on that
+  node, or something other than the workspace's policy refuses the port.
+
+**Fix.**
+
+- For `network_policy_unenforced`, make the cluster enforce NetworkPolicy:
+  use a CNI that does (see [Requirements](getting-started.md#requirements)),
+  and on K3s keep its network-policy controller enabled. On local k3d, see
+  [Workspaces don't start after restarting k3d or Docker](local-kubernetes.md#workspaces-dont-start-after-restarting-k3d-or-docker).
+  Remove an `extraEgress` rule that opens the deny port. Only if you
+  knowingly run without enforcement, set
+  `workspace.networkPolicy.startupGate.enabled: false`: workspaces then start
+  as before, and no network, `no-internet` included, is enforced.
+- For `network_gate_unreachable`, check that a probe pod is Ready on every
+  node that runs workspaces:
+
+  ```bash
+  kubectl -n srw get pods -l app.kubernetes.io/component=workspace-gate -o wide
+  ```
+
+  The probe runs the shim image (`connectors.drivers.shim.image`); an
+  air-gapped installation must mirror it, and an image allow-list must admit
+  it. A cluster-wide policy engine or a node firewall that blocks the allow
+  port (`startupGate.allowPort`, 8090) has the same effect.
+
+New workspaces start once the cause is fixed.
+
+## Work is refused: "This installation has no `no-internet` network policy."
+
+**Symptom.** Creating a job or session, or saving a project's default
+network, answers `422` with the message "This installation has no
+`no-internet` network policy." The Cockpit shows **No internet** as not
+offered on this installation.
+
+**Cause.** The chart renders no policy for that network, and SRW never runs
+work on a network it can't enforce. Either your values set
+`workspace.networkPolicy.tiers` themselves without a `no-internet` entry
+(Helm replaces the list as a whole), or `workspace.networkPolicy.enabled` is
+`false`.
+
+**Fix.** Add the entry shown in
+[Set up the networks](security-model.md#set-up-the-networks), or turn the
+policies on, and upgrade the release. Reloader restarts the orchestrator with
+the new values; with `reloader.enabled: false`, restart it yourself:
+
+```bash
+kubectl -n srw rollout restart deploy/srw-orchestrator
+```
+
 ## Certificates are not issued
 
 **Symptom.** The browser warns about an untrusted or self-signed certificate on

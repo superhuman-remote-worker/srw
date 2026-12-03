@@ -86,6 +86,31 @@ To run commands in a workspace, for example to try an image or to produce a PDF,
 with the shell tools: the default General Worker and Engineer both have them. The `shell_tools`
 grant is on by default; an administrator can restrict it.
 
+### Choosing a network
+
+Below **Workspace**, the **Network** field decides what the job's workspace can reach:
+
+- **No internet** — only the cluster's own services, such as SRW's Git server and a cloud
+  installed with SRW. Package installs, `git clone` from GitHub or another public forge, and
+  web pages fail in the workspace. The agent's web tools (`web_search`, `extract_webpage`,
+  `crawl_website`, `map_website`, `research_topic`, `search_papers`, `download_paper`,
+  `get_paper_info`, `cite_web`) stay listed but refuse every call. The model and the
+  attached connectors keep working.
+- **Internet only** — those and the public internet. The shipped default.
+- **Home LAN allowed** — those and private and LAN addresses.
+
+Its first entry, **Default**, names what the job gets without a choice: the project's default,
+or the installation's. Anyone may choose a narrower network; for anyone but an administrator a
+wider one is listed disabled ("Only an administrator can choose a wider network"), and one the
+installation does not offer is disabled too. A job that a session or another job starts never gets a wider network than
+the one that started it or its project's default. The network is fixed when the job is
+created; to run the work on another network, create a new job. A **VM** workspace can't run on
+**No internet**, and with **Virtual** or **No workspace** there is no workspace pod, so the
+setting only stops the web tools. The job's details show its network and where it came from,
+for example "No internet (project default)". In the API and in a session's `create_job` the
+field is `network_tier` (`no-internet`, `internet-only` or `home-allowed`); `srw run` takes
+`--network`.
+
 ## Choose the review cadence
 
 Autonomy controls normal phase-boundary check-ins. It does not bypass tool
