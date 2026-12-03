@@ -921,10 +921,18 @@ async def test_explicit_resume_unparks_then_updates_job_in_one_transaction():
             return {"state": "parked"}
         if normalized.startswith("UPDATE jobs"):
             return {"id": UUID(JOB_ID), "priority": 5, "user_id": None}
-        if normalized == "SELECT * FROM jobs WHERE id=$1 FOR UPDATE":
+        if normalized == (
+            "SELECT id,parent_job_id,config_override,context "
+            "FROM jobs WHERE id=$1 FOR UPDATE"
+        ):
             # The row as the queue's transaction locked it: its workspace
             # needs no wake, so the wake just enqueued stays runnable.
-            return {"id": UUID(JOB_ID), "context": {}}
+            return {
+                "id": UUID(JOB_ID),
+                "parent_job_id": None,
+                "config_override": None,
+                "context": {},
+            }
         raise AssertionError(normalized)
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
@@ -979,10 +987,18 @@ async def test_delegation_resume_keeps_waiting_status_cas_inside_queue_transacti
             return {"state": "queued"}
         if normalized.startswith("UPDATE jobs"):
             return {"id": UUID(JOB_ID), "priority": 5, "user_id": None}
-        if normalized == "SELECT * FROM jobs WHERE id=$1 FOR UPDATE":
+        if normalized == (
+            "SELECT id,parent_job_id,config_override,context "
+            "FROM jobs WHERE id=$1 FOR UPDATE"
+        ):
             # The row as the queue's transaction locked it: its workspace
             # needs no wake, so the wake just enqueued stays runnable.
-            return {"id": UUID(JOB_ID), "context": {}}
+            return {
+                "id": UUID(JOB_ID),
+                "parent_job_id": None,
+                "config_override": None,
+                "context": {},
+            }
         raise AssertionError(normalized)
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
@@ -1022,10 +1038,18 @@ async def test_resume_during_old_terminal_lease_records_newer_wake_watermark():
             return {"state": "leased"}
         if normalized.startswith("UPDATE jobs"):
             return {"id": UUID(JOB_ID), "priority": 0, "user_id": None}
-        if normalized == "SELECT * FROM jobs WHERE id=$1 FOR UPDATE":
+        if normalized == (
+            "SELECT id,parent_job_id,config_override,context "
+            "FROM jobs WHERE id=$1 FOR UPDATE"
+        ):
             # The row as the queue's transaction locked it: its workspace
             # needs no wake, so the wake just enqueued stays runnable.
-            return {"id": UUID(JOB_ID), "context": {}}
+            return {
+                "id": UUID(JOB_ID),
+                "parent_job_id": None,
+                "config_override": None,
+                "context": {},
+            }
         raise AssertionError(normalized)
 
     conn.fetchrow = AsyncMock(side_effect=fetchrow)
