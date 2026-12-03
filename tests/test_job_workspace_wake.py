@@ -1146,6 +1146,109 @@ async def test_a_timed_out_restore_whose_count_fails_is_logged_only(writes, capl
     writes.abandon.assert_not_awaited()
 
 
+def restore_that_finishes_then_hangs(store, events):
+    """A restore that completed its work (the marker is cleared on the row)
+    and is then held up in its last database round trip until cancelled."""
+
+    async def restore(owner):
+        store.row["context"]["workspace_container"][MARKER] = False
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append(("released", owner))
+
+    return restore
+
+
+async def run_into_the_bound(store, restore):
+    deps = WakeDependencies(
+        store=store,
+        workspace_suspension=suspension(AsyncMock(side_effect=restore)),
+        preflight_timeout_seconds=0.05,
+    )
+    assert await wake_job_workspace(JOB_ID, dependencies=deps) == WakeResult(
+        WakeState.WAKING
+    )
+    [task] = wake_module._restore_tasks.values()
+    result = await asyncio.wait_for(task, 5)
+    await asyncio.sleep(0)
+    return result
+
+
+@pytest.mark.asyncio
+async def test_a_restore_that_finished_as_its_bound_expired_is_not_counted(
+    writes, caplog
+):
+    caplog.set_level(logging.INFO, logger=wake_module.__name__)
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+    events = []
+
+    finished = await run_into_the_bound(
+        store, restore_that_finishes_then_hangs(store, events)
+    )
+
+    # The workspace is restored: no failed attempt, so nothing can hold it.
+    writes.attempt.assert_not_awaited()
+    assert finished is True
+    assert events == [("released", WorkspaceOwner.job(JOB_ID))]
+    assert wake_module._restore_tasks == {}
+    [logged] = [r for r in caplog.records if r.name == wake_module.__name__]
+    assert logged.levelno == logging.INFO
+    assert "not counted" in logged.getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "after",
+    [
+        pytest.param(workspace("ready", marker=True), id="marker-still-set"),
+        pytest.param(workspace("creating", marker=True), id="new-pod-not-ready"),
+        pytest.param(workspace("suspended"), id="not-ready"),
+    ],
+)
+async def test_a_restore_cut_off_before_its_workspace_was_restored_is_counted(
+    writes, monkeypatch, after
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "4")
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+
+    async def restore(owner):
+        store.row["context"]["workspace_container"] = dict(after)
+        await asyncio.Event().wait()
+
+    assert await run_into_the_bound(store, restore) is False
+
+    writes.attempt.assert_awaited_once_with(
+        store, job_id=JOB_ID, error="restore timed out", max_attempts=4
+    )
+
+
+class StoreThatFailsAfterTheFirstRead(FakeStore):
+    async def get_job(self, job_id):
+        if self.reads:
+            self.reads += 1
+            raise ConnectionError("database gone")
+        return await super().get_job(job_id)
+
+
+@pytest.mark.asyncio
+async def test_a_timed_out_restore_whose_job_cannot_be_read_again_is_not_counted(
+    writes, caplog
+):
+    # A missed count is retried by the next wake; a wrong one can hold a
+    # healthy job.
+    caplog.set_level(logging.INFO, logger=wake_module.__name__)
+    store = StoreThatFailsAfterTheFirstRead(job(ws=workspace("ready", marker=True)))
+
+    assert await run_into_the_bound(store, unending_restore([])) is False
+
+    assert store.reads == 2
+    writes.attempt.assert_not_awaited()
+    [logged] = [r for r in caplog.records if r.name == wake_module.__name__]
+    assert logged.levelno == logging.WARNING
+    assert "not counted" in logged.getMessage()
+
+
 @pytest.mark.asyncio
 async def test_a_bounded_restore_cancelled_at_shutdown_counts_nothing(writes):
     store = FakeStore(job(ws=workspace("ready", marker=True)))

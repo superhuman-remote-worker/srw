@@ -27,9 +27,10 @@ restore-work lease keep it to one. A restore started in the background
 (``inline=False``) is bounded by the dispatcher's preflight timeout
 (``WakeDependencies.preflight_timeout_seconds``). One cut off there is
 counted as one attempt with the error :data:`RESTORE_TIMED_OUT`, written
-after the cancelled restore let go of its work; the next wake starts a new
-one, which the restore-work lease lets in, and at the attempt limit the
-restore is held. :func:`cancel_background_restores` ends them at shutdown;
+after the cancelled restore let go of its work, unless a fresh read shows
+the workspace restored (the bound expired in the restore's last database
+round trips) or cannot be made; the next wake starts a new one, which the
+restore-work lease lets in, and at the attempt limit the restore is held. :func:`cancel_background_restores` ends them at shutdown;
 a restore cancelled there counts no attempt.
 
 :func:`job_workspace_needs_wake` is the one test every caller uses to decide
@@ -427,6 +428,13 @@ async def _run_restore(
 ) -> bool:
     """Run one restore; a restore cut off by ``bound_seconds`` is counted.
 
+    The bound can expire in the restore's last database round trips, after
+    its work completed. So a cut-off restore is counted only when a fresh
+    read of the job still shows its workspace not restored (not ``ready``,
+    or the restore marker set). A restored workspace counts nothing and the
+    answer is True. A fresh read that fails counts nothing either: a missed
+    count is retried by the next wake, a wrong one can hold a healthy job.
+
     A cancellation from outside (shutdown, :func:`cancel_background_restores`)
     is not a time-out: it propagates and counts nothing.
     """
@@ -438,8 +446,29 @@ async def _run_restore(
             logger.exception("Restore of the workspace of job %s failed", job_id)
             return False
         # The cancelled restore has unwound: its restore work is released,
-        # and the lease fences anything it left. Counted like a failed
-        # attempt, so restores that never end stop at the attempt limit.
+        # and the lease fences anything it left.
+        try:
+            job = await store.get_job(job_id)
+        except Exception:
+            logger.warning(
+                "Restore of the workspace of job %s did not end within %g s and "
+                "was cancelled; the job could not be read again, so the attempt "
+                "is not counted; the next wake starts a new one",
+                job_id,
+                bound_seconds,
+                exc_info=True,
+            )
+            return False
+        if _workspace_restored(job):
+            logger.info(
+                "Restore of the workspace of job %s finished as its time bound "
+                "of %g s expired; the workspace is restored, not counted",
+                job_id,
+                bound_seconds,
+            )
+            return True
+        # Counted like a failed attempt, so restores that never end stop at
+        # the attempt limit.
         logger.warning(
             "Restore of the workspace of job %s did not end within %g s; "
             "cancelled it and counted one attempt; the next wake starts a new one",
@@ -462,6 +491,18 @@ async def _run_restore(
     except Exception:
         logger.exception("Restore of the workspace of job %s failed", job_id)
         return False
+
+
+def _workspace_restored(job: Mapping[str, Any] | None) -> bool:
+    """The job's workspace is ``ready`` and its restore marker is not set."""
+    if not job:
+        return False
+    workspace = _context(job).get("workspace_container")
+    return (
+        isinstance(workspace, dict)
+        and workspace.get("status") == "ready"
+        and workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is not True
+    )
 
 
 def _forget_restore(job_id: str, task: asyncio.Task[bool]) -> None:

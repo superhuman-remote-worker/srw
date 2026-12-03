@@ -506,6 +506,48 @@ async def test_a_background_restore_cut_off_by_its_bound_is_counted_and_holds(
 
 
 @pytest.mark.asyncio
+async def test_a_background_restore_that_finished_as_its_bound_expired_is_not_counted(
+    db, monkeypatch
+):
+    """The restore completed its work (the marker is cleared) and the bound
+    expired in its last database round trip, ``record_restore_success``.
+    The workspace is restored: no attempt is counted and nothing is held."""
+    from orchestrator.services import workspace_suspension as suspension_module
+
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+    w = await released_job(db, monkeypatch)
+    entered = asyncio.Event()
+
+    async def hanging_success(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(suspension_module, "record_restore_success", hanging_success)
+    service = suspension_for(db, w, FakeExtract(db))
+    dependencies = WakeDependencies(
+        store=db, workspace_suspension=service, preflight_timeout_seconds=3
+    )
+
+    assert await wake_job_workspace(
+        str(w.job_id), dependencies=dependencies
+    ) == WakeResult(WakeState.WAKING)
+    task = wake_module._restore_tasks[str(w.job_id)]
+    finished = await asyncio.wait_for(task, 30)
+
+    assert entered.is_set()
+    context = await context_of(db, w)
+    workspace = context["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", False)
+    restore = context.get("workspace_restore") or {}
+    assert restore.get("attempts", 0) == 0
+    assert restore.get("held") is not True
+    assert finished is True
+    assert await wake_job_workspace(
+        str(w.job_id), dependencies=dependencies
+    ) == WakeResult(WakeState.READY)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("archive", ["the_released_one", "replaced"])
 async def test_wake_finishes_a_release_whose_last_write_is_missing(
     db, monkeypatch, archive
