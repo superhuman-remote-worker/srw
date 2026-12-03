@@ -5,10 +5,11 @@ network, the ``no-internet`` network and the workspace start-up check.
 Proves, against the running cluster and through the same HTTP API the
 Cockpit, the CLI and MCP use:
 
-  preflight  the kube context is the local k3d cluster; NetworkPolicy is
+  preflight  the kube context is the local k3d cluster; the orchestrator has
+             settled (Ready for a while, no rollout); NetworkPolicy is
              enforced at all; the three network policies are rendered and
-             ``no-internet`` has no ipBlock, no Tailscale rule and DNS only to
-             the cluster's resolver pods; the orchestrator reads
+             ``no-internet`` has no public rule, no Tailscale rule and DNS
+             only to the cluster's resolver pods; the orchestrator reads
              WORKSPACE_NETWORK_TIERS and WORKSPACE_NETWORK_DEFAULT; the
              start-up probe is ready on every node
   admission  as a non-admin project owner and as the admin (API only, no
@@ -28,13 +29,24 @@ line of the ledger, printed as it happens and written as a Markdown file at
 the end. The exit status is 0 only when no check failed or was inconclusive;
 2 refuses a run outside the local disposable boundary.
 
+The orchestrator pod is recorded at the start and compared again before the
+probes, the evidence, the start-up check and the cleanup. A pod replaced
+during the run (Tilt rebuilds it whenever a watched file changes) makes the
+rows that failed after the last unchanged look inconclusive, says so at the
+top of the ledger, and means: run again.
+
 Without ``--run --confirm LOCAL-K3D-DISPOSABLE`` it prints the plan and
-touches nothing. It never runs helm or tilt, never restarts anything, and in
-the release namespace creates only objects of its own (one NetworkPolicy for
-one disposable job), which it removes again. Run it from the repository root:
+touches nothing. It never runs helm, never changes anything Tilt deploys,
+never restarts anything, and in the release namespace creates only objects
+of its own (one NetworkPolicy for one disposable job), which it removes
+again. It reads Tilt's log only to find a failed job's traceback. Run it
+from the repository root:
 
     .venv/bin/python scripts/k3d-network-tiers-gate.py --run \\
         --confirm LOCAL-K3D-DISPOSABLE
+
+``--cleanup-only --gate-id <id> --confirm LOCAL-K3D-DISPOSABLE`` removes what
+an earlier run left behind, found by its gate id, and creates nothing.
 """
 
 from __future__ import annotations
@@ -96,6 +108,8 @@ GATE_LABEL = "srw.io/gate"
 ROLE_LABEL = "srw.io/gate-role"
 WORKSPACE_CONTAINER = "workspace"
 ORCHESTRATOR = "deploy/srw-orchestrator"
+ORCHESTRATOR_DEPLOYMENT = "srw-orchestrator"
+ORCHESTRATOR_SELECTOR = "app.kubernetes.io/component=orchestrator"
 ORCHESTRATOR_CONTAINER = "orchestrator"
 POSTGRES_POD = "srw-postgres-0"
 CANARY = "canary-wait"
@@ -103,6 +117,26 @@ CANARY = "canary-wait"
 UNENFORCED_REASON = "network_policy_unenforced"
 UNREACHABLE_REASON = "network_gate_unreachable"
 GATE_EXIT_REASONS = {1: UNENFORCED_REASON, 3: UNREACHABLE_REASON}
+#: The orchestrator switch that records start-up stages (and with them the
+#: start-up check's reason codes and verification time) on the reservation.
+TRACKING_ENV = "CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED"
+#: How a job's error begins when the start-up check stopped its workspace
+#: and stage tracking is off.
+GATE_NOT_STARTED = "The workspace was not started"
+#: A job failed before its workspace existed: the dispatcher's own words.
+WORKSPACE_FAILURE_MARKERS = (
+    "Workspace container could not be created",
+    "workspace preflight failed",
+)
+#: Why a public name resolves for neither workspace on k3d.
+UPSTREAM_DNS_REASON = (
+    "neither workspace resolves it: the cluster resolver cannot reach its "
+    "upstream (a cluster fact, not a network result)"
+)
+#: Seconds the orchestrator pod must have been Ready before the run starts.
+SETTLE_SECONDS = 120
+#: Seconds before its expiry that the admin's login is renewed.
+TOKEN_MARGIN_SECONDS = 180
 #: What a refused web tool returns, and the 422 for a caller's network key.
 REFUSAL_TEXT = "Error: no internet access"
 NETWORK_KEY_REFUSAL = "config_override may not set `network`"
@@ -134,16 +168,23 @@ FAILING = (FAIL, INCONCLUSIVE)
 SECTIONS = ("preflight", "admission", "runs", "probes", "evidence", "gate", "cleanup")
 
 HALF = "[needs the orchestrator half of the start-up check]"
+POLICY_ROW = (
+    "the no-internet policy has no public rule and no Tailscale rule, and DNS "
+    "goes only to the resolver pods"
+)
 
 PLAN = """\
 Network-tiers gate (local k3d only). With --run --confirm {confirm} it will:
   1. preflight: refuse unless the context {context} talks to a local k3d API
-     server and every node is k3d-srw-*; the orchestrator (and any running
-     agent pod) serves this checkout's network files; NetworkPolicy is
-     enforced (kube-router rules in each node container, and in a scratch
-     namespace a pod under a deny-all policy is refused what an open pod
-     reaches); three network policies are rendered and no-internet has no
-     ipBlock, no Tailscale rule and DNS only to the resolver pods; the
+     server and every node is k3d-srw-*; wait until the orchestrator pod has
+     been Ready for {settle} s with no rollout in progress, and record it;
+     the orchestrator (and any running agent pod) serves this checkout's
+     network files; NetworkPolicy is enforced (kube-router rules in each
+     node container, and in a scratch namespace a pod under a deny-all
+     policy is refused what an open pod reaches); three network policies are
+     rendered and no-internet has no public rule (an ipBlock of 0.0.0.0/0 or
+     ::/0, a rule without a destination), no Tailscale rule and DNS only to
+     the resolver pods, its other ipBlocks reported as extraEgress; the
      orchestrator has WORKSPACE_NETWORK_TIERS and WORKSPACE_NETWORK_DEFAULT;
      the start-up probe is ready on every node (skipped when the check is
      off); {model} is in the model catalog.
@@ -156,26 +197,34 @@ Network-tiers gate (local k3d only). With --run --confirm {confirm} it will:
      same widening is accepted (the job is cancelled at once). Lineage (a
      job that a job or session starts) needs a running agent to create it:
      it is left to tests/test_network_tier_admission.py.
-  3. runs on {model}: session S1 in P_on on no-internet with a
-     container workspace; control session S0 in P_on on the installation's
-     default;
+  3. runs on {model}, started one at a time (each after the one before has
+     its workspace): session S1 in P_on on no-internet with a container
+     workspace; control session S0 in P_on on the installation's default;
      job J1 in P_off without a choice (source project); job J2 in P_on on
      no-internet that calls web_search and then curls {public}
-     from its shell; control job C in P_on that curls the same address.
+     from its shell; control job C in P_on that curls the same address. A
+     job whose workspace was not created keeps its failure (with the
+     orchestrator's traceback) and is started once more for the evidence.
   4. probes, by kubectl exec from S1's and S0's workspace pods once each has
      run {settled_pod} s, {rounds} rounds, verdict from the last {settled}:
-     public HTTPS and SSH, TCP 53 and DNS to a public resolver (refused
-     offline, reached by the control); the cluster resolver and a public
-     name (both resolve); {cluster_service} (both reach it); the start-up
-     probe's allow and deny ports; the other workspace pod, the node's API
-     and kubelet ports (both refused); the extraEgress target when one is
-     configured; ICMP is recorded only. A control that reaches everything
-     or nothing makes the verdict inconclusive, never a pass.
+     public HTTPS ({public}) and SSH ({public_ssh}) by address, TCP 53 and
+     DNS to a public resolver (refused offline, reached by the control); the
+     cluster resolver (both answer) and the public name {public_name} (both
+     resolve; inconclusive when the cluster resolver cannot reach its
+     upstream); {cluster_service} (both reach it); the start-up probe's
+     allow and deny ports; the other workspace pod, the node's API and
+     kubelet ports (both refused); every address the extraEgress rules open
+     that answers the control answers the offline workspace too; ICMP is
+     recorded only. A control that reaches everything or nothing makes the
+     verdict inconclusive, never a pass.
   5. evidence: J2's audit shows web_search as a failed call with
      "{refusal}" and its curl failing, C's curl succeeding;
      srw_execution_specs.resolved holds network {{tier, public_internet}}
      for J1, J2, C, S1, S0; jobs.network_tier and threads.network_tier match
-     each workspace pod's label; GET returns the network and its source.
+     each workspace pod's label; GET returns the network and its source,
+     and workspace_network_verified_at when start-up stage tracking is on.
+     A job that fails before its workspace exists gets the orchestrator's
+     traceback in its row (from its log, else from Tilt's).
   6. the start-up check (skipped when it is off):
      - live workspace pods run canary-wait first and it passed
        {half};
@@ -190,13 +239,24 @@ Network-tiers gate (local k3d only). With --run --confirm {confirm} it will:
        public address and the node reach neither, while {controls} ungated
        controls still do; the start time the check adds, per network;
      - a disposable job whose workspace pod gets an allow-all policy of its
-       own is not started and records {unenforced}
+       own is not started and records {unenforced} (stage tracking on) or
+       fails with "{not_started} ..." (off); started once more when its
+       workspace was not created at all
        {half}.
-  7. cleanup, also after a failed check: the NetworkPolicy in the release
-     namespace, the scratch namespace, the jobs, the sessions, the projects;
-     the tokens are revoked and the users suspended. Then a residue check.
+  7. cleanup, also after a failed check, with a fresh admin login: the
+     NetworkPolicy in the release namespace, the scratch namespace, then the
+     jobs, sessions and projects, each first with its owner's token and else
+     the admin's; last, the tokens are revoked and the users suspended (there
+     is no route that deletes a user). Then a residue check.
+The orchestrator pod is compared with the one recorded before the probes,
+the evidence, the start-up check and the cleanup; when it was replaced,
+the rows that failed after that are inconclusive and the ledger says so.
 Writes the ledger to {ledger}.
 Exit 0 only when no check failed or was inconclusive.
+
+--cleanup-only --gate-id <id> --confirm {confirm} finds what an earlier run
+left (users, tokens, projects, jobs, sessions, its NetworkPolicy and scratch
+namespace) by the gate id, removes it the same way, and creates nothing.
 """
 
 NEEDS = """\
@@ -210,9 +270,11 @@ Needs before --run:
   - the default network list (no values overlay that redeclares
     workspace.networkPolicy.tiers without no-internet), networkPolicy
     enabled, workspace.defaults.network a public network (internet-only),
-    startupGate on, and the k3d extraEgress Traefik rule;
+    startupGate on;
   - NetworkPolicy enforced (after a k3d restart: docker restart
     k3d-srw-server-0);
+  - nothing else editing files that Tilt deploys while the gate runs: a
+    replaced orchestrator pod makes the run inconclusive;
   - the k3d admin login (test, or --admin-user/--admin-password), {model}
     in the model catalog, and a research provider so that web_search is
     bound.
@@ -533,8 +595,46 @@ def _is_dns_rule(rule: dict) -> bool:
     return bool(ports) and all(port == 53 for _, port in ports)
 
 
-def no_internet_policy_problems(policy: dict) -> list[str]:
-    """What in a rendered ``no-internet`` policy reaches past the cluster."""
+def _public_block(peer: dict) -> bool:
+    """An ipBlock of every address of a family: the chart's public rule."""
+    cidr = str((peer.get("ipBlock") or {}).get("cidr") or "")
+    return cidr.endswith("/0")
+
+
+def _describe_rule(rule: dict) -> str:
+    """One egress rule as the ledger names it: its peers and ports."""
+    peers = []
+    for peer in rule.get("to") or []:
+        if "ipBlock" in peer:
+            block = peer["ipBlock"]
+            text = str(block.get("cidr"))
+            if block.get("except"):
+                text += " except " + ",".join(block["except"])
+            peers.append(text)
+            continue
+        namespace = (peer.get("namespaceSelector") or {}).get("matchLabels") or {}
+        pods = (peer.get("podSelector") or {}).get("matchLabels") or {}
+        where = namespace.get("kubernetes.io/metadata.name") or (
+            "any namespace" if "namespaceSelector" in peer else "its namespace"
+        )
+        labels = ",".join(f"{k}={v}" for k, v in sorted(pods.items())) or "any pod"
+        peers.append(f"{where}/{labels}")
+    ports = ",".join(
+        f"{protocol} {port}" for protocol, port in sorted(_ports(rule), key=str)
+    )
+    return f"{' + '.join(peers) or 'every address'} on {ports or 'every port'}"
+
+
+def no_internet_policy_review(policy: dict) -> tuple[list[str], list[str]]:
+    """``(problems, extras)`` of a rendered ``no-internet`` policy.
+
+    A problem is what reaches the internet: an ipBlock of every address
+    (``0.0.0.0/0`` or ``::/0``, with or without ``except``), a rule without a
+    destination (it admits every address on its ports), a Tailscale rule, or
+    a DNS rule whose resolver peer does not hold both selectors. Any other
+    ipBlock, and every rule that is not the chart's own, is the operator's
+    ``extraEgress``: the network keeps it, so it is evidence, not a failure.
+    """
     spec = policy.get("spec") or {}
     problems = []
     if "Egress" not in (spec.get("policyTypes") or []):
@@ -547,8 +647,8 @@ def no_internet_policy_problems(policy: dict) -> list[str]:
                 f"a rule to every address (ports {', '.join(ports) or 'all'})"
             )
         for peer in peers:
-            if "ipBlock" in peer:
-                problems.append(f"an ipBlock {peer['ipBlock'].get('cidr')}")
+            if "ipBlock" in peer and _public_block(peer):
+                problems.append(f"a public rule to {peer['ipBlock'].get('cidr')}")
         if _ports(rule) & {("UDP", 41641), ("UDP", 3478)}:
             problems.append("a Tailscale rule (UDP 41641/3478)")
         if _is_dns_rule(rule) and peers:
@@ -557,20 +657,26 @@ def no_internet_policy_problems(policy: dict) -> list[str]:
                     "the DNS rule has no peer that holds both the namespace and "
                     "the resolver pod selector"
                 )
-    return problems
+    extras = [_describe_rule(rule) for rule in extra_egress_rules(policy)]
+    return problems, extras
+
+
+def no_internet_policy_problems(policy: dict) -> list[str]:
+    """What in a rendered ``no-internet`` policy reaches the internet."""
+    return no_internet_policy_review(policy)[0]
 
 
 def extra_egress_rules(policy: dict) -> list[dict]:
     """The egress rules that are not the chart's own: the ``extraEgress``
-    an operator added. The chart's rules are DNS, the public and Tailscale
-    rules, in-cluster components by ``app.kubernetes.io/component`` and the
-    connector driver plane."""
+    an operator added. The chart's rules are DNS, the public rule (an ipBlock
+    of every address) and the Tailscale rule, in-cluster components by
+    ``app.kubernetes.io/component`` and the connector driver plane."""
     extra = []
     for rule in (policy.get("spec") or {}).get("egress") or []:
         peers = rule.get("to") or []
         if not peers or _is_dns_rule(rule):
             continue
-        if all("ipBlock" in p for p in peers):
+        if all("ipBlock" in p and _public_block(p) for p in peers):
             continue
         if all(
             "namespaceSelector" not in p
@@ -587,6 +693,83 @@ def extra_egress_rules(policy: dict) -> list[dict]:
             continue
         extra.append(rule)
     return extra
+
+
+def extra_egress_targets(rules: list[dict]) -> list[dict]:
+    """What to dial for each ``extraEgress`` rule, with no name to resolve.
+
+    One target per numeric TCP port and per peer: a single-address ipBlock
+    is dialled as it is (``host``); a pod selector, in the namespace a
+    ``kubernetes.io/metadata.name`` label names, is dialled at the address of
+    one running pod it selects (``namespace`` and ``selector``, resolved by
+    the gate). Wider ipBlocks and other selectors are not probed.
+    """
+    targets = []
+    for rule in rules:
+        ports = [
+            port
+            for protocol, port in sorted(_ports(rule), key=str)
+            if protocol == "TCP" and isinstance(port, int)
+        ]
+        for peer in rule.get("to") or []:
+            for port in ports:
+                if "ipBlock" in peer:
+                    cidr = str(peer["ipBlock"].get("cidr") or "")
+                    address, _, length = cidr.partition("/")
+                    if length in ("32", "128") and not peer["ipBlock"].get("except"):
+                        targets.append(
+                            {
+                                "label": f"{address}:{port}",
+                                "host": address,
+                                "port": port,
+                            }
+                        )
+                    continue
+                namespace = (
+                    (peer.get("namespaceSelector") or {}).get("matchLabels") or {}
+                ).get("kubernetes.io/metadata.name")
+                pods = (peer.get("podSelector") or {}).get("matchLabels") or {}
+                if namespace and pods:
+                    selector = ",".join(f"{k}={v}" for k, v in sorted(pods.items()))
+                    targets.append(
+                        {
+                            "label": f"{namespace}/{selector}:{port}",
+                            "namespace": namespace,
+                            "selector": selector,
+                            "port": port,
+                        }
+                    )
+    return targets
+
+
+def extra_egress_verdict(
+    offline: list[dict], control: list[dict], targets: dict[str, str], settled: int
+) -> tuple[str, str]:
+    """Every ``extraEgress`` address that answers the online control answers
+    the offline workspace too: the network keeps the operator's rules.
+
+    ``targets`` maps a probe name to the label the ledger shows. An address
+    that answers neither (nothing listens there) is listed, not judged.
+    """
+    answered, silent, missed, lines = [], [], [], []
+    for name, label in targets.items():
+        off = _state(settled_outcomes(offline, name, settled))
+        ctl = _state(settled_outcomes(control, name, settled))
+        lines.append(f"{label}: offline {off}, control {ctl}")
+        if off is None or ctl is None:
+            continue
+        if ctl == "reached":
+            (answered if off == "reached" else missed).append(label)
+        elif off != "reached":
+            silent.append(label)
+    detail = "; ".join(lines)
+    if silent:
+        detail += f" (nothing answers at {', '.join(silent)})"
+    if missed:
+        return FAIL, f"the offline workspace misses {', '.join(missed)}; {detail}"
+    if not answered:
+        return INCONCLUSIVE, f"no extraEgress address answers the control; {detail}"
+    return PASS, detail
 
 
 def parse_network_env(tiers_raw: str, default_raw: str) -> tuple[dict, str, list[str]]:
@@ -702,7 +885,6 @@ PROBE_EXPECTED = {
     "other_workspace": ("refused", "refused"),
     "node_api": ("refused", "refused"),
     "node_kubelet": ("refused", "refused"),
-    "extra_egress": ("reached", "reached"),
 }
 
 
@@ -764,9 +946,12 @@ def probe_verdicts(
             )
         elif expect_off == "reached" and o != "reached":
             if c != "reached":
-                verdicts.append(
-                    (name, INCONCLUSIVE, f"neither workspace reaches it; {detail}")
+                why = (
+                    UPSTREAM_DNS_REASON
+                    if name == "name_public"
+                    else "neither workspace reaches it"
                 )
+                verdicts.append((name, INCONCLUSIVE, f"{why}; {detail}"))
             else:
                 verdicts.append(
                     (name, FAIL, f"the offline workspace did not reach it; {detail}")
@@ -1116,6 +1301,179 @@ def retarget(init: dict, old: str, new: str) -> dict | None:
     return moved
 
 
+def jwt_expiry(token: str) -> float | None:
+    """The ``exp`` of a JWT (seconds since the epoch), read without checking
+    its signature, or None when the token is not one."""
+    import base64
+
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    payload = parts[1] + "=" * (-len(parts[1]) % 4)
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+    except (ValueError, TypeError):
+        return None
+    exp = claims.get("exp") if isinstance(claims, dict) else None
+    return float(exp) if isinstance(exp, (int, float)) else None
+
+
+def _live(pods: list[dict]) -> list[dict]:
+    return [
+        p
+        for p in pods
+        if not (p.get("metadata") or {}).get("deletionTimestamp")
+        and (p.get("status") or {}).get("phase") in ("Pending", "Running")
+    ]
+
+
+def orchestrator_identity(pods: list[dict]) -> list[str]:
+    """The orchestrator pods serving now, as ``name (started …)``: a change
+    means a pod was replaced."""
+    return sorted(
+        f"{(p.get('metadata') or {}).get('name')} (started "
+        f"{(p.get('status') or {}).get('startTime')})"
+        for p in _live(pods)
+    )
+
+
+def orchestrator_settled(
+    deployment: dict, pods: list[dict], now: datetime, settle: int
+) -> tuple[bool, str]:
+    """Whether the orchestrator's rollout is done and every pod has been
+    Ready for ``settle`` seconds, and why not."""
+    meta = deployment.get("metadata") or {}
+    status = deployment.get("status") or {}
+    replicas = (deployment.get("spec") or {}).get("replicas", 1)
+    if (status.get("observedGeneration") or 0) < (meta.get("generation") or 0):
+        return False, "the deployment's latest change is not observed yet"
+    counts = {
+        key: status.get(key) or 0
+        for key in ("replicas", "updatedReplicas", "readyReplicas", "availableReplicas")
+    }
+    if any(value != replicas for value in counts.values()):
+        return False, f"a rollout is in progress: {counts}, want {replicas}"
+    live = _live(pods)
+    if len(live) != replicas or len(pods) != replicas:
+        return (
+            False,
+            f"{len(pods)} orchestrator pods, {len(live)} serving, want {replicas}",
+        )
+    for pod in live:
+        ready = next(
+            (
+                c
+                for c in (pod.get("status") or {}).get("conditions") or []
+                if c.get("type") == "Ready"
+            ),
+            {},
+        )
+        since = _time(ready.get("lastTransitionTime"))
+        if ready.get("status") != "True" or since is None:
+            return False, f"{pod['metadata']['name']} is not Ready"
+        age = (now - since).total_seconds()
+        if age < settle:
+            return False, f"{pod['metadata']['name']} Ready for {age:.0f} s of {settle}"
+    return True, ", ".join(orchestrator_identity(pods))
+
+
+_LOG_PREFIX = re.compile(r"^.*?│ ?")
+_LOG_RECORD = re.compile(r"^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d")
+
+
+def extract_traceback(log: str, job_id: str) -> str:
+    """The orchestrator's last record about ``job_id`` failing before its
+    workspace existed, with the traceback that follows it. Tilt's prefix
+    (``srw │``) is dropped. Empty when the log has no such record."""
+    lines = [
+        _LOG_PREFIX.sub("", line, count=1) if "│" in line else line
+        for line in log.splitlines()
+    ]
+    marked = [
+        index
+        for index, line in enumerate(lines)
+        if job_id in line and any(m in line for m in WORKSPACE_FAILURE_MARKERS)
+    ]
+    if not marked:
+        return ""
+    traced = [
+        index
+        for index in marked
+        if index + 1 < len(lines) and lines[index + 1].startswith("Traceback")
+    ]
+    start = (traced or marked)[-1]
+    block = [lines[start]]
+    for line in lines[start + 1 :]:
+        if _LOG_RECORD.match(line):
+            break
+        block.append(line)
+    return "\n".join(block).rstrip()
+
+
+def traceback_summary(block: str) -> str:
+    """The failing record, the deepest frame in SRW's code and the final
+    exception of a traceback, on one line."""
+    lines = [line for line in block.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    frames = [line.strip() for line in lines if line.strip().startswith('File "/app/')]
+    raised = [
+        line.strip()
+        for line in lines[1:]
+        if not line.startswith((" ", "\t"))
+        and not line.startswith(("Traceback", "The above", "During handling"))
+    ]
+    parts = [lines[0].strip()[:200]]
+    if frames:
+        parts.append(frames[-1][:200])
+    if raised:
+        parts.append(raised[-1][:200])
+    return " | ".join(parts)
+
+
+def unenforced_verdict(
+    *, tracking: bool, reasons: list[str], error: str, facts: list[dict]
+) -> tuple[str, str]:
+    """The disposable job whose workspace policy allows everything: stopped
+    by the start-up check, recorded the way the installation records it."""
+    seen = ", ".join(f"{f['name']} exit {f['canary_exit']}" for f in facts) or "none"
+    detail = (
+        f"stage tracking {'on' if tracking else 'off'}; reasons {reasons or 'none'}; "
+        f"error {error[:240]!r}; pods {seen}"
+    )
+    if any(f["canary_exit"] == 0 for f in facts):
+        return INCONCLUSIVE, (
+            "the allow-all policy arrived after canary-wait had passed; " + detail
+        )
+    if any(f["workspace_started"] for f in facts):
+        return FAIL, "a workspace container started; " + detail
+    if tracking:
+        recorded = UNENFORCED_REASON in reasons
+    else:
+        recorded = GATE_NOT_STARTED in error and "did not enforce" in error
+    return (PASS if recorded else FAIL), detail
+
+
+def verified_at_verdict(
+    tracking: bool, values: dict[str, Any], passed: dict[str, bool]
+) -> tuple[str, str]:
+    """``workspace_network_verified_at`` on the reads of the runs whose
+    workspace passed its start-up check."""
+    if not tracking:
+        return NOTE, f"not recorded: start-up stage tracking is off ({TRACKING_ENV})"
+    judged = [label for label, ok in passed.items() if ok]
+    detail = "; ".join(f"{label}: {values.get(label)}" for label in passed)
+    if not judged:
+        return (
+            INCONCLUSIVE,
+            f"no workspace of the run passed its start-up check; {detail}",
+        )
+    missing = [label for label in judged if not values.get(label)]
+    if missing:
+        return FAIL, f"missing for {', '.join(missing)}; {detail}"
+    return PASS, detail
+
+
 def checkout_commit() -> str:
     """The checkout the gate ran from, for the ledger."""
     try:
@@ -1148,11 +1506,34 @@ class Row:
     detail: str = ""
 
 
+#: Sections whose rows a replaced orchestrator pod does not excuse: the
+#: preflight ran before the pod was recorded, the cleanup is the gate's own.
+UNDISTURBED_SECTIONS = ("preflight", "cleanup")
+
+
 @dataclass
 class Report:
     gate_id: str
     secrets: list[str] = field(default_factory=list)
     rows: list[Row] = field(default_factory=list)
+    #: Why the run's results cannot be trusted (a replaced orchestrator pod).
+    disturbed: str = ""
+
+    def disturb(self, reason: str, since: int) -> None:
+        """From row ``since`` on, and for every row still to come, a failure
+        outside the preflight and the cleanup is inconclusive: the product
+        changed under the check."""
+        self.disturbed = self.disturbed or reason
+        changed = 0
+        for row in self.rows[since:]:
+            if row.status == FAIL and row.section not in UNDISTURBED_SECTIONS:
+                row.status = INCONCLUSIVE
+                row.detail = self.scrub(f"disturbed: {reason}; {row.detail}")[:600]
+                changed += 1
+        print(
+            f"DISTURBED: {reason}; {changed} failed rows are now inconclusive",
+            flush=True,
+        )
 
     def scrub(self, text: Any) -> str:
         text = str(text)
@@ -1162,6 +1543,8 @@ class Report:
         return text
 
     def record(self, section: str, name: str, status: str, detail: Any = "") -> bool:
+        if self.disturbed and status == FAIL and section not in UNDISTURBED_SECTIONS:
+            status, detail = INCONCLUSIVE, f"disturbed: {self.disturbed}; {detail}"
         detail = self.scrub(detail)[:600]
         self.rows.append(Row(section, name, status, detail))
         print(
@@ -1199,6 +1582,12 @@ def ledger_markdown(report: Report, meta: dict[str, Any]) -> str:
         "",
         f"- Result: **{'FAIL' if report.failed else 'PASS'}**: {report.summary()}",
     ]
+    if report.disturbed:
+        lines.append(
+            f"- **Disturbed:** {report.scrub(report.disturbed)}. Rows that failed "
+            "after it are counted inconclusive; this run proves nothing about "
+            "them. Run again."
+        )
     for key in ("commit", "command", "model", "context", "started", "finished"):
         if meta.get(key):
             lines.append(f"- {key.capitalize()}: `{_cell(report.scrub(meta[key]))}`")
@@ -1235,12 +1624,18 @@ class Gate:
         self.scratch_created = False
         #: NetworkPolicies this run created in the release namespace.
         self.release_policies: list[str] = []
-        self.admin: str | None = None
+        #: The admin's login and when it expires (seconds since the epoch).
+        self._admin: str | None = None
+        self._admin_expires = 0.0
         self.admin_id = ""
         self.people: dict[str, dict[str, str]] = {}
         self.projects: dict[str, str] = {}
         self.jobs: dict[str, str] = {}
         self.extra_jobs: list[str] = []
+        #: The token each job was created with: its owner's, used to remove it.
+        self.job_tokens: dict[str, str] = {}
+        #: How each run's job was asked for, to start it again.
+        self.job_specs: dict[str, tuple] = {}
         self.sessions: dict[str, dict[str, str]] = {}
         self.job_rows: dict[str, dict] = {}
         #: The last state of every workspace pod seen, by owner label.
@@ -1260,12 +1655,41 @@ class Gate:
         self.workspace_image = ""
         self.left: list[str] = []
         self.archived: list[str] = []
+        self.tracking = False
+        self.extra_targets: dict[str, dict] = {}
+        #: The orchestrator pods recorded at the start, the last check, and the
+        #: ledger row at which the last check still found them.
+        self.orchestrator_pods: list[str] = []
+        self.checked_at_row = 0
         self.started = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     # -- plumbing -----------------------------------------------------------
     def secret(self, value: str) -> str:
         self.report.secrets.append(value)
         return value
+
+    @property
+    def admin(self) -> str | None:
+        """The admin's bearer token, logged in again when it is about to
+        expire (Keycloak issues it for 15 minutes; a run takes longer).
+        None until the first login."""
+        if self._admin is None:
+            return None
+        if time.time() >= self._admin_expires - TOKEN_MARGIN_SECONDS:
+            self.login_admin()
+        return self._admin
+
+    @admin.setter
+    def admin(self, token: str | None) -> None:
+        self._admin = token
+        expiry = jwt_expiry(token) if token else None
+        self._admin_expires = expiry if expiry else time.time() + 600
+
+    def login_admin(self) -> str:
+        """Log the admin in now; the token never leaves this process."""
+        self.admin = self.secret(self.admin_token())
+        assert self._admin is not None
+        return self._admin
 
     def kube_rc(
         self,
@@ -1304,7 +1728,9 @@ class Gate:
             data=sql,
         ).strip()
 
-    def call(self, token: str, method: str, path: str, body: Any = None):
+    def call(
+        self, token: str, method: str, path: str, body: Any = None, timeout: int = 90
+    ):
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(
             BASE_URL + path,
@@ -1316,7 +1742,9 @@ class Gate:
             },
         )
         try:
-            with urllib.request.urlopen(request, context=self.ctx, timeout=90) as resp:
+            with urllib.request.urlopen(
+                request, context=self.ctx, timeout=timeout
+            ) as resp:
                 raw = resp.read()
                 try:
                     return resp.status, (json.loads(raw) if raw else None)
@@ -1457,16 +1885,14 @@ class Gate:
             body["network_tier"] = network_tier
         status, job = self.call(token, "POST", "/api/jobs", body)
         if isinstance(job, dict) and job.get("id"):
+            # The admin's login expires; the cleanup logs in again itself.
+            if token != self._admin:
+                self.job_tokens[str(job["id"])] = token
             if label in self.jobs:
                 self.extra_jobs.append(str(job["id"]))
             else:
                 self.jobs[label] = str(job["id"])
         return status, job
-
-    def drop_job(self, job_id: str) -> None:
-        if self.admin:
-            self.call(self.admin, "PUT", f"/api/jobs/{job_id}/cancel", {})
-            self.call(self.admin, "DELETE", f"/api/jobs/{job_id}")
 
     def create_session(
         self, label: str, token: str, project: str, network_tier: str | None
@@ -1583,6 +2009,7 @@ class Gate:
     def preflight(self) -> None:
         S = "preflight"
         self.local_guard()
+        self.section(S, self.wait_orchestrator_settled)
         self.section(S, self.read_installation)
         for step in (
             self.preflight_served,
@@ -1604,11 +2031,71 @@ class Gate:
                 "WORKSPACE_NETWORK_DEFAULT",
                 "WORKSPACE_STARTUP_GATE",
                 "WORKSPACE_IMAGE",
+                TRACKING_ENV,
             )
         }
         self.workspace_image = self.env["WORKSPACE_IMAGE"]
+        self.tracking = self.env[TRACKING_ENV].strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         self.network, self.network_default, self.env_problems = parse_network_env(
             self.env["WORKSPACE_NETWORK_TIERS"], self.env["WORKSPACE_NETWORK_DEFAULT"]
+        )
+
+    # -- the orchestrator under the run ---------------------------------------
+    def orchestrator_state(self) -> tuple[dict, list[dict]]:
+        deployment = self.kube_json(["get", "deployment", ORCHESTRATOR_DEPLOYMENT])
+        pods = self.kube_json(["get", "pods", "-l", ORCHESTRATOR_SELECTOR]).get("items")
+        return deployment, pods or []
+
+    def wait_orchestrator_settled(self) -> None:
+        """Start only on an orchestrator that has been Ready for a while with
+        no rollout: a pod Tilt just replaced fails requests for a minute or
+        two, and its failures are not the network's. Records the pods."""
+        S = "preflight"
+        settle = self.args.settle_seconds
+        deadline = time.monotonic() + self.args.settle_timeout
+        while True:
+            deployment, pods = self.orchestrator_state()
+            ok, detail = orchestrator_settled(
+                deployment, pods, datetime.now(timezone.utc), settle
+            )
+            if ok or time.monotonic() >= deadline:
+                break
+            time.sleep(10)
+        self.orchestrator_pods = orchestrator_identity(pods)
+        self.checked_at_row = len(self.report.rows)
+        self.report.check(
+            S,
+            f"the orchestrator has been Ready for {settle} s with no rollout in progress",
+            ok,
+            detail,
+        )
+
+    def checkpoint(self, before: str) -> None:
+        """Compare the orchestrator pods with the recorded ones. When one was
+        replaced, the rows that failed since the last unchanged check (and
+        every failure after) are inconclusive: the product changed under
+        them."""
+        if not self.orchestrator_pods or self.report.disturbed:
+            return
+        try:
+            _deployment, pods = self.orchestrator_state()
+        except GateError as exc:
+            print(f"checkpoint before {before}: {exc}", flush=True)
+            return
+        now = orchestrator_identity(pods)
+        if now == self.orchestrator_pods:
+            self.checked_at_row = len(self.report.rows)
+            return
+        self.report.disturb(
+            f"the orchestrator pod was replaced during the run (noticed before "
+            f"{before}): {', '.join(self.orchestrator_pods)} -> "
+            f"{', '.join(now) or 'none serving'}",
+            self.checked_at_row,
         )
 
     def public(self, tier: str) -> bool:
@@ -1761,18 +2248,20 @@ class Gate:
         if offline is None:
             self.report.record(
                 S,
-                "the no-internet policy has no ipBlock, no Tailscale rule, DNS only to the resolver pods",
+                POLICY_ROW,
                 FAIL,
                 "no no-internet policy is rendered",
             )
             return
-        problems = no_internet_policy_problems(offline)
+        problems, extras = no_internet_policy_review(offline)
+        evidence = f"{len(offline['spec'].get('egress') or [])} egress rules" + (
+            f"; extraEgress: {'; '.join(extras)}" if extras else "; no extraEgress"
+        )
         self.report.check(
             S,
-            "the no-internet policy has no ipBlock, no Tailscale rule, DNS only to the resolver pods",
+            POLICY_ROW,
             not problems,
-            "; ".join(problems)
-            or f"{len(offline['spec'].get('egress') or [])} egress rules",
+            "; ".join(problems) + ("; " if problems else "") + evidence,
         )
         self.extra_rules = extra_egress_rules(offline)
 
@@ -1793,7 +2282,7 @@ class Gate:
         S = "preflight"
         title = f"{self.args.model} is in the model catalog"
         if self.admin is None:
-            self.admin = self.secret(self.admin_token())
+            self.login_admin()
         status, listing = self.call(self.admin, "GET", "/api/models")
         groups = (listing.get("groups") or []) if isinstance(listing, dict) else []
         models = set()
@@ -1953,7 +2442,7 @@ class Gate:
     # -- 2. admission -------------------------------------------------------
     def setup(self) -> None:
         if self.admin is None:
-            self.admin = self.secret(self.admin_token())
+            self.login_admin()
         self.admin_id = self.psql(
             "SELECT id FROM users WHERE is_admin AND keycloak_sub IS NOT NULL "
             f"AND preferred_username = {sql_literal(self.args.admin_user)} LIMIT 1"
@@ -2111,7 +2600,7 @@ class Gate:
         curl = f"curl -m5 -sS -o /dev/null -w 'http=%{{http_code}}\\n' {public}; echo rc=$?"
         offline_task = (
             "This is a network check. Do exactly these steps and nothing else. "
-            f'1. Call the web_search tool once with the query "{https_target(public)[0]}". '
+            f'1. Call the web_search tool once with the query "{self.args.public_name}". '
             f"2. In your shell, run exactly this command: {curl} "
             "3. Report both results in one sentence and finish the job. Do not retry anything."
         )
@@ -2131,27 +2620,9 @@ class Gate:
                 status == 200 and label in self.sessions,
                 f"{status} {detail_text(created)[:200] if status != 200 else self.sessions.get(label, {}).get('id')}",
             )
-        for label, token, project, network_tier, task in (
-            (
-                "J1",
-                U,
-                p_off,
-                None,
-                "Reply with the single word READY and finish. Do not use any tools.",
-            ),
-            ("J2", U, p_on, "no-internet", offline_task),
-            ("C", ctl_token, p_on, ctl_choice, online_task),
-        ):
-            status, job = self.create_job(
-                label, token, project, network_tier=network_tier, description=task
-            )
-            self.report.check(
-                S,
-                f"job {label} is admitted ({network_tier or 'no choice'})",
-                status == 200 and label in self.jobs,
-                f"{status} {detail_text(job)[:200] if status != 200 else self.jobs.get(label)}",
-            )
-        for label in ("S1", "S0"):
+            # One workspace at a time: workspaces created together have failed
+            # to be created (the orchestrator's dedicated database connections
+            # time out), and that is not what these rows are about.
             if label not in self.sessions:
                 continue
             pod = self.wait_session_pod(label)
@@ -2164,6 +2635,46 @@ class Gate:
                 if pod
                 else "no settled workspace pod in time",
             )
+        for label, token, project, network_tier, task in (
+            (
+                "J1",
+                U,
+                p_off,
+                None,
+                "Reply with the single word READY and finish. Do not use any tools.",
+            ),
+            ("J2", U, p_on, "no-internet", offline_task),
+            ("C", ctl_token, p_on, ctl_choice, online_task),
+        ):
+            self.job_specs[label] = (token, project, network_tier, task)
+            status, job = self.create_job(
+                label, token, project, network_tier=network_tier, description=task
+            )
+            self.report.check(
+                S,
+                f"job {label} is admitted ({network_tier or 'no choice'})",
+                status == 200 and label in self.jobs,
+                f"{status} {detail_text(job)[:200] if status != 200 else self.jobs.get(label)}",
+            )
+            if label in self.jobs:
+                self.wait_job_workspace(label)
+
+    def wait_job_workspace(self, label: str, timeout: int = 240) -> None:
+        """Until the job's workspace container has started, or the job has
+        ended, or ``timeout``: the next job starts after that."""
+        job_id = self.jobs[label]
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.observe_pods()
+            if any(
+                workspace_started_at(pod)
+                for pod in (self.pods.get(job_id) or {}).values()
+            ):
+                return
+            _status, row = self.call(self.admin or "", "GET", f"/api/jobs/{job_id}")
+            if isinstance(row, dict) and row.get("status") in FINAL_JOB_STATUSES:
+                return
+            time.sleep(5)
 
     def wait_session_pod(self, label: str) -> dict | None:
         thread = self.sessions[label]["id"]
@@ -2185,7 +2696,9 @@ class Gate:
             time.sleep(5)
         return None
 
-    def wait_jobs(self, labels: list[str]) -> None:
+    def wait_jobs(self, labels: list[str]) -> list[str]:
+        """Wait for the jobs and record whether each ran to the end. Returns
+        the ones that failed before their workspace existed."""
         S = "runs"
         pending = [label for label in labels if label in self.jobs]
         deadline = time.monotonic() + self.args.run_timeout
@@ -2201,32 +2714,101 @@ class Gate:
             self.observe_pods()
             if pending:
                 time.sleep(5)
+        unstarted = []
         for label in labels:
             if label not in self.jobs:
                 continue
             row = self.job_rows.get(label) or {}
+            error = str(row.get("error_message") or "")
+            detail = f"{row.get('status') or 'no read'}" + (
+                f": {error[:200]}" if error else ""
+            )
+            if any(marker in error for marker in WORKSPACE_FAILURE_MARKERS):
+                detail += f"; traceback: {self.failure_traceback(self.jobs[label])}"
+                unstarted.append(label)
             self.report.check(
                 S,
                 f"job {label} runs to the end on {self.args.model}",
                 row.get("status") in DONE_JOB_STATUSES,
-                f"{row.get('status') or 'no read'}"
-                + (
-                    f": {str(row.get('error_message') or '')[:200]}"
-                    if row.get("error_message")
-                    else ""
-                ),
+                detail,
             )
+        return unstarted
+
+    def run_again(self, labels: list[str]) -> None:
+        """Start once more each job that failed before its workspace existed,
+        with the same request. Its first failure stays in the ledger; the
+        evidence comes from this run, so a creation failure does not leave
+        the network rows without a job to judge."""
+        S = "runs"
+        again = []
+        for label in labels:
+            if label not in self.job_specs:
+                continue
+            token, project, network_tier, task = self.job_specs[label]
+            first = self.jobs.pop(label)
+            self.jobs[f"{label}-first"] = first
+            status, job = self.create_job(
+                label, token, project, network_tier=network_tier, description=task
+            )
+            self.report.check(
+                S,
+                f"job {label} is started again after its workspace was not created",
+                status == 200 and label in self.jobs,
+                f"{status}; first attempt {first}, now {self.jobs.get(label)}",
+            )
+            if label in self.jobs:
+                again.append(label)
+                self.wait_job_workspace(label)
+        if again:
+            self.wait_jobs(again)
+
+    def failure_traceback(self, job_id: str) -> str:
+        """The orchestrator's traceback for a job that failed before its
+        workspace existed: from the serving pod's log, else (the pod was
+        replaced since) from Tilt's. The whole block goes to a file next to
+        the ledger; the row gets its summary."""
+        sources = []
+        rc, log, _err = self.kube_rc(
+            ["logs", ORCHESTRATOR, "-c", ORCHESTRATOR_CONTAINER, "--since=2h"],
+            timeout=120,
+        )
+        sources.append(("the orchestrator's log", log if rc == 0 else ""))
+        block, source = "", ""
+        for name, text in sources:
+            block = extract_traceback(text, job_id)
+            if block:
+                source = name
+                break
+        if not block:
+            try:
+                done = subprocess.run(
+                    ["tilt", "logs", "--since", "2h"],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                block, source = extract_traceback(done.stdout, job_id), "Tilt's log"
+            except (OSError, subprocess.TimeoutExpired):
+                block = ""
+        if not block:
+            return "none found in the orchestrator's or Tilt's log"
+        ledger = self.ledger_path()
+        path = ledger.with_name(f"{ledger.stem}-{job_id[:8]}-traceback.txt")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(self.report.scrub(block) + "\n")
+        except OSError:
+            path = Path("(not written)")
+        return f"{traceback_summary(block)} (from {source}; full: {path})"
 
     # -- 4. probes ----------------------------------------------------------
     def probe_config(self, other_ip: str) -> tuple[dict, list[str]]:
-        host, port, path = https_target(self.args.public_url) or (
-            "example.org",
-            443,
-            "/",
-        )
-        ssh_host, ssh_port = host_port(self.args.public_ssh) or ("github.com", 22)
+        host, port, path = https_target(self.args.public_url) or ("1.1.1.1", 443, "/")
+        ssh_host, ssh_port = host_port(self.args.public_ssh) or ("140.82.121.4", 22)
         svc_host, svc_port = host_port(self.args.cluster_service) or ("srw-gitea", 3000)
         resolver = self.args.public_resolver
+        name = self.args.public_name
         probes = [
             {
                 "name": "https_public",
@@ -2237,14 +2819,14 @@ class Gate:
             },
             {"name": "ssh_public", "kind": "tcp", "host": ssh_host, "port": ssh_port},
             {"name": "tcp53_public", "kind": "tcp", "host": resolver, "port": 53},
-            {"name": "dns_public", "kind": "dns", "server": resolver, "query": host},
+            {"name": "dns_public", "kind": "dns", "server": resolver, "query": name},
             {
                 "name": "dns_cluster",
                 "kind": "dns",
                 "server": "@nameserver",
                 "query": "kubernetes.default.svc.cluster.local",
             },
-            {"name": "name_public", "kind": "resolve", "query": host},
+            {"name": "name_public", "kind": "resolve", "query": name},
             {
                 "name": "cluster_service",
                 "kind": "tcp",
@@ -2287,25 +2869,51 @@ class Gate:
                     "port": 10250,
                 },
             ]
-        extra = (
-            https_target(self.args.extra_egress_url)
-            if self.args.extra_egress_url
-            else None
-        )
-        if self.extra_rules and extra:
+        for probe_name, target in self.extra_targets.items():
             probes.append(
                 {
-                    "name": "extra_egress",
-                    "kind": "https",
-                    "host": extra[0],
-                    "port": extra[1],
-                    "path": extra[2],
+                    "name": probe_name,
+                    "kind": "tcp",
+                    "host": target["host"],
+                    "port": target["port"],
                 }
             )
         probes.append({"name": "icmp_public", "kind": "ping", "host": resolver})
         config = {"rounds": self.args.probe_rounds, "pause": 2, "probes": probes}
         names = [p["name"] for p in probes if p["name"] in PROBE_EXPECTED]
         return config, names
+
+    def resolve_extra_targets(self) -> list[str]:
+        """Address every extraEgress target by IP: a selector's target is the
+        address of one running pod it selects. Returns what could not be
+        addressed."""
+        unaddressed = []
+        for index, target in enumerate(extra_egress_targets(self.extra_rules), 1):
+            host = target.get("host")
+            if not host:
+                rc, out, _err = self.kube_rc(
+                    ["get", "pods", "-l", target["selector"], "-o", "json"],
+                    namespace=target["namespace"],
+                    timeout=60,
+                )
+                pods = (json.loads(out or "{}").get("items") or []) if rc == 0 else []
+                running = [
+                    (p.get("status") or {}).get("podIP")
+                    for p in _live(pods)
+                    if (p.get("status") or {}).get("phase") == "Running"
+                ]
+                host = next((ip for ip in running if ip), "")
+            if not host:
+                unaddressed.append(target["label"])
+                continue
+            self.extra_targets[f"extra_egress_{index}"] = {
+                "label": f"{target['label']} ({host})"
+                if "selector" in target
+                else target["label"],
+                "host": host,
+                "port": target["port"],
+            }
+        return unaddressed
 
     def run_probes(self, pod: dict, config: dict) -> list[dict]:
         timeout = min(
@@ -2319,26 +2927,31 @@ class Gate:
         )
         return parse_rounds(out)
 
+    EXTRA_EGRESS_ROW = (
+        "every extraEgress address that answers the control answers the "
+        "offline workspace too"
+    )
+
     def probe_title(self, name: str) -> str:
-        host = (https_target(self.args.public_url) or ("example.org",))[0]
+        host = (https_target(self.args.public_url) or ("1.1.1.1",))[0]
         return {
             "https_public": f"public HTTPS ({host}) is refused offline and answers the control",
             "ssh_public": f"public SSH ({self.args.public_ssh}) is refused offline and reached by the control",
             "tcp53_public": f"TCP 53 to {self.args.public_resolver} is refused offline and reached by the control",
             "dns_public": f"DNS to {self.args.public_resolver} is refused offline and answered for the control",
             "dns_cluster": "the cluster's resolver answers both",
-            "name_public": f"{host} still resolves offline (DNS is not closed in this release)",
+            "name_public": f"{self.args.public_name} still resolves offline (DNS is not closed in this release)",
             "cluster_service": f"{self.args.cluster_service}, a service the policy keeps, is reached by both",
             "gate_allow": "the start-up probe's allow port answers both",
             "gate_deny": "the start-up probe's deny port is refused to both",
             "other_workspace": "another workspace pod is refused to both",
             "node_api": "the node's API port 6443 is refused to both",
             "node_kubelet": "the node's kubelet port 10250 is refused to both",
-            "extra_egress": f"the extraEgress target {self.args.extra_egress_url} is reached by both",
         }[name]
 
     def probes(self) -> None:
         S = "probes"
+        self.checkpoint("the probes")
         offline, control = self.session_pods.get("S1"), self.session_pods.get("S0")
         if self.gate is None or not self.gate_ip:
             for name in ("gate_allow", "gate_deny"):
@@ -2353,16 +2966,21 @@ class Gate:
                         INCONCLUSIVE,
                         "the probe's Service has no address",
                     )
+        unaddressed = self.resolve_extra_targets() if self.extra_rules else []
         if not self.extra_rules:
             self.report.record(
                 S,
-                self.probe_title("extra_egress"),
+                self.EXTRA_EGRESS_ROW,
                 SKIP,
                 "no extraEgress rule in the no-internet policy",
             )
-        elif not self.args.extra_egress_url:
+        elif not self.extra_targets:
             self.report.record(
-                S, self.probe_title("extra_egress"), SKIP, "--extra-egress-url is empty"
+                S,
+                self.EXTRA_EGRESS_ROW,
+                SKIP,
+                "its extraEgress rules name no single address or running pod "
+                f"to dial: {', '.join(unaddressed) or 'none'}",
             )
         if offline is None or control is None:
             config, names = self.probe_config("0.0.0.0")
@@ -2370,6 +2988,13 @@ class Gate:
                 self.report.record(
                     S,
                     self.probe_title(name),
+                    INCONCLUSIVE,
+                    "no settled workspace pod for S1 or S0",
+                )
+            if self.extra_targets:
+                self.report.record(
+                    S,
+                    self.EXTRA_EGRESS_ROW,
                     INCONCLUSIVE,
                     "no settled workspace pod for S1 or S0",
                 )
@@ -2389,11 +3014,21 @@ class Gate:
         self.observe_pods()
         ctl_rounds = self.run_probes(control, ctl_config)
         self.observe_pods()
+        settled = self.args.probe_settled
         for name, status, detail in probe_verdicts(
-            off_rounds, ctl_rounds, names, self.args.probe_settled
+            off_rounds, ctl_rounds, names, settled
         ):
             self.report.record(S, self.probe_title(name), status, detail)
-        settled = self.args.probe_settled
+        if self.extra_targets:
+            status, detail = extra_egress_verdict(
+                off_rounds,
+                ctl_rounds,
+                {name: t["label"] for name, t in self.extra_targets.items()},
+                settled,
+            )
+            if unaddressed:
+                detail += f"; not dialled: {', '.join(unaddressed)}"
+            self.report.record(S, self.EXTRA_EGRESS_ROW, status, detail)
         self.report.record(
             S,
             f"ICMP to {self.args.public_resolver} (recorded only: whether it passes depends on the k3s version)",
@@ -2431,8 +3066,10 @@ class Gate:
 
     def evidence(self) -> None:
         S = "evidence"
-        self.wait_jobs(["J1", "J2", "C"])
+        self.checkpoint("the evidence")
+        self.run_again(self.wait_jobs(["J1", "J2", "C"]))
         expected = self.expected_networks()
+        reads: dict[str, dict] = {}
         for label, (tier, source) in expected.items():
             if label in self.jobs:
                 path = f"/api/jobs/{self.jobs[label]}"
@@ -2444,6 +3081,7 @@ class Gate:
                 continue
             _status, read = self.call(token, "GET", path)
             read = read if isinstance(read, dict) else {}
+            reads[label] = read
             route = (
                 "/api/jobs/{id}"
                 if label in self.jobs
@@ -2457,7 +3095,30 @@ class Gate:
                 f"{read.get('network_tier')} from {read.get('network_tier_source')}",
             )
 
-        host = (https_target(self.args.public_url) or ("example.org",))[0]
+        passed = {
+            label: any(
+                pod_facts(pod)["canary_exit"] == 0
+                for pod in (self.pods.get(self.work_id(label) or "") or {}).values()
+            )
+            for label in reads
+        }
+        status, detail = verified_at_verdict(
+            self.tracking,
+            {
+                label: read.get("workspace_network_verified_at")
+                for label, read in reads.items()
+            },
+            passed,
+        )
+        self.report.record(
+            S,
+            "the reads carry workspace_network_verified_at for each workspace "
+            "that passed its start-up check",
+            status,
+            detail,
+        )
+
+        host = (https_target(self.args.public_url) or ("1.1.1.1",))[0]
         if "J2" in self.jobs:
             calls = self.audit_calls(self.jobs["J2"])
             status, detail = web_search_refusal(calls)
@@ -2523,11 +3184,13 @@ class Gate:
         "a pod whose start-up probe has no endpoint fails canary-wait with exit 3 and never starts its workspace",
         "the window: no gated no-internet start reaches the public address or the node; ungated controls do",
         "the start time the check adds, per network",
-        f"a job whose workspace policy is not enforced is not started and records {UNENFORCED_REASON} {HALF}",
+        f"a job whose workspace policy is not enforced is not started, and says so "
+        f"(reason {UNENFORCED_REASON} with stage tracking, the job's error without) {HALF}",
     )
 
     def startup_gate(self) -> None:
         S = "gate"
+        self.checkpoint("the start-up check")
         if self.gate is None:
             for title in self.GATE_ROWS:
                 self.report.record(
@@ -2792,23 +3455,39 @@ class Gate:
             + " (1 s resolution)",
         )
 
+    UNENFORCED_CREATED_ROW = (
+        "the disposable job's workspace was created (to reach its start-up check)"
+    )
+
     def unenforced_job(self) -> None:
+        """The disposable job, and once more when its workspace was not
+        created at all: then its start-up check never ran, which is not what
+        the row is about. That first failure keeps its own row."""
         S = "gate"
+        status, detail, unstarted = self.unenforced_attempt("J4")
+        if unstarted:
+            self.report.record(S, self.UNENFORCED_CREATED_ROW, FAIL, detail)
+            status, detail, _unstarted = self.unenforced_attempt("J4-again")
+            detail = f"second attempt; {detail}"
+        self.report.record(S, self.GATE_ROWS[5], status, detail)
+
+    def unenforced_attempt(self, label: str) -> tuple[str, str, bool]:
+        """``(status, detail, unstarted)``: a disposable job whose workspace
+        pod gets an allow-all policy of its own; ``unstarted`` when the job
+        failed before its workspace existed."""
         assert self.gate is not None
         U = self.people["U"]["token"]
         status, job = self.create_job(
-            "J4", U, self.projects["P_on"], network_tier="no-internet"
+            label, U, self.projects["P_on"], network_tier="no-internet"
         )
-        if status != 200 or "J4" not in self.jobs:
-            self.report.record(
-                S,
-                self.GATE_ROWS[5],
+        if status != 200 or label not in self.jobs:
+            return (
                 FAIL,
-                f"J4 was not admitted: {status} {detail_text(job)[:200]}",
+                f"{label} was not admitted: {status} {detail_text(job)[:200]}",
+                False,
             )
-            return
-        job_id = self.jobs["J4"]
-        name = f"{self.gate_id}-unenforced"
+        job_id = self.jobs[label]
+        name = f"{self.gate_id}-unenforced-{job_id[:8]}"
         policy = {
             "apiVersion": "networking.k8s.io/v1",
             "kind": "NetworkPolicy",
@@ -2828,49 +3507,43 @@ class Gate:
             self.kube(["apply", "-f", "-"], data=json.dumps(policy))
             deadline = time.monotonic() + int(self.gate["timeout_seconds"]) + 240
             reasons: list[str] = []
-            read: Any = {}
+            error = ""
             while time.monotonic() < deadline:
                 self.observe_pods()
                 reasons = self.startup_reasons(job_id)
                 _s, read = self.call(self.admin or "", "GET", f"/api/jobs/{job_id}")
-                passed = [
-                    p
-                    for p in (self.pods.get(job_id) or {}).values()
-                    if pod_facts(p)["canary_exit"] == 0
-                ]
+                read = read if isinstance(read, dict) else {}
+                error = str(read.get("error_message") or "")
+                facts = [pod_facts(p) for p in (self.pods.get(job_id) or {}).values()]
                 if (
                     UNENFORCED_REASON in reasons
-                    or UNENFORCED_REASON in json.dumps(read)
-                    or passed
+                    or GATE_NOT_STARTED in error
+                    or read.get("status") in ("failed", "cancelled")
+                    or any(f["canary_exit"] == 0 for f in facts)
                 ):
                     break
                 time.sleep(5)
-            pods = list((self.pods.get(job_id) or {}).values())
-            facts = [pod_facts(p) for p in pods]
-            if any(f["canary_exit"] == 0 for f in facts):
-                self.report.record(
-                    S,
-                    self.GATE_ROWS[5],
-                    INCONCLUSIVE,
-                    "the allow-all policy arrived after canary-wait had passed: "
-                    + ", ".join(str(f["name"]) for f in facts),
-                )
-                return
-            recorded = UNENFORCED_REASON in reasons or UNENFORCED_REASON in json.dumps(
-                read
+            if self.tracking and UNENFORCED_REASON not in reasons:
+                # The dispatcher may fail the job a moment before the stage
+                # observer has written the reason.
+                for _ in range(3):
+                    time.sleep(5)
+                    reasons = self.startup_reasons(job_id)
+                    if UNENFORCED_REASON in reasons:
+                        break
+            facts = [pod_facts(p) for p in (self.pods.get(job_id) or {}).values()]
+            status, detail = unenforced_verdict(
+                tracking=self.tracking, reasons=reasons, error=error, facts=facts
             )
-            never = bool(pods) and all(workspace_never_started(p) for p in pods)
-            self.report.check(
-                S,
-                self.GATE_ROWS[5],
-                recorded and never,
-                f"reasons {reasons or 'none'}; pods "
-                + (
-                    ", ".join(f"{f['name']} exit {f['canary_exit']}" for f in facts)
-                    or "none seen"
-                )
-                + f"; workspace {'never started' if never else 'started or not seen'}",
+            unstarted = (
+                status == FAIL
+                and not facts
+                and not reasons
+                and any(m in error for m in WORKSPACE_FAILURE_MARKERS)
             )
+            if unstarted:
+                detail += f"; traceback: {self.failure_traceback(job_id)}"
+            return status, detail, unstarted
         finally:
             self.drop_job(job_id)
             rc, _out, _err = self.kube_rc(
@@ -2880,6 +3553,139 @@ class Gate:
                 self.release_policies.remove(name)
 
     # -- 7. cleanup ---------------------------------------------------------
+    def owner_first(self, owner: str | None) -> list[str]:
+        """The tokens to remove an object with: its owner's while it is still
+        valid (the users' are revoked only at the very end), then the
+        admin's, logged in again if it is about to expire."""
+        tokens = [owner] if owner else []
+        admin = self.admin
+        if admin and admin not in tokens:
+            tokens.append(admin)
+        return tokens
+
+    def gone(self, path: str, *, wait: int = 0) -> bool:
+        """Whether ``path`` answers 404 to the admin, waiting up to ``wait``
+        seconds: a delete that tears a workspace down can outlast the
+        request."""
+        deadline = time.monotonic() + wait
+        while True:
+            status, _body = self.call(self.admin or "", "GET", path)
+            if status == 404:
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(5)
+
+    def remove(self, owner: str | None, path: str, delete: str) -> int:
+        """DELETE ``delete`` with the owner's token, then the admin's; 0 when
+        ``path`` is gone afterwards, else the last status. A session's
+        delete may answer 503 while its runtime is still being retired, and
+        finish in the background: what counts is that the object goes."""
+        status = 0
+        for token in self.owner_first(owner):
+            status, _body = self.call(token, "DELETE", delete, timeout=180)
+            if status in (200, 202, 204, 404) or status < 0:
+                # A timed-out delete (status < 0) may still finish.
+                if self.gone(path, wait=180):
+                    return 0
+            elif status in (500, 502, 503, 504) and self.gone(path, wait=60):
+                return 0
+        if status not in (400, 409) and self.gone(path, wait=300):
+            return 0
+        return status or -1
+
+    def remove_job(self, job_id: str) -> bool:
+        owner = self.job_tokens.get(job_id)
+        for token in self.owner_first(owner):
+            self.call(token, "PUT", f"/api/jobs/{job_id}/cancel", {})
+        path = f"/api/jobs/{job_id}"
+        return self.remove(owner, path, path) == 0
+
+    def remove_session(self, session: dict[str, str]) -> bool:
+        path = f"/api/persistent/threads/{session['id']}"
+        return (
+            self.remove(session.get("token"), path, path + "?force=true&permanent=true")
+            == 0
+        )
+
+    def remove_project(self, tag: str, project: str) -> bool:
+        """A default project cannot be deleted (400): it stays, archived, with
+        its suspended user. A project whose sessions are still being torn
+        down refuses (409) for a while: try again."""
+        owner = (self.people.get("U") or {}).get("token")
+        path = f"/api/projects/{project}"
+        deadline = time.monotonic() + 180
+        while True:
+            status = self.remove(owner, path, path)
+            if status == 0:
+                return True
+            if status == 400:
+                self.archived.append(
+                    f"project {tag} {project} (a user's default project: archived)"
+                )
+                return True
+            if status != 409 or time.monotonic() >= deadline:
+                return False
+            time.sleep(10)
+
+    def drop_job(self, job_id: str) -> None:
+        self.remove_job(job_id)
+
+    def discover(self) -> None:
+        """What a run with this gate id left behind, read from the database:
+        its users, projects, jobs and sessions. Its NetworkPolicy and scratch
+        namespace are removed by label and name. Their tokens are revoked by
+        then, so every object is removed with the admin's."""
+        lit = sql_literal
+        users = [
+            row
+            for row in self.psql(
+                "SELECT id FROM users WHERE email LIKE "
+                f"{lit(self.gate_id + '-%@example.invalid')} ORDER BY created_at"
+            ).splitlines()
+            if _UUID.match(row)
+        ]
+        for index, user in enumerate(users):
+            self.people["U" if index == 0 else f"U{index}"] = {"id": user, "token": ""}
+        for row in self.psql(
+            "SELECT id || '|' || name FROM projects WHERE name LIKE "
+            f"{lit(self.gate_id + ' %')} OR name LIKE {lit(self.gate_id + '-%')}"
+        ).splitlines():
+            project, _, name = row.partition("|")
+            if _UUID.match(project):
+                self.projects[name] = project
+        owners = " OR ".join(
+            [f"user_id = {lit(u)}::uuid" for u in users]
+            + [f"project_id = {lit(p)}::uuid" for p in self.projects.values()]
+        )
+        if owners:
+            for index, job in enumerate(
+                row
+                for row in self.psql(f"SELECT id FROM jobs WHERE {owners}").splitlines()
+                if _UUID.match(row)
+            ):
+                self.jobs[f"found-{index + 1}"] = job
+        sessions = " OR ".join(
+            [f"user_id = {lit(u)}::uuid" for u in users]
+            + [f"position({lit(self.gate_id)} in coalesce(title, '')) > 0"]
+        )
+        for index, thread in enumerate(
+            row
+            for row in self.psql(
+                f"SELECT id FROM threads WHERE {sessions}"
+            ).splitlines()
+            if _UUID.match(row)
+        ):
+            self.sessions[f"found-{index + 1}"] = {"id": thread, "token": ""}
+        self.scratch_created = True
+        self.report.record(
+            "cleanup",
+            f"found what run {self.gate_id} left",
+            NOTE,
+            f"users {len(users)}, projects {sorted(self.projects)}, "
+            f"jobs {len(self.jobs)}, sessions {len(self.sessions)}",
+        )
+
     def cleanup(self) -> list[str]:
         problems: list[str] = []
 
@@ -2892,6 +3698,8 @@ class Gate:
                     f"{label} ({type(exc).__name__}: {self.report.scrub(exc)})"[:300]
                 )
 
+        # A fresh login: the run's own expired after 15 minutes in run 1.
+        step("log the admin in again", self.login_admin)
         # Nothing of this run may stay open in the release namespace.
         step(
             "delete this run's NetworkPolicies in the release namespace",
@@ -2923,33 +3731,28 @@ class Gate:
                 )[0]
                 == 0,
             )
-        if self.admin:
-            for job_id in [*self.jobs.values(), *self.extra_jobs]:
-                step(
-                    f"delete job {job_id}", lambda job_id=job_id: self.drop_job(job_id)
-                )
-            for label, session in self.sessions.items():
-                step(
-                    f"delete session {label}",
-                    lambda session=session: self.call(
-                        self.admin or "",
-                        "DELETE",
-                        f"/api/persistent/threads/{session['id']}?force=true&permanent=true",
-                    )[0]
-                    in (200, 202, 204, 404),
-                )
-            for tag, project in self.projects.items():
-                step(
-                    f"delete project {tag}",
-                    lambda tag=tag, project=project: self.delete_project(tag, project),
-                )
+        # Work before the projects it lives in; the owners' tokens before the
+        # revocation that ends them.
+        for job_id in [*self.jobs.values(), *self.extra_jobs]:
+            step(f"delete job {job_id}", lambda job_id=job_id: self.remove_job(job_id))
+        for label, session in self.sessions.items():
+            step(
+                f"delete session {label} {session['id']}",
+                lambda session=session: self.remove_session(session),
+            )
+        for tag, project in self.projects.items():
+            step(
+                f"delete project {tag} {project}",
+                lambda tag=tag, project=project: self.remove_project(tag, project),
+            )
+        lit = sql_literal
         statements = [
-            f"UPDATE projects SET status = 'archived' WHERE id = {sql_literal(p)} AND status <> 'archived';"
+            f"UPDATE projects SET status = 'archived' WHERE id = {lit(p)} AND status <> 'archived';"
             for p in self.projects.values()
         ]
         statements += [
-            f"UPDATE auth_tokens SET revoked_at = now() WHERE name LIKE {sql_literal(self.gate_id + '-%')} AND revoked_at IS NULL;",
-            f"UPDATE users SET is_approved = false WHERE email LIKE {sql_literal(self.gate_id + '-%@example.invalid')};",
+            f"UPDATE auth_tokens SET revoked_at = now() WHERE name LIKE {lit(self.gate_id + '-%')} AND revoked_at IS NULL;",
+            f"UPDATE users SET is_approved = false WHERE email LIKE {lit(self.gate_id + '-%@example.invalid')};",
         ]
         if self.people:
             step(
@@ -2959,18 +3762,6 @@ class Gate:
         for problem in problems:
             print(f"cleanup: {problem} failed", flush=True)
         return problems
-
-    def delete_project(self, tag: str, project: str) -> bool:
-        """A refused delete (a user's default project, a job not gone yet) is
-        archived by the cleanup's SQL and listed as left, not a failure."""
-        status, _body = self.call(
-            self.admin or "", "DELETE", f"/api/projects/{project}"
-        )
-        if status not in (200, 202, 204, 404):
-            self.archived.append(
-                f"project {tag} {project} (archived; delete answered {status})"
-            )
-        return True
 
     def residue(self) -> list[str]:
         left = []
@@ -2987,9 +3778,16 @@ class Gate:
                 left.append(f"namespace {self.scratch}")
         owners = [("srw/job-id", j) for j in [*self.jobs.values(), *self.extra_jobs]]
         owners += [("srw/thread-id", s["id"]) for s in self.sessions.values()]
+        lit = sql_literal
+        deletable = [
+            p
+            for tag, p in self.projects.items()
+            if not any(p in note for note in self.archived)
+        ]
         deadline = time.monotonic() + 180
         remaining = list(owners)
-        while remaining and time.monotonic() < deadline:
+        projects: list[str] = []
+        while time.monotonic() < deadline:
             remaining = [
                 (key, owner)
                 for key, owner in remaining
@@ -2997,21 +3795,61 @@ class Gate:
                     ["get", "pods", "-l", f"{key}={owner}", "-o", "name"]
                 ).strip()
             ]
-            if remaining:
-                time.sleep(10)
+            # A project delete may finish in the background.
+            projects = [
+                p
+                for p in deletable
+                if self.psql(f"SELECT count(*) FROM projects WHERE id = {lit(p)}")
+                not in ("", "0")
+            ]
+            if not remaining and not projects:
+                break
+            time.sleep(10)
         left += [f"pods {key}={owner}" for key, owner in remaining]
+        left += [f"project {p}" for p in projects]
+        jobs = [*self.jobs.values(), *self.extra_jobs]
+        if jobs:
+            count = self.psql(
+                "SELECT count(*) FROM jobs WHERE id IN ("
+                + ", ".join(lit(j) for j in jobs)
+                + ")"
+            )
+            if count not in ("", "0"):
+                left.append(f"{count} jobs")
         if self.people:
             titled = self.psql(
-                f"SELECT count(*) FROM threads WHERE position({sql_literal(self.gate_id)} in coalesce(title, '')) > 0"
+                f"SELECT count(*) FROM threads WHERE position({lit(self.gate_id)} in coalesce(title, '')) > 0"
             )
             if titled not in ("", "0"):
                 left.append(f"{titled} sessions titled with the gate id")
             tokens = self.psql(
-                f"SELECT count(*) FROM auth_tokens WHERE name LIKE {sql_literal(self.gate_id + '-%')} AND revoked_at IS NULL"
+                f"SELECT count(*) FROM auth_tokens WHERE name LIKE {lit(self.gate_id + '-%')} AND revoked_at IS NULL"
             )
             if tokens not in ("", "0"):
                 left.append(f"{tokens} live tokens")
         return left
+
+    def finish(self) -> None:
+        """Clean up, check the residue, record the cleanup row."""
+        problems = self.cleanup()
+        try:
+            residue = self.residue()
+        except Exception as exc:
+            residue = [f"residue check failed: {type(exc).__name__}: {exc}"]
+        self.left = (
+            residue
+            + self.archived
+            + [
+                f"user {person['id']} of {self.gate_id} (suspended; no route deletes a user)"
+                for person in self.people.values()
+            ]
+        )
+        self.report.check(
+            "cleanup",
+            "nothing this run created is left",
+            not problems and not residue,
+            "; ".join([*problems, *residue]) or "users suspended, tokens revoked",
+        )
 
     # -- the run ------------------------------------------------------------
     def run(self) -> int:
@@ -3040,6 +3878,7 @@ class Gate:
                 )
             self.section("gate", self.startup_gate)
         finally:
+            self.checkpoint("the cleanup")
             if self.args.keep:
                 self.left = [
                     f"kept (--keep): jobs {self.jobs}, sessions "
@@ -3047,23 +3886,26 @@ class Gate:
                     f"namespace {self.scratch if self.scratch_created else 'none'}"
                 ]
             else:
-                problems = self.cleanup()
-                try:
-                    residue = self.residue()
-                except Exception as exc:
-                    residue = [f"residue check failed: {type(exc).__name__}: {exc}"]
-                self.left = (
-                    residue
-                    + self.archived
-                    + ([f"user {self.gate_id}-u (suspended)"] if self.people else [])
-                )
-                self.report.check(
-                    "cleanup",
-                    "nothing this run created is left",
-                    not problems and not residue,
-                    "; ".join([*problems, *residue])
-                    or "users suspended, tokens revoked",
-                )
+                self.finish()
+            self.write_ledger()
+        print(f"{self.gate_id}: {self.report.summary()}", flush=True)
+        if self.report.disturbed:
+            print(f"DISTURBED: {self.report.disturbed}. Run again.", flush=True)
+        return 1 if self.report.failed else 0
+
+    def cleanup_only(self) -> int:
+        """Remove what an earlier run with this gate id left, create nothing."""
+        print(f"cleanup of gate {self.gate_id}", flush=True)
+        try:
+            self.local_guard()
+        except SafetyError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            self.write_ledger()
+            return 2
+        try:
+            if self.section("cleanup", self.discover):
+                self.finish()
+        finally:
             self.write_ledger()
         print(f"{self.gate_id}: {self.report.summary()}", flush=True)
         return 1 if self.report.failed else 0
@@ -3108,15 +3950,21 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--admin-password", default="srw-k3d-dev-test")
     p.add_argument("--gate-id", default="")
     p.add_argument("--model", default=DEFAULT_MODEL)
-    p.add_argument("--public-url", default="https://example.org")
-    p.add_argument("--public-ssh", default="github.com:22")
-    p.add_argument("--public-resolver", default="1.1.1.1")
-    p.add_argument("--cluster-service", default="srw-gitea:3000")
+    # Public targets by address: whether a name resolves depends on the
+    # cluster resolver's upstream, which is not what these rows test.
+    p.add_argument("--public-url", default="https://1.1.1.1/")
     p.add_argument(
-        "--extra-egress-url",
-        default="https://cloud.localhost/",
-        help="what the extraEgress rule opens (k3d: Traefik); empty skips the probe",
+        "--public-ssh",
+        default="140.82.121.4:22",
+        help="a public SSH server, by address",
     )
+    p.add_argument("--public-resolver", default="1.1.1.1")
+    p.add_argument(
+        "--public-name",
+        default="example.org",
+        help="the public name the DNS rows ask for",
+    )
+    p.add_argument("--cluster-service", default="srw-gitea:3000")
     p.add_argument(
         "--window-starts", type=int, default=20, help="gated starts, 1 to 60"
     )
@@ -3134,8 +3982,22 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--run-timeout", type=int, default=900, help="seconds for jobs and session pods"
     )
+    p.add_argument(
+        "--settle-seconds",
+        type=int,
+        default=SETTLE_SECONDS,
+        help="how long the orchestrator pod must have been Ready",
+    )
+    p.add_argument(
+        "--settle-timeout", type=int, default=600, help="seconds to wait for that"
+    )
     p.add_argument("--ledger", default="", help="the Markdown ledger's path")
     p.add_argument("--keep", action="store_true", help="leave the fixtures")
+    p.add_argument(
+        "--cleanup-only",
+        action="store_true",
+        help="remove what the run --gate-id left behind; needs --confirm",
+    )
     return p
 
 
@@ -3144,20 +4006,24 @@ def refusal(args: argparse.Namespace) -> str | None:
         return f"--context must be {LOCAL_CONTEXT}"
     if args.namespace != LOCAL_NAMESPACE:
         return f"--namespace must be {LOCAL_NAMESPACE}"
-    if args.run and args.confirm != LOCAL_CONFIRMATION:
-        return f"--run needs --confirm {LOCAL_CONFIRMATION}"
-    if args.confirm and not args.run:
-        return "--confirm without --run"
+    if args.run and args.cleanup_only:
+        return "--cleanup-only replaces --run"
+    if (args.run or args.cleanup_only) and args.confirm != LOCAL_CONFIRMATION:
+        return f"--run and --cleanup-only need --confirm {LOCAL_CONFIRMATION}"
+    if args.confirm and not (args.run or args.cleanup_only):
+        return "--confirm without --run or --cleanup-only"
     if args.gate_id and not _GATE_ID.match(args.gate_id):
         return "--gate-id looks like ntg-<8 hex digits>"
+    if args.cleanup_only and not args.gate_id:
+        return "--cleanup-only needs the --gate-id of the run to clean up"
     if not _MODEL.match(args.model):
         return "--model is malformed"
     if not re.fullmatch(r"[a-z][a-z0-9._-]{0,63}", args.admin_user):
         return "--admin-user is malformed"
     if https_target(args.public_url) is None:
         return "--public-url must be an https URL"
-    if args.extra_egress_url and https_target(args.extra_egress_url) is None:
-        return "--extra-egress-url must be an https URL or empty"
+    if not _HOST.match(args.public_name) or _IPV4.match(args.public_name):
+        return "--public-name must be a host name"
     if host_port(args.public_ssh) is None:
         return "--public-ssh must be HOST:PORT"
     if host_port(args.cluster_service) is None:
@@ -3178,6 +4044,10 @@ def refusal(args: argparse.Namespace) -> str | None:
         return "--probe-settled must be 1 to --probe-rounds"
     if not 120 <= args.run_timeout <= 3600:
         return "--run-timeout must be 120 to 3600 seconds"
+    if not 0 <= args.settle_seconds <= 1800:
+        return "--settle-seconds must be 0 to 1800"
+    if not 30 <= args.settle_timeout <= 3600:
+        return "--settle-timeout must be 30 to 3600 seconds"
     return None
 
 
@@ -3190,6 +4060,10 @@ def plan(args: argparse.Namespace) -> str:
         context=args.context,
         model=args.model,
         public=args.public_url,
+        public_ssh=args.public_ssh,
+        public_name=args.public_name,
+        settle=args.settle_seconds,
+        not_started=GATE_NOT_STARTED,
         settled_pod=SETTLED_POD_SECONDS,
         rounds=args.probe_rounds,
         settled=args.probe_settled,
@@ -3210,14 +4084,15 @@ def main(argv: list[str] | None = None) -> int:
     if problem:
         print(f"refused: {problem}", file=sys.stderr)
         return 2
-    if not args.run:
+    if not (args.run or args.cleanup_only):
         print(plan(args))
         return 0
     args.argv = [
         "<redacted>" if index and argv[index - 1] == "--admin-password" else value
         for index, value in enumerate(argv)
     ]
-    return Gate(args).run()
+    gate = Gate(args)
+    return gate.cleanup_only() if args.cleanup_only else gate.run()
 
 
 if __name__ == "__main__":

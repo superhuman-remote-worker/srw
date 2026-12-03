@@ -12,6 +12,7 @@ being attempted after a failed check.
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import shutil
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import threading
 import types
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -85,11 +87,15 @@ def no_cluster(monkeypatch):
         [*CONFIRMED, "--window-controls", "0"],
         [*CONFIRMED, "--probe-rounds", "3", "--probe-settled", "4"],
         [*CONFIRMED, "--public-url", "http://example.org"],
-        [*CONFIRMED, "--extra-egress-url", "http://cloud.localhost/"],
+        [*CONFIRMED, "--public-name", "1.1.1.1"],
         [*CONFIRMED, "--public-resolver", "one.one.one.one"],
         [*CONFIRMED, "--public-ssh", "github.com"],
         [*CONFIRMED, "--cluster-service", "srw-gitea"],
         [*CONFIRMED, "--run-timeout", "30"],
+        [*CONFIRMED, "--settle-seconds", "-1"],
+        ["--cleanup-only", "--confirm", gate.LOCAL_CONFIRMATION],
+        ["--cleanup-only", "--gate-id", "ntg-0123abcd"],
+        [*CONFIRMED, "--cleanup-only", "--gate-id", "ntg-0123abcd"],
     ],
 )
 def test_anything_outside_the_local_boundary_is_refused(argv, no_cluster, capsys):
@@ -97,11 +103,20 @@ def test_anything_outside_the_local_boundary_is_refused(argv, no_cluster, capsys
     assert "refused:" in capsys.readouterr().err
 
 
-def test_the_window_goes_up_to_sixty_starts_and_the_egress_probe_can_be_skipped():
-    args = gate.parser().parse_args(
-        [*CONFIRMED, "--window-starts", "60", "--extra-egress-url", ""]
-    )
+def test_the_window_goes_up_to_sixty_starts_and_a_cleanup_needs_only_a_gate_id():
+    args = gate.parser().parse_args([*CONFIRMED, "--window-starts", "60"])
     assert gate.refusal(args) is None
+    cleanup = ["--cleanup-only", "--gate-id", "ntg-0123abcd"]
+    args = gate.parser().parse_args([*cleanup, "--confirm", gate.LOCAL_CONFIRMATION])
+    assert gate.refusal(args) is None
+
+
+def test_public_targets_are_addresses_so_no_name_must_resolve():
+    args = gate.parser().parse_args([])
+    assert gate._IPV4.match(gate.https_target(args.public_url)[0])
+    assert gate._IPV4.match(gate.host_port(args.public_ssh)[0])
+    assert gate._IPV4.match(args.public_resolver)
+    assert not gate._IPV4.match(args.public_name)
 
 
 def test_the_model_defaults_to_the_local_router():
@@ -123,6 +138,8 @@ def test_without_run_it_prints_the_plan_and_touches_nothing(no_cluster, capsys):
     assert (ROOT / "tests/test_network_tier_admission.py").is_file()
     assert "Needs before --run" in out
     assert "srw-k3d-dev-test" not in out
+    assert "--cleanup-only --gate-id" in out
+    assert "orchestrator pod" in out and "inconclusive" in out
 
 
 def test_the_plan_follows_the_options(no_cluster, capsys):
@@ -151,20 +168,64 @@ def test_a_kube_context_that_is_not_local_k3d_is_recognised():
 # ---------------------------------------------------------------------------
 
 
-def _fake_gate(tmp_path, monkeypatch, *, view=LOCAL_VIEW, fail_http=None):
+class FakeClock:
+    """Sleeping advances the clock: waits end at once, deadlines still pass."""
+
+    def __init__(self):
+        self.now = 1_000_000.0
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+def _fake_gate(
+    tmp_path,
+    monkeypatch,
+    *,
+    view=LOCAL_VIEW,
+    fail_http=None,
+    answer=None,
+    sql=None,
+    extra=(),
+):
+    """A gate against a fake cluster. ``answer(token, method, path)`` may
+    return a status; by default every DELETE succeeds and every GET of a
+    deleted object is a 404. ``sql(text)`` answers psql."""
     monkeypatch.setattr(
         subprocess, "run", lambda *a, **k: pytest.fail("must not touch the cluster")
     )
     monkeypatch.setattr(gate, "checkout_commit", lambda: "abc1234")
+    monkeypatch.setattr(gate, "time", FakeClock())
     args = gate.parser().parse_args(
-        [*CONFIRMED, "--gate-id", "ntg-0123abcd", "--ledger", str(tmp_path / "l.md")]
+        [
+            *CONFIRMED,
+            "--gate-id",
+            "ntg-0123abcd",
+            "--ledger",
+            str(tmp_path / "l.md"),
+            *extra,
+        ]
     )
     args.argv = [*CONFIRMED]
     g = gate.Gate(args)
-    calls: dict[str, list] = {"kubectl": [], "http": [], "sql": []}
+    calls: dict[str, list] = {
+        "kubectl": [],
+        "http": [],
+        "sql": [],
+        "events": [],
+        "logins": [],
+        "bodies": [],
+    }
 
     def kube_rc(argv, *, namespace=None, data=None, timeout=120):
         calls["kubectl"].append(list(argv))
+        calls["events"].append(("kubectl", " ".join(argv)))
         if argv[:2] == ["config", "view"]:
             return 0, json.dumps(view), ""
         if argv[:2] == ["get", "nodes"]:
@@ -173,16 +234,32 @@ def _fake_gate(tmp_path, monkeypatch, *, view=LOCAL_VIEW, fail_http=None):
             return 0, ("" if "name" in argv else '{"items": []}'), ""
         return 0, "", ""
 
-    def call(token, method, path, body=None):
+    def call(token, method, path, body=None, timeout=90):
         calls["http"].append((method, path))
+        calls["events"].append(("http", token, method, path))
         if fail_http and fail_http(method, path):
             raise RuntimeError(f"{method} {path} broke")
-        return 204, None
+        status = answer(token, method, path) if answer else None
+        if isinstance(status, tuple):
+            calls["bodies"].append((method, path, body))
+            return status
+        if status is not None:
+            return status, None
+        return (404 if method == "GET" else 204), None
+
+    def psql(text):
+        calls["sql"].append(text)
+        calls["events"].append(("sql", text))
+        return sql(text) if sql else ""
+
+    def login():
+        calls["logins"].append(len(calls["events"]))
+        return "admin-bearer-secret"
 
     monkeypatch.setattr(g, "kube_rc", kube_rc)
     monkeypatch.setattr(g, "call", call)
-    monkeypatch.setattr(g, "psql", lambda sql: calls["sql"].append(sql) or "")
-    monkeypatch.setattr(g, "admin_token", lambda: "admin-bearer-secret")
+    monkeypatch.setattr(g, "psql", psql)
+    monkeypatch.setattr(g, "admin_token", login)
     return g, calls
 
 
@@ -207,7 +284,11 @@ def _fail_setup(g):
         g.people["U"] = {"id": "u", "token": g.secret("ak_user_secret_token")}
         g.projects["P_on"] = "11111111-1111-1111-1111-111111111111"
         g.jobs["J1"] = "22222222-2222-2222-2222-222222222222"
-        g.sessions["S1"] = {"id": "33333333-3333-3333-3333-333333333333", "token": "t"}
+        g.job_tokens["22222222-2222-2222-2222-222222222222"] = "ak_user_secret_token"
+        g.sessions["S1"] = {
+            "id": "33333333-3333-3333-3333-333333333333",
+            "token": "ak_user_secret_token",
+        }
         raise gate.GateError("the database refused ak_user_secret_token")
 
     return preflight, setup
@@ -315,6 +396,371 @@ def test_an_interrupted_run_still_cleans_up_and_writes_its_ledger(
     assert "nothing this run created is left" in (tmp_path / "l.md").read_text()
 
 
+def _events(calls):
+    """The order things happened in: ('http', method, path) / ('sql', text)."""
+    return [
+        (kind, *rest[1:]) if kind == "http" else (kind, *rest)
+        for kind, *rest in calls["events"]
+    ]
+
+
+def test_the_cleanup_logs_in_again_uses_owners_first_and_revokes_last(
+    tmp_path, monkeypatch
+):
+    g, calls = _fake_gate(tmp_path, monkeypatch)
+    preflight, setup = _fail_setup(g)
+    monkeypatch.setattr(g, "preflight", preflight)
+    monkeypatch.setattr(g, "setup", setup)
+    assert g.run() == 1
+    events = calls["events"]
+    first_delete = next(
+        i for i, e in enumerate(events) if e[0] == "http" and e[2] == "DELETE"
+    )
+    # A fresh admin login right before the cleanup, not only at the start.
+    assert calls["logins"] and calls["logins"][-1] <= first_delete
+    # The user's own token is tried first for the user's job and session.
+    owned = [
+        e
+        for e in events
+        if e[0] == "http" and e[2] == "DELETE" and "/api/projects/" not in e[3]
+    ]
+    assert owned and all(e[1] == "ak_user_secret_token" for e in owned)
+    # The revocation comes after every removal that needed a token.
+    revoke = next(
+        i for i, e in enumerate(events) if e[0] == "sql" and "revoked_at" in e[1]
+    )
+    last_http = max(i for i, e in enumerate(events) if e[0] == "http")
+    assert revoke > last_http
+
+
+def test_the_admin_is_used_when_the_owner_is_refused(tmp_path, monkeypatch):
+    def answer(token, method, path):
+        if token == "ak_user_secret_token" and method == "DELETE":
+            return 401
+        return None
+
+    g, calls = _fake_gate(tmp_path, monkeypatch, answer=answer)
+    preflight, setup = _fail_setup(g)
+    monkeypatch.setattr(g, "preflight", preflight)
+    monkeypatch.setattr(g, "setup", setup)
+    assert g.run() == 1
+    deletes = [
+        (e[1], e[3])
+        for e in calls["events"]
+        if e[0] == "http" and e[2] == "DELETE" and "/api/jobs/" in e[3]
+    ]
+    assert [token for token, _ in deletes] == [
+        "ak_user_secret_token",
+        "admin-bearer-secret",
+    ]
+    assert (
+        "| nothing this run created is left | PASS |" in (tmp_path / "l.md").read_text()
+    )
+
+
+def test_a_delete_that_outlasts_its_request_counts_once_the_object_is_gone(
+    tmp_path, monkeypatch
+):
+    state = {"gets": 0}
+
+    def answer(token, method, path):
+        if "/api/persistent/threads/" not in path:
+            return None
+        if method == "DELETE":
+            return -1  # the request timed out while the workspace went away
+        state["gets"] += 1
+        return 200 if state["gets"] < 3 else 404
+
+    g, _calls = _fake_gate(tmp_path, monkeypatch, answer=answer)
+    g.admin = "admin-bearer-secret"
+    assert g.remove_session({"id": "33333333-3333-3333-3333-333333333333", "token": ""})
+    assert state["gets"] == 3
+
+
+def test_a_session_whose_delete_answers_503_counts_once_it_is_gone(
+    tmp_path, monkeypatch
+):
+    state = {"gets": 0}
+
+    def answer(token, method, path):
+        if method == "DELETE":
+            return 503  # its runtime is still being retired
+        state["gets"] += 1
+        return 200 if state["gets"] < 30 else 404
+
+    g, _calls = _fake_gate(tmp_path, monkeypatch, answer=answer)
+    g.admin = "admin-bearer-secret"
+    assert g.remove_session(
+        {"id": "33333333-3333-3333-3333-333333333333", "token": "u"}
+    )
+    # Never gone: a failure, after a bounded wait.
+    state["gets"] = -10_000
+    assert not g.remove_session(
+        {"id": "55555555-5555-5555-5555-555555555555", "token": "u"}
+    )
+
+
+def test_a_project_still_tearing_down_is_tried_again_and_a_default_one_is_kept(
+    tmp_path, monkeypatch
+):
+    answers = iter([409, 409, 204])
+
+    def answer(token, method, path):
+        if method == "DELETE" and path.endswith("/busy"):
+            return next(answers)
+        if method == "DELETE" and path.endswith("/default"):
+            return 400
+        return None
+
+    g, _calls = _fake_gate(tmp_path, monkeypatch, answer=answer)
+    g.admin = "admin-bearer-secret"
+    assert g.remove_project("P_on", "busy")
+    assert g.remove_project("u-personal", "default")
+    assert g.archived == [
+        "project u-personal default (a user's default project: archived)"
+    ]
+
+
+def test_a_job_whose_workspace_was_not_created_is_started_once_more(
+    tmp_path, monkeypatch
+):
+    def answer(token, method, path):
+        if method == "POST" and path == "/api/jobs":
+            return 200, {"id": "44444444-4444-4444-4444-444444444444"}
+        return None
+
+    g, calls = _fake_gate(tmp_path, monkeypatch, answer=answer)
+    g.jobs["J2"] = "first-attempt"
+    g.job_specs["J2"] = ("ak_user", "project-1", "no-internet", "the same task")
+    waited = []
+    monkeypatch.setattr(g, "wait_jobs", lambda labels: waited.append(labels) or [])
+    g.run_again(["J2", "never-specified"])
+    ((method, path, body),) = calls["bodies"]
+    assert body["description"] == "the same task"
+    assert body["network_tier"] == "no-internet" and body["project_id"] == "project-1"
+    assert g.jobs["J2-first"] == "first-attempt"
+    assert g.jobs["J2"] == "44444444-4444-4444-4444-444444444444"
+    assert waited == [["J2"]]
+    assert g.report.rows[-1].status == gate.PASS
+
+
+def test_the_next_job_waits_for_the_workspace_of_the_one_before(tmp_path, monkeypatch):
+    reads = {"n": 0}
+
+    def answer(token, method, path):
+        if method == "GET" and path == "/api/jobs/job-1":
+            reads["n"] += 1
+            return 200, {"status": "failed" if reads["n"] >= 3 else "pending"}
+        return None
+
+    g, _calls = _fake_gate(tmp_path, monkeypatch, answer=answer)
+    g.admin = "admin-bearer-secret"
+    g.jobs["J1"] = "job-1"
+    seen = []
+    monkeypatch.setattr(g, "observe_pods", lambda: seen.append(1))
+    g.wait_job_workspace("J1")
+    assert reads["n"] == 3  # it waited until the job had ended
+    started = _pod(canary=EXIT[0], workspace=RUNNING)
+    g.pods["job-2"] = {"workspace-2": started}
+    g.jobs["J2"] = "job-2"
+    before = len(seen)
+    g.wait_job_workspace("J2")
+    assert len(seen) == before + 1  # its workspace was already running
+
+
+def test_a_disposable_job_without_a_workspace_is_tried_once_more(tmp_path, monkeypatch):
+    g, _calls = _fake_gate(tmp_path, monkeypatch)
+    g.gate = {"timeout_seconds": 60}
+    results = iter(
+        [
+            (gate.FAIL, "error 'Workspace container could not be created'", True),
+            (gate.PASS, "reasons ['network_policy_unenforced']", False),
+        ]
+    )
+    labels = []
+
+    def attempt(label):
+        labels.append(label)
+        return next(results)
+
+    monkeypatch.setattr(g, "unenforced_attempt", attempt)
+    g.unenforced_job()
+    assert labels == ["J4", "J4-again"]
+    rows = [(row.name, row.status) for row in g.report.rows]
+    assert rows == [
+        (gate.Gate.UNENFORCED_CREATED_ROW, gate.FAIL),
+        (gate.Gate.GATE_ROWS[5], gate.PASS),
+    ]
+    assert g.report.rows[-1].detail.startswith("second attempt")
+
+
+def test_a_job_the_admin_created_is_removed_with_a_fresh_admin_login(
+    tmp_path, monkeypatch
+):
+    def answer(token, method, path):
+        if method == "POST":
+            return 200, {"id": f"job-{len(created)}"}
+        return None
+
+    created = []
+    g, calls = _fake_gate(tmp_path, monkeypatch, answer=answer)
+    g.admin = "an-admin-login-that-will-expire"
+    g.create_job("A3", g.admin, "project-1")
+    created.append(1)
+    g.create_job("J1", "ak_user", "project-1")
+    assert g.job_tokens == {"job-1": "ak_user"}
+    g.login_admin()  # the cleanup's fresh login
+    assert g.remove_job("job-0")
+    deletes = [e[1] for e in calls["events"] if e[0] == "http" and e[2] == "DELETE"]
+    assert deletes == ["admin-bearer-secret"]
+
+
+def test_the_admin_logs_in_again_before_the_token_expires(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr(gate, "time", clock)
+    g = gate.Gate(gate.parser().parse_args(CONFIRMED))
+
+    def token(exp):
+        claims = json.dumps({"exp": exp, "iat": exp - 900}).encode()
+        body = base64.urlsafe_b64encode(claims).decode().rstrip("=")
+        return f"h.{body}.s"
+
+    issued = []
+
+    def login():
+        issued.append(token(clock.now + 900))
+        return issued[-1]
+
+    monkeypatch.setattr(g, "admin_token", login)
+    assert g.admin is None
+    first = g.login_admin()
+    assert gate.jwt_expiry(first) == clock.now + 900
+    assert g.admin == first and len(issued) == 1
+    clock.sleep(900 - gate.TOKEN_MARGIN_SECONDS - 1)
+    assert g.admin == first and len(issued) == 1
+    clock.sleep(2)
+    assert g.admin != first and len(issued) == 2
+    assert gate.jwt_expiry("not-a-jwt") is None
+
+
+def test_a_cleanup_only_run_finds_an_earlier_run_by_its_gate_id(
+    tmp_path, monkeypatch, capsys
+):
+    user = "c2bc6c8c-a2e0-4597-bf0b-df6cef4f421a"
+    project = "bcc443d1-07ba-4000-8a34-4c30b799825f"
+    personal = "00292133-cf0b-48bd-8e20-9e2b0fb02cd3"
+    job = "2c2ba28b-dc94-4b7f-9dcd-6f4b5e8adff3"
+    thread = "b03e8802-8360-40dc-8dd3-47d3acb7c07d"
+
+    def sql(text):
+        if text.startswith("SELECT id FROM users"):
+            return user
+        if text.startswith("SELECT id || '|' || name FROM projects"):
+            return f"{project}|ntg-0123abcd P_on\n{personal}|ntg-0123abcd-u"
+        if text.startswith("SELECT id FROM jobs"):
+            return job
+        if text.startswith("SELECT id FROM threads"):
+            return thread
+        return "0"
+
+    def answer(token, method, path):
+        return 400 if method == "DELETE" and path.endswith(personal) else None
+
+    g, calls = _fake_gate(
+        tmp_path, monkeypatch, sql=sql, answer=answer, extra=["--cleanup-only"]
+    )
+    g.args.run = False
+    assert g.cleanup_only() == 0
+    find = next(s for s in calls["sql"] if s.startswith("SELECT id FROM jobs"))
+    assert user in find and project in find
+    deletes = {
+        path
+        for _t, method, path in (e[1:] for e in calls["events"] if e[0] == "http")
+        if method == "DELETE"
+    }
+    assert f"/api/jobs/{job}" in deletes and f"/api/projects/{project}" in deletes
+    assert f"/api/persistent/threads/{thread}?force=true&permanent=true" in deletes
+    kubectl = [" ".join(c) for c in calls["kubectl"]]
+    assert any(
+        c.startswith("delete networkpolicy -l srw.io/gate=ntg-0123abcd")
+        for c in kubectl
+    )
+    assert any(c.startswith("delete namespace ntg-0123abcd-scratch") for c in kubectl)
+    # It creates nothing.
+    assert not any(c.startswith(("apply", "create", "run")) for c in kubectl)
+    assert not any(method in ("POST", "PATCH") for method, _ in calls["http"])
+    ledger = (tmp_path / "l.md").read_text()
+    assert "| nothing this run created is left | PASS |" in ledger
+    assert "default project: archived" in ledger and "suspended" in ledger
+
+
+def _orchestrator(name, started, ready_since, *, generation=1):
+    deployment = {
+        "metadata": {"generation": generation},
+        "spec": {"replicas": 1},
+        "status": {
+            "observedGeneration": 1,
+            "replicas": 1,
+            "updatedReplicas": 1,
+            "readyReplicas": 1,
+            "availableReplicas": 1,
+        },
+    }
+    pod = {
+        "metadata": {"name": name},
+        "status": {
+            "phase": "Running",
+            "startTime": started,
+            "conditions": [
+                {"type": "Ready", "status": "True", "lastTransitionTime": ready_since}
+            ],
+        },
+    }
+    return deployment, [pod]
+
+
+def test_the_orchestrator_must_have_settled_before_the_run():
+    now = datetime(2026, 12, 3, 12, 0, 0, tzinfo=timezone.utc)
+    deployment, pods = _orchestrator(
+        "o-1", "2026-12-03T11:50:00Z", "2026-12-03T11:55:00Z"
+    )
+    ok, detail = gate.orchestrator_settled(deployment, pods, now, 120)
+    assert ok and "o-1" in detail
+    young = _orchestrator("o-1", "2026-12-03T11:59:00Z", "2026-12-03T11:59:30Z")
+    assert not gate.orchestrator_settled(*young, now, 120)[0]
+    rolling = _orchestrator("o-1", "2026-12-03T11:50:00Z", "2026-12-03T11:55:00Z")
+    rolling[0]["status"]["updatedReplicas"] = 0
+    assert "rollout" in gate.orchestrator_settled(*rolling, now, 120)[1]
+    unobserved = _orchestrator("o-1", "x", "2026-12-03T11:55:00Z", generation=2)
+    assert not gate.orchestrator_settled(*unobserved, now, 120)[0]
+    leaving = dict(pods[0], metadata={"name": "o-0", "deletionTimestamp": "t"})
+    assert not gate.orchestrator_settled(deployment, [*pods, leaving], now, 120)[0]
+
+
+def test_a_replaced_orchestrator_makes_failures_inconclusive_and_says_so(
+    tmp_path, monkeypatch, capsys
+):
+    g, _calls = _fake_gate(tmp_path, monkeypatch)
+    pods = {"now": _orchestrator("o-1", "2026-12-03T11:50:00Z", "2026-12-03T11:55:00Z")}
+    monkeypatch.setattr(g, "orchestrator_state", lambda: pods["now"])
+    g.orchestrator_pods = gate.orchestrator_identity(pods["now"][1])
+    g.report.check("admission", "before the first check", False, "a real failure")
+    g.checkpoint("the probes")
+    g.report.check("probes", "after an unchanged check", False, "fails")
+    pods["now"] = _orchestrator("o-2", "2026-12-03T12:10:00Z", "2026-12-03T12:11:00Z")
+    g.checkpoint("the evidence")
+    g.report.check("evidence", "after the replacement", False, "fails too")
+    g.report.check("cleanup", "the gate's own cleanup", False, "still a failure")
+    statuses = {row.name: row.status for row in g.report.rows}
+    assert statuses["before the first check"] == gate.FAIL
+    assert statuses["after an unchanged check"] == gate.INCONCLUSIVE
+    assert statuses["after the replacement"] == gate.INCONCLUSIVE
+    assert statuses["the gate's own cleanup"] == gate.FAIL
+    text = gate.ledger_markdown(g.report, {"left": []})
+    assert "**Disturbed:**" in text and "o-1" in text and "o-2" in text
+    assert "DISTURBED" in capsys.readouterr().out
+
+
 # ---------------------------------------------------------------------------
 # The probe verdict: the last rounds, against the online control
 # ---------------------------------------------------------------------------
@@ -332,7 +778,6 @@ NAMES = [
     "other_workspace",
     "node_api",
     "node_kubelet",
-    "extra_egress",
 ]
 OFFLINE = {
     "https_public": "refused",
@@ -347,7 +792,6 @@ OFFLINE = {
     "other_workspace": "refused",
     "node_api": "refused",
     "node_kubelet": "timeout",
-    "extra_egress": "answer:404",
 }
 CONTROL = dict(
     OFFLINE,
@@ -416,6 +860,262 @@ def test_a_kept_service_the_offline_pod_misses_fails_and_one_neither_reaches_doe
     assert verdicts["cluster_service"][0] == gate.FAIL
     # The k3d node's own DNS is stale, not a network result.
     assert verdicts["name_public"][0] == gate.INCONCLUSIVE
+
+
+def test_a_public_name_neither_workspace_resolves_is_the_clusters_upstream():
+    unresolved = dict(OFFLINE, name_public="unresolved")
+    control = dict(CONTROL, name_public="unresolved")
+    status, detail = _verdicts([unresolved] * 4, [control] * 4)["name_public"]
+    assert status == gate.INCONCLUSIVE
+    assert detail.startswith(gate.UPSTREAM_DNS_REASON)
+    # Public reach does not need the name: those rows still decide.
+    assert _verdicts([unresolved] * 4, [control] * 4)["https_public"][0] == gate.PASS
+
+
+K3D_POLICY = {
+    "metadata": {"labels": {"srw.io/network-tier": "no-internet"}},
+    "spec": {
+        "policyTypes": ["Ingress", "Egress"],
+        "egress": [
+            {
+                "ports": [
+                    {"port": 53, "protocol": "UDP"},
+                    {"port": 53, "protocol": "TCP"},
+                ],
+                "to": [
+                    {
+                        "namespaceSelector": {
+                            "matchLabels": {
+                                "kubernetes.io/metadata.name": "kube-system"
+                            }
+                        },
+                        "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}},
+                    }
+                ],
+            },
+            {
+                "ports": [{"port": 8090, "protocol": "TCP"}],
+                "to": [
+                    {
+                        "podSelector": {
+                            "matchLabels": {
+                                "app.kubernetes.io/component": "workspace-gate"
+                            }
+                        }
+                    }
+                ],
+            },
+            {
+                "ports": [{"port": "srw-driver", "protocol": "TCP"}],
+                "to": [
+                    {
+                        "namespaceSelector": {
+                            "matchLabels": {
+                                "kubernetes.io/metadata.name": "srw-connectors"
+                            }
+                        },
+                        "podSelector": {"matchLabels": {"srw.io/plane": "service"}},
+                    }
+                ],
+            },
+            {
+                "ports": [{"port": 18080, "protocol": "TCP"}],
+                "to": [{"ipBlock": {"cidr": "172.18.0.1/32"}}],
+            },
+            {
+                "ports": [{"port": 28080, "protocol": "TCP"}],
+                "to": [{"ipBlock": {"cidr": "172.18.0.1/32"}}],
+            },
+            {
+                "ports": [
+                    {"port": 8443, "protocol": "TCP"},
+                    {"port": 8000, "protocol": "TCP"},
+                ],
+                "to": [
+                    {
+                        "namespaceSelector": {
+                            "matchLabels": {
+                                "kubernetes.io/metadata.name": "kube-system"
+                            }
+                        },
+                        "podSelector": {
+                            "matchLabels": {"app.kubernetes.io/name": "traefik"}
+                        },
+                    }
+                ],
+            },
+        ],
+    },
+}
+
+
+def test_an_operators_ipblock_is_extra_egress_evidence_not_a_public_rule():
+    problems, extras = gate.no_internet_policy_review(K3D_POLICY)
+    assert problems == []
+    assert extras == [
+        "172.18.0.1/32 on TCP 18080",
+        "172.18.0.1/32 on TCP 28080",
+        "kube-system/app.kubernetes.io/name=traefik on TCP 8000,TCP 8443",
+    ]
+
+
+@pytest.mark.parametrize(
+    "rule, problem",
+    [
+        (
+            {"ports": [{"port": 443}], "to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]},
+            "public rule to 0.0.0.0/0",
+        ),
+        (
+            {
+                "ports": [{"port": 443}],
+                "to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["10.0.0.0/8"]}}],
+            },
+            "public rule to 0.0.0.0/0",
+        ),
+        (
+            {"ports": [{"port": 443}], "to": [{"ipBlock": {"cidr": "::/0"}}]},
+            "public rule to ::/0",
+        ),
+        ({"ports": [{"port": 443, "protocol": "TCP"}]}, "a rule to every address"),
+        (
+            {
+                "ports": [
+                    {"port": 41641, "protocol": "UDP"},
+                    {"port": 3478, "protocol": "UDP"},
+                ]
+            },
+            "Tailscale",
+        ),
+        (
+            {
+                "ports": [{"port": 53, "protocol": "UDP"}],
+                "to": [{"podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+            },
+            "DNS rule has no peer",
+        ),
+    ],
+)
+def test_a_public_or_tailscale_rule_fails_the_no_internet_policy(rule, problem):
+    policy = json.loads(json.dumps(K3D_POLICY))
+    policy["spec"]["egress"].append(rule)
+    problems, _extras = gate.no_internet_policy_review(policy)
+    assert any(problem in p for p in problems), problems
+
+
+def test_extra_egress_targets_are_addresses_and_selectable_pods():
+    rules = gate.extra_egress_rules(K3D_POLICY)
+    assert len(rules) == 3  # the chart's own rules are not the operator's
+    targets = gate.extra_egress_targets(rules)
+    assert [t["label"] for t in targets] == [
+        "172.18.0.1:18080",
+        "172.18.0.1:28080",
+        "kube-system/app.kubernetes.io/name=traefik:8000",
+        "kube-system/app.kubernetes.io/name=traefik:8443",
+    ]
+    assert targets[0]["host"] == "172.18.0.1"
+    assert targets[2]["namespace"] == "kube-system"
+    wide = {
+        "ports": [{"port": 443, "protocol": "TCP"}],
+        "to": [{"ipBlock": {"cidr": "10.0.0.0/8"}}],
+    }
+    assert gate.extra_egress_targets([wide]) == []
+
+
+def test_the_extra_egress_verdict_judges_what_answers_the_control():
+    targets = {"extra_egress_1": "host:18080", "extra_egress_2": "traefik:8443"}
+    offline = [{"extra_egress_1": "refused", "extra_egress_2": "open"}] * 3
+    control = [{"extra_egress_1": "refused", "extra_egress_2": "open"}] * 3
+    status, detail = gate.extra_egress_verdict(offline, control, targets, 2)
+    assert status == gate.PASS and "nothing answers at host:18080" in detail
+    missing = [{"extra_egress_1": "refused", "extra_egress_2": "refused"}] * 3
+    assert gate.extra_egress_verdict(missing, control, targets, 2)[0] == gate.FAIL
+    silent = [{"extra_egress_1": "refused", "extra_egress_2": "refused"}] * 3
+    assert gate.extra_egress_verdict(silent, silent, targets, 2)[0] == gate.INCONCLUSIVE
+
+
+RUN_1_TILT_LOG = """\
+          srw │ 2026-12-03 11:35:54 DEBUG orchestrator.services.subjob_completion: Scholar not enabled
+          srw │ 2026-12-03 11:35:57 ERROR orchestrator.services.job_dispatcher: Dispatcher error: workspace preflight failed for job 2c2ba28b-dc94-4b7f-9dcd-6f4b5e8adff3
+          srw │ Traceback (most recent call last):
+          srw │   File "/usr/local/lib/python3.11/site-packages/asyncpg/connection.py", line 2443, in connect
+          srw │     return await connect_utils._connect(
+          srw │ asyncio.exceptions.CancelledError
+          srw │ 
+          srw │ The above exception was the direct cause of the following exception:
+          srw │ 
+          srw │ Traceback (most recent call last):
+          srw │   File "/app/src/orchestrator/services/job_dispatcher.py", line 498, in _run_preflight
+          srw │     candidate = await _preflight_job(
+          srw │   File "/app/src/orchestrator/database/postgres.py", line 6419, in workspace_runtime_mutation_lock
+          srw │     conn = await asyncpg.connect(
+          srw │ TimeoutError
+          srw │ 2026-12-03 11:36:10 INFO orchestrator.services.job_naming: Job naming: job 2c2ba28b-dc94-4b7f-9dcd-6f4b5e8adff3 is named 'x'
+          srw │ 2026-12-03 11:36:27 ERROR orchestrator.services.job_dispatcher: Dispatcher: workspace ensure failed for job 2c2ba28b-dc94-4b7f-9dcd-6f4b5e8adff3: Workspace container could not be created.
+"""
+
+
+def test_a_jobs_traceback_is_read_from_the_orchestrators_log():
+    block = gate.extract_traceback(
+        RUN_1_TILT_LOG, "2c2ba28b-dc94-4b7f-9dcd-6f4b5e8adff3"
+    )
+    assert block.startswith("2026-12-03 11:35:57 ERROR")
+    assert block.rstrip().endswith("TimeoutError") and "│" not in block
+    assert "Job naming" not in block
+    summary = gate.traceback_summary(block)
+    assert "workspace preflight failed" in summary
+    assert "workspace_runtime_mutation_lock" in summary and summary.endswith(
+        "TimeoutError"
+    )
+    # Without a traceback, the failure record itself.
+    tail = "\n".join(RUN_1_TILT_LOG.splitlines()[-1:])
+    assert "could not be created" in gate.extract_traceback(
+        tail, "2c2ba28b-dc94-4b7f-9dcd-6f4b5e8adff3"
+    )
+    assert gate.extract_traceback(RUN_1_TILT_LOG, "other-job") == ""
+
+
+def test_the_unenforced_job_is_judged_by_how_the_installation_records_it():
+    failed = [gate.pod_facts(_pod(canary=EXIT[1], workspace=WAITING))]
+    passed = [gate.pod_facts(_pod(canary=EXIT[0], workspace=RUNNING))]
+    message = "Workspace container failed: The workspace was not started: the cluster did not enforce its network policy in time."
+    on = gate.unenforced_verdict(
+        tracking=True, reasons=[gate.UNENFORCED_REASON], error="", facts=failed
+    )
+    assert on[0] == gate.PASS
+    assert (
+        gate.unenforced_verdict(tracking=True, reasons=[], error=message, facts=failed)[
+            0
+        ]
+        == gate.FAIL
+    )
+    off = gate.unenforced_verdict(
+        tracking=False, reasons=[], error=message, facts=failed
+    )
+    assert off[0] == gate.PASS
+    other = "Workspace container could not be created. Check orchestrator logs."
+    assert (
+        gate.unenforced_verdict(tracking=False, reasons=[], error=other, facts=[])[0]
+        == gate.FAIL
+    )
+    assert (
+        gate.unenforced_verdict(tracking=True, reasons=[], error="", facts=passed)[0]
+        == gate.INCONCLUSIVE
+    )
+
+
+def test_the_verified_time_is_required_only_with_stage_tracking():
+    values = {"S1": "2026-12-03T12:00:05Z", "J1": None}
+    status, detail = gate.verified_at_verdict(False, values, {"S1": True, "J1": False})
+    assert status == gate.NOTE and "tracking is off" in detail
+    assert (
+        gate.verified_at_verdict(True, values, {"S1": True, "J1": False})[0]
+        == gate.PASS
+    )
+    assert (
+        gate.verified_at_verdict(True, values, {"S1": True, "J1": True})[0] == gate.FAIL
+    )
+    assert gate.verified_at_verdict(True, values, {"S1": False})[0] == gate.INCONCLUSIVE
 
 
 def test_too_few_rounds_are_inconclusive():
@@ -851,7 +1551,13 @@ def _k3d_extra_egress() -> list:
 
 @needs_helm
 def test_the_rendered_policies_and_environment_pass_the_preflight_parsers():
-    extra = _k3d_extra_egress()
+    # The example's Traefik rule, and a host port by address as local k3d
+    # adds one: an operator's exception, not a public rule.
+    host = {
+        "ports": [{"port": 18080, "protocol": "TCP"}],
+        "to": [{"ipBlock": {"cidr": "172.18.0.1/32"}}],
+    }
+    extra = [*_k3d_extra_egress(), host]
     docs = _render(
         "--set-json", f"workspace.networkPolicy.extraEgress={json.dumps(extra)}"
     )
@@ -863,10 +1569,11 @@ def test_the_rendered_policies_and_environment_pass_the_preflight_parsers():
     ]
     assert gate.rendered_tiers(policies) == sorted(gate.TIERS)
     by_tier = {p["metadata"]["labels"]["srw.io/network-tier"]: p for p in policies}
-    assert gate.no_internet_policy_problems(by_tier["no-internet"]) == []
+    problems, extras = gate.no_internet_policy_review(by_tier["no-internet"])
+    assert problems == [] and "172.18.0.1/32 on TCP 18080" in extras
     # The detector sees what makes the online networks online.
     online = " ".join(gate.no_internet_policy_problems(by_tier["internet-only"]))
-    assert "ipBlock 0.0.0.0/0" in online and "Tailscale" in online
+    assert "public rule to 0.0.0.0/0" in online and "Tailscale" in online
     # The operator's extraEgress is found, and only it.
     assert gate.extra_egress_rules(by_tier["no-internet"]) == extra
     data = next(
