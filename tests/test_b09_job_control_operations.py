@@ -513,6 +513,30 @@ async def test_delete_answers_503_while_the_job_workspace_history_is_incomplete(
 
 
 @pytest.mark.asyncio
+async def test_dependencies_built_without_the_history_step_delete_as_before():
+    # Hand-built dependency doubles may lack the optional history step.
+    store = _delete_store(_job_row("cancelled", "deleted"))
+    store.job_workspace_delete_blocker = AsyncMock(return_value=None)
+    built = _controls(store).dependencies
+    dependencies = SimpleNamespace(
+        **{
+            field.name: getattr(built, field.name)
+            for field in dataclasses.fields(built)
+            if field.name != "reclaim_job_workspace_history"
+        }
+    )
+    operations = JobControlOperations(dependencies)
+
+    result = await operations.delete(
+        _JOB_ID, caller=_OWNER, job=_repository_job("cancelled")
+    )
+
+    assert result["status"] == "deleted"
+    store.job_workspace_delete_blocker.assert_awaited_once_with(_JOB_ID)
+    store.delete_job.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_a_history_lock_timeout_is_a_503_not_a_500():
     # The workspace lock is held elsewhere for longer than the step waits.
     store = _delete_store(_job_row("cancelled", "deleted"))

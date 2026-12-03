@@ -525,9 +525,10 @@ class JobControlOperations:
             # guard's question, while the snapshot, the log archives, the
             # repository and the vector scope are all still there.
             history_complete = True
-            if d.reclaim_job_workspace_history is not None:
+            reclaim_history = getattr(d, "reclaim_job_workspace_history", None)
+            if reclaim_history is not None:
                 try:
-                    history_complete = await d.reclaim_job_workspace_history(job_id)
+                    history_complete = await reclaim_history(job_id)
                 except asyncio.TimeoutError:
                     # Its workspace lock is held elsewhere; nothing is deleted.
                     d.logger.warning(
