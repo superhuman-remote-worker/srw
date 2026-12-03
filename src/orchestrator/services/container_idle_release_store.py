@@ -158,17 +158,25 @@ def open_release_of_current_pod(context: dict) -> IdleReleaseRecord | None:
     """The job's open release record when it names its current Pod.
 
     ``context`` is the job's decoded context. None without a Kubernetes
-    ``workspace_container``, without a record that parses, for a record in
-    phase ``released``, and for a record of another Pod: its
+    ``workspace_container``, for a workspace record whose status is
+    ``deleted``, without a record that parses, for a record in phase
+    ``released``, and for a record of another Pod: its
     ``runtime_incarnation`` is not the workspace's ``_runtime_incarnation``
     (a restore made a new Pod after the release deleted the one it names).
+    A ``deleted`` record keeps the UID of the Pod the job's end deleted: a
+    release left open then (one an orchestrator restart cut off) names a Pod
+    that went with the job, so it holds nothing, and once the job has a new
+    Pod it is a record of another Pod.
     ``orchestrator.services.job_workspace_wake.job_workspace_needs_wake`` and
     the wake's ``_settle_open_release`` both ask this, so a record holds a job
     that has not ended exactly when the wake settles it; the job API asks it
-    before it shows a release (``container_lifecycle_view``).
+    before it shows a release (``container_lifecycle_view``), and
+    :func:`abandon_idle_release` before it arms the "kept" notice.
     """
     workspace = context.get("workspace_container")
     if not isinstance(workspace, dict) or workspace.get("provisioner") != "k8s":
+        return None
+    if workspace.get("status") == "deleted":
         return None
     record = idle_release_from_context(context)
     if record is None or record.phase == "released":
@@ -600,10 +608,11 @@ async def abandon_idle_release(
     the lock) and the job's contract does not assign the VM tier
     (:func:`job_needs_vm`; the container a VM-tier job ran in before its
     upgrade is not where its agent works). A record of another Pod (the job
-    was restored into a new one) or of a VM-tier job's leftover container is
-    dropped the same way and arms nothing. A "restored" notice the agent was
-    not told yet is left as it is (ruling S37): that restore lost files, so
-    "Its files are unchanged" would be false.
+    was restored into a new one), of a Pod the job's end deleted (its
+    workspace record is ``deleted``) or of a VM-tier job's leftover
+    container is dropped the same way and arms nothing. A "restored" notice
+    the agent was not told yet is left as it is (ruling S37): that restore
+    lost files, so "Its files are unchanged" would be false.
     """
     job_uuid = _job_uuid(job_id)
     async with pool.acquire() as conn, conn.transaction():

@@ -1177,6 +1177,39 @@ async def test_abandon_of_a_record_of_another_pod_arms_no_notice(db):
 
 
 @pytest.mark.asyncio
+async def test_abandon_of_a_record_whose_pod_went_with_its_job_arms_no_notice(db):
+    # The job ended while its release was open, and the job-end teardown
+    # deleted the Pod the record names: the workspace record is `deleted` and
+    # keeps that Pod's UID. The agent never works in that Pod again, so
+    # dropping the record says nothing to it.
+    job_id, record = await recorded_job(db)
+    await advance_to(db, job_id, record, "captured")
+    assert await db.cancel_job(str(job_id))
+    await set_workspace(db, job_id, status="deleted")
+    workspace = (await job_row(db, job_id))["context"]["workspace_container"]
+    assert workspace["_runtime_incarnation"] == record.runtime_incarnation
+
+    assert await abandon_idle_release(
+        db,
+        job_id=job_id,
+        release_id=record.release_id,
+        reason="owner_ended",
+        durations_ms={},
+    )
+
+    context = (await job_row(db, job_id))["context"]
+    assert "idle_release" not in context
+    last = context["last_idle_release"]
+    assert (last["release_id"], last["phase"], last["outcome"], last["reason"]) == (
+        record.release_id,
+        "captured",
+        "abandoned",
+        "owner_ended",
+    )
+    assert "workspace_restore" not in context
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "phase, reason", [("recorded", "interrupted"), ("captured", "person_acted")]
 )

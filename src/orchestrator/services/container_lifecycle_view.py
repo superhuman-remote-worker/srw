@@ -73,9 +73,9 @@ def container_job_lifecycle_view(
     7. The marker with any other status but ``deleted``, or ``suspended`` or
        ``restoring`` without it: ``wake_held``, ``restore_failed``; the wake
        cannot restore it and the job stays queued. A ``deleted`` workspace is
-       gone and its marker is a leftover (the predicate does not count it):
-       rule 9 answers None for it, and a Resume queues the job for a new
-       workspace.
+       gone and its marker, and an open release record of its Pod, are
+       leftovers (the predicate counts neither): rule 9 answers None for it,
+       and a Resume queues the job for a new workspace.
     8. ``ready`` under an open release record of the current Pod, in any
        phase before ``released``, younger than ``IDLE_RELEASE_STALE_SECONDS``
        at ``now`` (default: the current time): ``releasing`` since the
@@ -85,8 +85,8 @@ def container_job_lifecycle_view(
     Where the wake's predicate holds a job and this says None, on purpose: a
     ``ready`` workspace under a stale record of its own Pod (the wake drops
     the record and goes on), and an open record of the current Pod on a
-    workspace that is not ``ready``, ``suspended``, ``restoring`` or
-    ``retiring_process_zero`` and has no marker, or is ``deleted``.
+    workspace that is not ``ready``, ``suspended``, ``restoring``,
+    ``retiring_process_zero`` or ``deleted`` and has no marker.
 
     ``context`` and ``config_override`` may be dicts (the job list decodes
     them once per row) or JSON text, as the store returns them; a

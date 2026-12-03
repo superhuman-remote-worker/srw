@@ -771,6 +771,25 @@ def test_job_workspace_needs_wake(row, needs):
             True,
             id="held-without-a-workspace",
         ),
+    ]
+    # The job ended while a release of its Pod was open (one cut off by an
+    # orchestrator restart), and the job-end teardown deleted that Pod: the
+    # `deleted` record keeps its UID. The record holds nothing, for the ended
+    # job and for the same job once a Resume queued it again, also with the
+    # marker a restore left.
+    + [
+        pytest.param(
+            job(
+                status=status,
+                ws=workspace("deleted", marker=marker),
+                idle_release=release_record(phase),
+            ),
+            False,
+            id=f"deleted-{status}-{'marker' if marker else 'no-marker'}-{phase}",
+        )
+        for status in ("cancelled", "paused")
+        for marker in (None, True)
+        for phase in ("recorded", "quiesced", "captured", "verified", "settling")
     ],
 )
 def test_an_open_release_record_holds_only_the_job_whose_pod_it_names(row, needs):

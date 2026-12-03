@@ -22,7 +22,7 @@ import functools
 import hashlib
 import json
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -40,6 +40,7 @@ from orchestrator.services import workspace_suspension as suspension_module
 from orchestrator.services.container_idle_release import ReleaseOutcome
 from orchestrator.services.container_idle_release_store import (
     IdleReleaseRecord,
+    due_idle_release_job_ids,
     record_idle_release,
 )
 from orchestrator.services.job_workspace_authority import prepare_job_workspace_runtime
@@ -67,6 +68,7 @@ from tests.test_container_idle_release_real_postgres import (
 )
 from tests.test_container_idle_release_store_real_postgres import (
     ELAPSED,
+    advance_to,
     recorded_job,
     set_context_key,
 )
@@ -1421,6 +1423,127 @@ async def test_resume_of_a_job_cancelled_while_its_restore_was_held(
     assert row["status"] == "processing"
     assert str(row["assigned_agent_id"]) == agent
     assert len(extract.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_job_that_ended_under_an_interrupted_release_runs_again_and_is_released(
+    db, monkeypatch, tmp_path, no_dispatcher_error
+):
+    """A release of the waiting job's Pod reached ``captured`` and the
+    orchestrator stopped: no release worker carries it on. The job is
+    cancelled and its job-end teardown deletes the Pod; the ``deleted``
+    record keeps the Pod's UID and the release record stays open. That
+    record holds nothing: Resume queues the job for a new workspace, a
+    dispatcher pass hands it to an agent, and once the job waits again the
+    release worker drops the leftover and a release of the new Pod can be
+    recorded."""
+    w = await waiting_pod_job(db)
+    record = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord)
+    await advance_to(db, w.job_id, record, "captured")
+
+    assert await db.cancel_job(str(w.job_id)) is True
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    await thread_retirement.archive_and_cleanup_workspace(
+        str(w.job_id), dependencies=await teardown_dependencies(db, w)
+    )
+
+    assert "pod" not in w.cluster.resources
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "cancelled"
+    gone = row["context"]["workspace_container"]
+    assert gone["status"] == "deleted"
+    assert gone["_runtime_incarnation"] == w.runtime == record.runtime_incarnation
+    left = row["context"]["idle_release"]
+    assert (left["release_id"], left["phase"]) == (record.release_id, "captured")
+
+    result = await resume_for_a_new_workspace(db, tmp_path, w)
+
+    # The answer of a job without a live workspace, not the wake's.
+    assert result == {
+        "status": "queued",
+        "message": REPROVISIONING,
+        "job_id": str(w.job_id),
+    }
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["assigned_agent_id"] is None
+    assert job_workspace_needs_wake(row) is False
+
+    service = suspension_for(db, w, FakeExtract(db))
+    monkeypatch.delenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", raising=False)
+    made, created, agent = await one_dispatcher_pass(db, w, service, monkeypatch)
+
+    [fresh] = created
+    assert made == [("create", fresh)]
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "processing"
+    assert str(row["assigned_agent_id"]) == agent
+    workspace = row["context"]["workspace_container"]
+    assert (workspace["status"], workspace["_runtime_incarnation"]) == ("ready", fresh)
+    assert MARKER not in workspace
+    # The leftover names the deleted Pod: it waits for a release turn.
+    assert row["context"]["idle_release"]["release_id"] == record.release_id
+
+    # The job waits for a person again, on its new Pod.
+    await db.execute(
+        "UPDATE jobs SET status='pending_review', assigned_agent_id=NULL WHERE id=$1",
+        w.job_id,
+    )
+    assert await reconcile(db, w.job_id) == "entered"
+    await asyncio.sleep(ELAPSED)
+    # The tick offers a job with an open record first, whatever its age.
+    assert await due_idle_release_job_ids(
+        db, job_ids=[str(w.job_id)], wait_seconds=1
+    ) == [str(w.job_id)]
+
+    # Younger than the stale age, the leftover is kept as a release that may
+    # still be running somewhere.
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "skipped", "release_open"
+    )
+    assert (await context_of(db, w))["idle_release"]["release_id"] == (
+        record.release_id
+    )
+
+    # Older than the stale age, it is dropped as interrupted.
+    long_ago = datetime.now(timezone.utc) - timedelta(minutes=20)
+    await set_context_key(
+        db,
+        w.job_id,
+        "idle_release",
+        {
+            **(await context_of(db, w))["idle_release"],
+            "recorded_at": long_ago.isoformat(),
+        },
+    )
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "abandoned", "interrupted"
+    )
+
+    context = await context_of(db, w)
+    assert "idle_release" not in context
+    last = context["last_idle_release"]
+    assert (last["release_id"], last["phase"], last["outcome"], last["reason"]) == (
+        record.release_id,
+        "captured",
+        "abandoned",
+        "interrupted",
+    )
+    # The agent never worked in the Pod that release stopped: no "kept" notice.
+    assert (context.get("workspace_restore") or {}).get("source") != "kept"
+    assert (context.get("workspace_restore") or {}).get("notice_pending") is not True
+
+    # After the drop's back-off (the one-second wait), a release of the new
+    # Pod is recorded.
+    await asyncio.sleep(ELAPSED)
+    again = await record_idle_release(db, job_id=str(w.job_id), wait_seconds=1)
+    assert isinstance(again, IdleReleaseRecord)
+    assert again.runtime_incarnation == fresh
+    assert again.release_id != record.release_id
+    assert (await context_of(db, w))["last_idle_release"]["release_id"] == (
+        record.release_id
+    )
 
 
 @pytest.mark.asyncio

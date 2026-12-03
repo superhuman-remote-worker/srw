@@ -439,6 +439,14 @@ HELD = {
     "held": True,
     "held_at": "2026-12-01T11:00:00+00:00",
 }
+# The record the job-end teardown leaves: the Pod is gone, its UID and the
+# marker of a restore that ran when the job ended stay.
+DELETED_WITH_THE_MARKER = {
+    "provisioner": "k8s",
+    "status": "deleted",
+    "_runtime_incarnation": POD_UID,
+    "_snapshot_restore_required": True,
+}
 OPEN_RELEASE = {
     "release_id": "8a3f0f53-5a10-4c5e-9d43-6f1c2f0d0a11",
     "phase": "quiesced",
@@ -576,3 +584,61 @@ class TestManualAssignmentThroughTheWake:
         )
         collaborators.resume.assert_awaited_once()
         db.queue_job_for_resume.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("commands", [False, True], ids=["commands_off", "on"])
+    async def test_a_failed_job_whose_pod_went_with_it_is_queued_for_a_new_workspace(
+        self, collaborators, monkeypatch, commands
+    ):
+        # The job failed while a restore and a release of its Pod were open;
+        # the job-end teardown deleted the Pod and left the marker and the
+        # release record. Neither holds the job: it takes the path of a job
+        # without a live workspace, not the wake's.
+        job = _assignable(
+            collaborators,
+            monkeypatch,
+            commands=commands,
+            workspace_container=DELETED_WITH_THE_MARKER,
+            idle_release=OPEN_RELEASE,
+        )
+        job["status"] = "failed"
+        db = main.app.state.resources.postgres_db
+
+        result = await control_seams.assign_job_to_agent(MagicMock(), JOB_ID, AGENT_ID)
+
+        assert result == {
+            "status": "queued",
+            "job_id": JOB_ID,
+            "message": (
+                "No live sandbox workspace; queued for automatic provisioning "
+                f"and assignment. {NOT_RESERVED}"
+            ),
+        }
+        db.claim_job_for_agent.assert_not_awaited()
+        db.get_agent.assert_not_awaited()
+        collaborators.dispatch.assert_not_awaited()
+        collaborators.resume.assert_not_awaited()
+        boundary = main.app.state.resources.completion_control_boundary
+        if commands:
+            boundary.claim.assert_awaited_once_with(
+                job, source="manual_assign_workspace"
+            )
+            db.prepare_pinned_job_for_workspace_resume.assert_awaited_once_with(
+                JOB_ID,
+                "workspace_container",
+                expected_status="failed",
+                completion_control_claim_id=POD_UID,
+                lift_operator_pause_hold="",
+            )
+            db.shed_workspace_context.assert_not_awaited()
+            db.queue_job_for_resume.assert_not_awaited()
+        else:
+            boundary.claim.assert_not_awaited()
+            db.shed_workspace_context.assert_awaited_once_with(
+                JOB_ID, "workspace_container"
+            )
+            db.queue_job_for_resume.assert_awaited_once_with(
+                JOB_ID, lift_operator_pause_hold=""
+            )
+            db.prepare_pinned_job_for_workspace_resume.assert_not_awaited()
+        job_dispatcher_module.trigger_dispatch.assert_called_once_with(dependencies=ANY)

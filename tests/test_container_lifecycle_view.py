@@ -366,6 +366,27 @@ def test_a_restore_marker_left_on_a_deleted_workspace_shows_nothing(status):
     assert view(row) is None
 
 
+@pytest.mark.parametrize("marker", [None, True])
+@pytest.mark.parametrize(
+    "phase", ["recorded", "quiesced", "captured", "verified", "settling"]
+)
+@pytest.mark.parametrize("status", ["cancelled", "paused"])
+def test_an_open_release_record_left_on_a_deleted_workspace_shows_nothing(
+    status, phase, marker
+):
+    # The job ended while a release of its Pod was open, and the job-end
+    # teardown deleted that Pod; a Resume queues it for a new workspace. The
+    # record holds nothing, so nothing is shown as being put to sleep.
+    row = job(
+        status=status,
+        ws=workspace("deleted", marker=marker),
+        idle_release=release_record(phase),
+    )
+
+    assert job_workspace_needs_wake(row) is False
+    assert view(row) is None
+
+
 @pytest.mark.parametrize("status", ["suspended", "restoring"])
 @pytest.mark.parametrize("marker", [None, False])
 def test_a_workspace_asleep_without_the_restore_marker_is_held(status, marker):
@@ -657,19 +678,20 @@ STALE_RECORD_OF_ITS_OWN_POD = (
 )
 RECORD_ON_ANOTHER_STATUS = (
     "an open record of the current Pod on a workspace that is not ready, "
-    "suspended, restoring or retiring and has no marker, or is deleted: a "
-    "record names a Pod that was ready when it was written"
+    "suspended, restoring, retiring or deleted and has no marker: a record "
+    "names a Pod that was ready when it was written"
 )
 
 
 def intended_difference(status, marker, held_restore, record):
     """Which named difference a shape is, or None. Rows with the marker on
     any status but deleted, and suspended or restoring rows without it, are
-    shown by rules 5 to 7; the marker on a deleted workspace is a leftover
-    that neither the predicate nor the view counts."""
+    shown by rules 5 to 7; the marker and an open release record on a
+    deleted workspace are leftovers that neither the predicate nor the view
+    counts: the Pod they name went with the job's end."""
     if held_restore or (marker and status != "deleted"):
         return None
-    if record not in OWN_OPEN_RECORDS:
+    if record not in OWN_OPEN_RECORDS or status == "deleted":
         return None
     if status == "ready" and record == "settling-stale":
         return STALE_RECORD_OF_ITS_OWN_POD
@@ -817,7 +839,7 @@ async def test_the_view_does_not_contradict_the_wake(wake_writes, row, differenc
     else:
         allowed = VIEW_FOR_WAKE_ANSWER[answer.state]
     # Only the record on another status breaks it: the wake answers
-    # UNAVAILABLE for a failed, deleted or unknown status under it.
+    # UNAVAILABLE for a failed or unknown status under it.
     breaks = state not in allowed
     assert breaks is (
         difference == RECORD_ON_ANOTHER_STATUS and answer.state is WakeState.UNAVAILABLE

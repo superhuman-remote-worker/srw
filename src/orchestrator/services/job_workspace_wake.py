@@ -149,14 +149,16 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     False (``job_needs_vm``; a malformed contract is not the VM tier). A
     ``deleted`` workspace is gone: a marker on it is left by a job that ended
     while its restore ran or was held (the job-end teardown and the
-    lifecycle tick change the status, not the marker), and nothing is
+    lifecycle tick change the status, not the marker), and an open release
+    record of its Pod by a job that ended while a release ran; nothing is
     restored from it, so a Resume of that job queues it for a new workspace.
 
     For a job that has not ended, a row read after the wake answered
     ``READY`` (without ``retry_held``) needs no wake, unless something was
     written in between. A job that ended is outside this: the wake leaves its
-    records alone, and an open record of its Pod still holds it here, so a
-    control that would make it runnable again queues it for the wake.
+    records alone, and an open record of its Pod still holds it here until
+    the job-end teardown writes ``deleted``, so a control that would make it
+    runnable again before then queues it for the wake.
     """
     if stateless_worker_workspace_owner(dict(job)).id != str(job.get("id")):
         return False
