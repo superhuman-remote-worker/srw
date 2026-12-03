@@ -948,7 +948,7 @@ DIGEST_W = "sha256:" + "d" * 64
 IMAGE_W = f"srw-registry:5000/srw-workspace@{DIGEST_W}"
 SYSTEM = (
     "You are SRW.\nCurrent date: 2026-12-03 (Thursday, UTC)\n"
-    "Databases: pg_gate.\n" + "Follow the rules. " * 80
+    "Databases: rrg-0123abcd-pg.\n" + "Follow the rules. " * 80
 )
 TOOLS = [
     {
@@ -1075,7 +1075,7 @@ def _consistent_gate(tmp_path, monkeypatch):
     g.leased_by[SL] = {"srw-agent-stateless-x"}
     fact = {
         "connector_id": PG,
-        "name_seen": "pg_gate",
+        "name_seen": "rrg-0123abcd-pg",
         "name": "rrg-0123abcd-pg",
         "delivered": True,
         "plane": "harness",
@@ -1179,7 +1179,7 @@ def test_the_live_checks_fail_on_another_image_a_moved_date_or_a_leak(
         g.first_rows["SL"],
         first={"role": "system", "content": SYSTEM.replace("Databases", "Tables")},
     )
-    g.seeded["leaked"] = "pg_gate"  # a value the record does hold
+    g.seeded["leaked"] = "rrg-0123abcd-pg"  # a value the record does hold
     for step in (g.document, g.software, g.inputs, g.readers):
         g.section(step.__name__, step)
     failed = {row.name for row in g.report.rows if row.status == gate.FAIL}

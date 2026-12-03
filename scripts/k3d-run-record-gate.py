@@ -2392,20 +2392,33 @@ class Gate:
                 )
             if fact.get("name") != self.connector_names[label]:
                 problems.append(f"name {fact.get('name')}")
-            if not name_seen:
-                problems.append("no name_seen")
-            elif row is None:
-                problems.append("no main call in the audit store")
-            elif str(name_seen) not in seen:
-                problems.append(
-                    f"{name_seen!r} is in neither the system message nor the tools"
-                )
+            # The gate's connectors carry no tool_name, so the agent is
+            # handed the connector's own name (connector_name_for_agent).
+            if name_seen != self.connector_names[label]:
+                problems.append(f"name_seen {name_seen!r}")
             self.report.check(
                 S,
-                f"A2 {label}: delivered, and the name the agent saw is in its first call",
+                f"A2 {label}: delivered, under the name the agent is given",
                 not problems,
                 "; ".join(problems)
                 or f"name_seen {name_seen!r} plane {fact.get('plane')}",
+            )
+            # "Delivered" is SRW handing the connector over; whether the agent
+            # bound it shows in the model inputs, not in the start row (the
+            # agent drops a connector it cannot open: the gate's PostgreSQL
+            # host is .invalid on purpose, so its URL can carry seeded
+            # secrets). Recorded, not judged.
+            if row is None:
+                bound = "no main call in the audit store"
+            elif name_seen and str(name_seen) in seen:
+                bound = "bound: its name is in the first call"
+            else:
+                bound = (
+                    "not bound by the agent: its name is in neither the first "
+                    "call's system message nor its tools"
+                )
+            self.report.record(
+                S, f"A2 {label}: whether the agent bound it", NOTE, bound
             )
             if label == "echo":
                 self.echo_digest_row(fact)
