@@ -9,6 +9,7 @@ Tests cover:
 
 import asyncio
 import hashlib
+import json
 import logging
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -1494,6 +1495,56 @@ class TestReleasedRestoreSource:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        ("fingerprint", "warned"),
+        [
+            (json.dumps({"cancelled_creation_generation": 2}), True),
+            ({"cancelled_creation_generation": 2}, True),
+            (json.dumps({"runtime_status": "creating"}), False),
+            (None, False),
+        ],
+        ids=["cancelled-json", "cancelled-object", "not-cancelled", "none"],
+    )
+    async def test_a_chain_that_stops_at_a_cancelled_restore_warns(
+        self, caplog, fingerprint, warned
+    ):
+        # A released; B (WORKSPACE_RUNTIME), the Pod of A's restore, was lost
+        # and put back to sleep, which cancelled its restore reservation. The
+        # cancellation re-claimed it, so the read by A's suspension finds
+        # nothing; B's settled suspension was handed off from that
+        # cancellation and says so in its lifecycle fingerprint.
+        svc = make_service()
+        retired = settled_suspension(CLEANUP_ID)
+        if fingerprint is not None:
+            retired["lifecycle_fingerprint"] = fingerprint
+        self._first_attempt(
+            svc,
+            record_runtime=RELEASED_RUNTIME,
+            suspensions={
+                RELEASED_RUNTIME: settled_suspension(RELEASED_SUSPENSION),
+                WORKSPACE_RUNTIME: retired,
+            },
+            restores={},
+        )
+
+        with caplog.at_level(logging.WARNING, logger=suspension_module.__name__):
+            assert await svc.restore_workspace("some-job-id") is True
+
+        assert self._expected_checksum(svc) is None
+        warnings = [
+            r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+        ]
+        assert warnings == (
+            [
+                "The restore of job some-job-id cannot follow a cancelled restore "
+                "back to its released archive; it is restored without the "
+                "release's checksum"
+            ]
+            if warned
+            else []
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         ("chain", "expected"),
         [
             (one_step_chain(), "abc"),
@@ -1847,6 +1898,203 @@ class TestRestoreCreation:
         )
         provisioner.release_workspace_restore_work.assert_awaited_once()
 
+    @staticmethod
+    def _new_pod_refused(svc, pod):
+        """B's first attestation is refused; the read after it finds ``pod``."""
+        provisioner = svc._container_provisioner
+        provisioner.attest_workspace_runtime.side_effect = (
+            suspension_module.WorkspaceRuntimeAuthorityError(
+                "workspace Pod is not exactly Kubernetes-ready"
+            )
+        )
+        provisioner.read_workspace_pod.return_value = pod
+        svc._extract_snapshot = AsyncMock(return_value=True)
+        return provisioner
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "pod",
+        [
+            observed_pod(terminating=True),
+            observed_pod(phase="Failed"),
+            observed_pod(phase="Succeeded"),
+        ],
+        ids=["terminating", "failed", "succeeded"],
+    )
+    async def test_a_lost_pod_is_retired_after_its_work_is_released(
+        self, restore_record, pod
+    ):
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = self._new_pod_refused(svc, pod)
+        order = []
+
+        async def release(*_args, **_kwargs):
+            order.append("restore work released")
+            return True
+
+        async def prepare(*_args, **_kwargs):
+            order.append("cleanup intent prepared")
+            return {"id": CLEANUP_ID, "intent_generation": 4}
+
+        provisioner.release_workspace_restore_work.side_effect = release
+        provisioner.prepare_workspace_cleanup_intent.side_effect = prepare
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod failed to start",
+            max_attempts=ANY,
+        )
+        assert order == ["restore work released", "cleanup intent prepared"]
+        provisioner.prepare_workspace_cleanup_intent.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id"),
+            expected_runtime_incarnation=SUCCESSOR_RUNTIME,
+            target_disposition="suspended",
+            reclaim_shared_resources=False,
+            suspended_at=ANY,
+            snapshot_restore_required=True,
+            admission_source="explicit",
+        )
+        suspended_at = provisioner.prepare_workspace_cleanup_intent.await_args.kwargs[
+            "suspended_at"
+        ]
+        assert datetime.fromisoformat(suspended_at).utcoffset() == timedelta(0)
+        provisioner.reconcile_workspace_cleanup_intent.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id"),
+            expected_runtime_incarnation=SUCCESSOR_RUNTIME,
+            intent_generation=4,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_pod_that_may_still_start_is_not_retired(self, restore_record):
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = self._new_pod_refused(svc, observed_pod(phase="Pending"))
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_not_awaited()
+        provisioner.release_workspace_restore_work.assert_awaited_once()
+        provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+        provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("branch", "pod"),
+        [
+            ("creation-settled", None),
+            ("creation-settled", observed_pod(uid=WORKSPACE_RUNTIME)),
+            ("creation-settled", "404"),
+            ("creation-cut-off", None),
+            ("creation-cut-off", observed_pod(uid=WORKSPACE_RUNTIME)),
+        ],
+        ids=[
+            "settled-no-pod",
+            "settled-another-pod",
+            "settled-attestation-404",
+            "cut-off-no-pod",
+            "cut-off-another-pod",
+        ],
+    )
+    async def test_a_pod_whose_object_is_gone_is_counted_and_not_retired(
+        self, restore_record, branch, pod
+    ):
+        # No cleanup settles a Pod without its process-zero receipt, which a
+        # vanished object never gives: it is counted, up to the hold.
+        svc = make_service()
+        provisioner = svc._container_provisioner
+        if branch == "creation-settled":
+            configure_job_restore(svc)
+            if pod == "404":
+                try:
+                    raise ApiException(status=404)
+                except ApiException as missing:
+                    failure = suspension_module.WorkspaceRuntimeAuthorityError(
+                        "workspace Pod authority probe failed"
+                    )
+                    failure.__cause__ = missing
+                provisioner.attest_workspace_runtime.side_effect = failure
+            else:
+                self._new_pod_refused(svc, pod)
+        else:
+            # The projection names B: only its vanished object stops it.
+            current = continued_job("created")
+            svc._db.get_job.side_effect = [current, current]
+            provisioner.get_current_workspace_creation_result.return_value = (
+                open_restore_reservation()
+            )
+            provisioner.get_workspace_creation_result.return_value = (
+                open_restore_reservation()
+            )
+            provisioner.read_workspace_pod.return_value = pod
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod failed to start",
+            max_attempts=ANY,
+        )
+        provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+        provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("prepared", "reconciled", "level", "text"),
+        [
+            (None, None, logging.INFO, "was not admitted"),
+            (
+                RuntimeError("database gone"),
+                None,
+                logging.ERROR,
+                "could not be prepared",
+            ),
+            (
+                {"id": CLEANUP_ID, "intent_generation": 4},
+                TimeoutError(),
+                logging.INFO,
+                "continues in the background",
+            ),
+            (
+                {"id": CLEANUP_ID, "intent_generation": 4},
+                RuntimeError("API gone"),
+                logging.ERROR,
+                "is finished by the cleanup sweep",
+            ),
+        ],
+        ids=["refused", "prepare-raises", "reconcile-times-out", "reconcile-raises"],
+    )
+    async def test_a_refused_retirement_does_not_raise(
+        self, restore_record, caplog, prepared, reconciled, level, text
+    ):
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = self._new_pod_refused(svc, observed_pod(phase="Failed"))
+        if isinstance(prepared, Exception):
+            provisioner.prepare_workspace_cleanup_intent.side_effect = prepared
+        else:
+            provisioner.prepare_workspace_cleanup_intent.return_value = prepared
+        if reconciled is not None:
+            provisioner.reconcile_workspace_cleanup_intent.side_effect = reconciled
+
+        with caplog.at_level(logging.INFO, logger=suspension_module.__name__):
+            assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod failed to start",
+            max_attempts=ANY,
+        )
+        provisioner.prepare_workspace_cleanup_intent.assert_awaited_once()
+        [retirement] = [r for r in caplog.records if text in r.getMessage()]
+        assert retirement.levelno == level
+        assert bool(retirement.exc_info) is (level == logging.ERROR)
+
     @pytest.mark.asyncio
     async def test_a_pod_read_that_breaks_is_not_read_as_a_pod_that_may_start(
         self, restore_record, caplog
@@ -1932,6 +2180,21 @@ class TestRestoreCreation:
             error="workspace pod failed to start",
             max_attempts=ANY,
         )
+        provisioner.claim_workspace_restore_work.assert_not_awaited()
+        # Put back to sleep at once (no restore work was claimed) only when
+        # the projection names B and B's Pod object is still there.
+        if cut == "after-the-created-write" and pod is not None and pod.terminating:
+            provisioner.prepare_workspace_cleanup_intent.assert_awaited_once_with(
+                WorkspaceOwner.job("some-job-id"),
+                expected_runtime_incarnation=SUCCESSOR_RUNTIME,
+                target_disposition="suspended",
+                reclaim_shared_resources=False,
+                suspended_at=ANY,
+                snapshot_restore_required=True,
+                admission_source="explicit",
+            )
+        else:
+            provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("since", ["settled", "cancelled"])

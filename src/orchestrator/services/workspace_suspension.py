@@ -413,8 +413,15 @@ def _open_restore_runtime(creation: Any) -> str | None:
 
 #: How many Pods put back to sleep under restore (a restore's new Pod that
 #: failed and whose suspension was settled with the marker) the search for a
-#: job restore's released archive follows before it gives up.
-RESTORE_SOURCE_MAX_STEPS = 4
+#: job restore's released archive follows before it gives up. Each lost
+#: restore Pod adds one; with the default of 5 attempts a job is held after
+#: its fifth, and Resume starts counting again.
+RESTORE_SOURCE_MAX_STEPS = 16
+
+#: How long a job restore waits for the retirement of its lost Pod
+#: (:meth:`WorkspaceSuspensionService._retire_unrestored_restore_pod`)
+#: before the background cleanup sweep finishes it.
+RESTORE_POD_RETIREMENT_TIMEOUT_SECONDS = 20
 
 
 def _unrestored_restore_runtime(creation: Any, *, operation_id: str) -> str | None:
@@ -450,6 +457,46 @@ def _restore_pod_lost(
     or B being deleted."""
     return (
         pod is None or pod.runtime_incarnation != runtime_incarnation or pod.terminating
+    )
+
+
+def _restore_pod_retirable(
+    pod: WorkspacePodObservation | None, runtime_incarnation: str
+) -> bool:
+    """Restore Pod B, counted as failed to start, can be put back to sleep:
+    B's own Pod object still exists and is being deleted or has ended
+    (``Failed`` or ``Succeeded``).
+
+    A B whose object is gone (no Pod, or another Pod under B's name) is not:
+    a cleanup settles only on B's process-zero receipt, which a vanished
+    object never gives, so its retirement would never finish. Such a B keeps
+    being counted, up to the hold.
+    """
+    return (
+        pod is not None
+        and pod.runtime_incarnation == runtime_incarnation
+        and (pod.terminating or pod.phase in {"Failed", "Succeeded"})
+    )
+
+
+def _handed_off_from_a_cancelled_creation(suspension: Any) -> bool:
+    """Whether a settled suspension was handed off from the cancellation of
+    the creation that made its Pod: the database's handoff records the
+    cancelled reservation's generation in the intent's lifecycle fingerprint
+    (``cancelled_creation_generation``)."""
+    fingerprint = (
+        suspension.get("lifecycle_fingerprint")
+        if isinstance(suspension, dict)
+        else None
+    )
+    if isinstance(fingerprint, str):
+        try:
+            fingerprint = json.loads(fingerprint)
+        except ValueError:
+            return False
+    return (
+        isinstance(fingerprint, dict)
+        and fingerprint.get("cancelled_creation_generation") is not None
     )
 
 
@@ -886,8 +933,9 @@ class WorkspaceSuspensionService:
         *,
         runtime_incarnation: str,
         error: WorkspaceRuntimeAuthorityError,
-    ) -> bool:
-        """Whether restore Pod B failed to start or no longer exists.
+    ) -> tuple[bool, WorkspacePodObservation | None]:
+        """Whether restore Pod B failed to start or no longer exists, and the
+        Pod the read observed.
 
         Asked when B's first attestation refused it. The attestation's error
         says when its read found no Pod; otherwise B is read once more with
@@ -896,17 +944,90 @@ class WorkspaceSuspensionService:
         never restart it), B gone or being deleted, or another Pod under B's
         name is a failed start. ``Pending``, ``Running`` but not Ready,
         ``Unknown`` and a read the API could not answer are not: B may still
-        start. Any other error of the read propagates.
+        start. Any other error of the read propagates. The observed Pod is
+        None when the attestation's error already said B is gone, when the
+        read found no Pod, or when the API could not answer it.
         """
         if getattr(error.__cause__, "status", None) == 404:
-            return True
+            return True, None
         try:
             pod = await self._container_provisioner.read_workspace_pod(owner)
         except _POD_READ_ERRORS:
-            return False
-        return _restore_pod_lost(pod, runtime_incarnation) or (
+            return False, None
+        failed = _restore_pod_lost(pod, runtime_incarnation) or (
             pod is not None and pod.phase in {"Failed", "Succeeded"}
         )
+        return failed, pod
+
+    async def _retire_unrestored_restore_pod(
+        self, owner: WorkspaceOwner, *, runtime_incarnation: str
+    ) -> bool:
+        """Put restore Pod B, which failed to start or was lost, back to sleep.
+
+        B never held a restored home: it is retired to ``suspended`` with the
+        restore marker and its volumes kept, as the unhealthy delete of the
+        lifecycle tick does. Its settled suspension is where the next restore
+        starts, into a new Pod; without it every later restore finds the
+        same lost B. Called after the failed attempt was counted and, when
+        this call claimed B's restore work, after that work was released: the
+        cleanup's database half fences an open restore work lease of the
+        owner under the owner's row lock.
+
+        Only for a B whose own Pod object still exists and that the job's
+        projection names (:func:`_restore_pod_retirable`): the callers check.
+
+        True when the cleanup intent was admitted. Never raises. An admitted
+        intent that does not finish within
+        :data:`RESTORE_POD_RETIREMENT_TIMEOUT_SECONDS` (a B whose containers
+        still run waits for its process zero), or whose reconcile fails, is
+        finished by the background cleanup sweep.
+        """
+        try:
+            intent = await self._container_provisioner.prepare_workspace_cleanup_intent(
+                owner,
+                expected_runtime_incarnation=runtime_incarnation,
+                target_disposition="suspended",
+                reclaim_shared_resources=False,
+                suspended_at=datetime.now(timezone.utc).isoformat(),
+                snapshot_restore_required=True,
+                admission_source="explicit",
+            )
+        except Exception:
+            logger.exception(
+                "The retirement of restore Pod %s of job %s could not be prepared",
+                runtime_incarnation,
+                owner.id,
+            )
+            return False
+        if not isinstance(intent, dict):
+            logger.info(
+                "The retirement of restore Pod %s of job %s was not admitted",
+                runtime_incarnation,
+                owner.id,
+            )
+            return False
+        try:
+            async with asyncio.timeout(RESTORE_POD_RETIREMENT_TIMEOUT_SECONDS):
+                await self._container_provisioner.reconcile_workspace_cleanup_intent(
+                    owner,
+                    expected_runtime_incarnation=runtime_incarnation,
+                    intent_generation=int(intent["intent_generation"]),
+                )
+        except TimeoutError:
+            logger.info(
+                "The retirement of restore Pod %s of job %s continues in the "
+                "background",
+                runtime_incarnation,
+                owner.id,
+            )
+        except Exception:
+            logger.exception(
+                "The retirement of restore Pod %s of job %s is finished by the "
+                "cleanup sweep",
+                runtime_incarnation,
+                owner.id,
+            )
+        return True
 
     # =========================================================================
     # Suspend: snapshot → delete pod
@@ -1347,6 +1468,14 @@ class WorkspaceSuspensionService:
         raises is not caught here: it propagates, and the restore fails and
         counts the attempt as ``"restore exception"``. A is returned only
         when the chain reaches the restore's own suspension or reservation.
+
+        A restore reservation that was cancelled cannot be followed: its
+        cancellation re-claims it, so the read by the suspension it was made
+        for finds nothing, and no read shows which suspension that was. When
+        the chain stops at such a missing reservation and the Pod a first
+        attempt starts from was put back to sleep by the cancellation of its
+        creation (:func:`_handed_off_from_a_cancelled_creation`, read on its
+        settled suspension), one WARNING says so.
         """
         record = idle_release_from_context(context)
         if record is None or record.phase != "released":
@@ -1390,6 +1519,21 @@ class WorkspaceSuspensionService:
                 restore, operation_id=suspension_id
             )
             if next_runtime is None:
+                if (
+                    restore is None
+                    and retired_runtime is not None
+                    and _handed_off_from_a_cancelled_creation(
+                        await self._container_provisioner.get_settled_workspace_suspension(
+                            owner, expected_runtime_incarnation=retired_runtime
+                        )
+                    )
+                ):
+                    logger.warning(
+                        "The restore of job %s cannot follow a cancelled restore "
+                        "back to its released archive; it is restored without "
+                        "the release's checksum",
+                        owner.id,
+                    )
                 return None
             runtime = next_runtime
         logger.warning(
@@ -1423,8 +1567,11 @@ class WorkspaceSuspensionService:
         the Pod right now (nothing counted). A creation a restart cut off is
         continued in its own reservation. A new Pod that may still start
         (``Pending``) counts nothing; one that failed or is gone counts
-        ("workspace pod failed to start"). A snapshot store that cannot be
-        reached counts as "snapshot store unavailable".
+        ("workspace pod failed to start"). While its Pod object still exists
+        and the projection names it, it is also put back to sleep with the
+        marker (:meth:`_retire_unrestored_restore_pod`), so that the next
+        restore starts from its suspension into a new Pod. A snapshot store
+        that cannot be reached counts as "snapshot store unavailable".
         """
         if not self.is_enabled or not self._db:
             return False
@@ -1462,6 +1609,9 @@ class WorkspaceSuspensionService:
         # One counted attempt per call, even when its own write fails.
         attempt_recorded = False
         restore_owner: WorkspaceOwner | None = None
+        # Restore Pod B, counted as failed to start: retired after its
+        # restore work is released (``finally``).
+        retire_runtime: str | None = None
         try:
             ssh_host = None
             # Pod vs VM decides the extract scope below: a pod extract runs as
@@ -1606,6 +1756,24 @@ class WorkspaceSuspensionService:
                                 error=error_msg,
                                 max_attempts=container_restore_max_attempts(),
                             )
+                            # No restore work was claimed here. B is put back
+                            # to sleep (which also cancels the open
+                            # reservation) only when the projection names it
+                            # and its Pod object is still there. A B bound
+                            # before the projection named it (the cut came
+                            # after the bind) is refused by the cleanup, and
+                            # the cancellation it asks first is never
+                            # finished; a B whose object is gone never gives
+                            # the process-zero receipt a cleanup settles on.
+                            # Both keep being counted, up to the hold.
+                            if _captured_workspace_runtime(
+                                ws_ctx
+                            ) == bound_runtime and _restore_pod_retirable(
+                                pod, bound_runtime
+                            ):
+                                await self._retire_unrestored_restore_pod(
+                                    owner, runtime_incarnation=bound_runtime
+                                )
                             return False
                     # The same claimant re-enters the same reservation: a
                     # creation that was cut off takes over the Pod it made.
@@ -1733,11 +1901,15 @@ class WorkspaceSuspensionService:
                         # B is not Running and Ready. A B that failed or is
                         # gone is a failed attempt; one that may still start
                         # is continued by a later wake.
-                        if not await self._restore_pod_failed_to_start(
+                        (
+                            failed_to_start,
+                            observed_pod,
+                        ) = await self._restore_pod_failed_to_start(
                             restore_owner,
                             runtime_incarnation=str(restored_runtime),
                             error=exc,
-                        ):
+                        )
+                        if not failed_to_start:
                             logger.info(
                                 "The workspace Pod of job %s is not ready for "
                                 "its restore yet: %s",
@@ -1754,6 +1926,11 @@ class WorkspaceSuspensionService:
                             error=error_msg,
                             max_attempts=container_restore_max_attempts(),
                         )
+                        # The projection names B here; B is put back to
+                        # sleep (``finally``) only while its Pod object is
+                        # still there.
+                        if _restore_pod_retirable(observed_pod, str(restored_runtime)):
+                            retire_runtime = str(restored_runtime)
                         return False
 
                     async def mutation_authority() -> WorkspaceRuntimeAttestation:
@@ -1888,6 +2065,10 @@ class WorkspaceSuspensionService:
                     restore_owner,
                     restore_work=restore_work,
                     claimant=restore_claimant,
+                )
+            if retire_runtime is not None and restore_owner is not None:
+                await self._retire_unrestored_restore_pod(
+                    restore_owner, runtime_incarnation=retire_runtime
                 )
 
     async def _finish_container_thread_restore(
