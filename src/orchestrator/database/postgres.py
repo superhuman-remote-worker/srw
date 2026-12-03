@@ -1208,6 +1208,32 @@ def _stateless_runtime_creation_context(
     return metadata, workspace, runtime, marker
 
 
+def _settled_preserved_cleanup_matches(
+    intent: Any, *, runtime: str, target: str
+) -> bool:
+    """One cleanup record settled ``target`` for exactly ``runtime``, keeping storage.
+
+    The per-record proof both restore-predecessor shapes share: the record names
+    the exact Pod, preserved the shared resources, captured them, and settled
+    after its cleanup and projection completed.
+    """
+
+    return bool(
+        str(intent["runtime_incarnation"]) == runtime
+        and str(intent["pod_uid"]) == runtime
+        and intent["target_disposition"] == target
+        and intent["resource_policy"] == "preserve"
+        and intent["reclaim_shared_resources"] is False
+        and intent["result_kind"] == "settled"
+        and intent["phase"] == "settled"
+        and intent["settled_at"] is not None
+        and intent["cleanup_completed_at"] is not None
+        and intent["projection_transaction_id"] is not None
+        and intent["capture_complete"] is True
+        and intent["resources_captured_at"] is not None
+    )
+
+
 def _restore_predecessor_location(
     source: Any, metadata: dict[str, Any]
 ) -> dict[str, Any] | None:
@@ -24743,12 +24769,7 @@ class PostgresDB:
             (None, "deleted"),
         }:
             return None
-        latest = await conn.fetchrow(
-            "SELECT * FROM managed_repository_workspace_cleanup_intents "
-            "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
-            "ORDER BY intent_generation DESC LIMIT 1 FOR UPDATE",
-            thread_uuid,
-        )
+        latest = await self._latest_workspace_cleanup_intent_on_conn(conn, thread_uuid)
         if latest is None:
             return None
         derived = dict(latest) if runtime is None else None
@@ -24779,20 +24800,13 @@ class PostgresDB:
         for intent, target in ((source, "suspended"), (derived, "deleted")):
             if intent is None:
                 continue
+            # A suspension and its cleared projection belong to the restore's
+            # own generation and carry the restore flag themselves.
             if (
                 str(intent["thread_runtime_generation"]) != generation
-                or str(intent["runtime_incarnation"]) != expected_runtime
-                or str(intent["pod_uid"]) != expected_runtime
-                or intent["target_disposition"] != target
-                or intent["resource_policy"] != "preserve"
-                or intent["reclaim_shared_resources"] is not False
-                or intent["result_kind"] != "settled"
-                or intent["phase"] != "settled"
-                or intent["settled_at"] is None
-                or intent["cleanup_completed_at"] is None
-                or intent["projection_transaction_id"] is None
-                or intent["capture_complete"] is not True
-                or intent["resources_captured_at"] is None
+                or not _settled_preserved_cleanup_matches(
+                    intent, runtime=expected_runtime, target=target
+                )
                 or intent["snapshot_restore_required"] is not True
             ):
                 return None
@@ -24813,18 +24827,8 @@ class PostgresDB:
                     )
                 )
             )
-            or await conn.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents "
-                "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
-                "AND settled_at IS NULL)",
-                thread_uuid,
-            )
-            or not await conn.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM managed_repository_process_zero_receipts "
-                "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
-                "AND provisioner='k8s' AND runtime_incarnation=$2)",
-                thread_uuid,
-                expected_runtime,
+            or not await self._restore_owner_proofs_on_conn(
+                conn, thread_uuid, runtime=expected_runtime
             )
         ):
             return None
@@ -24832,6 +24836,40 @@ class PostgresDB:
         if location is None:
             return None
         return {**dict(source), "resource_location": location}, derived
+
+    @staticmethod
+    async def _latest_workspace_cleanup_intent_on_conn(conn, thread_uuid: UUID):
+        """Lock and read the owner's latest workspace-container cleanup record."""
+
+        return await conn.fetchrow(
+            "SELECT * FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
+            "ORDER BY intent_generation DESC LIMIT 1 FOR UPDATE",
+            thread_uuid,
+        )
+
+    @staticmethod
+    async def _restore_owner_proofs_on_conn(
+        conn, thread_uuid: UUID, *, runtime: str
+    ) -> bool:
+        """No cleanup of the owner is still open, and ``runtime`` reached process zero."""
+
+        if await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
+            "AND settled_at IS NULL)",
+            thread_uuid,
+        ):
+            return False
+        return bool(
+            await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM managed_repository_process_zero_receipts "
+                "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
+                "AND provisioner='k8s' AND runtime_incarnation=$2)",
+                thread_uuid,
+                runtime,
+            )
+        )
 
     async def _stateless_end_restore_predecessor_on_conn(
         self,
@@ -24854,39 +24892,17 @@ class PostgresDB:
         """
         if workspace.get("status") != "deleted":
             return None
-        latest = await conn.fetchrow(
-            "SELECT * FROM managed_repository_workspace_cleanup_intents "
-            "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
-            "ORDER BY intent_generation DESC LIMIT 1 FOR UPDATE",
-            thread_uuid,
-        )
+        # The owner's latest record must itself be End's deletion of this Pod:
+        # End leaves no newer record, and its Pod had no volume.
+        latest = await self._latest_workspace_cleanup_intent_on_conn(conn, thread_uuid)
         if (
             latest is None
-            or str(latest["runtime_incarnation"]) != expected_runtime
-            or str(latest["pod_uid"]) != expected_runtime
             or latest["pvc_uid"] is not None
-            or latest["target_disposition"] != "deleted"
-            or latest["resource_policy"] != "preserve"
-            or latest["reclaim_shared_resources"] is not False
-            or latest["result_kind"] != "settled"
-            or latest["phase"] != "settled"
-            or latest["settled_at"] is None
-            or latest["cleanup_completed_at"] is None
-            or latest["projection_transaction_id"] is None
-            or latest["capture_complete"] is not True
-            or latest["resources_captured_at"] is None
-            or await conn.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents "
-                "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
-                "AND settled_at IS NULL)",
-                thread_uuid,
+            or not _settled_preserved_cleanup_matches(
+                latest, runtime=expected_runtime, target="deleted"
             )
-            or not await conn.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM managed_repository_process_zero_receipts "
-                "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
-                "AND provisioner='k8s' AND runtime_incarnation=$2)",
-                thread_uuid,
-                expected_runtime,
+            or not await self._restore_owner_proofs_on_conn(
+                conn, thread_uuid, runtime=expected_runtime
             )
         ):
             return None
@@ -24894,7 +24910,9 @@ class PostgresDB:
         if location is None:
             return None
         deletion = {**dict(latest), "resource_location": location}
-        return deletion, deletion
+        # Two separate objects: a caller that changes the source must not change
+        # the receipt.
+        return deletion, {**deletion, "resource_location": dict(location)}
 
     async def get_stateless_thread_workspace_restore_predecessor(
         self,

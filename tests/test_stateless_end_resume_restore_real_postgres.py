@@ -193,6 +193,79 @@ async def test_end_then_resume_extracts_the_end_snapshot(database, actor, monkey
 
 
 @pytest.mark.asyncio
+async def test_a_second_end_and_resume_restores_from_the_second_snapshot(
+    database, actor, monkeypatch
+):
+    case = await ready_session_without_volume(database, actor, monkeypatch)
+    pod_a = case.pod_uid
+    assert await end(case, database) == {"status": "ended"}
+    assert await initial.resume_case(database, case, actor)
+    assert (await ensure_passes(case, database))[-1].outcome == EnsureOutcome.READY
+    pod_b = case.cluster.objects["pod"].metadata.uid
+    assert pod_b != pod_a
+
+    assert await end(case, database) == {"status": "ended"}
+    ended = metadata(await database.get_thread(case.thread_id))
+    assert ended["_stateless_workspace_retirement_settled"]["runtime_incarnation"] == (
+        pod_b
+    )
+    assert case.snapshots.capture_vm_snapshot.await_count == 2
+    end_a, end_b = await cleanup_intents(database, case.thread_id)
+    assert str(end_a["pod_uid"]) == pod_a and str(end_b["pod_uid"]) == pod_b
+    assert end_b["result_kind"] == "settled"
+
+    assert await initial.resume_case(database, case, actor)
+    creation = metadata(await database.get_thread(case.thread_id))[
+        "workspace_container"
+    ]["_runtime_creation"]
+    assert creation["replaces_uid"] == pod_b
+    assert (
+        await database.get_stateless_thread_workspace_restore_predecessor(
+            case.thread_id, generation=creation["generation"]
+        )
+    )["id"] == end_b["id"]
+    # A marker that named the first Pod would find no predecessor: A's
+    # deletion is no longer the owner's latest record.
+    await database.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata, "
+        "'{workspace_container,_runtime_creation,replaces_uid}', to_jsonb($2::text)) "
+        "WHERE id=$1::uuid",
+        case.thread_id,
+        pod_a,
+    )
+    assert (
+        await database.get_stateless_thread_workspace_restore_predecessor(
+            case.thread_id, generation=creation["generation"]
+        )
+        is None
+    )
+    await database.execute(
+        "UPDATE threads SET metadata=jsonb_set(metadata, "
+        "'{workspace_container,_runtime_creation,replaces_uid}', to_jsonb($2::text)) "
+        "WHERE id=$1::uuid",
+        case.thread_id,
+        pod_b,
+    )
+
+    passes = await ensure_passes(case, database)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    pod_c = case.cluster.objects["pod"].metadata.uid
+    assert pod_c not in {pod_a, pod_b}
+    workspace = metadata(await database.get_thread(case.thread_id))[
+        "workspace_container"
+    ]
+    assert workspace["status"] == "ready"
+    assert workspace["_runtime_incarnation"] == pod_c
+    assert case.suspension._extract_snapshot.await_count == 2
+    assert case.cluster.pod_create_calls == 3
+    restore = await case.provisioner.get_current_workspace_creation_result(
+        case.owner, operation_kind="restore"
+    )
+    assert restore["claimed_by"] == f"container-restore:{end_b['id']}"
+    assert await cleanup_intents(database, case.thread_id) == [end_a, end_b]
+
+
+@pytest.mark.asyncio
 async def test_restore_after_end_is_refused_while_the_old_pod_is_not_proven_gone(
     database, actor, monkeypatch
 ):
@@ -251,7 +324,15 @@ async def test_restore_after_end_is_refused_while_the_old_pod_is_not_proven_gone
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["unsettled_intent", "no_process_zero"])
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        "unsettled_intent",
+        "no_process_zero",
+        "attempted_marker",
+        "settled_reclaim",
+    ],
+)
 async def test_restore_lookup_refuses_an_end_deletion_that_does_not_prove_the_pod_gone(
     database, actor, monkeypatch, refusal
 ):
@@ -285,12 +366,50 @@ async def test_restore_lookup_refuses_an_end_deletion_that_does_not_prove_the_po
             case.pod_uid,
             end_intent["resource_location"],
         )
-    else:
+    elif refusal == "no_process_zero":
         await database.execute(
             "DELETE FROM managed_repository_process_zero_receipts "
             "WHERE owner_id=$1::uuid AND scope='workspace_container'",
             case.thread_id,
         )
+    elif refusal == "attempted_marker":
+        # The one-shot create was already attempted: no second Pod from it.
+        await database.execute(
+            "UPDATE threads SET metadata=jsonb_set(metadata, "
+            "'{workspace_container,_runtime_creation,attempted}', 'true'::jsonb) "
+            "WHERE id=$1::uuid",
+            case.thread_id,
+        )
+    else:
+        # A settled terminal reclaim of the same Pod is the latest record: it
+        # settled, but it did not preserve the Pod's storage for a restore.
+        reclaim = await database.fetchval(
+            "INSERT INTO managed_repository_workspace_cleanup_intents ("
+            "owner_kind, owner_id, thread_runtime_generation, scope, "
+            "runtime_incarnation, target_disposition, resource_policy, "
+            "reclaim_shared_resources, pod_uid, capture_complete, "
+            "resources_captured_at, resource_location, phase) "
+            "VALUES ('thread', $1::uuid, $2::uuid, 'workspace_container', $3::uuid, "
+            "'deleted', 'terminal_reclaim', true, $3::uuid, true, now(), $4::jsonb, "
+            "'captured') RETURNING id",
+            case.thread_id,
+            str(resumed["runtime_generation"]),
+            case.pod_uid,
+            end_intent["resource_location"],
+        )
+        assert (
+            await database.execute(
+                "UPDATE managed_repository_workspace_cleanup_intents "
+                "SET result_kind='settled', phase='settled', "
+                "cleanup_completed_at=now(), settled_at=now() WHERE id=$1",
+                reclaim,
+            )
+            == "UPDATE 1"
+        )
+        latest = (await cleanup_intents(database, case.thread_id))[-1]
+        assert latest["id"] == reclaim
+        assert latest["result_kind"] == "settled"
+        assert latest["projection_transaction_id"] is not None
     before = await database.get_thread(case.thread_id)
     assert (
         await database.get_stateless_thread_workspace_restore_predecessor(
