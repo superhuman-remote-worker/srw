@@ -28,6 +28,9 @@ from orchestrator.services.managed_repository_authority import (
 )
 
 from orchestrator.services import resolve_ssh_key_path
+from orchestrator.services.container_idle_release_store import (
+    open_release_of_current_pod,
+)
 from orchestrator.services.container_idle_settings import (
     container_restore_max_attempts,
 )
@@ -44,6 +47,7 @@ from orchestrator.services.container_provisioner import (
 from orchestrator.services.ide_proxy import contain_ide_status_for, contained_ide_status
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
+    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
     read_restore_record,
     record_restore_attempt,
     reset_restore_hold,
@@ -256,8 +260,9 @@ def ide_workspace_wake_state(
     """What the job's own workspace means for its IDE, or None.
 
     Built from the wake's predicate (``job_workspace_needs_wake``), the job
-    API's view (``container_job_lifecycle_view``) and the hold flag the view
-    reads; the first rule that matches answers:
+    API's view (``container_job_lifecycle_view``), the hold flag the view
+    reads and, for a Pod being retired, the restore marker and the open
+    release record the predicate reads; the first rule that matches answers:
 
     1. A finished job: None; its IDE prepares its own Pod, as before.
     2. The predicate says the workspace needs no wake: None (the VM tier, a
@@ -270,11 +275,18 @@ def ide_workspace_wake_state(
        would block the IDE's own Pod for good. The job view still shows
        such a hold.
     4. The view's ``suspended``: ``asleep``; ``waking``: ``starting``;
-       ``releasing`` of a workspace whose settle was admitted
-       (``retiring_process_zero``): ``starting``.
-    5. Anything else: None. A ``ready`` Pod without the marker under an open
-       release record is live (the IDE socket's lease keeps it), and the wake
-       cannot restore a row the view holds without a hold.
+       ``releasing`` of a ``retiring_process_zero`` workspace that is asleep
+       once its Pod is gone: ``starting``. That is a record with the marker
+       (a restore's lost Pod being retired, or a settle that already wrote
+       it) or with an open release record of that Pod
+       (``open_release_of_current_pod``: a release's admitted settle, which
+       writes the marker only once the Pod is gone).
+    5. Anything else: None. A Pod retired for another reason (the older
+       automatic cleanup, the idle Pod release of an installation that keeps
+       the switch off) is not put to sleep, so the IDE answers as it did
+       before it woke the job's workspace. A ``ready`` Pod without the marker
+       under an open release record is live (the IDE socket's lease keeps
+       it), and the wake cannot restore a row the view holds without a hold.
     """
     if job.get("status") in _FINISHED_JOB_STATUSES:
         return None
@@ -298,6 +310,10 @@ def ide_workspace_wake_state(
         state == "releasing"
         and isinstance(workspace, dict)
         and workspace.get("status") == "retiring_process_zero"
+        and (
+            workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+            or open_release_of_current_pod(context) is not None
+        )
     ):
         return "starting"
     return None

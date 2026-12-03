@@ -2110,6 +2110,7 @@ async def test_start_session_refuses_before_it_can_spend(service_factory, monkey
 WAKE_JOB = "6f1f2a51-58d3-4c55-9a3c-1d6a7c2b9e01"
 WAKE_PARENT = "8e7d6c5b-4a39-4281-9f0e-1d2c3b4a5f6e"
 WAKE_POD = "0b5a4c1e-4f7e-4e0e-9a51-2c1a3d4e5f60"
+WAKE_OTHER_POD = "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a"
 RESTORE_MARKER = "_snapshot_restore_required"
 
 WORKSPACE_RESTORING = {
@@ -2175,16 +2176,16 @@ def _hold():
     }
 
 
-def _open_release(*, seconds_ago=10):
-    """A release record of the current Pod, recorded ``seconds_ago``."""
+def _open_release(*, seconds_ago=10, phase="captured", pod=WAKE_POD):
+    """A release record of ``pod`` (the current Pod), recorded ``seconds_ago``."""
     recorded = datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
     return {
         "release_id": "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d",
-        "phase": "captured",
+        "phase": phase,
         "wait_status": "pending_review",
         "episode_id": "6a2b4c8d-1e3f-4a5b-9c7d-8e0f1a2b3c4d",
         "episode_revision": 1,
-        "runtime_incarnation": WAKE_POD,
+        "runtime_incarnation": pod,
         "workspace_generation": "9b8a7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
         "ssh_host_key_fingerprint": "SHA256:" + "R" * 43,
         "recorded_at": recorded.isoformat(),
@@ -2366,10 +2367,32 @@ def _calls(rec, name):
             id="creating-marker",
         ),
         pytest.param(_waiting_job(ws=_asleep()), "asleep", id="suspended-marker"),
+        # A Pod retired for another reason than a release (the older automatic
+        # cleanup, the idle Pod release of an installation that keeps the
+        # switch off): the workspace is not going to sleep, and the IDE
+        # answers as it did before it woke the job's workspace.
         pytest.param(
             _waiting_job(ws=_ws("retiring_process_zero")),
+            None,
+            id="retiring-for-another-reason",
+        ),
+        pytest.param(
+            _waiting_job(
+                ws=_ws("retiring_process_zero"),
+                idle_release=_open_release(phase="settling", pod=WAKE_OTHER_POD),
+            ),
+            None,
+            id="retiring-under-a-release-of-another-pod",
+        ),
+        # A release's admitted settle: the database wrote retiring_process_zero
+        # for the record's Pod; the marker comes with the settled suspension.
+        pytest.param(
+            _waiting_job(
+                ws=_ws("retiring_process_zero"),
+                idle_release=_open_release(phase="settling"),
+            ),
             "starting",
-            id="retiring",
+            id="retiring-under-its-release-settle",
         ),
         # A restore whose new Pod was lost, being put back to sleep: the
         # marker stays while the retirement waits for the Pod to stop.
@@ -2615,6 +2638,57 @@ async def test_a_status_poll_where_the_browser_ide_is_contained_writes_nothing(
     assert result == await _status_without_the_wake(svc, WAKE_JOB)
     assert await svc.start_session(WAKE_JOB) == contained_ide_status()
     assert wake_recorders.order == []
+
+
+def _retired_for_another_reason():
+    """A waiting job whose Pod the older automatic cleanup, or the idle Pod
+    release of an installation that keeps the switch off, is removing: no
+    marker and no release record of that Pod; the snapshot it had stays."""
+    return _waiting_job(ws=_ws("retiring_process_zero"), snapshot=POD_SNAPSHOT)
+
+
+@pytest.mark.asyncio
+async def test_status_of_a_workspace_retired_for_another_reason_answers_as_before(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    _serve(svc, _retired_for_another_reason())
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    # Not "restoring": the Cockpit's pollers do not follow an "available"
+    # that comes after one once the Pod is deleted.
+    assert result == {
+        "status": "available",
+        "code_server_url": None,
+        "snapshot_type": "pod",
+    }
+    assert result == await _status_without_the_wake(svc, WAKE_JOB)
+    assert wake_recorders.order == []
+    wake_recorders.acquire.assert_not_awaited()
+    wake_recorders.wake.assert_not_awaited()
+    assert _store_saw_only_reads(svc)
+
+
+@pytest.mark.asyncio
+async def test_start_on_a_workspace_retired_for_another_reason_prepares_the_ide_pod(
+    wake_service, wake_recorders, browser_ide_transport_available
+):
+    svc = wake_service
+    _serve(svc, _retired_for_another_reason())
+    _admit_the_ide_pod(svc)
+
+    result = await svc.start_session(WAKE_JOB)
+    await asyncio.sleep(0)
+
+    # The IDE's own Pod, as before the IDE woke the job's workspace.
+    assert result["status"] == "restoring"
+    assert result.get("restore_type") != "workspace"
+    assert wake_recorders.order == []
+    wake_recorders.acquire.assert_not_awaited()
+    wake_recorders.wake.assert_not_awaited()
+    svc._db.begin_managed_ide_restore_attempt.assert_awaited_once()
+    svc._restore_session.assert_awaited_once()
 
 
 @pytest.mark.asyncio

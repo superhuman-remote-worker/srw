@@ -33,6 +33,7 @@ from orchestrator.services.container_idle_release import (
 from orchestrator.services.container_idle_release_store import record_idle_release
 from orchestrator.services.container_provisioner import DEFAULT_NETWORK_TIER
 from orchestrator.services.ide_access_lease import IdeAccessLease
+from orchestrator.services.ide_session import ide_workspace_wake_state
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
@@ -913,6 +914,11 @@ async def test_resume_while_the_release_settles_is_queued_then_restored(
         assert settling["context"]["idle_release"]["phase"] == "settling"
         workspace = settling["context"]["workspace_container"]
         assert workspace["status"] == "retiring_process_zero"
+        # The admitted settle shows the open record of the Pod; the marker
+        # comes with the settled suspension. The IDE shows the workspace
+        # being started from the record.
+        assert workspace.get("_snapshot_restore_required") is not True
+        assert ide_workspace_wake_state(settling) == "starting"
 
         # A person's Resume, through the Resume control.
         result = await asyncio.wait_for(
