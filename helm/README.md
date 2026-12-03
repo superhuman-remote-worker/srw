@@ -2102,6 +2102,56 @@ first-run wizard is off, so the user menu has no **About & What's new** entry.
 Homes that already hold the sample files keep them. Details:
 [Bundled Nextcloud sign-in and new accounts](#bundled-nextcloud-sign-in-and-new-accounts).
 
+### Workspaces wait for their network policy, and a network without internet (0.5.0)
+
+Since 0.5.0 every container workspace waits in its `canary-wait` init
+container until its NetworkPolicy is in force
+([Workspace start-up check](#workspace-start-up-check)), and each Job and
+Session gets its own network when it is created, one of them `no-internet`
+([Network isolation](#network-isolation),
+[Workspace defaults](#workspace-defaults)).
+
+Before upgrading:
+
+- **Check that your cluster enforces NetworkPolicy** (the CNI table under
+  [Network isolation](#network-isolation)). Otherwise no container workspace
+  starts after the upgrade. If you knowingly run without enforcement, set
+  `workspace.networkPolicy.startupGate.enabled: false`; 0.4.0 ignores the
+  key, so it can go in with the upgrade.
+- **Mirror the shim image** (`connectors.drivers.shim.image`) if you mirror
+  images: every workspace pod and the `<release>-workspace-gate` DaemonSet
+  run it, also on an installation that never ran a connector driver.
+- **Back up the databases.** Migrations 0586 to 0590 run at orchestrator
+  start; an older orchestrator does not start on a database that has them.
+- **Upgrade with your existing values first**, and change values in a second
+  upgrade: 0.4.0's schema refuses `workspace.defaults.network`.
+
+After the upgrade:
+
+- **Values that set `workspace.networkPolicy.tiers` render no `no-internet`
+  policy**, because Helm replaces a list as a whole, and SRW refuses that
+  network ("This installation has no `no-internet` network policy").
+  Nothing else changes. To offer it, add the entry with your own `except`
+  list, then upgrade again:
+
+  ```yaml
+  workspace:
+    networkPolicy:
+      tiers:
+        - name: no-internet
+          publicEgress: false
+          clusterDnsOnly: true
+          allowCallerExtraBody: false
+        # ... your existing internet-only and home-allowed entries
+  ```
+
+- **Start work on `no-internet` only after every orchestrator and agent pod
+  runs the new images.** An older orchestrator labels a workspace from its
+  project, and an older agent does not refuse its web tools.
+- Each container workspace start takes a few seconds longer: 4 to 5 seconds
+  on a single-node K3s, 3 to 4 seconds for the check itself on each node of a
+  five-node K3s cluster.
+
 ### What an upgrade leaves alone in the bundled Keycloak realm
 
 Keycloak imports the `srw` realm once, on the first install. Some realm
