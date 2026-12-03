@@ -1208,6 +1208,31 @@ def _stateless_runtime_creation_context(
     return metadata, workspace, runtime, marker
 
 
+def _restore_predecessor_location(
+    source: Any, metadata: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The predecessor's location, when the thread is still bound to its backing."""
+
+    try:
+        location = _strict_json_object(
+            source["resource_location"], label="restore predecessor location"
+        )
+    except RuntimeError:
+        return None
+    backing_kind = "pvc" if source["pvc_uid"] is not None else "pod"
+    backing_uid = source["pvc_uid"] or source["pod_uid"]
+    binding = metadata.get("_workspace_binding")
+    if (
+        not location.get("namespace")
+        or not isinstance(binding, dict)
+        or binding.get("kind") != "remote"
+        or binding.get("backing_id")
+        != f"k8s-{backing_kind}:{location['namespace']}:{backing_uid}"
+    ):
+        return None
+    return location
+
+
 def _advisory_identity_bytes(value: object) -> bytes:
     """Canonical identity bytes for UUID-backed advisory-lock resources."""
 
@@ -24675,7 +24700,14 @@ class PostgresDB:
         generation: str,
         expected_runtime: str,
     ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
-        """Resolve suspended A, or its exact cleared projection, under owner lock."""
+        """Resolve the settled predecessor A a restore replaces, under owner lock.
+
+        Two sources are accepted: suspended A, or its exact cleared projection
+        (the derived receipt); and the settled deletion a soft End left for A
+        (``_stateless_end_restore_predecessor_on_conn``). Returns the source
+        and the settled receipt that cleared A's runtime from the projection,
+        or None as the receipt while suspended A is still projected.
+        """
         try:
             metadata, workspace, runtime, marker = _stateless_runtime_creation_context(
                 row
@@ -24689,9 +24721,27 @@ class PostgresDB:
             or marker["attempted"] is not False
             or marker["replaces_uid"] != expected_runtime
             or workspace.get("_snapshot_restore_required") is not True
-            or (runtime, workspace.get("status"))
-            not in {(expected_runtime, "suspended"), (None, "deleted")}
         ):
+            return None
+        if runtime is None and not await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
+            "AND runtime_incarnation=$2::uuid AND target_disposition='suspended' "
+            "AND result_kind='settled')",
+            thread_uuid,
+            expected_runtime,
+        ):
+            return await self._stateless_end_restore_predecessor_on_conn(
+                conn,
+                thread_uuid,
+                metadata,
+                workspace,
+                expected_runtime=expected_runtime,
+            )
+        if (runtime, workspace.get("status")) not in {
+            (expected_runtime, "suspended"),
+            (None, "deleted"),
+        }:
             return None
         latest = await conn.fetchrow(
             "SELECT * FROM managed_repository_workspace_cleanup_intents "
@@ -24778,24 +24828,73 @@ class PostgresDB:
             )
         ):
             return None
-        try:
-            location = _strict_json_object(
-                source["resource_location"], label="restore predecessor location"
-            )
-        except RuntimeError:
-            return None
-        backing_kind = "pvc" if source["pvc_uid"] is not None else "pod"
-        backing_uid = source["pvc_uid"] or source["pod_uid"]
-        binding = metadata.get("_workspace_binding")
-        if (
-            not location.get("namespace")
-            or not isinstance(binding, dict)
-            or binding.get("kind") != "remote"
-            or binding.get("backing_id")
-            != f"k8s-{backing_kind}:{location['namespace']}:{backing_uid}"
-        ):
+        location = _restore_predecessor_location(source, metadata)
+        if location is None:
             return None
         return {**dict(source), "resource_location": location}, derived
+
+    async def _stateless_end_restore_predecessor_on_conn(
+        self,
+        conn,
+        thread_uuid: UUID,
+        metadata: dict[str, Any],
+        workspace: dict[str, Any],
+        *,
+        expected_runtime: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Resolve the settled deletion a soft End left for the Pod it retired.
+
+        End of a Pod without a volume captures a strict snapshot, records the
+        Pod's process zero, deletes it and settles its cleanup intent; the
+        projection keeps no runtime. That settled deletion is both the source
+        the restore names and the receipt that cleared the runtime. Anything
+        that does not prove that exact Pod gone answers None: a newer or
+        unsettled intent, a reclaim, a volume, a missing process-zero receipt,
+        or a binding that names another backing.
+        """
+        if workspace.get("status") != "deleted":
+            return None
+        latest = await conn.fetchrow(
+            "SELECT * FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
+            "ORDER BY intent_generation DESC LIMIT 1 FOR UPDATE",
+            thread_uuid,
+        )
+        if (
+            latest is None
+            or str(latest["runtime_incarnation"]) != expected_runtime
+            or str(latest["pod_uid"]) != expected_runtime
+            or latest["pvc_uid"] is not None
+            or latest["target_disposition"] != "deleted"
+            or latest["resource_policy"] != "preserve"
+            or latest["reclaim_shared_resources"] is not False
+            or latest["result_kind"] != "settled"
+            or latest["phase"] != "settled"
+            or latest["settled_at"] is None
+            or latest["cleanup_completed_at"] is None
+            or latest["projection_transaction_id"] is None
+            or latest["capture_complete"] is not True
+            or latest["resources_captured_at"] is None
+            or await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents "
+                "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
+                "AND settled_at IS NULL)",
+                thread_uuid,
+            )
+            or not await conn.fetchval(
+                "SELECT EXISTS (SELECT 1 FROM managed_repository_process_zero_receipts "
+                "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
+                "AND provisioner='k8s' AND runtime_incarnation=$2)",
+                thread_uuid,
+                expected_runtime,
+            )
+        ):
+            return None
+        location = _restore_predecessor_location(latest, metadata)
+        if location is None:
+            return None
+        deletion = {**dict(latest), "resource_location": location}
+        return deletion, deletion
 
     async def get_stateless_thread_workspace_restore_predecessor(
         self,
@@ -24803,7 +24902,11 @@ class PostgresDB:
         *,
         generation: str,
     ) -> dict[str, Any] | None:
-        """Read original suspension only through an exact cleared restore receipt."""
+        """Read the restore's predecessor only through an exact settled receipt.
+
+        The original suspension through its derived cleared receipt, or the
+        settled deletion of the Pod a soft End retired.
+        """
         try:
             thread_uuid = UUID(str(thread_id))
         except (ValueError, TypeError):
@@ -50536,6 +50639,7 @@ class PostgresDB:
                     await predecessor_on_conn(conn, thread) if not stateless else None
                 )
                 resume_creation_mode: str | None = None
+                resume_replaces_uid: str | None = None
                 if stateless:
                     from shared.session_retirement import (
                         STATELESS_STOP_KEYS,
@@ -50611,6 +50715,22 @@ class PostgresDB:
                             settled["snapshot_restore_required"]
                         ):
                             return False
+                        if (
+                            restore_required
+                            and str(settled_backing or "").startswith("k8s-pod:")
+                            and settled["runtime_incarnation"] is not None
+                        ):
+                            # End captured this Pod's strict snapshot and
+                            # settled its deletion. Name the Pod, so that the
+                            # restore takes only that settled deletion as the
+                            # proof the Pod is gone.
+                            try:
+                                resume_replaces_uid = _canonical_uuid_text(
+                                    settled["runtime_incarnation"],
+                                    label="settled runtime incarnation",
+                                )
+                            except RuntimeError:
+                                return False
                         next_workspace = dict(workspace)
                         resume_creation_mode = (
                             "restore" if restore_required else "create"
@@ -50712,7 +50832,7 @@ class PostgresDB:
                             "generation": str(row),
                             "mode": resume_creation_mode,
                             "attempted": False,
-                            "replaces_uid": None,
+                            "replaces_uid": resume_replaces_uid,
                         }
                         next_metadata["workspace_container"] = next_workspace
                         marker_bound = await conn.fetchval(
