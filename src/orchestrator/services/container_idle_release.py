@@ -9,8 +9,9 @@ run in a fixed order, each only after the one before it succeeded:
    (:func:`~orchestrator.services.container_idle_release_store.record_idle_release`),
    written before anything reads the Pod; it is the authority for every
    later step;
-2. identity: the exact Pod, its address and its SSH host key, which must be
-   the ones the record names, and no volume;
+2. identity: the exact Pod, its address and its SSH host key, and no
+   volume: the Pod must be the one the record names (its UID); the address
+   and host key are the ones a fresh attestation of that Pod reads;
 3. quiesce: the user's processes stop and the credentials go
    (:func:`~orchestrator.services.job_workspace_quiesce.quiesce_job_workspace`);
 4. capture: a strict snapshot of ``/home/agent-host`` from that Pod, which
@@ -270,7 +271,7 @@ class ContainerIdleReleaseService:
         quiesced = await quiesce_job_workspace(
             host=identity.pod_ip,
             port=identity.ssh_port,
-            host_key_fingerprint=record.ssh_host_key_fingerprint,
+            host_key_fingerprint=identity.ssh_host_key_fingerprint,
         )
         durations["quiesce"] = _elapsed_ms(started)
         if not quiesced.ok:
@@ -287,7 +288,7 @@ class ContainerIdleReleaseService:
             ssh_port=identity.ssh_port,
             source_type="pod",
             entity_type="jobs",
-            expected_host_key_fingerprint=record.ssh_host_key_fingerprint,
+            expected_host_key_fingerprint=identity.ssh_host_key_fingerprint,
             strict_terminal=True,
             capture_authority=self._capture_authority(job_id, record),
         )
@@ -374,13 +375,16 @@ class ContainerIdleReleaseService:
     async def _pod_identity(
         self, owner: WorkspaceOwner, record: IdleReleaseRecord
     ) -> WorkspaceTeardownIdentity | None:
-        """The record's Pod with its address and host key; None otherwise.
+        """The record's Pod, its attested address and host key; None otherwise.
 
         The teardown identity (Pod, claim, Service) carries no address and no
         host key; the runtime attestation reads both from the running Pod.
-        A Pod that was replaced, is gone or is not ready makes either call
-        refuse (``WorkspaceRuntimeAuthorityError``): that is a changed
-        identity too. Any other error is raised.
+        The Pod must be the one the record names (its UID). The host key is
+        the attested one, not the record's: that is the job's binding's copy,
+        which only a fresh creation writes, so after a restore it names the
+        released Pod's key. A Pod that was replaced, is gone or is not ready
+        makes either call refuse (``WorkspaceRuntimeAuthorityError``): that
+        is a changed identity too. Any other error is raised.
         """
         try:
             identity = await self._provisioner.capture_workspace_teardown_identity(
@@ -404,11 +408,7 @@ class ContainerIdleReleaseService:
             ssh_host_key_fingerprint=attestation.ssh_host_key_fingerprint,
             ssh_port=attestation.port,
         )
-        if (
-            identity.pod_uid != record.runtime_incarnation
-            or not identity.pod_ip
-            or identity.ssh_host_key_fingerprint != record.ssh_host_key_fingerprint
-        ):
+        if identity.pod_uid != record.runtime_incarnation or not identity.pod_ip:
             return None
         return identity
 

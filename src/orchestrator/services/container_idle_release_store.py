@@ -2,10 +2,11 @@
 
 Before the release reads anything from a job's Pod it writes a record under
 ``jobs.context.idle_release``: the wait, the idle episode and its revision,
-the Pod and the host key the release was decided for. Every later step goes
-on only while the record, the job's status and the idle revision are what
-they were (:func:`idle_release_authority`). A release ends one of two ways,
-dropped (:func:`abandon_idle_release`) or released
+the Pod (its UID) the release was decided for, and the host key the job's
+binding named then, which nothing connects with (:class:`IdleReleaseRecord`).
+Every later step goes on only while the record, the job's status and the
+idle revision are what they were (:func:`idle_release_authority`). A release
+ends one of two ways, dropped (:func:`abandon_idle_release`) or released
 (:func:`finish_idle_release`), and either way the attempt is kept under
 ``jobs.context.last_idle_release``. A record in phase ``released`` is history:
 it is not an open release, and the next :func:`record_idle_release` replaces
@@ -68,6 +69,14 @@ _SETTLE_ADMITTED_STATUSES = ("retiring_process_zero", "suspended")
 
 @dataclass(frozen=True, slots=True)
 class IdleReleaseRecord:
+    """One release of a job's workspace, as stored under ``idle_release``.
+
+    ``ssh_host_key_fingerprint`` is the key the job's binding named when the
+    release was recorded. It is kept so that stored records keep parsing;
+    nothing connects with it. The release pins the key that its own
+    attestation of the record's Pod reads.
+    """
+
     release_id: str
     phase: str
     wait_status: str  # the owner status the release was recorded under

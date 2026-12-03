@@ -738,12 +738,6 @@ ABANDON_CASES = {
         AFTER_IDENTITY,
         set(),
     ),
-    "identity_changed_host_key": (
-        _another_host_key,
-        "identity_changed",
-        AFTER_IDENTITY,
-        set(),
-    ),
     "identity_changed_no_ip": (_no_pod_ip, "identity_changed", AFTER_IDENTITY, set()),
     "identity_changed_captured": (
         _another_pod_captured,
@@ -916,6 +910,24 @@ def test_a_release_is_dropped_with_its_reason(world, monkeypatch, case):
     assert "finish" not in world.calls
     assert "idle_release" not in world.context
     assert world.context["last_idle_release"]["reason"] == reason
+
+
+def test_the_attested_host_key_of_the_records_pod_is_pinned(world):
+    # A restored Pod presents its own host key while the job's binding, and
+    # so the record, still names the released Pod's: the record pins the Pod
+    # by its UID, and the SSH steps pin the key its attestation read.
+    _another_host_key(world)
+
+    outcome = run(service_for(world).release_job(JOB_ID))
+
+    assert outcome == ReleaseOutcome("released", "ok")
+    assert world.quiesce_calls == [
+        {"host": POD_IP, "port": 30022, "host_key_fingerprint": "SHA256:" + "G" * 43}
+    ]
+    assert world.capture_calls[0]["expected_host_key_fingerprint"] == (
+        "SHA256:" + "G" * 43
+    )
+    assert world.abandoned == []
 
 
 def test_a_refused_identity_is_logged_without_a_traceback(world, caplog):

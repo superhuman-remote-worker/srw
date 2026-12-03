@@ -63,10 +63,12 @@ from tests.test_container_idle_release_real_postgres import (
     switch_on,  # noqa: F401
     waiting_pod_job,
 )
+from tests.test_container_idle_release_store_real_postgres import ELAPSED
 from tests import test_b11_job_dispatcher as dispatch_tests
 from tests.test_container_idle_wait_real_postgres import (
     job_row,
     move_to_a_new_pod,
+    reconcile,
     set_status,
     write_past_the_guards,
 )
@@ -686,6 +688,56 @@ async def test_release_then_wake_restores_once_across_two_services(db, monkeypat
     context = await context_of(db, w)
     assert_restored(context, w)
     assert context["workspace_restore"]["notice_pending"] is True
+
+
+NEW_KEY = "SHA256:" + "N" * 43
+
+
+@pytest.mark.asyncio
+async def test_a_restored_workspace_is_released_again(db, monkeypatch, quiesce):  # noqa: F811
+    w = await released_job(db, monkeypatch)
+    # The restore's Pod presents its own host key, as a real Pod does.
+    p, resources = w.provisioner, w.cluster.resources
+
+    async def pod_identity(*_args, **_kwargs):
+        uid = resources["pod"].metadata.uid
+        key = HOST_KEY if uid == w.runtime else NEW_KEY
+        return (f"k8s-pod:{p._namespace}:{uid}", key, uid)
+
+    p._trusted_pod_ssh_identity = pod_identity
+    assert await wake(
+        db, w, suspension_for(db, w, FakeExtract(db)), inline=True
+    ) == WakeResult(WakeState.WAKING)
+    [new_uid] = w.restore.created
+    # Only a fresh creation writes a job's binding: it still names the
+    # released Pod's key.
+    context = await context_of(db, w)
+    assert context["_workspace_binding"]["ssh_host_key_fingerprint"] == HOST_KEY
+
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+    assert await reconcile(db, w.job_id) == "entered"
+    await asyncio.sleep(ELAPSED)
+    outcome = await w.service.release_job(str(w.job_id))
+
+    assert outcome != ReleaseOutcome("abandoned", "identity_changed")
+    assert quiesce[-1]["host_key_fingerprint"] == NEW_KEY
+    assert w.snapshots.captures[-1]["expected_host_key_fingerprint"] == NEW_KEY
+    assert w.restore.deleted == [new_uid]
+
+    # The fake Pod delete skips the process-zero finalizer that writes this.
+    await db.execute(
+        "INSERT INTO managed_repository_process_zero_receipts "
+        "(owner_kind, owner_id, scope, provisioner, runtime_incarnation) "
+        "VALUES ('job', $1, 'workspace_container', 'k8s', $2)",
+        w.job_id,
+        new_uid,
+    )
+    assert await w.service.finish_interrupted(str(w.job_id)) == ReleaseOutcome(
+        "released", "resumed"
+    )
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert workspace["status"] == "suspended"
+    assert workspace["_runtime_incarnation"] == new_uid
 
 
 class QueuedJobStore(DispatchStore):
