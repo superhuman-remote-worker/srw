@@ -9,7 +9,7 @@ import {WorkspacePickerComponent} from './workspace-picker.component';
 import {ApiService} from '../../core/services/api.service';
 import {UserService} from '../../core/services/user.service';
 import {CATALOG_SHARED, WorkspaceTemplateItem} from '../../core/models/workspace-template.model';
-import {NetworkDefaults, ProjectWorkspaceDefaults} from '../../core/models/api.model';
+import {NetworkDefaults, NetworkTier, ProjectWorkspaceDefaults} from '../../core/models/api.model';
 import {choiceRequestFields} from '../workspaces/workspace-template-utils';
 
 const USER = '0a1b2c3d-0000-4000-8000-000000000001';
@@ -39,7 +39,7 @@ const NETWORK = (over: Partial<NetworkDefaults> = {}): NetworkDefaults => ({
   ...over,
 });
 
-function create(opts: {projectId?: string | null; defaults?: ProjectWorkspaceDefaults | null; canUseVm?: boolean; recommendation?: string | null; role?: 'job' | 'session'; networkPreview?: NetworkDefaults | null} = {}) {
+function create(opts: {projectId?: string | null; defaults?: ProjectWorkspaceDefaults | null; canUseVm?: boolean; recommendation?: string | null; role?: 'job' | 'session'; networkPreview?: NetworkDefaults | null; networkStored?: NetworkTier | null} = {}) {
   TestBed.resetTestingModule();
   const api = {
     listWorkspaceTemplates: vi.fn().mockImplementation((kind: string, name: string) =>
@@ -62,6 +62,7 @@ function create(opts: {projectId?: string | null; defaults?: ProjectWorkspaceDef
   stub('recommendedBy', 'Engineer');
   stub('preview', null);
   stub('networkPreview', opts.networkPreview ?? null);
+  stub('networkStored', opts.networkStored ?? null);
   stub('disabled', false);
   TestBed.tick();
   TestBed.tick();
@@ -462,6 +463,29 @@ describe('WorkspacePickerComponent network', () => {
     })}));
     TestBed.tick();
     expect(c.networkTier()).toBeNull();
+  });
+
+  it("keeps a saved network this caller may not choose, listed disabled, where a fresh choice would be dropped", () => {
+    const {c} = create({projectId: 'p-1', defaults: DEFAULTS({network: NETWORK()}), networkStored: 'home-allowed'});
+    c.networkTier.set('home-allowed');
+    TestBed.tick();
+    expect(c.networkTier()).toBe('home-allowed');
+    expect(c.networkChoices().find((o) => o.value === 'home-allowed')).toEqual(
+      {value: 'home-allowed', label: 'network.tier.home-allowed (network.adminOnly)', disabled: true});
+    // Once moved off it, the saved network cannot be chosen again from here.
+    c.selectNetwork('no-internet');
+    TestBed.tick();
+    expect(c.networkTier()).toBe('no-internet');
+  });
+
+  it('lists a saved network the installation no longer offers', () => {
+    const {c} = create({projectId: 'p-1', networkStored: 'no-internet', defaults: DEFAULTS({network: NETWORK({
+      choices: [{tier: 'internet-only', allowed: true}, {tier: 'home-allowed', allowed: false}],
+    })})});
+    c.networkTier.set('no-internet');
+    TestBed.tick();
+    expect(c.networkTier()).toBe('no-internet');
+    expect(c.networkChoices()[0]).toEqual({value: 'no-internet', label: 'network.tier.no-internet (network.notOffered)', disabled: true});
   });
 
   it('keeps a choice the next block still allows', () => {

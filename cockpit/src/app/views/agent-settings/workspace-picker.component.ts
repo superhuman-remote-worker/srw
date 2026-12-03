@@ -138,13 +138,16 @@ export class WorkspacePickerComponent {
    *  section already says "Workspace", so they label the field "Template". */
   readonly labelKey = input('agentSettings.workspacePicker.label');
   readonly choice = model<WorkspaceChoice>({kind: 'default'});
-  /** Offer the Network select (the create forms; not the automation editor,
-   *  whose request does not carry it from here). */
+  /** Offer the Network select (the create forms and the live automation editor). */
   readonly showNetwork = input(false);
   /** The preview's `network` block, for a form without a Project. */
   readonly networkPreview = input<NetworkDefaults | null>(null);
   /** The run's Network; null is the default, and sends no field. */
   readonly networkTier = model<NetworkTier | null>(null);
+  /** The Network already saved on what the form edits (an automation): shown
+   *  even when this caller may not choose it, and never reset, so an edit that
+   *  leaves it alone does not drop someone else's choice. */
+  readonly networkStored = input<NetworkTier | null>(null);
 
   readonly shared = signal<WorkspaceTemplateItem[]>([]);
   readonly mine = signal<WorkspaceTemplateItem[]>([]);
@@ -270,7 +273,7 @@ export class WorkspacePickerComponent {
   });
 
   readonly networkChoices = computed(() =>
-    networkOptions(this.network()?.choices, (key, params) => this.transloco.translate(key, params)));
+    networkOptions(this.network()?.choices, (key, params) => this.transloco.translate(key, params), this.networkStored()));
 
   /** The workspace mode this run gets, as far as the picker can tell. */
   private readonly effectiveMode = computed<Mode | null>(() => {
@@ -333,7 +336,9 @@ export class WorkspacePickerComponent {
     effect(() => {
       const n = this.network();
       const tier = this.networkTier();
-      if (n && tier && !networkChoiceAllowed(n.choices, tier)) untracked(() => this.networkTier.set(null));
+      if (n && tier && tier !== this.networkStored() && !networkChoiceAllowed(n.choices, tier)) {
+        untracked(() => this.networkTier.set(null));
+      }
     });
   }
 

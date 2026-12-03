@@ -143,7 +143,10 @@
                 [loading]="connectorsLoading()" [error]="connectorsError()"
                 (settingsChange)="onConnectorChange()" (retry)="retryConnectors()" />
               <app-workspace-picker role="job" [projectId]="ed.projectId"
-                [choice]="ed.workspaceChoice" (choiceChange)="updateEditor('workspaceChoice', $event)" />
+                [choice]="ed.workspaceChoice" (choiceChange)="updateEditor('workspaceChoice', $event)"
+                [showNetwork]="true" [networkPreview]="ed.projectId ? null : networkPreview()"
+                [networkStored]="ed.storedNetworkTier"
+                [networkTier]="ed.networkTier" (networkTierChange)="updateEditor('networkTier', $event)" />
             </div>
           } @else {
             <label class="field">

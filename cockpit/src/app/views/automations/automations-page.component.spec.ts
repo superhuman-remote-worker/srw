@@ -50,6 +50,7 @@ function createComponent(queryParams: Record<string, string> = {}) {
     getDatasources: vi.fn().mockReturnValue(of([])),
     getProject: vi.fn().mockReturnValue(of(null)),
     getProjects: vi.fn().mockReturnValue(of([])),
+    previewToolGroups: vi.fn().mockReturnValue(of(null)),
   };
 
   const userServiceMock = {
@@ -498,6 +499,140 @@ describe('live automations', () => {
 });
 
 
+describe('automation network', () => {
+  const line = {id: 'phone-1', name: 'Empfang', type: 'gpt_live_sip'};
+  /** The installation's network block, as the job form's preview returns it. */
+  const NETWORK = {
+    effective: {tier: 'internet-only', source: 'installation'},
+    installation: 'internet-only',
+    choices: [{tier: 'no-internet', allowed: true}, {tier: 'internet-only', allowed: true}, {tier: 'home-allowed', allowed: false}],
+  };
+  const live = (networkTier?: string, projectId: string | null = 'p1') => ({
+    id: 'a-1', trigger_type: 'live', trigger_connector_id: 'phone-1', name: 'Live', expert: 'scholar', prompt: 'Help',
+    enabled: true, autonomy: 'review', priority: 5, max_fires_per_day: 100, catchup_window_seconds: 0,
+    project_id: projectId, job_shape: {
+      primary_connector: 'empfang', execution: {connectors: {empfang: {ref: {uid: 'phone-1'}}}},
+      ...(networkTier ? {network_tier: networkTier} : {}),
+    },
+  }) as unknown as Automation;
+
+  function setup() {
+    const result = createComponent();
+    result.apiServiceMock.getEligibleDatasources.mockReturnValue(of([line]));
+    result.component.ngOnInit();
+    return result;
+  }
+
+  function newLive(component: AutomationsPageComponent) {
+    component.openNewEditor();
+    component.updateEditor('triggerType', 'live');
+    component.updateEditor('name', 'Incoming');
+    component.updateEditor('prompt', 'Help the caller');
+    component.setConnectorIds(['phone-1']);
+  }
+
+  it('a new live automation sends no network_tier without a choice', () => {
+    const {component, automationsServiceMock} = setup();
+    newLive(component);
+    component.saveEditor();
+    expect(automationsServiceMock.create.mock.calls[0][0]).not.toHaveProperty('network_tier');
+  });
+
+  it('a new live automation sends the chosen network at the top level, not in its job shape', () => {
+    const {component, automationsServiceMock} = setup();
+    newLive(component);
+    component.updateEditor('networkTier', 'no-internet');
+    component.saveEditor();
+    const body = automationsServiceMock.create.mock.calls[0][0];
+    expect(body.network_tier).toBe('no-internet');
+    expect(body.job_shape).not.toHaveProperty('network_tier');
+  });
+
+  it('a schedule offers no Network, so a choice made on the live trigger is not sent', () => {
+    const {component, automationsServiceMock} = setup();
+    newLive(component);
+    component.updateEditor('networkTier', 'no-internet');
+    component.updateEditor('triggerType', 'cron');
+    component.saveEditor();
+    expect(automationsServiceMock.create.mock.calls[0][0]).not.toHaveProperty('network_tier');
+  });
+
+  it("an edit shows the automation's own network and a save that leaves it sends nothing", () => {
+    const {component, automationsServiceMock} = setup();
+    component.openEditor(live('no-internet'));
+    expect(component.editor()).toMatchObject({networkTier: 'no-internet', storedNetworkTier: 'no-internet'});
+    component.updateEditor('prompt', 'Help the caller kindly');
+    component.saveEditor();
+    // Not sent: an unchanged network is neither re-checked nor dropped.
+    expect(automationsServiceMock.update.mock.calls[0][1]).not.toHaveProperty('network_tier');
+  });
+
+  it('an edit without a network of its own shows the default', () => {
+    const {component} = setup();
+    component.openEditor(live());
+    expect(component.editor()).toMatchObject({networkTier: null, storedNetworkTier: null});
+  });
+
+  it('an edit sends a changed network', () => {
+    const {component, automationsServiceMock} = setup();
+    component.openEditor(live('no-internet'));
+    component.updateEditor('networkTier', 'internet-only');
+    component.saveEditor();
+    expect(automationsServiceMock.update.mock.calls[0][1].network_tier).toBe('internet-only');
+  });
+
+  it('going back to the default sends an explicit null, which removes the stored network', () => {
+    const {component, automationsServiceMock} = setup();
+    component.openEditor(live('no-internet'));
+    component.updateEditor('networkTier', null);
+    component.saveEditor();
+    expect(automationsServiceMock.update.mock.calls[0][1]).toHaveProperty('network_tier', null);
+  });
+
+  it("a scheduled automation's save keeps a network it was given elsewhere", () => {
+    const {component, automationsServiceMock} = setup();
+    component.openEditor({...scheduled, job_shape: {network_tier: 'no-internet'}} as Automation);
+    component.saveEditor();
+    const body = automationsServiceMock.update.mock.calls[0][1];
+    expect(body).not.toHaveProperty('network_tier');
+    expect(body).not.toHaveProperty('job_shape');
+  });
+
+  it("shows a refused network's reason and keeps the editor open", () => {
+    const {component, automationsServiceMock} = setup();
+    const reason = 'Only an administrator can choose a wider network than the project default (Internet only).';
+    automationsServiceMock.update.mockReturnValue(throwError(() => ({status: 422, error: {detail: reason}})));
+    component.openEditor(live('internet-only'));
+    component.updateEditor('networkTier', 'home-allowed');
+    component.saveEditor();
+    expect(automationsServiceMock.update.mock.calls[0][1].network_tier).toBe('home-allowed');
+    expect(component.errorMessage()).toBe(reason);
+    expect(component.editor()).toMatchObject({mode: 'edit', networkTier: 'home-allowed'});
+  });
+
+  it("reads the installation's network for a live automation without a project, once per editor", () => {
+    const {component, apiServiceMock} = setup();
+    apiServiceMock.previewToolGroups.mockReturnValue(of({network: NETWORK}));
+    component.openNewEditor();
+    expect(apiServiceMock.previewToolGroups).not.toHaveBeenCalled();
+    component.updateEditor('triggerType', 'live');
+    component.updateEditor('name', 'Incoming');
+    expect(apiServiceMock.previewToolGroups).toHaveBeenCalledOnce();
+    expect(apiServiceMock.previewToolGroups).toHaveBeenCalledWith({expert_type: 'worker', project_id: null});
+    expect(component.networkPreview()).toEqual(NETWORK);
+  });
+
+  it("does not read it with a project: the picker reads that project's own", () => {
+    const {component, apiServiceMock} = setup();
+    component.openEditor(live('no-internet', 'p1'));
+    component.openNewEditor();
+    component.onProjectChange('p1');
+    component.updateEditor('triggerType', 'live');
+    expect(apiServiceMock.previewToolGroups).not.toHaveBeenCalled();
+  });
+});
+
+
 const projects = [
   {id: 'p1', name: 'Clinic', user_role: 'editor', is_default: false},
   {id: 'p2', name: 'Hotel', user_role: 'owner', is_default: false},
@@ -652,6 +787,32 @@ describe('live automation rendering', () => {
     apiServiceMock.getDatasources.mockReturnValue(of([{id: 'phone-9', name: 'Hotline', type: 'gpt_live_sip'}]));
     component.ngOnInit();
     expect(component.connectorLabel({id: 'a-9', trigger_type: 'live', trigger_connector_id: 'phone-9'} as Automation)).toBe('Hotline');
+  });
+
+  it("hands the live trigger's workspace picker the Network: the default first, the stored network kept", () => {
+    const {fixture, component, host, api} = mount();
+    const network = {effective: {tier: 'internet-only', source: 'installation'}, installation: 'internet-only', choices: []};
+    api.previewToolGroups.mockReturnValue(of({network}));
+    component.openEditor({id: 'a-1', trigger_type: 'live', trigger_connector_id: 'phone-1', name: 'Live', expert: 'scholar',
+      prompt: 'Help', enabled: true, autonomy: 'review', priority: 5, max_fires_per_day: 100, catchup_window_seconds: 0,
+      project_id: null, job_shape: {primary_connector: 'empfang', execution: {connectors: {empfang: {ref: {uid: 'phone-1'}}}},
+        network_tier: 'no-internet'}} as unknown as Automation);
+    fixture.detectChanges();
+    const picker = host.querySelector('app-workspace-picker') as unknown as Record<string, unknown>;
+    expect(picker['showNetwork']).toBe(true);
+    expect(picker['networkTier']).toBe('no-internet');
+    expect(picker['networkStored']).toBe('no-internet');
+    expect(picker['networkPreview']).toEqual(network);
+  });
+
+  it("gives a project's live trigger no preview: the picker reads the project's defaults", () => {
+    const {fixture, component, host} = mount({project: 'p1'});
+    component.updateEditor('triggerType', 'live');
+    fixture.detectChanges();
+    const picker = host.querySelector('app-workspace-picker') as unknown as Record<string, unknown>;
+    expect(picker['showNetwork']).toBe(true);
+    expect(picker['networkPreview']).toBeNull();
+    expect(picker['networkTier']).toBeNull();
   });
 
   /** The editor field labelled Project, and its select when it has one. */
