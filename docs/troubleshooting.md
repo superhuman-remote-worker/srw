@@ -115,6 +115,11 @@ started, for one of two reasons:
 - `network_gate_unreachable`: the workspace's network check could not reach
   the start-up probe on its node.
 
+With `orchestrator.containerStartupStageAuthority.enabled` (off by default)
+the job or session shows the reason and waits. Without it, the job fails with
+"Workspace container failed: The workspace was not started: …" and the same
+reason in words.
+
 The workspace pod failed in its first init container, `canary-wait`:
 
 ```bash

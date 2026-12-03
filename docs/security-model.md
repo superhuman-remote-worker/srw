@@ -505,18 +505,41 @@ and none allows the second, so the check passes when the allow port answers
 and the deny port is refused, three rounds in a row.
 
 When the check has not passed after `timeoutSeconds` (60 by default), the
-workspace does not start, and the job or session gives the reason:
+workspace does not start. There are two reasons:
 
 - `network_policy_unenforced`: the deny port stayed reachable, so the cluster
   did not enforce the workspace's network policy;
 - `network_gate_unreachable`: the probe on the workspace's node did not
   answer.
 
+How the reason reaches you depends on one orchestrator setting,
+`orchestrator.containerStartupStageAuthority.enabled` (off by default):
+
+- **On:** the job or session shows the reason in the Cockpit and in its API
+  read, and stays in that state until you cancel it or end the session. A
+  workspace that passed its check records the time, returned as
+  `workspace_network_verified_at` by `GET /api/jobs/{id}` and
+  `GET /api/persistent/threads/{id}`.
+- **Off:** the job fails, and its error says "The workspace was not started:
+  the cluster did not enforce its network policy in time…" (or the text for
+  an unreachable probe). No pass time is recorded.
+
 A cluster that enforces no NetworkPolicy therefore starts no container
 workspace. [Troubleshooting](troubleshooting.md#a-workspace-doesnt-start-its-network-policy-is-not-enforced)
 says what to do. The check is on by default while policies are enabled
-(`workspace.networkPolicy.startupGate.enabled`). VM workspaces and
-manifest-hosted workspaces are not checked.
+(`workspace.networkPolicy.startupGate.enabled`).
+
+What the check costs and what it leaves out:
+
+- **Start time.** Each container workspace starts a few seconds later: the
+  check needs three good rounds, one second apart. On a single-node K3s it
+  added 4 to 5 seconds per start in our own check.
+- **One more image.** Every workspace pod and the probe run the driver shim
+  image (`connectors.drivers.shim.image`). An installation that mirrors
+  images must mirror it too.
+- **Only the start is checked.** A policy that stops being enforced later
+  goes unnoticed by workspaces that already run.
+- **VM workspaces and manifest-hosted workspaces are not checked.**
 
 ### Set up the networks
 

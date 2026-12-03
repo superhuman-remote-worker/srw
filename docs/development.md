@@ -425,6 +425,22 @@ after a change to a job, manifest or token route that the client calls: the
 API has no typed responses, so only a run against a real installation shows
 that the two still fit.
 
+The workspace networks and the workspace start-up check have a gate of the
+same kind. It checks admission through the API, runs jobs and sessions on each
+network on a cheap model (`--model`), probes from settled workspace pods
+against an online control, and tests the start-up check in a scratch
+namespace:
+
+```bash
+python scripts/k3d-network-tiers-gate.py                                   # prints the plan
+python scripts/k3d-network-tiers-gate.py --run --confirm LOCAL-K3D-DISPOSABLE
+python scripts/k3d-network-tiers-gate.py --cleanup-only --gate-id ntg-<id> --confirm LOCAL-K3D-DISPOSABLE
+```
+
+It needs NetworkPolicy enforced on the k3d node; its preflight checks that.
+Public reach is probed by address. When the cluster resolver cannot reach its
+upstream, the rows about public names come out inconclusive and say so.
+
 The release archives are built by `scripts/release/build_cli.sh VERSION
 COMMIT OUT_DIR` (six archives, `checksums.txt` and the installer). The same
 sources, version, commit and Go toolchain give the same bytes.
