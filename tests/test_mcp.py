@@ -237,6 +237,178 @@ class TestFormatPersistentThreadDetail:
         result = self.fmt(thread)
         assert "Thread:" in result
 
+    @pytest.mark.parametrize(
+        ("tier", "source", "line"),
+        [
+            ("no-internet", "project", "Network: No internet (project default)"),
+            ("no-internet", "session", "Network: No internet (set on this session)"),
+            (
+                "internet-only",
+                "installation",
+                "Network: Internet only (installation default)",
+            ),
+            ("home-allowed", None, "Network: Home LAN allowed"),
+        ],
+    )
+    def test_shows_the_network_and_where_it_came_from(self, tier, source, line):
+        thread = _make_thread()
+        thread.update(network_tier=tier, network_tier_source=source)
+        assert line in self.fmt(thread).splitlines()
+
+    def test_a_session_from_before_networks_gets_no_network_line(self):
+        thread = _make_thread()
+        thread.update(network_tier=None, network_tier_source=None)
+        assert "Network:" not in self.fmt(thread)
+
+
+class TestFormatNetwork:
+    """The job, session and project details name the network the same way."""
+
+    @pytest.mark.parametrize(
+        ("source", "where"),
+        [
+            ("job", "set on this job"),
+            ("session", "set on this session"),
+            ("lineage", "from the job or session that started it"),
+            ("project", "project default"),
+            ("installation", "installation default"),
+        ],
+    )
+    def test_a_job_detail_names_its_network_and_where_it_came_from(self, source, where):
+        from shared.orch_surface.formatters import format_job_detail
+
+        out = format_job_detail(
+            {
+                "id": "job-1",
+                "status": "created",
+                "network_tier": "no-internet",
+                "network_tier_source": source,
+            }
+        )
+        assert f"Network: No internet ({where})" in out.splitlines()
+
+    def test_a_job_from_before_networks_gets_no_network_line(self):
+        from shared.orch_surface.formatters import format_job_detail
+
+        out = format_job_detail(
+            {"id": "job-1", "status": "created", "network_tier": None}
+        )
+        assert "Network:" not in out
+
+    @pytest.mark.parametrize(
+        ("project", "view", "line"),
+        [
+            # The view resolves the installation's default by name.
+            (
+                {"network_tier": None},
+                {
+                    "network": {
+                        "stored": None,
+                        "effective": {
+                            "tier": "internet-only",
+                            "source": "installation",
+                        },
+                    }
+                },
+                "Network: Internet only (installation default)",
+            ),
+            (
+                {"network_tier": "no-internet"},
+                {
+                    "network": {
+                        "stored": "no-internet",
+                        "effective": {"tier": "no-internet", "source": "project"},
+                    }
+                },
+                "Network: No internet (project default)",
+            ),
+            # Without the view, the project's own value, and only the word
+            # for the installation's default when the project has none.
+            (
+                {"network_tier": "home-allowed"},
+                None,
+                "Network: Home LAN allowed (project default)",
+            ),
+            ({"network_tier": None}, None, "Network: installation default"),
+            ({}, {"stored": {}}, "Network: installation default"),
+        ],
+    )
+    def test_a_project_detail_names_its_default_network(self, project, view, line):
+        from shared.orch_surface.formatters import format_project_detail
+
+        out = format_project_detail({"id": "p-1", "name": "Net", **project}, view)
+        assert line in out.splitlines()
+
+
+class TestMcpProjectTools:
+    """get_project and update_project with a mocked client."""
+
+    @pytest.fixture(autouse=True)
+    def mock_client(self):
+        self._mock = AsyncMock()
+        with patch.object(_mcp_server_mod, "_get_client", return_value=self._mock):
+            yield self._mock
+
+    @pytest.mark.asyncio
+    async def test_get_project_names_the_resolved_default_network(self, mock_client):
+        mock_client.get_project.return_value = {
+            "id": "p-1",
+            "name": "Net",
+            "network_tier": None,
+        }
+        mock_client.get_project_workspace_defaults.return_value = {
+            "network": {
+                "stored": None,
+                "effective": {"tier": "internet-only", "source": "installation"},
+            }
+        }
+
+        out = await _mcp_server_mod.get_project("p-1")
+
+        mock_client.get_project_workspace_defaults.assert_awaited_once_with("p-1")
+        assert "Network: Internet only (installation default)" in out.splitlines()
+
+    @pytest.mark.asyncio
+    async def test_get_project_answers_when_the_view_cannot_be_read(self, mock_client):
+        mock_client.get_project.return_value = {
+            "id": "p-1",
+            "name": "Net",
+            "network_tier": "no-internet",
+        }
+        request = httpx.Request(
+            "GET", "http://orch/api/projects/p-1/workspace-defaults"
+        )
+        mock_client.get_project_workspace_defaults.side_effect = httpx.HTTPStatusError(
+            "unavailable",
+            request=request,
+            response=httpx.Response(503, request=request),
+        )
+
+        out = await _mcp_server_mod.get_project("p-1")
+
+        assert out.startswith("Project: Net")
+        assert "Network: No internet (project default)" in out.splitlines()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("value", ["no-internet", ""])
+    async def test_update_project_forwards_the_network(self, mock_client, value):
+        mock_client.update_project.return_value = {"status": "updated"}
+
+        await _mcp_server_mod.update_project("p-1", network_tier=value)
+
+        # The client sends "" as null: the installation's default again.
+        assert mock_client.update_project.await_args.kwargs["network_tier"] == value
+
+    @pytest.mark.asyncio
+    async def test_update_project_leaves_the_network_alone_by_default(
+        self, mock_client
+    ):
+        mock_client.update_project.return_value = {"status": "updated"}
+
+        await _mcp_server_mod.update_project("p-1", goal="Edited")
+
+        assert mock_client.update_project.await_args.kwargs["network_tier"] is None
+
 
 class TestFormatCreatedThread:
     """Tests for format_created_thread."""
@@ -875,6 +1047,20 @@ class TestMcpPersistentThreadTools:
         assert (
             mock_client.create_persistent_thread.await_args.kwargs["datasource_ids"]
             == []
+        )
+
+    @pytest.mark.asyncio
+    async def test_create_persistent_thread_forwards_the_network(self, mock_client):
+        mock_client.create_persistent_thread.return_value = {
+            "thread_id": "tid-3",
+            "status": "created",
+        }
+
+        await _mcp_server_mod.create_persistent_thread(network_tier="no-internet")
+
+        assert (
+            mock_client.create_persistent_thread.await_args.kwargs["network_tier"]
+            == "no-internet"
         )
 
     @pytest.mark.asyncio

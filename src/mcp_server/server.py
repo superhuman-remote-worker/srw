@@ -30,6 +30,7 @@ from shared.expert_reference import (
     ExpertReferenceConflict,
     resolve_expert_selection,
 )
+from shared.network_tiers import NetworkTier
 from shared.orch_surface import formatters as fmt
 from shared.orch_surface.client import AsyncCockpitClient, MutationOutcomeUnknown
 from shared.orch_surface.jobs import AUTH_CONTEXT_FAILURE_NOTICE, CallerCtx
@@ -260,7 +261,10 @@ def _format_action_error(
 # reject_job_diff decide a job's pending project-folder diff (MCP + officer).
 # "18": create_job / create_project_job take `phases` (whether the job plans in
 # phases; omitted means the expert's own setting). "17" was never released.
-MCP_TOOL_SCHEMA_REVISION = "18"
+# "19": create_job / create_project_job / create_persistent_thread take
+# `network_tier` (the work's network; omitted means the default), and
+# update_project takes it as the project's default ("" clears it).
+MCP_TOOL_SCHEMA_REVISION = "19"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 
@@ -1510,7 +1514,8 @@ async def list_projects(
 async def get_project(project_id: str) -> str:
     """Get full details for a specific project.
 
-    Returns name, description, goal, default config, and timestamps.
+    Returns name, description, goal, default config, the default network of
+    its new jobs and sessions, and timestamps.
 
     Args:
         project_id: Project UUID
@@ -1520,7 +1525,13 @@ async def get_project(project_id: str) -> str:
     """
     client = _get_client()
     project = await client.get_project(project_id)
-    return fmt.format_project_detail(project)
+    try:
+        # Names the installation's default network when the project has none
+        # of its own; the rest of the answer does not depend on it.
+        workspace_defaults = await client.get_project_workspace_defaults(project_id)
+    except (httpx.HTTPError, ValueError):
+        workspace_defaults = None
+    return fmt.format_project_detail(project, workspace_defaults)
 
 
 @mcp_tool
@@ -1603,6 +1614,7 @@ async def create_project_job(
     required_deliverables: list[str] | None = None,
     workspace: str | dict[str, Any] | None = None,
     phases: bool | None = None,
+    network_tier: NetworkTier | None = None,
 ) -> str:
     """Create a job within a project context.
 
@@ -1649,6 +1661,16 @@ async def create_project_job(
             one unit of a batch. True: the planned procedure (plan, work
             through todos in phases, review the result); use it for long or
             open-ended work that will outlive several context compactions.
+        network_tier: The network of the job's workspace: "no-internet"
+            reaches only the cluster's own services, "internet-only" also
+            the public internet, "home-allowed" also private and LAN
+            addresses. Omit it to use the default, the project's network or
+            the installation's. Anyone may choose a narrower network than
+            the default; a wider one is refused unless an administrator
+            asks, and a job started by an agent never gets a wider network
+            than the agent's own or its project's. Without a workspace pod
+            (workspace "none" or a virtual one) it only blocks the agent's
+            web tools.
 
     Returns:
         Created job summary with ID
@@ -1683,6 +1705,7 @@ async def create_project_job(
         workspace=workspace_binding,
         workspace_supplied=workspace_supplied,
         phases=phases,
+        network_tier=network_tier,
     )
     return fmt.format_created_job(result, choice.config_name, expert=choice.reference)
 
@@ -1701,6 +1724,8 @@ async def update_project(
     status: str | None = None,
     default_config_name: str | None = None,
     default_config_override: dict[str, Any] | None = None,
+    network_tier: Literal["no-internet", "internet-only", "home-allowed", ""]
+    | None = None,
 ) -> str:
     """Update a project's metadata or default config.
 
@@ -1714,6 +1739,13 @@ async def update_project(
         status: New status (optional)
         default_config_name: Default agent config for new jobs (optional)
         default_config_override: Default per-job config overrides (optional)
+        network_tier: The default network of the project's new jobs and
+            sessions (optional): "no-internet" reaches only the cluster's own
+            services, "internet-only" also the public internet,
+            "home-allowed" also private and LAN addresses. An empty string
+            clears it, so new work gets the installation's default. Work that
+            already exists keeps its network. Only an administrator may set
+            one wider than the installation's default.
 
     Returns:
         Update confirmation
@@ -1727,6 +1759,7 @@ async def update_project(
         status=status,
         default_config_name=default_config_name,
         default_config_override=default_config_override,
+        network_tier=network_tier,
     )
     s = result.get("status", "unknown")
     message = f"Project {project_id} updated ({s})."
@@ -2727,6 +2760,7 @@ async def create_persistent_thread(
     temperature: float | None = None,
     workspace: str | dict[str, Any] | None = None,
     datasource_access: dict[str, str] | None = None,
+    network_tier: NetworkTier | None = None,
 ) -> str:
     """Create a new session (an interactive agent conversation; the API calls it
     a persistent thread).
@@ -2772,6 +2806,14 @@ async def create_persistent_thread(
             a template name is looked up in the project, your own templates, then
             the shared catalog. Inline recipes are refused, deliberately, for the
             same reason this tool has no config_override.
+        network_tier: The network of the session's workspace: "no-internet"
+            reaches only the cluster's own services, "internet-only" also
+            the public internet, "home-allowed" also private and LAN
+            addresses. Omit it to use the default, the project's network or
+            the installation's. Anyone may choose a narrower network than
+            the default; a wider one is refused unless an administrator
+            asks. Without a workspace pod (workspace "none" or a virtual
+            one) it only blocks the agent's web tools.
 
     Returns:
         Created thread ID and status
@@ -2818,6 +2860,7 @@ async def create_persistent_thread(
             temperature=temperature,
             **extra,
             **({"datasource_access": datasource_access} if datasource_access else {}),
+            **({"network_tier": network_tier} if network_tier else {}),
         )
         return fmt.format_created_thread(result, config_name, title)
     except Exception as e:

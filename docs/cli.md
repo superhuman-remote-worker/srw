@@ -197,6 +197,24 @@ The manifest format is described in the
 `files` and `cp` read what the job pushed last, not its live workspace. A
 running job's newest files appear after its next push.
 
+`srw run --network no-internet` runs a job whose workspace reaches only the
+cluster's own services. The other networks are `internet-only` (the public
+internet too) and `home-allowed` (private and LAN addresses too). Without the
+flag the job gets its project's default network, then the installation's.
+Anyone may choose a narrower network than the default; only an admin may
+choose a wider one, and the server's refusal names the networks you may
+choose. `srw describe job` shows the network a job runs on and where it came
+from.
+
+A project's default network has no command of its own. Set it through the API
+with a token that has the `admin` scope; a project owner without one sets it in
+the Cockpit's project settings:
+
+```bash
+echo '{"network_tier": "no-internet"}' | srw api -X PATCH /api/projects/PROJECT_ID --input -
+echo '{"network_tier": null}' | srw api -X PATCH /api/projects/PROJECT_ID --input -  # the installation's default again
+```
+
 ## Everything else
 
 `srw api PATH` sends a request with your token to any path of the API and

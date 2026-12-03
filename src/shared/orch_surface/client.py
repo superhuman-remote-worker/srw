@@ -1296,6 +1296,7 @@ class AsyncCockpitClient:
         workspace: dict[str, Any] | None = None,
         workspace_supplied: bool = False,
         phases: bool | None = None,
+        network_tier: str | None = None,
     ) -> dict[str, Any]:
         """Create a new job.
 
@@ -1329,6 +1330,8 @@ class AsyncCockpitClient:
                 workspace), sent only when supplied.
             phases: whether the job plans in phases, sent only when set;
                 the server then uses the expert's own setting.
+            network_tier: the job's network, sent only when set; the server
+                then uses the default (lineage, project, installation).
 
         Returns:
             Created job record with ID
@@ -1340,6 +1343,8 @@ class AsyncCockpitClient:
         }
         if phases is not None:
             body["phases"] = phases
+        if network_tier is not None:
+            body["network_tier"] = network_tier
         if ticket:
             body["ticket"] = ticket
         if work_category:
@@ -2425,6 +2430,20 @@ class AsyncCockpitClient:
         resp.raise_for_status()
         return resp.json()
 
+    async def get_project_workspace_defaults(self, project_id: str) -> dict[str, Any]:
+        """A project's workspace defaults as the caller sees them.
+
+        Args:
+            project_id: Project UUID
+
+        Returns:
+            The view: ``stored``, ``effective`` (with where each value came
+            from), ``installation`` and, for the default network, ``network``
+        """
+        resp = await self._client.get(f"/api/projects/{project_id}/workspace-defaults")
+        resp.raise_for_status()
+        return resp.json()
+
     async def create_project(
         self,
         name: str,
@@ -2519,6 +2538,7 @@ class AsyncCockpitClient:
         workspace: dict[str, Any] | None = None,
         workspace_supplied: bool = False,
         phases: bool | None = None,
+        network_tier: str | None = None,
     ) -> dict[str, Any]:
         """Create a job within a project context.
 
@@ -2543,6 +2563,8 @@ class AsyncCockpitClient:
                 workspace), sent only when supplied.
             phases: whether the job plans in phases, sent only when set;
                 the server then uses the expert's own setting.
+            network_tier: the job's network, sent only when set; the server
+                then uses the project's default, then the installation's.
 
         Returns:
             Created job record with ID
@@ -2554,6 +2576,8 @@ class AsyncCockpitClient:
         }
         if phases is not None:
             body["phases"] = phases
+        if network_tier is not None:
+            body["network_tier"] = network_tier
         if expert_id:
             body["expert_id"] = expert_id
         if datasource_ids is not None:
@@ -2591,6 +2615,7 @@ class AsyncCockpitClient:
         status: str | None = None,
         default_config_name: str | None = None,
         default_config_override: dict[str, Any] | None = None,
+        network_tier: str | None = None,
     ) -> dict[str, Any]:
         """Update a project's metadata or defaults.
 
@@ -2602,6 +2627,9 @@ class AsyncCockpitClient:
             status: New status
             default_config_name: New default agent config
             default_config_override: New default config overrides
+            network_tier: New default network for new jobs and sessions;
+                ``""`` clears it to the installation's default (sent as
+                null), ``None`` leaves it unchanged
 
         Returns:
             Status dict
@@ -2619,6 +2647,8 @@ class AsyncCockpitClient:
             body["default_config_name"] = default_config_name
         if default_config_override is not None:
             body["default_config_override"] = default_config_override
+        if network_tier is not None:
+            body["network_tier"] = network_tier or None
         resp = await self._mutation_request(
             "PATCH", f"/api/projects/{project_id}", json=body
         )
@@ -3366,6 +3396,7 @@ class AsyncCockpitClient:
         workspace: dict[str, Any] | None = None,
         workspace_supplied: bool = False,
         datasource_access: dict[str, str] | None = None,
+        network_tier: str | None = None,
     ) -> dict[str, Any]:
         """Create a new persistent thread.
 
@@ -3382,6 +3413,9 @@ class AsyncCockpitClient:
 
         ``datasource_access``: the level per attached connector with access
         levels (``{connector id: level}``), sent only when given.
+
+        ``network_tier``: the session's network, sent only when set; the
+        server then uses the project's default, then the installation's.
 
         Returns:
             Dict with ``thread_id`` and ``status``.
@@ -3409,6 +3443,8 @@ class AsyncCockpitClient:
             body["workspace"] = workspace
         if datasource_access:
             body["datasource_access"] = datasource_access
+        if network_tier is not None:
+            body["network_tier"] = network_tier
         resp = await self._mutation_request(
             "POST", "/api/persistent/threads", json=body
         )

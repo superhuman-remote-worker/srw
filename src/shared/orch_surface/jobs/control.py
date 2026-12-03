@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from shared.expert_reference import ExpertReferenceConflict, resolve_expert_selection
+from shared.network_tiers import NetworkTier
 from shared.orch_surface import formatters as fmt
 from shared.orch_surface.client import AsyncCockpitClient
 from shared.orch_surface.jobs._utils import (
@@ -257,6 +258,7 @@ async def create_job(
     work_category: str | None = None,
     workspace: str | dict[str, Any] | None = None,
     phases: bool | None = None,
+    network_tier: NetworkTier | None = None,
 ) -> str:
     """Create a new job for agent execution.
 
@@ -329,6 +331,16 @@ async def create_job(
             one unit of a batch. True: the planned procedure (plan, work
             through todos in phases, review the result); use it for long or
             open-ended work that will outlive several context compactions.
+        network_tier: The network of the job's workspace: "no-internet"
+            reaches only the cluster's own services, "internet-only" also
+            the public internet, "home-allowed" also private and LAN
+            addresses. Omit it to use the default, the project's network or
+            the installation's. Anyone may choose a narrower network than
+            the default; a wider one is refused unless an administrator
+            asks, and a job started by an agent never gets a wider network
+            than the agent's own or its project's. Without a workspace pod
+            (workspace "none" or a virtual one) it only blocks the agent's
+            web tools.
 
     Returns:
         Created job details with ID
@@ -401,6 +413,9 @@ async def create_job(
             workspace=workspace_binding,
             workspace_supplied=workspace_supplied,
             phases=phases,
+            # The server caps it: a session's or Officer's job never gets a
+            # wider network than its creator's or its project's.
+            network_tier=network_tier,
         )
         return fmt.format_created_job(
             result, choice.config_name, expert=choice.reference

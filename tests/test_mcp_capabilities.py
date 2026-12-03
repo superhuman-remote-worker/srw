@@ -161,7 +161,7 @@ def test_health_build_info_reports_digest_provenance_and_artifact_match(
 
     info = _build_info(artifact)
 
-    assert info["tool_schema_revision"] == "18"
+    assert info["tool_schema_revision"] == "19"
     assert info["tool_schema_digest"] == schema["digest"]
     assert info["schema_artifact_digest"] == schema["digest"]
     assert info["schema_artifact_status"] == "match"
@@ -194,6 +194,7 @@ def test_priority_job_project_and_connector_schema_drift_is_closed() -> None:
         "slot",
         "workspace",
         "phases",
+        "network_tier",
     } <= set(job_fields)
     # project_id is deliberately model-visible on both lanes (explicit value
     # wins over the hidden lineage default); the rest of the lineage stays
@@ -217,6 +218,7 @@ def test_priority_job_project_and_connector_schema_drift_is_closed() -> None:
         "required_deliverables",
         "workspace",
         "phases",
+        "network_tier",
     } <= set(project_job_fields)
     # ``phases`` is an optional boolean on both creation tools: the raw MCP
     # schema types it, so a client sees true/false without prose, and an
@@ -236,6 +238,27 @@ def test_priority_job_project_and_connector_schema_drift_is_closed() -> None:
     assert persistent_thread_fields["datasource_ids"]["type"] == "array"
     assert "anyOf" not in persistent_thread_fields["datasource_ids"]
     assert "datasource_ids" not in persistent_thread_schema.get("required", [])
+
+    # The network is a closed vocabulary on every tool that creates work: the
+    # raw schema names the three networks, in reach order, so a client sees
+    # them without prose. Omitted (null) is the default.
+    from shared.network_tiers import NETWORK_TIERS
+
+    for fields in (job_fields, project_job_fields, persistent_thread_fields):
+        (choice,) = [
+            branch for branch in fields["network_tier"]["anyOf"] if "enum" in branch
+        ]
+        assert choice["enum"] == list(NETWORK_TIERS)
+        assert {"type": "null"} in fields["network_tier"]["anyOf"]
+        assert fields["network_tier"].get("default") is None
+    # A project's default takes the same three, and "" to clear it back to
+    # the installation's default.
+    project_network = tools["update_project"]["inputSchema"]["properties"][
+        "network_tier"
+    ]
+    (choice,) = [branch for branch in project_network["anyOf"] if "enum" in branch]
+    assert choice["enum"] == [*NETWORK_TIERS, ""]
+    assert project_network.get("default") is None
 
     for tool_name in ("create_project", "update_project"):
         properties = tools[tool_name]["inputSchema"]["properties"]

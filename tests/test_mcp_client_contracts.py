@@ -175,6 +175,89 @@ async def test_job_clients_send_phases_only_when_it_is_set() -> None:
 
 
 @pytest.mark.asyncio
+async def test_work_clients_send_the_network_only_when_it_is_set() -> None:
+    captured: list[tuple[str, dict[str, Any]]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(
+            201, json={"id": "job-1", "thread_id": "t-1", "status": "created"}
+        )
+
+    client = AsyncCockpitClient(
+        "http://orchestrator.test", transport=httpx.MockTransport(handler)
+    )
+    try:
+        await client.create_job("offline step", network_tier="no-internet")
+        await client.create_project_job(
+            "project-1", "offline unit", network_tier="no-internet"
+        )
+        await client.create_persistent_thread(title="LAN", network_tier="home-allowed")
+        await client.create_job("any task")
+        await client.create_project_job("project-1", "any project task")
+        await client.create_persistent_thread(title="Any")
+    finally:
+        await client.close()
+
+    # The typed field, never a config_override key.
+    assert [(path, body.get("network_tier")) for path, body in captured[:3]] == [
+        ("/api/jobs", "no-internet"),
+        ("/api/projects/project-1/jobs", "no-internet"),
+        ("/api/persistent/threads", "home-allowed"),
+    ]
+    assert all("config_override" not in body for _, body in captured[:3])
+    # Omitted means the default on the server (lineage, project,
+    # installation), and an older server that does not know the field never
+    # sees it.
+    assert all("network_tier" not in body for _, body in captured[3:])
+
+    # The orchestrator's request models read the field the client sends.
+    from orchestrator.schemas.job_create import JobCreate
+    from orchestrator.schemas.thread_admission import ThreadCreateRequest
+
+    assert JobCreate.model_validate(captured[0][1]).network_tier == "no-internet"
+    assert JobCreate.model_validate(captured[3][1]).network_tier is None
+    assert (
+        ThreadCreateRequest.model_validate(captured[2][1]).network_tier
+        == "home-allowed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_projects_network_is_sent_and_an_empty_one_clears_it() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"status": "updated"})
+
+    client = AsyncCockpitClient(
+        "http://orchestrator.test", transport=httpx.MockTransport(handler)
+    )
+    try:
+        await client.update_project("project-1", network_tier="no-internet")
+        await client.update_project("project-1", network_tier="")
+        await client.update_project("project-1", goal="Edited")
+    finally:
+        await client.close()
+
+    assert bodies[0] == {"network_tier": "no-internet"}
+    # An explicit null: the project follows the installation's default again.
+    assert bodies[1] == {"network_tier": None}
+    assert bodies[2] == {"goal": "Edited"}
+
+    # PATCH /api/projects/{id} tells an absent field from an explicit null.
+    from orchestrator.schemas.projects import ProjectUpdate
+
+    cleared = ProjectUpdate.model_validate(bodies[1])
+    assert cleared.network_tier is None
+    assert "network_tier" in cleared.model_fields_set
+    assert (
+        "network_tier" not in ProjectUpdate.model_validate(bodies[2]).model_fields_set
+    )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("ds_type", "fields"),
     [

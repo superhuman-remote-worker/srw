@@ -880,6 +880,12 @@ out. By default a job stops for review when its work is done (exit 10);
 --phases makes the job plan its work in phases, for long tasks; without the
 flag the project and the expert decide.
 
+--network chooses the network of the job's workspace: no-internet (the
+cluster's own services only), internet-only (and the public internet) or
+home-allowed (and private and LAN addresses). Without the flag the job gets
+the project's default, then the installation's. Anyone may choose a narrower
+network than the default; only an administrator may choose a wider one.
+
 Starting a job cannot be repeated safely: when the answer is lost (exit 6),
 check `srw get jobs` before starting it again. A Job manifest applied with
 --idempotency-key can be repeated.
@@ -894,6 +900,7 @@ check `srw get jobs` before starting it again. A Job manifest applied with
 | `--interval duration` | With --wait: ask at this fixed interval instead of backing off |
 | `--lane string` | Execution lane: pinned or stateless |
 | `--model string` | Model for this job |
+| `--network string` | Network of the job's workspace: no-internet, internet-only or home-allowed |
 | `--no-connectors` | Attach no connector |
 | `--phases` | Plan the job in phases (for long work); --phases=false works on the task directly |
 | `--priority int` | Priority, 0 to 10 (default 5) |

@@ -93,6 +93,7 @@ type runFlags struct {
 	model        string
 	autonomy     string
 	phases       bool
+	network      string
 	lane         string
 	priority     int
 	connectors   []string
@@ -115,6 +116,11 @@ func (a *App) runCommand() *cobra.Command {
 			"--autonomy full lets it complete by itself.\n\n" +
 			"--phases makes the job plan its work in phases, for long tasks; without the\n" +
 			"flag the project and the expert decide.\n\n" +
+			"--network chooses the network of the job's workspace: no-internet (the\n" +
+			"cluster's own services only), internet-only (and the public internet) or\n" +
+			"home-allowed (and private and LAN addresses). Without the flag the job gets\n" +
+			"the project's default, then the installation's. Anyone may choose a narrower\n" +
+			"network than the default; only an administrator may choose a wider one.\n\n" +
 			"Starting a job cannot be repeated safely: when the answer is lost (exit 6),\n" +
 			"check `srw get jobs` before starting it again. A Job manifest applied with\n" +
 			"--idempotency-key can be repeated.",
@@ -138,6 +144,7 @@ func (a *App) runCommand() *cobra.Command {
 	f.StringVar(&flags.model, "model", "", "Model for this job")
 	f.StringVar(&flags.autonomy, "autonomy", "", "When the job stops for a person: "+strings.Join(autonomyLevels, ", "))
 	f.BoolVar(&flags.phases, "phases", false, "Plan the job in phases (for long work); --phases=false works on the task directly")
+	f.StringVar(&flags.network, "network", "", "Network of the job's workspace: no-internet, internet-only or home-allowed")
 	f.StringVar(&flags.lane, "lane", "", "Execution lane: pinned or stateless")
 	f.IntVar(&flags.priority, "priority", 5, "Priority, 0 to 10")
 	f.StringArrayVar(&flags.connectors, "connector", nil, "Connector to attach, by id (repeatable); replaces the defaults")
@@ -215,6 +222,12 @@ func (a *App) run(command *cobra.Command, args []string, flags runFlags) error {
 	// decide.
 	if changed("phases") {
 		body["phases"] = flags.phases
+	}
+	// Not sent without the flag: the project's default applies, then the
+	// installation's. The server names the networks this caller may choose
+	// when it refuses one, so srw keeps no list of its own.
+	if changed("network") {
+		body["network_tier"] = flags.network
 	}
 	switch {
 	case flags.noConnectors:
@@ -1093,6 +1106,10 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 	if phases, known := job["phases"].(bool); known {
 		fmt.Fprintf(table, "Plans in phases:\t%s\n", map[bool]string{true: "yes", false: "no"}[phases])
 	}
+	// Left out for a job from before jobs had a network of their own.
+	if tier := text(job, "network_tier"); tier != "" {
+		fmt.Fprintf(table, "Network:\t%s\n", networkLine(tier, text(job, "network_tier_source")))
+	}
 	expert, project := text(job, "config_name"), text(job, "project_id")
 	if listed := a.jobListRow(ctx, client, id); listed != nil {
 		if name := listed.text("expert_display_name"); name != "" {
@@ -1138,6 +1155,36 @@ func (a *App) describeJob(ctx context.Context, typed string) error {
 		}
 	}
 	return nil
+}
+
+// The Cockpit's names for the networks, and for where a job's network came
+// from (the server's network_tier_source).
+var (
+	networkLabels = map[string]string{
+		"no-internet":   "No internet",
+		"internet-only": "Internet only",
+		"home-allowed":  "Home LAN allowed",
+	}
+	networkSources = map[string]string{
+		"job":          "set on this job",
+		"session":      "set on this session",
+		"lineage":      "from the job or session that started it",
+		"project":      "project default",
+		"installation": "installation default",
+	}
+)
+
+// networkLine is "No internet (project default)". A network or a source srw
+// does not know is printed as the server names it, or left out.
+func networkLine(tier, source string) string {
+	label, known := networkLabels[tier]
+	if !known {
+		label = tier
+	}
+	if where, known := networkSources[source]; known {
+		return label + " (" + where + ")"
+	}
+	return label
 }
 
 // todoItems reads a to-do list whose exact shape srw does not depend on: a

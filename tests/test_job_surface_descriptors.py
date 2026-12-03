@@ -10,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -164,6 +165,8 @@ def test_shared_surface_imports_only_stdlib_httpx_and_shared_contracts() -> None
         "shared.worker_execution_hold",
         "shared.permission_modes",
         "shared.workspace_disk",
+        # The three network names and their order; stdlib only.
+        "shared.network_tiers",
     )
     for path in SHARED_ROOT.rglob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -549,6 +552,60 @@ async def test_create_job_sends_phases_as_the_typed_field() -> None:
     assert JobCreate.model_validate(direct_body).phases is False
     assert JobCreate.model_validate(phased_body).phases is True
     assert JobCreate.model_validate(omitted_body).phases is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["session", "officer", "mcp"])
+async def test_create_job_sends_the_network_as_the_typed_field(kind) -> None:
+    """The descriptor forwards ``network_tier`` as the request's own field on
+    every lane; it does not write a ``config_override`` key, and the server
+    caps an agent's choice by its lineage. Omitted, nothing is sent."""
+    observed_bodies: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/api/jobs":
+            observed_bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                "status": "created",
+                "config_name": "worker_base",
+                "valid": True,
+            },
+        )
+
+    client = AsyncCockpitClient(
+        base_url="http://orchestrator.test",
+        transport=httpx.MockTransport(handler),
+    )
+    client.ensure_runtime_actor = AsyncMock(return_value=(True, None))
+    project = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    invoke = make_bound_handler(
+        get_descriptor("create_job"),
+        client_provider=lambda: client,
+        caller_provider=lambda: CallerCtx(
+            kind=kind,
+            user_id="user-1",
+            project_ids=(project,),
+            lineage_project_id=project,
+        ),
+    )
+    try:
+        await invoke(description="read the files offline", network_tier="no-internet")
+        await invoke(description="whatever the default is")
+    finally:
+        await client.close()
+
+    chosen_body, omitted_body = observed_bodies
+    assert chosen_body["network_tier"] == "no-internet"
+    assert "config_override" not in chosen_body
+    assert "network_tier" not in omitted_body
+
+    from orchestrator.schemas.job_create import JobCreate
+
+    assert JobCreate.model_validate(chosen_body).network_tier == "no-internet"
+    assert JobCreate.model_validate(omitted_body).network_tier is None
 
 
 @pytest.mark.asyncio

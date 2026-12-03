@@ -35,6 +35,9 @@ spec:
   execution:
     expert: {ref: {name: workspace-independent-helper}}
     workspace: {template: {ref: {name: build-env}}}
+    # The Job's network: no-internet, internet-only or home-allowed. Omit it
+    # for the Project's default, then the installation's.
+    network: no-internet
     connectors: {}
   completion: {mode: Reported}
   retry: {maxAttempts: 1}

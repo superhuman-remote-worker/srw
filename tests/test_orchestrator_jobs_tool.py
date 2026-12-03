@@ -489,6 +489,10 @@ def test_create_job_schema_has_no_model_selectable_lineage() -> None:
         # Whether the job plans in phases; omitted means the expert's own
         # setting. A boolean in the schema (tests/test_tool_vocabularies.py).
         "phases",
+        # The job's network; omitted means the default. The server never
+        # gives an agent's job a wider network than the agent's own or its
+        # project's, so the choice can only narrow.
+        "network_tier",
     }
     assert not {"user_id", "thread_id", "parent_job_id"} & fields
 

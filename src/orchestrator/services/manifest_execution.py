@@ -39,6 +39,12 @@ from shared.manifests.resolution import content_revision
 logger = logging.getLogger(__name__)
 
 
+def job_network(prepared) -> str | None:
+    """A Job manifest's own choice of network (``spec.execution.network``),
+    or ``None`` for the default. The schema allows only the three names."""
+    return prepared["resolved"]["spec"]["execution"].get("network")
+
+
 class ManifestExecutionService:
     def __init__(
         self,

@@ -306,6 +306,17 @@ class TestOtherToolConstraints:
         }
         assert prop.get("default") is None
 
+    def test_create_job_network_names_the_three_networks(self):
+        """The agent and officer create_job names the networks in its schema,
+        from the one list the server checks against, so a name the server
+        does not know cannot be offered."""
+        from agent.tools.context import ToolContext
+        from agent.tools.orchestrator.jobs import create_orchestrator_tools
+        from shared.network_tiers import NETWORK_TIERS
+
+        tools = {t.name: t for t in create_orchestrator_tools(ToolContext())}
+        assert _enum_of(tools["create_job"], "network_tier") == list(NETWORK_TIERS)
+
     def test_task_add_priority_is_constrained(self):
         """Silently downgraded anything unrecognised to 'medium', with no word
         of it in the confirmation."""

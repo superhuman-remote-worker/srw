@@ -127,6 +127,7 @@ The fields most integrations use:
 | `project_id` | Run the job in a project. You need at least the editor role on it. |
 | `priority` | 0 to 10, default 5. |
 | `phases` | `true` or `false`: whether the job plans in phases. Without phases the job does its task directly and ends with `job_complete`; with phases it plans, works through todos in phases and reviews its result, for long work. Leave it out to use what the project default or the expert says, which is `false` unless one of them sets `phases`. A job that starts inside a live session (`live_session`) always plans in phases, so `false` is refused there. `GET /api/jobs` and `GET /api/jobs/{id}` return `phases` for each job (`null` for a job from before this setting and for one on a custom harness). |
+| `network_tier` | The network of the job's workspace: `no-internet`, `internet-only` or `home-allowed` (see [Network](#network)). Leave it out to use the project's default, then the installation's. |
 | `config_override` | Per-job settings. `{"autonomy": "review"}` stops the job for your review when it finishes; `"full"` completes it without stopping. |
 | `instructions` | Extra instructions for the agent. |
 
@@ -141,7 +142,7 @@ then moves to `processing` and ends as `completed`, `failed`, `cancelled`, or
 | Request | Does |
 |---|---|
 | `GET /api/jobs` | Lists the jobs you can see. Filter with `status`, `origin` or `project_id` (each can repeat); `search` matches the task text, the name and the start of the ID. |
-| `GET /api/jobs/{id}` | Returns one job, including its `status`. |
+| `GET /api/jobs/{id}` | Returns one job, including its `status`, its network (`network_tier`) and where that came from (`network_tier_source`, see [Network](#network)). |
 | `GET /api/jobs/{id}/progress` | Returns the job's progress and `status`. `held_by` is `null` unless the job waits for an explicit resume (for example after a pause); a `paused` job without it is picked up again by itself. |
 | `PATCH /api/jobs/{id}` | Renames the job. Body: `{"title": "…"}`, at most 200 characters; `{"title": null}` removes the name. The task text (`description`) does not change. |
 | `PUT /api/jobs/{id}/pause` | Pauses the job. It stays paused until you resume it. |
@@ -152,6 +153,55 @@ then moves to `processing` and ends as `completed`, `failed`, `cancelled`, or
 
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.
+
+## Network
+
+Each job and session runs on one of three networks. It is decided when the
+job or session is created and does not change afterwards.
+
+| Network | The workspace reaches |
+|---|---|
+| `no-internet` | Only the cluster's own services. |
+| `internet-only` | Those and the public internet. |
+| `home-allowed` | Those and private and LAN addresses. |
+
+Choose it with `network_tier` when you create a job (`POST /api/jobs` or
+`POST /api/projects/{id}/jobs`) or a session (`POST /api/persistent/threads`).
+Leave it out to use the project's default, or the installation's when the
+project has none.
+
+- Anyone may choose a narrower network than the default. Only an admin may
+  choose a wider one.
+- A job that another job or a session starts never gets a wider network than
+  the one that started it or its project's default, also when an admin's agent
+  starts it. Without `network_tier` it gets the narrower of the two.
+- A refused choice answers `422`, and the message names the networks you may
+  choose. A network the installation has no policy for is refused with `422`
+  as well, and so is `no-internet` for a VM workspace.
+- Without a workspace pod (no workspace, or a virtual one) the setting only
+  stops the agent's own web tools.
+
+`GET /api/jobs/{id}` and `GET /api/persistent/threads/{id}` return the network
+as `network_tier` and where it came from as `network_tier_source`:
+
+| `network_tier_source` | Meaning |
+|---|---|
+| `job` or `session` | Chosen when the job or session was created. |
+| `lineage` | Taken from the job or session that started it. |
+| `project` | The project's default. |
+| `installation` | The installation's default. |
+
+Both are `null` for a job or session created before jobs and sessions had a
+network of their own. `GET /api/jobs` does not return them.
+
+A project's default is `network_tier` on `PATCH /api/projects/{id}`. A project
+owner may set a network that reaches no more than the installation's default;
+an admin may set any network the installation has. `{"network_tier": null}`
+clears it, so new work gets the installation's default. Jobs and sessions that
+already exist keep their network. `GET /api/projects/{id}` returns the
+project's own value, `null` while it follows the installation. With a token,
+`PATCH /api/projects/{id}` needs the `admin` scope; a project owner without it
+changes the default in the Cockpit's project settings.
 
 ## Automations
 
@@ -202,6 +252,7 @@ curl -sS -X POST "https://api.example.com/api/automations" \
 | `autonomy` | `full`, `review` (default), `partial`, `guided` or `dependent`. |
 | `config_override` | Settings for each job the automation starts. `{"phases": true}` makes each job plan in phases, for long work; without the key each job follows its expert. A value that is neither true nor false is refused with `422`, and so is `false` on an automation that answers live sessions (`trigger_type: live`). |
 | `project_id` | Runs the jobs in a project. You need at least the editor role on it. |
+| `network_tier` | The network of each job the automation starts (see [Network](#network)). Leave it out for the project's default at each run. It is checked when you save the automation and again each time it starts a job; a `PATCH` with `null` removes it. |
 | `enabled` | `false` creates the automation paused. |
 | `max_fires_per_day` | Upper limit on jobs per day. Default 100. |
 
