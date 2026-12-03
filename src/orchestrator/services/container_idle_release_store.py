@@ -38,7 +38,10 @@ from orchestrator.services.job_workspace_restore_record import (
     record_kept_after_release_on_conn,
 )
 from orchestrator.services.job_workspace_runtime import job_needs_vm
-from orchestrator.services.workspace_access_leases import read_access_state_on_conn
+from orchestrator.services.workspace_access_leases import (
+    live_access_lease_sql,
+    read_access_state_on_conn,
+)
 from shared.container_idle_wait import (
     container_job_runtime_identity,
     container_job_wait_kind,
@@ -466,14 +469,13 @@ async def idle_release_authority(pool, *, job_id: str, release_id: str) -> bool:
         return False
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """
+            f"""
             SELECT j.id, j.status, j.assigned_agent_id, j.context,
                    j.workspace_idle_revision,
                    EXISTS (
                        SELECT 1 FROM workspace_access_leases l
                         WHERE l.owner_kind = 'job' AND l.owner_id = j.id
-                          AND l.closed_at IS NULL
-                          AND l.expires_at > clock_timestamp()
+                          AND {live_access_lease_sql("l.")}
                    ) AS lease_live
               FROM jobs j
              WHERE j.id = $1
@@ -778,10 +780,10 @@ async def due_idle_release_job_ids(
         return []
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """
+            f"""
             SELECT j.id,
                    j.context->'idle_release' AS record,
-                   j.workspace_idle_episode#>>'{runtime_identity,backend}'
+                   j.workspace_idle_episode#>>'{{runtime_identity,backend}}'
                        AS episode_backend,
                    j.workspace_idle_episode->>'entered_at' AS entered_at,
                    j.context->'last_idle_release'->>'outcome' AS last_outcome,
@@ -792,8 +794,8 @@ async def due_idle_release_job_ids(
               FROM jobs j
              CROSS JOIN (SELECT clock_timestamp() AS now) c
              CROSS JOIN LATERAL (
-                   SELECT COALESCE(bool_or(l.closed_at IS NULL
-                                           AND l.expires_at > c.now), false) AS live,
+                   SELECT COALESCE(bool_or({live_access_lease_sql("l.", now="c.now")}),
+                                   false) AS live,
                           max(COALESCE(l.closed_at, l.expires_at)) AS last_access_at
                      FROM workspace_access_leases l
                     WHERE l.owner_kind = 'job' AND l.owner_id = j.id

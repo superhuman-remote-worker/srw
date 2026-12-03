@@ -250,6 +250,7 @@ from orchestrator.services.container_idle_release_store import (
     idle_release_from_context,
     idle_release_snapshot,
 )
+from orchestrator.services.workspace_access_leases import live_access_lease_sql
 from orchestrator.services.ssh_handles import is_valid_handle, mint_ssh_handle
 
 
@@ -22899,8 +22900,7 @@ class PostgresDB:
                     if await conn.fetchval(
                         "SELECT EXISTS (SELECT 1 FROM workspace_access_leases "
                         "WHERE owner_kind = 'job' AND owner_id = $1 "
-                        "AND closed_at IS NULL "
-                        "AND expires_at > clock_timestamp())",
+                        f"AND {live_access_lease_sql()})",
                         owner_uuid,
                     ):
                         return None

@@ -1,7 +1,9 @@
 """Access leases: open IDE / SSH connections that keep a workspace's Pod.
 
 Every "now" here is the database clock (``clock_timestamp()``), so the store
-and any SQL check in another module agree.
+and any SQL check in another module agree. Every statement that asks whether
+a lease is live, here or in another module, takes the condition from
+``live_access_lease_sql``.
 """
 
 from dataclasses import dataclass
@@ -12,6 +14,17 @@ ACCESS_LEASE_TTL_SECONDS = 120
 
 _OWNER_TABLES = {"job": "jobs", "thread": "threads"}
 _ACCESS_KINDS = frozenset({"ide", "ssh", "sftp"})
+
+
+def live_access_lease_sql(alias: str = "", *, now: str = "clock_timestamp()") -> str:
+    """The SQL condition "this lease is live": not closed and not yet expired.
+
+    ``alias`` prefixes the columns (``""`` or ``"l."``). ``now`` is the time
+    compared with: the database clock, or a column that holds one reading of
+    it for the whole statement (``"c.now"``). Both are SQL written in code,
+    never input.
+    """
+    return f"{alias}closed_at IS NULL AND {alias}expires_at > {now}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,11 +91,11 @@ async def renew_access_lease(pool, lease_id: str) -> bool:
     """
     async with pool.acquire() as conn:
         renewed = await conn.fetchval(
-            """
+            f"""
             UPDATE workspace_access_leases
                SET expires_at = clock_timestamp() + make_interval(secs => $2),
                    renewed_at = clock_timestamp()
-             WHERE id = $1 AND closed_at IS NULL AND expires_at > clock_timestamp()
+             WHERE id = $1 AND {live_access_lease_sql()}
             RETURNING id
             """,
             UUID(str(lease_id)),
@@ -106,9 +119,8 @@ async def read_access_state_on_conn(
 ) -> AccessState:
     """Live flag and last-access time over all of one owner's leases."""
     row = await conn.fetchrow(
-        """
-        SELECT COALESCE(bool_or(closed_at IS NULL AND expires_at > clock_timestamp()),
-                        false) AS live,
+        f"""
+        SELECT COALESCE(bool_or({live_access_lease_sql()}), false) AS live,
                max(COALESCE(closed_at, expires_at)) AS last_access_at
           FROM workspace_access_leases
          WHERE owner_kind = $1 AND owner_id = $2
@@ -123,11 +135,11 @@ async def prune_access_leases(pool, *, older_than_hours: int = 24) -> int:
     """Delete leases that ended (or expired) long ago; a live lease stays."""
     async with pool.acquire() as conn:
         deleted = await conn.fetch(
-            """
+            f"""
             DELETE FROM workspace_access_leases
              WHERE COALESCE(closed_at, expires_at)
                    < clock_timestamp() - make_interval(hours => $1)
-               AND NOT (closed_at IS NULL AND expires_at > clock_timestamp())
+               AND NOT ({live_access_lease_sql()})
             RETURNING id
             """,
             int(older_than_hours),

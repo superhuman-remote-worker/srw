@@ -1,6 +1,8 @@
 """Access lease store against a real PostgreSQL."""
 
+import re
 from datetime import timedelta
+from pathlib import Path
 from uuid import UUID, uuid4
 
 import asyncpg
@@ -253,3 +255,35 @@ async def test_a_dropped_socket_lets_the_lease_expire(db):
     )
 
     assert (await state(db, job)).live is False
+
+
+_ORCHESTRATOR = Path(__file__).resolve().parents[1] / "src" / "orchestrator"
+_LEASE_STORE = _ORCHESTRATOR / "services" / "workspace_access_leases.py"
+# The table's name, not a module path (``services.workspace_access_leases``)
+# and not another table whose name ends the same.
+_NAMES_THE_TABLE = re.compile(r"(?<![\w.])workspace_access_leases\b")
+_IMPORT_LINE = re.compile(r"^\s*(?:from|import)\s")
+
+
+def test_one_definition_of_a_live_lease():
+    """Outside the lease store, no statement on ``workspace_access_leases``
+    spells the live condition itself: each takes it from
+    ``live_access_lease_sql``. Checked per statement (eight lines around each
+    line that names the table), not per file, because other lease tables
+    (``vm_idle_access_leases``) spell the same words."""
+    named: list[str] = []
+    spelled: list[str] = []
+    for path in sorted(_ORCHESTRATOR.rglob("*.py")):
+        if path == _LEASE_STORE:
+            continue
+        lines = path.read_text(encoding="utf-8").splitlines()
+        for index, line in enumerate(lines):
+            if not _NAMES_THE_TABLE.search(line) or _IMPORT_LINE.match(line):
+                continue
+            where = f"{path.relative_to(_ORCHESTRATOR)}:{index + 1}"
+            named.append(where)
+            around = lines[max(0, index - 8) : index + 9]
+            if any("closed_at IS NULL" in other for other in around):
+                spelled.append(where)
+    assert named, "no statement on workspace_access_leases found"
+    assert spelled == []
