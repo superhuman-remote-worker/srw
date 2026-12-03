@@ -14,7 +14,11 @@ langchain-groq>=0.1.0
 # (CVE-2026-115883) needs checkpoint 4.3.0.
 langgraph==1.2.10
 langgraph-checkpoint==4.3.0
-langchain-core>=0.1.0
+# Below 1.9: langchain-core 1.9.0 (2026-12-03) gives every message built without
+# an id an "lc_<uuid>" id. Compaction, the pinned-message dedupe and the
+# append-only prompt layout read a missing id as "fresh copy"; 14 tests fail on
+# 1.9.0. Lift the bound once that code no longer relies on a missing id.
+langchain-core>=0.1.0,<1.9
 langchain-text-splitters>=0.0.1  # For document chunking in document_tools
 # Exact pin: checkpoint serialization is shared across rotating worker pods;
 # version drift here is persisted-data drift, not a pod-local implementation detail.
