@@ -55,6 +55,11 @@ from orchestrator.security.access import (
     user_can_access_ide_entity,
 )
 from orchestrator.security.auth import require_approved_user, resolve_ws_user
+from orchestrator.services.ide_access_lease import (
+    IdeAccessLease,
+    ide_target_runtime_incarnation,
+    ide_target_takes_lease,
+)
 from orchestrator.services.ide_proxy import IdeProxyUnavailable
 from orchestrator.services.ide_credentials import ide_credential_cookie_header
 from orchestrator.services.ide_proxy_gateway import (
@@ -884,8 +889,19 @@ async def ide_proxy_ws(
     if credential:
         upstream_headers["Cookie"] = ide_credential_cookie_header(credential)
 
+    # An open IDE on a job's own workspace Pod keeps that Pod: the lease is
+    # renewed by the supervisor below and closed when the socket ends; a
+    # socket that drops without the close lets it run out by itself.
+    access_lease = None
     try:
         await ws.accept()
+        if ide_target_takes_lease(target):
+            access_lease = IdeAccessLease(
+                dependencies.store,
+                job_id=target.entity_id,
+                runtime_incarnation=ide_target_runtime_incarnation(target),
+            )
+            await access_lease.open()
         async with websockets.connect(
             upstream_url,
             additional_headers=upstream_headers,
@@ -918,6 +934,8 @@ async def ide_proxy_ws(
                 """Close the stream once its runtime stops admitting traffic."""
                 while True:
                     await asyncio.sleep(_IDE_WS_LIFECYCLE_RECHECK_S)
+                    if access_lease is not None:
+                        await access_lease.beat()
                     if not await _ide_ws_runtime_is_current(
                         job_id,
                         target,
@@ -950,5 +968,7 @@ async def ide_proxy_ws(
     except websockets.ConnectionClosed:
         pass
     finally:
+        if access_lease is not None:
+            await access_lease.close()
         with contextlib.suppress(Exception):
             await ws.close()

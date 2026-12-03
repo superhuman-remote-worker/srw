@@ -32,6 +32,7 @@ from orchestrator.services.container_idle_release import (
 )
 from orchestrator.services.container_idle_release_store import record_idle_release
 from orchestrator.services.container_provisioner import DEFAULT_NETWORK_TIER
+from orchestrator.services.ide_access_lease import IdeAccessLease
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
@@ -429,6 +430,37 @@ async def test_ide_attach_during_capture_deletes_nothing(db):
     assert outcome == ReleaseOutcome("abandoned", "person_acted")
     assert w.snapshots.authority_answers == [False]
     await assert_nothing_deleted(db, w)
+
+
+@pytest.mark.asyncio
+async def test_an_ide_access_lease_during_capture_keeps_the_pod(db):
+    """The IDE proxy's own lease, opened the way the proxy opens it, keeps
+    the Pod; its row names the Pod's UID."""
+    w = await waiting_pod_job(db)
+    pod_uid = (await job_row(db, w.job_id))["context"]["workspace_container"][
+        "_runtime_incarnation"
+    ]
+
+    async def attach(job_id):
+        await IdeAccessLease(
+            db, job_id=str(w.job_id), runtime_incarnation=pod_uid
+        ).open()
+
+    w.snapshots.hook = attach
+
+    outcome = await w.service.release_job(str(w.job_id))
+
+    assert outcome == ReleaseOutcome("abandoned", "person_acted")
+    assert w.snapshots.authority_answers == [False]
+    await assert_nothing_deleted(db, w)
+    leases = await db.fetch(
+        "SELECT holder, runtime_incarnation FROM workspace_access_leases "
+        "WHERE owner_kind='job' AND owner_id=$1",
+        w.job_id,
+    )
+    assert len(leases) == 1
+    assert leases[0]["holder"].startswith("ws:")
+    assert str(leases[0]["runtime_incarnation"]) == pod_uid == w.runtime
 
 
 @pytest.mark.asyncio

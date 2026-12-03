@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 import asyncpg
 import pytest
 
+from orchestrator.services.ide_access_lease import IdeAccessLease
 from orchestrator.services.workspace_access_leases import (
     ACCESS_LEASE_TTL_SECONDS,
     AccessState,
@@ -235,3 +236,20 @@ async def test_prune_removes_old_rows_only(db):
         )
     }
     assert left == {live}
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_socket_lets_the_lease_expire(db):
+    """An IDE socket that drops without a close: no beat, no close, and the
+    lease runs out by itself within its 120 s."""
+    job = await new_job(db)
+    await IdeAccessLease(db, job_id=job, runtime_incarnation=str(uuid4())).open()
+    assert (await state(db, job)).live is True
+
+    await db.execute(
+        "UPDATE workspace_access_leases SET expires_at = expires_at - interval '121 seconds' "
+        "WHERE owner_kind='job' AND owner_id=$1",
+        UUID(job),
+    )
+
+    assert (await state(db, job)).live is False
