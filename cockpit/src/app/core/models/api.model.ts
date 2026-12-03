@@ -2662,7 +2662,8 @@ export interface WorkspaceCreationView {
     | 'observation_pending' | 'scheduler_unschedulable' | 'scheduling_other'
     | 'scheduled' | 'invalid_image' | 'invalid_configuration'
     | 'pull_deadline' | 'readiness_deadline' | 'ssh_deadline'
-    | 'legacy_receipt_held' | 'insufficient_capacity' | 'container_exited';
+    | 'legacy_receipt_held' | 'insufficient_capacity' | 'container_exited'
+    | 'network_policy_unenforced' | 'network_gate_unreachable';
   /** Frozen boot/pull hard boundary. SSH authentication has a separate grace. */
   readiness_deadline_at: string | null;
   /** The workspace container's exit code; set only for readiness/attention/container_exited. */

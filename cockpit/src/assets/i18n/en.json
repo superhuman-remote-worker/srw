@@ -900,6 +900,8 @@
     "readinessDeadline": "Workspace needs attention: it didn't become ready in time. If it uses your own image, check that the image keeps running SRW's SSH server: build it FROM an SRW base image and don't override its ENTRYPOINT or USER. The cluster may also have stopped it, for example when it ran out of memory: try a template with more memory.",
     "sshDeadline": "Workspace needs attention: SSH authentication grace expired.",
     "containerExited": "Workspace needs attention: its container exited with code {{exitCode}} before it was ready. A workspace image must keep running SRW's SSH server: build it FROM an SRW base image and don't override its ENTRYPOINT or USER.",
+    "networkPolicyUnenforced": "The workspace was not started: the cluster did not enforce its network policy in time. An administrator must turn on NetworkPolicy enforcement in the cluster, or set workspace.networkPolicy.startupGate.enabled to false to run workspaces without this check.",
+    "networkGateUnreachable": "The workspace was not started: its network check could not reach the start-up probe on its node. An administrator should check that the srw-workspace-gate pods run on every node.",
     "legacyHeld": "Checking an older workspace creation; completion evidence is unavailable."
   },
   "jobs": {

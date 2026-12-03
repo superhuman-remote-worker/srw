@@ -19466,6 +19466,41 @@ class PostgresDB:
                 views[row["owner_id"]] = view
         return views
 
+    async def container_workspace_network_checks(
+        self, owner_kind: str, owner_ids: Sequence[str | UUID]
+    ) -> dict[UUID, datetime]:
+        """When each owner's latest container workspace passed its start-up
+        check, the moment its ``canary-wait`` saw the NetworkPolicy in force.
+
+        The latest creation that bound a Pod decides, settled or not, so the
+        record outlives the creation and the owner's run. Owners whose latest
+        workspace has no such record (created without the check, by a path
+        the start-up stage does not observe, or not Ready yet) are absent.
+        Callers first apply their normal owner visibility gate.
+        """
+
+        if owner_kind not in {"job", "thread"} or not owner_ids:
+            return {}
+        try:
+            ids = list(dict.fromkeys(UUID(str(value)) for value in owner_ids))
+        except (TypeError, ValueError):
+            return {}
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT DISTINCT ON (owner_id) owner_id, startup_network_verified_at "
+                "FROM managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind=$2 AND owner_id=ANY($1::uuid[]) "
+                "AND scope='workspace_container' AND runtime_incarnation IS NOT NULL "
+                "ORDER BY owner_id, created_at DESC, id DESC",
+                ids,
+                owner_kind,
+            )
+        return {
+            row["owner_id"]: row["startup_network_verified_at"]
+            for row in rows
+            if row["startup_network_verified_at"] is not None
+        }
+
     async def get_managed_repository_workspace_creation_result(
         self,
         owner_id: str,
@@ -24856,7 +24891,15 @@ class PostgresDB:
             if budgets is not None and not isinstance(budgets, StageBudgets):
                 return False
         elif isinstance(observation, ReadyObservedAt):
-            if budgets is not None:
+            verified = observation.network_verified_at
+            if budgets is not None or (
+                verified is not None
+                and (
+                    not isinstance(verified, datetime)
+                    or verified.tzinfo is None
+                    or verified.utcoffset() is None
+                )
+            ):
                 return False
         elif isinstance(observation, StartupAttention):
             if (
@@ -24868,6 +24911,10 @@ class PostgresDB:
                     "readiness_deadline",
                     "ssh_deadline",
                     "container_exited",
+                    # The Pod's start-up check stopped it, for job and
+                    # session owners alike and with no exit code.
+                    "network_policy_unenforced",
+                    "network_gate_unreachable",
                 }
                 or budgets is not None
             ):
@@ -25010,6 +25057,7 @@ class PostgresDB:
                 ssh_seconds = receipt["ssh_budget_seconds"]
                 attention_at = None
                 exit_code = None
+                network_verified_at = None
 
                 if isinstance(observation, Unscheduled):
                     if scheduled_at is not None:
@@ -25066,6 +25114,12 @@ class PostgresDB:
                         return False
                     if first_ready_at is not None:
                         return first_ready_at == proposed
+                    verified = observation.network_verified_at
+                    if verified is not None:
+                        verified = verified.astimezone(timezone.utc)
+                        # The check finishes before the workspace starts.
+                        if verified > proposed:
+                            return False
                     if proposed > hard_bound:
                         stage, state, reason = (
                             "readiness",
@@ -25075,6 +25129,7 @@ class PostgresDB:
                         attention_at = now
                     else:
                         first_ready_at = proposed
+                        network_verified_at = verified
                         if now >= min(
                             proposed + timedelta(seconds=ssh_seconds),
                             hard_bound + timedelta(seconds=ssh_seconds),
@@ -25110,7 +25165,16 @@ class PostgresDB:
                         exit_code = observation.exit_code
                     stage, state, attention_at = "readiness", "attention", now
 
-                exit_code_args = () if exit_code is None else (exit_code,)
+                # Each named only when present, so the writer still works on a
+                # schema that predates its column.
+                optional = [
+                    (column, value)
+                    for column, value in (
+                        ("startup_exit_code", exit_code),
+                        ("startup_network_verified_at", network_verified_at),
+                    )
+                    if value is not None
+                ]
                 result = await conn.execute(
                     "UPDATE managed_repository_workspace_creation_reservations "
                     "SET startup_protocol_version=1, startup_stage=$2, "
@@ -25118,9 +25182,10 @@ class PostgresDB:
                     "startup_first_ready_at=$6, ready_budget_seconds=$7, "
                     "pull_budget_seconds=$8, ssh_budget_seconds=$9, "
                     "startup_attention_at=$10"
-                    # Named only when present, so the writer still works on a
-                    # schema that predates the column.
-                    + (", startup_exit_code=$12" if exit_code_args else "")
+                    + "".join(
+                        f", {column}=${index}"
+                        for index, (column, _) in enumerate(optional, start=12)
+                    )
                     + " WHERE id=$1 "
                     "AND claim_token=$11 AND phase='runtime_bound' "
                     "AND settled_at IS NULL AND cancel_requested_at IS NULL "
@@ -25136,7 +25201,7 @@ class PostgresDB:
                     ssh_seconds,
                     attention_at,
                     claim_token,
-                    *exit_code_args,
+                    *(value for _, value in optional),
                 )
                 return result == "UPDATE 1"
 

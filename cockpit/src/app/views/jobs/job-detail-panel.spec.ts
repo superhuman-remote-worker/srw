@@ -205,6 +205,13 @@ describe('typed workspace creation detail', () => {
       .toContain('Workspace needs attention: its container exited with code 3 before it was ready.');
   });
 
+  it('says the workspace could not reach its network check probe', () => {
+    const {fixture} = renderPanel({workspace_creation: {stage: 'readiness', state: 'attention',
+      reason_code: 'network_gate_unreachable', readiness_deadline_at: null, exit_code: null}});
+    expect((fixture.nativeElement as HTMLElement).textContent)
+      .toContain('The workspace was not started: its network check could not reach the start-up probe on its node.');
+  });
+
   function loadedDetail(workspace_creation?: Job['workspace_creation']): JobDetailState {
     return {
       loading: false, error: false,

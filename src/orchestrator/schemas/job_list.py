@@ -52,7 +52,18 @@ class WorkspaceCreationView(BaseModel):
 
     stage: str
     state: str
-    reason_code: str
+    reason_code: str = Field(
+        description=(
+            "Why the startup is where it is. With state attention: "
+            "invalid_image, invalid_configuration, pull_deadline, "
+            "readiness_deadline, ssh_deadline, container_exited (the "
+            "workspace container stopped before it was ready), "
+            "network_policy_unenforced (the cluster did not enforce the "
+            "workspace's network policy in time, so the workspace was not "
+            "started) or network_gate_unreachable (the workspace's network "
+            "check could not reach the start-up probe on its node)."
+        )
+    )
     readiness_deadline_at: datetime | None
     exit_code: int | None = Field(
         description="Workspace container exit code; set only for readiness/attention/container_exited."

@@ -422,6 +422,10 @@ const RETRYABLE_UPGRADE_FAILURES: ReadonlySet<string> = new Set([
   'pull_deadline',
   'readiness_deadline',
   'ssh_deadline',
+  // The cluster's, not the session's: once an administrator has fixed the
+  // network check, the same upgrade starts.
+  'network_policy_unenforced',
+  'network_gate_unreachable',
 ]);
 
 /** Owner rejection codes with a specific explanation (the fallback is the

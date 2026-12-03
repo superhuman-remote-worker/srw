@@ -145,6 +145,10 @@ async def get_thread(
         if thread.get("status") in {"ended", "suspended"}
         else creations.get(UUID(thread_id))
     )
+    # When the session's latest container workspace saw its network policy
+    # in force before anything of it ran.
+    checks = await store.container_workspace_network_checks("thread", [thread_id])
+    result["workspace_network_verified_at"] = checks.get(UUID(thread_id))
     result["workspace_upgrade"] = (
         None
         if thread.get("status") in {"ended", "suspended"}

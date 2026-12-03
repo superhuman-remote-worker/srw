@@ -158,6 +158,20 @@ describe('typed workspace creation on job rows', () => {
     expect(text).not.toContain('{{exitCode}}');
   });
 
+  it('says a Job workspace was not started when the cluster did not enforce its network policy', async () => {
+    const {fixture} = mountLogic({rendered: true, api: {
+      getJobsPage: vi.fn().mockReturnValue(of(page([job('unenforced', {
+        status: 'created', workspace_creation: {stage: 'readiness', state: 'attention',
+          reason_code: 'network_policy_unenforced', readiness_deadline_at: null, exit_code: null},
+      })]))),
+    }});
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    const text = (fixture.nativeElement as HTMLElement).textContent ?? '';
+    expect(text).toContain('The workspace was not started: the cluster did not enforce its network policy in time.');
+  });
+
   it('shows the reworded readiness deadline copy on a Job', async () => {
     const {fixture} = mountLogic({rendered: true, api: {
       getJobsPage: vi.fn().mockReturnValue(of(page([job('deadline', {

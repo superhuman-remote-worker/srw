@@ -951,6 +951,8 @@ EXIT_CODE_MIGRATIONS = sorted(
     APP_MIGRATIONS.glob("*container_exited_startup_attention.sql")
 )
 V2_SHAPE = "managed_workspace_startup_stage_shape_check_v2"
+# The shape at the migration head: v2 plus the start-up check's reasons.
+CURRENT_SHAPE = "managed_workspace_startup_stage_shape_check_v3"
 STAGE_AUTHORITY = "managed_workspace_startup_stage_authority"
 STARTUP_COLUMNS = (
     "id,startup_protocol_version,startup_stage,startup_state,startup_reason_code,"
@@ -994,12 +996,14 @@ def test_container_exited_migrations_are_one_expansion_and_one_validation():
 
 
 @pytest.mark.asyncio
-async def test_v2_replaces_the_0309_shape_check_validated(db):
+async def test_one_validated_shape_check_replaces_the_earlier_ones(db):
     rows = await db.fetch(
         "SELECT conname, convalidated FROM pg_constraint "
         "WHERE conname LIKE 'managed_workspace_startup_stage_shape_check%'"
     )
-    assert {row["conname"]: row["convalidated"] for row in rows} == {V2_SHAPE: True}
+    assert {row["conname"]: row["convalidated"] for row in rows} == {
+        CURRENT_SHAPE: True
+    }
 
 
 @pytest.mark.asyncio
@@ -1030,7 +1034,7 @@ async def test_v2_shape_refuses_a_malformed_exit(db, reason, code, first_ready):
         await _exited_by_sql(
             db, reservation, reason=reason, code=code, first_ready=first_ready
         )
-    assert raised.value.constraint_name == V2_SHAPE
+    assert raised.value.constraint_name == CURRENT_SHAPE
     assert (await _reservation(db, reservation))["startup_state"] == "starting"
 
 
@@ -1046,7 +1050,7 @@ async def test_v2_shape_refuses_a_code_outside_container_exited(db):
                     "SET startup_exit_code=3 WHERE id=$1",
                     receipt["id"],
                 )
-            assert raised.value.constraint_name == V2_SHAPE
+            assert raised.value.constraint_name == CURRENT_SHAPE
 
 
 @pytest.mark.asyncio
@@ -1290,3 +1294,286 @@ async def test_container_exited_attention_is_sticky_and_never_settles(db):
         3,
         None,
     )
+
+
+# --------------------------------------------------------------------------- #
+# The workspace start-up check: two attention reasons and its pass time
+# --------------------------------------------------------------------------- #
+
+# The expansion and its validation, whatever numbers they got.
+NETWORK_GATE_MIGRATIONS = sorted(
+    APP_MIGRATIONS.glob("*network_gate_startup_attention.sql")
+)
+CHECK_REASONS = ("network_policy_unenforced", "network_gate_unreachable")
+
+
+async def _starting_thread(db):
+    thread_id, _generation, receipt, pod_uid = await _bound_thread(db)
+    kwargs = dict(
+        owner_kind="thread",
+        owner_id=str(thread_id),
+        reservation_id=str(receipt["id"]),
+        claim_token=receipt["claim_token"],
+        pod_uid=pod_uid,
+    )
+    scheduled_at = datetime.now(timezone.utc)
+    assert await db.observe_container_startup(
+        **kwargs,
+        observation=ScheduledAt(scheduled_at),
+        budgets=StageBudgets(ready_seconds=180, pull_seconds=None, ssh_seconds=30),
+        adopt_if_unmarked=True,
+    )
+    return thread_id, receipt, kwargs, scheduled_at
+
+
+async def _starting(db, owner):
+    if owner == "job":
+        owner_id, receipt, _uid, _gate, kwargs, scheduled_at = await _starting_job(db)
+    else:
+        owner_id, receipt, kwargs, scheduled_at = await _starting_thread(db)
+    return owner_id, receipt, kwargs, scheduled_at
+
+
+def test_the_check_migrations_are_one_expansion_and_one_validation():
+    assert [path.name.split("_", 1)[1] for path in NETWORK_GATE_MIGRATIONS] == [
+        "network_gate_startup_attention.sql",
+        "validate_network_gate_startup_attention.sql",
+    ]
+    first, second = (int(path.name[:4]) for path in NETWORK_GATE_MIGRATIONS)
+    assert second == first + 1
+    expansion, validation = (path.read_text() for path in NETWORK_GATE_MIGRATIONS)
+    assert "NOT VALID" in expansion
+    assert f"DROP CONSTRAINT {V2_SHAPE}" in expansion
+    assert "CREATE OR REPLACE" not in expansion
+    assert "enforce_container_startup_stage_receipt" not in expansion
+    assert f"VALIDATE CONSTRAINT {CURRENT_SHAPE}" in validation
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", CHECK_REASONS)
+@pytest.mark.parametrize("owner", ["job", "thread"])
+async def test_the_shape_takes_a_failed_check_for_jobs_and_sessions(db, owner, reason):
+    _owner_id, receipt, *_ = await _starting(db, owner)
+    await _exited_by_sql(db, receipt, reason=reason, code=None)
+    row = await _reservation(db, receipt)
+    assert (row["startup_state"], row["startup_reason_code"]) == ("attention", reason)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", CHECK_REASONS)
+@pytest.mark.parametrize("owner", ["job", "thread"])
+async def test_the_shape_refuses_an_exit_code_with_a_failed_check(db, owner, reason):
+    _owner_id, receipt, *_ = await _starting(db, owner)
+    with pytest.raises(asyncpg.CheckViolationError) as raised:
+        await _exited_by_sql(db, receipt, reason=reason, code=1)
+    assert raised.value.constraint_name == CURRENT_SHAPE
+    assert (await _reservation(db, receipt))["startup_state"] == "starting"
+
+
+@pytest.mark.asyncio
+async def test_the_shape_refuses_a_check_pass_time_before_a_first_ready(db):
+    _job_id, starting, *_ = await _starting_job(db)
+    _other, unmarked, *_ = await _bound_job(db)
+    async with db.acquire() as conn:
+        for receipt in (starting, unmarked):
+            with pytest.raises(asyncpg.CheckViolationError) as raised:
+                await conn.execute(
+                    "UPDATE managed_repository_workspace_creation_reservations "
+                    "SET startup_network_verified_at=clock_timestamp() WHERE id=$1",
+                    receipt["id"],
+                )
+            assert raised.value.constraint_name == CURRENT_SHAPE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", CHECK_REASONS)
+@pytest.mark.parametrize("owner", ["job", "thread"])
+async def test_writer_records_a_failed_check_at_once_for_jobs_and_sessions(
+    db, owner, reason
+):
+    _owner_id, receipt, kwargs, scheduled_at = await _starting(db, owner)
+    assert await db.observe_container_startup(
+        **kwargs, observation=StartupAttention(reason)
+    )
+    row = await _reservation(db, receipt)
+    assert (
+        row["startup_stage"],
+        row["startup_state"],
+        row["startup_reason_code"],
+        row["startup_exit_code"],
+        row["startup_first_ready_at"],
+        row["scheduled_at"],
+    ) == ("readiness", "attention", reason, None, None, scheduled_at)
+    assert row["startup_attention_at"] is not None
+    # Sticky like every attention: no later evidence replaces it.
+    for later in (StartupAttention("invalid_image"), ReadyObservedAt(scheduled_at)):
+        assert not await db.observe_container_startup(**kwargs, observation=later)
+    assert (await _reservation(db, receipt))["startup_reason_code"] == reason
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", CHECK_REASONS)
+async def test_writer_refuses_an_exit_code_with_a_failed_check(db, reason):
+    _job_id, receipt, _uid, _gate, kwargs, _ = await _starting_job(db)
+    before = dict(await _reservation(db, receipt))
+    assert not await db.observe_container_startup(
+        **kwargs, observation=StartupAttention(reason, exit_code=1)
+    )
+    assert dict(await _reservation(db, receipt)) == before
+
+
+@pytest.mark.asyncio
+async def test_the_check_pass_time_is_recorded_with_the_first_ready_and_kept(db):
+    job_id, receipt, pod_uid, _gate, kwargs, scheduled_at = await _starting_job(db)
+    ready_at = datetime.now(timezone.utc)
+    passed_at = ready_at - timedelta(seconds=1)
+    assert await db.observe_container_startup(
+        **kwargs,
+        observation=ReadyObservedAt(ready_at, network_verified_at=passed_at),
+    )
+    row = await _reservation(db, receipt)
+    assert (row["startup_first_ready_at"], row["startup_network_verified_at"]) == (
+        ready_at,
+        passed_at,
+    )
+    # A repeated first Ready writes nothing again.
+    assert await db.observe_container_startup(
+        **kwargs,
+        observation=ReadyObservedAt(ready_at, network_verified_at=ready_at),
+    )
+    assert (await _reservation(db, receipt))["startup_network_verified_at"] == (
+        passed_at
+    )
+    # The read outlives the creation's settlement.
+    assert await db.complete_job_workspace_creation(
+        **_job_ready_call(job_id, receipt, pod_uid)
+    )
+    assert (await _reservation(db, receipt))["phase"] == "settled"
+    assert await db.container_workspace_network_checks("job", [str(job_id)]) == {
+        job_id: passed_at
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_session_records_its_check_pass_time(db):
+    thread_id, receipt, kwargs, scheduled_at = await _starting_thread(db)
+    passed_at = datetime.now(timezone.utc)
+    assert await db.observe_container_startup(
+        **kwargs, observation=ReadyObservedAt(passed_at, network_verified_at=passed_at)
+    )
+    assert await db.container_workspace_network_checks("thread", [thread_id]) == {
+        thread_id: passed_at
+    }
+    assert await db.container_workspace_network_checks("job", [thread_id]) == {}
+
+
+@pytest.mark.asyncio
+async def test_a_ready_without_the_check_records_no_pass_time(db):
+    job_id, receipt, _uid, _gate, kwargs, _ = await _starting_job(db)
+    assert await db.observe_container_startup(
+        **kwargs, observation=ReadyObservedAt(datetime.now(timezone.utc))
+    )
+    assert (await _reservation(db, receipt))["startup_network_verified_at"] is None
+    assert await db.container_workspace_network_checks("job", [job_id]) == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("problem", ["after-ready", "naive"])
+async def test_writer_refuses_an_untrustworthy_check_pass_time(db, problem):
+    _job_id, receipt, _uid, _gate, kwargs, _ = await _starting_job(db)
+    ready_at = datetime.now(timezone.utc)
+    passed_at = (
+        ready_at + timedelta(seconds=1)
+        if problem == "after-ready"
+        else ready_at.replace(tzinfo=None)
+    )
+    before = dict(await _reservation(db, receipt))
+    assert not await db.observe_container_startup(
+        **kwargs,
+        observation=ReadyObservedAt(ready_at, network_verified_at=passed_at),
+    )
+    assert dict(await _reservation(db, receipt)) == before
+
+
+@pytest.mark.asyncio
+async def test_a_late_ready_records_no_pass_time(db):
+    _job_id, receipt, _uid, _gate, kwargs, _ = await _starting_job(
+        db, StageBudgets(ready_seconds=0.001, pull_seconds=None, ssh_seconds=30)
+    )
+    await asyncio.sleep(0.01)
+    ready_at = datetime.now(timezone.utc)
+    assert await db.observe_container_startup(
+        **kwargs,
+        observation=ReadyObservedAt(ready_at, network_verified_at=ready_at),
+    )
+    row = await _reservation(db, receipt)
+    assert (row["startup_reason_code"], row["startup_network_verified_at"]) == (
+        "readiness_deadline",
+        None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_populated_upgrade_validates_v3_without_changing_receipts(tmp_path):
+    first_new = NETWORK_GATE_MIGRATIONS[0].name.split("_", 1)[0]
+    stage = tmp_path / "migrations"
+    stage.mkdir()
+    for path in APP_MIGRATIONS.glob("*.sql"):
+        if path.name.split("_", 1)[0] < first_new:
+            (stage / path.name).write_bytes(path.read_bytes())
+    with PostgresContainer("postgres:15") as container:
+        dsn = container.get_connection_url().replace(
+            "postgresql+psycopg2", "postgresql"
+        )
+        pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4)
+        store = PostgresDB(dsn, min_connections=1, max_connections=4)
+        try:
+            await run_migrations(pool, stage)
+            await store.connect()
+            legacy_job, legacy, legacy_uid, legacy_gate = await _bound_job(store)
+            _e_job, exited, _, _, exit_kwargs, _ = await _starting_job(store)
+            assert await store.observe_container_startup(
+                **exit_kwargs,
+                observation=StartupAttention("container_exited", exit_code=3),
+            )
+            _r_job, ready, _, _, ready_kwargs, _ = await _starting_job(store)
+            # The writer of a release before the column: no pass time.
+            assert await store.observe_container_startup(
+                **ready_kwargs, observation=ReadyObservedAt(datetime.now(timezone.utc))
+            )
+            _s_job, starting, *_ = await _starting_job(store)
+            ids = [legacy["id"], exited["id"], ready["id"], starting["id"]]
+            columns = f"{STARTUP_COLUMNS},startup_exit_code"
+            before = await pool.fetch(
+                f"SELECT {columns} FROM "
+                "managed_repository_workspace_creation_reservations "
+                "WHERE id=ANY($1::uuid[]) ORDER BY id",
+                ids,
+            )
+            for path in NETWORK_GATE_MIGRATIONS:
+                (stage / path.name).write_bytes(path.read_bytes())
+            await run_migrations(pool, stage)
+            await run_migrations(pool, stage)
+            after = await pool.fetch(
+                f"SELECT {columns},startup_network_verified_at FROM "
+                "managed_repository_workspace_creation_reservations "
+                "WHERE id=ANY($1::uuid[]) ORDER BY id",
+                ids,
+            )
+            assert [tuple(row.values())[:-1] for row in after] == [
+                tuple(row.values()) for row in before
+            ]
+            assert [row["startup_network_verified_at"] for row in after] == [None] * 4
+            shapes = await pool.fetch(
+                "SELECT conname, convalidated FROM pg_constraint "
+                "WHERE conname LIKE 'managed_workspace_startup_stage_shape_check%'"
+            )
+            assert {row["conname"]: row["convalidated"] for row in shapes} == {
+                CURRENT_SHAPE: True
+            }
+            assert await store.settle_managed_repository_workspace_creation_reservation(
+                str(legacy_job), **legacy_gate, runtime_incarnation=legacy_uid
+            )
+        finally:
+            await store.close()
+            await pool.close()

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
+from datetime import datetime, timezone
 from uuid import UUID
 
 import pytest
@@ -33,6 +34,7 @@ class _Store:
     def __init__(self) -> None:
         self.fetchrow = AsyncMock(return_value=None)
         self.container_workspace_creation_views = AsyncMock(return_value={})
+        self.container_workspace_network_checks = AsyncMock(return_value={})
         self.ensure_thread_ssh_handle = AsyncMock(return_value="s-minted")
         self.list_thread_mounts = AsyncMock(
             return_value=[
@@ -255,6 +257,21 @@ def test_detail_denial_precedes_startup_receipt_read() -> None:
     response = _client(store, denied=True).get(f"/api/persistent/threads/{THREAD_ID}")
     assert response.status_code == 403
     store.container_workspace_creation_views.assert_not_awaited()
+    store.container_workspace_network_checks.assert_not_awaited()
+
+
+def test_detail_says_when_the_workspace_passed_its_network_check() -> None:
+    store = _Store()
+    passed = datetime(2026, 12, 3, 9, 42, 46, tzinfo=timezone.utc)
+    store.container_workspace_network_checks.return_value = {UUID(THREAD_ID): passed}
+    body = _client(store).get(f"/api/persistent/threads/{THREAD_ID}").json()
+    assert body["workspace_network_verified_at"] == "2026-12-03T09:42:46Z"
+    store.container_workspace_network_checks.assert_awaited_once_with(
+        "thread", [THREAD_ID]
+    )
+    store.container_workspace_network_checks.return_value = {}
+    body = _client(store).get(f"/api/persistent/threads/{THREAD_ID}").json()
+    assert body["workspace_network_verified_at"] is None
 
 
 @pytest.mark.parametrize("permanent", [False, True])

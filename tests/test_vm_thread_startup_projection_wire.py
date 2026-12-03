@@ -45,6 +45,7 @@ class ProjectionStore:
         self.list_thread_mounts = AsyncMock(return_value=[])
         self.list_threads = AsyncMock(side_effect=lambda **_: [dict(self.row)])
         self.container_workspace_creation_views = AsyncMock(return_value={})
+        self.container_workspace_network_checks = AsyncMock(return_value={})
 
     @asynccontextmanager
     async def acquire(self):

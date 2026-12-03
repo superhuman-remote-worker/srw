@@ -34,17 +34,25 @@ class BoundPodObserved:
 
 @dataclass(frozen=True, slots=True)
 class ReadyObservedAt:
-    """The first exact Kubernetes Ready transition for this Pod."""
+    """The first exact Kubernetes Ready transition for this Pod.
+
+    ``network_verified_at`` is when the Pod's start-up check (``canary-wait``)
+    saw its NetworkPolicy in force, for a Pod created with the check; it is
+    recorded with the first Ready and never after it.
+    """
 
     ready_at: datetime
+    network_verified_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class StartupAttention:
-    """An attested invalidity, exit or elapsed frozen startup bound.
+    """An attested invalidity, exit, failed start-up check or elapsed frozen
+    startup bound.
 
     ``exit_code`` is set only with ``container_exited``: the exact Job Pod's
-    own process stopped before its first Ready.
+    own process stopped before its first Ready. A failed start-up check
+    (``network_policy_unenforced``, ``network_gate_unreachable``) has none.
     """
 
     reason_code: str
@@ -123,6 +131,8 @@ def public_workspace_creation_view(
             ("attention", "readiness_deadline"),
             ("attention", "container_exited"),
             ("attention", "ssh_deadline"),
+            ("attention", "network_policy_unenforced"),
+            ("attention", "network_gate_unreachable"),
         }:
             return None
         try:

@@ -22,6 +22,8 @@ describe('typed workspace creation copy', () => {
     [view('readiness', 'attention', 'readiness_deadline'), 'The cluster may also have stopped it'],
     [view('readiness', 'attention', 'ssh_deadline'), 'SSH authentication grace expired'],
     [view('scheduling', 'waiting_capacity', 'insufficient_capacity'), 'insufficient capacity'],
+    [view('readiness', 'attention', 'network_policy_unenforced'), 'did not enforce its network policy in time'],
+    [view('readiness', 'attention', 'network_gate_unreachable'), 'could not reach the start-up probe on its node'],
   ] as const)('renders safe English and German copy for %j', (creation, fragment) => {
     const key = workspaceCreationMessageKey(creation);
     const name = key.split('.')[1];
@@ -61,6 +63,20 @@ describe('typed workspace creation copy', () => {
 
   it('passes no params for any other reason', () => {
     expect(workspaceCreationMessageParams(view('readiness', 'attention', 'readiness_deadline'))).toEqual({});
+  });
+
+  it('pins the network check copy verbatim and passes no params', () => {
+    expect(workspaceCreationMessageKey(view('readiness', 'attention', 'network_policy_unenforced')))
+      .toBe('workspaceCreation.networkPolicyUnenforced');
+    expect(workspaceCreationMessageKey(view('readiness', 'attention', 'network_gate_unreachable')))
+      .toBe('workspaceCreation.networkGateUnreachable');
+    expect(workspaceCreationMessageParams(view('readiness', 'attention', 'network_policy_unenforced'))).toEqual({});
+    expect(en.workspaceCreation.networkPolicyUnenforced).toBe(
+      'The workspace was not started: the cluster did not enforce its network policy in time. An administrator must turn on NetworkPolicy enforcement in the cluster, or set workspace.networkPolicy.startupGate.enabled to false to run workspaces without this check.');
+    expect(en.workspaceCreation.networkGateUnreachable).toBe(
+      'The workspace was not started: its network check could not reach the start-up probe on its node. An administrator should check that the srw-workspace-gate pods run on every node.');
+    expect(de.workspaceCreation.networkPolicyUnenforced).toContain('Netzwerkrichtlinie');
+    expect(de.workspaceCreation.networkGateUnreachable).toContain('srw-workspace-gate');
   });
 
   it('pins the approved copy verbatim', () => {
