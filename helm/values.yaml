@@ -3601,6 +3601,12 @@ workspace:
     sessions: virtual
     container: ""
     vm: ""
+    # -- The network tier a Job or Session gets when neither it nor its
+    # Project chooses one. It must name a tier this installation renders
+    # (workspace.networkPolicy.tiers); the render fails otherwise. A tier
+    # without public egress counts only while workspace.networkPolicy.enabled
+    # is true, because nothing else would keep it off the internet.
+    network: internet-only
   # -- How long a custom workspace image may take to pull before a Job fails
   # with the pull error (with startup-stage tracking, before the Job shows that
   # its image didn't finish pulling in time). The installation image is
@@ -3715,12 +3721,19 @@ workspace:
   # network-policy controller, which enforces by default (Flannel alone
   # does not).
   #
-  # PR 3 (per-project tiering): one NetworkPolicy is rendered per entry
-  # in `tiers` below. Each policy selects pods carrying the matching
-  # `srw.io/network-tier: <name>` label (emitted by the orchestrator's
-  # ContainerProvisioner, derived from `projects.network_tier`). The
-  # default tier `internet-only` MUST exist — pre-PR-3 pods and pods
-  # whose project has no resolvable tier inherit it.
+  # One NetworkPolicy is rendered per entry in `tiers` below. Each policy
+  # selects workspace pods carrying the matching `srw.io/network-tier:
+  # <name>` label. The orchestrator writes that label from the Job's or
+  # Session's tier, fixed at admission: its own choice, else its Project's
+  # default, else workspace.defaults.network. It refuses a tier that this
+  # installation does not render. A workspace pod whose label names no
+  # rendered tier matches only the fallback deny policy and reaches nothing.
+  #
+  # The tiers are ordered by reach: no-internet (cluster services and
+  # extraEgress only) < internet-only (plus the public internet) <
+  # home-allowed (plus private and LAN addresses). Anyone may choose the
+  # default or a narrower tier; only an admin may choose a wider one. Keep
+  # each tier's rendered rules inside the next wider tier's.
   networkPolicy:
     enabled: true
     # If set, the orchestrator init seeder bumps this user's default
@@ -3729,21 +3742,40 @@ workspace:
     # self-hosted installs where the cluster admin needs their own
     # workspaces to reach the LAN. Leave empty in multi-tenant deployments.
     operatorHomeAllowedEmail: ""
-    # The closed set of named tiers. Order is irrelevant; the orchestrator
-    # references each tier by name. The set must stay in sync with the
-    # CHECK constraint in 0016_project_network_tier.sql — widening here
-    # without a migration leaves stranded label values.
+    # The tiers. The names are a closed set: the database accepts exactly
+    # `no-internet`, `internet-only` and `home-allowed`. An installation
+    # changes what each name allows, or leaves a name out; it cannot add a
+    # name. The orchestrator learns the rendered set from the chart
+    # (WORKSPACE_NETWORK_TIERS) and refuses work that asks for a missing one.
     #
-    # Helm replaces a list as a whole: an overlay that changes one tier's
-    # `except` redeclares both tiers.
+    # Keys of an entry (a misspelled key fails the render):
+    #   name                  the tier name (required)
+    #   except                ranges subtracted from the public-internet
+    #                         rule's 0.0.0.0/0
+    #   publicEgress          default true. false leaves out the public
+    #                         TCP 80/443/22 rule and the Tailscale UDP rule
+    #   clusterDnsOnly        default false. true allows DNS only to the
+    #                         cluster resolver (dnsNamespace, dnsPodSelector,
+    #                         dnsExtraPeers) instead of to any address
+    #   extraEgress           when present, replaces the shared extraEgress
+    #                         below for this tier (`[]` removes it)
+    #   allowCallerExtraBody  whether a job, session, project or expert may
+    #                         set llm.extra_body for work on this tier. Default
+    #                         true with publicEgress, false without: some
+    #                         providers switch on their own web search there.
+    #                         The model catalog and the model-family matrix
+    #                         are always allowed.
+    #
+    # Helm replaces a list as a whole: an overlay that changes one tier
+    # redeclares every tier it wants. An overlay that lists only
+    # internet-only and home-allowed renders no no-internet policy, and the
+    # orchestrator then refuses that tier.
     tiers:
       - name: internet-only
-        # Default tier. Public internet TCP 80/443/22 (ipBlock-bounded):
-        # every private, shared (CGNAT), loopback and link-local/metadata
-        # range is denied, so the cluster's pods, services, nodes and load
-        # balancers and the LAN are unreachable whatever ranges this cluster
-        # uses. The orchestrator treats this as the implicit fallback for
-        # pods lacking the network-tier label (legacy/pre-migration).
+        # Public internet TCP 80/443/22 (ipBlock-bounded): every private,
+        # shared (CGNAT), loopback and link-local/metadata range is denied,
+        # so the cluster's pods, services, nodes and load balancers and the
+        # LAN are unreachable whatever ranges this cluster uses.
         except:
           - 0.0.0.0/8          # "this" network
           - 10.0.0.0/8         # RFC 1918 (k3s pod/service CIDRs 10.42/10.43 included)
@@ -3766,8 +3798,42 @@ workspace:
           - 10.43.0.0/16       # k3s service CIDR
           - 127.0.0.0/8        # loopback
           - 169.254.0.0/16     # link-local / cloud metadata
+      - name: no-internet
+        # No public internet: no TCP 80/443/22 rule, no Tailscale rule, and
+        # DNS only to the cluster resolver. The workspace keeps the
+        # in-cluster rules (Gitea, cloud files, connector drivers) and
+        # extraEgress. Public names still resolve: the cluster resolver
+        # forwards them.
+        publicEgress: false
+        clusterDnsOnly: true
+        allowCallerExtraBody: false
+        # Not read while publicEgress is false. It is internet-only's list,
+        # so that an older chart, which knows only `except`, renders this
+        # tier as internet-only instead of as an unrestricted 0.0.0.0/0 rule.
+        except:
+          - 0.0.0.0/8
+          - 10.0.0.0/8
+          - 100.64.0.0/10
+          - 127.0.0.0/8
+          - 169.254.0.0/16
+          - 172.16.0.0/12
+          - 192.168.0.0/16
+    # -- The cluster resolver that a tier with clusterDnsOnly may query, on
+    # port 53. The defaults match CoreDNS as k3s and most distributions run
+    # it (namespace kube-system, label k8s-app: kube-dns). OpenShift and
+    # node-local resolvers (NodeLocal DNSCache, GKE Cloud DNS, AKS LocalDNS)
+    # need other values or dnsExtraPeers. Helm merges this map with an
+    # overlay's: to replace the label, set `k8s-app: null` next to your own.
+    dnsNamespace: kube-system
+    dnsPodSelector:
+      k8s-app: kube-dns
+    # -- Extra peers (raw NetworkPolicy `to` entries) for the clusterDnsOnly
+    # DNS rule, for a node-local resolver: for example
+    # `- ipBlock: {cidr: 169.254.20.10/32}` for NodeLocal DNSCache.
+    dnsExtraPeers: []
     # -- Extra egress rules appended verbatim to EVERY tier policy (raw
-    # NetworkPolicy egress entries). Intended for deployment-specific holes
+    # NetworkPolicy egress entries). A tier's own `extraEgress` replaces
+    # this list for that tier. Intended for deployment-specific holes
     # the cluster-CIDR hardening would otherwise close — e.g. local k3d adds
     # an in-cluster Traefik hairpin so uploads addressed to the public edge
     # hostname (OpenCloud's tus data gateway resolves to the Traefik

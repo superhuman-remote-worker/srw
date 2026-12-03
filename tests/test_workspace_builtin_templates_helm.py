@@ -188,11 +188,15 @@ def test_the_new_variable_is_the_last_orchestrator_variable():
     ]
     # WORKSPACE_DEFAULTS (Slice A2b, Task 8) is appended after
     # WORKSPACE_BUILTIN_TEMPLATES, which is itself appended-at-the-end (see
-    # helm/templates/orchestrator/deployment.yaml); appending, never
-    # inserting, avoids the Kubernetes strategic-merge `env[N].valueFrom`
-    # patch bug.
-    assert entries[-2]["name"] == "WORKSPACE_BUILTIN_TEMPLATES"
-    assert entries[-1]["name"] == "WORKSPACE_DEFAULTS"
+    # helm/templates/orchestrator/deployment.yaml), and the two network tier
+    # variables after both; appending, never inserting, avoids the Kubernetes
+    # strategic-merge `env[N].valueFrom` patch bug.
+    assert [entry["name"] for entry in entries[-4:]] == [
+        "WORKSPACE_BUILTIN_TEMPLATES",
+        "WORKSPACE_DEFAULTS",
+        "WORKSPACE_NETWORK_TIERS",
+        "WORKSPACE_NETWORK_DEFAULT",
+    ]
 
 
 def pull_policies(*settings) -> dict[str, str]:

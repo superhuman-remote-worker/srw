@@ -92,11 +92,14 @@ class TestChart:
         assert env[EXTRA_CA_FILE_ENV] == TRUST_CA_FILE
         assert env[TRUST_CA_CONFIGMAP_ENV] == name
         assert env[TRUST_CA_CONFIGMAP_KEY_ENV] == "ca.crt"
-        # Appended after every pre-existing entry (strategic-merge safety).
-        assert [e["name"] for e in container["env"]][-3:] == [
+        # Appended after every pre-existing entry (strategic-merge safety);
+        # only the later network tier variables follow.
+        assert [e["name"] for e in container["env"]][-5:] == [
             EXTRA_CA_FILE_ENV,
             TRUST_CA_CONFIGMAP_ENV,
             TRUST_CA_CONFIGMAP_KEY_ENV,
+            "WORKSPACE_NETWORK_TIERS",
+            "WORKSPACE_NETWORK_DEFAULT",
         ]
         volumes = orchestrator["spec"]["template"]["spec"]["volumes"]
         assert {v["name"]: v for v in volumes}[TRUST_CA_VOLUME]["configMap"][

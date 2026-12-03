@@ -3236,10 +3236,58 @@
             "jobs": {"enum": ["none", "virtual", "container", "vm"]},
             "sessions": {"enum": ["none", "virtual", "container", "vm"]},
             "container": {"type": "string", "pattern": "^$|^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"},
-            "vm": {"type": "string", "pattern": "^$|^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"}
+            "vm": {"type": "string", "pattern": "^$|^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"},
+            "network": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,63}$",
+              "description": "The network tier a Job or Session gets when neither it nor its Project chooses one. It must name a tier in workspace.networkPolicy.tiers."
+            }
           }
         },
-        "imagePullTimeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 3600}
+        "imagePullTimeoutSeconds": {"type": "integer", "minimum": 60, "maximum": 3600},
+        "networkPolicy": {
+          "type": "object",
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "operatorHomeAllowedEmail": {"type": "string"},
+            "tiers": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name"],
+                "properties": {
+                  "name": {"type": "string", "pattern": "^[a-z0-9-]{1,63}$"},
+                  "except": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                  "publicEgress": {
+                    "type": "boolean",
+                    "description": "Default true. False leaves out the public TCP 80/443/22 rule and the Tailscale UDP rule."
+                  },
+                  "clusterDnsOnly": {
+                    "type": "boolean",
+                    "description": "Default false. True allows DNS only to the cluster resolver (dnsNamespace, dnsPodSelector, dnsExtraPeers)."
+                  },
+                  "extraEgress": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "When present, replaces workspace.networkPolicy.extraEgress for this tier."
+                  },
+                  "allowCallerExtraBody": {
+                    "type": "boolean",
+                    "description": "Whether a job, session, project or expert may set llm.extra_body for work on this tier. Default: the tier's publicEgress."
+                  }
+                }
+              }
+            },
+            "dnsNamespace": {"type": "string", "minLength": 1},
+            "dnsPodSelector": {
+              "type": "object",
+              "additionalProperties": {"type": "string"}
+            },
+            "dnsExtraPeers": {"type": "array", "items": {"type": "object"}},
+            "extraEgress": {"type": "array", "items": {"type": "object"}}
+          }
+        }
       }
     }
   },

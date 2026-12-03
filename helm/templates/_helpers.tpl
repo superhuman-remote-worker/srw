@@ -240,6 +240,52 @@ WORKSPACE_DEFAULTS. Empty template names mean the built-in for the tier.
 {{- end }}
 
 {{/*
+The network tiers this installation enforces, as the JSON object the
+orchestrator reads from WORKSPACE_NETWORK_TIERS, in the order of
+workspace.networkPolicy.tiers:
+  {"<tier>":{"public":<bool>,"caller_extra_body":<bool>}, ...}
+`caller_extra_body` is the tier's allowCallerExtraBody, by default true with
+public egress and false without. A tier without public egress is left out
+while workspace.networkPolicy.enabled is false: no policy would keep it off
+the internet, so the orchestrator must refuse it. Written by hand because
+toJson sorts a dict's keys.
+*/}}
+{{- define "srw.workspaceNetworkTiersJson" -}}
+{{- $policy := .Values.workspace.networkPolicy | default dict -}}
+{{- $entries := list -}}
+{{- range $tier := $policy.tiers | default list -}}
+{{- $public := hasKey $tier "publicEgress" | ternary $tier.publicEgress true -}}
+{{- if or $public $policy.enabled -}}
+{{- $extraBody := hasKey $tier "allowCallerExtraBody" | ternary $tier.allowCallerExtraBody $public -}}
+{{- $entries = append $entries (printf "%s:{\"public\":%t,\"caller_extra_body\":%t}" (toJson $tier.name) $public $extraBody) -}}
+{{- end -}}
+{{- end -}}
+{{- printf "{%s}" (join "," $entries) -}}
+{{- end }}
+
+{{/*
+Fails the render unless `tier` is in srw.workspaceNetworkTiersJson. Used for
+the installation default and the VM controller's fallback tier.
+Arguments: context, tier, setting (the values key, for the message).
+*/}}
+{{- define "srw.requireRenderedNetworkTier" -}}
+{{- $rendered := include "srw.workspaceNetworkTiersJson" .context | fromJson -}}
+{{- if not (hasKey $rendered (toString .tier)) -}}
+{{- fail (printf "%s is %q, but this installation renders no %q network tier. Name a tier from workspace.networkPolicy.tiers; a tier without public egress also needs workspace.networkPolicy.enabled=true." .setting (toString .tier) (toString .tier)) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The installation's default network tier, rendered as WORKSPACE_NETWORK_DEFAULT
+(outside WORKSPACE_DEFAULTS, whose parser rejects unknown keys).
+*/}}
+{{- define "srw.workspaceNetworkDefault" -}}
+{{- $tier := (.Values.workspace.defaults | default dict).network | default "internet-only" -}}
+{{- include "srw.requireRenderedNetworkTier" (dict "context" . "tier" $tier "setting" "workspace.defaults.network") -}}
+{{- $tier -}}
+{{- end }}
+
+{{/*
 Bounded public deployment provenance consumed by the orchestrator and
 dynamically provisioned agents. The image digest comes only from the same
 value that srw.imageRef uses, so a tag can never be reported as an artifact

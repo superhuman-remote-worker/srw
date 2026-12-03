@@ -1126,6 +1126,7 @@ workspace:
     sessions: virtual
     container: ""       # empty = the built-in container-full
     vm: ""              # empty = the built-in vm-full
+    network: internet-only  # no-internet | internet-only | home-allowed
 ```
 
 | Key | Shipped value | Meaning |
@@ -1134,6 +1135,7 @@ workspace:
 | `workspace.defaults.sessions` | `virtual` | The tier of a Session, same choices |
 | `workspace.defaults.container` | `""` | The name of a `backend: sandbox` WorkspaceTemplate in Catalog `shared`; empty means `container-full` |
 | `workspace.defaults.vm` | `""` | The name of a `backend: vm` WorkspaceTemplate in Catalog `shared`; empty means `vm-full` |
+| `workspace.defaults.network` | `internet-only` | The network tier of a Job or Session when neither it nor its Project chooses one. It must name a tier in `workspace.networkPolicy.tiers`, or the render fails |
 
 - **The shipped values change nothing.** Jobs get a container with the
   installation image and sizes (through `container-full`); Sessions get
@@ -1150,8 +1152,10 @@ workspace:
   installation sizes, without a template.
 - **Delivery.** The chart renders the block as `WORKSPACE_DEFAULTS` (JSON) into
   the orchestrator's ConfigMap; `values.schema.json` checks the modes and the
-  name format. As with `workspace.builtinTemplates`, Reloader restarts the
-  orchestrator when the block changes; with Reloader off, restart it by hand.
+  name format. `network` travels separately, as `WORKSPACE_NETWORK_DEFAULT`,
+  next to `WORKSPACE_NETWORK_TIERS` (the tiers this installation renders). As
+  with `workspace.builtinTemplates`, Reloader restarts the orchestrator when
+  the block changes; with Reloader off, restart it by hand.
 - **Startup check.** After it reconciles the built-in templates, the orchestrator
   checks these values. It logs each problem as an error starting with
   `Workspace defaults:`, for example
@@ -1865,9 +1869,11 @@ The unified policy enforces:
 
 - **Ingress**: SSH/CDP only from the agent, IDE only from the orchestrator
   / Traefik.
-- **Egress**: DNS, TCP 22/80/443, Tailscale (UDP/41641 + UDP/3478), in-cluster
-  database services. No general internet beyond HTTP/S + SSH (SSH is needed
-  for git clone of SSH-auth repository datasources).
+- **Egress** on the `internet-only` and `home-allowed` tiers: DNS, TCP
+  22/80/443, Tailscale (UDP/41641 + UDP/3478), in-cluster services. No general
+  internet beyond HTTP/S + SSH (SSH is needed for git clone of SSH-auth
+  repository datasources). The `no-internet` tier keeps the in-cluster rules
+  and resolves names only through the cluster resolver.
 - **VM↔VM and container↔container lateral isolation**: the policy does not
   list the workspace label as an allowed source.
 

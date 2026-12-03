@@ -867,15 +867,20 @@ data:
   WORKSPACE_TRUSTED_IMAGE_REPOSITORIES: {{ append (.Values.workspace.images.trustedRepositories | default (list)) (include "srw.imageRef" (dict "image" .Values.image.workspaceMinimal)) | toJson | quote }}
   WORKSPACE_BUILTIN_TEMPLATES: {{ include "srw.builtinWorkspaceTemplatesJson" . | quote }}
   WORKSPACE_DEFAULTS: {{ include "srw.workspaceDefaultsJson" . | quote }}
+  # The network tiers this installation renders, and the tier work gets when
+  # neither it nor its Project chooses one. Kept out of WORKSPACE_DEFAULTS:
+  # that parser rejects unknown keys.
+  WORKSPACE_NETWORK_TIERS: {{ include "srw.workspaceNetworkTiersJson" . | quote }}
+  WORKSPACE_NETWORK_DEFAULT: {{ include "srw.workspaceNetworkDefault" . | quote }}
   WORKSPACE_CUSTOM_IMAGES_PRIVILEGED: {{ ternary "true" "false" .Values.workspace.customImages.privileged | quote }}
   WORKSPACE_IMAGE_PULL_TIMEOUT_SECONDS: {{ .Values.workspace.imagePullTimeoutSeconds | int | quote }}
   # A memory-killed Job's next Resume doubles its memory limit once, up to this.
   # Empty switches it off.
   WORKSPACE_MEMORY_GROW_MAX: {{ .Values.workspace.memoryGrowth.max | default "" | quote }}
 
-  # PR 3 — one-time seed knob for the homelab operator. Empty in SaaS deployments.
-  # When set, orchestrator init flips this user's default project from
-  # the database default 'internet-only' to 'home-allowed' on first boot.
+  # One-time seed knob for the homelab operator. Empty in SaaS deployments.
+  # When set, orchestrator init moves this user's default project from the
+  # installation default to 'home-allowed' on first boot.
   OPERATOR_HOME_ALLOWED_EMAIL: {{ .Values.workspace.networkPolicy.operatorHomeAllowedEmail | default "" | quote }}
 
   # Agent pods (on-demand via AgentProvisioner)

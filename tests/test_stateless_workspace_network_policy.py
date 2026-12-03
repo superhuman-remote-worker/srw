@@ -75,6 +75,7 @@ def test_workspace_ingress_admits_stateless_agents_only_when_lane_enabled() -> N
     } == {
         "home-allowed",
         "internet-only",
+        "no-internet",
     }
     assert {policy["metadata"]["name"] for policy in enabled} == {
         policy["metadata"]["name"] for policy in disabled
