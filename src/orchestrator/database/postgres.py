@@ -14801,6 +14801,7 @@ class PostgresDB:
         completion_command_id: str | None = None,
         completion_finalizing_by: str | None = None,
         existing_only: bool = False,
+        remove_keys: Sequence[str] = (),
     ) -> bool:
         """Atomically merge updates into context.workspace_container.
 
@@ -14812,6 +14813,7 @@ class PostgresDB:
             container_updates: Dictionary of keys to merge into context.workspace_container
             existing_only: Only touch a projection naming its provisioner. Routine
                 activity must not create infrastructure state for virtual/none jobs.
+            remove_keys: Keys removed from the merged record in the same write.
 
         Returns:
             True if updated, False if not found
@@ -14861,12 +14863,16 @@ class PostgresDB:
             "- 'recovery_delete_pending' "
             "ELSE COALESCE(context->'workspace_container','{}'::jsonb) END"
         )
+        merged = f"({workspace_base}) || $1::jsonb"
+        if remove_keys:
+            values.append(list(remove_keys))
+            merged = f"({merged}) - ${len(values)}::text[]"
         query = (
             "UPDATE jobs "
             "SET context = jsonb_set("
             f"    {context_base}, "
             "    '{workspace_container}', "
-            f"    ({workspace_base}) || $1::jsonb"
+            f"    {merged}"
             "), "
             "    updated_at = CURRENT_TIMESTAMP "
             f"WHERE id = $2{command_guard}"
@@ -25457,6 +25463,12 @@ class PostgresDB:
                         "snapshot_attempts": 0,
                     }
                 )
+                # A Pod made by a `create` is new and empty: a restore marker
+                # on its record is a leftover of the retired runtime (a job
+                # that ended under restore), which would hold the new Pod as a
+                # restore in progress.
+                workspace.pop("_snapshot_restore_required", None)
+                workspace.pop("suspended_at", None)
                 if host is None:
                     workspace.pop("host", None)
                 else:

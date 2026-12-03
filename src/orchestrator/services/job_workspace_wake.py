@@ -11,7 +11,8 @@ Every path that needs a released job's workspace back asks
   still be stopping its processes; ask again later.
 - ``HELD``: restores stopped at the attempt limit; ``reason`` is the last
   error. Only ``retry_held=True`` restores again.
-- ``UNAVAILABLE``: there is nothing to wake.
+- ``UNAVAILABLE``: there is nothing to wake, or the job ended (reason
+  ``"job ended"``): a finished job's workspace is never restored.
 
 A ``ready`` Pod whose restore marker (``_snapshot_restore_required``) is
 ``True`` is not ready: it is being restored, or its restore failed. The wake
@@ -130,8 +131,9 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
 
     True when the job's own Kubernetes ``workspace_container`` has status
     ``suspended``, ``restoring`` or ``retiring_process_zero``, or its restore
-    marker is ``True`` whatever the status; or ``context.workspace_restore``
-    is held (with or without a workspace); or ``context.idle_release`` holds
+    marker is ``True`` on any status but ``deleted``; or
+    ``context.workspace_restore`` is held (with or without a workspace); or
+    ``context.idle_release`` holds
     an open record of the current Pod (``open_release_of_current_pod`` of
     :mod:`~orchestrator.services.container_idle_release_store`, the test the
     wake settles records by). A record of another Pod, or a
@@ -144,7 +146,11 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     contract assigns the VM tier has no container to wake: the container it
     ran in before a VM upgrade is left until the job ends, and a hold or
     release record on it is the release's own to settle, so the answer is
-    False (``job_needs_vm``; a malformed contract is not the VM tier).
+    False (``job_needs_vm``; a malformed contract is not the VM tier). A
+    ``deleted`` workspace is gone: a marker on it is left by a job that ended
+    while its restore ran or was held (the job-end teardown and the
+    lifecycle tick change the status, not the marker), and nothing is
+    restored from it, so a Resume of that job queues it for a new workspace.
 
     For a job that has not ended, a row read after the wake answered
     ``READY`` (without ``retry_held``) needs no wake, unless something was
@@ -159,9 +165,13 @@ def job_workspace_needs_wake(job: Mapping[str, Any]) -> bool:
     context = _context(job)
     workspace = context.get("workspace_container")
     if isinstance(workspace, dict) and workspace.get("provisioner") == "k8s":
-        if workspace.get("status") in _WAKE_STATUSES:
+        status = workspace.get("status")
+        if status in _WAKE_STATUSES:
             return True
-        if workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True:
+        if (
+            workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+            and status != "deleted"
+        ):
             return True
     restore_record = context.get(RESTORE_KEY)
     if isinstance(restore_record, dict) and restore_record.get("held") is True:
@@ -234,6 +244,9 @@ async def wake_job_workspace(
     """Wake the workspace of job ``job_id`` as far as it can be woken now.
 
     Uses only ``dependencies.store`` and ``dependencies.workspace_suspension``.
+    A job that ended (``completed``, ``failed`` or ``cancelled``) answers
+    ``UNAVAILABLE`` with the reason ``"job ended"``, also with
+    ``retry_held``, before a hold is reset or a record is read.
     With ``inline`` a restore it starts is awaited; the answer is still
     ``WAKING`` (the caller finds ``READY`` on its next pass), or ``HELD`` when
     the failed restore reached the attempt limit. Without ``inline`` the
@@ -249,6 +262,12 @@ async def wake_job_workspace(
         # The job runs in a VM: a container left from before its VM upgrade
         # is not its workspace, and nothing is read or written for it.
         return WakeResult(WakeState.READY)
+    if job.get("status") in _TERMINAL_JOB_STATUSES:
+        # Its workspace goes with it: the job-end teardown deletes the Pod,
+        # and the database admits no restore work for an owner that ended.
+        # Nothing is reset, finished or restored; a Resume makes the job
+        # runnable first.
+        return WakeResult(WakeState.UNAVAILABLE, "job ended")
     context = _context(job)
     workspace = context.get("workspace_container")
     if not isinstance(workspace, dict) or workspace.get("provisioner") != "k8s":
@@ -260,10 +279,9 @@ async def wake_job_workspace(
             return WakeResult(WakeState.HELD, restore_record.get("last_error"))
         await reset_restore_hold(store, job_id=job_id)
 
-    if job.get("status") not in _TERMINAL_JOB_STATUSES:
-        waiting = await _settle_open_release(store, job_id, context, workspace)
-        if waiting is not None:
-            return waiting
+    waiting = await _settle_open_release(store, job_id, context, workspace)
+    if waiting is not None:
+        return waiting
 
     # The status read at the start decides, also after a record was finished
     # or dropped above.

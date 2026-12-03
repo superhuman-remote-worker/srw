@@ -307,6 +307,35 @@ class _ManifestModel(dict):
             raise AttributeError(name) from exc
 
 
+def stop_every_container(pod, *, exit_code):
+    """Every container of the fake Pod has stopped, as its kubelet reports."""
+    pod.status.phase = "Failed"
+    for spec_field, status_field in (
+        ("containers", "container_statuses"),
+        ("init_containers", "init_container_statuses"),
+        ("ephemeral_containers", "ephemeral_container_statuses"),
+    ):
+        declared = [_ManifestModel(c) for c in getattr(pod.spec, spec_field)]
+        setattr(pod.spec, spec_field, declared)
+        setattr(
+            pod.status,
+            status_field,
+            [
+                SimpleNamespace(
+                    name=c["name"],
+                    ready=False,
+                    restart_count=0,
+                    state=SimpleNamespace(
+                        waiting=None,
+                        running=None,
+                        terminated=SimpleNamespace(exit_code=exit_code, reason="Error"),
+                    ),
+                )
+                for c in declared
+            ],
+        )
+
+
 @pytest.mark.asyncio
 async def test_an_unhealthy_pod_under_restore_goes_back_to_suspended_and_is_restored(
     db, monkeypatch
@@ -328,31 +357,7 @@ async def test_an_unhealthy_pod_under_restore_goes_back_to_suspended_and_is_rest
     # tick lists it; its delete leaves it terminating until its process-zero
     # finalizer is released.
     pod = w.cluster.resources["pod"]
-    pod.status.phase = "Failed"
-    for spec_field, status_field in (
-        ("containers", "container_statuses"),
-        ("init_containers", "init_container_statuses"),
-        ("ephemeral_containers", "ephemeral_container_statuses"),
-    ):
-        declared = [_ManifestModel(c) for c in getattr(pod.spec, spec_field)]
-        setattr(pod.spec, spec_field, declared)
-        setattr(
-            pod.status,
-            status_field,
-            [
-                SimpleNamespace(
-                    name=c["name"],
-                    ready=False,
-                    restart_count=0,
-                    state=SimpleNamespace(
-                        waiting=None,
-                        running=None,
-                        terminated=SimpleNamespace(exit_code=1, reason="Error"),
-                    ),
-                )
-                for c in declared
-            ],
-        )
+    stop_every_container(pod, exit_code=1)
     deleted = []
 
     def delete_pod(*, name, body=None, **_):
@@ -1144,6 +1149,264 @@ async def test_resume_of_a_stateless_job_keeps_the_unrestored_pod_and_its_unit_c
         await db.fetchval("SELECT state FROM run_queue WHERE unit_id=$1", w.job_id)
         == "done"
     )
+
+
+REPROVISIONING = "No live sandbox workspace — queued for re-provisioning"
+
+
+def terminates_when_deleted(w):
+    """The fake cluster deletes the job's Pod as a real one does: its kubelet
+    stops every container, and the Pod stays, terminating, until its
+    process-zero finalizer is released."""
+    pod = w.cluster.resources["pod"]
+
+    def delete_pod(*, name, body=None, **_):
+        assert body["preconditions"]["uid"] == pod.metadata.uid
+        pod.metadata.deletion_timestamp = datetime.now(timezone.utc)
+        stop_every_container(pod, exit_code=143)
+        w.restore.deleted.append(pod.metadata.uid)
+
+    def release_finalizer(*, name, body, **_):
+        assert {
+            "op": "test",
+            "path": "/metadata/uid",
+            "value": pod.metadata.uid,
+        } in body
+        assert any(op["op"] == "remove" and "finalizers" in op["path"] for op in body)
+        del w.cluster.resources["pod"]
+        return pod
+
+    w.provisioner._core_api.delete_namespaced_pod.side_effect = delete_pod
+    w.provisioner._core_api.patch_namespaced_pod.side_effect = release_finalizer
+
+
+async def cancelled_under_restore(
+    db, w, service, monkeypatch, *, answer=WakeResult(WakeState.WAKING)
+):
+    """Wake the released job with an extract that fails (the wake answers
+    ``answer``), cancel it, and run the job-end teardown. Returns the
+    workspace record the teardown leaves: the restore's new Pod is deleted
+    without a capture, and its record is `deleted` with the marker left on
+    it."""
+    assert await wake(db, w, service, inline=True) == answer
+    [created] = w.restore.created
+    assert (await context_of(db, w))["workspace_container"][MARKER] is True
+
+    assert await db.cancel_job(str(w.job_id)) is True
+    terminates_when_deleted(w)
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    await thread_retirement.archive_and_cleanup_workspace(
+        str(w.job_id), dependencies=await teardown_dependencies(db, w)
+    )
+
+    assert w.restore.deleted == [created]
+    assert "pod" not in w.cluster.resources
+    row = await job_row(db, w.job_id)
+    gone = row["context"]["workspace_container"]
+    assert row["status"] == "cancelled"
+    assert gone["status"] == "deleted"
+    assert gone["_runtime_incarnation"] == created
+    assert gone[MARKER] is True
+    # The released archive stays the job's snapshot: nothing was captured.
+    assert len(w.snapshots.captures) == 1
+    return gone
+
+
+async def resume_for_a_new_workspace(db, tmp_path, w):
+    """The real Resume, with the deployment's own test of a missing workspace
+    (``resume_missing_workspace``) and its context keys."""
+    from orchestrator.services.job_controls import JobControlOperations
+    from tests.test_job_control_operations import _operations
+
+    base = _operations(tmp_path, store=db)
+    operations = JobControlOperations(
+        dataclasses.replace(
+            base.dependencies,
+            resume_missing_workspace=functools.partial(
+                job_workspace_runtime.resume_missing_workspace,
+                dependencies=SimpleNamespace(vm_mode=lambda: "external"),
+            ),
+            workspace_context_keys=job_workspace_runtime.WORKSPACE_CONTEXT_KEYS,
+        )
+    )
+    result = await operations.resume_job_internal(
+        str(w.job_id), user={"id": str(uuid4())}, job=await db.get_job(str(w.job_id))
+    )
+    operations.dependencies.resume_job_on_agent.assert_not_awaited()
+    return result
+
+
+async def creation_reservations(db, w):
+    return [
+        (row["id"], row["operation_kind"], str(row["runtime_incarnation"]))
+        for row in await db.fetch(
+            "SELECT id, operation_kind, runtime_incarnation "
+            "FROM managed_repository_workspace_creation_reservations "
+            "WHERE owner_kind='job' AND owner_id=$1 AND scope='workspace_container' "
+            "ORDER BY created_at",
+            w.job_id,
+        )
+    ]
+
+
+async def startup_protocol_of(db, runtime):
+    return await db.fetchval(
+        "SELECT startup_protocol_version "
+        "FROM managed_repository_workspace_creation_reservations "
+        "WHERE runtime_incarnation=$1",
+        UUID(runtime),
+    )
+
+
+async def ready_published_by_the_startup_observer(db, w, runtime):
+    """What ``JobCreationContinuation`` does for an open v1 job creation, once
+    the new Pod reports itself scheduled and Ready."""
+    pod = w.cluster.resources["pod"]
+    assert pod.metadata.uid == runtime
+    now = datetime.now(timezone.utc)
+    pod.spec.node_name = "node-1"
+    pod.status.conditions = [
+        SimpleNamespace(type="PodScheduled", status="True", last_transition_time=now),
+        SimpleNamespace(type="Ready", status="True", last_transition_time=now),
+    ]
+    row = await db.fetchrow(
+        "SELECT id, claim_token FROM managed_repository_workspace_creation_reservations "
+        "WHERE runtime_incarnation=$1 AND operation_kind='create' AND settled_at IS NULL",
+        UUID(runtime),
+    )
+    return await w.provisioner.continue_job_workspace_creation(
+        str(w.job_id), str(row["id"]), int(row["claim_token"]), runtime
+    )
+
+
+async def one_dispatcher_pass(db, w, service, monkeypatch):
+    """One pass of the real dispatcher, on a fake cluster that creates the
+    job's Pod again. Returns the reservations the pass made, the Pods it
+    created, and its agent."""
+    w.provisioner._core_api.patch_namespaced_pod.side_effect = None
+    w.restore = restorable(w, monkeypatch)
+    before = await creation_reservations(db, w)
+    dispatcher = await dispatcher_for(db, w, service, monkeypatch)
+    try:
+        await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
+    finally:
+        await dispatcher.deps.state.drain()
+    made = [r for r in await creation_reservations(db, w) if r not in before]
+    made = [(kind, runtime) for _id, kind, runtime in made]
+    return made, w.restore.created, dispatcher.agent_id
+
+
+async def assert_a_new_workspace_without_the_marker(db, w, made, created, attempts):
+    """The pass created one new Pod from a `create`; its record carries no
+    leftover of the restore; nothing was restored."""
+    [fresh] = created
+    assert made == [("create", fresh)]
+    row = await job_row(db, w.job_id)
+    workspace = row["context"]["workspace_container"]
+    assert workspace["status"] == "ready"
+    assert workspace["_runtime_incarnation"] == fresh
+    assert MARKER not in workspace
+    assert "suspended_at" not in workspace
+    assert job_workspace_needs_wake(row) is False
+    assert row["context"]["workspace_restore"]["attempts"] == attempts
+    return row
+
+
+#: How the new Pod's create publishes Ready: on the v1 startup protocol
+#: (``complete_job_workspace_creation``, the chart's default) or without it
+#: (the provisioner's merge of its Ready record).
+STARTUP_PROTOCOLS = [
+    pytest.param("true", 1, id="startup-protocol-v1"),
+    pytest.param(None, None, id="without-startup-protocol"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("startup_authority", "startup_version"), STARTUP_PROTOCOLS)
+async def test_resume_of_a_job_cancelled_under_restore_is_queued_for_a_new_workspace(
+    db, monkeypatch, tmp_path, no_dispatcher_error, startup_authority, startup_version
+):
+    w = await released_job(db, monkeypatch)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    gone = await cancelled_under_restore(db, w, service, monkeypatch)
+
+    result = await resume_for_a_new_workspace(db, tmp_path, w)
+
+    assert result == {
+        "status": "queued",
+        "message": REPROVISIONING,
+        "job_id": str(w.job_id),
+    }
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["assigned_agent_id"] is None
+    # The settled `deleted` record stays (``shed_workspace_context`` keeps
+    # it); the dispatcher creates a new Pod in its place.
+    assert row["context"]["workspace_container"] == gone
+    attempts = row["context"]["workspace_restore"]["attempts"]
+    assert job_workspace_needs_wake(row) is False
+
+    if startup_authority is None:
+        monkeypatch.delenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", raising=False)
+    else:
+        monkeypatch.setenv(
+            "CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", startup_authority
+        )
+    made, created, _agent = await one_dispatcher_pass(db, w, service, monkeypatch)
+    assert await startup_protocol_of(db, created[-1]) == startup_version
+    if startup_version == 1:
+        # On the v1 startup protocol the pass leaves the new Pod `creating`,
+        # and the creation's observer (``JobCreationContinuation``) publishes
+        # Ready through ``complete_job_workspace_creation``.
+        assert await ready_published_by_the_startup_observer(db, w, created[-1])
+
+    await assert_a_new_workspace_without_the_marker(db, w, made, created, attempts)
+    assert len(extract.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_job_cancelled_while_its_restore_was_held(
+    db, monkeypatch, tmp_path, no_dispatcher_error
+):
+    """The hold makes the predicate true whatever the marker says, so Resume
+    takes the wake's queue path and resets the hold first. Without the hold
+    the leftover marker on the `deleted` record counts for nothing: the next
+    dispatcher pass makes a new workspace and hands the job to its agent."""
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+    w = await released_job(db, monkeypatch)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    gone = await cancelled_under_restore(
+        db, w, service, monkeypatch, answer=WakeResult(WakeState.HELD, EXTRACT_FAILED)
+    )
+    row = await job_row(db, w.job_id)
+    held = row["context"]["workspace_restore"]
+    assert (held["held"], held["attempts"]) == (True, 1)
+    assert job_workspace_needs_wake(row) is True
+
+    result = await resume_for_a_new_workspace(db, tmp_path, w)
+
+    assert result == {"status": "queued", "message": RETRYING, "job_id": str(w.job_id)}
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["assigned_agent_id"] is None
+    assert row["context"]["workspace_container"] == gone
+    restore = row["context"]["workspace_restore"]
+    assert (restore["held"], restore["held_at"], restore["attempts"]) == (
+        False,
+        None,
+        0,
+    )
+    assert job_workspace_needs_wake(row) is False
+
+    monkeypatch.delenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", raising=False)
+    made, created, agent = await one_dispatcher_pass(db, w, service, monkeypatch)
+
+    row = await assert_a_new_workspace_without_the_marker(db, w, made, created, 0)
+    assert row["status"] == "processing"
+    assert str(row["assigned_agent_id"]) == agent
+    assert len(extract.calls) == 1
 
 
 # =============================================================================

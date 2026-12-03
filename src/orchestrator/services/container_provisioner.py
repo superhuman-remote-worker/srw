@@ -191,6 +191,9 @@ if PINNED_K8S_CREATE_FENCE_HORIZON_SECONDS < (
     )
 STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER = "lifecycle.srw.dev/stateless-process-zero"
 _UNSPECIFIED_RESOURCE_BINDING = object()
+#: Keys a Job's new Pod from a `create` drops from the record it merges into:
+#: a restore marker and its time are left over from the retired runtime.
+_FRESH_JOB_WORKSPACE_LEFTOVER_KEYS = ("_snapshot_restore_required", "suspended_at")
 
 
 class WorkspaceSSHAuthenticationError(RuntimeError):
@@ -4427,11 +4430,30 @@ class ContainerProvisioner:
                                     _creation_reservation["id"],
                                 )
                             return published
+                    # A Job Pod made by a `create` that is not on the v1
+                    # startup protocol (``CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED``
+                    # off) publishes Ready here; as in
+                    # ``complete_job_workspace_creation``, a restore marker
+                    # merged from the retired runtime's record is a leftover
+                    # on a new, empty Pod. A restore keeps its marker until its
+                    # restore work has finished.
+                    fresh_job_pod = (
+                        owner.kind == "job"
+                        and _creation_reservation.get("operation_kind") == "create"
+                    )
                     if not await self._workspace_creation_reservation_is_current(
                         owner,
                         _creation_reservation,
                         scope="workspace_container",
-                    ) or not await self._set_context(owner, ready_ctx):
+                    ) or not await self._set_context(
+                        owner,
+                        ready_ctx,
+                        **(
+                            {"remove_keys": _FRESH_JOB_WORKSPACE_LEFTOVER_KEYS}
+                            if fresh_job_pod
+                            else {}
+                        ),
+                    ):
                         return False
                 logger.info(
                     "Workspace container ready: %s @ %s (%s %s)",
@@ -19170,15 +19192,29 @@ class ContainerProvisioner:
             )
         return settled
 
-    async def _set_context(self, owner: WorkspaceOwner, updates: dict) -> bool:
-        """Atomically merge updates into the workspace context for a job or session."""
+    async def _set_context(
+        self,
+        owner: WorkspaceOwner,
+        updates: dict,
+        *,
+        remove_keys: tuple[str, ...] = (),
+    ) -> bool:
+        """Atomically merge updates into the workspace context for a job or session.
+
+        ``remove_keys`` (a job's only) are removed from the merged record in
+        the same write.
+        """
         if not self._db:
             return False
 
         try:
             if owner.kind == "job":
                 return bool(
-                    await self._db.merge_workspace_container_context(owner.id, updates)
+                    await self._db.merge_workspace_container_context(
+                        owner.id,
+                        updates,
+                        **({"remove_keys": remove_keys} if remove_keys else {}),
+                    )
                 )
             return bool(
                 await self._db.merge_thread_workspace_context(owner.id, updates)

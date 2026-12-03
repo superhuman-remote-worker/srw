@@ -1610,6 +1610,28 @@ class TestWorkspaceWake:
         assert store.called("claim_job_for_agent") == [(("j1", "a1"), GUARD_KWARGS)]
 
     @pytest.mark.asyncio
+    async def test_dispatcher_does_not_wake_a_deleted_workspace_with_a_leftover_marker(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        # A job that ended under restore and was resumed: its workspace is
+        # gone, and the marker is a leftover nothing is restored from. The
+        # sandbox branch makes it a new workspace.
+        job = _sandbox_job(
+            "j1", {"status": "deleted", "_snapshot_restore_required": True}
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch, store, WakeResult(WakeState.UNAVAILABLE, "deleted")
+        )
+        assert deps.job_needs_sandbox(job) is True
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_not_awaited()
+        ensure.assert_awaited_once()
+        assert ensure.await_args.args[0] == workspace_lifecycle.WorkspaceOwner.job("j1")
+
+    @pytest.mark.asyncio
     async def test_dispatcher_never_claims_a_ready_pod_whose_marker_is_set(
         self, monkeypatch, no_dispatcher_error
     ):
@@ -1833,13 +1855,11 @@ class TestWorkspaceWake:
         ("workspace", "marker"),
         [
             ({"status": "failed", "_snapshot_restore_required": True}, "set"),
-            ({"status": "deleted", "_snapshot_restore_required": True}, "set"),
             ({"status": "suspended"}, "not set"),
             ({"status": "restoring"}, "not set"),
         ],
         ids=[
             "failed-marker",
-            "deleted-marker",
             "suspended-no-marker",
             "restoring-no-marker",
         ],

@@ -343,7 +343,6 @@ def test_a_workspace_being_restored_is_waking(status):
     "status",
     [
         pytest.param("failed", id="failed"),
-        pytest.param("deleted", id="deleted"),
         pytest.param(None, id="no-status"),
         pytest.param("being-invented", id="unknown-status"),
         pytest.param(["ready"], id="status-not-a-string"),
@@ -355,6 +354,16 @@ def test_a_restore_marker_on_a_workspace_the_wake_cannot_restore_is_held(status)
         del ws["status"]
 
     assert view(job(ws=ws)) == shown("wake_held", reason_code="restore_failed")
+
+
+@pytest.mark.parametrize("status", ["paused", "pending_review", "waiting"])
+def test_a_restore_marker_left_on_a_deleted_workspace_shows_nothing(status):
+    # A job that ended under restore and was resumed: its workspace is gone,
+    # and the marker is a leftover nothing is restored from.
+    row = job(status=status, ws=workspace("deleted", marker=True))
+
+    assert job_workspace_needs_wake(row) is False
+    assert view(row) is None
 
 
 @pytest.mark.parametrize("status", ["suspended", "restoring"])
@@ -648,15 +657,19 @@ STALE_RECORD_OF_ITS_OWN_POD = (
 )
 RECORD_ON_ANOTHER_STATUS = (
     "an open record of the current Pod on a workspace that is not ready, "
-    "suspended, restoring or retiring and has no marker: a record names a Pod "
-    "that was ready when it was written"
+    "suspended, restoring or retiring and has no marker, or is deleted: a "
+    "record names a Pod that was ready when it was written"
 )
 
 
 def intended_difference(status, marker, held_restore, record):
-    """Which named difference a shape is, or None. Rows with the marker, and
-    suspended or restoring rows without it, are shown by rules 5 to 7."""
-    if held_restore or marker or record not in OWN_OPEN_RECORDS:
+    """Which named difference a shape is, or None. Rows with the marker on
+    any status but deleted, and suspended or restoring rows without it, are
+    shown by rules 5 to 7; the marker on a deleted workspace is a leftover
+    that neither the predicate nor the view counts."""
+    if held_restore or (marker and status != "deleted"):
+        return None
+    if record not in OWN_OPEN_RECORDS:
         return None
     if status == "ready" and record == "settling-stale":
         return STALE_RECORD_OF_ITS_OWN_POD

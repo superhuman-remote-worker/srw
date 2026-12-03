@@ -287,6 +287,12 @@ def test_the_restore_key_is_the_record_modules():
             False,
             id="8-deleted",
         ),
+        pytest.param(
+            job(ws=workspace("deleted", marker=True)),
+            WakeResult(WakeState.UNAVAILABLE, "deleted"),
+            False,
+            id="8-deleted-with-a-leftover-marker",
+        ),
     ],
 )
 async def test_states(writes, row, expected, restored):
@@ -453,6 +459,53 @@ async def test_a_recorded_release_that_is_gone_is_no_release(writes):
             id="another-pod-ready",
         ),
         pytest.param(
+            job(ws=workspace("ready"), idle_release=release_record("released")),
+            id="released-record",
+        ),
+    ],
+)
+async def test_records_the_wake_leaves_alone(writes, row):
+    store = FakeStore(row)
+    restorer = suspension()
+
+    assert await wake(store, restorer) == WakeResult(WakeState.READY)
+
+    writes.finish.assert_not_awaited()
+    writes.abandon.assert_not_awaited()
+    writes.age.assert_not_awaited()
+    restorer.restore.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "row",
+    [
+        # Ended under restore: the restore's new Pod, with the marker, and
+        # its hold.
+        pytest.param(
+            job(
+                status="cancelled",
+                ws=workspace("ready", marker=True),
+                **{
+                    RESTORE_KEY: {
+                        "attempts": 5,
+                        "held": True,
+                        "last_error": "snapshot extraction failed on restore",
+                    }
+                },
+            ),
+            id="cancelled-under-a-held-restore",
+        ),
+        pytest.param(
+            job(
+                status="completed",
+                ws=workspace("suspended", marker=True),
+                idle_release=release_record("settling"),
+                snapshot={"status": "available", "checksum_sha256": CHECKSUM},
+            ),
+            id="completed-asleep-under-its-release",
+        ),
+        pytest.param(
             job(
                 status="cancelled",
                 ws=workspace("ready"),
@@ -477,21 +530,24 @@ async def test_a_recorded_release_that_is_gone_is_no_release(writes):
             id="failed-job-ready",
         ),
         pytest.param(
-            job(ws=workspace("ready"), idle_release=release_record("released")),
-            id="released-record",
+            job(status="failed", **{RESTORE_KEY: {"held": True}}),
+            id="failed-held-without-a-workspace",
         ),
     ],
 )
-async def test_records_the_wake_leaves_alone(writes, row):
+async def test_the_wake_restores_nothing_for_a_job_that_ended(writes, row):
     store = FakeStore(row)
     restorer = suspension()
 
-    assert await wake(store, restorer) == WakeResult(WakeState.READY)
+    # Not even a person's retry of a hold restores or resets anything.
+    assert await wake(store, restorer, retry_held=True) == WakeResult(
+        WakeState.UNAVAILABLE, "job ended"
+    )
 
-    writes.finish.assert_not_awaited()
-    writes.abandon.assert_not_awaited()
-    writes.age.assert_not_awaited()
+    assert store.reads == 1
     restorer.restore.assert_not_awaited()
+    for write in vars(writes).values():
+        write.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -510,25 +566,6 @@ async def test_a_record_of_another_pod_is_not_finished(writes):
 
     writes.finish.assert_not_awaited()
     writes.abandon.assert_not_awaited()
-    restorer.restore.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_rules_four_to_eight_apply_to_a_finished_job(writes):
-    store = FakeStore(
-        job(
-            status="completed",
-            ws=workspace("suspended", marker=True),
-            idle_release=release_record("settling"),
-            snapshot={"status": "available", "checksum_sha256": CHECKSUM},
-        )
-    )
-    restorer = suspension()
-
-    assert await wake(store, restorer) == WakeResult(WakeState.WAKING)
-
-    # Rule 3 is skipped for a job that ended; rule 6 still restores.
-    writes.finish.assert_not_awaited()
     restorer.restore.assert_awaited_once()
 
 
@@ -615,6 +652,11 @@ async def test_a_slow_new_pod_is_continued(writes, inline):
         ),
         pytest.param(
             job(ws=workspace("failed", marker=True)), True, id="failed-marker"
+        ),
+        # A deleted workspace is gone: its marker is a leftover of a job that
+        # ended under restore, and nothing is restored from it.
+        pytest.param(
+            job(ws=workspace("deleted", marker=True)), False, id="deleted-marker"
         ),
         pytest.param(
             job(ws=workspace("ready"), **{RESTORE_KEY: {"held": True}}),
@@ -886,8 +928,7 @@ async def test_after_ready_the_row_needs_no_wake(writes, row, job_status):
     """On a fresh row, whenever the wake answers READY (without
     ``retry_held``), the row as the wake left it needs no wake: a caller that
     reads it again goes on. A job that ended is not in this list: the wake
-    leaves its records alone, and every caller turns a finished job away
-    before it asks the wake."""
+    answers UNAVAILABLE for it and leaves its records alone."""
     row = copy.deepcopy(row)
     row["status"] = job_status
     store = FakeStore(row)
