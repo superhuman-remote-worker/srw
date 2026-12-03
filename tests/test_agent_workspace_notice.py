@@ -252,13 +252,13 @@ def test_the_orchestrator_reads_the_agents_key_back_to_the_notice_id():
 # =============================================================================
 
 
-def _graph_with_tools(checkpointer, *, calls=("call-1",), trace=None):
+def _graph_with_tools(checkpointer, *, calls=("call-1",), trace=None, result="ran"):
     """The agent's entry and tool routing around fake work nodes.
 
     ``execute`` asks for the tool ``calls`` (one assistant message, so
     several calls are one parallel batch) first and finishes on its next
     turn; ``tools`` answers every call of the latest assistant message in one
-    write, as the real tool node does. ``restore_from_feedback`` adds the
+    write, as the real tool node does, each with the text ``result``. ``restore_from_feedback`` adds the
     feedback message, as the real node does after its compaction. Each node
     appends its name to ``trace``.
     """
@@ -304,7 +304,7 @@ def _graph_with_tools(checkpointer, *, calls=("call-1",), trace=None):
         call = next(m for m in reversed(state["messages"]) if isinstance(m, AIMessage))
         return {
             "messages": [
-                ToolMessage(content="ran", tool_call_id=c["id"], name=c["name"])
+                ToolMessage(content=result, tool_call_id=c["id"], name=c["name"])
                 for c in call.tool_calls
             ]
         }
@@ -351,15 +351,21 @@ def pinned_job(tmp_path, monkeypatch):
     monkeypatch.setenv("WORKSPACE_PATH", str(tmp_path))
     job_id = str(uuid4())
     trace: list[str] = []
-    batch = {"calls": ("call-1",)}
+    batch = {"calls": ("call-1",), "result": "ran"}
 
     def build_graph(**kwargs):
         return _graph_with_tools(
-            kwargs["checkpointer"], calls=batch["calls"], trace=trace
+            kwargs["checkpointer"],
+            calls=batch["calls"],
+            trace=trace,
+            result=batch["result"],
         )
 
-    async def run(*, pause_after=None, notice=False, calls=("call-1",), **kwargs):
+    async def run(
+        *, pause_after=None, notice=False, calls=("call-1",), result="ran", **kwargs
+    ):
         batch["calls"] = calls
+        batch["result"] = result
         agent = _pinned_agent(tmp_path)
         agent._setup_job_tools = AsyncMock()
         metadata = {"description": "list the files"}
@@ -503,6 +509,43 @@ async def test_a_resume_after_the_results_runs_on_with_the_notice_behind_them(
     ]
     assert repair_tool_result_adjacency(result["messages"]) == result["messages"]
     assert result["should_stop"] is True
+
+
+#: A tool result that quotes the rejection marker: ``grep`` over SRW's own
+#: source in a self-development job.
+QUOTED_MARKER_RESULT = (
+    'src/agent/core/phase.py:43:TRANSITION_REJECTED_MARKER = "[TRANSITION_REJECTED]"'
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("calls", [ONE_CALL, PARALLEL_CALLS], ids=["one", "parallel"])
+@pytest.mark.parametrize(
+    ("pause_after", "pending"),
+    [("tools", ("check_todos",)), ("check_todos", ("execute",))],
+)
+async def test_a_tool_result_that_quotes_the_rejection_marker_keeps_the_notice_behind_it(
+    pinned_job, calls, pause_after, pending
+):
+    """The marker in a tool result's text routes nothing: no router about to
+    run reads a tool result for it (``handle_transition`` always ends its
+    checkpoint with its own human message). In front of the result the
+    notice would split the call from its results."""
+
+    paused = await pinned_job(
+        pause_after=pause_after, calls=calls, result=QUOTED_MARKER_RESULT
+    )
+    assert paused.next == pending
+    assert isinstance(paused.values["messages"][-1], ToolMessage)
+    assert "[TRANSITION_REJECTED]" in paused.values["messages"][-1].content
+
+    before, after = await _inject_at_the_pause(pinned_job.job_id, calls)
+
+    assert before.next == after.next == pending
+    messages = after.values["messages"]
+    assert repair_tool_result_adjacency(messages) == messages
+    assert _contents(after.values).count(RESTORED_NOTICE) == 1
+    assert _contents(after.values) == [*_contents(before.values), RESTORED_NOTICE]
 
 
 def _graph_with_a_rejected_transition(checkpointer):
@@ -722,6 +765,13 @@ async def test_a_plain_resume_takes_the_notice_in_its_start_update(
     before = await stateless_claim.seed(
         pause_after=pause_after, freeze_type=freeze_type
     )
+    if pause_after is not None:
+        # The seed stopped where the case says: a call waits for ``tools``,
+        # or the results are in and ``execute`` runs next.
+        assert (
+            before.next
+            == {"execute": ("tools",), "check_todos": ("execute",)}[pause_after]
+        )
 
     claimed = await stateless_claim.claim(resume=True, worker_resume_id=RESUME_ID)
 

@@ -1724,15 +1724,19 @@ class UniversalAgent:
           rejected transition goes back to ``execute``). When the last
           message is such a message, the notice goes in front of it, so the
           next node stays and the pending calls still run; the model reads
-          the notice, then the call and its results. Any other last message
-          (a tool result, or anything no router reads) gets the notice
-          behind it: in front of a result it would stand between a call and
-          its results, which providers reject. A pause never leaves a batch
-          with only some results: the one ``tools`` node writes all of them
-          in one step. At an END the thread stays ended until a START update
+          the notice, then the call and its results. A tool result gets the
+          notice behind it whatever its text says, also one that quotes the
+          rejection marker (``grep`` over SRW's own source): in front of a
+          result it would stand between a call and its results, which
+          providers reject, and no router about to run reads a tool result
+          for the marker, since ``handle_transition`` always ends its
+          checkpoint with its own human message. Any other last message
+          (anything no router reads) gets the notice behind it too. A pause
+          never leaves a batch with only some results: the one ``tools``
+          node writes all of them in one step. At an END the thread stays ended until a START update
           (the feedback's or an auto-continue's) or the next resume.
         """
-        from langchain_core.messages import HumanMessage, RemoveMessage
+        from langchain_core.messages import HumanMessage, RemoveMessage, ToolMessage
         from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
         from shared.job_steering import context_delivery_key
@@ -1770,9 +1774,13 @@ class UniversalAgent:
             try:
                 snapshot = await self._graph.aget_state(thread_config)
                 messages = list((snapshot.values or {}).get("messages") or [])
-                if messages and (
-                    requests_tool_calls(messages[-1])
-                    or rejects_transition(messages[-1])
+                if (
+                    messages
+                    and not isinstance(messages[-1], ToolMessage)
+                    and (
+                        requests_tool_calls(messages[-1])
+                        or rejects_transition(messages[-1])
+                    )
                 ):
                     notice_update["messages"] = [
                         RemoveMessage(id=REMOVE_ALL_MESSAGES),
