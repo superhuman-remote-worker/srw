@@ -26,6 +26,7 @@ from langchain_core.tools import StructuredTool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.graph import END, START, StateGraph
 
+from agent.core import context as agent_context
 from agent.core.state import UniversalAgentState
 from agent.graph import create_audited_tool_node
 from agent.persistent_graph import _execute_turn
@@ -155,6 +156,10 @@ def no_network(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", _refuse)
     monkeypatch.setattr(socket.socket, "connect", _refuse)
     monkeypatch.setattr(socket.socket, "connect_ex", _refuse)
+    # Counting a turn's tokens with tiktoken downloads its encoding when the
+    # runner's cache is still cold, so the result hung on which tests ran
+    # first (CI run 47216536675). Nothing here is about token counts.
+    monkeypatch.setattr(agent_context, "TIKTOKEN_AVAILABLE", False)
     return attempts
 
 
