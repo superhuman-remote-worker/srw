@@ -9545,7 +9545,9 @@ class ContainerProvisioner:
         if claimed.get("resources_captured_at") is None:
             # The terminal trigger admits the IDE intent uncaptured, and the
             # deletion refuses an uncaptured intent. Capture it first under
-            # this pass's own claim, as the workspace reconciler does.
+            # this pass's own claim, as the workspace reconciler does. The
+            # capture re-claims with the same claimant under its live lease,
+            # which keeps the claim token; ``claimed`` is the captured row.
             claimed = await self.prepare_ide_cleanup_intent(
                 job_id,
                 expected_runtime_incarnation=expected_runtime_incarnation,

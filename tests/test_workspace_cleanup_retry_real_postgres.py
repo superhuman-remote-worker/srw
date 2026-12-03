@@ -6,6 +6,7 @@ from tests import _b09_control_seams as control_seams
 
 import asyncio
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -745,12 +746,15 @@ async def test_terminal_reclaim_locks_owner_before_rechecking_queue_token(db):
             await asyncio.gather(task, return_exceptions=True)
 
 
-async def _ide_job(db):
+async def _ide_job(db, monkeypatch):
     """A job in review cancelled while its own IDE Pod still runs.
 
     The terminal trigger admits the IDE's ``terminal_reclaim`` intent
-    uncaptured; the Pod's owner check and storage binding are faked, the
-    intent, its claim, capture and settle run on the real database.
+    uncaptured. Kubernetes is modelled: the delete makes the Pod terminate
+    (deletion timestamp, terminated container), the finalizer patch removes
+    it. The owner check and storage binding are faked; the classification,
+    the finalizer release and every database step are the production code.
+    Each capture's claimant is recorded.
     """
 
     job_id, runtime, _, _ = await _create_settled_authoritative_runtime(
@@ -780,11 +784,47 @@ async def _ide_job(db):
         ),
         status=SimpleNamespace(phase="Running"),
     )
-    p._core_api.read_namespaced_pod.side_effect = lambda **kw: live
+    cluster = {"pod": live}
+
+    def read(**kw):
+        if "pod" not in cluster:
+            raise ApiException(status=404)
+        return cluster["pod"]
+
+    def delete(**kw):
+        # The kubelet stops the container; the finalizer keeps the Pod.
+        live.metadata.deletion_timestamp = datetime.now(timezone.utc)
+        live.status.container_statuses = [
+            SimpleNamespace(
+                name="code-server",
+                state=SimpleNamespace(
+                    running=None, terminated=SimpleNamespace(exit_code=0)
+                ),
+            )
+        ]
+
+    def patch(**kw):
+        # Removing the last finalizer lets Kubernetes delete the Pod.
+        cluster.pop("pod")
+
+    p._core_api.read_namespaced_pod.side_effect = read
+    p._core_api.delete_namespaced_pod.side_effect = delete
+    p._core_api.patch_namespaced_pod.side_effect = patch
     p._require_workspace_pod_owner = Mock(return_value=runtime)
     p._require_stateless_pod_storage_binding = Mock(return_value=None)
-    p._classify_exact_ide_pod = Mock(return_value="not-reached")
-    return job_id, runtime, p
+    p._classify_exact_ide_pod = Mock(wraps=ContainerProvisioner._classify_exact_ide_pod)
+
+    captures = []
+    record = type(db).record_managed_repository_workspace_cleanup_resources
+
+    async def recording(self, intent_id, **kwargs):
+        captures.append((kwargs["claimant"], kwargs["pod_uid"]))
+        return await record(self, intent_id, **kwargs)
+
+    monkeypatch.setattr(
+        type(db), "record_managed_repository_workspace_cleanup_resources", recording
+    )
+    return job_id, runtime, p, captures
 
 
 async def _ide_intent(db, job_id):
@@ -795,42 +835,61 @@ async def _ide_intent(db, job_id):
     )
 
 
-@pytest.mark.asyncio
-async def test_a_job_ended_with_its_ide_open_gets_its_ide_intent_captured_and_its_pod_deleted(
-    db,
-):
-    job_id, runtime, p = await _ide_job(db)
-    assert (await _ide_intent(db, job_id))["resources_captured_at"] is None
-
-    await p.reconcile_ide_cleanup_intent(
-        str(job_id), expected_runtime_incarnation=runtime
-    )
-
+async def _assert_ide_settled(db, job_id, runtime, p):
     intent = await _ide_intent(db, job_id)
     assert intent["resources_captured_at"] is not None
     assert str(intent["pod_uid"]) == runtime
-    assert intent["claimed_by"].startswith("ide-cleanup:")
+    assert intent["result_kind"] == "settled"
     # The deletion step was reached, and sent the exact Pod's delete.
     assert p._classify_exact_ide_pod.called is True
     [deleted] = p._core_api.delete_namespaced_pod.call_args_list
     assert deleted.kwargs["body"]["preconditions"]["uid"] == runtime
+    assert await db.fetchval(
+        "SELECT EXISTS(SELECT 1 FROM managed_repository_process_zero_receipts "
+        "WHERE owner_kind='job' AND owner_id=$1 AND scope='ide' "
+        "AND provisioner='k8s' AND runtime_incarnation=$2)",
+        job_id,
+        runtime,
+    )
+    context = await db.fetchval("SELECT context FROM jobs WHERE id=$1", job_id)
+    if isinstance(context, str):
+        context = json.loads(context)
+    assert context["ide_session"]["status"] == "deleted"
+
+
+@pytest.mark.asyncio
+async def test_a_job_ended_with_its_ide_open_gets_its_ide_intent_captured_and_its_pod_deleted(
+    db, monkeypatch
+):
+    job_id, runtime, p, captures = await _ide_job(db, monkeypatch)
+    assert (await _ide_intent(db, job_id))["resources_captured_at"] is None
+
+    outcome = await p.reconcile_ide_cleanup_intent(
+        str(job_id), expected_runtime_incarnation=runtime
+    )
+
+    assert outcome.settled
+    [(claimant, pod_uid)] = captures
+    assert claimant.startswith("ide-cleanup:")
+    assert pod_uid == runtime
+    await _assert_ide_settled(db, job_id, runtime, p)
 
 
 @pytest.mark.asyncio
 async def test_an_ide_intent_claimed_by_an_earlier_pass_is_captured_under_that_claim(
-    db,
+    db, monkeypatch
 ):
-    job_id, runtime, p = await _ide_job(db)
+    job_id, runtime, p, captures = await _ide_job(db, monkeypatch)
     intent_id = (await _ide_intent(db, job_id))["id"]
     # An earlier pass claimed it and stopped short of the capture.
     assert await db.claim_managed_repository_workspace_cleanup_intent(
         str(intent_id), claimant="ide-cleanup:earlier", lease_seconds=300
     )
 
-    await p.reconcile_ide_cleanup_intent(
+    outcome = await p.reconcile_ide_cleanup_intent(
         str(job_id), expected_runtime_incarnation=runtime
     )
 
-    intent = await _ide_intent(db, job_id)
-    assert intent["resources_captured_at"] is not None
-    assert intent["claimed_by"] == "ide-cleanup:earlier"
+    assert outcome.settled
+    assert captures == [("ide-cleanup:earlier", runtime)]
+    await _assert_ide_settled(db, job_id, runtime, p)
