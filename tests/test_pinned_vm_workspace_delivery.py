@@ -71,6 +71,7 @@ def vm_delivery(monkeypatch):
         pinned_thread_agent_is_reciprocal=AsyncMock(return_value=True),
         list_thread_mounts=AsyncMock(return_value=[]),
         managed_repository_authorities_are_current=AsyncMock(return_value=True),
+        get_workspace_network_tier=AsyncMock(return_value="internet-only"),
     )
     observed = {
         "_identity_authenticated": True,

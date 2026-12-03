@@ -2239,7 +2239,11 @@ class _NullStore:
     """
 
     def __init__(self, **overrides):
-        self._overrides = overrides
+        # Every job is on a network, which every delivery reads from its row.
+        self._overrides = {
+            "get_workspace_network_tier": AsyncMock(return_value="internet-only"),
+            **overrides,
+        }
 
     def __getattr__(self, name):
         if name in self._overrides:
@@ -2911,13 +2915,18 @@ class TestJobStartBundle:
     async def test_a_delivered_blob_suppresses_the_flat_override(
         self, bundle_env, monkeypatch
     ):
-        self._deliver_a_resolved_blob(monkeypatch, {"llm": {"model": "m"}})
+        self._deliver_a_resolved_blob(monkeypatch, {"agent": {"llm": {"model": "m"}}})
         bundle = await job_start_bundle.build_job_start_request(
             _bundle_job(), dependencies=_start_bundle_deps()
         )
         assert bundle is not None
         assert bundle.config_override is None
-        assert bundle.resolved_config == {"llm": {"model": "m"}}
+        assert bundle.resolved_config == {
+            "agent": {
+                "llm": {"model": "m"},
+                "network": {"tier": "internet-only", "public_internet": True},
+            }
+        }
         assert bundle_env.resolved_config_writes
 
     @pytest.mark.asyncio
@@ -2936,7 +2945,7 @@ class TestJobStartBundle:
         self, bundle_env, monkeypatch, autonomy, access, told
     ):
         self._deliver_a_resolved_blob(
-            monkeypatch, {"llm": {"model": "m"}, "autonomy": autonomy}
+            monkeypatch, {"agent": {"llm": {"model": "m"}, "autonomy": autonomy}}
         )
         admitted = "reviewed" if access == "reviewed_write_back" else "discarded"
         job = _bundle_job(cloud_diff_baseline_commit="a" * 40)
@@ -3108,7 +3117,7 @@ def _frozen_snapshot(monkeypatch, *, grants_on):
     monkeypatch.setattr(
         job_start_bundle,
         "apply_srw_delivery_bindings",
-        lambda blob, policy, _override: (blob, policy),
+        lambda blob, policy, _override, **_bindings: (blob, policy),
     )
     monkeypatch.setattr(
         grant_enforcement_module,

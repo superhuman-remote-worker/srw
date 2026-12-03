@@ -326,6 +326,34 @@ def config_change_summary(
     return " ".join(parts) or "empty"
 
 
+async def _refuse_extra_body_on_network(
+    conn: Any, thread_id: str, config_override: dict[str, Any]
+) -> None:
+    """422 when a settings change sets ``llm.extra_body`` on a session whose
+    network's operator does not allow it (``allowCallerExtraBody``), as its
+    creation would have been refused. The change is the caller's own layer;
+    a new model's matrix values are the administrator's and pass."""
+    from orchestrator.database.network_tiers import effective_network_tier
+    from orchestrator.services.config_overrides import refuse_caller_extra_body
+    from orchestrator.services.config_resolver import extra_body_paths
+    from orchestrator.services.workspace_defaults_resolution import (
+        installation_network,
+    )
+    from shared.network_tiers import NetworkTierRefused
+
+    authored = extra_body_paths(config_override)
+    if not authored:
+        return
+    settings = installation_network()
+    tier = await effective_network_tier(
+        conn, UUID(str(thread_id)), "thread", default=settings.default
+    )
+    try:
+        refuse_caller_extra_body(tier or settings.default, authored, settings)
+    except NetworkTierRefused as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
 async def apply_thread_config_update(
     thread_id: str,
     thread_row: dict[str, Any] | None,
@@ -369,6 +397,7 @@ async def apply_thread_config_update(
         )
         if current is None:
             raise HTTPException(404, "Thread not found")
+        await _refuse_extra_body_on_network(conn, thread_id, config_override)
         if managed_runtime:
             from orchestrator.services.manifest_execution_snapshot import read_execution
 
@@ -1235,6 +1264,7 @@ async def _upgrade_thread_to_vm(
             project_id=_thread_project_id(thread),
             current_backend=_upgrade_current_backend(thread, metadata),
             requested_backend="vm",
+            work_id=thread_id,
             template_name=template_name,
         )
         # A named template edited to another tier since it was looked up.
@@ -1363,6 +1393,7 @@ async def _vm_upgrade_availability(
             project_id=_thread_project_id(thread),
             current_backend=_upgrade_current_backend(thread, metadata),
             requested_backend="vm",
+            work_id=str(thread["id"]),
         )
     except HTTPException as exc:
         return unavailable(_refusal_text(exc))

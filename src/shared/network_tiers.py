@@ -59,8 +59,9 @@ class NetworkTierRefused(ValueError):
 
     ``reason`` is one of ``ceiling`` (wider than the caller may choose),
     ``unrendered`` (the installation renders no policy for it), ``vm`` and
-    ``manifest_hosted`` (a workspace that can't be held to it). The message is
-    the text a person reads.
+    ``manifest_hosted`` (a workspace that can't be held to it), and
+    ``extra_body`` (an authored ``llm.extra_body`` on a tier whose operator
+    does not allow it). The message is the text a person reads.
     """
 
     def __init__(self, message: str, *, reason: str):

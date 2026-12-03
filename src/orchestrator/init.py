@@ -248,9 +248,9 @@ async def init_postgres(force_reset: bool = False) -> bool:
         # (handles JIT-provisioned users who lack a default project)
         await _seed_default_projects(db)
 
-        # PR 3: one-shot bump for the operator's default project to
-        # network_tier='home-allowed'. Runs every boot but only flips
-        # the row when it's still at the migration default — see fn doc.
+        # The operator's default project goes to network_tier='home-allowed'.
+        # Runs every boot but only flips a project that follows the
+        # installation's default (or the old column default) — see fn doc.
         await _seed_operator_network_tier(db)
 
         # Enforce NOT NULL constraint on default_project_id
@@ -1304,21 +1304,32 @@ async def _seed_operator_network_tier(db) -> None:
     """Bump the homelab operator's default project to home-allowed.
 
     Reads OPERATOR_HOME_ALLOWED_EMAIL from env. When set, finds the
-    matching user's default project and flips its network_tier from
-    'internet-only' (the migration default) to 'home-allowed'. The
-    UPDATE is gated on the current value being 'internet-only' so the
-    seeder is idempotent and never overwrites an operator who's later
-    moved their project to a different tier through the cockpit.
+    matching user's default project and sets its network_tier to
+    'home-allowed' where the project follows the installation's default
+    (NULL) or still holds the old column default 'internet-only'. The
+    UPDATE is gated on those two values so the seeder is idempotent and
+    never overwrites an operator who's later chosen another network for
+    the project (home-allowed or no-internet).
 
     Silent no-op when the env var is empty (SaaS deployments) or when
     the user/project doesn't exist yet (e.g. first boot before
     Keycloak has JIT-provisioned the user — a later boot picks it up).
+    Skipped with a warning when the installation renders no
+    'home-allowed' policy: the project's work would be refused.
     """
     operator_email = os.environ.get("OPERATOR_HOME_ALLOWED_EMAIL", "").strip()
     if not operator_email:
         return
 
     try:
+        from shared.network_tiers import network_settings
+
+        if not network_settings().renders("home-allowed"):
+            logger.warning(
+                "  Operator network_tier seed skipped: this installation has "
+                "no 'home-allowed' network policy"
+            )
+            return
         async with db.acquire() as conn:
             result = await conn.execute(
                 """
@@ -1327,7 +1338,7 @@ async def _seed_operator_network_tier(db) -> None:
                 WHERE id = (
                     SELECT default_project_id FROM users WHERE email = $1
                 )
-                AND network_tier = 'internet-only'
+                AND (network_tier IS NULL OR network_tier = 'internet-only')
                 """,
                 operator_email,
             )

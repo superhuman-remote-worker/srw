@@ -805,3 +805,16 @@ def _project_knowledge_connector_has_always_existed():
         connector_has_always_existed(store),
     ):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _work_runs_on_a_network():
+    """Every delivery reads the work's network from its row, which the
+    unconnected application store cannot answer."""
+    store = orch_main.app.state.resources.postgres_db
+    with patch.object(
+        store,
+        "get_workspace_network_tier",
+        AsyncMock(return_value="internet-only"),
+    ):
+        yield

@@ -125,6 +125,7 @@ def build(
         creation_reservation_id=RESERVATION,
         profile=profile,
         cloud_plan=plan,
+        network_tier="internet-only",
     )
 
 

@@ -1,5 +1,6 @@
 """The Project workspace defaults API logic (Slice A2b)."""
 
+import json
 from uuid import UUID
 
 import pytest
@@ -46,7 +47,18 @@ def template(name, backend):
 def chart(monkeypatch):
     monkeypatch.delenv("WORKSPACE_DEFAULTS", raising=False)
     monkeypatch.delenv("WORKSPACE_BUILTIN_TEMPLATES", raising=False)
+    monkeypatch.delenv("WORKSPACE_NETWORK_TIERS", raising=False)
+    monkeypatch.delenv("WORKSPACE_NETWORK_DEFAULT", raising=False)
     monkeypatch.setenv("VM_MODE", "same-cluster")
+
+
+THREE_TIERS = json.dumps(
+    {
+        "no-internet": {"public": False},
+        "internet-only": {"public": True},
+        "home-allowed": {"public": True},
+    }
+)
 
 
 async def _project(db, *, is_default=False) -> dict:
@@ -115,6 +127,99 @@ async def test_an_empty_project_shows_the_installation(database, actor):
         "sessions": "virtual",
         "container": None,
         "vm": None,
+    }
+    # The shipped chart renders two tiers; the actor is an administrator.
+    every_tier = [
+        {"tier": "internet-only", "allowed": True},
+        {"tier": "home-allowed", "allowed": True},
+    ]
+    assert view["network"] == {
+        "stored": None,
+        "effective": {"tier": "internet-only", "source": "installation"},
+        "installation": "internet-only",
+        "choices": every_tier,
+        "project_choices": every_tier,
+    }
+
+
+async def _with_network(db, project: dict, tier: str | None) -> dict:
+    row = await db.fetchrow(
+        "UPDATE projects SET network_tier = $2 WHERE id = $1 RETURNING *",
+        project["id"],
+        tier,
+    )
+    return dict(row)
+
+
+def _choices(*allowed: bool, tiers=("no-internet", "internet-only", "home-allowed")):
+    return [{"tier": tier, "allowed": ok} for tier, ok in zip(tiers, allowed)]
+
+
+@pytest.mark.asyncio
+async def test_a_member_may_narrow_under_the_project_and_the_installation(
+    database, monkeypatch
+):
+    monkeypatch.setenv("WORKSPACE_NETWORK_TIERS", THREE_TIERS)
+    project = await _with_network(database, await _project(database), "no-internet")
+    owner = await _member(database, project, "owner")
+    view = await read_view(database, project, owner)
+    assert view["network"] == {
+        "stored": "no-internet",
+        "effective": {"tier": "no-internet", "source": "project"},
+        "installation": "internet-only",
+        # Work in the project: no wider than the project's default.
+        "choices": _choices(True, False, False),
+        # The project's default: no wider than the installation's.
+        "project_choices": _choices(True, True, False),
+    }
+
+
+@pytest.mark.asyncio
+async def test_an_administrator_may_choose_any_rendered_network(
+    database, actor, monkeypatch
+):
+    monkeypatch.setenv("WORKSPACE_NETWORK_TIERS", THREE_TIERS)
+    project = await _with_network(database, await _project(database), "no-internet")
+    view = await read_view(database, project, actor)
+    assert view["network"]["choices"] == _choices(True, True, True)
+    assert view["network"]["project_choices"] == _choices(True, True, True)
+    # Viewing as a user (the shadow-aware flag off): a user's choices.
+    view = await read_view(database, project, {**actor, "is_admin": False})
+    assert view["network"]["choices"] == _choices(True, False, False)
+
+
+@pytest.mark.asyncio
+async def test_the_installation_default_is_the_ceiling_of_a_project_without_one(
+    database, monkeypatch
+):
+    monkeypatch.setenv("WORKSPACE_NETWORK_TIERS", THREE_TIERS)
+    monkeypatch.setenv("WORKSPACE_NETWORK_DEFAULT", "no-internet")
+    project = await _project(database)
+    viewer = await _member(database, project, "viewer")
+    view = await read_view(database, project, viewer)
+    assert view["network"]["stored"] is None
+    assert view["network"]["effective"] == {
+        "tier": "no-internet",
+        "source": "installation",
+    }
+    assert view["network"]["installation"] == "no-internet"
+    assert view["network"]["choices"] == _choices(True, False, False)
+    assert view["network"]["project_choices"] == _choices(True, False, False)
+
+
+@pytest.mark.asyncio
+async def test_a_tier_the_installation_does_not_render_is_no_choice(database):
+    # The shipped chart before the third tier: no no-internet policy, so it
+    # is neither shown nor offered, even under a wider project default.
+    project = await _with_network(database, await _project(database), "home-allowed")
+    owner = await _member(database, project, "owner")
+    view = await read_view(database, project, owner)
+    two = ("internet-only", "home-allowed")
+    assert view["network"]["choices"] == _choices(True, True, tiers=two)
+    assert view["network"]["project_choices"] == _choices(True, False, tiers=two)
+    assert view["network"]["effective"] == {
+        "tier": "home-allowed",
+        "source": "project",
     }
 
 

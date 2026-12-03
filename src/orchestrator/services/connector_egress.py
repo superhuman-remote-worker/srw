@@ -529,8 +529,16 @@ async def private_addresses_allowed(
     A shared pod serves every execution the connector is attached to, so the
     strictest project decides: private addresses only when the connector
     belongs to at least one project (its own or a link), every one of them is
-    on a tier that allows them, and the connector is not public.
+    on a tier that allows them, and the connector is not public. A project
+    without a network of its own is on the installation's default; when the
+    chart's network values can't be read, such a project allows none.
     """
+    from shared.network_tiers import InvalidNetworkSettings, network_settings
+
+    try:
+        installation_default: str | None = network_settings().default
+    except InvalidNetworkSettings:
+        installation_default = None
     row = await conn.fetchrow(
         """
         WITH scope AS (
@@ -542,11 +550,14 @@ async def private_addresses_allowed(
         )
         SELECT (SELECT is_global FROM datasources WHERE id = $1) AS is_global,
                count(*) AS projects,
-               count(*) FILTER (WHERE p.network_tier = ANY($2::text[])) AS allowed
+               count(*) FILTER (
+                   WHERE COALESCE(p.network_tier, $3::text) = ANY($2::text[])
+               ) AS allowed
           FROM scope JOIN projects AS p ON p.id = scope.project_id
         """,
         UUID(str(connector_id)),
         sorted(set(private_tiers)),
+        installation_default,
     )
     if row is None or row["is_global"]:
         return False

@@ -1197,3 +1197,62 @@ def test_a_failed_listing_names_the_routing_not_the_token(monkeypatch):
     assert not ok and "routing, not the token" in detail
     assert f"srw/srw-gate-{GATE_ID}" in detail
     assert "token" not in name
+
+
+class _Owner:
+    """The gate owner's API: answers the project PATCH with ``status``."""
+
+    def __init__(self, status: int) -> None:
+        self.status = status
+        self.calls: list[tuple[str, str, object]] = []
+
+    def call(self, method, path, body=None):
+        self.calls.append((method, path, body))
+        return self.status, {}
+
+
+@pytest.mark.parametrize(
+    ("status", "by_sql"),
+    [
+        # An admin, or an installation whose default is already home-allowed.
+        (200, False),
+        # Wider than the installation's default: only an admin may choose it.
+        (422, True),
+        # A release where the field was admin-only.
+        (403, True),
+    ],
+)
+def test_the_project_goes_home_allowed_by_the_api_or_by_sql(
+    monkeypatch, status, by_sql
+):
+    run = gate.GitSwapGate(_self_hosted())
+    run.project = "00000000-0000-4000-8000-0000000000bb"
+    run.owner = _Owner(status)
+    statements: list[str] = []
+    stored = {"tier": gate.SELF_HOSTED_TIER if status == 200 else None}
+
+    def sql(query):
+        statements.append(query)
+        if query.startswith("UPDATE projects"):
+            stored["tier"] = gate.SELF_HOSTED_TIER
+            return ""
+        return stored["tier"] or ""
+
+    monkeypatch.setattr(gate, "sql", sql)
+    run.home_allowed()
+    assert run.owner.calls == [
+        ("PATCH", f"/api/projects/{run.project}", {"network_tier": "home-allowed"})
+    ]
+    assert any(q.startswith("UPDATE projects") for q in statements) is by_sql
+    name, ok, detail = run.report.results[-1]
+    assert ok and "home-allowed" in name
+    assert ("SQL" in detail) is by_sql
+
+
+def test_any_other_answer_to_the_project_patch_stops_the_gate(monkeypatch):
+    run = gate.GitSwapGate(_self_hosted())
+    run.project = "00000000-0000-4000-8000-0000000000bb"
+    run.owner = _Owner(500)
+    monkeypatch.setattr(gate, "sql", lambda query: pytest.fail(query))
+    with pytest.raises(gate.GateError, match="HTTP 500"):
+        run.home_allowed()

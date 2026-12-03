@@ -18,6 +18,7 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
+from orchestrator.services.config_overrides import NETWORK_CONFIG_KEY as NETWORK_KEY
 from orchestrator.services.manifest_store import ManifestStore, decoded
 from shared.manifests.resolution import content_revision
 
@@ -31,6 +32,93 @@ MODEL_SOURCE_KEY = "_model_source"
 # system default the job's user may not use (restricted_models.md § Build
 # decisions: job notices). The Job detail panel shows them.
 MODEL_NOTICES_KEY = "_model_notices"
+# The authored layers that set ``llm.extra_body``, kept on a snapshot rendered
+# before its work's network is decided (a Job manifest renders ahead of the
+# INSERT) until ``capture_execution`` checks them. Never frozen.
+CALLER_EXTRA_BODY_KEY = "_caller_extra_body"
+
+
+def frozen_network(tier: str, settings: Any) -> dict[str, Any]:
+    """The ``network`` record a job's or session's agent runs with:
+    ``{"tier": <name>, "public_internet": <bool>}``. ``settings`` is the
+    installation's ``shared.network_tiers.NetworkSettings``."""
+    return {"tier": tier, "public_internet": settings.public_internet(tier)}
+
+
+async def delivered_network(store: Any, work_id: str, kind: str) -> dict[str, Any]:
+    """The ``network`` record for work about to be handed to an agent, read
+    from its row now (``kind`` is ``job`` or ``thread``).
+
+    The row's own network, else, for work admitted before jobs and sessions
+    had one, its project's and then the installation's. Every delivery writes
+    it, so the agent runs with the network its workspace is held to even when
+    the config it gets has none: a historical row, a fallback that delivers the
+    flat override, a session whose settings were patched. Raises rather than
+    deliver without it: ``LookupError`` for a row that is gone,
+    ``InvalidNetworkSettings`` for broken chart values, and any database error.
+    """
+    from shared.network_tiers import is_network_tier, network_settings
+
+    settings = network_settings()
+    tier = await store.get_workspace_network_tier(str(work_id), kind)
+    if not is_network_tier(tier):
+        raise LookupError(f"No network for {kind} {work_id}")
+    return frozen_network(tier, settings)
+
+
+def with_delivered_network(
+    resolved_config: dict | None,
+    config_override: dict | None,
+    network: dict[str, Any],
+) -> tuple[dict | None, dict | None]:
+    """Write ``network`` into what an agent is handed: the resolved blob's
+    ``agent`` block, and the top level of the flat override that a fallback
+    delivers instead. Returns copies; whatever either carried under
+    ``network`` is replaced."""
+    if resolved_config is not None:
+        resolved_config = dict(resolved_config)
+        resolved_config["agent"] = {
+            **(resolved_config.get("agent") or {}),
+            NETWORK_KEY: deepcopy(network),
+        }
+    if config_override is not None or resolved_config is None:
+        config_override = {**(config_override or {}), NETWORK_KEY: deepcopy(network)}
+    return resolved_config, config_override
+
+
+def _snapshot_agent(prepared: dict) -> dict | None:
+    """The frozen ``agent`` block of a rendered SRW execution, or None."""
+    try:
+        runtime = prepared["resolved"]["spec"]["execution"]["expert"]["inline"][
+            "runtime"
+        ]
+        agent = runtime["config"]["resolved"]["agent"]
+    except (KeyError, TypeError):
+        return None
+    return agent if isinstance(agent, dict) else None
+
+
+def _stamp_rendered_network(prepared: dict, network_tier: str) -> dict:
+    """Check and stamp an SRW execution rendered before its network was known.
+
+    A Job manifest's snapshot is rendered ahead of the INSERT that decides the
+    job's network; this runs in that INSERT's transaction, so a refusal
+    leaves no row.
+    """
+    from orchestrator.services.config_overrides import refuse_caller_extra_body
+    from shared.network_tiers import network_settings
+
+    prepared = deepcopy(prepared)
+    agent = _snapshot_agent(prepared)
+    if agent is None:
+        raise HTTPException(409, "The SRW execution snapshot is incomplete.")
+    settings = network_settings()
+    refuse_caller_extra_body(
+        network_tier, agent.pop(CALLER_EXTRA_BODY_KEY, None), settings
+    )
+    agent[NETWORK_KEY] = frozen_network(network_tier, settings)
+    prepared["revision"] = content_revision(prepared["resolved"]["spec"])
+    return prepared
 
 
 class ExecutionGrantDenied(HTTPException):
@@ -97,12 +185,17 @@ def apply_srw_delivery_bindings(
     override: dict | None,
     *,
     grant_strip: Any = None,
+    network: dict[str, Any] | None = None,
 ) -> tuple[dict, dict]:
     """Add current workspace/tool bindings to the reference harness copy only.
 
     The incoming fragment is produced by the existing authorized workspace and
     datasource builders. Model, prompt and other private settings remain those
     admitted in the snapshot. Credential injection happens after the policy check.
+
+    ``network`` is the work's network read from its row now
+    (:func:`delivered_network`); it replaces whatever the snapshot carries
+    under ``network``, which a snapshot frozen before the key existed lacks.
     """
     from shared.runtime.core.loader import deep_merge
 
@@ -128,6 +221,8 @@ def apply_srw_delivery_bindings(
     if grant_strip is not None:
         checked = grant_strip(checked)
         result["agent"] = grant_strip(result["agent"])
+    if network is not None:
+        result["agent"][NETWORK_KEY] = deepcopy(network)
     return result, checked
 
 
@@ -218,6 +313,7 @@ async def prepare_srw_snapshot(
     expert_row: dict | None = None,
     workspace_selection: dict | None = None,
     harness_image: str | None = None,
+    network_tier: str | None = None,
 ) -> dict:
     """Render the complete SRW configuration while the insertion is locked.
 
@@ -230,6 +326,13 @@ async def prepare_srw_snapshot(
     this funnel, so an Expert's custom image is recorded only when admission
     chose it; a path that bypassed admission is refused, never run on the
     installed image instead.
+
+    ``network_tier`` is the network ``create_job`` / ``create_thread``
+    decided for the work in this transaction. It is frozen as the agent's
+    ``network`` record, and an authored ``llm.extra_body`` on a tier whose
+    operator does not allow it refuses the work (``NetworkTierRefused``).
+    ``None`` renders ahead of that decision (a Job manifest, a dry run):
+    ``capture_execution`` then checks and stamps the rendered snapshot.
     """
     from orchestrator.services import session_config_resolution as session_config
     from orchestrator.services.config_resolver import resolve_config
@@ -455,6 +558,22 @@ async def prepare_srw_snapshot(
             blob["agent"][MODEL_SOURCE_KEY] = model_source
         if admission_notices:
             blob["agent"][MODEL_NOTICES_KEY] = admission_notices
+    # Written after the resolver's last pruning point, so neither an authored
+    # `network` nor an Expert's own `$ignore_keys` decides what the agent is
+    # told about its network: the row's tier does.
+    from orchestrator.services.config_resolver import CALLER_EXTRA_BODY_CAPTURE
+
+    caller_extra_body = list(capture.get(CALLER_EXTRA_BODY_CAPTURE) or [])
+    blob["agent"].pop(CALLER_EXTRA_BODY_KEY, None)
+    if network_tier is not None:
+        from orchestrator.services.config_overrides import refuse_caller_extra_body
+        from shared.network_tiers import network_settings
+
+        settings = network_settings()
+        refuse_caller_extra_body(network_tier, caller_extra_body, settings)
+        blob["agent"][NETWORK_KEY] = frozen_network(network_tier, settings)
+    elif caller_extra_body:
+        blob["agent"][CALLER_EXTRA_BODY_KEY] = caller_extra_body
     if await user_experts_enabled(dependencies=deps):
         grants = await resolve_runner_grants(
             runner_user_id=owner_id,
@@ -820,24 +939,35 @@ async def capture_execution(
     project_ids: list[str],
     execution_manifest: dict | None = None,
     replace_session: bool = False,
+    network_tier: str | None = None,
     **srw_inputs: Any,
 ) -> dict:
-    """Capture one new execution on the exact admission transaction."""
+    """Capture one new execution on the exact admission transaction.
+
+    ``network_tier`` is the network the same transaction decided for the new
+    job or session. An SRW execution rendered here freezes it; one rendered
+    before (``execution_manifest``) is checked and stamped with it here.
+    """
     async with db.using_connection(conn):
         store = ManifestStore(db)
         await store.lock_catalog()
-        prepared = (
-            deepcopy(execution_manifest)
-            if execution_manifest is not None
-            else await prepare_srw_snapshot(
+        if execution_manifest is None:
+            prepared = await prepare_srw_snapshot(
                 db,
                 work_kind=work_kind,
                 work_id=work_id,
                 owner_id=owner_id,
                 project_ids=project_ids,
+                network_tier=network_tier,
                 **srw_inputs,
             )
-        )
+        elif (
+            network_tier is not None
+            and execution_manifest.get("harness_adapter") == SRW_ADAPTER
+        ):
+            prepared = _stamp_rendered_network(execution_manifest, network_tier)
+        else:
+            prepared = deepcopy(execution_manifest)
         if replace_session:
             if work_kind != "Session":
                 raise ValueError("Only session specifications may be updated")

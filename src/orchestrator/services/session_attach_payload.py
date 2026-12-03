@@ -40,6 +40,10 @@ from orchestrator.services.config_overrides import deep_merge_dicts as _deep_mer
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
 )
+from orchestrator.services.manifest_execution_snapshot import (
+    delivered_network,
+    with_delivered_network,
+)
 from orchestrator.services.model_availability import (
     REASON_NOT_ALLOWED,
     ModelUnavailable,
@@ -454,6 +458,18 @@ async def assemble_session_attach_payload(
             )
             return None
 
+    # The session's network, read from its row now: a session admitted before
+    # sessions had one, a historical or experts-off attach and a patched
+    # snapshot all deliver it the same. Without it, no attach.
+    try:
+        network = await delivered_network(postgres_db, thread_id, "thread")
+    except Exception:
+        logger.exception(
+            "Session attach: network of thread %s unreadable; refusing (fail closed)",
+            thread_id,
+        )
+        return None
+
     # Config/datasource/repository assembly crosses several awaits. End may
     # commit during any of them, so the response-side credential boundary owns
     # one authoritative final lifecycle read. Nothing after this read may
@@ -577,6 +593,9 @@ async def assemble_session_attach_payload(
         )
         return None
 
+    resolved_config, config_override = with_delivered_network(
+        resolved_config, config_override, network
+    )
     return {
         "thread_id": thread_id,
         # Exact post-0185 contract. The maintenance gate drains old writers;

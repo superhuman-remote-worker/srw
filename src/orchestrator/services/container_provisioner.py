@@ -98,7 +98,9 @@ from orchestrator.services.in_pod_mount import (
 )
 from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
+    WorkspaceNetworkUnavailable,
     WorkspaceOwner,
+    workspace_network_tier,
 )
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.managed_repository_process_retirement import (
@@ -150,12 +152,6 @@ def _isolated_pod_exec(*args: Any, **kwargs: Any) -> Any:
     finally:
         api_client.close()
 
-
-# Pod-network egress tier applied to workspaces whose owning project has
-# no resolvable tier (no DB, no project, or pre-migration project rows).
-# Matches the projects.network_tier column default; the closed CHECK set
-# in 0016_project_network_tier.sql is the source of truth for valid names.
-DEFAULT_NETWORK_TIER = "internet-only"
 
 # Private control-plane attestation paired with the stable workspace backing
 # generation. Unlike the PVC-backed generation, this value changes whenever
@@ -1607,15 +1603,19 @@ class ContainerProvisioner:
                 "workspace Kubernetes authority is unavailable"
             )
 
-        expected_network_tier = await self._resolve_network_tier(
-            owner.id, kind=owner.network_tier_kind
-        )
         try:
+            expected_network_tier = await self._resolve_network_tier(
+                owner.id, kind=owner.network_tier_kind
+            )
             pod = await self._bounded_kubernetes_call(
                 self._core_api.read_namespaced_pod,
                 name=owner.pod_name,
                 namespace=self._namespace,
             )
+        except WorkspaceNetworkUnavailable as exc:
+            raise WorkspaceRuntimeAuthorityError(
+                f"workspace network is unavailable: {exc}"
+            ) from exc
         except Exception as exc:
             raise WorkspaceRuntimeAuthorityError(
                 "workspace Pod authority probe failed"
@@ -14825,7 +14825,12 @@ class ContainerProvisioner:
 
         pod_name = f"ide-{job_id[:12]}"
         owner = WorkspaceOwner.job(job_id)
-        network_tier = await self._resolve_network_tier(job_id, kind="job")
+        try:
+            network_tier = await self._resolve_network_tier(job_id, kind="job")
+        except WorkspaceNetworkUnavailable as exc:
+            raise WorkspaceRuntimeAuthorityError(
+                f"IDE network is unavailable: {exc}"
+            ) from exc
         pod = await self._bounded_kubernetes_call(
             self._core_api.read_namespaced_pod,
             name=pod_name,
@@ -15741,7 +15746,7 @@ class ContainerProvisioner:
     def _build_workspace_labels(
         self,
         owner: WorkspaceOwner,
-        network_tier: str = DEFAULT_NETWORK_TIER,
+        network_tier: str,
         image: str | None = None,
     ) -> dict[str, str]:
         labels = {
@@ -15751,8 +15756,8 @@ class ContainerProvisioner:
             # Fleet-wide selector shared with KubeVirt VM workspaces.
             # See knowledge-base/knowledge/features/workspace_network_policy_unification.md
             "srw.io/component": "agent-workspace",
-            # Per-project egress tier — selected by one NetworkPolicy per
-            # tier in helm. See knowledge-base/knowledge/features/workspace_network_isolation.md §3.
+            # The job's or session's own network: selected by one
+            # NetworkPolicy per rendered tier in helm.
             "srw.io/network-tier": network_tier,
         }
         # Phase 2a: build SHA label parity with agent pods. Lets the
@@ -15858,26 +15863,10 @@ class ContainerProvisioner:
         ).hexdigest()
 
     async def _resolve_network_tier(self, work_id: str, kind: str) -> str:
-        """Resolve the egress tier for a job/thread, falling back to the default.
-
-        DB-less environments (tests, local dev without a project linkage)
-        and pre-migration deployments both surface as a ``None`` row and
-        get the default tier. The helm chart always emits the default-tier
-        policy, so an unlabeled pod is never reachability-broken — it just
-        inherits the strictest policy.
-        """
-        if self._db is None:
-            return DEFAULT_NETWORK_TIER
-        try:
-            tier = await self._db.get_workspace_network_tier(work_id, kind)
-        except Exception:
-            logger.exception(
-                "Failed to resolve network_tier for %s=%s; using default",
-                kind,
-                work_id,
-            )
-            return DEFAULT_NETWORK_TIER
-        return tier or DEFAULT_NETWORK_TIER
+        """The network tier a job's or thread's Pod is labelled and attested
+        with. Never a guess: raises ``WorkspaceNetworkUnavailable`` when it
+        can't be read or the installation renders no policy for it."""
+        return await workspace_network_tier(self._db, work_id, kind)
 
     # =========================================================================
     # code-server settings seeding
@@ -17045,7 +17034,7 @@ class ContainerProvisioner:
         memory: str,
         cpu_limit: str,
         memory_limit: str,
-        network_tier: str = DEFAULT_NETWORK_TIER,
+        network_tier: str,
         pvc_name: Optional[str] = None,
         seed_configmap: Optional[str] = None,
         stateless_creation_generation: str | None = None,

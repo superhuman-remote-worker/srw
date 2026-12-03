@@ -4597,7 +4597,7 @@ class PostgresDB:
                        j.exported_folder_handle, j.exported_at,
                        j.creation_order, j.worktree_path, j.delegation_context,
                        j.error_message, j.error_details, j.runner_kind,
-                       j.execution_lane,
+                       j.execution_lane, j.network_tier,
                        j.created_by_thread_id, j.wake_on_complete,
                        j.created_at, j.updated_at, j.description, j.title,
                        j.context,
@@ -5118,6 +5118,7 @@ class PostgresDB:
                 # The snapshot re-derives the Expert's image and refuses a
                 # custom-image Expert that job admission did not select.
                 harness_image=harness_image,
+                network_tier=network_choice.tier,
             )
             return written
 
@@ -38802,6 +38803,7 @@ class PostgresDB:
                     policy_revisions={
                         str(key): value for key, value in policy_snapshot.items()
                     },
+                    network_tier=network_choice.tier,
                 )
         return str(row["id"])
 

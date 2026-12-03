@@ -61,8 +61,10 @@ from orchestrator.services.managed_repository_authority import (
 )
 from orchestrator.services.manifest_execution_snapshot import (
     apply_srw_delivery_bindings,
+    delivered_network,
     read_execution,
     srw_snapshot_config,
+    with_delivered_network,
 )
 from shared.backend_kinds import LITE_BACKENDS
 from shared.connectors.builtin import needs_knowledge_profile
@@ -695,6 +697,11 @@ async def build_job_start_request(
                 )
             return _refused("missing_ssh_remote", msg)
 
+        # The job's network, read from its row at every start: a job admitted
+        # before jobs had one has none in its snapshot, and the flat fallback
+        # below has no snapshot at all. No row, no bundle.
+        network = await delivered_network(postgres_db, job_id, "job")
+
         # Current work delivers its frozen snapshot with current authorization
         # and transient credentials. Only historical jobs without a snapshot
         # enter the former loader/compatibility branch below.
@@ -702,7 +709,7 @@ async def build_job_start_request(
         if execution_snapshot is not None:
             try:
                 _resolved, _policy = apply_srw_delivery_bindings(
-                    frozen_blob, frozen_policy, config_override
+                    frozen_blob, frozen_policy, config_override, network=network
                 )
                 if await dependencies.user_experts_enabled():
                     await dependencies.enforce_dispatch_grants(
@@ -795,6 +802,7 @@ async def build_job_start_request(
                 from shared.runtime.core.skill_resolution import filter_bound_skills
 
                 filter_bound_skills(_resolved)
+                _resolved, _ = with_delivered_network(_resolved, None, network)
                 # Dispatch PEP (decision 9): the merged config must fit the runner's
                 # grants. GrantDenied is caught BELOW the generic fallback so a denial
                 # is never downgraded to the unchecked config_override (fail closed).
@@ -966,6 +974,9 @@ async def build_job_start_request(
             postgres_db,
             project_id=str(job["project_id"]) if job.get("project_id") else None,
             user_id=str(job["user_id"]) if job.get("user_id") else None,
+        )
+        resolved_config, config_override = with_delivered_network(
+            resolved_config, config_override, network
         )
         job_start = JobStartRequest(
             job_id=job_id,

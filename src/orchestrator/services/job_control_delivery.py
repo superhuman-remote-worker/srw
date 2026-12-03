@@ -704,8 +704,10 @@ async def resume_job_on_agent(
 
         from orchestrator.services.manifest_execution_snapshot import (
             apply_srw_delivery_bindings,
+            delivered_network,
             read_execution,
             srw_snapshot_config,
+            with_delivered_network,
         )
 
         execution_snapshot = await read_execution(dependencies.store, "Job", job_id)
@@ -859,6 +861,9 @@ async def resume_job_on_agent(
                     )
                 return False
 
+        # As at first dispatch: the job's network, read from its row now.
+        network = await delivered_network(dependencies.store, job_id, "job")
+
         # Resolve the same complete, layered config used for a fresh dispatch,
         # after datasource/workspace overlays have been attached. The runtime
         # user-experts switch controls grant enforcement only; it must not make
@@ -899,7 +904,7 @@ async def resume_job_on_agent(
                 return False
             try:
                 _resolved, _policy = apply_srw_delivery_bindings(
-                    frozen_blob, frozen_policy, config_override
+                    frozen_blob, frozen_policy, config_override, network=network
                 )
                 if user_experts_enabled:
                     await dependencies.enforce_dispatch_grants(
@@ -1097,6 +1102,9 @@ async def resume_job_on_agent(
             dependencies.store,
             project_id=str(job["project_id"]) if job.get("project_id") else None,
             user_id=str(job["user_id"]) if job.get("user_id") else None,
+        )
+        resolved_config, config_override = with_delivered_network(
+            resolved_config, config_override, network
         )
         resume_payload = {
             "job_id": job_id,

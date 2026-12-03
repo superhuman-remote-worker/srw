@@ -1689,6 +1689,7 @@ async def _provision_thread_workspace_container(
 ) -> None:
     from orchestrator.services.workspace_lifecycle import (
         SessionWorkspaceObservationYielded,
+        WorkspaceNetworkUnavailable,
     )
 
     try:
@@ -1697,6 +1698,11 @@ async def _provision_thread_workspace_container(
         )
     except SessionWorkspaceObservationYielded:
         logger.info("Thread %s: workspace observation yielded to End", tid)
+        return
+    except WorkspaceNetworkUnavailable as exc:
+        # Nothing was created; the session's next ensure (attach or wake)
+        # reads its network again.
+        logger.error("Thread %s: workspace container not created: %s", tid, exc)
         return
     if not ok:
         logger.error(

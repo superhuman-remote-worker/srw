@@ -635,7 +635,7 @@ async def test_ensure_image_resolves_a_digest_no_row_holds(db, registry):
 # =============================================================================
 
 
-async def _project(db, tier: str) -> str:
+async def _project(db, tier: str | None) -> str:
     project_id = uuid4()
     async with db.acquire() as conn:
         await conn.execute(
@@ -674,6 +674,28 @@ async def test_private_addresses_need_every_project_on_a_private_tier(db):
     assert await _private_allowed(db, connector) is True
     # One more project on the internet-only tier: the strictest decides.
     await _link(db, await _project(db, "internet-only"), connector)
+    assert await _private_allowed(db, connector) is False
+
+
+@pytest.mark.asyncio
+async def test_a_project_without_a_network_is_on_the_installations_default(
+    db, monkeypatch
+):
+    connector = await _connector(db)
+    await _link(db, await _project(db, None), connector)
+    monkeypatch.delenv("WORKSPACE_NETWORK_TIERS", raising=False)
+    monkeypatch.delenv("WORKSPACE_NETWORK_DEFAULT", raising=False)
+    # The shipped default is internet-only: no private addresses.
+    assert await _private_allowed(db, connector) is False
+    monkeypatch.setenv("WORKSPACE_NETWORK_DEFAULT", "home-allowed")
+    assert await _private_allowed(db, connector) is True
+    # A project's own network still decides for itself.
+    await _link(db, await _project(db, "internet-only"), connector)
+    assert await _private_allowed(db, connector) is False
+    # Chart values that can't be read allow nothing private.
+    monkeypatch.setenv("WORKSPACE_NETWORK_TIERS", "{not json")
+    connector = await _connector(db)
+    await _link(db, await _project(db, None), connector)
     assert await _private_allowed(db, connector) is False
 
 

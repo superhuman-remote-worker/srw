@@ -34,7 +34,7 @@ def provisioner(db, monkeypatch):
         side_effect=AssertionError("generic generation write forbidden")
     )
     monkeypatch.setattr(
-        db, "get_workspace_network_tier", AsyncMock(return_value="restricted")
+        db, "get_workspace_network_tier", AsyncMock(return_value="internet-only")
     )
     return result
 

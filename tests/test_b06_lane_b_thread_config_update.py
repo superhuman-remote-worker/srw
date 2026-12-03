@@ -81,6 +81,8 @@ def _deps(**over: Any) -> tcu.ThreadConfigUpdateDependencies:
         ),
         merge_thread_vm_context=AsyncMock(),
         get_user=AsyncMock(return_value={"id": OWNER}),
+        # The session's network: a VM upgrade needs one with internet.
+        get_workspace_network_tier=AsyncMock(return_value="internet-only"),
     )
     for key, value in store_over.items():
         setattr(store, key, value)

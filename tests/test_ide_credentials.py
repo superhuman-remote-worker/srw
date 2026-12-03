@@ -138,6 +138,7 @@ class TestWorkspacePodInjection:
             memory="1Gi",
             cpu_limit="2",
             memory_limit="2Gi",
+            network_tier="internet-only",
         )
 
     def test_injected_value_matches_what_the_proxy_derives(self, root_key):

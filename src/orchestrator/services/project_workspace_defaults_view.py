@@ -23,6 +23,14 @@ from orchestrator.services.workspace_defaults_resolution import (
     declared_builtin_names,
     installation_problems,
 )
+from shared.network_tiers import (
+    SOURCE_INSTALLATION,
+    SOURCE_PROJECT,
+    InvalidNetworkSettings,
+    NetworkSettings,
+    allowed_tiers,
+    network_settings,
+)
 from shared.workspace_defaults import (
     TEMPLATE_TIERS,
     InstallationDefaults,
@@ -56,6 +64,62 @@ async def vms_available(db: Any) -> bool:
     row = await db.get_system_setting(VM_WORKSPACES_SETTING_KEY)
     value = (row or {}).get("value") or {}
     return not (isinstance(value, dict) and value.get("enabled") is False)
+
+
+def network_view(
+    stored: str | None, *, is_admin: bool, project_choices: bool = True
+) -> dict[str, Any]:
+    """The ``network`` block of the workspace-defaults read and the two
+    creation previews.
+
+    ``stored`` is the project's own ``network_tier`` (``None``: it follows the
+    installation's default, also when there is no project). ``choices`` is
+    what this caller may choose for a job or session there: every tier the
+    installation renders, in reach order, allowed when it reaches no more than
+    the effective default, or always for an administrator (the shadow-aware
+    ``is_admin``). ``project_choices`` is what this caller may store as the
+    project's default, under the installation's default the same way.
+    """
+    try:
+        settings = network_settings()
+    except InvalidNetworkSettings:
+        # Still a read: installation_problems() names the broken chart values,
+        # and admission answers 503 for them.
+        settings = NetworkSettings()
+    effective = stored or settings.default
+
+    def choices(ceiling: str) -> list[dict[str, Any]]:
+        allowed = set(allowed_tiers(ceiling, settings, caller_is_admin=is_admin))
+        return [
+            {"tier": tier, "allowed": tier in allowed} for tier in settings.rendered()
+        ]
+
+    block: dict[str, Any] = {
+        "stored": stored,
+        "effective": {
+            "tier": effective,
+            "source": SOURCE_PROJECT if stored else SOURCE_INSTALLATION,
+        },
+        "installation": settings.default,
+        "choices": choices(effective),
+    }
+    if project_choices:
+        block["project_choices"] = choices(settings.default)
+    return block
+
+
+async def preview_network(
+    db: Any, user: dict, project_id: str | None
+) -> dict[str, Any]:
+    """The ``network`` block for a creation form (no ``project_choices``):
+    the project's when the form names one, else the installation's."""
+    stored = None
+    if project_id:
+        project = await db.get_project(str(project_id))
+        stored = (project or {}).get("network_tier")
+    return network_view(
+        stored, is_admin=bool(user.get("is_admin")), project_choices=False
+    )
 
 
 def _template_name(selection: dict | None) -> str | None:
@@ -132,6 +196,9 @@ async def read_view(db: Any, project: dict, user: dict) -> dict[str, Any]:
         "vm_available": await vms_available(db),
         "can_edit": can_edit,
         "account_templates": account_templates,
+        "network": network_view(
+            project.get("network_tier"), is_admin=bool(user.get("is_admin"))
+        ),
     }
 
 

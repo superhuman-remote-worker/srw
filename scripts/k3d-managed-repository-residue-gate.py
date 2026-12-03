@@ -33,6 +33,10 @@ LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
 PROCESS_ZERO_FINALIZER = "lifecycle.srw.dev/stateless-process-zero"
 CREATION_RESERVATION_ANNOTATION = "srw.io/workspace-creation-reservation"
 GATE_LABEL = "srw.io/local-managed-repository-residue-gate"
+#: The disposable owner job's own network, written into its row by the
+#: in-pod program, so the Pod's label is the job's network whatever the
+#: installation's default is.
+GATE_NETWORK_TIER = "internet-only"
 DEFAULT_ORCHESTRATOR_DEPLOYMENT = "srw-orchestrator"
 DEFAULT_STATELESS_DEPLOYMENT = "srw-agent-stateless"
 _GATE_ID_RE = re.compile(r"srw-mr-residue-[0-9a-f]{12}\Z")
@@ -301,7 +305,7 @@ def build_workspace_pod_manifest(
                 "app": "srw-workspace",
                 "srw/component": "workspace",
                 "srw.io/component": "agent-workspace",
-                "srw.io/network-tier": "internet-only",
+                "srw.io/network-tier": GATE_NETWORK_TIER,
                 "srw/job-id": config.owner_id,
                 GATE_LABEL: config.gate_id,
             },
@@ -565,10 +569,11 @@ async def run():
             )
             return
         if mode == "owner-create":
+            # The job's own network: the Pod is labelled with it.
             result = await db.execute(
-                "INSERT INTO jobs (id, description, status, context) "
+                "INSERT INTO jobs (id, description, status, context, network_tier) "
                 "VALUES ($1, 'local managed repository residue gate', "
-                "'paused', '{}'::jsonb)",
+                "'paused', '{}'::jsonb, 'internet-only')",
                 owner_uuid,
             )
             if result != "INSERT 0 1":

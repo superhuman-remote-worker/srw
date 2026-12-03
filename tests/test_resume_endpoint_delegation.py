@@ -274,6 +274,11 @@ def resume_collaborators(monkeypatch, fake_conn, injector):
         orchestrator.main.app.state.resources.postgres_db, "heartbeat", AsyncMock()
     )
     monkeypatch.setattr(
+        orchestrator.main.app.state.resources.postgres_db,
+        "get_workspace_network_tier",
+        AsyncMock(return_value="internet-only"),
+    )
+    monkeypatch.setattr(
         container_provisioner_module.container_provisioner,
         "attest_workspace_runtime",
         AsyncMock(

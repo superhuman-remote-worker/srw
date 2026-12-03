@@ -380,6 +380,29 @@ async def render_upgrade_workspace(
     return mode, srw_workspace_config(resolved), sources
 
 
+NETWORK_UNREADABLE = "This work's network can't be read now; try again."
+
+
+async def check_vm_upgrade_network(db: Any, *, role: str, work_id: str) -> None:
+    """Refuse moving a job (``role`` ``worker``) or session onto a VM when its
+    network has no internet, with admission's text (422): a VM can't be held
+    to such a network yet. An upgrade keeps the network the work was admitted
+    with, so it may not reach a workspace admission would have refused."""
+    from orchestrator.services.workspace_lifecycle import vm_network_refusal
+
+    kind = "job" if role == "worker" else "thread"
+    try:
+        settings = network_settings()
+        tier = await db.get_workspace_network_tier(str(work_id), kind)
+    except InvalidNetworkSettings as exc:
+        raise network_http_error(exc) from None
+    if not isinstance(tier, str) or not tier:
+        raise HTTPException(409, NETWORK_UNREADABLE)
+    refusal = vm_network_refusal(tier, settings)
+    if refusal is not None:
+        raise HTTPException(422, refusal)
+
+
 async def upgrade_record(
     db: Any,
     user_id: Any,
@@ -388,6 +411,7 @@ async def upgrade_record(
     project_id: str | None,
     current_backend: str,
     requested_backend: str,
+    work_id: str,
     template_name: str | None = None,
 ) -> tuple[str, dict]:
     """The tier an upgrade moves to and the record it keeps next to it.
@@ -396,25 +420,29 @@ async def upgrade_record(
     <sources>}``. Templates are read as the work's owner. Ownerless work
     (trusted internal Jobs, their subjobs, agent child threads) has nobody to
     read them as: without a named template it keeps its bare provisioning.
+    ``work_id`` is the job's or session's id: an upgrade to a VM is refused
+    for work whose network has no internet (``check_vm_upgrade_network``).
     """
     from shared.workspace_defaults import MODE_BACKEND, backend_mode
 
     if not user_id and not template_name:
-        return backend_mode(requested_backend), {
-            "upgrade_config": {},
-            "upgrade_sources": None,
+        mode = backend_mode(requested_backend)
+        record = {"upgrade_config": {}, "upgrade_sources": None}
+    else:
+        owner = await work_owner(db, user_id)
+        mode, config, sources = await render_upgrade_workspace(
+            db,
+            owner,
+            role=role,
+            project_id=project_id,
+            current_backend=current_backend,
+            requested_backend=requested_backend,
+            template_name=template_name,
+        )
+        record = {
+            "upgrade_config": config.get(MODE_BACKEND[mode], {}),
+            "upgrade_sources": sources,
         }
-    owner = await work_owner(db, user_id)
-    mode, config, sources = await render_upgrade_workspace(
-        db,
-        owner,
-        role=role,
-        project_id=project_id,
-        current_backend=current_backend,
-        requested_backend=requested_backend,
-        template_name=template_name,
-    )
-    return mode, {
-        "upgrade_config": config.get(MODE_BACKEND[mode], {}),
-        "upgrade_sources": sources,
-    }
+    if mode == "vm":
+        await check_vm_upgrade_network(db, role=role, work_id=work_id)
+    return mode, record

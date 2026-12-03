@@ -1796,6 +1796,7 @@ class TestPodManifest:
             memory="1Gi",
             cpu_limit="2000m",
             memory_limit="4Gi",
+            network_tier="internet-only",
         )
 
         assert manifest["apiVersion"] == "v1"
@@ -1826,6 +1827,7 @@ class TestPodManifest:
             memory="1Gi",
             cpu_limit="2000m",
             memory_limit="4Gi",
+            network_tier="internet-only",
         )
         ann = manifest["metadata"].get("annotations", {})
         assert ann.get("srw.io/managed-by") == "lifecycle-reconciler"
@@ -1848,6 +1850,7 @@ class TestPodManifest:
             cpu_limit="2000m",
             memory_limit="4Gi",
             stateless_creation_generation=("11111111-2222-4333-8444-555555555555"),
+            network_tier="internet-only",
         )
 
         assert manifest["metadata"]["finalizers"] == [
@@ -1888,6 +1891,7 @@ class TestPodManifest:
             memory="2Gi",
             cpu_limit="4000m",
             memory_limit="8Gi",
+            network_tier="internet-only",
         )
 
         container = manifest["spec"]["containers"][0]
@@ -1933,6 +1937,7 @@ class TestPodManifest:
             memory="1Gi",
             cpu_limit="2000m",
             memory_limit="4Gi",
+            network_tier="internet-only",
         )
 
         volumes = {v["name"]: v for v in manifest["spec"]["volumes"]}
@@ -1958,6 +1963,7 @@ class TestPodManifest:
             memory="1Gi",
             cpu_limit="2000m",
             memory_limit="4Gi",
+            network_tier="internet-only",
         )
 
         assert manifest["spec"]["restartPolicy"] == "Never"
@@ -1977,6 +1983,7 @@ class TestPodManifest:
             memory="1Gi",
             cpu_limit="2000m",
             memory_limit="4Gi",
+            network_tier="internet-only",
         )
 
         assert manifest["spec"]["terminationGracePeriodSeconds"] == 120
@@ -1996,6 +2003,7 @@ class TestPodManifest:
             memory="1Gi",
             cpu_limit="2000m",
             memory_limit="4Gi",
+            network_tier="internet-only",
         )
 
         container = manifest["spec"]["containers"][0]
@@ -2021,6 +2029,7 @@ class TestPodManifest:
             memory="1Gi",
             cpu_limit="2000m",
             memory_limit="4Gi",
+            network_tier="internet-only",
         )
 
         # Pod-level: FUSE-capable default relaxes seccomp for rclone mount.
@@ -2068,6 +2077,7 @@ class TestPodManifest:
             memory="1Gi",
             cpu_limit="2000m",
             memory_limit="4Gi",
+            network_tier="internet-only",
         )
         (workspace,) = [
             c for c in manifest["spec"]["containers"] if c["name"] == "workspace"
@@ -2092,47 +2102,49 @@ class TestPodManifest:
 
 
 class TestNetworkTierResolution:
-    """Tests for _resolve_network_tier — the orchestrator → DB → pod label path."""
+    """_resolve_network_tier: the job's or session's network, or no Pod.
 
-    @pytest.mark.asyncio
-    async def test_returns_default_when_db_missing(self):
-        """No DB attached → falls back to the default tier (no exception)."""
-        from orchestrator.services.container_provisioner import (
-            DEFAULT_NETWORK_TIER,
-            ContainerProvisioner,
-        )
+    The label it returns selects the Pod's NetworkPolicy, so it never guesses:
+    every failure is one typed error, and the caller retries later.
+    """
 
-        provisioner = ContainerProvisioner()
-        # _db starts as None — no connect() call here
-        tier = await provisioner._resolve_network_tier("any-id", kind="job")
-        assert tier == DEFAULT_NETWORK_TIER
-
-    @pytest.mark.asyncio
-    async def test_returns_default_when_project_unmapped(self):
-        """DB returns None (job without project_id) → falls back to default."""
-        from orchestrator.services.container_provisioner import (
-            DEFAULT_NETWORK_TIER,
-            ContainerProvisioner,
-        )
-
-        provisioner = ContainerProvisioner()
-        mock_db = MagicMock()
-        mock_db.get_workspace_network_tier = AsyncMock(return_value=None)
-        provisioner._db = mock_db
-
-        tier = await provisioner._resolve_network_tier("job-id", kind="job")
-        assert tier == DEFAULT_NETWORK_TIER
-        mock_db.get_workspace_network_tier.assert_awaited_once_with("job-id", "job")
-
-    @pytest.mark.asyncio
-    async def test_returns_resolved_tier(self):
-        """DB returns 'home-allowed' → that's the tier emitted to the pod label."""
+    @staticmethod
+    def _provisioner(**db_answer):
         from orchestrator.services.container_provisioner import ContainerProvisioner
 
         provisioner = ContainerProvisioner()
         mock_db = MagicMock()
-        mock_db.get_workspace_network_tier = AsyncMock(return_value="home-allowed")
+        mock_db.get_workspace_network_tier = AsyncMock(**db_answer)
         provisioner._db = mock_db
+        return provisioner, mock_db
+
+    @pytest.mark.asyncio
+    async def test_no_database_is_no_network(self):
+        from orchestrator.services.container_provisioner import ContainerProvisioner
+        from orchestrator.services.workspace_lifecycle import (
+            WorkspaceNetworkUnavailable,
+        )
+
+        provisioner = ContainerProvisioner()
+        # _db starts as None: no connect() call here.
+        with pytest.raises(WorkspaceNetworkUnavailable):
+            await provisioner._resolve_network_tier("any-id", kind="job")
+
+    @pytest.mark.asyncio
+    async def test_a_missing_row_is_no_network(self):
+        from orchestrator.services.workspace_lifecycle import (
+            WorkspaceNetworkUnavailable,
+        )
+
+        provisioner, mock_db = self._provisioner(return_value=None)
+        with pytest.raises(WorkspaceNetworkUnavailable, match="no such job"):
+            await provisioner._resolve_network_tier("job-id", kind="job")
+        mock_db.get_workspace_network_tier.assert_awaited_once_with("job-id", "job")
+
+    @pytest.mark.asyncio
+    async def test_returns_resolved_tier(self):
+        """The row's effective network is the tier emitted to the Pod label."""
+        provisioner, mock_db = self._provisioner(return_value="home-allowed")
 
         tier = await provisioner._resolve_network_tier("thread-id", kind="thread")
         assert tier == "home-allowed"
@@ -2141,22 +2153,44 @@ class TestNetworkTierResolution:
         )
 
     @pytest.mark.asyncio
-    async def test_db_exception_is_swallowed(self):
-        """A DB error must not block pod creation — falls back to default."""
-        from orchestrator.services.container_provisioner import (
-            DEFAULT_NETWORK_TIER,
-            ContainerProvisioner,
+    async def test_a_database_error_raises_instead_of_guessing(self):
+        from orchestrator.services.workspace_lifecycle import (
+            WorkspaceNetworkUnavailable,
         )
 
-        provisioner = ContainerProvisioner()
-        mock_db = MagicMock()
-        mock_db.get_workspace_network_tier = AsyncMock(
-            side_effect=RuntimeError("connection lost")
-        )
-        provisioner._db = mock_db
+        provisioner, _ = self._provisioner(side_effect=RuntimeError("connection lost"))
+        with pytest.raises(WorkspaceNetworkUnavailable, match="connection lost"):
+            await provisioner._resolve_network_tier("job-id", kind="job")
 
-        tier = await provisioner._resolve_network_tier("job-id", kind="job")
-        assert tier == DEFAULT_NETWORK_TIER
+    @pytest.mark.asyncio
+    async def test_broken_chart_values_raise(self, monkeypatch):
+        from orchestrator.services.workspace_lifecycle import (
+            WorkspaceNetworkUnavailable,
+        )
+
+        monkeypatch.setenv("WORKSPACE_NETWORK_TIERS", "{not json")
+        provisioner, mock_db = self._provisioner(return_value="internet-only")
+        with pytest.raises(WorkspaceNetworkUnavailable, match="WORKSPACE_NETWORK"):
+            await provisioner._resolve_network_tier("job-id", kind="job")
+
+    @pytest.mark.asyncio
+    async def test_a_tier_the_installation_renders_no_policy_for_raises(
+        self, monkeypatch
+    ):
+        """A Pod labelled with it would match no tier policy: refused, with
+        admission's text."""
+        from orchestrator.services.workspace_lifecycle import (
+            WorkspaceNetworkUnavailable,
+        )
+
+        # The shipped chart before the third tier: no no-internet policy.
+        monkeypatch.delenv("WORKSPACE_NETWORK_TIERS", raising=False)
+        provisioner, _ = self._provisioner(return_value="no-internet")
+        with pytest.raises(
+            WorkspaceNetworkUnavailable,
+            match="This installation has no `no-internet` network policy.",
+        ):
+            await provisioner._resolve_network_tier("job-id", kind="job")
 
 
 class TestSecurityHardening:
@@ -2180,6 +2214,7 @@ class TestSecurityHardening:
             memory="1Gi",
             cpu_limit="2000m",
             memory_limit="4Gi",
+            network_tier="internet-only",
         )
 
     def test_fuse_default_uses_privileged_container(self):
@@ -2264,6 +2299,7 @@ class TestSecurityHardening:
                 memory="1Gi",
                 cpu_limit="2000m",
                 memory_limit="4Gi",
+                network_tier="internet-only",
             )
 
         container = manifest["spec"]["containers"][0]
@@ -2292,6 +2328,7 @@ class TestSecurityHardening:
                 memory="1Gi",
                 cpu_limit="2000m",
                 memory_limit="4Gi",
+                network_tier="internet-only",
             )
 
         container = manifest["spec"]["containers"][0]
@@ -3436,7 +3473,7 @@ class _PinnedSessionContainerDB(_CreationReservationDBDouble):
         self.merge_ide_session_context = AsyncMock(return_value=True)
         self.execute = AsyncMock(return_value=None)
         self.fetchval = AsyncMock(return_value=False)
-        self.get_workspace_network_tier = AsyncMock(return_value=None)
+        self.get_workspace_network_tier = AsyncMock(return_value="internet-only")
         self.intent = None
         self.published = {}
         self.ready = None

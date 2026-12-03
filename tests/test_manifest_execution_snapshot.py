@@ -1216,6 +1216,7 @@ async def test_job_resume_uses_frozen_config_and_requires_capable_recipient(
         update_job_status=AsyncMock(),
         heartbeat=AsyncMock(),
         get_expert_by_id=AsyncMock(side_effect=AssertionError("live Expert read")),
+        get_workspace_network_tier=AsyncMock(return_value="internet-only"),
     )
     sent = []
 

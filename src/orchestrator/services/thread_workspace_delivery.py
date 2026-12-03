@@ -1591,6 +1591,20 @@ async def agent_get_thread_workspace_locked(
         startup = await initial_vm_startup_view(thread, store=postgres_db)
         if startup is None:
             raise HTTPException(409, "Initial VM startup source changed")
+    # The session's network, read from its row now, for both the resolved
+    # blob and the flat fallback (a historical or experts-off session's).
+    from orchestrator.services.manifest_execution_snapshot import (
+        delivered_network,
+        with_delivered_network,
+    )
+
+    try:
+        network = await delivered_network(postgres_db, thread_id, "thread")
+    except Exception as exc:
+        logger.exception("Workspace: network of thread %s unreadable", thread_id)
+        raise HTTPException(
+            status_code=503, detail="The session's network could not be read."
+        ) from exc
     final_thread = await postgres_db.get_thread(thread_id)
     if not _thread_accepts_runtime(final_thread):
         raise HTTPException(
@@ -1723,6 +1737,7 @@ async def agent_get_thread_workspace_locked(
             status_code=409, detail={"code": "connector_lease_unavailable"}
         ) from exc
 
+    session_resolved, co = with_delivered_network(session_resolved, co, network)
     return {
         "status": ws.get("status", "none"),
         **({"vm_startup": startup} if startup is not None else {}),

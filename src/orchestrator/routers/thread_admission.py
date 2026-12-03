@@ -22,6 +22,7 @@ from fastapi import APIRouter, Request
 
 from orchestrator.schemas.thread_admission import ThreadCreateRequest
 from orchestrator.services import thread_admission
+from orchestrator.services.project_workspace_defaults_view import preview_network
 from orchestrator.services.vm_idle_public import read_vm_idle_states
 
 # No `tags=` and no prefix: the two declarations this replaces carried neither,
@@ -61,6 +62,10 @@ async def preview_thread_creation(
         "workspace_sources": selection.get("sources"),
         "workspace_template_name": selection.get("template_name"),
         "datasource_ids": plan.selected_datasource_ids,
+        # The session's network and what this caller may choose instead.
+        "network": await preview_network(
+            dependencies.store, user, plan.primary_project_id
+        ),
     }
 
 

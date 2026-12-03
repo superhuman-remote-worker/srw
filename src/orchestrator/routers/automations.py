@@ -39,6 +39,7 @@ from orchestrator.services.cron_dispatcher import (
     validate_timezone,
 )
 from orchestrator.services.config_overrides import (
+    refuse_caller_network_key,
     refuse_caller_transport_keys,
     refuse_execution_owned_workspace_keys,
 )
@@ -384,6 +385,7 @@ async def create_automation(
     # otherwise pair it with the deployment's stored key at each dispatch.
     refuse_caller_transport_keys(body.config_override)
     refuse_execution_owned_workspace_keys(body.config_override)
+    refuse_caller_network_key(body.config_override)
     _check_phases(body.config_override, live=live)
     validated_override = with_validated_tool_overrides(body.config_override)
 
@@ -594,6 +596,7 @@ async def update_automation(
     if "config_override" in fields:
         refuse_caller_transport_keys(fields["config_override"])
         refuse_execution_owned_workspace_keys(fields["config_override"])
+        refuse_caller_network_key(fields["config_override"])
         _check_phases(fields["config_override"], live=live)
         fields["config_override"] = with_validated_tool_overrides(
             fields["config_override"]

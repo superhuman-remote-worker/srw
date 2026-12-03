@@ -348,6 +348,7 @@ async def provision_job_workspace(
         project_id=str(job["project_id"]) if job.get("project_id") else None,
         current_backend=workspace_contract.assigned_backend,
         requested_backend="sandbox",
+        work_id=job_id,
     )
     transitioned = await dependencies.store.begin_job_workspace_tier_transition(
         job_id,

@@ -707,6 +707,7 @@ def _resume_refusal(case: str, *, commands_on: bool, monkeypatch):
         store=SimpleNamespace(
             update_job_status=AsyncMock(),
             fetchrow=AsyncMock(return_value=None),
+            get_workspace_network_tier=AsyncMock(return_value="internet-only"),
         ),
         completion_commands_enabled=lambda: commands_on,
         prepare_job_workspace_runtime=AsyncMock(
@@ -795,7 +796,7 @@ def _resume_refusal(case: str, *, commands_on: bool, monkeypatch):
         monkeypatch.setattr(
             manifest_execution_snapshot,
             "apply_srw_delivery_bindings",
-            lambda blob, policy, _override: (blob, policy),
+            lambda blob, policy, _override, **_bindings: (blob, policy),
         )
         ready = SimpleNamespace(
             status_code=200,
@@ -1001,6 +1002,7 @@ def _attested(dependencies):
             update_job_status=AsyncMock(),
             fetchrow=AsyncMock(return_value=None),
             merge_job_context=AsyncMock(),
+            get_workspace_network_tier=AsyncMock(return_value="internet-only"),
         ),
     )
 
@@ -1071,6 +1073,7 @@ async def test_a_revoked_resume_nothing_can_reach_is_torn_down_and_says_why(
             update_job_status=AsyncMock(),
             fetchrow=AsyncMock(return_value=None),
             merge_job_context=AsyncMock(),
+            get_workspace_network_tier=AsyncMock(return_value="internet-only"),
         ),
     )
 
