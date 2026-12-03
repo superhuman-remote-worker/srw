@@ -913,3 +913,77 @@ async def test_cancelled_vm_setup_keeps_cancellation_without_failure_warning(
             await task
     assert cancelled.value.args == ("test-cancellation",)
     assert not any("stage=session_setup" in r.getMessage() for r in caplog.records)
+
+
+# ---------------------------------------------------------------------------
+# Run record: a pinned session's workspace poll is a delivery of its
+# connectors and configuration (run record WP4, seam 6)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_poll_hands_its_delivery_to_the_run_record(
+    vm_delivery, monkeypatch
+):
+    from orchestrator.services import run_record_capture
+
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr(run_record_capture, "record_session_delivery", record)
+
+    payload = await _deliver(vm_delivery)
+
+    record.assert_awaited_once()
+    kwargs = record.await_args.kwargs
+    assert (kwargs["thread_id"], kwargs["attach_token"], kwargs["agent_id"]) == (
+        THREAD,
+        ATTACH,
+        AGENT,
+    )
+    assert kwargs["payload"] is payload
+    assert kwargs["workspace_backend"] == "vm"
+    facts = kwargs["facts"]
+    # The connector sink went to the resolver; the flat delivery and the
+    # network were kept for the diff.
+    resolver = vm_delivery.dependencies.resolve_thread_datasources
+    assert resolver.await_args.kwargs["facts"] is facts.connector_rows
+    assert facts.delivery_path == "flat"
+    assert facts.network == {"tier": "internet-only", "public_internet": True}
+
+
+@pytest.mark.asyncio
+async def test_a_poll_whose_record_fails_still_delivers(vm_delivery, monkeypatch):
+    from orchestrator.services import run_record_capture
+
+    monkeypatch.setattr(
+        run_record_capture,
+        "record_session_delivery",
+        AsyncMock(side_effect=RuntimeError("writer bug")),
+    )
+    payload = await _deliver(vm_delivery)
+    assert payload["vm_ssh_host"] == "10.42.1.23"
+
+
+@pytest.mark.asyncio
+async def test_a_poll_without_an_attach_identity_records_nothing(
+    vm_delivery, monkeypatch
+):
+    from orchestrator.services import run_record_capture
+
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr(run_record_capture, "record_session_delivery", record)
+    vm_delivery.dependencies = replace(
+        vm_delivery.dependencies, require_pinned_status_identity=lambda: False
+    )
+
+    await delivery.agent_get_thread_workspace_locked(
+        THREAD,
+        presented_agent_id=None,
+        presented_runtime_generation=None,
+        presented_attach_token=None,
+        dependencies=vm_delivery.dependencies,
+    )
+
+    record.assert_not_awaited()
+    assert "facts" not in (
+        vm_delivery.dependencies.resolve_thread_datasources.await_args.kwargs
+    )

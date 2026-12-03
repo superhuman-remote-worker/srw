@@ -7,6 +7,7 @@ from fastapi import HTTPException
 
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
 from orchestrator.services.manifest_execution_snapshot import (
+    RUN_RECORD_EXECUTION_STATUS_KEY,
     object_value,
     rendered_srw_snapshot,
     stamp_rendered_by,
@@ -141,4 +142,6 @@ async def capture_session_delivery(db, thread, resolved, status, *, project_ids)
         "generation": execution["generation"],
         "revision": execution["revision"],
     }
+    # The generation this attach froze, for the attach's run record.
+    status[RUN_RECORD_EXECUTION_STATUS_KEY] = execution
     return delivered

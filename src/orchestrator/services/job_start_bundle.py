@@ -32,6 +32,7 @@ instead, and the claim owner submits it through the completion-command path
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from dataclasses import dataclass
@@ -73,6 +74,7 @@ from orchestrator.services.model_availability import (
     ModelUnavailable,
     unavailable_slots,
 )
+from orchestrator.services import run_record_capture
 from orchestrator.services.job_mutation_target import (
     FRESH_PINNED_RECIPIENT_ATTESTATION_ATTEMPTS,
     FRESH_PINNED_RECIPIENT_ATTESTATION_DELAY_S,
@@ -401,6 +403,7 @@ async def build_job_start_request(
     *,
     persist_dispatch_state: bool = True,
     deliver_connector_leases: bool = True,
+    run_record: "run_record_capture.StartFacts | None" = None,
     dependencies: JobStartBundleDependencies,
 ) -> "JobStartRequest | JobStartRefusal | None":
     """Build the canonical credential-complete worker start bundle.
@@ -419,6 +422,12 @@ async def build_job_start_request(
     persisting build already wrote its refusal. A build that does not persist
     returns a refusal that fails the job as a :class:`JobStartRefusal`, for
     the claim owner to submit through the completion-command path.
+
+    ``run_record``, when given, is filled with what this start delivers (the
+    snapshot read, the stored and delivered configuration, the connector
+    facts and, when this build delivers the leases, their facts) for the
+    caller to record once the start is confirmed
+    (``run_record_capture``). Filling it reads nothing and cannot refuse.
     """
     postgres_db = dependencies.store
     gitea_client = dependencies.forge
@@ -448,11 +457,20 @@ async def build_job_start_request(
             config_override = json.loads(config_override)
         execution_snapshot = await read_execution(postgres_db, "Job", job_id)
         frozen_blob = frozen_policy = None
+        # The override as stored: the flat fallback's record diffs against it.
+        stored_override = (
+            copy.deepcopy(config_override)
+            if run_record is not None and execution_snapshot is None
+            else None
+        )
         if execution_snapshot is not None:
             frozen_blob, frozen_policy = srw_snapshot_config(execution_snapshot)
             # New work reads the admitted specification. The old columns are
             # a historical compatibility projection, never a second source.
             config_override = dict(frozen_policy)
+            run_record_capture.note_execution(
+                run_record, execution_snapshot, frozen_blob
+            )
 
         # Build remaining context (fields not extracted as dedicated params)
         extracted_keys = {
@@ -514,7 +532,9 @@ async def build_job_start_request(
             needs_knowledge_profile(ds) for ds in (resolved_ds or [])
         )
         dependencies.apply_cloud_storage_override(resolved_ds, job_context)
-        datasources_payload = dependencies.build_datasources_payload(resolved_ds)
+        datasources_payload = run_record_capture.build_payload_with_facts(
+            dependencies.build_datasources_payload, resolved_ds, run_record
+        )
         # The agent binds a knowledge base only when its connector is among
         # these entries. A job that was never offered its project's
         # knowledge-base connector keeps the knowledge base all the same.
@@ -524,6 +544,8 @@ async def build_job_start_request(
             project_ids=[job.get("project_id")],
             created_at=job.get("created_at"),
         )
+        if run_record is not None:
+            run_record.connector_payload = datasources_payload
 
         # Apply datasource-driven tool override (inject/strip db tool categories)
         if resolved_ds:
@@ -931,6 +953,7 @@ async def build_job_start_request(
                     postgres_db,
                     datasources_payload,
                     owner=lease_owner,
+                    **run_record_capture.lease_facts_kwargs(run_record),
                 )
             except connector_bind_time.BindTimeError as exc:
                 # A bind still running or retrying waits for a later dispatch;
@@ -977,6 +1000,13 @@ async def build_job_start_request(
         )
         resolved_config, config_override = with_delivered_network(
             resolved_config, config_override, network
+        )
+        run_record_capture.note_delivery(
+            run_record,
+            resolved_config=resolved_config,
+            config_override=config_override,
+            network=network,
+            stored_override=stored_override,
         )
         job_start = JobStartRequest(
             job_id=job_id,

@@ -15,10 +15,8 @@ never a failed or delayed start.
   ``session_stateless`` (a session); ``start_kind``: ``start``, ``resume``,
   ``batch``, ``attach``, ``turn`` or ``delivery``;
 * exactly one of ``job_id`` / ``thread_id``, matching the lane;
-* ``start_key``: :func:`start_key` of the claim's identity (the pinned
-  dispatch authority, the stateless lease token, the session attach token;
-  for a ``delivery`` row, an identity that includes the attach and the
-  connector list). One row per key and owner; a repeated key is ignored;
+* ``start_key``: :func:`start_key` of the claim's identity. One row per key
+  and owner; a repeated key is ignored;
 * ``execution_id`` / ``execution_generation`` / ``execution_revision``: the
   snapshot delivered, if any; ``delivery_path``: ``snapshot``,
   ``re_resolved``, ``flat`` or ``None``;
@@ -30,11 +28,71 @@ never a failed or delayed start.
   its value; tuples become lists, ``UUID`` keys strings. Any other type, a
   non-finite number or another non-string key refuses the row.
 
+The row contract (what the seams write, through
+``orchestrator.services.run_record_capture``, and what the record publishes):
+
+* **Seams and keys.** ``pinned`` ``start`` / ``resume``: written in
+  ``job_control_delivery.dispatch_job_to_agent`` / ``resume_job_on_agent``
+  after the agent's 2xx, the ownership confirm and the working heartbeat
+  (a confirm that lost writes the row too); key = the job's
+  ``context._workspace_dispatch_authority`` of that claim. ``stateless``
+  ``batch``: ``unit_claim_bundle`` after the bundle-authorization
+  transaction commits; key = the lease token. ``session_pinned`` ``attach``:
+  after ``bind_registered_persistent_agent`` commits (a dedicated pod) and
+  after the 200 of ``send_session_attach_locked`` (a pool pod); key = the
+  runtime attach token. ``session_stateless`` ``turn``: after the claim is
+  stamped (``_stateless_active_claim``); key = that claim's lease token.
+  ``session_pinned`` ``delivery``: at a pinned session's workspace poll
+  when the connector list differs from the session's last row (or that row
+  has none, as a dedicated pod's attach row); key = the attach token, the
+  connector-list hash and the id of the row it follows, so a list that
+  returns to an earlier value is recorded again. An in-process continue
+  after a phase boundary (``resume_pinned_job_in_process``) starts nothing
+  and writes nothing.
+* ``agent``: ``{agent_id, pod_name, pod_uid, process_generation,
+  build_sha, image, product_provenance, harness_image, reported_by,
+  ownership_confirmed}``, every key present, unknown = ``None``.
+  ``reported_by``: ``agents_row`` (pinned: the agents row of the process the
+  start was delivered to, read at the start), ``claim_request`` (stateless:
+  what the executor sent with its claim, ``shared.run_record_executor_
+  identity``) or ``none`` (an executor that sent nothing or something
+  invalid). ``ownership_confirmed``: ``True`` / ``False`` on pinned job
+  starts, ``None`` elsewhere.
+* ``images``: ``ImageObservation.to_dict()`` (role, container,
+  requested_image, image_id, digest, repository, pullable, registry_scope,
+  reason, source, node_name) of every container of the agent, session agent
+  or stateless executor pod and of the workspace pod (init containers
+  included), from the attestations' own reads; a stateless turn reads its
+  executor pod once for this. A VM's prepared root disk is ``{role:
+  "vm_disk", source: "resolved", ...}`` from its creation receipt.
+* ``orchestrator``: ``orchestrator_identity.current_orchestrator_identity()``
+  of the process that delivered.
+* ``workspace``: ``{backend, provisioner, workspace_generation, pvc_uid,
+  pod_uid, host_key_fingerprint, vm}`` (``vm``: ``{provision_generation,
+  vm_uid, vmi_uid, launcher_pod_uid, rootdisk_pvc_uid}`` or ``None``;
+  ``pinned_delivery_id`` when a VM delivery intent was used): identities
+  in hand, nothing secret.
+* ``network``: ``{tier, public_internet}`` as delivered.
+* ``delivered``: ``run_record_scrub.delivered_changes(stored, delivered)``
+  of the configuration the start was built from and the one it delivered
+  (``re_resolved``: the whole delivered blob, scrubbed: it is the only
+  copy); never computed from the wire payload.
+* ``model_routes``: ``[{slot, model, model_row_id, model_updated_at,
+  endpoint_id, endpoint_updated_at}]`` per routed model slot (``llm``,
+  ``llm.summarization``, ``auxiliary``, ``subagents.llm``, each roster
+  entry), the catalog and endpoint rows read right after the start.
+* ``connectors``: ``connector_delivery_facts.finish_connector_facts``.
+* ``capture_errors``: ``[{part, reason}]`` for each part that could not be
+  captured; a part that fails never fails the row, and the row never fails
+  the start.
+
 ``record_start`` returns ``True`` when the row was written and ``False``
-otherwise (already recorded, refused, or failed). A refused or failed row is
-logged as ``run_record_start_write_failed`` with its reason and counted under
-that name (:func:`counters`); the orchestrator has no metrics backend, so
-the log line is what alerting matches, as for the audit partition alarms.
+otherwise (already recorded, refused, failed or timed out after
+:data:`WRITE_TIMEOUT_S`). A refused or failed row is logged as
+``run_record_start_write_failed`` with its reason and counted under that name
+(:func:`counters`, :func:`note_write_failed`); the orchestrator has no
+metrics backend, so the log line is what alerting matches, as for the audit
+partition alarms.
 
 Readers use ``RunRecordStartsRepository`` (``list_job_starts``,
 ``list_thread_starts``, ``starts_recorded_from``); see its module for the
@@ -43,6 +101,7 @@ shape of a listed row.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -72,6 +131,9 @@ logger = logging.getLogger(__name__)
 
 #: The counter and the stable log token of a start row that was not written.
 WRITE_FAILED = "run_record_start_write_failed"
+#: The longest a write may hold its seam (waiting for a pool connection
+#: included); a slower one is given up and counted.
+WRITE_TIMEOUT_S = 5.0
 
 _START_KEY = re.compile(r"^[0-9a-f]{64}$")
 _counters: Counter[str] = Counter()
@@ -190,6 +252,13 @@ def _json_safe(value: Any) -> Any:
     raise TypeError(f"a value of type {type(value).__name__}")
 
 
+def json_value(value: Any) -> Any:
+    """``value`` as a row stores it (the conversions above); raises
+    ``TypeError``/``ValueError`` for what a row would refuse. A caller that
+    compares a value with one read back from a row normalises it first."""
+    return _json_safe(value)
+
+
 def _uuid(value: Any) -> UUID | None:
     if value is None or isinstance(value, UUID):
         return value
@@ -251,6 +320,18 @@ def _row(record: StartRecord) -> dict[str, Any]:
     return row
 
 
+def note_write_failed(
+    record: Any, reason: str, error: BaseException | None = None
+) -> None:
+    """Log and count a start row that was not written.
+
+    For a caller that lost the row before it reached :func:`record_start`
+    (a part builder that raised). ``record`` needs only the attributes
+    ``job_id``, ``thread_id``, ``lane`` and ``start_kind``.
+    """
+    _failed(record, reason, error)
+
+
 def _failed(record: Any, reason: str, error: BaseException | None) -> None:
     _counters[WRITE_FAILED] += 1
     detail = f"{type(error).__name__}: {error}"[:300] if error is not None else ""
@@ -266,7 +347,9 @@ def _failed(record: Any, reason: str, error: BaseException | None) -> None:
     )
 
 
-async def record_start(db: Any, record: StartRecord) -> bool:
+async def record_start(
+    db: Any, record: StartRecord, *, timeout: float | None = WRITE_TIMEOUT_S
+) -> bool:
     """Write ``record`` as one ``run_record_starts`` row; never raises.
 
     ``db`` is the orchestrator's ``PostgresDB`` (or anything with its
@@ -275,8 +358,8 @@ async def record_start(db: Any, record: StartRecord) -> bool:
     ``transaction_scope`` the write would only be a savepoint of the
     caller's transaction. Returns ``True`` when the row was written; ``False``
     when this start was already recorded (not counted) or the row was
-    refused or failed (logged and counted as :data:`WRITE_FAILED`).
-    Cancellation still propagates.
+    refused, failed or took longer than ``timeout`` seconds (logged and
+    counted as :data:`WRITE_FAILED`). Cancellation still propagates.
     """
     try:
         row = _row(record)
@@ -284,7 +367,13 @@ async def record_start(db: Any, record: StartRecord) -> bool:
         _failed(record, "refused", exc)
         return False
     try:
-        inserted = await RunRecordStartsRepository(db.acquire).insert(row)
+        insert = RunRecordStartsRepository(db.acquire).insert(row)
+        inserted = await (
+            insert if timeout is None else asyncio.wait_for(insert, timeout)
+        )
+    except asyncio.TimeoutError as exc:
+        _failed(record, "timeout", exc)
+        return False
     except Exception as exc:
         _failed(record, "write_error", exc)
         return False
@@ -301,7 +390,10 @@ async def record_start(db: Any, record: StartRecord) -> bool:
 __all__ = [
     "StartRecord",
     "WRITE_FAILED",
+    "WRITE_TIMEOUT_S",
     "counters",
+    "json_value",
+    "note_write_failed",
     "record_start",
     "reset_counters",
     "start_key",

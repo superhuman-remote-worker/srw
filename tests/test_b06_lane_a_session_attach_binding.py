@@ -34,6 +34,7 @@ from orchestrator.services.session_attach_binding import (
     send_session_attach,
     send_session_attach_locked,
 )
+from orchestrator.services import run_record_capture
 from orchestrator.services import session_attach_binding as binding_module
 
 THREAD_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1"
@@ -94,6 +95,63 @@ def _store_for(conn):
 
 
 class TestBindRegisteredPersistentAgent:
+    @pytest.fixture(autouse=True)
+    def recorded(self, monkeypatch):
+        # The run record row is written after the bind commits, on its own
+        # connection; these tests are about the bind's one transaction.
+        record = AsyncMock(return_value=True)
+        monkeypatch.setattr(
+            run_record_capture, "record_dedicated_session_attach", record
+        )
+        return record
+
+    @pytest.mark.asyncio
+    async def test_a_committed_bind_records_the_attach_under_its_token(self, recorded):
+        conn, transaction = _bind_conn(["UPDATE 1", "UPDATE 1"])
+        token = await bind_registered_persistent_agent(
+            THREAD_ID,
+            AGENT_ID,
+            None,
+            RUNTIME_GENERATION,
+            dependencies=_deps(store=_store_for(conn)),
+        )
+        recorded.assert_awaited_once()
+        assert recorded.await_args.kwargs == {
+            "thread_id": THREAD_ID,
+            "agent_id": AGENT_ID,
+            "attach_token": token,
+        }
+        # Written after the bind's transaction closed, never inside it.
+        transaction.__aexit__.assert_awaited_once_with(None, None, None)
+
+    @pytest.mark.asyncio
+    async def test_a_lost_bind_records_nothing(self, recorded):
+        conn, _ = _bind_conn(["UPDATE 0"])
+        assert (
+            await bind_registered_persistent_agent(
+                THREAD_ID,
+                AGENT_ID,
+                None,
+                RUNTIME_GENERATION,
+                dependencies=_deps(store=_store_for(conn)),
+            )
+            is None
+        )
+        recorded.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_recorder_never_fails_the_bind(self, recorded):
+        recorded.side_effect = RuntimeError("recorder bug")
+        conn, _ = _bind_conn(["UPDATE 1", "UPDATE 1"])
+        token = await bind_registered_persistent_agent(
+            THREAD_ID,
+            AGENT_ID,
+            None,
+            RUNTIME_GENERATION,
+            dependencies=_deps(store=_store_for(conn)),
+        )
+        assert token
+
     @pytest.mark.asyncio
     async def test_an_unbound_insert_binds_both_sides_in_one_transaction(self):
         conn, transaction = _bind_conn(["UPDATE 1", "UPDATE 1"])
@@ -936,6 +994,60 @@ class TestSendSessionAttachLocked:
         deps.schedule_attach_abort_successor.assert_not_called()
 
     @pytest.mark.asyncio
+    async def test_an_accepted_attach_is_recorded_after_the_200(
+        self, attach_client, monkeypatch
+    ):
+        """Run record WP4: the pool attach's row, with what the assembly
+        gathered and the session agent Pod's images from its attestation."""
+        record = AsyncMock(return_value=True)
+        monkeypatch.setattr(run_record_capture, "record_pinned_session_attach", record)
+        accepted, deps = await self._send()
+
+        assert accepted is True
+        record.assert_awaited_once()
+        kwargs = record.await_args.kwargs
+        assert kwargs["thread_id"] == THREAD_ID
+        assert kwargs["attach_token"] == ATTACH_TOKEN
+        assert (
+            kwargs["facts"]
+            is (deps.assemble_session_attach_payload.await_args.kwargs["run_record"])
+        )
+        assert kwargs["payload"]["session_runtime_attach_token"] == ATTACH_TOKEN
+        # The target is prepared with an observation sink.
+        assert (
+            deps.prepare_pinned_session_mutation_target.await_args.kwargs[
+                "observations"
+            ]
+            == []
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status_code", [409, 500])
+    async def test_an_attach_without_a_200_is_not_recorded(
+        self, attach_client, monkeypatch, status_code
+    ):
+        record = AsyncMock(return_value=True)
+        monkeypatch.setattr(run_record_capture, "record_pinned_session_attach", record)
+        attach_client.status_code = status_code
+        accepted, _deps_ = await self._send()
+
+        assert accepted is True  # ambiguous: the reservation is kept
+        record.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_attach_recorder_never_changes_the_answer(
+        self, attach_client, monkeypatch
+    ):
+        monkeypatch.setattr(
+            run_record_capture,
+            "record_pinned_session_attach",
+            AsyncMock(side_effect=RuntimeError("writer bug")),
+        )
+        accepted, deps = await self._send()
+        assert accepted is True
+        deps.schedule_attach_abort_successor.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_a_non_pinned_lane_refuses_before_any_reservation(
         self, attach_client
     ):
@@ -1112,7 +1224,10 @@ class TestSendSessionAttachLocked:
             project_ids=["project-a"], datasources=[{"id": "ds-a"}]
         )
         assert accepted is True
-        assert deps.assemble_session_attach_payload.await_args.kwargs == {
+        kwargs = dict(deps.assemble_session_attach_payload.await_args.kwargs)
+        # The run record's sink rides beside the assembly's inputs.
+        assert isinstance(kwargs.pop("run_record"), run_record_capture.StartFacts)
+        assert kwargs == {
             "config_override": None,
             "config_name": None,
             "runtime_agent_id": AGENT_ID,

@@ -195,6 +195,55 @@ async def attest_stateless_executor_pod(
     return pod_image_observations(pod, role="stateless_executor")
 
 
+class ExecutorPodNotObserved(RuntimeError):
+    """The executor Pod's images could not be read; the message says why."""
+
+
+async def observe_executor_pod_images(
+    pod_name: str,
+    pod_uid: str,
+    *,
+    core_api_factory: Callable[[], Any | None] | None = None,
+    namespace_factory: Callable[[], str] | None = None,
+) -> tuple[ImageObservation, ...]:
+    """The images a stateless executor Pod reports, for a session turn's record.
+
+    One plain read of the claimant's Pod, after its turn is admitted: no
+    attestation semantics (a session turn's admission never reads the Pod),
+    only the check that the Pod read is the claimant's (same UID), so another
+    Pod's images are never recorded. Raises :class:`ExecutorPodNotObserved`
+    on any failure; the caller records it as a capture error and nothing
+    else.
+    """
+    from orchestrator.services.stateless_capacity import load_core_api
+
+    name = str(pod_name or "").strip()
+    uid = str(pod_uid or "").strip()
+    if not name or not uid:
+        raise ExecutorPodNotObserved("the claim named no pod")
+    try:
+        core_api = await asyncio.to_thread(core_api_factory or load_core_api)
+    except Exception as exc:
+        raise ExecutorPodNotObserved("no Kubernetes client") from exc
+    if core_api is None:
+        raise ExecutorPodNotObserved("Kubernetes is not reachable")
+    try:
+        pod = await run_bounded_k8s_call(
+            core_api.read_namespaced_pod,
+            name=name,
+            namespace=(namespace_factory or executor_namespace)(),
+            request_timeout=K8S_READ_REQUEST_TIMEOUT,
+        )
+    except Exception as exc:
+        raise ExecutorPodNotObserved(
+            f"pod read failed ({type(exc).__name__})"
+        ) from None
+    actual_uid = str(getattr(getattr(pod, "metadata", None), "uid", "") or "")
+    if actual_uid != uid:
+        raise ExecutorPodNotObserved("the pod by that name is another pod now")
+    return pod_image_observations(pod, role="stateless_executor")
+
+
 def build_claimant_attestor(
     *,
     core_api_factory: Callable[[], Any | None] | None = None,
@@ -231,6 +280,7 @@ def build_claimant_attestor(
 
 
 __all__ = [
+    "ExecutorPodNotObserved",
     "K8S_READ_REQUEST_TIMEOUT",
     "STATELESS_CLASS_VALUE",
     "STATELESS_COMPONENT_VALUE",
@@ -239,5 +289,6 @@ __all__ = [
     "claimant_lifecycle_refused",
     "claimant_pool_mismatch_reason",
     "executor_namespace",
+    "observe_executor_pod_images",
     "pool_identity",
 ]

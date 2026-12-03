@@ -1584,3 +1584,180 @@ async def test_cascade_pause_still_pauses_an_srw_or_legacy_child(
     else:
         control.claim_pause.assert_not_awaited()
         store.pause_job.assert_awaited_once_with("child-1")
+
+
+# =============================================================================
+# Run record: a pinned start's row is written after the confirm, and nothing
+# the writer does can turn an accepted start into a reported failure
+# (job_run_record.md § Design 2, Principle 2).
+# =============================================================================
+
+
+def _recording_dispatch(*, store, commands_on=True, build=None):
+    recipient = PinnedJobRecipient(
+        expected_agent_id="agent-1",
+        expected_pod_uid=None,
+        expected_process_generation="generation-1",
+        expected_job_id="job-1",
+    )
+    target = PinnedJobMutationTarget(
+        agent={"pod_ip": "10.0.0.2", "pod_port": 8001, "hostname": "agent-pod"},
+        recipient=recipient,
+    )
+    client = SimpleNamespace(
+        post=AsyncMock(return_value=SimpleNamespace(status_code=202))
+    )
+    return _delivery(
+        store=store,
+        completion_commands_enabled=lambda: commands_on,
+        prepare_job_workspace_runtime=AsyncMock(
+            side_effect=lambda job: ("proceed", job, None)
+        ),
+        attest_pinned_k8s_job_workspace=AsyncMock(side_effect=lambda job: (job, None)),
+        build_job_start_request=build
+        or AsyncMock(return_value=JobStartRequest(job_id="job-1", description="d")),
+        pinned_k8s_job_workspace_authority_is_current=AsyncMock(return_value=True),
+        prepare_pinned_job_mutation_target=AsyncMock(return_value=target),
+        redispatch_livelock_trip=MagicMock(return_value=None),
+        bind_log_context=MagicMock(return_value="token"),
+        reset_log_context=MagicMock(),
+        http_client_factory=MagicMock(return_value=_AsyncContext(client)),
+    )
+
+
+def _confirming_store(*, confirmed=True, order=None):
+    order = order if order is not None else []
+
+    async def confirm(*_args, **_kwargs):
+        order.append("confirm")
+        return confirmed
+
+    async def heartbeat(**_kwargs):
+        order.append("heartbeat")
+
+    return SimpleNamespace(
+        managed_repository_authorities_are_current=AsyncMock(return_value=True),
+        confirm_pinned_job_dispatch=AsyncMock(side_effect=confirm),
+        update_job_status=AsyncMock(return_value=confirmed),
+        heartbeat=AsyncMock(side_effect=heartbeat),
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_start_is_recorded_after_its_confirm_and_heartbeat(
+    monkeypatch,
+):
+    from orchestrator.services import run_record_capture
+
+    order: list[str] = []
+
+    async def record(_store, **kwargs):
+        order.append("record")
+        recorded.append(kwargs)
+        return True
+
+    recorded: list[dict] = []
+    monkeypatch.setattr(run_record_capture, "record_pinned_job_start", record)
+    build = AsyncMock(return_value=JobStartRequest(job_id="job-1", description="d"))
+    dependencies = _recording_dispatch(
+        store=_confirming_store(order=order), build=build
+    )
+
+    assert await dispatch_job_to_agent(
+        {"id": "job-1", "runtime_kind": "srw", "execution_lane": "pinned"},
+        {"id": "agent-1", "pod_ip": "10.0.0.1"},
+        dependencies=dependencies,
+    )
+
+    assert order == ["confirm", "heartbeat", "record"]
+    [kwargs] = recorded
+    assert kwargs["start_kind"] == "start"
+    assert kwargs["ownership_confirmed"] is True
+    # The facts the build gathered are the ones the row is written from.
+    assert kwargs["facts"] is build.await_args.kwargs["run_record"]
+    assert isinstance(kwargs["facts"], run_record_capture.StartFacts)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands_on", [True, False])
+async def test_a_start_whose_confirm_lost_is_recorded_unconfirmed(
+    monkeypatch, commands_on
+):
+    from orchestrator.services import run_record_capture
+
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr(run_record_capture, "record_pinned_job_start", record)
+    dependencies = _recording_dispatch(
+        store=_confirming_store(confirmed=False), commands_on=commands_on
+    )
+
+    assert not await dispatch_job_to_agent(
+        {"id": "job-1", "runtime_kind": "srw", "execution_lane": "pinned"},
+        {"id": "agent-1", "pod_ip": "10.0.0.1"},
+        dependencies=dependencies,
+    )
+
+    record.assert_awaited_once()
+    assert record.await_args.kwargs["ownership_confirmed"] is False
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_start_is_not_recorded(monkeypatch):
+    from orchestrator.services import run_record_capture
+
+    record = AsyncMock(return_value=True)
+    monkeypatch.setattr(run_record_capture, "record_pinned_job_start", record)
+    dependencies = _recording_dispatch(store=_confirming_store())
+    dependencies.http_client_factory.return_value.value.post.return_value = (
+        SimpleNamespace(status_code=409)
+    )
+
+    assert not await dispatch_job_to_agent(
+        {"id": "job-1", "runtime_kind": "srw", "execution_lane": "pinned"},
+        {"id": "agent-1", "pod_ip": "10.0.0.1"},
+        dependencies=dependencies,
+    )
+    record.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands_on", [True, False])
+async def test_a_writer_that_raises_never_fails_an_accepted_start(
+    monkeypatch, commands_on
+):
+    from orchestrator.services import run_record_capture
+
+    monkeypatch.setattr(
+        run_record_capture,
+        "record_pinned_job_start",
+        AsyncMock(side_effect=RuntimeError("writer bug")),
+    )
+    store = _confirming_store()
+    dependencies = _recording_dispatch(store=store, commands_on=commands_on)
+
+    assert await dispatch_job_to_agent(
+        {"id": "job-1", "runtime_kind": "srw", "execution_lane": "pinned"},
+        {"id": "agent-1", "pod_ip": "10.0.0.1"},
+        dependencies=dependencies,
+    )
+    store.heartbeat.assert_awaited_once_with(
+        agent_id="agent-1", status="working", current_job_id="job-1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_database_that_refuses_the_row_never_fails_an_accepted_start():
+    from orchestrator.services import run_record_starts
+
+    run_record_starts.reset_counters()
+    # No ``acquire``: every read and the insert itself fail.
+    store = _confirming_store()
+
+    assert await dispatch_job_to_agent(
+        {"id": "job-1", "runtime_kind": "srw", "execution_lane": "pinned"},
+        {"id": "agent-1", "pod_ip": "10.0.0.1"},
+        dependencies=_recording_dispatch(store=store),
+    )
+    store.heartbeat.assert_awaited_once()
+    assert run_record_starts.counters() == {run_record_starts.WRITE_FAILED: 1}
+    run_record_starts.reset_counters()

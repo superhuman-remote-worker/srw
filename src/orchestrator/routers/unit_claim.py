@@ -15,8 +15,9 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from uuid import UUID
 
-from orchestrator.services import unit_claim_bundle
+from orchestrator.services import run_record_capture, unit_claim_bundle
 from orchestrator.schemas.agent_runtime import WorkspaceRecoveryReport
+from shared import run_record_executor_identity
 
 # No `tags=`: the declaration this replaces carried none, and a tag would
 # change the published OpenAPI operation for a route whose identity this batch
@@ -39,6 +40,11 @@ async def internal_unit_claim_bundle(
     pod_name: str,
     pod_uid: str,
     capabilities: str | None = Query(None),
+    # No length or shape constraint here: FastAPI would answer 422 and refuse
+    # the claim. ``parse_executor_identity`` bounds and validates it instead.
+    executor_identity: str | None = Query(
+        None, alias=run_record_executor_identity.PARAMETER
+    ),
 ) -> dict[str, Any]:
     """Claim bundle for a leased stateless unit — internal (agent executor).
 
@@ -64,6 +70,10 @@ async def internal_unit_claim_bundle(
     ``capabilities`` lists what the executor can do (comma-separated); a
     Session that still owes its workspace-upgrade copy answers 425 to a
     claimant without ``workspace_upgrade_seed.v1``.
+
+    ``executor_identity`` is the executor's build (``shared.run_record_
+    executor_identity``), recorded in the run record. An invalid value is
+    recorded as not reported; it never refuses the claim.
     """
     # Auth design: knowledge-base/knowledge/features/stateless_agents.md §5.6.
     dependencies = get_unit_claim_bundle_dependencies(request)
@@ -76,6 +86,9 @@ async def internal_unit_claim_bundle(
             pod_uid=pod_uid,
             claimant_capabilities=unit_claim_bundle.parse_claimant_capabilities(
                 capabilities
+            ),
+            executor_identity=run_record_capture.parse_executor_identity(
+                executor_identity
             ),
             dependencies=dependencies,
         )

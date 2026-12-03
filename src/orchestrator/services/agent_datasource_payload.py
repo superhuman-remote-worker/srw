@@ -261,6 +261,7 @@ def build_datasources_payload(
     resolved_ds: list[dict[str, Any]],
     *,
     dependencies: DatasourcePayloadDependencies,
+    facts: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]] | None:
     """Build the datasources payload for sending to the agent.
 
@@ -271,11 +272,14 @@ def build_datasources_payload(
 
     Args:
         resolved_ds: List of resolved datasource dicts from the database
+        facts: A start's run record sink: each row's connector fact is
+            appended to it, as :func:`build_datasources_payload_with_facts`
+            returns them. The payload is the same with or without it.
 
     Returns:
         List of datasource dicts for the agent, or None if empty
     """
-    return _build_payload(resolved_ds, dependencies=dependencies, facts=None)
+    return _build_payload(resolved_ds, dependencies=dependencies, facts=facts)
 
 
 def build_datasources_payload_with_facts(

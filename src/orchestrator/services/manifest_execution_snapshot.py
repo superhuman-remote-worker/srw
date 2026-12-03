@@ -41,6 +41,10 @@ MODEL_NOTICES_KEY = "_model_notices"
 # before its work's network is decided (a Job manifest renders ahead of the
 # INSERT) until ``capture_execution`` checks them. Never frozen.
 CALLER_EXTRA_BODY_KEY = "_caller_extra_body"
+# The ``status`` key a session delivery leaves the snapshot row it delivered
+# under (``resolve_session_config``, ``capture_session_delivery``), so the
+# attach's run record diffs against the stored blob without reading it again.
+RUN_RECORD_EXECUTION_STATUS_KEY = "_run_record_execution"
 
 
 def frozen_network(tier: str, settings: Any) -> dict[str, Any]:

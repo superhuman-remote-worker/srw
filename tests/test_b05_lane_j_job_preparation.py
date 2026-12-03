@@ -42,6 +42,8 @@ from orchestrator.services.workspace_lifecycle import EnsureOutcome
 from tests import b08_completion_helpers as b08_helpers
 
 import inspect
+import copy
+import dataclasses
 import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -522,7 +524,7 @@ class TestPureHelperParity:
         assert (
             job_start_bundle.PinnedJobMutationTarget._fields
             == job_mutation_target_module.PinnedJobMutationTarget._fields
-            == ("agent", "recipient", "capabilities")
+            == ("agent", "recipient", "capabilities", "image_observations")
         )
 
     @pytest.mark.parametrize(
@@ -2473,6 +2475,96 @@ class TestJobStartBundle:
         assert bundle.runtime_actor == {"actor": "worker"}
         assert bundle.datasources is None
         assert bundle_env.status_writes == []
+
+    @pytest.mark.asyncio
+    async def test_a_flat_build_gathers_its_run_record_facts(self, bundle_env):
+        """Run record WP4: what the start delivers is kept for its row, the
+        stored override beside the delivered one; filling it changes nothing
+        of the bundle."""
+        from orchestrator.services import run_record_capture
+
+        job = _bundle_job()
+        stored = copy.deepcopy(job["config_override"])
+        facts = run_record_capture.StartFacts()
+
+        bundle = await job_start_bundle.build_job_start_request(
+            job, dependencies=_start_bundle_deps(), run_record=facts
+        )
+        plain = await job_start_bundle.build_job_start_request(
+            _bundle_job(), dependencies=_start_bundle_deps()
+        )
+
+        assert bundle == plain
+        assert facts.delivery_path == "flat"
+        assert facts.execution is None
+        assert facts.stored_config == stored
+        assert facts.delivered_config == bundle.config_override
+        assert facts.network == bundle.config_override["network"]
+        # No connectors resolved: an empty list, captured.
+        assert facts.connector_rows == []
+        assert facts.lease_delivery == {}
+
+    @pytest.mark.asyncio
+    async def test_a_snapshot_build_keeps_the_frozen_blob_as_the_stored_side(
+        self, bundle_env, monkeypatch
+    ):
+        from orchestrator.services import run_record_capture
+
+        _frozen_snapshot(monkeypatch, grants_on=False)
+        monkeypatch.setattr(
+            job_start_bundle,
+            "read_execution",
+            AsyncMock(
+                return_value={"id": "exec-1", "generation": 1, "revision": "rev-1"}
+            ),
+        )
+        monkeypatch.setattr(
+            config_resolver_module,
+            "inject_blob_credentials",
+            AsyncMock(
+                side_effect=lambda blob, _inject: {
+                    **blob,
+                    "agent": {
+                        **blob["agent"],
+                        "llm": {**blob["agent"]["llm"], "api_key": "sk-delivered"},
+                    },
+                }
+            ),
+        )
+        facts = run_record_capture.StartFacts()
+
+        bundle = await job_start_bundle.build_job_start_request(
+            _bundle_job(), dependencies=_start_bundle_deps(), run_record=facts
+        )
+
+        assert bundle is not None and bundle.resolved_config is not None
+        assert facts.delivery_path == "snapshot"
+        assert run_record_capture.execution_columns(facts.execution) == (
+            "exec-1",
+            1,
+            "rev-1",
+        )
+        assert facts.stored_config == {"agent": {"llm": {"model": "MiniMax-M3"}}}
+        assert facts.delivered_config == bundle.resolved_config
+        delivered = run_record_capture.delivered_part(facts, [])
+        assert "/agent/network" in delivered["set"]
+        assert "sk-delivered" not in json.dumps(delivered)
+
+    @pytest.mark.asyncio
+    async def test_without_a_record_the_payload_builder_is_called_as_before(
+        self, bundle_env
+    ):
+        """A replaced builder that knows no facts sink keeps working: the
+        sink is passed only to a build that records."""
+        deps = dataclasses.replace(
+            _start_bundle_deps(), build_datasources_payload=lambda rows: None
+        )
+        assert (
+            await job_start_bundle.build_job_start_request(
+                _bundle_job(), dependencies=deps
+            )
+            is not None
+        )
 
     @pytest.mark.asyncio
     async def test_ready_vm_bundle_identifies_the_vm_runtime(self, bundle_env):

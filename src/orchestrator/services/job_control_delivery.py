@@ -6,6 +6,8 @@ read at each decision so legacy and command modes keep one serialization point.
 
 from __future__ import annotations
 
+import copy
+import functools
 import json
 import logging
 import os
@@ -23,6 +25,7 @@ from orchestrator.services import (
     connector_bind_time,
     connector_credential_leases,
     refused_workspace_credentials,
+    run_record_capture,
 )
 from orchestrator.services.config_resolver import (
     inject_blob_credentials,
@@ -153,6 +156,53 @@ def _harness_refusal(
     return None
 
 
+async def _record_pinned_start(
+    dependencies: "JobDeliveryDependencies",
+    *,
+    job: dict[str, Any],
+    start_kind: str,
+    target: Any,
+    facts: run_record_capture.StartFacts,
+    ownership_confirmed: bool,
+    workspace_authority: Any,
+    workspace_backend: Any,
+    workspace_provisioner: Any,
+    delivery_intent: Mapping[str, Any] | None,
+) -> None:
+    """Write the run record row of a start the agent accepted.
+
+    Called after the confirm (and the working heartbeat), never before the
+    POST, and it cannot change the delivery's result: the writer never
+    raises, and this ``try`` keeps even a bug in it from turning an accepted
+    start into a reported failure (job_run_record.md § Failure modes).
+    """
+    try:
+        await run_record_capture.record_pinned_job_start(
+            dependencies.store,
+            job=job,
+            start_kind=start_kind,
+            target=target,
+            facts=facts,
+            ownership_confirmed=ownership_confirmed,
+            workspace_authority=workspace_authority,
+            workspace_backend=workspace_backend,
+            workspace_provisioner=workspace_provisioner,
+            pinned_delivery_id=(delivery_intent or {}).get("id"),
+        )
+    except Exception:
+        dependencies.logger.warning(
+            "Run record: start of job %s not recorded", job.get("id"), exc_info=True
+        )
+
+
+def _effective_backend(workspace_runtime: Any) -> Any:
+    return (
+        workspace_runtime.get("effective_backend")
+        if isinstance(workspace_runtime, Mapping)
+        else None
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class JobDeliveryDependencies:
     store: Any
@@ -277,10 +327,13 @@ async def dispatch_job_to_agent(
         return False
 
     _log_token = dependencies.bind_log_context(job_id=job_id, agent_id=agent_id)
+    # What this start delivers, for its run record row after the confirm.
+    record_facts = run_record_capture.StartFacts()
     try:
         job_start = await dependencies.build_job_start_request(
             job,
             persist_dispatch_state=not dependencies.completion_commands_enabled(),
+            run_record=record_facts,
         )
         if isinstance(job_start, JobStartRefusal):
             # Completion commands own the status, so the refusal fails the job
@@ -418,6 +471,22 @@ async def dispatch_job_to_agent(
                     job_id,
                 )
 
+        # The agent accepted: the process started whether or not the
+        # ownership confirm below wins, so either way this start is recorded.
+        record = functools.partial(
+            _record_pinned_start,
+            dependencies,
+            job=job,
+            start_kind="start",
+            target=target,
+            facts=record_facts,
+            workspace_authority=workspace_authority,
+            workspace_backend=_effective_backend(
+                getattr(job_start, "workspace_runtime", None)
+            ),
+            workspace_provisioner=getattr(job_start, "workspace_provisioner", None),
+            delivery_intent=delivery_intent,
+        )
         if dependencies.completion_commands_enabled():
             if not await dependencies.store.confirm_pinned_job_dispatch(
                 job_id,
@@ -435,6 +504,7 @@ async def dispatch_job_to_agent(
                     agent_id,
                     job_id,
                 )
+                await record(ownership_confirmed=False)
                 return False
         elif not await dependencies.store.update_job_status(
             job_id=job_id,
@@ -450,12 +520,14 @@ async def dispatch_job_to_agent(
                 job_id,
                 agent_id,
             )
+            await record(ownership_confirmed=False)
             return False
         await dependencies.store.heartbeat(
             agent_id=agent_id,
             status="working",
             current_job_id=job_id,
         )
+        await record(ownership_confirmed=True)
         dependencies.logger.info(
             "Dispatch: assigned job %s (priority=%s) to agent %s",
             job_id,
@@ -642,6 +714,8 @@ async def resume_job_on_agent(
                 )
         return False
 
+    # What this resume delivers, for its run record row after the confirm.
+    record_facts = run_record_capture.StartFacts()
     try:
         # Resume is another credential-delivery boundary. Preserve the stored
         # set, reauthorize it as a whole, and fail closed on any revoked row.
@@ -677,7 +751,9 @@ async def resume_job_on_agent(
         if isinstance(job_context, str):
             job_context = json.loads(job_context)
         dependencies.apply_cloud_storage_override(resolved_ds, job_context)
-        datasources_payload = dependencies.build_datasources_payload(resolved_ds)
+        datasources_payload = run_record_capture.build_payload_with_facts(
+            dependencies.build_datasources_payload, resolved_ds, record_facts
+        )
         # As at first dispatch: a job never offered its project's
         # knowledge-base connector keeps the knowledge base.
         datasources_payload = await with_implied_project_knowledge(
@@ -686,6 +762,7 @@ async def resume_job_on_agent(
             project_ids=[job.get("project_id")],
             created_at=job.get("created_at"),
         )
+        record_facts.connector_payload = datasources_payload
         try:
             repositories_payload = await dependencies.job_project_repositories(
                 str(job["project_id"]) if job.get("project_id") else None
@@ -701,6 +778,8 @@ async def resume_job_on_agent(
         config_override = job.get("config_override")
         if isinstance(config_override, str):
             config_override = json.loads(config_override)
+        # The override as stored: a flat resume's record diffs against it.
+        stored_override = copy.deepcopy(config_override)
 
         from orchestrator.services.manifest_execution_snapshot import (
             apply_srw_delivery_bindings,
@@ -715,6 +794,9 @@ async def resume_job_on_agent(
         if execution_snapshot is not None:
             frozen_blob, frozen_policy = srw_snapshot_config(execution_snapshot)
             config_override = dict(frozen_policy)
+            run_record_capture.note_execution(
+                record_facts, execution_snapshot, frozen_blob
+            )
 
         if resolved_ds:
             config_override = dependencies.build_datasource_tool_override(
@@ -1106,6 +1188,13 @@ async def resume_job_on_agent(
         resolved_config, config_override = with_delivered_network(
             resolved_config, config_override, network
         )
+        run_record_capture.note_delivery(
+            record_facts,
+            resolved_config=resolved_config,
+            config_override=config_override,
+            network=network,
+            stored_override=stored_override,
+        )
         resume_payload = {
             "job_id": job_id,
             "config_name": canonical_config_name(
@@ -1182,6 +1271,7 @@ async def resume_job_on_agent(
                 dependencies.store,
                 datasources_payload,
                 owner=lease_owner,
+                **run_record_capture.lease_facts_kwargs(record_facts),
             )
         except connector_credential_leases.LeaseDeliveryError as exc:
             dependencies.logger.warning(
@@ -1303,6 +1393,20 @@ async def resume_job_on_agent(
                     job_id,
                 )
 
+        # The agent accepted: the process resumed whether or not the
+        # ownership confirm below wins, so either way this start is recorded.
+        record = functools.partial(
+            _record_pinned_start,
+            dependencies,
+            job=job,
+            start_kind="resume",
+            target=target,
+            facts=record_facts,
+            workspace_authority=workspace_authority,
+            workspace_backend=workspace_decision.effective_backend,
+            workspace_provisioner=resume_payload.get("workspace_provisioner"),
+            delivery_intent=delivery_intent,
+        )
         # Agent accepted — drop the keys we consumed, once ownership is
         # confirmed below, so a future resume won't re-inject them.
         # `context - text[]` (not a full-dict rewrite) preserves any concurrent
@@ -1325,6 +1429,7 @@ async def resume_job_on_agent(
                     agent_id,
                     job_id,
                 )
+                await record(ownership_confirmed=False)
                 return False
         elif not await dependencies.store.update_job_status(
             job_id=job_id,
@@ -1340,6 +1445,7 @@ async def resume_job_on_agent(
                 job_id,
                 agent_id,
             )
+            await record(ownership_confirmed=False)
             return False
         elif consumed_context:
             # Consumed only once ownership is confirmed, like the command
@@ -1353,6 +1459,7 @@ async def resume_job_on_agent(
             status="working",
             current_job_id=job_id,
         )
+        await record(ownership_confirmed=True)
 
         dependencies.logger.info(
             f"Dispatch: resumed job {job_id} (priority={job.get('priority', '?')}) on agent {agent_id}"
