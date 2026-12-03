@@ -3270,6 +3270,16 @@ class Gate:
             status in (200, 201, 202),
             f"{status} {str(body)[:200]}",
         )
+        # A resumed job reads ``paused`` until the dispatcher or an executor
+        # takes it again (seconds), and wait_jobs stops on ``paused``: wait
+        # for it to leave that state first, or the wait ends at once (the
+        # first live run did exactly that).
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            self.observe()
+            if self.job_status(label).get("status") != "paused":
+                break
+            time.sleep(5)
         self.wait_jobs([label], section="builds")
 
     def two_starts(self, label: str, role: str, old: set[str]) -> None:
@@ -3398,7 +3408,11 @@ class Gate:
         for index, connector in enumerate(
             row
             for row in self.psql(
-                f"SELECT id FROM datasources WHERE name LIKE {lit(self.gate_id + '-%')}"
+                # The knowledge base SRW keeps for a project (the viewer's
+                # default project gets one) goes with its project; deleting
+                # it alone is refused (409).
+                f"SELECT id FROM datasources WHERE name LIKE {lit(self.gate_id + '-%')} "
+                "AND type <> 'kb'"
             ).splitlines()
             if _UUID.match(row)
         ):
@@ -3536,7 +3550,9 @@ class Gate:
             if count not in ("", "0"):
                 left.append(f"{count} jobs")
         count = self.psql(
-            f"SELECT count(*) FROM datasources WHERE name LIKE {lit(self.gate_id + '-%')}"
+            f"SELECT count(*) FROM datasources WHERE name LIKE {lit(self.gate_id + '-%')} "
+            "AND (type <> 'kb' OR NOT EXISTS (SELECT 1 FROM projects p WHERE "
+            "p.status = 'archived' AND datasources.name LIKE p.name || ' %'))"
         )
         if count not in ("", "0"):
             left.append(f"{count} connectors")
