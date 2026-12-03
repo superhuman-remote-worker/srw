@@ -390,6 +390,9 @@ AUDIT_PROJECT_INDEX = (
     ROOT
     / "src/orchestrator/database/migrations/audit/0005_usage_events_project_ts_idx.sql"
 )
+AUDIT_CURRENT_MIGRATION_HEAD = (
+    ROOT / "src/orchestrator/database/migrations/audit/0006_audit_table_comments.sql"
+)
 
 
 def _compact(sql: str) -> str:
@@ -902,7 +905,7 @@ def test_migration_heads_are_unique_and_snapshots_are_not_the_contract() -> None
         prefixes = [path.name.split("_", 1)[0] for path in files]
         assert len(prefixes) == len(set(prefixes))
     assert app_files[-1].name == APP_CURRENT_MIGRATION_HEAD.name
-    assert audit_files[-1].name == AUDIT_PROJECT_INDEX.name
+    assert audit_files[-1].name == AUDIT_CURRENT_MIGRATION_HEAD.name
     assert "schema_current" not in APP_MIGRATION.read_text()
     assert "schema_current" not in APP_INGESTION_MIGRATION.read_text()
     assert "schema_current" not in APP_INGESTION_SIZE_FIX.read_text()
