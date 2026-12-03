@@ -508,6 +508,15 @@ class IdeSessionService:
             }
 
         if session_status == "restoring":
+            # The IDE's own restore stopped at the attempt limit: say so from
+            # the durable record, also when the held text's write did not land.
+            ide_restore = ctx.get(IDE_RESTORE_KEY)
+            if isinstance(ide_restore, dict) and ide_restore.get("held") is True:
+                return {
+                    "status": "failed",
+                    "code_server_url": None,
+                    "error": IDE_RESTORE_HELD_ERROR,
+                }
             return {
                 "status": "restoring",
                 "code_server_url": None,
@@ -622,6 +631,13 @@ class IdeSessionService:
         session_ctx = ctx.get("ide_session", {})
         snapshot_type = snapshot_ctx.get("source_type", "vm")
 
+        # Opening the IDE again retries a restore of its own Pod that stopped
+        # at the attempt limit (``_restore_session``). Before the restoring
+        # branch: a pass it replays must not stop on the hold.
+        ide_restore = ctx.get(IDE_RESTORE_KEY)
+        if isinstance(ide_restore, dict) and ide_restore.get("held") is True:
+            await reset_restore_hold(self._db, job_id=job_id, key=IDE_RESTORE_KEY)
+
         if current["status"] == "restoring":
             if self._restore_task_is_active(job_id):
                 return current
@@ -686,12 +702,6 @@ class IdeSessionService:
                 expected_restore_runtime=resumed_runtime,
             )
             return current
-
-        # Opening the IDE again retries a restore of its own Pod that stopped
-        # at the attempt limit (``_restore_session``).
-        ide_restore = ctx.get(IDE_RESTORE_KEY)
-        if isinstance(ide_restore, dict) and ide_restore.get("held") is True:
-            await reset_restore_hold(self._db, job_id=job_id, key=IDE_RESTORE_KEY)
 
         # Determine restore method
         if snapshot_ctx.get("status") == "available":
@@ -1737,8 +1747,8 @@ class IdeSessionService:
 
         Updates context.ide_session as the restore progresses.
 
-        A pass that claimed the restore work of the IDE's Pod and ended
-        without success is counted on the job's ``ide_restore`` record after
+        A pass that claimed the restore work of the IDE's Pod and did not
+        publish a success is counted on the job's ``ide_restore`` record after
         its last step; at the attempt limit the IDE says so
         (:data:`IDE_RESTORE_HELD_ERROR`) and no pass runs until opening the
         IDE again resets the hold. A pass that starts on a held record writes
@@ -1862,9 +1872,11 @@ class IdeSessionService:
                         claimant=claimant,
                         success=True,
                     )
-                    if managed_restore_finished:
-                        await self._start_ide_restore_count_again(job_id)
+                if managed_restore_finished:
+                    await self._start_ide_restore_count_again(job_id)
                 else:
+                    # Claimed the work and published no success, also when
+                    # the restore itself went through: counted.
                     managed_restore_failed = True
 
         except Exception as e:

@@ -3236,6 +3236,162 @@ async def test_opening_the_ide_again_retries(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status_read", ["as-stored", "before-the-hold"])
+async def test_a_start_on_a_restoring_row_under_a_hold_resets_it_and_restores(
+    service_factory,
+    ide_restore_records,
+    browser_ide_transport_available,
+    status_read,
+):
+    """The held text did not land: B still reads ``restoring`` under a hold.
+
+    ``as-stored``: the status read answers the hold, so the start goes on to a
+    new attempt. ``before-the-hold``: the status read answered before the hold
+    (a count between the start's two reads), so the start takes its
+    ``restoring`` branch and replays B; the hold is reset before either.
+    """
+    svc = service_factory
+    ide_restore_records.records[(IDE_JOB, "ide_restore")] = {
+        "attempts": 5,
+        "last_error": "IDE restore failed",
+        "held": True,
+        "held_at": "2026-12-03T12:00:00+00:00",
+    }
+    ide = _IdeRow(svc, ide_restore_records, _ide_pod_job())
+    svc._install_and_sync_managed_repository_over_ssh = AsyncMock(return_value=False)
+    read_before_the_hold = {
+        "status": "restoring",
+        "code_server_url": None,
+        "estimated_seconds": 45,
+        "started_at": None,
+        "restore_type": "k8s_container",
+    }
+    if status_read == "before-the-hold":
+        svc.get_session_status = AsyncMock(return_value=read_before_the_hold)
+
+    answer = await svc.start_session(IDE_JOB)
+    await svc._restore_tasks[IDE_JOB]
+
+    if status_read == "as-stored":
+        # Not the restoring branch: a new attempt on B's receipt.
+        assert answer == {
+            "status": "restoring",
+            "snapshot_type": "gitea",
+            "estimated_seconds": 45,
+        }
+    else:
+        # The restoring branch answers what it read and replays B.
+        assert answer == read_before_the_hold
+    assert ide_restore_records.calls == [
+        ("reset", IDE_JOB, "ide_restore"),
+        ("read", IDE_JOB, "ide_restore"),
+        ("attempt", IDE_JOB, "ide_restore"),
+    ]
+    svc._install_and_sync_managed_repository_over_ssh.assert_awaited_once()
+    record = ide_restore_records.of(IDE_JOB)
+    assert (record["attempts"], record["held"], record["held_at"]) == (1, False, None)
+    assert ide.session["status"] == "restoring"
+
+
+IDE_RESTORE_HELD_ANSWER = {
+    "status": "failed",
+    "code_server_url": None,
+    "error": IDE_RESTORE_GAVE_UP,
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("records", "workspace_restore", "expected"),
+    [
+        pytest.param(
+            {"attempts": 5, "held": True}, None, "held", id="the-ides-own-hold"
+        ),
+        pytest.param(
+            {"attempts": 2, "held": False}, None, "restoring", id="counted-not-held"
+        ),
+        pytest.param(None, None, "restoring", id="no-record"),
+        pytest.param(
+            None,
+            {"attempts": 5, "held": True},
+            "restoring",
+            id="only-the-workspaces-hold",
+        ),
+    ],
+)
+async def test_status_of_a_restoring_ide_under_a_hold_is_the_held_answer(
+    service_factory,
+    ide_restore_records,
+    browser_ide_transport_available,
+    records,
+    workspace_restore,
+    expected,
+):
+    svc = service_factory
+    if records is not None:
+        ide_restore_records.records[(IDE_JOB, "ide_restore")] = {
+            "last_error": "IDE restore failed",
+            "held_at": None,
+            **records,
+        }
+    row = _ide_pod_job()
+    if workspace_restore is not None:
+        row["context"]["workspace_restore"] = workspace_restore
+    _IdeRow(svc, ide_restore_records, row)
+
+    status = await svc.get_session_status(IDE_JOB)
+
+    if expected == "held":
+        assert status == IDE_RESTORE_HELD_ANSWER
+    else:
+        assert status["status"] == "restoring"
+        assert IDE_RESTORE_GAVE_UP not in str(status)
+
+
+@pytest.mark.asyncio
+async def test_a_restore_whose_publication_is_refused_is_counted(
+    service_factory, ide_restore_records, monkeypatch
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "3")
+    svc = service_factory
+    ide = _IdeRow(svc, ide_restore_records, _ide_pod_job())
+    svc._install_and_sync_managed_repository_over_ssh = AsyncMock(return_value=True)
+    svc._wait_for_code_server = AsyncMock(return_value=True)
+    provisioner = svc._container_provisioner
+    provisioner.complete_ide_restore_work = AsyncMock(return_value=False)
+
+    for _ in range(3):
+        await _ide_pass(svc)
+
+    # Each pass restored B and tried to publish it twice; none was published.
+    assert svc._install_and_sync_managed_repository_over_ssh.await_count == 3
+    assert provisioner.complete_ide_restore_work.await_count == 6
+    record = ide_restore_records.of(IDE_JOB)
+    assert (record["attempts"], record["held"], record["last_error"]) == (
+        3,
+        True,
+        "IDE restore failed",
+    )
+    assert [write["status"] for write in ide.writes] == [
+        "restoring",
+        "restoring",
+        "restoring",
+        "failed",
+    ]
+    assert ide.session["error"] == IDE_RESTORE_GAVE_UP
+    assert provisioner.release_ide_restore_work.await_count == 3
+
+    svc._db.list_pending_ide_restore_attempts = AsyncMock(
+        return_value=[_settled_ide_attempt()]
+    )
+    assert await svc.reconcile_pending_ide_restore_attempts(limit=1) == 0
+    ide.session["status"] = "restoring"
+    assert await svc.reconcile_pending_ide_restore_attempts(limit=1) == 0
+    assert svc._restore_tasks == {}
+    assert provisioner.claim_ide_restore_work.await_count == 3
+
+
+@pytest.mark.asyncio
 async def test_the_pass_that_reaches_the_hold_ends_failed(
     service_factory, ide_restore_records, monkeypatch
 ):
