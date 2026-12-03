@@ -50,8 +50,14 @@ var (
 	JobApprove      = Route{"POST", "/api/jobs/{job_id}/approve", "jobs:write"}
 	JobRepoContents = Route{"GET", "/api/jobs/{job_id}/repo/contents", "jobs:read"}
 	JobRepoFile     = Route{"GET", "/api/jobs/{job_id}/repo/file", "jobs:read"}
+	JobRunRecord    = Route{"GET", "/api/jobs/{job_id}/run-record", "jobs:read"}
 
-	SessionList = Route{"GET", "/api/persistent/threads", "chat:read"}
+	SessionList      = Route{"GET", "/api/persistent/threads", "chat:read"}
+	SessionRunRecord = Route{"GET", "/api/persistent/threads/{thread_id}/run-record", "chat:read"}
+
+	// ProjectRunRecords exports a project's run records; with kind=session
+	// the server also asks for chat:read.
+	ProjectRunRecords = Route{"GET", "/api/projects/{project_id}/run-records", "jobs:read"}
 
 	MemoryGet             = Route{"GET", "/api/me/memory", "memory:read"}
 	MemoryEdits           = Route{"POST", "/api/me/memory/edits", "memory:write"}
@@ -73,8 +79,8 @@ var All = []Route{
 	CacheList, CacheDelete,
 	ExpertList, ProjectList, ConnectorCatalog,
 	JobList, JobCreate, JobGet, JobDelete, JobProgress, JobTodos, JobFrozen, JobReport, JobAudit,
-	JobCancel, JobPause, JobResume, JobApprove, JobRepoContents, JobRepoFile,
-	SessionList,
+	JobCancel, JobPause, JobResume, JobApprove, JobRepoContents, JobRepoFile, JobRunRecord,
+	SessionList, SessionRunRecord, ProjectRunRecords,
 	MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
 	ProjectPersonalMemory, MemoryReview, MemoryReviewStatus,
 }

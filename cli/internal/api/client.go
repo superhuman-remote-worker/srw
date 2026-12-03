@@ -175,8 +175,8 @@ type Request struct {
 // else. A mutation is never repeated: when its response is lost the outcome
 // is unknown, and the error says so.
 func (c *Client) Do(ctx context.Context, request Request) (*Response, error) {
-	if !strings.HasPrefix(request.Path, "/") || strings.Contains(request.Path, "://") {
-		return nil, exit.Usagef("%q is not a path on the server; it must start with /", request.Path)
+	if err := checkPath(request.Path); err != nil {
+		return nil, err
 	}
 	payload := request.RawBody
 	contentType := request.ContentType
@@ -221,8 +221,36 @@ func (c *Client) once(ctx context.Context, request Request, payload []byte, cont
 		ctx, cancel = context.WithTimeout(ctx, deadline)
 		defer cancel()
 	}
-	// A request that never left the machine cannot have had an effect.
-	var wrote atomic.Bool
+	outgoing, wrote, err := c.outgoing(ctx, request, payload, contentType)
+	if err != nil {
+		return nil, false, err
+	}
+	incoming, err := c.http.Do(outgoing)
+	if err != nil {
+		return nil, wrote.Load(), err
+	}
+	defer incoming.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(incoming.Body, maxBody+1))
+	if err != nil {
+		return nil, true, err
+	}
+	if len(data) > maxBody {
+		return nil, true, fmt.Errorf("the response is larger than %d MiB", maxBody>>20)
+	}
+	return &Response{Status: incoming.StatusCode, Header: incoming.Header, Body: data}, true, nil
+}
+
+func checkPath(path string) error {
+	if !strings.HasPrefix(path, "/") || strings.Contains(path, "://") {
+		return exit.Usagef("%q is not a path on the server; it must start with /", path)
+	}
+	return nil
+}
+
+// outgoing builds the HTTP request of a call. wrote is set once its headers
+// left the machine: a request that never left cannot have had an effect.
+func (c *Client) outgoing(ctx context.Context, request Request, payload []byte, contentType string) (*http.Request, *atomic.Bool, error) {
+	wrote := new(atomic.Bool)
 	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		WroteHeaders: func() { wrote.Store(true) },
 	})
@@ -235,7 +263,7 @@ func (c *Client) once(ctx context.Context, request Request, payload []byte, cont
 	}
 	outgoing, err := http.NewRequestWithContext(ctx, request.Method, target.String(), body)
 	if err != nil {
-		return nil, false, err
+		return nil, wrote, err
 	}
 	for name, values := range request.Header {
 		for _, value := range values {
@@ -252,19 +280,7 @@ func (c *Client) once(ctx context.Context, request Request, payload []byte, cont
 	if c.token != "" {
 		outgoing.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	incoming, err := c.http.Do(outgoing)
-	if err != nil {
-		return nil, wrote.Load(), err
-	}
-	defer incoming.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(incoming.Body, maxBody+1))
-	if err != nil {
-		return nil, true, err
-	}
-	if len(data) > maxBody {
-		return nil, true, fmt.Errorf("the response is larger than %d MiB", maxBody>>20)
-	}
-	return &Response{Status: incoming.StatusCode, Header: incoming.Header, Body: data}, true, nil
+	return outgoing, wrote, nil
 }
 
 // transportError turns a failed round trip into an exit code. Exit 7: the

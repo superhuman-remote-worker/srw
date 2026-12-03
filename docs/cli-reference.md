@@ -838,6 +838,65 @@ Examples:
   srw apply -f team.yaml --plan plan.json
 ```
 
+## srw record
+
+Download the run record of a job or a session.
+
+```text
+srw record (job/ID | session/ID | - | --project PROJECT --dir DIR) [flags]
+```
+
+```text
+Download a run record: one JSON document that says how a job or a session
+ran. It holds the configuration as asked for and as resolved, each start
+with its images, workspace, network and connectors, what the model received,
+and a list of what SRW could not record. Every reader gets the same bytes,
+and the document names its own digest. srw checks the digest and the hash of
+every long text, then writes the bytes unchanged; a record that does not
+match is not written. -o does not change the record.
+
+One record goes to standard output, to --file, or with --dir to
+<kind>-<id>.json. With - the ids come from standard input, one per line
+(job/<id>, session/<id> or a job's id), as `srw get jobs -o name` prints
+them; several need --dir.
+
+--project exports the records of a project's jobs, or with --kind session
+your sessions in it, created from --since until --until, into --dir:
+
+  records.ndjson   one {"digest","record"} line per record
+  texts/<hex>      each long text once; a record names it as
+                   {"$text": "sha256:<hex>", "bytes": N}
+  SHA256SUMS       "<id>  <digest>" per record
+  cursor           where the export stands
+
+The export goes page by page. When it is interrupted, the same command with
+the same --dir continues after the last complete page. The first page fixes
+--until (default: when the export starts), so work created later is not in
+it. A running job's record still changes until the job ends.
+
+TIME is RFC 3339 (2026-11-01T08:00:00Z) or a date (2026-11-01, midnight UTC).
+When the audit store cannot be read, the server answers 503; srw asks again
+for about a minute, then stops.
+```
+
+| Flag | Meaning |
+|---|---|
+| `--dir string` | Directory to write into: \<kind\>-\<id\>.json per record, or a project's export |
+| `--file string` | Write the record to this file instead of standard output |
+| `--kind string` | With --project: job or session (default job) |
+| `-p, --project string` | Export the records of this project, by name or id |
+| `--since string` | With --project: only work created at or after this TIME |
+| `--until string` | With --project: only work created before this TIME |
+
+Examples:
+
+```text
+  srw record job/0b5c2f6e > run-record.json
+  srw record session/7d1e9a40-… --file session.json
+  srw get jobs --status failed -o name | srw record - --dir failed
+  srw record --project thesis --since 2026-11-01 --dir thesis-records
+```
+
 ## srw resume
 
 Continue a job, optionally with feedback.
