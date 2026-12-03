@@ -253,7 +253,7 @@ asked:
 
 | Route | Cache |
 | --- | --- |
-| Anthropic key | SRW asks for Anthropic's automatic cache on every Claude request (since v0.4.1). |
+| Anthropic key | SRW asks for Anthropic's automatic cache on every Claude request (since v0.5.0). |
 | OpenRouter | SRW asks for it on Claude models and keeps a conversation on the provider that holds its cache. Other models are cached by their provider without being asked. |
 | OpenAI key | OpenAI caches on its own. SRW sends a key per conversation so its calls reach the same cache. |
 | AI subscriptions (the subscription proxy) | The proxy marks what Claude should cache. |

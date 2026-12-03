@@ -533,7 +533,8 @@ What the check costs and what it leaves out:
 
 - **Start time.** Each container workspace starts a few seconds later: the
   check needs three good rounds, one second apart. On a single-node K3s it
-  added 4 to 5 seconds per start in our own check.
+  added 4 to 5 seconds per start in our own check; on a five-node K3s
+  cluster the check itself took 3 to 4 seconds on every node.
 - **One more image.** Every workspace pod and the probe run the driver shim
   image (`connectors.drivers.shim.image`). An installation that mirrors
   images must mirror it too.
