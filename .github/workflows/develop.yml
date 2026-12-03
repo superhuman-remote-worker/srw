@@ -1254,10 +1254,46 @@ jobs:
   # ---------------------------------------------------------------------------
   # Python tests (change-based)
   # ---------------------------------------------------------------------------
+  # Scheduling weights for the Python shards, computed ONCE per run: every shard
+  # must partition with the same file, or a test file runs in two shards or in
+  # none. It is the committed policy/pytest_file_timings.json updated with the
+  # durations recent develop runs measured (scripts/pytest_recent_timings.py);
+  # CI cannot commit a refresh, and the committed file went two months stale.
+  # Fails open to the committed file, which costs balance, never coverage.
+  pytest-weights:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Merge recent file durations into the committed weights
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          python3 scripts/pytest_recent_timings.py --repo "$GITHUB_REPOSITORY"
+          --workflow develop.yml --branch develop
+          --output pytest-weights/pytest_file_timings.json
+      # Stable name and overwrite: a rerun of failed shards finds this run's
+      # file; "re-run all jobs" replaces it for every shard at once.
+      - name: Upload the weights
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-weights
+          path: pytest-weights/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
   test-python-shards:
-    needs: [changes]
+    needs: [changes, pytest-weights]
     if: needs.changes.outputs.python-changed == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
+    # A full-suite shard is expected at ~12 min on six shards, so 45 is wide
+    # margin for a slow runner; more would only let a hung shard hold the run.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -1290,10 +1326,18 @@ jobs:
         run: pip install --no-deps -e .
       - name: Check combined test environment compatibility
         run: python -m pip check
+      # The one weights file of this run (see the pytest-weights job).
+      - name: Download the scheduling weights
+        uses: actions/download-artifact@v4
+        with:
+          name: pytest-weights
+          path: pytest-weights
       - name: Run tests
-        run: >-
-          python scripts/pytest_shard.py --index ${{ matrix.shard }} --count 2
-          --report-dir test-results/python-${{ matrix.shard }} ${{ needs.changes.outputs.pytest-target || 'tests/' }}
+        run: |
+          sha256sum pytest-weights/pytest_file_timings.json
+          python scripts/pytest_shard.py --index ${{ matrix.shard }} --count 6 \
+            --timings pytest-weights/pytest_file_timings.json \
+            --report-dir test-results/python-${{ matrix.shard }} ${{ needs.changes.outputs.pytest-target || 'tests/' }}
       - name: Record file durations
         if: always()
         run: |
@@ -1309,12 +1353,27 @@ jobs:
           path: test-results/python-${{ matrix.shard }}/
           if-no-files-found: warn
           retention-days: 14
+      # Small on purpose: the next runs' pytest-weights job downloads these.
+      - name: Upload file durations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-file-timings-${{ matrix.shard }}-${{ github.run_attempt }}
+          path: test-results/python-${{ matrix.shard }}/file-timings.json
+          if-no-files-found: ignore
+          retention-days: 30
     strategy:
       fail-fast: false
       matrix:
+        # Six, with --count 6 above: the full suite is 130-190 summed test
+        # minutes, ~25-45 min of wall time on two shards (2026-12-03).
         shard:
           - 0
           - 1
+          - 2
+          - 3
+          - 4
+          - 5
 
   # Preserve the existing aggregate check name for publication and branch rules.
   test-python:
