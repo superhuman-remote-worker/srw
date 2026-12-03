@@ -167,6 +167,11 @@ READS_THAT_WRITE: dict[str, str] = {
     # bumping the provisioning CAS revision the readiness poller relies on —
     # and binds the workspace PVC row.
     "/api/vms/{job_id}": "jobs:write",
+    # The IDE status poll of a job whose own workspace is being started, or
+    # asleep while someone has its IDE open, takes the workspace's "wake"
+    # access lease (which keeps the workspace from being released) and starts
+    # or continues its restore (services.ide_session).
+    "/api/jobs/{job_id}/ide": "jobs:write",
 }
 
 #: Scopes no route decides. A service checks them, because only the content of

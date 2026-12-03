@@ -2558,6 +2558,65 @@ async def test_status_without_the_wake_answers_as_before(
     }
 
 
+async def _status_without_the_wake(svc, job_id):
+    """The status read of the same service without wake dependencies, which
+    answers as before the IDE woke the job's workspace."""
+    dependencies = svc._wake_dependencies
+    svc._wake_dependencies = None
+    try:
+        return await svc.get_session_status(job_id)
+    finally:
+        svc._wake_dependencies = dependencies
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ws", "lease_live", "context"),
+    [
+        pytest.param(
+            _ws("ready", marker=True, pod_ip="10.0.0.9"), False, {}, id="starting"
+        ),
+        pytest.param(_ws("creating", marker=True), False, {}, id="starting-creating"),
+        pytest.param(_asleep(), True, {}, id="asleep-under-a-live-lease"),
+        pytest.param(
+            _ws("ready", marker=True, pod_ip="10.0.0.9"),
+            False,
+            {"workspace_restore": _hold()},
+            id="held",
+        ),
+    ],
+)
+async def test_a_status_poll_where_the_browser_ide_is_contained_writes_nothing(
+    wake_service, wake_recorders, monkeypatch, ws, lease_live, context
+):
+    # start_session refuses at once on such an installation; the poll must
+    # not take a lease and start a restore for an IDE nobody can open.
+    monkeypatch.delenv("IDE_CREDENTIAL_KEY", raising=False)
+    from orchestrator.services.ide_proxy import contained_ide_status
+
+    assert contained_ide_status() is not None
+    svc = wake_service
+    row = _waiting_job(ws=ws, **context)
+    stored = copy.deepcopy(row)
+    _serve(svc, row)
+    wake_recorders.live = lease_live
+
+    result = await svc.get_session_status(WAKE_JOB)
+
+    assert wake_recorders.order == []
+    wake_recorders.acquire.assert_not_awaited()
+    wake_recorders.wake.assert_not_awaited()
+    wake_recorders.read.assert_not_awaited()
+    assert _store_saw_only_reads(svc)
+    assert row == stored
+    # What a contained installation answered before the IDE woke the job's
+    # workspace: neither the wake's "restoring" nor its held text.
+    assert result == {"status": "unavailable", "code_server_url": None}
+    assert result == await _status_without_the_wake(svc, WAKE_JOB)
+    assert await svc.start_session(WAKE_JOB) == contained_ide_status()
+    assert wake_recorders.order == []
+
+
 @pytest.mark.asyncio
 async def test_start_on_a_sleeping_workspace_wakes_it(
     wake_service, wake_recorders, browser_ide_transport_available
@@ -2825,7 +2884,7 @@ async def test_start_on_a_job_without_a_k8s_workspace_is_unchanged(
 
 @pytest.mark.asyncio
 async def test_each_status_poll_while_starting_extends_the_wake_lease(
-    wake_service, wake_recorders
+    wake_service, wake_recorders, browser_ide_transport_available
 ):
     svc = wake_service
     _serve(svc, _waiting_job(ws=_ws("creating", marker=True)))

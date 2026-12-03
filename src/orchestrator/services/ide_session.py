@@ -452,8 +452,11 @@ class IdeSessionService:
         # 1a'. The job's own workspace is asleep, being started or held: the
         # IDE shows it and wakes it, and never builds its own Pod for it. The
         # Cockpit polls without POSTing, so a poll wakes a workspace that fell
-        # asleep again while someone has the IDE open (a live lease).
-        if self._wake_dependencies is not None:
+        # asleep again while someone has the IDE open (a live lease). Where
+        # the browser IDE is contained, start_session refuses at once on the
+        # same test: the poll consults none of this, takes no lease and wakes
+        # nothing, and answers as it did before the IDE woke the workspace.
+        if self._wake_dependencies is not None and contained_ide_status() is None:
             wake_state = ide_workspace_wake_state(job)
             if wake_state == "held":
                 return _ide_workspace_held()
