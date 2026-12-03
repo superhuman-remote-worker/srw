@@ -1,6 +1,7 @@
 """0292: real PG terminal admission after modeled exact preserve cleanup."""
 
 import json
+import logging
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 from unittest.mock import AsyncMock, Mock
@@ -13,7 +14,11 @@ from orchestrator.services.completion_finalizer import CompletionFinalizer
 from orchestrator.services.container_idle_source_events import (
     reconcile_container_job_wait_on_conn,
 )
-from orchestrator.services.container_provisioner import WorkspaceTeardownIdentity
+from orchestrator.services import job_workspace_history_cleanup as job_history
+from orchestrator.services.container_provisioner import (
+    WorkspaceRuntimeAuthorityError,
+    WorkspaceTeardownIdentity,
+)
 from orchestrator.services.job_workspace_history_cleanup import (
     reclaim_job_workspace_history,
 )
@@ -509,8 +514,12 @@ async def test_a_workspace_record_without_a_status_is_not_exempt(db, monkeypatch
     )
 
 
-async def successor_pod(db, job_id, context):
-    """A new Pod for the job through a real creation reservation; its UID."""
+async def successor_pod(db, job_id, context, *, settle=True):
+    """A new Pod for the job through a real creation reservation; its UID.
+
+    Without ``settle`` the creation is still in flight: the API accepted the
+    Pod and the job names it, the reservation is not settled yet.
+    """
 
     claimant = "successor-creator"
     reservation = await db.reserve_managed_repository_workspace_creation(
@@ -551,9 +560,10 @@ async def successor_pod(db, job_id, context):
         UUID(str(job_id)),
         json.dumps({**context, "workspace_container": workspace}),
     )
-    assert await db.settle_managed_repository_workspace_creation_reservation(
-        str(job_id), **authority, runtime_incarnation=runtime
-    )
+    if settle:
+        assert await db.settle_managed_repository_workspace_creation_reservation(
+            str(job_id), **authority, runtime_incarnation=runtime
+        )
     return runtime
 
 
@@ -606,18 +616,17 @@ async def settle_terminal(db, job_id, runtime, location):
     )
 
 
-async def let_go_then_new_pod(db, disposition, *, new_pod=True):
-    """A job in review whose Pod was let go, then resumed onto a new Pod.
+async def let_go(db, owner, runtime, disposition):
+    """The job waits for review; its Pod ``runtime`` is let go; it is resumed.
 
     ``deleted`` is the idle Pod release that keeps the volume; ``suspended``
     is the automatic suspension. Both settle a ``preserve`` intent and leave
-    the old Pod's process-zero receipt behind.
+    the Pod's process-zero receipt behind.
     """
 
-    original, owner, runtime = await recovery.cleanup_job(db)
     await db.execute(
         "UPDATE jobs SET status='pending_review', assigned_agent_id=NULL WHERE id=$1",
-        original["id"],
+        UUID(owner.id),
     )
     p, _resources = recovery.terminal_pod_api(db, owner, runtime)
     extra = (
@@ -645,14 +654,38 @@ async def let_go_then_new_pod(db, disposition, *, new_pod=True):
     ).settled
     assert await db.shed_workspace_context(owner.id, "workspace_container")
     assert await db.queue_job_for_resume(owner.id, expected_status="pending_review")
-    successor = None
-    if new_pod:
-        successor = await successor_pod(
-            db,
-            original["id"],
-            (await recovery.current_job(db, original["id"]))["context"],
-        )
+    return p, intent
+
+
+async def new_pod_for(db, owner, *, settle=True):
+    context = (await recovery.current_job(db, owner.id))["context"]
+    return await successor_pod(db, owner.id, context, settle=settle)
+
+
+async def let_go_then_new_pod(db, disposition, *, new_pod=True):
+    """A job in review whose Pod was let go, then resumed onto a new Pod."""
+
+    _original, owner, runtime = await recovery.cleanup_job(db)
+    p, intent = await let_go(db, owner, runtime, disposition)
+    successor = await new_pod_for(db, owner) if new_pod else None
     return owner, runtime, successor, p, intent
+
+
+async def end_job(db, owner, ending):
+    """End the job as the system does: Cancel, or the status write that
+    approval (``completed``) and a failure (``failed``) make."""
+
+    if ending == "cancelled":
+        assert await db.cancel_job(owner.id)
+    else:
+        assert await db.update_job_status(
+            owner.id,
+            status=ending,
+            error_message=(
+                "the workspace could not be restored" if ending == "failed" else None
+            ),
+        )
+    assert (await recovery.current_job(db, owner.id))["status"] == ending
 
 
 async def historical_rows(db, owner):
@@ -673,21 +706,30 @@ def nothing_left(p):
     )
 
 
+def history_warnings(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == job_history.__name__ and record.levelno == logging.WARNING
+    ]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["cancelled", "completed", "failed"])
 @pytest.mark.parametrize(
     "disposition",
     ["deleted", "suspended"],
     ids=["idle_pod_release_with_volume", "automatic_suspension"],
 )
 async def test_a_job_that_got_a_new_pod_after_its_pod_was_let_go_can_be_deleted_once_it_ends(
-    db, disposition
+    db, disposition, ending
 ):
     owner, runtime, successor, p, intent = await let_go_then_new_pod(db, disposition)
     # Unfinished: the job keeps its workspace, so nothing is appended.
     assert await reclaim_job_workspace_history(db, p, owner.id) is True
     assert len(await historical_rows(db, owner)) == 0
 
-    assert await db.cancel_job(owner.id)
+    await end_job(db, owner, ending)
     await settle_terminal(
         db, UUID(owner.id), successor, p.workspace_cleanup_location(owner)
     )
@@ -729,7 +771,44 @@ async def test_a_job_that_got_a_new_pod_after_its_pod_was_let_go_is_kept_before_
 
 
 @pytest.mark.asyncio
-async def test_job_history_is_not_settled_while_a_workspace_resource_survives(db):
+async def test_an_unfinished_job_whose_new_pod_is_being_created_is_kept(db):
+    # The guard's last clause answers here: the creation in flight hides the
+    # workspace projection from the current-runtime read, and the let-go
+    # Pod's receipt has no terminal reclaim. (Shedding the projection does
+    # not reach this: a settled preserve keeps it, naming the let-go Pod.)
+    owner, *_ = await let_go_then_new_pod(db, "deleted", new_pod=False)
+    await new_pod_for(db, owner, settle=False)
+
+    assert await db.job_workspace_delete_blocker(owner.id) == "kept"
+
+
+@pytest.mark.asyncio
+async def test_two_let_go_pods_get_one_historical_record_each(db):
+    owner, first, second, p, first_intent = await let_go_then_new_pod(db, "deleted")
+    _p, second_intent = await let_go(db, owner, second, "suspended")
+    third = await new_pod_for(db, owner)
+    assert await db.cancel_job(owner.id)
+    await settle_terminal(
+        db, UUID(owner.id), third, p.workspace_cleanup_location(owner)
+    )
+    nothing_left(p)
+
+    assert await reclaim_job_workspace_history(db, p, owner.id) is True
+
+    rows = await historical_rows(db, owner)
+    assert sorted(
+        (str(row["runtime_incarnation"]), row["preserve_intent_id"]) for row in rows
+    ) == sorted([(first, str(first_intent["id"])), (second, str(second_intent["id"]))])
+    assert {row["result_kind"] for row in rows} == {"settled"}
+    assert await db.job_workspace_delete_blocker(owner.id) is None
+    assert await db.delete_job(owner.id) is True
+
+
+@pytest.mark.asyncio
+async def test_job_history_is_not_settled_while_a_workspace_resource_survives(
+    db, caplog
+):
+    caplog.set_level(logging.WARNING, logger=job_history.__name__)
     owner, _runtime, successor, p, _intent = await let_go_then_new_pod(db, "deleted")
     assert await db.cancel_job(owner.id)
     await settle_terminal(
@@ -743,6 +822,9 @@ async def test_job_history_is_not_settled_while_a_workspace_resource_survives(db
 
     assert await reclaim_job_workspace_history(db, p, owner.id) is False
 
+    [warning] = history_warnings(caplog)
+    assert owner.id in warning
+    assert warning.endswith(job_history.RESOURCE_SURVIVES.format(resources="pvc"))
     assert len(await historical_rows(db, owner)) == 0
     assert await db.job_workspace_delete_blocker(owner.id) == "releasing"
     with pytest.raises(asyncpg.CheckViolationError) as refused:
@@ -753,11 +835,35 @@ async def test_job_history_is_not_settled_while_a_workspace_resource_survives(db
 
 
 @pytest.mark.asyncio
-async def test_job_history_waits_for_the_terminal_reclaim(db):
+async def test_job_history_waits_for_the_terminal_reclaim(db, caplog):
+    caplog.set_level(logging.WARNING, logger=job_history.__name__)
     owner, _runtime, _successor, p, _intent = await let_go_then_new_pod(db, "deleted")
     assert await db.cancel_job(owner.id)
 
     assert await reclaim_job_workspace_history(db, p, owner.id) is False
 
+    [warning] = history_warnings(caplog)
+    assert owner.id in warning
+    assert warning.endswith(job_history.UNSETTLED_CLEANUP_OR_CREATION)
     assert len(await historical_rows(db, owner)) == 0
     assert await db.job_workspace_delete_blocker(owner.id) == "releasing"
+
+
+@pytest.mark.asyncio
+async def test_job_history_logs_why_kubernetes_could_not_be_read(db, caplog):
+    caplog.set_level(logging.WARNING, logger=job_history.__name__)
+    owner, _runtime, successor, p, _intent = await let_go_then_new_pod(db, "deleted")
+    assert await db.cancel_job(owner.id)
+    await settle_terminal(
+        db, UUID(owner.id), successor, p.workspace_cleanup_location(owner)
+    )
+    p.capture_workspace_teardown_identity = AsyncMock(
+        side_effect=WorkspaceRuntimeAuthorityError("forbidden")
+    )
+
+    assert await reclaim_job_workspace_history(db, p, owner.id) is False
+
+    [warning] = history_warnings(caplog)
+    assert "forbidden" in warning
+    assert warning.endswith(job_history.KUBERNETES_UNREADABLE.format(error="forbidden"))
+    assert len(await historical_rows(db, owner)) == 0

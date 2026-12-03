@@ -5722,10 +5722,13 @@ class PostgresDB:
         earlier runtime that has no settled ``terminal_reclaim`` of its own.
         It fires at the row delete, after Delete has removed the snapshot,
         the log archives, the repository and the vector scope. This read asks
-        the guard's whole question first, so a Delete that passes it reaches
-        the row delete: the current projections (a ``k8s`` projection with a
+        first: it checks the current runtimes (a ``k8s`` projection with a
         runtime incarnation, no creation in flight, not inherited from a
-        parent job), then the guard's last clause for the whole job.
+        parent job) and adds the guard's last clause for the whole job, so
+        every Pod the job ever had must be terminally reclaimed. The guard's
+        per-projection checks for malformed projections (no runtime
+        incarnation, a malformed one) are not repeated here; the guard still
+        refuses those at the row delete, which Delete answers 409.
 
         Returns ``None`` when nothing here blocks. ``"releasing"`` when a
         terminal reclaim is admitted and not settled yet, or when the job has

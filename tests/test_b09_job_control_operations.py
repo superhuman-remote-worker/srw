@@ -513,6 +513,30 @@ async def test_delete_answers_503_while_the_job_workspace_history_is_incomplete(
 
 
 @pytest.mark.asyncio
+async def test_a_history_lock_timeout_is_a_503_not_a_500():
+    # The workspace lock is held elsewhere for longer than the step waits.
+    store = _delete_store(_job_row("cancelled", "deleted"))
+    store.job_workspace_delete_blocker = AsyncMock(return_value=None)
+    repository = AsyncMock(return_value=True)
+    operations = _controls(
+        store,
+        revoke_and_delete_managed_repository=repository,
+        reclaim_job_workspace_history=AsyncMock(side_effect=TimeoutError()),
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(
+            _JOB_ID, caller=_OWNER, job=_repository_job("cancelled")
+        )
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail["code"] == "job_workspace_releasing"
+    store.job_workspace_delete_blocker.assert_not_awaited()
+    repository.assert_not_awaited()
+    store.delete_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_the_guards_history_refusal_is_a_503_not_a_500():
     import asyncpg
 

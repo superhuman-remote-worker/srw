@@ -524,10 +524,19 @@ class JobControlOperations:
             # complete that history once nothing of it is left. Then ask the
             # guard's question, while the snapshot, the log archives, the
             # repository and the vector scope are all still there.
-            if (
-                d.reclaim_job_workspace_history is not None
-                and not await d.reclaim_job_workspace_history(job_id)
-            ):
+            history_complete = True
+            if d.reclaim_job_workspace_history is not None:
+                try:
+                    history_complete = await d.reclaim_job_workspace_history(job_id)
+                except asyncio.TimeoutError:
+                    # Its workspace lock is held elsewhere; nothing is deleted.
+                    d.logger.warning(
+                        "The workspace history of job %s is not complete: "
+                        "its workspace lock was not acquired in time",
+                        job_id,
+                    )
+                    history_complete = False
+            if not history_complete:
                 raise HTTPException(
                     status_code=503,
                     detail={

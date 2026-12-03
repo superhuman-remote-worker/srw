@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from uuid import UUID
 
 from orchestrator.database.postgres import PostgresDB
@@ -13,7 +14,34 @@ from orchestrator.services.container_provisioner import (
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
+logger = logging.getLogger(__name__)
+
 _ENDED_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+# Why the history is not complete yet: one reason per refusal, logged once.
+LOCK_NOT_ACQUIRED = "the workspace lock was not acquired"
+UNSETTLED_CLEANUP_OR_CREATION = "unsettled cleanup or creation"
+CONTEXT_NOT_AN_OBJECT = "the job's context is not an object"
+NO_TERMINAL_AUTHORITY = "the job has no terminal reclaim authority"
+PROJECTION_NOT_DELETED = "projection is not a deleted Kubernetes workspace"
+TERMINAL_RECLAIM_NOT_SETTLED = "the current runtime's terminal reclaim is not settled"
+TERMINAL_RECLAIM_LOCATION_DIFFERS = "the terminal reclaim's location differs"
+NO_PRESERVE_RECORD = "no settled preserve record for runtime {runtime}"
+PRESERVE_LOCATION_DIFFERS = (
+    "the preserve record of runtime {runtime} has another location"
+)
+KUBERNETES_UNREADABLE = "Kubernetes could not be read: {error}"
+NO_WORKSPACE_IDENTITY = "Kubernetes returned no workspace identity"
+RESOURCE_SURVIVES = "a workspace resource still exists: {resources}"
+
+
+def _refused(job_id: str, reason: str) -> bool:
+    """Log why the history is not complete; Delete answers 503 for it."""
+
+    logger.warning(
+        "The workspace history of job %s is not complete: %s", job_id, reason
+    )
+    return False
 
 
 async def reclaim_job_workspace_history(
@@ -32,7 +60,7 @@ async def reclaim_job_workspace_history(
     original receipt, captured UID and the job's projection unchanged.
 
     ``False`` means the history cannot be completed yet (Delete answers 503
-    and nothing is deleted). ``True`` means nothing here blocks: the history
+    and nothing is deleted); each refusal logs one WARNING with its reason. ``True`` means nothing here blocks: the history
     is complete, there is none, or the job has not ended, which the delete
     pre-check answers itself. No Kubernetes deletion and no process-zero
     claim is made here.
@@ -43,7 +71,7 @@ async def reclaim_job_workspace_history(
         job_id, owner_kind="job", scope="workspace_container"
     ) as acquired:
         if not acquired:
-            return False
+            return _refused(job_id, LOCK_NOT_ACQUIRED)
         async with db.acquire() as conn:
             async with conn.transaction():
                 job = await conn.fetchrow(
@@ -85,12 +113,12 @@ async def reclaim_job_workspace_history(
                     "WHERE owner_kind='job' AND owner_id=$1 AND settled_at IS NULL)",
                     owner_id,
                 ):
-                    return False
+                    return _refused(job_id, UNSETTLED_CLEANUP_OR_CREATION)
                 context = job["context"]
                 if isinstance(context, str):
                     context = json.loads(context)
                 if not isinstance(context, dict):
-                    return False
+                    return _refused(job_id, CONTEXT_NOT_AN_OBJECT)
                 terminal_token = await db._lock_terminal_workspace_reclaim_authority(
                     conn,
                     owner_kind="job",
@@ -99,13 +127,13 @@ async def reclaim_job_workspace_history(
                     owner_state=context,
                 )
                 if terminal_token is None:
-                    return False
+                    return _refused(job_id, NO_TERMINAL_AUTHORITY)
                 workspace = context.get("workspace_container")
                 if not isinstance(workspace, dict) or (
                     workspace.get("provisioner") != "k8s"
                     or workspace.get("status") != "deleted"
                 ):
-                    return False
+                    return _refused(job_id, PROJECTION_NOT_DELETED)
                 location = provisioner.workspace_cleanup_location(
                     WorkspaceOwner.job(job_id)
                 )
@@ -125,12 +153,12 @@ async def reclaim_job_workspace_history(
                     terminal_token,
                 )
                 if current is None:
-                    return False
+                    return _refused(job_id, TERMINAL_RECLAIM_NOT_SETTLED)
                 current_location = current["resource_location"]
                 if isinstance(current_location, str):
                     current_location = json.loads(current_location)
                 if current_location != location:
-                    return False
+                    return _refused(job_id, TERMINAL_RECLAIM_LOCATION_DIFFERS)
                 preserved = []
                 for runtime in runtimes:
                     source = await conn.fetchrow(
@@ -154,30 +182,46 @@ async def reclaim_job_workspace_history(
                         runtime["runtime_incarnation"],
                     )
                     if source is None:
-                        return False
+                        return _refused(
+                            job_id,
+                            NO_PRESERVE_RECORD.format(
+                                runtime=runtime["runtime_incarnation"]
+                            ),
+                        )
                     source_location = source["resource_location"]
                     if isinstance(source_location, str):
                         source_location = json.loads(source_location)
                     if source_location != location:
-                        return False
+                        return _refused(
+                            job_id,
+                            PRESERVE_LOCATION_DIFFERS.format(
+                                runtime=runtime["runtime_incarnation"]
+                            ),
+                        )
                     preserved.append(source)
 
                 try:
                     absence = await provisioner.capture_workspace_teardown_identity(
                         WorkspaceOwner.job(job_id)
                     )
-                except WorkspaceRuntimeAuthorityError:
-                    return False
-                if not isinstance(absence, WorkspaceTeardownIdentity) or any(
-                    value is not None
-                    for value in (
-                        absence.pod_uid,
-                        absence.seed_configmap_uid,
-                        absence.pvc_uid,
-                        absence.service_uid,
+                except WorkspaceRuntimeAuthorityError as exc:
+                    return _refused(job_id, KUBERNETES_UNREADABLE.format(error=exc))
+                if not isinstance(absence, WorkspaceTeardownIdentity):
+                    return _refused(job_id, NO_WORKSPACE_IDENTITY)
+                surviving = [
+                    name
+                    for name, value in (
+                        ("pod", absence.pod_uid),
+                        ("seed", absence.seed_configmap_uid),
+                        ("pvc", absence.pvc_uid),
+                        ("service", absence.service_uid),
                     )
-                ):
-                    return False
+                    if value is not None
+                ]
+                if surviving:
+                    return _refused(
+                        job_id, RESOURCE_SURVIVES.format(resources=", ".join(surviving))
+                    )
 
                 for source in preserved:
                     intent_id = await conn.fetchval(
