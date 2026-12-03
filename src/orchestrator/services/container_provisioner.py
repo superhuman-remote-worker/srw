@@ -3975,6 +3975,8 @@ class ContainerProvisioner:
                 owner.id,
             )
             if not strict_stateless:
+                # The first write of the new runtime's record: from here on it
+                # carries no restore marker left by the retired runtime.
                 if not await self._workspace_creation_reservation_is_current(
                     owner,
                     _creation_reservation,
@@ -4001,6 +4003,7 @@ class ContainerProvisioner:
                             else {}
                         ),
                     },
+                    **self._fresh_job_pod_leftovers(owner, _creation_reservation),
                 ):
                     return False
 
@@ -4435,12 +4438,9 @@ class ContainerProvisioner:
                     # off) publishes Ready here; as in
                     # ``complete_job_workspace_creation``, a restore marker
                     # merged from the retired runtime's record is a leftover
-                    # on a new, empty Pod. A restore keeps its marker until its
-                    # restore work has finished.
-                    fresh_job_pod = (
-                        owner.kind == "job"
-                        and _creation_reservation.get("operation_kind") == "create"
-                    )
+                    # on a new, empty Pod (one whose ``created`` write predates
+                    # the drop there may still carry it). A restore keeps its
+                    # marker until its restore work has finished.
                     if not await self._workspace_creation_reservation_is_current(
                         owner,
                         _creation_reservation,
@@ -4448,11 +4448,7 @@ class ContainerProvisioner:
                     ) or not await self._set_context(
                         owner,
                         ready_ctx,
-                        **(
-                            {"remove_keys": _FRESH_JOB_WORKSPACE_LEFTOVER_KEYS}
-                            if fresh_job_pod
-                            else {}
-                        ),
+                        **self._fresh_job_pod_leftovers(owner, _creation_reservation),
                     ):
                         return False
                 logger.info(
@@ -19191,6 +19187,22 @@ class ContainerProvisioner:
                 owner.id,
             )
         return settled
+
+    @staticmethod
+    def _fresh_job_pod_leftovers(
+        owner: WorkspaceOwner, reservation: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """``_set_context`` keywords for a write of a creation's record.
+
+        A Job Pod made by a `create` is new and empty: its record drops the
+        restore marker and its time left by the retired runtime. A restore
+        keeps its marker, and a Session's record is not touched. Empty when
+        there is nothing to drop, so the other writes call ``_set_context``
+        exactly as before.
+        """
+        if owner.kind == "job" and reservation.get("operation_kind") == "create":
+            return {"remove_keys": _FRESH_JOB_WORKSPACE_LEFTOVER_KEYS}
+        return {}
 
     async def _set_context(
         self,

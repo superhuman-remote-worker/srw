@@ -1286,14 +1286,21 @@ async def one_dispatcher_pass(db, w, service, monkeypatch):
     w.provisioner._core_api.patch_namespaced_pod.side_effect = None
     w.restore = restorable(w, monkeypatch)
     before = await creation_reservations(db, w)
+    agent = await dispatch_once(db, w, service, monkeypatch)
+    made = [r for r in await creation_reservations(db, w) if r not in before]
+    made = [(kind, runtime) for _id, kind, runtime in made]
+    return made, w.restore.created, agent
+
+
+async def dispatch_once(db, w, service, monkeypatch):
+    """One pass of the real dispatcher with one ready agent; returns the
+    agent."""
     dispatcher = await dispatcher_for(db, w, service, monkeypatch)
     try:
         await dispatch_tests.dispatch_pending_jobs(dependencies=dispatcher.deps)
     finally:
         await dispatcher.deps.state.drain()
-    made = [r for r in await creation_reservations(db, w) if r not in before]
-    made = [(kind, runtime) for _id, kind, runtime in made]
-    return made, w.restore.created, dispatcher.agent_id
+    return dispatcher.agent_id
 
 
 async def assert_a_new_workspace_without_the_marker(db, w, made, created, attempts):
@@ -1407,6 +1414,80 @@ async def test_resume_of_a_job_cancelled_while_its_restore_was_held(
     assert row["status"] == "processing"
     assert str(row["assigned_agent_id"]) == agent
     assert len(extract.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_dispatcher_passes_while_the_new_pod_starts_count_nothing(
+    db, monkeypatch, tmp_path, no_dispatcher_error
+):
+    """On the default startup path the pass that creates the new Pod returns
+    while it starts, and the startup observer publishes Ready later. Passes
+    in between must not take the new Pod for a restore in progress."""
+    monkeypatch.delenv("CONTAINER_RESTORE_MAX_ATTEMPTS", raising=False)
+    w = await released_job(db, monkeypatch)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    await cancelled_under_restore(db, w, service, monkeypatch)
+    result = await resume_for_a_new_workspace(db, tmp_path, w)
+    assert result["message"] == REPROVISIONING
+    restore = (await job_row(db, w.job_id))["context"]["workspace_restore"]
+    unchanged = (restore["attempts"], restore["held"])
+    monkeypatch.setenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", "true")
+    # Every write of the job's record from here on, and what the predicate
+    # says of the row each leaves.
+    writes = []
+    set_context = w.provisioner._set_context
+
+    async def watched(owner, updates, **kwargs):
+        written = await set_context(owner, updates, **kwargs)
+        row = await job_row(db, w.job_id)
+        writes.append((updates.get("status"), job_workspace_needs_wake(row)))
+        return written
+
+    monkeypatch.setattr(w.provisioner, "_set_context", watched)
+
+    # The pass that starts the creation, and four more while the Pod starts.
+    made, created, _agent = await one_dispatcher_pass(db, w, service, monkeypatch)
+    [fresh] = created
+    assert made == [("create", fresh)]
+    assert await startup_protocol_of(db, fresh) == 1
+    passes = []
+    for _ in range(4):
+        await dispatch_once(db, w, service, monkeypatch)
+        row = await job_row(db, w.job_id)
+        restore = row["context"]["workspace_restore"]
+        passes.append(
+            (
+                row["context"]["workspace_container"]["status"],
+                job_workspace_needs_wake(row),
+                (restore["attempts"], restore["held"]),
+            )
+        )
+
+    assert writes[0][0] == "created"
+    assert ([needs for _status, needs in writes], passes) == (
+        [False] * len(writes),
+        [("creating", False, unchanged)] * 4,
+    )
+    assert [kind for _id, kind, _runtime in await creation_reservations(db, w)] == [
+        "create",
+        "restore",
+        "create",
+    ]
+    assert "Failed to create pod for restore" not in no_dispatcher_error.text
+    assert len(extract.calls) == 1
+
+    # Ready, published by the startup observer: the next pass hands the job
+    # to its agent.
+    assert await ready_published_by_the_startup_observer(db, w, fresh)
+    row = await assert_a_new_workspace_without_the_marker(
+        db, w, made, created, unchanged[0]
+    )
+    agent = await dispatch_once(db, w, service, monkeypatch)
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "processing"
+    assert str(row["assigned_agent_id"]) == agent
+    assert job_workspace_needs_wake(row) is False
 
 
 # =============================================================================
