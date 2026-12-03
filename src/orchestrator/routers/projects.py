@@ -7,13 +7,13 @@ composed application injects the call-time bindings it wants, and
 ``scripts/check_endpoint_auth.py`` still reads the gate each route depends on
 straight off the call.
 
-Two routes escalate *conditionally*, and both keep the escalation exactly where
-it was rather than hoisting it to the top of the handler — hoisting would change
-which status code a request that trips two rules receives:
+Two routes check *conditionally*, and both keep the check exactly where it was
+rather than hoisting it to the top of the handler — hoisting would change which
+status code a request that trips two rules receives:
 
-* ``PATCH /api/projects/{project_id}`` reaches the admin gate only for
-  ``network_tier``, after the archived-project refusal and the override
-  validation;
+* ``PATCH /api/projects/{project_id}`` checks ``network_tier`` (no wider than
+  the installation's default unless the caller is an administrator) after the
+  archived-project refusal and the override validation;
 * ``DELETE /api/projects/{project_id}/datasources/{datasource_id}`` reaches the
   project-owner gate only when the caller is neither an admin nor the
   connector's owner, after the MCP scope check and the native-KB refusal.
@@ -217,20 +217,14 @@ async def update_project(
     # Indexed, not unpacked: several existing tests stand the whole gate up as
     # a bare AsyncMock, which returns a MagicMock rather than a 2-tuple, and
     # `a, b = ...` would blow up on it. Same reasoning as routers/contacts.py.
-    project = (
-        await dependencies.require_project_owner(
-            request, dependencies.store, project_id
-        )
-    )[1]
-
-    async def escalate_admin() -> Any:
-        return await dependencies.require_admin(request)
-
+    owned = await dependencies.require_project_owner(
+        request, dependencies.store, project_id
+    )
     return await projects.update_project(
         project_id,
         body,
-        project=project,
-        escalate_admin=escalate_admin,
+        project=owned[1],
+        user=owned[0],
         dependencies=dependencies.operations,
     )
 

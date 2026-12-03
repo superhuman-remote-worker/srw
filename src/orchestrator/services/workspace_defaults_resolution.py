@@ -9,6 +9,12 @@ from fastapi import HTTPException
 from orchestrator.services.project_workspace_defaults import (
     read_current_project_defaults,
 )
+from shared.network_tiers import (
+    InvalidNetworkSettings,
+    NetworkSettings,
+    NetworkTierRefused,
+    network_settings,
+)
 from shared.workspace_defaults import (
     InvalidWorkspaceDefaults,
     Upgrade,
@@ -19,6 +25,10 @@ from shared.workspace_defaults import (
 )
 
 INVALID_INSTALLATION = "The installation's workspace defaults (Helm workspace.defaults) are invalid: {reason}"
+INVALID_NETWORK = (
+    "The installation's network settings (Helm workspace.defaults.network and "
+    "workspace.networkPolicy.tiers) are invalid: {reason}"
+)
 MISSING_PROJECT_TEMPLATE = "This Project's {tier} template '{name}' no longer exists."
 MISSING_INSTALLATION_TEMPLATE = (
     "The installation's {tier} template '{name}' "
@@ -83,10 +93,86 @@ def missing_template_message(resolution: WorkspaceResolution) -> str:
 
 
 def workspace_sources_record(selection: Mapping | None) -> dict | None:
+    """Which layers supplied the workspace: ``tier`` (the workspace mode),
+    ``template`` and ``template_name``. ``create_job`` and ``create_thread``
+    add ``network``, where the network came from (``shared.network_tiers``
+    ``SOURCE_*``), to every row they write."""
     sources = (selection or {}).get("sources")
     if not sources:
         return None
     return {**sources, "template_name": (selection or {}).get("template_name")}
+
+
+def network_source(record_holder: Mapping | str | None) -> str | None:
+    """Where a job's or session's network came from: ``job``, ``session``,
+    ``lineage``, ``project`` or ``installation``, read from a job's
+    ``context`` or a session's ``metadata`` (a dict or its JSON text).
+    ``None`` for work admitted before jobs and sessions had a network."""
+    if isinstance(record_holder, str):
+        import json
+
+        try:
+            record_holder = json.loads(record_holder)
+        except ValueError:
+            return None
+    if not isinstance(record_holder, Mapping):
+        return None
+    sources = record_holder.get("workspace_sources")
+    value = sources.get("network") if isinstance(sources, Mapping) else None
+    return value if isinstance(value, str) else None
+
+
+def installation_network() -> NetworkSettings:
+    """The installation's network settings, read now from the environment
+    (``WORKSPACE_NETWORK_TIERS``, ``WORKSPACE_NETWORK_DEFAULT``). Broken
+    chart values answer 503 naming the Helm keys, as broken
+    ``workspace.defaults`` do."""
+    try:
+        return network_settings()
+    except InvalidNetworkSettings as exc:
+        raise HTTPException(503, INVALID_NETWORK.format(reason=exc)) from None
+
+
+async def check_network_choice(
+    db: Any,
+    *,
+    project_id: str | None,
+    requested: str | None,
+    caller_is_admin: bool,
+) -> None:
+    """Refuse (422) a network a person could not choose for a new job in
+    ``project_id`` now: one the installation does not render, or one wider
+    than the project's default for a non-administrator. For a choice stored
+    ahead of its jobs (an automation); each job is checked again when it is
+    created, with its workspace."""
+    if requested is None:
+        return
+    from uuid import UUID
+
+    from orchestrator.database.network_tiers import admit_network_tier
+
+    settings = installation_network()
+    async with db.acquire() as conn:
+        try:
+            await admit_network_tier(
+                conn,
+                work="job",
+                settings=settings,
+                project_id=UUID(str(project_id)) if project_id else None,
+                requested=requested,
+                caller_is_admin=caller_is_admin,
+            )
+        except NetworkTierRefused as exc:
+            raise HTTPException(422, str(exc)) from None
+
+
+def network_http_error(exc: NetworkTierRefused | InvalidNetworkSettings):
+    """The answer to a network refusal raised by ``create_job`` or
+    ``create_thread``: 422 with the refusal's text, or 503 for broken chart
+    values."""
+    if isinstance(exc, InvalidNetworkSettings):
+        return HTTPException(503, INVALID_NETWORK.format(reason=exc))
+    return HTTPException(422, str(exc))
 
 
 VMS_UNAVAILABLE = "VM workspaces are not available on this installation."
@@ -116,6 +202,10 @@ async def check_installation_workspace_defaults(db: Any) -> list[str]:
     except InvalidWorkspaceDefaults as exc:
         problems.append(INVALID_INSTALLATION.format(reason=exc))
         installation = None
+    try:
+        network_settings()
+    except InvalidNetworkSettings as exc:
+        problems.append(INVALID_NETWORK.format(reason=exc))
     if installation is not None:
         vms_off = vm_mode_from_env() == "off"
         for field in ("jobs", "sessions", "vm"):

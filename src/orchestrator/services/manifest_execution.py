@@ -102,7 +102,11 @@ class ManifestExecutionService:
             )
         return entry
 
-    async def admit(self, prepared, resource, user, *, request=None):
+    async def admit(self, prepared, resource, user, *, request=None, network_tier=None):
+        """Admit a Job manifest as a job. ``network_tier`` is the Job's own
+        choice of network (``None``: the project's default, then the
+        installation's), checked as the executing account in the INSERT's
+        transaction."""
         resolved = prepared["resolved"]
         spec = resolved["spec"]
         scope = resolved["metadata"]["scope"]
@@ -409,6 +413,8 @@ class ManifestExecutionService:
             # With execution_manifest given, create_job reads the receipt only
             # to record which layers supplied the workspace.
             workspace_selection=workspace_receipt,
+            requested_network_tier=network_tier,
+            caller_is_admin=bool(user.get("is_admin")),
         )
         if live is None:
             job = await create()

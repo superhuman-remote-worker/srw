@@ -44,7 +44,9 @@ from orchestrator.services.config_overrides import (
 )
 from orchestrator.services.default_experts import ExpertSelectionError
 from orchestrator.services.session_tool_policy import with_validated_tool_overrides
+from orchestrator.services.workspace_defaults_resolution import check_network_choice
 from shared.job_phases import PHASES_KEY, normalize_phases
+from shared.network_tiers import NetworkTier
 from shared.runtime.core.loader import canonical_config_name
 
 logger = logging.getLogger(__name__)
@@ -150,6 +152,15 @@ class AutomationCreate(BaseModel):
     project_id: str | None = None
     primary_connector: str | None = Field(None, max_length=63)
     job_shape: AutomationJobShape | None = None
+    network_tier: NetworkTier | None = Field(
+        None,
+        description=(
+            "The network of the jobs this automation fires: no-internet, "
+            "internet-only or home-allowed. Omit for the project's default at "
+            "each fire. Checked when saved and again at each fire, as the "
+            "automation's owner."
+        ),
+    )
 
 
 class AutomationUpdate(BaseModel):
@@ -178,6 +189,13 @@ class AutomationUpdate(BaseModel):
     max_fires_per_day: int | None = Field(None, ge=1, le=10_000)
     primary_connector: str | None = Field(None, max_length=63)
     job_shape: AutomationJobShape | None = None
+    #: An explicit null clears the choice: the jobs get the project's default.
+    network_tier: NetworkTier | None = None
+
+
+#: Where an automation keeps its jobs' network: in its job shape, which is
+#: what its fires are built from, for every trigger type.
+NETWORK_TIER_KEY = "network_tier"
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +432,14 @@ async def create_automation(
         raise HTTPException(
             422, "primary_connector and job_shape belong to a live automation"
         )
+    if body.network_tier is not None:
+        await check_network_choice(
+            dependencies.store,
+            project_id=body.project_id,
+            requested=body.network_tier,
+            caller_is_admin=bool(caller.get("is_admin")),
+        )
+        shape[NETWORK_TIER_KEY] = body.network_tier
 
     next_run = (
         compute_initial_next_run(body.cron_expr, body.timezone)
@@ -522,16 +548,32 @@ async def update_automation(
     trigger_connector_id = (
         str(row["trigger_connector_id"]) if row.get("trigger_connector_id") else None
     )
+    current_shape = dict(row.get("job_shape") or {})
+    network_tier = fields.pop(NETWORK_TIER_KEY, current_shape.get(NETWORK_TIER_KEY))
+    if NETWORK_TIER_KEY in body.model_fields_set:
+        await check_network_choice(
+            dependencies.store,
+            project_id=str(row["project_id"]) if row.get("project_id") else None,
+            requested=network_tier,
+            caller_is_admin=bool(caller.get("is_admin")),
+        )
+        fields["job_shape"] = {
+            key: value
+            for key, value in current_shape.items()
+            if key != NETWORK_TIER_KEY
+        }
     if "job_shape" in fields or "primary_connector" in fields:
         current = dict(row.get("job_shape") or {})
         primary = fields.pop(
             "primary_connector", current.get("primary_connector") if live else None
         )
-        if "job_shape" in fields:
+        if "job_shape" in fields and "job_shape" in body.model_fields_set:
             shape = (body.job_shape or AutomationJobShape()).stored(primary)
             fields["job_shape"] = shape
         else:
-            shape = {**current, "primary_connector": primary}
+            shape = {**fields.get("job_shape", current)}
+            if live:
+                shape["primary_connector"] = primary
             fields["job_shape"] = shape
         if live:
             trigger_connector_id = await _live_trigger_connector(
@@ -542,6 +584,10 @@ async def update_automation(
                 shape=shape,
             )
             fields["trigger_connector_id"] = trigger_connector_id
+    if "job_shape" in fields:
+        fields["job_shape"].pop(NETWORK_TIER_KEY, None)
+        if network_tier is not None:
+            fields["job_shape"][NETWORK_TIER_KEY] = network_tier
 
     # Same reason as create: this override is replayed into db.create_job on
     # every fire, bypassing the POST /api/jobs validator entirely.

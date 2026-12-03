@@ -33,6 +33,7 @@ from orchestrator.services.default_experts import (
     ExpertSelectionError,
     resolve_root_expert,
 )
+from shared.network_tiers import NetworkTierRefused
 from shared.runtime.core.loader import canonical_config_name, deep_merge
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,10 @@ def classify_fire_error(exc: BaseException) -> tuple[str, str]:
         # project between the policy check and the insert.
         return "refused", OWNER_CONNECTORS_UNAVAILABLE
     if isinstance(exc, ExpertSelectionError):
+        return "refused", f"Not run: {exc}"
+    if isinstance(exc, NetworkTierRefused):
+        # The automation's network, or its project's default, is one this
+        # fire may not have now (narrowed project, unrendered policy, VM).
         return "refused", f"Not run: {exc}"
     if isinstance(exc, HTTPException) and 400 <= exc.status_code < 500:
         detail = exc.detail if isinstance(exc.detail, str) else str(exc.detail)
@@ -421,8 +426,19 @@ async def create_job_from_automation(
         execution_kind="job",
         unattended=True,
     )
+    # The automation's own network, checked again now as its owner: a project
+    # narrowed since it was saved refuses a wider one.
+    network_choice = {}
+    requested_network = (automation.get("job_shape") or {}).get("network_tier")
+    if requested_network is not None:
+        owner = await db.get_user(owner_id)
+        network_choice = {
+            "requested_network_tier": requested_network,
+            "caller_is_admin": bool((owner or {}).get("is_admin")),
+        }
 
     job = await db.create_job(
+        **network_choice,
         **(
             {"workspace_selection": workspace_selection}
             if workspace_selection is not None

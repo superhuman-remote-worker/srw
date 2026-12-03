@@ -142,10 +142,12 @@ from orchestrator.services.thread_project_authorization import (
 from orchestrator.services.workspace_binding import (
     ensure_virtual_thread_workspace_binding,
 )
+from orchestrator.services.workspace_defaults_resolution import network_http_error
 from orchestrator.services.workspace_tier_policy import backend_from_override
 from shared.connectors.contract import AccessContext
 from shared.backend_kinds import LITE_BACKENDS
 from shared.expert_reference import ExpertReferenceConflict, resolve_expert_selection
+from shared.network_tiers import InvalidNetworkSettings, NetworkTierRefused
 from shared.runtime.core.loader import canonical_config_name
 
 logger = logging.getLogger(__name__)
@@ -1495,6 +1497,10 @@ async def resolve_thread_creation_plan(
     )
     if workspace_selection is not None:
         create_kwargs["workspace_selection"] = workspace_selection
+    if request_body.network_tier is not None:
+        # Decided in the INSERT's transaction (PostgresDB.create_thread).
+        create_kwargs["requested_network_tier"] = request_body.network_tier
+        create_kwargs["caller_is_admin"] = bool(user.get("is_admin"))
     if inline_expert is not None:
         create_kwargs["expert_row"] = selected_expert_row
     if protected_source is not None:
@@ -2214,6 +2220,8 @@ async def create_thread(
             status_code=409,
             detail="Connector policy changed while creating work; retry the request",
         ) from exc
+    except (NetworkTierRefused, InvalidNetworkSettings) as exc:
+        raise network_http_error(exc) from None
     except HTTPException:
         raise
     except Exception as e:

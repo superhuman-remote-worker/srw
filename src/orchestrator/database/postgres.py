@@ -172,6 +172,7 @@ from shared.deliverable_contract import (
     pr_repositories,
 )
 from shared.workspace_contract import (
+    REMOTE_WORKSPACE_BACKENDS,
     WorkspaceContractError,
     WORKSPACE_CONTRACT_CONTEXT_KEY,
     WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
@@ -4697,6 +4698,8 @@ class PostgresDB:
         expert_row: Mapping[str, Any] | None = None,
         conn: Any = None,
         harness_image: str | None = None,
+        requested_network_tier: str | None = None,
+        caller_is_admin: bool = False,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -4775,10 +4778,26 @@ class PostgresDB:
                 slot or double-claim a ticket. Passing a conn makes the caller
                 responsible for the transaction — this method opens none of
                 its own and does not retry.
+            requested_network_tier: The caller's own choice of network, or
+                None for the default. Every job's network is decided here,
+                in the INSERT's transaction (``shared.network_tiers``): a
+                job started by a job or session gets no more than the
+                narrower of its creator's and its project's network, a
+                lifecycle sub-job gets exactly its parent's, and anything
+                else the project's default, then the installation's.
+                Raises ``NetworkTierRefused`` (a 422 for the caller) and
+                ``InvalidNetworkSettings`` (the chart's values are broken).
+            caller_is_admin: The caller's shadow-aware ``is_admin``: an
+                administrator may choose a network wider than the project's
+                default, except for work that other work starts.
 
         Returns:
             Created job dict with id
         """
+        from shared.network_tiers import network_settings
+
+        # Read before any lock: broken chart values refuse every job alike.
+        network = network_settings()
         user_uuid = UUID(user_id) if user_id else None
         project_uuid = UUID(project_id) if project_id else None
         parent_uuid = UUID(parent_job_id) if parent_job_id else None
@@ -4967,9 +4986,36 @@ class PostgresDB:
                 materialized_user_uuid=user_uuid,
                 target_project_uuids=authority_project_uuids,
             )
+            from orchestrator.database.network_tiers import admit_network_tier
+
+            # Written in the INSERT: a later UPDATE of a running job can be
+            # refused (the open pinned idle guard).
+            network_choice = await admit_network_tier(
+                active_conn,
+                work="job",
+                settings=network,
+                project_id=project_uuid,
+                parent_job_id=parent_uuid,
+                created_by_thread_id=thread_uuid,
+                # Scholar and critic sub-jobs may run on their parent's pod.
+                same_workspace_as_creator=parent_uuid is not None
+                and runner_kind == "lifecycle",
+                requested=requested_network_tier,
+                caller_is_admin=caller_is_admin,
+                workspace_backend=_workspace_contract.assigned_backend,
+                # A generic-image Job's workspace runs under the manifest
+                # lane's own, public, network policy.
+                manifest_hosted=(execution_manifest or {}).get("harness_adapter")
+                == "generic"
+                and _workspace_contract.assigned_backend in REMOTE_WORKSPACE_BACKENDS,
+            )
+            context["workspace_sources"] = {
+                **(context.get("workspace_sources") or {}),
+                "network": network_choice.source,
+            }
             written = await active_conn.fetchrow(
                 """
-                INSERT INTO jobs (description, document_path, config_name, config_override, context, status, user_id, project_id, branch_name, parent_job_id, priority, repo_name, creation_order, worktree_path, delegation_context, expert_id, runner_kind, freeze_data, created_by_thread_id, wake_on_complete, origin, execution_lane, id, harness_image)
+                INSERT INTO jobs (description, document_path, config_name, config_override, context, status, user_id, project_id, branch_name, parent_job_id, priority, repo_name, creation_order, worktree_path, delegation_context, expert_id, runner_kind, freeze_data, created_by_thread_id, wake_on_complete, origin, execution_lane, id, harness_image, network_tier)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
                         COALESCE(
                             $22::text,
@@ -4979,8 +5025,8 @@ class PostgresDB:
                               FOR SHARE),
                             'pinned'
                         ),
-                        $23, NULLIF($24, ''))
-                RETURNING id, status, config_name, assigned_agent_id, user_id, project_id, parent_job_id, priority, branch_name, repo_name, created_at, updated_at, description, creation_order, worktree_path, expert_id, runner_kind, created_by_thread_id, wake_on_complete, origin, execution_lane
+                        $23, NULLIF($24, ''), $25)
+                RETURNING id, status, config_name, assigned_agent_id, user_id, project_id, parent_job_id, priority, branch_name, repo_name, created_at, updated_at, description, creation_order, worktree_path, expert_id, runner_kind, created_by_thread_id, wake_on_complete, origin, execution_lane, network_tier
                 """,
                 description,
                 document_path or document_dir,
@@ -5006,6 +5052,7 @@ class PostgresDB:
                 execution_lane,
                 job_uuid,
                 harness_image,
+                network_choice.tier,
             )
             if datasource_uuids:
                 await active_conn.executemany(
@@ -38458,6 +38505,8 @@ class PostgresDB:
         workspace_selection: Mapping[str, Any] | None = None,
         expert_row: Mapping[str, Any] | None = None,
         protected_source: Mapping[str, Any] | None = None,
+        requested_network_tier: str | None = None,
+        caller_is_admin: bool = False,
     ) -> str:
         """Create a thread with its complete connector selection in one row.
 
@@ -38482,7 +38531,17 @@ class PostgresDB:
         ``source_ref``, ``target_path``, ``backend_id``,
         ``backend_instance_id``, ``cloud_handle``), inserted in the same
         transaction, so a protected thread never exists without it.
+
+        The session's network is decided in the same transaction and written
+        in the INSERT (``shared.network_tiers``): ``requested_network_tier``
+        (the caller's own choice; None for the project's default, then the
+        installation's) may be wider than the project's default only when
+        ``caller_is_admin`` (the shadow-aware ``is_admin``). Raises
+        ``NetworkTierRefused`` and ``InvalidNetworkSettings``.
         """
+        from shared.network_tiers import network_settings
+
+        network = network_settings()
         if execution_lane not in ("pinned", "stateless"):
             raise ValueError(f"Unsupported thread execution lane: {execution_lane!r}")
         selected_uuids = _uuid_list(datasource_ids)
@@ -38633,14 +38692,35 @@ class PostgresDB:
                     materialized_user_uuid=materialized_user_uuid,
                     target_project_uuids=authority_project_uuids,
                 )
+                from orchestrator.database.network_tiers import admit_network_tier
+
+                try:
+                    session_backend = configured_workspace_backend(
+                        metadata.get("config_override")
+                    )
+                except WorkspaceContractError:
+                    session_backend = None
+                network_choice = await admit_network_tier(
+                    conn,
+                    work="session",
+                    settings=network,
+                    project_id=primary_project_uuid,
+                    requested=requested_network_tier,
+                    caller_is_admin=caller_is_admin,
+                    workspace_backend=session_backend,
+                )
+                metadata["workspace_sources"] = {
+                    **(metadata.get("workspace_sources") or {}),
+                    "network": network_choice.source,
+                }
                 row = await conn.fetchrow(
                     """
                     INSERT INTO threads (
                         user_id, project_id, config_name, permission_mode,
                         narration_mode, title, metadata, execution_lane,
-                        runtime_generation, ssh_handle
+                        runtime_generation, ssh_handle, network_tier
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
                     RETURNING id
                     """,
                     user_id,
@@ -38653,6 +38733,7 @@ class PostgresDB:
                     execution_lane,
                     created_runtime_generation,
                     mint_ssh_handle(),
+                    network_choice.tier,
                 )
                 if initial_event is not None:
                     await conn.execute(
@@ -60633,41 +60714,31 @@ class PostgresDB:
     async def get_workspace_network_tier(
         self, work_id: str, kind: str
     ) -> Optional[str]:
-        """Resolve the network_tier of the project that owns a job/thread.
+        """The network a job's or thread's workspace runs on.
 
-        Returns the bare tier string (e.g. ``'internet-only'``,
-        ``'home-allowed'``) or ``None`` if no project mapping exists.
-        The caller is responsible for applying its own default when the
-        result is ``None`` — keeping the DB layer free of policy.
+        The row's own ``network_tier`` (resolved when it was admitted), else
+        its project's default, else the installation's default
+        (``WORKSPACE_NETWORK_DEFAULT``): rows admitted before jobs and
+        threads had the column follow that chain. ``None`` for an unknown
+        kind, a malformed id or no such row. Broken chart values raise
+        ``InvalidNetworkSettings`` rather than guess a network.
 
         Args:
             work_id: Job or thread UUID as string.
             kind: ``'job'`` or ``'thread'``.
         """
+        from orchestrator.database.network_tiers import effective_network_tier
+        from shared.network_tiers import network_settings
+
         try:
             uuid_val = UUID(work_id)
         except ValueError:
             return None
-
-        if kind == "job":
-            query = (
-                "SELECT p.network_tier "
-                "FROM projects p JOIN jobs j ON j.project_id = p.id "
-                "WHERE j.id = $1"
-            )
-        elif kind == "thread":
-            query = (
-                "SELECT p.network_tier "
-                "FROM projects p JOIN threads t ON t.project_id = p.id "
-                "WHERE t.id = $1"
-            )
-        else:
+        if kind not in ("job", "thread"):
             return None
-
+        default = network_settings().default
         async with self.acquire() as conn:
-            row = await conn.fetchrow(query, uuid_val)
-
-        return row["network_tier"] if row else None
+            return await effective_network_tier(conn, uuid_val, kind, default=default)
 
     async def get_projects_for_user(
         self, user_id: str, limit: int = 100, statuses: List[str] | None = None
@@ -60798,7 +60869,10 @@ class PostgresDB:
             project_id: Project UUID
             **kwargs: Fields to update (name, description, goal, status,
                       default_config_name, default_config_override,
-                      nextcloud_folder_id)
+                      nextcloud_folder_id, network_tier). ``None`` leaves a
+                      field as it is, except ``network_tier=None``: that
+                      clears the project's default network to the
+                      installation's.
 
         Returns:
             True if updated, False if not found
@@ -60819,8 +60893,8 @@ class PostgresDB:
             "main_cloud_backend",
             "main_cloud_backend_instance_id",
             "main_cloud_folder_handle",
-            # Admin-only at the API layer (orchestrator/main.py update_project);
-            # listed here so the DB UPDATE path accepts it once authorized.
+            # Checked by the API layer (services/projects.py update_project);
+            # listed here so the DB UPDATE path accepts it once allowed.
             "network_tier",
         }
 
@@ -60829,7 +60903,9 @@ class PostgresDB:
         param_count = 0
 
         for key, value in kwargs.items():
-            if key not in allowed_fields or value is None:
+            if key not in allowed_fields:
+                continue
+            if value is None and key != "network_tier":
                 continue
             param_count += 1
             updates.append(f"{key} = ${param_count}")

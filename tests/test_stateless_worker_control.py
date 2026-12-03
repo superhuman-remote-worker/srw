@@ -424,7 +424,14 @@ async def test_create_job_sql_inherits_omitted_parent_lane(monkeypatch):
         "orchestrator.services.manifest_execution_snapshot.capture_execution",
         AsyncMock(),
     )
-    conn.fetchrow.return_value = {"id": UUID(JOB_ID), "execution_lane": "stateless"}
+    # The parent's row (its network is read before the INSERT) and the
+    # INSERT's RETURNING.
+    conn.fetchrow.return_value = {
+        "id": UUID(JOB_ID),
+        "execution_lane": "stateless",
+        "network_tier": "internet-only",
+        "project_id": None,
+    }
     db = _db_with_conn(conn)
 
     result = await db.create_job(description="child", parent_job_id=PARENT_ID)
@@ -434,8 +441,10 @@ async def test_create_job_sql_inherits_omitted_parent_lane(monkeypatch):
     assert "SELECT parent.execution_lane FROM jobs parent" in normalized
     assert "FOR SHARE" in normalized
     assert "COALESCE(" in sql
-    assert args[-3] is None
-    assert isinstance(args[-2], UUID)
+    # ... execution_lane, id, harness_image, network_tier
+    assert args[-4] is None
+    assert isinstance(args[-3], UUID)
+    assert args[-1] == "internet-only"
     assert result["execution_lane"] == "stateless"
 
 
@@ -451,8 +460,8 @@ async def test_create_job_explicit_lane_is_bound_and_invalid_lane_rejected(monke
     db = _db_with_conn(conn)
 
     await db.create_job(description="root", execution_lane="stateless")
-    assert conn.fetchrow.await_args.args[-3] == "stateless"
-    assert isinstance(conn.fetchrow.await_args.args[-2], UUID)
+    assert conn.fetchrow.await_args.args[-4] == "stateless"
+    assert isinstance(conn.fetchrow.await_args.args[-3], UUID)
 
     with pytest.raises(ValueError):
         await db.create_job(description="bad", execution_lane="future")

@@ -341,6 +341,8 @@ class TestCreateThread:
         conn.fetchrow = AsyncMock(
             return_value={"id": UUID("aaaaaaaa-1111-2222-3333-444444444444")}
         )
+        # The project's network column: the installation's default.
+        conn.fetchval = AsyncMock(return_value=None)
         db = _make_db_with_conn(conn)
 
         await db.create_thread(

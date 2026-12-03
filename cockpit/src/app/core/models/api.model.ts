@@ -2834,6 +2834,8 @@ export interface JobCreateRequest {
   /** Overrides the Expert's `phases` setting for this job. API callers only:
    *  the Cockpit's form never sends it. */
   phases?: boolean;
+  /** The job's network; omitted means the project's default, then the installation's. */
+  network_tier?: 'no-internet' | 'internet-only' | 'home-allowed';
 }
 
 /**

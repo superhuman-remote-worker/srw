@@ -29,6 +29,7 @@ from orchestrator.security.csrf import CSRFMiddleware
 from orchestrator.services.gitea import GiteaPathError
 from orchestrator.services.project_status import PROJECT_DELETING_DETAIL
 from shared.anti_framing import TrustedParentAntiFramingMiddleware
+from shared.network_tiers import InvalidNetworkSettings, NetworkTierRefused
 from shared.runtime.core.model_registry import UnknownModelError
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,24 @@ async def gitea_path_error_handler(
     ``/repo/contents`` proxies.
     """
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+async def network_tier_error_handler(
+    request: Request, exc: NetworkTierRefused | InvalidNetworkSettings
+) -> JSONResponse:
+    """A job's or session's network refused where it is created: 422, or 503
+    for broken chart values.
+
+    ``PostgresDB.create_job`` and ``create_thread`` decide every network, so
+    the refusal can come from any route that creates work. The admission
+    funnels translate it themselves; this covers any other route it reaches.
+    """
+    from orchestrator.services.workspace_defaults_resolution import (
+        network_http_error,
+    )
+
+    error = network_http_error(exc)
+    return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
 
 
 #: The fence trigger's constraint (``services.project_deletion``).
@@ -295,6 +314,8 @@ def install(app: FastAPI) -> None:
 
     app.add_exception_handler(UnknownModelError, unknown_model_handler)
     app.add_exception_handler(GiteaPathError, gitea_path_error_handler)
+    app.add_exception_handler(NetworkTierRefused, network_tier_error_handler)
+    app.add_exception_handler(InvalidNetworkSettings, network_tier_error_handler)
     app.add_exception_handler(
         asyncpg.CheckViolationError, project_deletion_fence_handler
     )
