@@ -393,16 +393,16 @@ async def resolve_subjob_inherited_workspace(
     ``worktree_path``; it must never provision its own.
 
     The parent's own row decides first: a parent workspace that
-    ``job_workspace_needs_wake`` names (asleep, not restored, held, or under
-    an open release record) goes through ``wake_job_workspace`` before it can
-    be overlaid, so a subjob never rides a parent Pod whose restore marker is
-    set. While the wake answers ``WAKING`` or ``RELEASING`` the subjob waits,
-    and ``INHERIT_WORKSPACE_MAX_WAIT_S`` does not fail it; after ``READY``
-    the parent's row is read again. The wake is asked with ``inline=False``:
-    most callers (the dispatcher's ready lane, the claim, control and
-    delivery paths) are not the dispatcher's mutation lane, and the one that
-    is (a promoted scholar's step) does not need the restore awaited. The
-    wake restores the workspace only; it neither resumes the parent's agent
+    ``job_workspace_needs_wake`` names (asleep, not restored, held, or under an
+    open release record of its current Pod) goes through ``wake_job_workspace``
+    before it can be overlaid, so a subjob never rides a parent Pod whose
+    restore marker is set. While the wake answers ``WAKING`` or ``RELEASING``
+    the subjob waits, and ``INHERIT_WORKSPACE_MAX_WAIT_S`` does not fail it;
+    after ``READY`` the parent's row is read again. The wake is asked with
+    ``inline=False``: most callers (the dispatcher's ready lane, the claim,
+    control and delivery paths) are not the dispatcher's mutation lane, and the
+    one that is (a promoted scholar's step) does not need the restore awaited.
+    The wake restores the workspace only; it neither resumes the parent's agent
     nor changes its status. A finished parent's workspace is not woken.
 
     Returns one of:

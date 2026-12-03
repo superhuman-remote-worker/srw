@@ -276,13 +276,13 @@ class JobAssignmentOperations:
         """Hand a job whose own workspace needs the wake to the dispatcher.
 
         Its workspace is asleep, not restored (a failed restore leaves a
-        ``ready`` Pod with an address, which the live path would claim and
-        post to the agent), held, or under an open release record. This is
-        the path of a job without a live workspace, except that the workspace
-        record is kept for the wake (moving a restore's live Pod out of the
-        context is refused) and no completion-control claim is taken, as the
-        Resume control does. The requested agent is not reserved, and a held
-        restore stays held: only Resume restores it again.
+        ``ready`` Pod with an address, which the live path would claim and post
+        to the agent), held, or under an open release record of its current
+        Pod. This is the path of a job without a live workspace, except that
+        the workspace record is kept for the wake (moving a restore's live Pod
+        out of the context is refused) and no completion-control claim is
+        taken, as the Resume control does. The requested agent is not reserved,
+        and a held restore stays held: only Resume restores it again.
         """
         dependencies = self.dependencies
         if dependencies.completion_commands_enabled() or job["status"] != "created":

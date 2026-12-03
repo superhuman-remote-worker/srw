@@ -1090,9 +1090,9 @@ class JobControlOperations:
 
         ``job`` is the job's own row. Its own workspace may be asleep, not
         restored (a failed restore leaves a ``ready`` Pod with an address),
-        held, or under an open release record whose quiesce may still be
-        stopping its processes: no control may hand it to an agent or make
-        its worker batch runnable. The job is queued with its workspace
+        held, or under an open release record of its current Pod whose quiesce
+        may still be stopping its processes: no control may hand it to an agent
+        or make its worker batch runnable. The job is queued with its workspace
         record kept, which the wake works from: on the stateless lane through
         the workspace preflight, whose worker batch stays closed until the
         dispatcher's wake answers READY and the leader admits the job; on the
@@ -1890,12 +1890,13 @@ class JobControlOperations:
             # The job's own workspace is asleep, not restored (the Pod a failed
             # restore leaves is ``ready`` with an address, which the live path
             # below would hand to the agent directly), held, or under an open
-            # release record. Neither the missing-workspace branch nor the live
-            # path below may take it: the dispatcher's wake restores it or drops
-            # the record first, its preflight gives the workspace its
-            # credentials back, and the delivery carries the notice. The
-            # workspace record is kept; the wake works from it. This is the
-            # Resume control: a held restore is reset and tried again.
+            # release record of its current Pod. Neither the missing-workspace
+            # branch nor the live path below may take it: the dispatcher's wake
+            # restores it or drops the record first, its preflight gives the
+            # workspace its credentials back, and the delivery carries the
+            # notice. The workspace record is kept; the wake works from it.
+            # This is the Resume control: a held restore is reset and tried
+            # again.
             wake_queue = await self._queue_for_workspace_wake(
                 job_id,
                 job,

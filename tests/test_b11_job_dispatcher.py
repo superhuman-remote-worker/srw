@@ -1830,16 +1830,22 @@ class TestWorkspaceWake:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("workspace", "warned"),
+        ("workspace", "marker"),
         [
-            ({"status": "failed", "_snapshot_restore_required": True}, True),
-            ({"status": "deleted", "_snapshot_restore_required": True}, True),
-            ({"status": "suspended"}, False),
+            ({"status": "failed", "_snapshot_restore_required": True}, "set"),
+            ({"status": "deleted", "_snapshot_restore_required": True}, "set"),
+            ({"status": "suspended"}, "not set"),
+            ({"status": "restoring"}, "not set"),
         ],
-        ids=["failed-marker", "deleted-marker", "suspended-no-marker"],
+        ids=[
+            "failed-marker",
+            "deleted-marker",
+            "suspended-no-marker",
+            "restoring-no-marker",
+        ],
     )
-    async def test_dispatcher_warns_when_a_marked_workspace_cannot_be_woken(
-        self, monkeypatch, no_dispatcher_error, workspace, warned
+    async def test_dispatcher_warns_for_every_job_it_keeps_waiting_for_an_unavailable_workspace(
+        self, monkeypatch, no_dispatcher_error, workspace, marker
     ):
         job = _sandbox_job("j1", workspace)
         store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
@@ -1859,11 +1865,9 @@ class TestWorkspaceWake:
             and r.levelno == logging.WARNING
             and "cannot be woken" in r.getMessage()
         ]
-        if warned:
-            [message] = warnings
-            assert "j1" in message and repr(workspace["status"]) in message
-        else:
-            assert warnings == []
+        [message] = warnings
+        assert "j1" in message and repr(workspace["status"]) in message
+        assert f"restore marker {marker}" in message
         self._kept_queued(store, ensure)
 
 

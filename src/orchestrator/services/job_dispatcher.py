@@ -882,9 +882,10 @@ async def _preflight_job(
         return None
 
     # The job's own workspace may be asleep, being put to sleep, not restored,
-    # held, or under an open release record: the wake decides before the step
-    # chooses its VM, sandbox or pre-assigned branch, because an attested
-    # ready Pod takes the pre-assigned branch whatever its restore marker says.
+    # held, or under an open release record of its current Pod: the wake
+    # decides before the step chooses its VM, sandbox or pre-assigned branch,
+    # because an attested ready Pod takes the pre-assigned branch whatever its
+    # restore marker says.
     # The job stays queued until the wake answers READY; this also holds a
     # stateless job back from admission. A restore this pass starts runs
     # inline in this application's mutation task and drains with it. The
@@ -896,17 +897,17 @@ async def _preflight_job(
     if job_workspace_needs_wake(job):
         wake = await wake_job_workspace(job_id, dependencies=dependencies, inline=True)
         if wake.state is not WakeState.READY:
-            own_workspace = _get_container_context(job)
-            if (
-                wake.state is WakeState.UNAVAILABLE
-                and own_workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
-            ):
-                # No status write and no failed job: the job stays queued.
+            if wake.state is WakeState.UNAVAILABLE:
+                # No status write and no failed job: the job stays queued,
+                # and nothing will wake it without a person.
+                own_workspace = _get_container_context(job)
+                marker = own_workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY)
                 logger.warning(
-                    "Dispatcher: job %s keeps waiting: its workspace (status %r) "
-                    "is not restored and cannot be woken",
+                    "Dispatcher: job %s keeps waiting: its workspace (status %r, "
+                    "restore marker %s) cannot be woken",
                     job_id,
                     own_workspace.get("status"),
+                    "set" if marker is True else "not set",
                 )
             return None
 

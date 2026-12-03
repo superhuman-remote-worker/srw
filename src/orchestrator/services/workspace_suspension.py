@@ -1340,12 +1340,13 @@ class WorkspaceSuspensionService:
         suspension by the Pod it retired; a restore reservation by the
         suspension it was made for), at most
         :data:`RESTORE_SOURCE_MAX_STEPS` Pods put back to sleep. A link that
-        cannot be read, a reservation that is not this suspension's restore
-        or whose restore finished ``ready``, a suspension that is not
-        settled, a Pod
-        seen twice, or a longer chain gives None: the restore then has no
-        expected checksum. A is returned only when the chain reaches the
-        restore's own suspension or reservation.
+        is missing or does not parse, a reservation that is not this
+        suspension's restore or whose restore finished ``ready``, a
+        suspension that is not settled, a Pod seen twice, or a longer chain
+        gives None: the restore then has no expected checksum. A read that
+        raises is not caught here: it propagates, and the restore fails and
+        counts the attempt as ``"restore exception"``. A is returned only
+        when the chain reaches the restore's own suspension or reservation.
         """
         record = idle_release_from_context(context)
         if record is None or record.phase != "released":

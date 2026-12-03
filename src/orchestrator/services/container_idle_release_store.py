@@ -13,9 +13,11 @@ it.
 
 Every time here is the database's clock (``clock_timestamp()``), read in the
 transaction that uses it. Writes touch only these two keys of ``context``,
-except that a drop which may have stopped the workspace's processes also arms
-the agent's notice in ``context.workspace_restore``
-(:mod:`orchestrator.services.job_workspace_restore_record`). The idle episode
+except that a drop which may have stopped the processes of the workspace the
+agent works in (the job's current Pod, not a VM-tier job's leftover
+container) also arms the agent's "kept" notice in ``context.workspace_restore``
+(:mod:`orchestrator.services.job_workspace_restore_record`), unless a
+"restored" notice is still pending there. The idle episode
 and ``workspace_idle_revision`` move only through
 :func:`shared.workspace_idle_store.apply_idle_transition_on_conn`, and only
 when a finished release ends its own Pod's episode. Nothing here reads the
@@ -588,7 +590,9 @@ async def abandon_idle_release(
     (:func:`job_needs_vm`; the container a VM-tier job ran in before its
     upgrade is not where its agent works). A record of another Pod (the job
     was restored into a new one) or of a VM-tier job's leftover container is
-    dropped the same way and arms nothing.
+    dropped the same way and arms nothing. A "restored" notice the agent was
+    not told yet is left as it is (ruling S37): that restore lost files, so
+    "Its files are unchanged" would be false.
     """
     job_uuid = _job_uuid(job_id)
     async with pool.acquire() as conn, conn.transaction():

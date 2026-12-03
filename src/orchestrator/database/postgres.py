@@ -37368,11 +37368,11 @@ class PostgresDB:
         refuses held rows as a backstop.
 
         A job whose own workspace needs the wake (asleep, not restored, held,
-        or under an open release record) as its row stands under this
-        transaction's lock is queued the same way, with its worker batch
-        held for the leader's preflight instead of made runnable: the caller
-        decided on a row it read earlier, and a release recorded since then
-        (``record_idle_release`` takes the same lock) is seen here. The
+        or under an open release record of its current Pod) as its row stands
+        under this transaction's lock is queued the same way, with its worker
+        batch held for the leader's preflight instead of made runnable: the
+        caller decided on a row it read earlier, and a release recorded since
+        then (``record_idle_release`` takes the same lock) is seen here. The
         dispatcher's preflight asks the wake and admits the job once its
         workspace is back. The answer is True as for any queued resume.
         """

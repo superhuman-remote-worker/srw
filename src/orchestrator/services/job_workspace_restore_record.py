@@ -4,8 +4,11 @@
 container workspace and carries a one-time notice for the job's agent:
 
 - ``attempts``, ``last_error``, ``held`` and ``held_at``: the restores that
-  failed since the last success. At the attempt limit the record is held: no
-  further restore runs until a person retries (:func:`reset_restore_hold`).
+  failed since the last success. At the attempt limit the record is held.
+  This module only records the hold; the wake reads it and answers ``HELD``
+  without starting a restore (``orchestrator.services.job_workspace_wake``),
+  until the Resume control, the only caller of :func:`reset_restore_hold`,
+  resets it.
   ``last_error`` is a fixed string, never exception text; the job API tells
   some of them apart (:data:`RESTORE_STORE_UNAVAILABLE`,
   :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`).
@@ -128,8 +131,10 @@ async def record_restore_attempt(
     the job has none) and ``last_error`` becomes ``error``, cut to 300
     characters. Once ``attempts`` reaches ``max_attempts`` (below 1 counts as
     1) the record is ``held``; ``held_at`` is the moment it first became
-    held. Returns the stored record, or an empty dict when the job does not
-    exist.
+    held. A held record stops restores only because the wake reads it and
+    answers ``HELD``; only the Resume control resets it
+    (:func:`reset_restore_hold`). Returns the stored record, or an empty dict
+    when the job does not exist.
     """
     job_uuid = _job_uuid(job_id)
     limit = max(1, int(max_attempts))
