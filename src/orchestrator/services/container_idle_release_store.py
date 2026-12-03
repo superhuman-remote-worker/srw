@@ -744,17 +744,28 @@ async def due_idle_release_job_ids(
 ) -> list[str]:
     """Which of ``job_ids`` get a release turn, in the order to offer them.
 
-    First the jobs holding an open record (one that parses and whose phase is
-    not ``released``), oldest record first, whatever their leases, so an
-    interrupted release is finished or dropped. Then the jobs whose
-    ``kubernetes`` episode was entered at least ``wait_seconds`` ago, oldest
-    first, leaving out a job with a live access lease, one whose last access
-    (``max(COALESCE(closed_at, expires_at))`` over its leases) is less than
-    ``wait_seconds`` ago, and one whose last release was dropped less than
-    ``wait_seconds`` ago. One read-only statement without locks; ids that
-    are not UUIDs are left out, and without a valid id there is no query. A
-    pre-filter only: :func:`record_idle_release` stays the authority. The
-    ids are returned as the caller gave them.
+    A job is due when its ``kubernetes`` episode was entered at least
+    ``wait_seconds`` ago, leaving out a job with a live access lease, one
+    whose last access (``max(COALESCE(closed_at, expires_at))`` over its
+    leases) is less than ``wait_seconds`` ago, and one whose last release
+    was dropped less than ``wait_seconds`` ago. The ids come in three groups:
+
+    1. the jobs holding an open record (one that parses and whose phase is
+       not ``released``), oldest record first, whatever their leases, so an
+       interrupted release is finished or dropped;
+    2. the due jobs not tried in their current episode, oldest episode
+       first;
+    3. the due jobs whose release was dropped in their current episode (a
+       ``last_idle_release`` that was abandoned at or after the episode was
+       entered), least recently dropped first, so a job whose release keeps
+       being dropped never holds back one not yet tried, and such jobs take
+       their turns in rotation.
+
+    Ties go by id; every time is the database's clock. One read-only
+    statement without locks; ids that are not UUIDs are left out, and
+    without a valid id there is no query. A pre-filter only:
+    :func:`record_idle_release` stays the authority. The ids are returned as
+    the caller gave them.
     """
     wait = _wait(wait_seconds)
     given: dict[UUID, str] = {}
@@ -794,7 +805,7 @@ async def due_idle_release_job_ids(
             list(given),
         )
     open_records: list[tuple[datetime, str, str]] = []
-    due: list[tuple[datetime, str, str]] = []
+    due: list[tuple[bool, datetime, str, str]] = []
     for row in rows:
         job_id = given[row["id"]]
         record = idle_release_from_context({IDLE_RELEASE_KEY: _decoded(row["record"])})
@@ -811,11 +822,16 @@ async def due_idle_release_job_ids(
         last_access_at = row["last_access_at"]
         if last_access_at is not None and now < last_access_at + wait:
             continue
+        tried_at = None
         if row["last_outcome"] == "abandoned":
             dropped_at = _stored_time(row["last_finished_at"])
             if dropped_at is not None and now < dropped_at + wait:
                 continue
-        due.append((entered_at, str(row["id"]), job_id))
+            if dropped_at is not None and dropped_at >= entered_at:
+                tried_at = dropped_at
+        due.append(
+            (tried_at is not None, tried_at or entered_at, str(row["id"]), job_id)
+        )
     return [job_id for *_, job_id in sorted(open_records) + sorted(due)]
 
 

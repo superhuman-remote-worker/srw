@@ -579,6 +579,75 @@ async def test_due_ids_leave_out_a_job_soon_after_its_last_access(db):
     ) == [str(job_id)]
 
 
+async def drop(db, job_id):
+    """Record a release of the job and drop it at once."""
+    record = await record_idle_release(db, job_id=job_id, wait_seconds=SAME_CLOCK_WAIT)
+    assert isinstance(record, IdleReleaseRecord)
+    assert await abandon_idle_release(
+        db,
+        job_id=job_id,
+        release_id=record.release_id,
+        reason="identity_changed",
+        durations_ms={},
+    )
+
+
+@pytest.mark.asyncio
+async def test_due_ids_put_a_job_never_tried_before_one_whose_release_was_dropped(db):
+    job_a = await entered_job(db)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+    job_b = await entered_job(db)
+    await drop(db, job_a)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+
+    assert await due_idle_release_job_ids(
+        db, job_ids=[str(job_a), str(job_b)], wait_seconds=SAME_CLOCK_WAIT
+    ) == [str(job_b), str(job_a)]
+
+
+@pytest.mark.asyncio
+async def test_due_ids_offer_jobs_whose_releases_keep_failing_least_recently_dropped_first(
+    db,
+):
+    # C3 has the oldest episode.
+    job_c3 = await entered_job(db)
+    job_c2 = await entered_job(db)
+    job_c1 = await entered_job(db)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+    for job_id in (job_c1, job_c2, job_c3):
+        await drop(db, job_id)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+    ids = [str(job_c3), str(job_c2), str(job_c1)]
+
+    assert await due_idle_release_job_ids(
+        db, job_ids=ids, wait_seconds=SAME_CLOCK_WAIT
+    ) == [str(job_c1), str(job_c2), str(job_c3)]
+
+    await drop(db, job_c1)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+    assert await due_idle_release_job_ids(
+        db, job_ids=ids, wait_seconds=SAME_CLOCK_WAIT
+    ) == [str(job_c2), str(job_c3), str(job_c1)]
+
+
+@pytest.mark.asyncio
+async def test_due_ids_count_a_drop_only_in_the_episode_it_happened_in(db):
+    job_a = await entered_job(db)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+    await drop(db, job_a)
+    await set_status(db, job_a, "processing")
+    assert await reconcile(db, job_a) == "exited"
+    await set_status(db, job_a, "pending_review")
+    assert await reconcile(db, job_a) == "entered"
+    job_c = await entered_job(db)
+    await asyncio.sleep(SAME_CLOCK_ELAPSED)
+
+    # The drop came before A's current episode: A was not tried in it.
+    assert await due_idle_release_job_ids(
+        db, job_ids=[str(job_c), str(job_a)], wait_seconds=SAME_CLOCK_WAIT
+    ) == [str(job_a), str(job_c)]
+
+
 @pytest.mark.asyncio
 async def test_due_ids_need_no_query_without_a_valid_id(db):
     class NoPool:
