@@ -34,6 +34,7 @@ from uuid import UUID, uuid4
 from orchestrator.services.job_workspace_restore_record import (
     record_kept_after_release_on_conn,
 )
+from orchestrator.services.job_workspace_runtime import job_needs_vm
 from orchestrator.services.workspace_access_leases import read_access_state_on_conn
 from shared.container_idle_wait import (
     container_job_runtime_identity,
@@ -236,26 +237,28 @@ def _durations(durations_ms: Any) -> dict[str, int]:
 
 async def _locked_release(
     conn, job_uuid: UUID, release_id: str
-) -> tuple[IdleReleaseRecord, dict, Any] | None:
-    """The job's record, its stored document and the row, under the row lock.
+) -> tuple[IdleReleaseRecord, dict, Any, dict] | None:
+    """The job's record, its stored document, the row and its decoded
+    context, under the row lock.
 
+    The row has ``config_override`` beside the context, which
+    :func:`job_needs_vm` reads for a job without a stamped contract.
     ``None`` when the stored record does not parse or is not
     ``release_id``'s.
     """
     row = await conn.fetchrow(
-        "SELECT context->'idle_release' AS record,"
-        "context->'workspace_container' AS workspace,"
+        "SELECT context,config_override,"
         "workspace_idle_revision,workspace_idle_episode "
         "FROM jobs WHERE id=$1 FOR UPDATE",
         job_uuid,
     )
     if row is None:
         return None
-    document = _decoded(row["record"])
-    record = idle_release_from_context({IDLE_RELEASE_KEY: document})
+    context = _decoded(row["context"])
+    record = idle_release_from_context(context)
     if record is None or record.release_id != str(release_id):
         return None
-    return record, document, row
+    return record, context[IDLE_RELEASE_KEY], row, context
 
 
 async def _shared_child_exists(conn, job_uuid: UUID, pod_name: Any) -> bool:
@@ -578,16 +581,23 @@ async def abandon_idle_release(
     When the drop may have stopped the workspace's processes (phase
     ``quiesced`` or later, the reason ``interrupted``, or a ``quiesce_``
     reason other than ``quiesce_refused``), the same transaction arms the
-    agent's "kept" notice (:func:`record_kept_after_release_on_conn`).
+    agent's "kept" notice (:func:`record_kept_after_release_on_conn`), but
+    only about the workspace the agent works in: the record names the job's
+    current Pod (:func:`open_release_of_current_pod`, on the row read under
+    the lock) and the job's contract does not assign the VM tier
+    (:func:`job_needs_vm`; the container a VM-tier job ran in before its
+    upgrade is not where its agent works). A record of another Pod (the job
+    was restored into a new one) or of a VM-tier job's leftover container is
+    dropped the same way and arms nothing.
     """
     job_uuid = _job_uuid(job_id)
     async with pool.acquire() as conn, conn.transaction():
         locked = await _locked_release(conn, job_uuid, release_id)
         if locked is None:
             return False
-        record, document, row = locked
+        record, document, row, context = locked
         if record.phase == "released" or _settle_admitted(
-            record, _decoded(row["workspace"])
+            record, context.get("workspace_container")
         ):
             return False
         now = await conn.fetchval("SELECT clock_timestamp()")
@@ -604,7 +614,13 @@ async def abandon_idle_release(
             job_uuid,
             json.dumps(last),
         )
-        if _processes_may_have_been_stopped(record.phase, str(reason)):
+        if (
+            _processes_may_have_been_stopped(record.phase, str(reason))
+            and open_release_of_current_pod(context) is not None
+            and not job_needs_vm(
+                {"config_override": row["config_override"], "context": context}
+            )
+        ):
             await record_kept_after_release_on_conn(conn, job_id=str(job_uuid))
         return True
 
@@ -635,7 +651,7 @@ async def finish_idle_release(
         locked = await _locked_release(conn, job_uuid, release_id)
         if locked is None:
             return
-        record, document, row = locked
+        record, document, row, _context = locked
         if record.phase == "released":
             return
         await _end_the_released_pods_episode(

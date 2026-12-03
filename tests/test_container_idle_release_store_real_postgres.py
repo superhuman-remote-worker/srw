@@ -1086,6 +1086,90 @@ async def test_abandon_drops_an_early_record_on_a_pod_another_cleanup_retires(db
     assert (last["outcome"], last["reason"]) == ("abandoned", "interrupted")
 
 
+@pytest.mark.asyncio
+async def test_abandon_of_a_record_of_another_pod_arms_no_notice(db):
+    # The job was restored into a new Pod while the record of the old one
+    # stayed. Dropping that record says nothing to the agent: the processes
+    # the old release may have stopped ran in a Pod the agent no longer uses.
+    job_id, record = await recorded_job(db)
+    await move_to_a_new_pod(db, job_id)
+
+    assert await abandon(db, job_id, record)
+
+    context = (await job_row(db, job_id))["context"]
+    assert "idle_release" not in context
+    last = context["last_idle_release"]
+    assert (last["release_id"], last["outcome"], last["reason"]) == (
+        record.release_id,
+        "abandoned",
+        "interrupted",
+    )
+    assert "workspace_restore" not in context
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "phase, reason", [("recorded", "interrupted"), ("captured", "person_acted")]
+)
+async def test_abandon_of_a_record_of_the_current_pod_arms_the_kept_notice(
+    db, phase, reason
+):
+    job_id, record = await recorded_job(db)
+    if phase != "recorded":
+        await advance_to(db, job_id, record, phase)
+
+    assert await abandon_idle_release(
+        db,
+        job_id=job_id,
+        release_id=record.release_id,
+        reason=reason,
+        durations_ms={},
+    )
+
+    context = (await job_row(db, job_id))["context"]
+    assert context["last_idle_release"]["release_id"] == record.release_id
+    assert context["workspace_restore"]["source"] == "kept"
+    assert context["workspace_restore"]["notice_pending"] is True
+
+
+#: The contract ``_upgrade_job_to_vm_internal`` writes.
+VM_UPGRADE_CONTRACT = {
+    "version": 1,
+    "requested_backend": "vm",
+    "assigned_backend": "vm",
+    "assignment_source": "operator_vm_upgrade",
+}
+
+
+@pytest.mark.asyncio
+async def test_abandon_of_a_vm_tier_jobs_release_arms_no_notice(db):
+    # The job was upgraded to a VM; the container it ran in before is left
+    # over until the job ends. Release admission has no tier test, so that
+    # container can get a release record; dropping it says nothing to the
+    # agent, which works in the VM.
+    job_id = await waiting_job(db)
+    await db.execute(
+        "UPDATE jobs SET config_override=$2::jsonb,"
+        "context=context || $3::jsonb WHERE id=$1",
+        job_id,
+        json.dumps({"workspace": {"backend": "vm"}}),
+        json.dumps(
+            {"_workspace_contract": VM_UPGRADE_CONTRACT, "vm": {"requested": True}}
+        ),
+    )
+    assert await reconcile(db, job_id) == "entered"
+    await asyncio.sleep(ELAPSED)
+    record = await record_idle_release(db, job_id=str(job_id), wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord)
+
+    assert await abandon(db, job_id, record)
+
+    context = (await job_row(db, job_id))["context"]
+    assert context["last_idle_release"]["release_id"] == record.release_id
+    assert context["last_idle_release"]["outcome"] == "abandoned"
+    assert "workspace_restore" not in context
+
+
 # --- finish_idle_release ---------------------------------------------------
 
 DURATIONS = {"quiesce": 1, "capture": 2, "verify": 3, "settle": 4}
