@@ -3725,8 +3725,10 @@ workspace:
   # selects workspace pods carrying the matching `srw.io/network-tier:
   # <name>` label. The orchestrator writes that label from the Job's or
   # Session's tier, fixed at admission: its own choice, else its Project's
-  # default, else workspace.defaults.network. It refuses a tier that this
-  # installation does not render. A workspace pod whose label names no
+  # default, else workspace.defaults.network. A Job that another Job or a
+  # Session starts gets no more than the narrower of its creator's tier and
+  # its Project's default. It refuses a tier that this installation does not
+  # render. A workspace pod whose label names no
   # rendered tier matches only the fallback deny policy and reaches nothing.
   #
   # The tiers are ordered by reach: no-internet (cluster services and

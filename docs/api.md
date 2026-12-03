@@ -194,6 +194,16 @@ as `network_tier` and where it came from as `network_tier_source`:
 Both are `null` for a job or session created before jobs and sessions had a
 network of their own. `GET /api/jobs` does not return them.
 
+The same two reads return `workspace_network_verified_at`: the time the
+workspace's [start-up check](security-model.md#the-start-up-check) saw its
+network policy in force. It is `null` when the check is switched off, when the
+workspace has no pod of its own or is a VM, and when the installation does not
+track the start-up stage (`orchestrator.containerStartupStageAuthority.enabled`,
+off by default). A workspace that fails the check does not start: with the
+start-up stage tracked, the job or session shows the reason
+`network_policy_unenforced` or `network_gate_unreachable`; otherwise the job
+fails and its error carries the reason.
+
 A project's default is `network_tier` on `PATCH /api/projects/{id}`. A project
 owner may set a network that reaches no more than the installation's default;
 an admin may set any network the installation has. `{"network_tier": null}`
