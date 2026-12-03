@@ -858,7 +858,9 @@ def child_tool_config(
     A child runs inside its parent's run, on its workspace, with no dispatch
     of its own, so everything the run resolved reaches it from the parent's
     tool config: the web providers and the proxy (``research``), the shell
-    and browser settings, the cloud mount, image generation. The child sets
+    and browser settings, the cloud mount, image generation, and the run's
+    network (``network``), which is what makes a child of work without public
+    internet refuse its web tools as its parent does. The child sets
     only its identity (``CHILD_IDENTITY_KEYS``) and its skill list. Its
     model, prompt, tools, limits, write policy and isolation are typed
     fields of its own config and never pass through this dict.
