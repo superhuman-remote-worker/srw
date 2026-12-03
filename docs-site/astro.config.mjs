@@ -92,6 +92,7 @@ export default defineConfig({
 						'project-loops',
 						'api',
 						'cli',
+						'reproducing-a-job',
 					],
 				},
 				{
@@ -112,6 +113,7 @@ export default defineConfig({
 					items: [
 						'architecture',
 						'cli-reference',
+						'run-record-format',
 						{ label: 'Helm values', link: '/reference/helm-values/' },
 						{
 							label: 'Helm chart guide',

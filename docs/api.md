@@ -143,6 +143,7 @@ then moves to `processing` and ends as `completed`, `failed`, `cancelled`, or
 |---|---|
 | `GET /api/jobs` | Lists the jobs you can see. Filter with `status`, `origin` or `project_id` (each can repeat); `search` matches the task text, the name and the start of the ID. |
 | `GET /api/jobs/{id}` | Returns one job, including its `status`, its network (`network_tier`) and where that came from (`network_tier_source`, see [Network](#network)). |
+| `GET /api/jobs/{id}/run-record` | Downloads the job's run record: its configuration, each start's software and connectors, and what the model received, as one JSON document with a digest. See [Reproducing a job](reproducing-a-job.md). |
 | `GET /api/jobs/{id}/progress` | Returns the job's progress and `status`. `held_by` is `null` unless the job waits for an explicit resume (for example after a pause); a `paused` job without it is picked up again by itself. |
 | `PATCH /api/jobs/{id}` | Renames the job. Body: `{"title": "…"}`, at most 200 characters; `{"title": null}` removes the name. The task text (`description`) does not change. |
 | `PUT /api/jobs/{id}/pause` | Pauses the job. It stays paused until you resume it. |

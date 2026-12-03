@@ -55,6 +55,9 @@ the site; edit it on GitHub and the site follows.
   automations from n8n, Zapier, scripts or curl.
 - [srw CLI](cli.md) — install the command-line client, log in, keep
   configuration as files and run jobs from a terminal or a pipeline.
+- [Reproducing a job](reproducing-a-job.md) — download the run record of a
+  job or a session, check its digest, and see what it holds and what it
+  cannot.
 
 ## Operations
 
@@ -71,6 +74,8 @@ the site; edit it on GitHub and the site follows.
 - [srw CLI reference](cli-reference.md) — every command, flag, example and
   environment variable of the command-line client, generated from the
   program.
+- [Run record format](run-record-format.md) — the `srw/run-record-v1`
+  document field by field, with its byte, ordering and timestamp rules.
 - [Helm values](https://docs.superhuman-remote-worker.com/reference/helm-values/)
   — every chart value with type, default and description, generated from
   [`helm/values.yaml`](../helm/values.yaml) and
