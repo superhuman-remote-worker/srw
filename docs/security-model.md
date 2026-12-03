@@ -513,13 +513,14 @@ workspace does not start. There are two reasons:
   answer.
 
 How the reason reaches you depends on one orchestrator setting,
-`orchestrator.containerStartupStageAuthority.enabled` (off by default):
+`orchestrator.containerStartupStageAuthority.enabled` (on in the chart's values):
 
 - **On:** the job or session shows the reason in the Cockpit and in its API
   read, and stays in that state until you cancel it or end the session. A
-  workspace that passed its check records the time, returned as
+  new job's workspace that passed its check records the time, returned as
   `workspace_network_verified_at` by `GET /api/jobs/{id}` and
-  `GET /api/persistent/threads/{id}`.
+  `GET /api/persistent/threads/{id}`. A session's workspace, an IDE pod and
+  a reattached or restored workspace may show `null` although they passed.
 - **Off:** the job fails, and its error says "The workspace was not started:
   the cluster did not enforce its network policy in time…" (or the text for
   an unreachable probe). No pass time is recorded.

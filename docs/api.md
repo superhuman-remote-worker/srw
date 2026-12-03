@@ -199,7 +199,10 @@ workspace's [start-up check](security-model.md#the-start-up-check) saw its
 network policy in force. It is `null` when the check is switched off, when the
 workspace has no pod of its own or is a VM, and when the installation does not
 track the start-up stage (`orchestrator.containerStartupStageAuthority.enabled`,
-off by default). A workspace that fails the check does not start: with the
+on in the chart's values). SRW records it when it creates a job's workspace; a
+session's workspace, an IDE pod and a reattached or restored workspace may
+show `null` although their check passed. A workspace that fails the check does
+not start: with the
 start-up stage tracked, the job or session shows the reason
 `network_policy_unenforced` or `network_gate_unreachable`; otherwise the job
 fails and its error carries the reason.
