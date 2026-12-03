@@ -9302,8 +9302,14 @@ class ContainerProvisioner:
         allow_orphan: bool = False,
         allow_stale_predecessor: bool = False,
         admission_source: Literal["automatic", "explicit"] = "explicit",
+        claimant: str | None = None,
     ) -> dict[str, Any] | None:
-        """Persist and capture one exact IDE cleanup generation DB-first."""
+        """Persist and capture one exact IDE cleanup generation DB-first.
+
+        ``claimant`` claims and captures under the caller's own live lease,
+        as the reconciler does for an intent it holds; without it a fresh
+        capture claimant is used.
+        """
 
         if self._db is None or not self._k8s_available:
             return None
@@ -9384,7 +9390,8 @@ class ContainerProvisioner:
             )
         ):
             return prepared
-        claimant = f"ide-cleanup-capture:{uuid4()}"
+        if claimant is None:
+            claimant = f"ide-cleanup-capture:{uuid4()}"
         claimed = await claim(
             self._db,
             str(prepared["id"]),
@@ -9535,6 +9542,21 @@ class ContainerProvisioner:
         )
         if not isinstance(claimed, dict):
             return _WORKSPACE_CLEANUP_RETRYABLE
+        if claimed.get("resources_captured_at") is None:
+            # The terminal trigger admits the IDE intent uncaptured, and the
+            # deletion refuses an uncaptured intent. Capture it first under
+            # this pass's own claim, as the workspace reconciler does.
+            claimed = await self.prepare_ide_cleanup_intent(
+                job_id,
+                expected_runtime_incarnation=expected_runtime_incarnation,
+                target_disposition=str(intent["target_disposition"]),
+                claimant=claimant,
+            )
+            if (
+                not isinstance(claimed, dict)
+                or claimed.get("resources_captured_at") is None
+            ):
+                return _WORKSPACE_CLEANUP_RETRYABLE
         deletion = await self.delete_ide_pod_with_outcome(
             job_id,
             expected_runtime_incarnation=expected_runtime_incarnation,

@@ -8,7 +8,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -743,3 +743,94 @@ async def test_terminal_reclaim_locks_owner_before_rechecking_queue_token(db):
         if task is not None and not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+async def _ide_job(db):
+    """A job in review cancelled while its own IDE Pod still runs.
+
+    The terminal trigger admits the IDE's ``terminal_reclaim`` intent
+    uncaptured; the Pod's owner check and storage binding are faked, the
+    intent, its claim, capture and settle run on the real database.
+    """
+
+    job_id, runtime, _, _ = await _create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="ide"
+    )
+    await db.execute(
+        "UPDATE jobs SET status='pending_review', repo_name='job-repo' WHERE id=$1",
+        job_id,
+    )
+    assert await db.cancel_job(str(job_id))
+    p, _ = _absent_pod_provisioner(
+        db, WorkspaceOwner.job(str(job_id)), {"pvc_uid": None, "service_uid": None}
+    )
+    live = SimpleNamespace(
+        metadata=SimpleNamespace(
+            name=f"ide-{str(job_id)[:12]}",
+            namespace=p._namespace,
+            uid=runtime,
+            deletion_timestamp=None,
+            finalizers=["lifecycle.srw.dev/stateless-process-zero"],
+            labels={
+                "app": "srw-workspace",
+                "srw/component": "ide-session",
+                "srw.io/component": "agent-workspace",
+                "srw/job-id": str(job_id),
+            },
+        ),
+        status=SimpleNamespace(phase="Running"),
+    )
+    p._core_api.read_namespaced_pod.side_effect = lambda **kw: live
+    p._require_workspace_pod_owner = Mock(return_value=runtime)
+    p._require_stateless_pod_storage_binding = Mock(return_value=None)
+    p._classify_exact_ide_pod = Mock(return_value="not-reached")
+    return job_id, runtime, p
+
+
+async def _ide_intent(db, job_id):
+    return await db.fetchrow(
+        "SELECT * FROM managed_repository_workspace_cleanup_intents "
+        "WHERE owner_kind='job' AND owner_id=$1 AND scope='ide'",
+        job_id,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_job_ended_with_its_ide_open_gets_its_ide_intent_captured_and_its_pod_deleted(
+    db,
+):
+    job_id, runtime, p = await _ide_job(db)
+    assert (await _ide_intent(db, job_id))["resources_captured_at"] is None
+
+    await p.reconcile_ide_cleanup_intent(
+        str(job_id), expected_runtime_incarnation=runtime
+    )
+
+    intent = await _ide_intent(db, job_id)
+    assert intent["resources_captured_at"] is not None
+    assert str(intent["pod_uid"]) == runtime
+    assert intent["claimed_by"].startswith("ide-cleanup:")
+    # The deletion step was reached, and sent the exact Pod's delete.
+    assert p._classify_exact_ide_pod.called is True
+    [deleted] = p._core_api.delete_namespaced_pod.call_args_list
+    assert deleted.kwargs["body"]["preconditions"]["uid"] == runtime
+
+
+@pytest.mark.asyncio
+async def test_an_ide_intent_claimed_by_an_earlier_pass_is_captured_under_that_claim(
+    db,
+):
+    job_id, runtime, p = await _ide_job(db)
+    intent_id = (await _ide_intent(db, job_id))["id"]
+    # An earlier pass claimed it and stopped short of the capture.
+    assert await db.claim_managed_repository_workspace_cleanup_intent(
+        str(intent_id), claimant="ide-cleanup:earlier", lease_seconds=300
+    )
+
+    await p.reconcile_ide_cleanup_intent(
+        str(job_id), expected_runtime_incarnation=runtime
+    )
+
+    intent = await _ide_intent(db, job_id)
+    assert intent["resources_captured_at"] is not None
+    assert intent["claimed_by"] == "ide-cleanup:earlier"
