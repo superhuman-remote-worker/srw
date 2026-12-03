@@ -31040,12 +31040,34 @@ class PostgresDB:
         Clearing rides on the CAS statement itself, so a refused claim leaves the
         row untouched. Distinct from clear_job_failure(), which handles a late
         completion report re-resolving an already-failed job.
+
+        A job whose own workspace needs the wake (asleep, not restored, held,
+        or under an open release record of its current Pod) as its row stands
+        under this claim's job-row lock is refused: the caller decided on a row
+        it read earlier, and a release recorded since then
+        (``record_idle_release`` takes the same lock) is seen here. The answer
+        is False, as for any lost claim.
         """
         try:
             job_uuid = UUID(job_id)
             agent_uuid = UUID(agent_id)
         except ValueError:
             return False
+
+        from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
+
+        async def lock_claimable_job(conn) -> bool:
+            # What the predicate reads, and nothing else: the owner test (id,
+            # parent_job_id, context) and the VM-tier test, which reads
+            # config_override for a row without a stamped contract. False when
+            # the row is gone.
+            locked = await conn.fetchrow(
+                "SELECT id, parent_job_id, config_override, context "
+                "FROM jobs WHERE id=$1::uuid FOR UPDATE",
+                job_uuid,
+            )
+            return locked is not None and not job_workspace_needs_wake(dict(locked))
+
         control_guard = (
             f" AND NOT ({_completion_control_active_sql('context')})"
             if completion_commands_enabled
@@ -31178,11 +31200,7 @@ class PostgresDB:
                         agent_uuid,
                     ):
                         return False
-                    locked = await conn.fetchval(
-                        "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE",
-                        job_uuid,
-                    )
-                    if locked is None:
+                    if not await lock_claimable_job(conn):
                         return False
                     if completion_commands_enabled and await conn.fetchval(
                         "SELECT EXISTS (SELECT 1 "
@@ -31199,20 +31217,22 @@ class PostgresDB:
                         *hold_args,
                     )
             elif not completion_commands_enabled:
-                row = await conn.fetchrow(
-                    query,
-                    job_uuid,
-                    agent_uuid,
-                    JOB_LEASE_PICKUP_SECONDS,
-                    *hold_args,
-                )
+                # The job-row lock orders this claim against a release record
+                # (``record_idle_release`` takes the same lock), as in the
+                # other two branches.
+                async with conn.transaction():
+                    if not await lock_claimable_job(conn):
+                        return False
+                    row = await conn.fetchrow(
+                        query,
+                        job_uuid,
+                        agent_uuid,
+                        JOB_LEASE_PICKUP_SECONDS,
+                        *hold_args,
+                    )
             else:
                 async with conn.transaction():
-                    locked = await conn.fetchval(
-                        "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE",
-                        job_uuid,
-                    )
-                    if locked is None:
+                    if not await lock_claimable_job(conn):
                         return False
                     blocked = await conn.fetchval(
                         "SELECT EXISTS (SELECT 1 "

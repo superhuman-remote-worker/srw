@@ -43,6 +43,7 @@ from orchestrator.services.container_idle_release_store import (
     record_idle_release,
 )
 from orchestrator.services.job_workspace_authority import prepare_job_workspace_runtime
+from orchestrator.services.job_workspace_restore_record import record_restore_attempt
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
     WakeResult,
@@ -51,6 +52,7 @@ from orchestrator.services.job_workspace_wake import (
     wake_job_workspace,
 )
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
+from shared.operator_pause_hold import operator_pause_lift_token
 from tests.test_container_idle_release_real_postgres import (
     HOST_KEY,
     _schema_applied,  # noqa: F401
@@ -63,13 +65,18 @@ from tests.test_container_idle_release_real_postgres import (
     switch_on,  # noqa: F401
     waiting_pod_job,
 )
-from tests.test_container_idle_release_store_real_postgres import ELAPSED
+from tests.test_container_idle_release_store_real_postgres import (
+    ELAPSED,
+    recorded_job,
+    set_context_key,
+)
 from tests import test_b11_job_dispatcher as dispatch_tests
 from tests.test_container_idle_wait_real_postgres import (
     job_row,
     move_to_a_new_pod,
     reconcile,
     set_status,
+    waiting_job,
     write_past_the_guards,
 )
 from tests.test_dispatcher_workspace_isolation_real_postgres import DispatchStore
@@ -2028,3 +2035,202 @@ async def test_a_stateless_approval_with_commands_on_consumes_its_claim_and_hold
     assert row["context"]["workspace_container"] == before
     assert await claim_as_a_worker(db) is None
     controls.dependencies.trigger_dispatch.assert_called_once_with()
+
+
+# =============================================================================
+# The claim's own check
+# =============================================================================
+
+
+async def ready_agent(db) -> str:
+    agent = await db.register_agent(
+        "worker_base", "10.42.1.9", hostname=f"wake-claim-{uuid4()}"
+    )
+    assert await db.heartbeat(str(agent["agent_id"]), "ready")
+    return str(agent["agent_id"])
+
+
+async def paused_under_a_public_hold_whose_wait_is_due(db):
+    """A job paused by a person on a live Pod, its idle wait over: a release
+    can be recorded for it. Returns the job and its hold."""
+    job_id = await waiting_job(db, "paused")
+    hold = {"version": 1, "source": "public_pause", "hold_id": "hold-" + uuid4().hex}
+    await set_context_key(db, job_id, "_operator_pause_hold", hold)
+    assert await reconcile(db, job_id) == "entered"
+    await asyncio.sleep(ELAPSED)
+    return job_id, hold
+
+
+@pytest.mark.asyncio
+async def test_an_assignment_claim_refuses_a_job_whose_release_was_recorded_after_its_read(
+    db,
+):
+    job_id, hold = await paused_under_a_public_hold_whose_wait_is_due(db)
+    agent_id = await ready_agent(db)
+    # Manual assignment reads the row: its workspace runs and needs no wake,
+    # and the hold it lifts is the one it read.
+    job = await db.get_job(str(job_id))
+    assert not job_workspace_needs_wake(job)
+    token = operator_pause_lift_token(job)
+    assert token == hold["hold_id"]
+    # A release is recorded before the assignment claims.
+    record = await record_idle_release(db, job_id=str(job_id), wait_seconds=1)
+    assert isinstance(record, IdleReleaseRecord)
+
+    assert (
+        await db.claim_job_for_agent(
+            str(job_id), agent_id, lift_operator_pause_hold=token
+        )
+        is False
+    )
+
+    row = await job_row(db, job_id)
+    assert row["status"] == "paused"
+    assert row["assigned_agent_id"] is None
+    assert row["context"]["_operator_pause_hold"] == hold
+    assert row["context"]["idle_release"]["release_id"] == record.release_id
+    assert row["context"]["idle_release"]["phase"] == "recorded"
+
+
+async def a_ready_pod_with_the_marker(db, job_id):
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,"
+        "'{workspace_container,_snapshot_restore_required}','true') WHERE id=$1",
+        job_id,
+    )
+
+
+async def a_ready_pod_without_the_marker_and_a_held_restore(db, job_id):
+    record = await record_restore_attempt(
+        db, job_id=str(job_id), error=EXTRACT_FAILED, max_attempts=1
+    )
+    assert record["held"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unrestored",
+    [a_ready_pod_with_the_marker, a_ready_pod_without_the_marker_and_a_held_restore],
+    ids=["marked", "held"],
+)
+async def test_a_claim_refuses_a_marked_or_held_workspace(db, unrestored):
+    # Queued for its next turn, as Resume leaves a job whose workspace needs
+    # the wake.
+    job_id = await waiting_job(db, "paused")
+    await unrestored(db, job_id)
+    row = await job_row(db, job_id)
+    workspace = row["context"]["workspace_container"]
+    assert workspace["status"] == "ready"
+    assert workspace.get(MARKER, False) is (unrestored is a_ready_pod_with_the_marker)
+    agent_id = await ready_agent(db)
+
+    assert await db.claim_job_for_agent(str(job_id), agent_id) is False
+
+    after = await job_row(db, job_id)
+    assert after["status"] == "paused"
+    assert after["assigned_agent_id"] is None
+    assert after["context"] == row["context"]
+
+
+async def a_record_of_another_pod(db, monkeypatch):
+    """S41: the release settled on its Pod; a capture replaced the archive
+    after its verify, so the record stayed, and a restore made a new Pod."""
+    job_id, record = await recorded_job(db)
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,'{idle_release,phase}',"
+        "to_jsonb('settling'::text)) WHERE id=$1",
+        job_id,
+    )
+    new_pod, _ = await move_to_a_new_pod(db, job_id)
+    context = (await job_row(db, job_id))["context"]
+    assert context["idle_release"]["runtime_incarnation"] == record.runtime_incarnation
+    assert context["workspace_container"]["_runtime_incarnation"] == new_pod
+    await set_status(db, job_id, "paused")
+    return job_id, {}
+
+
+async def a_legacy_vm_job_with_its_old_container(db, monkeypatch):
+    """S40: a legacy row without a stamped contract whose configuration
+    assigns the VM tier, with a sleeping container left from before. Only
+    ``config_override`` says it is a VM job."""
+    w = await released_job(db, monkeypatch)
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET config_override=$2::jsonb,"
+        "context=context - '_workspace_contract' WHERE id=$1",
+        w.job_id,
+        json.dumps({"workspace": {"backend": "vm"}}),
+    )
+    full = dict(await db.fetchrow("SELECT * FROM jobs WHERE id=$1", w.job_id))
+    assert _context_of_row(full)["workspace_container"]["status"] == "suspended"
+    assert (
+        job_workspace_needs_wake(
+            {key: full[key] for key in ("id", "parent_job_id", "context")}
+        )
+        is True
+    )
+    await set_status(db, w.job_id, "paused")
+    return w.job_id, {}
+
+
+async def a_failed_job_whose_retired_workspace_kept_the_marker(db, monkeypatch):
+    """The job ended while its restore ran: the job-end teardown retired the
+    workspace to ``deleted`` and left the marker. Resume of it gets a new
+    workspace."""
+    job_id = await waiting_job(db, "pending_review")
+    await set_status(db, job_id, "failed")
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(jsonb_set(context,"
+        "'{workspace_container,_snapshot_restore_required}','true'),"
+        "'{workspace_container,status}','\"deleted\"') WHERE id=$1",
+        job_id,
+    )
+    return job_id, {"allow_failed": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shape",
+    [
+        a_record_of_another_pod,
+        a_legacy_vm_job_with_its_old_container,
+        a_failed_job_whose_retired_workspace_kept_the_marker,
+    ],
+    ids=["record_of_another_pod", "vm_tier", "deleted_with_the_marker"],
+)
+async def test_a_claim_takes_a_job_whose_record_names_another_pod_or_that_runs_in_a_vm(
+    db, monkeypatch, shape
+):
+    job_id, claim_kwargs = await shape(db, monkeypatch)
+    assert not job_workspace_needs_wake(await db.get_job(str(job_id)))
+    agent_id = await ready_agent(db)
+
+    assert await db.claim_job_for_agent(str(job_id), agent_id, **claim_kwargs) is True
+
+    row = await job_row(db, job_id)
+    assert row["status"] == "processing"
+    assert str(row["assigned_agent_id"]) == agent_id
+
+
+@pytest.mark.asyncio
+async def test_a_release_is_not_recorded_after_a_claim(db):
+    job_id, hold = await paused_under_a_public_hold_whose_wait_is_due(db)
+    agent_id = await ready_agent(db)
+
+    assert (
+        await db.claim_job_for_agent(
+            str(job_id), agent_id, lift_operator_pause_hold=hold["hold_id"]
+        )
+        is True
+    )
+
+    assert await record_idle_release(db, job_id=str(job_id), wait_seconds=1) == (
+        "not_waiting"
+    )
+    row = await job_row(db, job_id)
+    assert row["status"] == "processing"
+    assert str(row["assigned_agent_id"]) == agent_id
+    assert "idle_release" not in row["context"]

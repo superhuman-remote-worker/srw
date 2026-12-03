@@ -39,6 +39,10 @@ async def db(pg_dsn):
                 id uuid PRIMARY KEY,
                 status text NOT NULL,
                 execution_lane text NOT NULL DEFAULT 'pinned',
+                -- The claim locks the row and asks whether the job's own
+                -- workspace needs the wake: the owner test reads
+                -- parent_job_id, the VM-tier test config_override.
+                parent_job_id uuid,
                 assigned_agent_id uuid,
                 lease_expires_at timestamptz,
                 config_override jsonb,
