@@ -464,6 +464,77 @@ async def test_the_guards_own_workspace_refusal_is_a_409_not_a_500(constraint):
 
 
 @pytest.mark.asyncio
+async def test_delete_completes_the_job_workspace_history_after_its_teardown_and_before_it_asks():
+    # A Pod let go earlier left a receipt; once the job's own teardown has
+    # settled, its history is completed, then the guard's question is asked.
+    events: list[str] = []
+    store = _delete_store(_job_row("cancelled", "deleted"))
+    store.job_workspace_delete_blocker = AsyncMock(
+        side_effect=lambda *_a: events.append("ask") or None
+    )
+    cleanup = AsyncMock(side_effect=lambda *_a: events.append("workspace"))
+    history = AsyncMock(side_effect=lambda *_a: events.append("history") or True)
+    operations = _controls(
+        store,
+        archive_and_cleanup_workspace=cleanup,
+        reclaim_job_workspace_history=history,
+    )
+
+    result = await operations.delete(
+        _JOB_ID, caller=_OWNER, job=_repository_job("cancelled")
+    )
+
+    assert result["status"] == "deleted"
+    assert events == ["workspace", "history", "ask"]
+    history.assert_awaited_once_with(_JOB_ID)
+
+
+@pytest.mark.asyncio
+async def test_delete_answers_503_while_the_job_workspace_history_is_incomplete():
+    store = _delete_store(_job_row("cancelled", "deleted"))
+    store.job_workspace_delete_blocker = AsyncMock(return_value=None)
+    repository = AsyncMock(return_value=True)
+    operations = _controls(
+        store,
+        revoke_and_delete_managed_repository=repository,
+        reclaim_job_workspace_history=AsyncMock(return_value=False),
+    )
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(
+            _JOB_ID, caller=_OWNER, job=_repository_job("cancelled")
+        )
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail["code"] == "job_workspace_releasing"
+    store.job_workspace_delete_blocker.assert_not_awaited()
+    repository.assert_not_awaited()
+    store.delete_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_guards_history_refusal_is_a_503_not_a_500():
+    import asyncpg
+
+    refusal = asyncpg.CheckViolationError("workspace cleanup must settle")
+    refusal.constraint_name = (
+        "managed_repository_workspace_cleanup_required_before_owner_delete"
+    )
+    store = _delete_store(_job_row("cancelled", "deleted"))
+    store.job_workspace_delete_blocker = AsyncMock(return_value=None)
+    store.delete_job = AsyncMock(side_effect=refusal)
+    operations = _controls(store)
+
+    with pytest.raises(HTTPException) as raised:
+        await operations.delete(
+            _JOB_ID, caller=_OWNER, job=_repository_job("cancelled")
+        )
+
+    assert raised.value.status_code == 503
+    assert raised.value.detail["code"] == "job_workspace_releasing"
+
+
+@pytest.mark.asyncio
 async def test_delete_answers_503_when_the_retry_fails_too():
     store = _delete_store(_job_row("completed", "deleted"))
     cleanup = AsyncMock(side_effect=RuntimeError("checkpoint rows remain"))

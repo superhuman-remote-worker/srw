@@ -68,6 +68,15 @@ _KEPT_WORKSPACE_DELETE_MESSAGE = (
     "This job still keeps its workspace. Cancel the job first; it can be "
     "deleted once its workspace is released, about a minute later."
 )
+# The same guard names this while a teardown, or the history of a Pod the
+# job let go before it ended, has not settled. Delete answers 503 for it.
+_RELEASING_WORKSPACE_DELETE_CONSTRAINT = (
+    "managed_repository_workspace_cleanup_required_before_owner_delete"
+)
+_RELEASING_WORKSPACE_DELETE_MESSAGE = (
+    "The job's workspace is still being released. "
+    "Try deleting the job again in a minute."
+)
 
 
 def _container_workspace_context(job: Mapping[str, Any]) -> dict[str, Any]:
@@ -175,6 +184,7 @@ class JobControlDependencies:
     replay_completion_workspace_teardown: (
         Callable[[CancelledContainerCompletionReplay], Awaitable[bool]] | None
     ) = None
+    reclaim_job_workspace_history: Callable[[str], Awaitable[bool]] | None = None
 
 
 class JobControlOperations:
@@ -509,8 +519,22 @@ class JobControlOperations:
 
             # Everything from here on cannot be undone, and the row delete at
             # the end refuses a workspace that was not released for good.
-            # Ask its question now, while the snapshot, the log archives, the
+            # A Pod the job let go before it ended (an idle release, a
+            # suspension, a recovery) needs its own terminal reclaim first;
+            # complete that history once nothing of it is left. Then ask the
+            # guard's question, while the snapshot, the log archives, the
             # repository and the vector scope are all still there.
+            if (
+                d.reclaim_job_workspace_history is not None
+                and not await d.reclaim_job_workspace_history(job_id)
+            ):
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "job_workspace_releasing",
+                        "message": _RELEASING_WORKSPACE_DELETE_MESSAGE,
+                    },
+                )
             await self._refuse_delete_of_kept_workspace(job_id)
 
             if d.snapshot_service.is_available:
@@ -638,6 +662,14 @@ class JobControlOperations:
                         "message": _KEPT_WORKSPACE_DELETE_MESSAGE,
                     },
                 ) from exc
+            if exc.constraint_name == _RELEASING_WORKSPACE_DELETE_CONSTRAINT:
+                raise HTTPException(
+                    status_code=503,
+                    detail={
+                        "code": "job_workspace_releasing",
+                        "message": _RELEASING_WORKSPACE_DELETE_MESSAGE,
+                    },
+                ) from exc
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         except HTTPException:
             raise
@@ -663,10 +695,7 @@ class JobControlOperations:
                 status_code=503,
                 detail={
                     "code": "job_workspace_releasing",
-                    "message": (
-                        "The job's workspace is still being released. "
-                        "Try deleting the job again in a minute."
-                    ),
+                    "message": _RELEASING_WORKSPACE_DELETE_MESSAGE,
                 },
             )
 

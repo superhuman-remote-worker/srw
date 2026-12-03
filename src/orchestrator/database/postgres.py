@@ -5717,16 +5717,22 @@ class PostgresDB:
         ``prevent_workspace_owner_delete_before_cleanup`` (migration 0198)
         refuses to delete a job row whose Kubernetes workspace or IDE
         projection has no settled ``terminal_reclaim`` cleanup for its
-        runtime. It fires at the row delete, after Delete has removed the
-        snapshot, the log archives, the repository and the vector scope. This
-        read asks the same question first, for the plain case only: a ``k8s``
-        projection with a runtime incarnation, no creation in flight, not
-        inherited from a parent job. What it does not cover is left to the
-        trigger, so it never refuses a Delete the trigger would let through.
+        runtime, and refuses any job with an unsettled cleanup intent or
+        creation reservation, or with a ``k8s`` process-zero receipt of any
+        earlier runtime that has no settled ``terminal_reclaim`` of its own.
+        It fires at the row delete, after Delete has removed the snapshot,
+        the log archives, the repository and the vector scope. This read asks
+        the guard's whole question first, so a Delete that passes it reaches
+        the row delete: the current projections (a ``k8s`` projection with a
+        runtime incarnation, no creation in flight, not inherited from a
+        parent job), then the guard's last clause for the whole job.
 
-        Returns ``None`` when nothing here blocks, ``"releasing"`` when a
-        terminal reclaim is admitted and not settled yet, and ``"kept"`` when
-        none is admitted (a job waiting for review keeps its workspace).
+        Returns ``None`` when nothing here blocks. ``"releasing"`` when a
+        terminal reclaim is admitted and not settled yet, or when the job has
+        ended and its last clause still refuses (a teardown or an earlier
+        runtime's history is not complete). ``"kept"`` when none is admitted
+        (a job waiting for review keeps its workspace), or when the job has
+        not ended and its last clause refuses.
         """
         try:
             uuid_val = UUID(job_id)
@@ -5775,9 +5781,50 @@ class PostgresDB:
                 "     AND r.scope = s.scope AND r.settled_at IS NULL)",
                 uuid_val,
             )
-        unsettled = [row for row in rows if not row["settled"]]
-        if not unsettled:
-            return None
+            unsettled = [row for row in rows if not row["settled"]]
+            if not unsettled:
+                # The guard's last clause, for every runtime the job had.
+                guard = await conn.fetchrow(
+                    "SELECT j.status::text AS status, "
+                    "  EXISTS (SELECT 1 "
+                    "    FROM managed_repository_workspace_cleanup_intents "
+                    "   WHERE owner_kind = 'job' AND owner_id = j.id "
+                    "     AND settled_at IS NULL) "
+                    "  OR EXISTS (SELECT 1 "
+                    "    FROM managed_repository_workspace_creation_reservations "
+                    "   WHERE owner_kind = 'job' AND owner_id = j.id "
+                    "     AND settled_at IS NULL) "
+                    "  OR EXISTS (SELECT 1 "
+                    "    FROM managed_repository_process_zero_receipts AS receipt "
+                    "   WHERE receipt.owner_kind = 'job' "
+                    "     AND receipt.owner_id = j.id "
+                    "     AND receipt.provisioner = 'k8s' "
+                    "     AND receipt.scope IN "
+                    "         ('workspace_container', 'stateless_workspace', 'ide') "
+                    "     AND NOT EXISTS (SELECT 1 "
+                    "       FROM managed_repository_workspace_cleanup_intents "
+                    "            AS intent "
+                    "      WHERE intent.owner_kind = 'job' "
+                    "        AND intent.owner_id = j.id "
+                    "        AND intent.scope = CASE "
+                    "            WHEN receipt.scope = 'stateless_workspace' "
+                    "            THEN 'workspace_container' "
+                    "            ELSE receipt.scope END "
+                    "        AND intent.runtime_incarnation::TEXT "
+                    "            = receipt.runtime_incarnation "
+                    "        AND intent.resource_policy = 'terminal_reclaim' "
+                    "        AND intent.target_disposition = 'deleted' "
+                    "        AND intent.result_kind = 'settled' "
+                    "        AND intent.cleanup_completed_at IS NOT NULL "
+                    "        AND intent.settled_at IS NOT NULL)) AS refused "
+                    "FROM jobs j WHERE j.id = $1",
+                    uuid_val,
+                )
+                if guard is None or not guard["refused"]:
+                    return None
+                if guard["status"] in {"completed", "failed", "cancelled"}:
+                    return "releasing"
+                return "kept"
         if all(row["admitted"] for row in unsettled):
             return "releasing"
         return "kept"
