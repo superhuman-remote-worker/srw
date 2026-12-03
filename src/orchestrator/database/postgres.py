@@ -33,6 +33,7 @@ from typing import (
     Any,
     List,
     Dict,
+    Literal,
     Tuple,
     Mapping,
     Awaitable,
@@ -1063,6 +1064,51 @@ def _canonical_uuid_text(value: Any, *, label: str) -> str:
     if value != canonical:
         raise RuntimeError(f"{label} is malformed")
     return canonical
+
+
+def _pending_idle_release_marker(
+    row: Any, terminal_token: Any
+) -> dict[str, Any] | None:
+    """The pending idle-release marker of a locked thread row at that token.
+
+    None unless the row is a stateless thread in ``suspended`` whose pending
+    retirement marker has the ``suspended`` disposition and that exact token.
+    Decides from the marker only, never from the release's record for people.
+    """
+    if row is None or type(terminal_token) is not int or terminal_token <= 0:
+        return None
+    if (
+        str(row["execution_lane"] or "") != "stateless"
+        or str(row["status"] or "") != "suspended"
+    ):
+        return None
+    try:
+        metadata = _strict_json_object(row["metadata"], label="thread metadata")
+    except RuntimeError:
+        return None
+    marker = metadata.get("_stateless_claim_retirement")
+    if (
+        metadata.get("_stateless_workspace_retirement_pending") is not True
+        or not isinstance(marker, dict)
+        or marker.get("disposition") != "suspended"
+        or type(marker.get("terminal_token")) is not int
+        or marker["terminal_token"] != terminal_token
+        or type(marker.get("process_stage_started")) is not bool
+    ):
+        return None
+    return dict(marker)
+
+
+def _idle_release_durations(durations_ms: Any) -> dict[str, int]:
+    """Validate an idle release's stage durations for its record."""
+    if not isinstance(durations_ms, Mapping):
+        raise ValueError("idle release durations are a mapping")
+    durations: dict[str, int] = {}
+    for name, value in durations_ms.items():
+        if not isinstance(name, str) or not name or type(value) is not int or value < 0:
+            raise ValueError("idle release durations are whole milliseconds")
+        durations[name] = value
+    return durations
 
 
 def _stateless_runtime_creation_marker(
@@ -49033,6 +49079,8 @@ class PostgresDB:
         initial_creation: dict[str, Any] | None = None,
         retained_startup_attention: dict[str, Any] | None = None,
         unpublished_creation: dict[str, Any] | None = None,
+        disposition: Literal["ended", "suspended"] = "ended",
+        idle_wait_seconds: int | None = None,
     ) -> Dict[str, Any]:
         """Atomically close a stateless session queue before external teardown.
 
@@ -49047,7 +49095,33 @@ class PostgresDB:
         Repeated calls while the marker is pending reuse the already-closed
         terminal token.  This is what lets an ambiguous remote acknowledgement
         or Kubernetes cleanup be retried without minting a new owner each time.
+
+        ``disposition="suspended"`` begins an idle release of a waiting
+        Session's Pod: the same fence and marker, but the thread becomes
+        ``suspended`` (still resumable, ``awaiting_user_since`` kept) and the
+        marker records the disposition. It answers ``{"state": "busy",
+        "reason": ...}`` before any write unless the Session is idle in every
+        sense the release needs. A later End or Delete takes a pending idle
+        release over; a Delete makes it a permanent End.
         """
+        if disposition not in ("ended", "suspended"):
+            raise ValueError("stateless retirement disposition is unknown")
+        if disposition == "suspended" and (
+            force
+            or permanent
+            or workspace_absence_proven
+            or initial_creation is not None
+            or retained_startup_attention is not None
+            or unpublished_creation is not None
+            or type(idle_wait_seconds) is not int
+            or idle_wait_seconds < 0
+        ):
+            raise ValueError(
+                "an idle release needs no force, permanence or creation "
+                "authority, and a whole number of seconds to wait"
+            )
+        if disposition == "ended" and idle_wait_seconds is not None:
+            raise ValueError("only an idle release waits for idle access")
         if retained_startup_attention is not None and permanent:
             raise RuntimeError("retained startup attention supports soft End only")
         if unpublished_creation is not None and (
@@ -49148,6 +49222,110 @@ class PostgresDB:
                         "stateless claim-loss hold disagrees with queue authority"
                     )
 
+                async def _pending_work() -> dict[str, Any]:
+                    """What a non-forced End refuses for, read under both locks."""
+                    queue_state = (
+                        str(queue["state"] or "") if queue is not None else None
+                    )
+                    input_seq = queue["input_seq"] if queue is not None else None
+                    consumed_seq = queue["consumed_seq"] if queue is not None else None
+                    pending_input = bool(
+                        input_seq is not None
+                        and (consumed_seq is None or int(input_seq) > int(consumed_seq))
+                    )
+                    control_input = (
+                        int(queue["control_input_seq"] or 0) if queue is not None else 0
+                    )
+                    control_consumed = (
+                        int(queue["control_consumed_seq"] or 0)
+                        if queue is not None
+                        else 0
+                    )
+                    pending_control = control_input > control_consumed
+                    pending_interrupt = bool(
+                        await conn.fetchval(
+                            "SELECT EXISTS (SELECT 1 FROM thread_interrupt_requests "
+                            "WHERE thread_id = $1::uuid "
+                            "AND (outcome IS NULL OR (outcome = 'applied' AND NOT "
+                            "(COALESCE(result, '{}'::jsonb) ? 'consumed_input_seq'))))",
+                            thread_id,
+                        )
+                    )
+                    pending_permission = bool(
+                        await conn.fetchval(
+                            "SELECT EXISTS (SELECT 1 FROM thread_permission_requests "
+                            "WHERE thread_id = $1::uuid AND status = 'pending')",
+                            thread_id,
+                        )
+                    )
+                    # An exact successor-admission park is an unknown tool
+                    # result, not runnable input. Normal End may retire that
+                    # held runtime without pretending the input or command
+                    # completed. Require the same current-epoch/token durable
+                    # park, not its reason string alone; every other
+                    # busy/claim-loss gate still applies.
+                    held_tool_input = bool(
+                        pending_input
+                        and queue is not None
+                        and queue_state == "parked"
+                        and int(queue["lease_token"] or 0) > 0
+                        and queue["park_reason"] == "loop_died_after_tool_effect"
+                        and queue["leased_by"] is None
+                        and queue["leased_until"] is None
+                        and active_claim is None
+                        and not claim_losses
+                        and loss_hold is None
+                        and await conn.fetchval(
+                            "SELECT EXISTS (SELECT 1 FROM thread_events "
+                            "WHERE thread_id=$1::uuid AND epoch=$2::integer "
+                            "AND kind='turn.parked' "
+                            "AND payload->'lease_token'=to_jsonb($3::bigint) "
+                            "AND payload->>'reason'='loop_died_after_tool_effect' "
+                            "AND payload->>'release_reason'='unresolved_predecessor_tool' "
+                            "AND payload->'retryable'='false'::jsonb)",
+                            thread_id,
+                            thread["events_epoch"],
+                            int(queue["lease_token"]),
+                        )
+                    )
+                    return {
+                        "queue_state": queue_state,
+                        "pending_input": pending_input,
+                        "pending_control": pending_control,
+                        "pending_interrupt": pending_interrupt,
+                        "pending_permission": pending_permission,
+                        "held_tool_input": held_tool_input,
+                    }
+
+                def _refuses_end(work: dict[str, Any]) -> bool:
+                    """Today's busy rule of a non-forced End."""
+                    return bool(
+                        work["queue_state"] == "leased"
+                        or (
+                            work["pending_input"]
+                            and retained_startup_attention is None
+                            and not work["held_tool_input"]
+                        )
+                        or work["pending_control"]
+                        or work["pending_interrupt"]
+                        or work["pending_permission"]
+                    )
+
+                def _busy(work: dict[str, Any]) -> dict[str, Any]:
+                    return {
+                        "state": "busy",
+                        "queue_state": work["queue_state"],
+                        "lease_token": (
+                            int(queue["lease_token"] or 0)
+                            if queue is not None
+                            else None
+                        ),
+                        "pending_input": work["pending_input"],
+                        "pending_control": work["pending_control"],
+                        "pending_interrupt": work["pending_interrupt"],
+                        "pending_permission": work["pending_permission"],
+                    }
+
                 if settled is not None:
                     if str(thread["status"] or "") != "ended":
                         raise RuntimeError(
@@ -49167,6 +49345,8 @@ class PostgresDB:
                         raise RuntimeError(
                             "settled stateless retirement disagrees with queue"
                         )
+                    if disposition == "suspended":
+                        return {"state": "busy", "reason": "not_waiting"}
                     if permanent and settled["permanent"] is not True:
                         settled = {**settled, "permanent": True}
                         metadata = dict(metadata)
@@ -49231,6 +49411,15 @@ class PostgresDB:
                     retirement = stateless_retirement_authority(metadata)
                     if retirement is None:
                         raise RuntimeError("pending retirement authority disappeared")
+                    pending_disposition = retirement.get("disposition") or "ended"
+                    if pending_disposition not in ("ended", "suspended"):
+                        raise RuntimeError(
+                            "stateless retirement disposition is malformed"
+                        )
+                    if disposition == "suspended" and pending_disposition != (
+                        "suspended"
+                    ):
+                        return {"state": "busy", "reason": "ending"}
                     if (
                         "retained_startup_attention" in retirement
                         and not await self._retained_startup_attention_is_current_on_conn(
@@ -49259,7 +49448,21 @@ class PostgresDB:
                             "pending stateless retirement claimant proof disagrees "
                             "with the unresolved-loss ledger"
                         )
-                    if retirement["permanent"] is False:
+                    if disposition == "ended" and pending_disposition == "suspended":
+                        # End or Delete takes a pending idle release over and
+                        # continues from the acknowledgements it recorded. A
+                        # non-forced End refuses pending work as it does for
+                        # any other Session; a forced End and a Delete do not.
+                        if not force and not permanent:
+                            work = await _pending_work()
+                            if _refuses_end(work):
+                                return _busy(work)
+                        retirement = (
+                            await self._take_over_stateless_idle_release_on_conn(
+                                conn, thread_id, metadata, permanent=permanent
+                            )
+                        )
+                    if retirement["permanent"] is False and disposition == "ended":
                         await self._terminalize_live_session_subagents_for_retirement(
                             conn,
                             parent_thread_id=thread_id,
@@ -49300,35 +49503,11 @@ class PostgresDB:
                 queue_state = str(queue["state"] or "") if queue is not None else None
                 if queue_state not in {None, "queued", "leased", "done", "parked"}:
                     return {"state": "incompatible"}
-                input_seq = queue["input_seq"] if queue is not None else None
-                consumed_seq = queue["consumed_seq"] if queue is not None else None
-                pending_input = bool(
-                    input_seq is not None
-                    and (consumed_seq is None or int(input_seq) > int(consumed_seq))
-                )
-                control_input = (
-                    int(queue["control_input_seq"] or 0) if queue is not None else 0
-                )
-                control_consumed = (
-                    int(queue["control_consumed_seq"] or 0) if queue is not None else 0
-                )
-                pending_control = control_input > control_consumed
-                pending_interrupt = bool(
-                    await conn.fetchval(
-                        "SELECT EXISTS (SELECT 1 FROM thread_interrupt_requests "
-                        "WHERE thread_id = $1::uuid "
-                        "AND (outcome IS NULL OR (outcome = 'applied' AND NOT "
-                        "(COALESCE(result, '{}'::jsonb) ? 'consumed_input_seq'))))",
-                        thread_id,
-                    )
-                )
-                pending_permission = bool(
-                    await conn.fetchval(
-                        "SELECT EXISTS (SELECT 1 FROM thread_permission_requests "
-                        "WHERE thread_id = $1::uuid AND status = 'pending')",
-                        thread_id,
-                    )
-                )
+                work = await _pending_work()
+                pending_input = work["pending_input"]
+                pending_control = work["pending_control"]
+                pending_interrupt = work["pending_interrupt"]
+                pending_permission = work["pending_permission"]
                 if (
                     retained_startup_attention is not None
                     and not await self._retained_startup_attention_is_current_on_conn(
@@ -49336,59 +49515,20 @@ class PostgresDB:
                     )
                 ):
                     raise RuntimeError("retained startup retirement admission changed")
-                # An exact successor-admission park is an unknown tool result,
-                # not runnable input. Normal End may retire that held runtime
-                # without pretending the input or command completed. Require
-                # the same current-epoch/token durable park, not its reason
-                # string alone; every other busy/claim-loss gate still applies.
-                held_tool_input = bool(
-                    pending_input
-                    and queue is not None
-                    and queue_state == "parked"
-                    and int(queue["lease_token"] or 0) > 0
-                    and queue["park_reason"] == "loop_died_after_tool_effect"
-                    and queue["leased_by"] is None
-                    and queue["leased_until"] is None
-                    and active_claim is None
-                    and not claim_losses
-                    and loss_hold is None
-                    and await conn.fetchval(
-                        "SELECT EXISTS (SELECT 1 FROM thread_events "
-                        "WHERE thread_id=$1::uuid AND epoch=$2::integer "
-                        "AND kind='turn.parked' "
-                        "AND payload->'lease_token'=to_jsonb($3::bigint) "
-                        "AND payload->>'reason'='loop_died_after_tool_effect' "
-                        "AND payload->>'release_reason'='unresolved_predecessor_tool' "
-                        "AND payload->'retryable'='false'::jsonb)",
+                if disposition == "suspended":
+                    refusal = await self._stateless_idle_release_refusal_on_conn(
+                        conn,
                         thread_id,
-                        thread["events_epoch"],
-                        int(queue["lease_token"]),
+                        status=str(thread["status"] or ""),
+                        metadata=metadata,
+                        work=work,
+                        claim_debt=bool(claim_losses) or loss_hold is not None,
+                        idle_wait_seconds=int(idle_wait_seconds or 0),
                     )
-                )
-                if not force and (
-                    queue_state == "leased"
-                    or (
-                        pending_input
-                        and retained_startup_attention is None
-                        and not held_tool_input
-                    )
-                    or pending_control
-                    or pending_interrupt
-                    or pending_permission
-                ):
-                    return {
-                        "state": "busy",
-                        "queue_state": queue_state,
-                        "lease_token": (
-                            int(queue["lease_token"] or 0)
-                            if queue is not None
-                            else None
-                        ),
-                        "pending_input": pending_input,
-                        "pending_control": pending_control,
-                        "pending_interrupt": pending_interrupt,
-                        "pending_permission": pending_permission,
-                    }
+                    if refusal is not None:
+                        return {"state": "busy", "reason": refusal}
+                if not force and _refuses_end(work):
+                    return _busy(work)
 
                 prior_token = int(queue["lease_token"] or 0) if queue is not None else 0
                 workspace_raw = metadata.get("workspace_container", {})
@@ -49662,7 +49802,23 @@ class PostgresDB:
                     )
                 if unpublished_creation is not None:
                     marker["unpublished_creation"] = dict(unpublished_creation)
-                if not permanent:
+                # An idle release keeps the Session resumable: its live
+                # subagents refused it above, and its record for people is
+                # written with the marker.
+                idle_records: dict[str, Any] = {}
+                if disposition == "suspended":
+                    marker["disposition"] = "suspended"
+                    marker["process_stage_started"] = False
+                    recorded_at = await conn.fetchval("SELECT clock_timestamp()")
+                    idle_records["idle_release"] = {
+                        "release_id": str(uuid4()),
+                        "phase": "recorded",
+                        "terminal_token": terminal_token,
+                        "runtime_incarnation": marker["runtime_incarnation"],
+                        "ssh_host_key_fingerprint": marker["host_key_fingerprint"],
+                        "recorded_at": recorded_at.isoformat(),
+                    }
+                if not permanent and disposition == "ended":
                     await self._terminalize_live_session_subagents_for_retirement(
                         conn,
                         parent_thread_id=thread_id,
@@ -49700,8 +49856,9 @@ class PostgresDB:
                 updated = await conn.fetchval(
                     """
                     UPDATE threads
-                    SET status = 'ended',
-                        ended_at = CURRENT_TIMESTAMP,
+                    SET status = $4::text,
+                        ended_at = CASE WHEN $4::text = 'ended'
+                                        THEN CURRENT_TIMESTAMP ELSE ended_at END,
                         control_admission_agent_id = NULL,
                         metadata = jsonb_set(
                             jsonb_set(
@@ -49734,7 +49891,7 @@ class PostgresDB:
                             '{workspace_container}',
                             COALESCE(metadata->'workspace_container', '{}'::jsonb),
                             true
-                        )
+                        ) || $5::jsonb
                     WHERE id = $1::uuid
                       AND execution_lane = 'stateless'
                     RETURNING id
@@ -49758,6 +49915,8 @@ class PostgresDB:
                         sort_keys=True,
                         separators=(",", ":"),
                     ),
+                    disposition,
+                    json.dumps(idle_records, sort_keys=True, separators=(",", ":")),
                 )
                 if updated is None:
                     raise RuntimeError(
@@ -49770,7 +49929,11 @@ class PostgresDB:
                 )
 
                 await revoke_execution_leases(
-                    conn, thread_id=thread_id, reason="session_end"
+                    conn,
+                    thread_id=thread_id,
+                    reason="session_end"
+                    if disposition == "ended"
+                    else "session_suspended",
                 )
                 return {
                     "state": "closed",
@@ -49801,6 +49964,432 @@ class PostgresDB:
                     "pending_interrupt": pending_interrupt,
                     "pending_permission": pending_permission,
                 }
+
+    async def _stateless_idle_release_refusal_on_conn(
+        self,
+        conn: Any,
+        thread_id: str,
+        *,
+        status: str,
+        metadata: dict[str, Any],
+        work: dict[str, Any],
+        claim_debt: bool,
+        idle_wait_seconds: int,
+    ) -> str | None:
+        """Why a waiting Session's Pod may not be released now, or None.
+
+        Begin calls it under the thread's row lock, which an access lease also
+        takes, so no IDE or SSH connection can open between this check and the
+        fence. A release is optional: every doubt refuses it before any write.
+        """
+        from orchestrator.services.workspace_access_leases import (
+            read_access_state_on_conn,
+        )
+
+        if status != "awaiting_user":
+            return "not_waiting"
+        workspace = metadata.get("workspace_container")
+        binding = metadata.get("_workspace_binding")
+        if (
+            not isinstance(workspace, dict)
+            or not isinstance(binding, dict)
+            or workspace.get("status") != "ready"
+            or not workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY)
+            or workspace.get("_snapshot_restore_required") is True
+            or _STATELESS_RUNTIME_CREATION_KEY in workspace
+            or not str(binding.get("backing_id") or "").startswith("k8s-pod:")
+        ):
+            return "not_releasable"
+        if await conn.fetchval(
+            "SELECT EXISTS ("
+            "  SELECT 1 FROM threads"
+            "   WHERE kind = 'subagent' AND parent_job_id IS NULL"
+            "     AND parent_thread_id = $1::uuid AND status IN ('created', 'active'))",
+            thread_id,
+        ):
+            return "subagents"
+        access = await read_access_state_on_conn(
+            conn, owner_kind="thread", owner_id=thread_id
+        )
+        if access.live:
+            return "access_lease"
+        if access.last_access_at is not None and await conn.fetchval(
+            "SELECT $1::timestamptz > clock_timestamp() "
+            "- make_interval(secs => $2::double precision)",
+            access.last_access_at,
+            float(idle_wait_seconds),
+        ):
+            return "warm"
+        # Every pending input counts, even the held-tool park a non-forced
+        # End lets through, and so does an old claimant's unresolved claim:
+        # a cancelled release must not leave its claim debt without a hold.
+        if (
+            claim_debt
+            or work["queue_state"] == "leased"
+            or work["pending_input"]
+            or work["pending_control"]
+            or work["pending_interrupt"]
+            or work["pending_permission"]
+        ):
+            return "pending_work"
+        return None
+
+    async def _take_over_stateless_idle_release_on_conn(
+        self,
+        conn: Any,
+        thread_id: str,
+        metadata: dict[str, Any],
+        *,
+        permanent: bool,
+    ) -> dict[str, Any]:
+        """End or Delete takes a pending idle release over, in place.
+
+        The marker keeps its token and acknowledgements and becomes an End's
+        (a Delete's: permanent) marker; the thread is ended as End's Begin
+        ends it. The release's record for people says it ended.
+        """
+        from orchestrator.services.connector_credential_leases import (
+            revoke_execution_leases,
+        )
+        from shared.session_retirement import stateless_retirement_authority
+
+        raw_marker = metadata.get("_stateless_claim_retirement")
+        if not isinstance(raw_marker, dict):
+            raise RuntimeError("stateless idle release authority is malformed")
+        marker = dict(raw_marker)
+        marker["disposition"] = "ended"
+        marker.pop("process_stage_started", None)
+        marker.pop("wake_after_release", None)
+        if permanent:
+            marker["permanent"] = True
+        record = metadata.get("idle_release")
+        release_id = record.get("release_id") if isinstance(record, dict) else None
+        state = await conn.fetchval(
+            """
+            UPDATE threads
+               SET status = 'ended',
+                   ended_at = CURRENT_TIMESTAMP,
+                   control_admission_agent_id = NULL,
+                   metadata = (COALESCE(metadata, '{}'::jsonb) - 'idle_release')
+                       || jsonb_build_object(
+                           '_stateless_claim_retirement', $2::jsonb,
+                           'last_idle_release', jsonb_build_object(
+                               'release_id', $3::text,
+                               'outcome', 'ended',
+                               'reason', $4::text,
+                               'finished_at', clock_timestamp(),
+                               'durations_ms', '{}'::jsonb))
+             WHERE id = $1::uuid
+               AND execution_lane = 'stateless'
+               AND status = 'suspended'
+               AND metadata #> '{_stateless_workspace_retirement_pending}'
+                   = 'true'::jsonb
+               AND metadata #>> '{_stateless_claim_retirement,disposition}'
+                   = 'suspended'
+            RETURNING metadata
+            """,
+            thread_id,
+            json.dumps(marker, sort_keys=True, separators=(",", ":")),
+            None if release_id is None else str(release_id),
+            "delete" if permanent else "end",
+        )
+        if state is None:
+            raise RuntimeError("stateless idle release takeover lost thread authority")
+        await revoke_execution_leases(conn, thread_id=thread_id, reason="session_end")
+        retirement = stateless_retirement_authority(state)
+        if retirement is None:
+            raise RuntimeError("stateless idle release takeover lost its marker")
+        return retirement
+
+    async def mark_stateless_thread_idle_release_process_stage(
+        self, thread_id: str, *, terminal_token: int
+    ) -> bool:
+        """Record that the idle release is about to stop the Pod's processes.
+
+        From here on the release cannot be cancelled: the process stage leaves
+        the Pod ``retiring_process_zero``, which nothing returns to ``ready``.
+        True when set now or already set for this release.
+        """
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT status::text AS status, execution_lane, metadata "
+                    "FROM threads WHERE id = $1::uuid FOR UPDATE",
+                    thread_id,
+                )
+                marker = _pending_idle_release_marker(row, terminal_token)
+                if marker is None:
+                    return False
+                if marker["process_stage_started"] is True:
+                    return True
+                updated = await conn.fetchval(
+                    "UPDATE threads SET metadata = jsonb_set(metadata, "
+                    "'{_stateless_claim_retirement,process_stage_started}', "
+                    "'true'::jsonb, true) WHERE id = $1::uuid RETURNING id",
+                    thread_id,
+                )
+                return updated is not None
+
+    async def set_stateless_thread_idle_release_wake(
+        self, conn: Any, thread_id: str, *, terminal_token: int
+    ) -> bool:
+        """Ask a release past its process stage to wake the Session at finish.
+
+        Runs on the caller's connection and transaction; the caller holds the
+        thread's row lock.
+        """
+        row = await conn.fetchrow(
+            "SELECT status::text AS status, execution_lane, metadata "
+            "FROM threads WHERE id = $1::uuid FOR UPDATE",
+            thread_id,
+        )
+        marker = _pending_idle_release_marker(row, terminal_token)
+        if marker is None or marker["process_stage_started"] is not True:
+            return False
+        if marker.get("wake_after_release") is True:
+            return True
+        updated = await conn.fetchval(
+            "UPDATE threads SET metadata = jsonb_set(metadata, "
+            "'{_stateless_claim_retirement,wake_after_release}', "
+            "'true'::jsonb, true) WHERE id = $1::uuid RETURNING id",
+            thread_id,
+        )
+        return updated is not None
+
+    async def cancel_stateless_thread_idle_release(
+        self,
+        thread_id: str,
+        *,
+        terminal_token: int,
+        reason: str,
+        conn: Any = None,
+    ) -> bool:
+        """Give a release up before its process stage; the Session waits again.
+
+        The queue row stays ``done`` at the release's token, so input admission
+        revives it as for any idle Session. False once the process stage has
+        started or when no such release is pending.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("an idle release cancel names its reason")
+
+        async def _cancel(connection: Any) -> bool:
+            async with connection.transaction():
+                row = await connection.fetchrow(
+                    "SELECT status::text AS status, execution_lane, metadata "
+                    "FROM threads WHERE id = $1::uuid FOR UPDATE",
+                    thread_id,
+                )
+                marker = _pending_idle_release_marker(row, terminal_token)
+                if marker is None or marker["process_stage_started"] is not False:
+                    return False
+                updated = await connection.fetchval(
+                    """
+                    UPDATE threads
+                       SET status = 'awaiting_user',
+                           metadata = (COALESCE(metadata, '{}'::jsonb)
+                                         - '_stateless_workspace_retirement_pending'
+                                         - '_stateless_claim_retirement'
+                                         - '_stateless_resident_retirement_ack'
+                                         - '_stateless_shell_retirement_ack'
+                                         - 'idle_release')
+                               || jsonb_build_object(
+                                   'last_idle_release', jsonb_build_object(
+                                       'release_id',
+                                       metadata #> '{idle_release,release_id}',
+                                       'outcome', 'cancelled',
+                                       'reason', $2::text,
+                                       'finished_at', clock_timestamp(),
+                                       'durations_ms', '{}'::jsonb))
+                     WHERE id = $1::uuid
+                       AND execution_lane = 'stateless'
+                       AND status = 'suspended'
+                    RETURNING id
+                    """,
+                    thread_id,
+                    reason,
+                )
+                return updated is not None
+
+        if conn is not None:
+            return await _cancel(conn)
+        async with self.acquire() as own:
+            return await _cancel(own)
+
+    async def finish_stateless_thread_idle_release(
+        self,
+        thread_id: str,
+        *,
+        terminal_token: int,
+        durations_ms: Mapping[str, int],
+    ) -> bool:
+        """Close a settled idle release; the Session is asleep, not ended.
+
+        Requires the asleep shape for the release's own Pod: the workspace
+        ``suspended`` with the restore marker and that Pod's UID. Writes no
+        End tombstone. A release asked to wake revives the queue as Resume does
+        and leaves the Session ``created`` for the ensure to restore.
+        """
+        durations = _idle_release_durations(durations_ms)
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT status::text AS status, execution_lane, metadata "
+                    "FROM threads WHERE id = $1::uuid FOR UPDATE",
+                    thread_id,
+                )
+                marker = _pending_idle_release_marker(row, terminal_token)
+                if marker is None:
+                    return False
+                workspace = _strict_json_object(
+                    row["metadata"], label="thread metadata"
+                ).get("workspace_container")
+                if (
+                    not isinstance(workspace, dict)
+                    or workspace.get("status") != "suspended"
+                    or workspace.get("_snapshot_restore_required") is not True
+                    or not workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY)
+                    or workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY)
+                    != marker.get("runtime_incarnation")
+                ):
+                    return False
+                wake = marker.get("wake_after_release") is True
+                if wake:
+                    queue = await conn.fetchrow(
+                        "SELECT unit_kind, state, lease_token FROM run_queue "
+                        "WHERE unit_id = $1::uuid FOR UPDATE",
+                        thread_id,
+                    )
+                    if (
+                        queue is None
+                        or str(queue["unit_kind"] or "") != "session_turn"
+                        or str(queue["state"] or "") != "done"
+                        or int(queue["lease_token"] or 0) != terminal_token
+                    ):
+                        return False
+                    pending_delivery_seq = await conn.fetchval(
+                        "SELECT max(message.seq) "
+                        "FROM thread_input_deliveries AS delivery "
+                        "JOIN thread_messages AS message "
+                        "  ON message.id = delivery.message_id "
+                        "WHERE delivery.thread_id = $1::uuid "
+                        "AND delivery.execution_lane = 'stateless' "
+                        "AND delivery.state IN "
+                        "('persisted', 'owned', 'queued', 'deferred') "
+                        "AND message.rewound_at IS NULL",
+                        thread_id,
+                    )
+                    revived = await conn.fetchval(
+                        "UPDATE run_queue SET "
+                        "input_seq = CASE WHEN $2::bigint IS NULL "
+                        "THEN input_seq ELSE GREATEST(input_seq, $2::bigint) END, "
+                        "state = CASE WHEN $2::bigint IS NOT NULL "
+                        "OR (input_seq IS NOT NULL "
+                        "AND input_seq > COALESCE(consumed_seq, -1)) "
+                        "OR control_input_seq > control_consumed_seq "
+                        "THEN 'queued' ELSE 'done' END, "
+                        "attempts_since_completion = 0, leased_by = NULL, "
+                        "last_leased_by = NULL, leased_until = NULL, "
+                        "interrupt_admission_lease_token = NULL, "
+                        "interrupt_admission_turn_id = NULL, queued_at = now(), "
+                        "run_after = now() WHERE unit_id = $1::uuid "
+                        "AND unit_kind = 'session_turn' AND state = 'done' "
+                        "RETURNING unit_id",
+                        thread_id,
+                        pending_delivery_seq,
+                    )
+                    if revived is None:
+                        return False
+                updated = await conn.fetchval(
+                    """
+                    UPDATE threads
+                       SET status = CASE WHEN $3::boolean
+                                         THEN 'created' ELSE status END,
+                           awaiting_user_since = CASE WHEN $3::boolean
+                                         THEN NULL ELSE awaiting_user_since END,
+                           agent_id = CASE WHEN $3::boolean
+                                         THEN NULL ELSE agent_id END,
+                           control_admission_agent_id = CASE WHEN $3::boolean
+                                         THEN NULL ELSE control_admission_agent_id END,
+                           metadata = (COALESCE(metadata, '{}'::jsonb)
+                                         - '_stateless_workspace_retirement_pending'
+                                         - '_stateless_claim_retirement'
+                                         - '_stateless_resident_retirement_ack'
+                                         - '_stateless_shell_retirement_ack'
+                                         - 'idle_release')
+                               || jsonb_build_object(
+                                   'last_idle_release', jsonb_build_object(
+                                       'release_id',
+                                       metadata #> '{idle_release,release_id}',
+                                       'outcome', 'released',
+                                       'reason', 'ok',
+                                       'finished_at', clock_timestamp(),
+                                       'durations_ms', $2::jsonb))
+                     WHERE id = $1::uuid
+                       AND execution_lane = 'stateless'
+                       AND status = 'suspended'
+                    RETURNING id
+                    """,
+                    thread_id,
+                    json.dumps(durations, sort_keys=True, separators=(",", ":")),
+                    wake,
+                )
+                if updated is None:
+                    raise RuntimeError("stateless idle release finish lost its row")
+                return True
+
+    async def record_stateless_thread_idle_release_outcome(
+        self,
+        thread_id: str,
+        *,
+        terminal_token: int,
+        outcome: str,
+        reason: str,
+        durations_ms: Mapping[str, int],
+    ) -> bool:
+        """Record for people how a pending release's last attempt ended.
+
+        Changes nothing else; nothing decides from the record.
+        """
+        if not isinstance(outcome, str) or not outcome.strip():
+            raise ValueError("an idle release outcome is named")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("an idle release outcome names its reason")
+        durations = _idle_release_durations(durations_ms)
+        if type(terminal_token) is not int or terminal_token <= 0:
+            return False
+        async with self.acquire() as conn:
+            updated = await conn.fetchval(
+                """
+                UPDATE threads
+                   SET metadata = jsonb_set(
+                       metadata,
+                       '{last_idle_release}',
+                       jsonb_build_object(
+                           'release_id', metadata #> '{idle_release,release_id}',
+                           'outcome', $3::text,
+                           'reason', $4::text,
+                           'finished_at', clock_timestamp(),
+                           'durations_ms', $5::jsonb),
+                       true)
+                 WHERE id = $1::uuid
+                   AND execution_lane = 'stateless'
+                   AND status = 'suspended'
+                   AND metadata #> '{_stateless_workspace_retirement_pending}'
+                       = 'true'::jsonb
+                   AND metadata #> '{_stateless_claim_retirement,terminal_token}'
+                       = to_jsonb($2::bigint)
+                   AND metadata #>> '{_stateless_claim_retirement,disposition}'
+                       = 'suspended'
+                RETURNING id
+                """,
+                thread_id,
+                terminal_token,
+                outcome,
+                reason,
+                json.dumps(durations, sort_keys=True, separators=(",", ":")),
+            )
+        return updated is not None
 
     async def acknowledge_stateless_thread_resident_retirement(
         self,
@@ -49850,7 +50439,10 @@ class PostgresDB:
                 )
                 WHERE id = $1::uuid
                   AND execution_lane = 'stateless'
-                  AND status = 'ended'
+                  AND status::text = COALESCE(
+                      metadata->'_stateless_claim_retirement'->>'disposition',
+                      'ended'
+                  )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
                   AND metadata #>
@@ -49949,7 +50541,10 @@ class PostgresDB:
                 )
                 WHERE id = $1::uuid
                   AND execution_lane = 'stateless'
-                  AND status = 'ended'
+                  AND status::text = COALESCE(
+                      metadata->'_stateless_claim_retirement'->>'disposition',
+                      'ended'
+                  )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
                   AND metadata #>
@@ -50104,7 +50699,10 @@ class PostgresDB:
                 )
                 WHERE id = $1::uuid
                   AND execution_lane = 'stateless'
-                  AND status = 'ended'
+                  AND status::text = COALESCE(
+                      metadata->'_stateless_claim_retirement'->>'disposition',
+                      'ended'
+                  )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
                   AND metadata #>
@@ -50233,7 +50831,10 @@ class PostgresDB:
                 )
                 WHERE id = $1::uuid
                   AND execution_lane = 'stateless'
-                  AND status = 'ended'
+                  AND status::text = COALESCE(
+                      metadata->'_stateless_claim_retirement'->>'disposition',
+                      'ended'
+                  )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
                   AND metadata #>

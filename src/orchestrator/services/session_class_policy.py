@@ -191,6 +191,8 @@ def require_stateless_end_workspace(thread: dict[str, Any]) -> str:
     able to retry that durable transition.  Admit only the exact intermediate
     status on an ended thread with a structurally valid pending retirement
     authority; every other refusal still uses the ordinary fail-closed gate.
+    An idle release past its process stage leaves the same status on a
+    ``suspended`` thread; End and Delete take that release over.
     """
 
     backend, refusal_reason = stateless_session_workspace_check(thread)
@@ -201,7 +203,7 @@ def require_stateless_end_workspace(thread: dict[str, Any]) -> str:
     workspace = metadata.get("workspace_container")
     if (
         refusal_reason == "workspace_status_unavailable"
-        and thread.get("status") == "ended"
+        and thread.get("status") in {"ended", "suspended"}
         and isinstance(workspace, dict)
         and workspace.get("status") == "retiring_process_zero"
     ):
@@ -214,7 +216,10 @@ def require_stateless_end_workspace(thread: dict[str, Any]) -> str:
                 status_code=503,
                 detail="Stateless retirement authority is malformed",
             ) from exc
-        if retirement is not None:
+        # The thread's status is the pending marker's disposition.
+        if retirement is not None and thread.get("status") == (
+            retirement.get("disposition") or "ended"
+        ):
             return backend
 
     return require_stateless_workspace(thread)

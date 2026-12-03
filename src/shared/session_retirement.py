@@ -788,8 +788,11 @@ async def acknowledge_session_claim_quiesced(
             if expected_terminal_token is not None:
                 parsed_retirement = stateless_retirement_authority(metadata)
                 if (
-                    str(thread["status"] or "") != "ended"
-                    or parsed_retirement is None
+                    parsed_retirement is None
+                    # The thread's status is the marker's disposition: ``ended``
+                    # for End, ``suspended`` for an idle release.
+                    or str(thread["status"] or "")
+                    != (parsed_retirement.get("disposition") or "ended")
                     or parsed_retirement["terminal_token"]
                     != int(expected_terminal_token)
                 ):

@@ -21,7 +21,13 @@ from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
 from orchestrator.services.job_projection import redact_nested_workspace_state
-from shared.session_retirement import stateless_settled_retirement_authority
+from shared.session_retirement import (
+    CLAIM_RETIREMENT_KEY,
+    RESIDENT_RETIREMENT_ACK_KEY,
+    SHELL_RETIREMENT_ACK_KEY,
+    WORKSPACE_RETIREMENT_PENDING_KEY,
+    stateless_settled_retirement_authority,
+)
 from shared.session_pending_memory import SESSION_PENDING_MEMORY_KEY
 from shared.tool_catalog import TOOL_REGISTRY
 from shared.workspace_upgrade import (
@@ -139,6 +145,27 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         md["vm"] = {
             key: value for key, value in vm.items() if key not in internal_vm_keys
         }
+    # An idle release's records are for people reading the database, not for
+    # the owner API. A pending idle release is the Session's own `suspended`
+    # (asleep), not an End: its marker and acknowledgements, which name the
+    # Pod and its host key, stay out of public JSON too. A pending End keeps
+    # today's shape.
+    pending_marker = md.get(CLAIM_RETIREMENT_KEY)
+    if (
+        thread.get("execution_lane") == "stateless"
+        and md.get(WORKSPACE_RETIREMENT_PENDING_KEY) is True
+        and isinstance(pending_marker, Mapping)
+        and pending_marker.get("disposition") == "suspended"
+    ):
+        for internal_key in (
+            WORKSPACE_RETIREMENT_PENDING_KEY,
+            CLAIM_RETIREMENT_KEY,
+            RESIDENT_RETIREMENT_ACK_KEY,
+            SHELL_RETIREMENT_ACK_KEY,
+        ):
+            md.pop(internal_key, None)
+    md.pop("idle_release", None)
+    md.pop("last_idle_release", None)
     thread["metadata"] = md
     # A stateless End or permanent Delete holds its marker until the exact
     # retirement settles; a retryable 503 leaves it pending until End,
