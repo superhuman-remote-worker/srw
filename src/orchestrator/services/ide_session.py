@@ -227,7 +227,12 @@ def ide_workspace_wake_state(
     2. The predicate says the workspace needs no wake: None (the VM tier, a
        subjob that rides its parent's workspace, no Kubernetes workspace, a
        live workspace).
-    3. A held restore: ``held``.
+    3. A held restore on a Kubernetes workspace record (any status, also
+       ``deleted``): ``held``. A hold without one (no record, a docker
+       workspace) falls through and ends in None: the wake answers "no
+       Kubernetes workspace" before it could reset that hold, so showing it
+       would block the IDE's own Pod for good. The job view still shows
+       such a hold.
     4. The view's ``suspended``: ``asleep``; ``waking``: ``starting``;
        ``releasing`` of a workspace whose settle was admitted
        (``retiring_process_zero``): ``starting``.
@@ -240,8 +245,12 @@ def ide_workspace_wake_state(
     if not job_workspace_needs_wake(job):
         return None
     context = _job_context(job)
+    workspace = context.get("workspace_container")
     restore = context.get(RESTORE_KEY)
-    if isinstance(restore, dict) and restore.get("held") is True:
+    # Mirrors wake_job_workspace's test before its hold reset: a hold the
+    # wake can never retry must not block the IDE.
+    kubernetes = isinstance(workspace, dict) and workspace.get("provisioner") == "k8s"
+    if kubernetes and isinstance(restore, dict) and restore.get("held") is True:
         return "held"
     view = container_job_lifecycle_view(dict(job))
     state = view.get("state") if view else None
@@ -249,7 +258,6 @@ def ide_workspace_wake_state(
         return "asleep"
     if state == "waking":
         return "starting"
-    workspace = context.get("workspace_container")
     if (
         state == "releasing"
         and isinstance(workspace, dict)
@@ -544,13 +552,9 @@ class IdeSessionService:
 
         # Check current state first (idempotent)
         current = await self.get_session_status(job_id)
-        if current["status"] in ("active", "idle"):
-            return current
-        if current["status"] == "unavailable":
-            return {
-                "status": "unavailable",
-                "error": current.get("error") or "No snapshot or repo available",
-            }
+        answered = self._start_answer_before_restore(current)
+        if answered is not None:
+            return answered
 
         job = await self._get_job(job_id)
         if not job:
@@ -567,6 +571,15 @@ class IdeSessionService:
             woken = await self._wake_workspace_to_open_ide(job_id)
             if woken is not None:
                 return woken
+            # The wake cannot restore it, and it may have reset a hold: today's
+            # path starts from the IDE's status and the job as they are now.
+            current = await self.get_session_status(job_id)
+            answered = self._start_answer_before_restore(current)
+            if answered is not None:
+                return answered
+            job = await self._get_job(job_id)
+            if not job:
+                return {"status": "unavailable", "error": "Job not found"}
 
         ctx = self._parse_context(job)
         snapshot_ctx = ctx.get("snapshot", {})
@@ -753,13 +766,28 @@ class IdeSessionService:
             "estimated_seconds": estimated_seconds,
         }
 
+    @staticmethod
+    def _start_answer_before_restore(current: dict[str, Any]) -> dict[str, Any] | None:
+        """A start's answer from the IDE's status alone: an open session as it
+        is, an unavailable one with its reason; None when a restore may
+        follow."""
+        if current["status"] in ("active", "idle"):
+            return current
+        if current["status"] == "unavailable":
+            return {
+                "status": "unavailable",
+                "error": current.get("error") or "No snapshot or repo available",
+            }
+        return None
+
     async def _wake_workspace_to_open_ide(self, job_id: str) -> dict[str, Any] | None:
         """Open the IDE of a job whose own workspace needs the wake.
 
         Takes the wake lease, then asks the wake with ``retry_held``: opening
         the IDE again retries a held restore. None when the wake answers
-        ``UNAVAILABLE`` (it cannot restore the workspace): the IDE then
-        prepares its own Pod as before. A wake that fails is logged and
+        ``UNAVAILABLE`` (it cannot restore the workspace): the caller reads
+        the IDE's status again and goes on as before this wake, which may
+        prepare the IDE's own Pod. A wake that fails is logged and
         answered as one that is under way; the next status poll shows where
         the workspace is.
         """
@@ -786,7 +814,7 @@ class IdeSessionService:
             return _ide_workspace_held()
         logger.info(
             "Opening the IDE of job %s did not wake its workspace (%s); "
-            "the IDE prepares its own Pod",
+            "the IDE goes on from its own status",
             job_id,
             woken.reason,
         )
