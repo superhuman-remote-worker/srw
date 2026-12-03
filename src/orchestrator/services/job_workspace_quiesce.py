@@ -112,6 +112,8 @@ async def quiesce_job_workspace(
         command=quiesce_command(),
         operation="job workspace quiesce",
         timeout_seconds=timeout_seconds,
+        # Only the program's own answer is success; a 0 is unproven and warns.
+        success_statuses=frozenset({PROVEN_STOPPED_STATUS}),
     )
     if status == PROVEN_STOPPED_STATUS:
         return QuiesceResult(True, "ok", 0)

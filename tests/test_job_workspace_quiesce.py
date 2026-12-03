@@ -14,6 +14,7 @@ import ast
 from contextlib import closing, suppress
 import inspect
 import json
+import logging
 import os
 from pathlib import Path
 import shlex
@@ -604,6 +605,7 @@ async def test_result_mapping(monkeypatch):
         "command": quiesce.quiesce_command(),
         "operation": "job workspace quiesce",
         "timeout_seconds": 45.0,
+        "success_statuses": frozenset({86}),
     }
 
 
@@ -714,6 +716,49 @@ async def test_run_pinned_workspace_command_returns_the_remote_status(
 
     assert status == exit_status
     assert connection.runs == [("exit 3", {"check": False, "timeout": 45.0})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("exit_status", "extra_kwargs", "warnings"),
+    [
+        (0, {}, []),
+        (3, {}, ["test failed with rc=3"]),
+        (86, {"success_statuses": frozenset({86})}, []),
+        (0, {"success_statuses": frozenset({86})}, ["test failed with rc=0"]),
+    ],
+    ids=["0_by_default", "3_by_default", "86_as_success", "0_outside_success"],
+)
+async def test_run_pinned_workspace_command_warns_only_outside_its_success_statuses(
+    monkeypatch, caplog, exit_status, extra_kwargs, warnings
+):
+    connection = _Connection(exit_status)
+
+    class AsyncSSH:
+        @staticmethod
+        async def connect(*_args, **_kwargs):
+            return connection
+
+    monkeypatch.setattr(retirement, "asyncssh", AsyncSSH())
+    monkeypatch.setattr(retirement, "resolve_ssh_key_path", lambda: "/test/key")
+    caplog.set_level(logging.WARNING, logger=retirement.__name__)
+
+    status = await retirement.run_pinned_workspace_command(
+        host="192.0.2.1",
+        port=30022,
+        host_key_fingerprint="SHA256:" + "a" * 43,
+        command="exit 3",
+        operation="test",
+        timeout_seconds=45.0,
+        **extra_kwargs,
+    )
+
+    assert status == exit_status
+    assert [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == retirement.__name__ and r.levelno == logging.WARNING
+    ] == warnings
 
 
 @pytest.mark.asyncio

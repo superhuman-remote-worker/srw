@@ -321,6 +321,7 @@ async def run_pinned_workspace_command(
     command: str,
     operation: str,
     timeout_seconds: float = 20.0,
+    success_statuses: frozenset[int] = frozenset({0}),
 ) -> int | None:
     """Run one credential-free command on an endpoint whose host key is pinned.
 
@@ -328,7 +329,9 @@ async def run_pinned_workspace_command(
     ended by a signal), or None when the SSH authority was incomplete, the
     transport failed or the time ran out. The command may run for
     ``timeout_seconds``; connecting and running together get ten seconds
-    more.
+    more. ``success_statuses``: the statuses that are not failures (0 unless
+    the command proves success otherwise). Any other status is logged as a
+    failure.
     """
 
     key_path = resolve_ssh_key_path()
@@ -368,7 +371,7 @@ async def run_pinned_workspace_command(
                 login_timeout=15,
             )
             result = await connection.run(command, check=False, timeout=timeout_seconds)
-        if result.exit_status != 0:
+        if result.exit_status not in success_statuses:
             logger.warning("%s failed with rc=%s", operation, result.exit_status)
         return result.exit_status
     except TimeoutError:
