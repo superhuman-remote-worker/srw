@@ -200,8 +200,7 @@ jobs:
 
       - name: Build Helm dependencies
         run: |
-          helm repo add collabora https://collaboraonline.github.io/online --force-update
-          helm dependency build helm/
+          bash scripts/helm-dependency-build.sh helm/
 
       - name: Install kubeconform
         run: |
@@ -261,8 +260,7 @@ jobs:
 
       - name: Build Helm dependencies
         run: |
-          helm repo add collabora https://collaboraonline.github.io/online --force-update
-          helm dependency build helm/
+          bash scripts/helm-dependency-build.sh helm/
 
       - name: Assert invalid values are rejected by the schema
         run: |
@@ -1232,8 +1230,7 @@ jobs:
           version: v3.17.0
       - name: Build Helm dependencies
         run: |
-          helm repo add collabora https://collaboraonline.github.io/online --force-update
-          helm dependency build helm/
+          bash scripts/helm-dependency-build.sh helm/
       - name: Install dependencies
         run: >-
           uv pip install --system -r requirements.txt -r src/orchestrator/requirements.txt
@@ -3298,8 +3295,7 @@ jobs:
           SHA_ASTERISK: ${{ needs.changes.outputs.asterisk-sha }}
           SHA_FUSEOPENER: ${{ needs.changes.outputs.fuse-opener-sha }}
         run: |
-          helm repo add collabora https://collaboraonline.github.io/online --force-update
-          helm dependency build helm/
+          bash scripts/helm-dependency-build.sh helm/
           # Override chart name for dev channel
           yq -i '.name = "srw-dev"' helm/Chart.yaml
 
