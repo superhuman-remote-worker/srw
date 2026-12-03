@@ -61,7 +61,7 @@ Rule: If the task is long, write what must not be lost to a file in the workspac
 6. When context feels large, proactively persist volatile state to notes/ — do not wait.
 {% endif -%}
 7. Distinguish planned vs. actually executed — never conflate the two.
-8. One tool call per logical step. Verify each result before proceeding.
+8. Verify each result before proceeding.
 9. When uncertain, state uncertainty explicitly. Never fabricate outputs, paths, or findings.
 10. ALWAYS read error messages from tool results. Errors contain the information you need to fix the problem. Do not retry the same action without addressing the error.
 {% if has_tool("kb_write") -%}

@@ -94,7 +94,7 @@ class TestGlmFamily:
         assert matrix["glm"]["temperature"] == 1.0
         assert matrix["glm"]["top_p"] == 0.95
         assert matrix["glm"]["multimodal"] is False
-        assert matrix["glm"]["parallel_tool_calls"] is False
+        assert matrix["glm"]["parallel_tool_calls"] is True
         assert matrix["glm"]["model_max_context_tokens"] == 1000000
         # Single context value per family — leaves derive at load, no `limits` here.
         assert "limits" not in matrix["glm"]
@@ -105,7 +105,7 @@ class TestGlmFamily:
         assert data["llm"]["temperature"] == 1.0
         assert data["llm"]["top_p"] == 0.95
         assert data["llm"]["multimodal"] is False
-        assert data["llm"]["parallel_tool_calls"] is False
+        assert data["llm"]["parallel_tool_calls"] is True
         assert data["llm"]["model_max_context_tokens"] == 1000000
         assert data["limits"]["model_max_context_tokens"] == 1000000
         assert data["limits"]["context_threshold_tokens"] == 800000  # 1000000 * 0.80

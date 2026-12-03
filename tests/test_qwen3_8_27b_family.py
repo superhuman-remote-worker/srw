@@ -72,7 +72,7 @@ def test_loaded_defaults(tmp_path, model, role):
     assert config.llm.top_p == 0.95
     assert config.llm.top_k == 20
     assert config.llm.multimodal is True
-    assert config.llm.parallel_tool_calls is False
+    assert config.llm.parallel_tool_calls is True
     settings = loader.resolve_model_settings(config.llm.model)
     assert settings["structured_output_method"] == "json_schema"
     assert settings["single_system_message"] is True
@@ -265,7 +265,7 @@ async def test_serialized_request(
         assert body["temperature"] == 1.0
         assert body["top_p"] == 0.95
         assert body["top_k"] == 20
-        assert body["parallel_tool_calls"] is False
+        assert body["parallel_tool_calls"] is True
         assert "thinking" not in body
         if provider == "openrouter":
             assert body.get("reasoning") == (

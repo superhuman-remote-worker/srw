@@ -70,7 +70,7 @@ def test_loaded_defaults(tmp_path, model, role):
     assert config.llm.top_p == 0.95
     assert config.llm.top_k is None
     assert config.llm.multimodal is True
-    assert config.llm.parallel_tool_calls is False
+    assert config.llm.parallel_tool_calls is True
     settings = loader.resolve_model_settings(config.llm.model)
     assert settings["structured_output_method"] == "json_schema"
     assert "single_system_message" not in settings
@@ -205,7 +205,7 @@ def test_serialized_request(tmp_path, monkeypatch, provider, requested, expected
         assert body["temperature"] == 0.7
         assert body["top_p"] == 0.95
         assert "top_k" not in body
-        assert body["parallel_tool_calls"] is False
+        assert body["parallel_tool_calls"] is True
         for key in _REJECTED:
             assert key not in body
         if provider == "openrouter":
