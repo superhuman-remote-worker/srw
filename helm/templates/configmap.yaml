@@ -872,6 +872,10 @@ data:
   # that parser rejects unknown keys.
   WORKSPACE_NETWORK_TIERS: {{ include "srw.workspaceNetworkTiersJson" . | quote }}
   WORKSPACE_NETWORK_DEFAULT: {{ include "srw.workspaceNetworkDefault" . | quote }}
+  # The start-up gate every container workspace runs first (JSON: the shim
+  # image, the node-local probe's Service and ports, the timeout). Empty
+  # while workspace.networkPolicy or its startupGate is off: no gate.
+  WORKSPACE_STARTUP_GATE: {{ include "srw.workspaceStartupGateJson" . | quote }}
   WORKSPACE_CUSTOM_IMAGES_PRIVILEGED: {{ ternary "true" "false" .Values.workspace.customImages.privileged | quote }}
   WORKSPACE_IMAGE_PULL_TIMEOUT_SECONDS: {{ .Values.workspace.imagePullTimeoutSeconds | int | quote }}
   # A memory-killed Job's next Resume doubles its memory limit once, up to this.

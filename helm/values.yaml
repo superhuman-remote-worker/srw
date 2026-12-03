@@ -3841,6 +3841,36 @@ workspace:
     # those hostnames externally and don't need this. See
     # deployment/values-local.yaml.example for the Traefik block.
     extraEgress: []
+    # -- The start-up check. A new pod's policy takes effect a moment after
+    # its containers start, and a connection opened in that moment stays
+    # open. So every container workspace (job, session, IDE) runs nothing of
+    # its own until its first init container, `canary-wait`, has seen the
+    # pod's NetworkPolicy in force: the node-local probe answers on
+    # allowPort and is refused on denyPort, three rounds in a row.
+    # Effective only with networkPolicy.enabled.
+    #
+    # On a cluster that does not enforce NetworkPolicy (plain Flannel, or a
+    # k3d node whose policy controller came up without its rules after a
+    # restart) every workspace start then fails after timeoutSeconds, with
+    # the reason that the cluster did not enforce the workspace's network
+    # policy. false starts workspaces without the check, for an operator who
+    # knowingly runs without enforcement.
+    #
+    # The probe is a DaemonSet (<release>-workspace-gate) with a Service of
+    # internalTrafficPolicy Local, so each workspace reaches the probe on its
+    # own node. It runs the image connectors.drivers.shim.image, and so does
+    # the init container; prewarm pulls it on every node.
+    startupGate:
+      enabled: true
+      # -- 10 to 110 seconds: the check must give up before the workspace's
+      # readiness budget of 120 s, so that its own reason is recorded.
+      timeoutSeconds: 60
+      # -- The probe's ports. Every tier allows allowPort to the probe pods;
+      # nothing may allow denyPort, so neither may be one of the ports the
+      # tiers open to any address (22, 53, 80, 443). Use ports above 1023:
+      # the probe runs without privileges.
+      allowPort: 8090
+      denyPort: 8091
   # -- Pre-pull the workspace image on every node via a DaemonSet, so a
   # freshly-built tag doesn't pay a ~2-minute cold pull penalty on the first
   # session-attach (which would exceed the orchestrator/agent readiness

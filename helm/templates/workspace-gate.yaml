@@ -1,0 +1,143 @@
+{{- if include "srw.workspaceStartupGateEnabled" . }}
+{{- /* Validates the ports and the timeout (it fails the render). */}}
+{{- $gate := include "srw.workspaceStartupGateJson" . | fromJson }}
+{{- $allowPort := int $gate.allow_port }}
+{{- $denyPort := int $gate.deny_port }}
+# The workspace start-up gate's probe. A new workspace pod's first init
+# container, canary-wait, dials this probe until it answers on the allow
+# port and is refused on the deny port, three rounds in a row: every
+# workspace tier allows the allow port to these pods and no rule allows the
+# deny port, so only the pod's own policy in force gives that pair.
+#
+# One probe per node, and a Service with internalTrafficPolicy Local: a
+# workspace reaches exactly the probe on its own node, so both answers come
+# from one process. That process binds the deny port first and closes it
+# last, so a probe that starts, stops or is missing looks like "allow
+# refused", on which no round counts. It accepts and closes connections and
+# serves nothing.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "srw.fullname" . }}-workspace-gate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "srw.componentLabels" (dict "context" . "component" "workspace-gate") | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "srw.componentSelectorLabels" (dict "context" . "component" "workspace-gate") | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      # Never two probes on one node: the Local Service would then pick a
+      # process per connection, and the two answers of one round could
+      # come from different probes.
+      maxUnavailable: 1
+      maxSurge: 0
+  template:
+    metadata:
+      labels:
+        {{- include "srw.componentSelectorLabels" (dict "context" . "component" "workspace-gate") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      tolerations:
+        # Every node a workspace may land on, tainted ones included.
+        - operator: Exists
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: probe
+          image: {{ include "srw.imageRef" (dict "image" .Values.connectors.drivers.shim.image) | quote }}
+          imagePullPolicy: {{ include "srw.defaultPullPolicy" (dict "image" .Values.connectors.drivers.shim.image) }}
+          command: ["/srw-driver-shim"]
+          args:
+            - probe-serve
+            - --deny-port
+            - {{ $denyPort | quote }}
+            - --allow-port
+            - {{ $allowPort | quote }}
+          ports:
+            - name: gate-allow
+              containerPort: {{ $allowPort }}
+              protocol: TCP
+            - name: gate-deny
+              containerPort: {{ $denyPort }}
+              protocol: TCP
+          # Ready while the allow port listens. A probe that is not ready is
+          # no endpoint, and its node's workspaces wait.
+          readinessProbe:
+            tcpSocket:
+              port: gate-allow
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "srw.serviceName" (dict "context" . "component" "workspace-gate") }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "srw.componentLabels" (dict "context" . "component" "workspace-gate") | nindent 4 }}
+spec:
+  type: ClusterIP
+  # Only the probe on the client's own node. Without a ready one there,
+  # the Service has no endpoint for that client and both dials fail.
+  internalTrafficPolicy: Local
+  ports:
+    - name: gate-allow
+      port: {{ $allowPort }}
+      targetPort: gate-allow
+      protocol: TCP
+    - name: gate-deny
+      port: {{ $denyPort }}
+      targetPort: gate-deny
+      protocol: TCP
+  selector:
+    {{- include "srw.componentSelectorLabels" (dict "context" . "component" "workspace-gate") | nindent 4 }}
+---
+# Both ports admitted from every source, so that nothing on the probe's side
+# refuses the deny port: the refusal must come from the workspace's own
+# policy. The probe never connects anywhere.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "srw.fullname" . }}-workspace-gate
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "srw.componentLabels" (dict "context" . "component" "workspace-gate") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "srw.componentSelectorLabels" (dict "context" . "component" "workspace-gate") | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - ports:
+        - protocol: TCP
+          port: {{ $allowPort }}
+        - protocol: TCP
+          port: {{ $denyPort }}
+  egress: []
+{{- end }}

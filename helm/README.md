@@ -1892,7 +1892,65 @@ that implement the standard policy resource on virt-launcher pods:
 
 Operators on Flannel without a policy add-on see the resource applied with
 no effect — the YAML is accepted but does nothing. Verify your CNI before
-relying on the isolation guarantee.
+relying on the isolation guarantee. With the start-up check below (on by
+default), a container workspace on such a cluster does not start at all.
+
+### Workspace start-up check
+
+A new pod's NetworkPolicy takes effect a moment after its containers start
+(measured on k3s: 0.3 s on an idle node, about 2 s on a loaded one), and a
+connection opened in that moment stays open. So every container workspace
+(Job, Session and IDE pods) first runs an init container, `canary-wait`, and
+nothing of its own until that container has seen the pod's policy in force.
+
+```yaml
+workspace:
+  networkPolicy:
+    startupGate:
+      enabled: true        # effective only with workspace.networkPolicy.enabled
+      timeoutSeconds: 60   # 10 to 110
+      allowPort: 8090
+      denyPort: 8091
+```
+
+- **The probe.** The chart runs `<release>-workspace-gate`: a DaemonSet of
+  the shim image (`connectors.drivers.shim.image`, `probe-serve`) on every
+  node, a Service with `internalTrafficPolicy: Local`, and a NetworkPolicy
+  that admits both ports from anywhere and allows no egress. The probe
+  accepts a connection and closes it; it serves nothing.
+- **The check.** Every workspace tier allows `allowPort` to the probe pods;
+  no rule allows `denyPort`. `canary-wait` dials the probe on its own node
+  until the allow port answers and the deny port is refused three rounds in
+  a row. Only the workspace's own policy in force gives that pair: the probe
+  opens and closes both ports together, so a probe that restarts or is
+  missing never counts as a pass.
+- **When it fails.** After `timeoutSeconds` the init container exits and
+  the pod fails: exit 1 when the deny port stayed reachable (the cluster does
+  not enforce the workspace's policy), exit 3 when the probe did not answer
+  (check that the `workspace-gate` pods run on every node). Its last log line
+  is the pod's termination message. The workspace is not started.
+- **Switching it off.** `startupGate.enabled: false` starts workspaces
+  without the check, as before, for an operator who knowingly runs without
+  enforcement. The orchestrator learns the setting from
+  `WORKSPACE_STARTUP_GATE` in the shared ConfigMap (JSON, empty while the
+  check is off) and is replaced when it changes.
+- **Render guards.** The render fails when the two ports are equal, when
+  either is 22, 53, 80 or 443 (ports the tiers open to any address), or when
+  `timeoutSeconds` is outside 10 to 110 (the workspace's readiness budget is
+  120 s; the check must end first so its own reason is recorded).
+- **Not covered.** VM workspaces (KubeVirt builds the launcher pod; the guest
+  boots for far longer than the window) and manifest-hosted workspaces. The
+  check covers the start only: a policy dropped later, for example by a CNI
+  restart, is not noticed by running workspaces.
+- **Operator notes.** Every workspace pod also pulls the shim image (prewarm
+  pulls it on every node); an air-gapped install mirrors it, and an image
+  allow-list in the release namespace must admit it. A cluster-wide policy
+  engine or a node firewall that treats the two ports differently can defeat
+  the check; an `extraEgress` rule that opens `denyPort` makes every start
+  fail. Where the service proxy ignores `internalTrafficPolicy` (kube-proxy,
+  which k3s uses, honours it), a workspace may reach probes on other nodes,
+  and for a few seconds after one of them crashes the two answers of a round
+  can come from different probes.
 
 A note on Tailscale: VMs run their own `tailscaled` inside the guest, and
 KubeVirt's masquerade networking NATs the VM's NIC through virt-launcher's

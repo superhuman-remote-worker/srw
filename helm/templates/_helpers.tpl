@@ -286,6 +286,49 @@ The installation's default network tier, rendered as WORKSPACE_NETWORK_DEFAULT
 {{- end }}
 
 {{/*
+"true" while the workspace start-up gate is in effect: workspace
+.networkPolicy.enabled and its startupGate.enabled (default true); empty
+otherwise. Without enforced policies there is nothing for it to check.
+*/}}
+{{- define "srw.workspaceStartupGateEnabled" -}}
+{{- $policy := .Values.workspace.networkPolicy | default dict -}}
+{{- $gate := $policy.startupGate | default dict -}}
+{{- if and $policy.enabled (hasKey $gate "enabled" | ternary $gate.enabled true) -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/*
+The start-up gate as the orchestrator reads it from WORKSPACE_STARTUP_GATE:
+  {"image":"<the shim, as driver pods get it>","service":"<the probe Service>",
+   "allow_port":N,"deny_port":N,"timeout_seconds":N}
+and the empty string while the gate is not in effect, in which case the
+orchestrator adds no init container. Fails the render on ports or a timeout
+the check cannot work with. Written by hand to keep the key order (toJson
+sorts a dict's keys).
+*/}}
+{{- define "srw.workspaceStartupGateJson" -}}
+{{- if include "srw.workspaceStartupGateEnabled" . -}}
+{{- $gate := .Values.workspace.networkPolicy.startupGate | default dict -}}
+{{- $allow := hasKey $gate "allowPort" | ternary $gate.allowPort 8090 | int -}}
+{{- $deny := hasKey $gate "denyPort" | ternary $gate.denyPort 8091 | int -}}
+{{- $timeout := hasKey $gate "timeoutSeconds" | ternary $gate.timeoutSeconds 60 | int -}}
+{{- if eq $allow $deny -}}
+{{- fail (printf "workspace.networkPolicy.startupGate.allowPort and denyPort are both %d. The start-up check needs two ports: every tier allows allowPort to the probe, and nothing may allow denyPort." $allow) -}}
+{{- end -}}
+{{- range $key, $port := dict "allowPort" $allow "denyPort" $deny -}}
+{{- if has $port (list 22 53 80 443) -}}
+{{- fail (printf "workspace.networkPolicy.startupGate.%s is %d, a port the workspace tiers open to any address (22, 53, 80, 443). Choose another port: the start-up check must find allowPort open and denyPort refused by the workspace's own policy alone." $key $port) -}}
+{{- end -}}
+{{- end -}}
+{{- if or (lt $timeout 10) (gt $timeout 110) -}}
+{{- fail (printf "workspace.networkPolicy.startupGate.timeoutSeconds is %d; it must be 10 to 110, so that the start-up check gives up before the workspace's 120 s readiness budget and its own reason is recorded." $timeout) -}}
+{{- end -}}
+{{- printf "{\"image\":%s,\"service\":%s,\"allow_port\":%d,\"deny_port\":%d,\"timeout_seconds\":%d}" (include "srw.imageRef" (dict "image" .Values.connectors.drivers.shim.image) | toJson) (include "srw.serviceName" (dict "context" . "component" "workspace-gate") | toJson) $allow $deny $timeout -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Bounded public deployment provenance consumed by the orchestrator and
 dynamically provisioned agents. The image digest comes only from the same
 value that srw.imageRef uses, so a tag can never be reported as an artifact

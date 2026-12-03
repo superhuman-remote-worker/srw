@@ -8,7 +8,9 @@ ranges and metadata denied.
 
 The two tiers that existed before `no-internet` are pinned to their earlier
 render in tests/fixtures/workspace_tier_policy_golden/: adding a tier must not
-change what an existing workspace may reach. `no-internet` has no public rule
+change what an existing workspace may reach. The pin is taken with the
+start-up gate off; the one rule the gate adds to every tier is pinned in
+tests/test_workspace_startup_gate_helm.py. `no-internet` has no public rule
 and resolves names only through the cluster resolver, and the rendered tiers
 nest: each one's egress lies inside the next wider one's, judged by the
 addresses and ports the rules admit.
@@ -44,13 +46,15 @@ NON_PUBLIC = {
 }
 
 # The golden files hold the rendered `internet-only` and `home-allowed`
-# policies from before the `no-internet` tier, without comment lines (comments
-# are not part of the applied object). A deliberate change to those two
-# policies rewrites them with:
+# policies from before the `no-internet` tier and the start-up gate, without
+# comment lines (comments are not part of the applied object). They are
+# compared with the gate switched off, which renders them as before. A
+# deliberate change to those two policies rewrites them with:
 #   UPDATE_WORKSPACE_TIER_GOLDEN=1 python -m pytest tests/test_default_egress_ranges_helm.py
 GOLDEN_DIR = ROOT / "tests/fixtures/workspace_tier_policy_golden"
 UPDATE_GOLDEN = os.environ.get("UPDATE_WORKSPACE_TIER_GOLDEN") == "1"
 EXISTING_TIERS = ("internet-only", "home-allowed")
+GATE_OFF = ("--set", "workspace.networkPolicy.startupGate.enabled=false")
 
 # Every optional branch of the tier template switched on: the same-cluster VM
 # rules, the SSH gateway ingress, the connector driver rule and a shared
@@ -155,7 +159,9 @@ def _tier_policy_text(rendered: str, tiers: tuple[str, ...]) -> str:
 
 @pytest.mark.parametrize("render", sorted(GOLDEN_RENDERS))
 def test_the_existing_tiers_render_exactly_as_before(render):
-    text = _tier_policy_text(_render(*GOLDEN_RENDERS[render]), EXISTING_TIERS)
+    text = _tier_policy_text(
+        _render(*GOLDEN_RENDERS[render], *GATE_OFF), EXISTING_TIERS
+    )
     golden = GOLDEN_DIR / f"{render}.yaml"
     if UPDATE_GOLDEN:
         golden.parent.mkdir(parents=True, exist_ok=True)

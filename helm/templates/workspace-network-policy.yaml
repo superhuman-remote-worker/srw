@@ -1,6 +1,7 @@
 {{- if .Values.workspace.networkPolicy.enabled }}
 {{- $dnsNamespace := .Values.workspace.networkPolicy.dnsNamespace | default "kube-system" }}
 {{- $dnsPodSelector := .Values.workspace.networkPolicy.dnsPodSelector | default (dict "k8s-app" "kube-dns") }}
+{{- $startupGate := include "srw.workspaceStartupGateJson" . }}
 {{- range $tier := .Values.workspace.networkPolicy.tiers }}
 {{- /* Default-true and default-false switches: `default` would turn an
 explicit false into the default. A tier's own extraEgress, when the key is
@@ -166,6 +167,19 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       {{- end }}
+    {{- if $startupGate }}
+    # The start-up gate's allow target: the node-local probe's allow port,
+    # which accepts, closes and serves nothing. No rule allows its deny
+    # port; the canary-wait init container proves this policy is in force by
+    # reaching the one and being refused the other.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "srw.componentSelectorLabels" (dict "context" $ "component" "workspace-gate") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ ($startupGate | fromJson).allow_port | int }}
+    {{- end }}
     {{- if $public }}
     # HTTP/HTTPS for the public internet (browser automation via CDP,
     # Tailscale DERP-relay fallback when UDP is blocked) and SSH for git

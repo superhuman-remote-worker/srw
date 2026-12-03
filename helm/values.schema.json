@@ -3285,7 +3285,33 @@
               "additionalProperties": {"type": "string"}
             },
             "dnsExtraPeers": {"type": "array", "items": {"type": "object"}},
-            "extraEgress": {"type": "array", "items": {"type": "object"}}
+            "extraEgress": {"type": "array", "items": {"type": "object"}},
+            "startupGate": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Default true. Every container workspace waits until its NetworkPolicy is seen in force. Effective only with workspace.networkPolicy.enabled."
+                },
+                "timeoutSeconds": {
+                  "type": "integer",
+                  "description": "10 to 110: the check must give up before the workspace's 120 s readiness budget."
+                },
+                "allowPort": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535,
+                  "description": "The probe port every tier allows."
+                },
+                "denyPort": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535,
+                  "description": "The probe port nothing may allow."
+                }
+              }
+            }
           }
         }
       }
