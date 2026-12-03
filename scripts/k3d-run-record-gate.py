@@ -3276,13 +3276,18 @@ class Gate:
             f"{status} {str(body)[:200]}",
         )
         # A resumed job reads ``paused`` until the dispatcher or an executor
-        # takes it again (seconds), and wait_jobs stops on ``paused``: wait
-        # for it to leave that state first, or the wait ends at once (the
-        # first live run did exactly that).
-        deadline = time.monotonic() + 300
+        # takes it again, and wait_jobs stops on ``paused``: wait for the
+        # second start row first. That can take minutes on the pinned lane:
+        # with its old idle pod deleted, the job waits for its claim to
+        # expire before a new agent resumes it (the fourth live run: 3.5 min,
+        # with the status leaving ``paused`` and coming back on the way).
+        before = self.start_rows(label)
+        deadline = time.monotonic() + max(600, self.args.run_timeout // 2)
         while time.monotonic() < deadline:
+            if self.start_rows(label) > before:
+                break
             self.observe()
-            if self.job_status(label).get("status") != "paused":
+            if self.job_status(label).get("status") in FINAL_JOB_STATUSES:
                 break
             time.sleep(5)
         self.wait_jobs([label], section="builds")
