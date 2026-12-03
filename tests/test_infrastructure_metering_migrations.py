@@ -377,7 +377,7 @@ APP_INPUT_DELIVERY_CONSTRAINTS_NOT_VALID = (
 )
 APP_CURRENT_MIGRATION_HEAD = (
     ROOT
-    / "src/orchestrator/database/migrations/app/0585_validate_datasource_tool_name.sql"
+    / "src/orchestrator/database/migrations/app/0588_validate_projects_network_tier.sql"
 )
 AUDIT_EXPANSION = (
     ROOT

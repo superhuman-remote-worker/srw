@@ -14639,6 +14639,7 @@ CREATE TABLE public.threads (
     workspace_idle_episode jsonb,
     pinned_idle_terminal_intent_at timestamp with time zone,
     runtime_retirement_actuator_request jsonb,
+    network_tier text,
     CONSTRAINT threads_conversation_revision_nonnegative CHECK ((conversation_revision >= 0)),
     CONSTRAINT threads_kind_check CHECK ((kind = ANY (ARRAY['session'::text, 'subagent'::text]))),
     CONSTRAINT threads_parent_shape_check CHECK ((((kind = 'session'::text) AND (parent_job_id IS NULL) AND (parent_thread_id IS NULL)) OR ((kind = 'subagent'::text) AND (num_nonnulls(parent_job_id, parent_thread_id) = 1)))),
@@ -14853,6 +14854,13 @@ COMMENT ON COLUMN public.threads.conversation_revision IS 'Monotonic transcript-
 --
 
 COMMENT ON COLUMN public.threads.runtime_retirement_actuator_request IS 'Exact authenticated local VM drain handoff; permits existing actuator only, never process zero or End completion.';
+
+
+--
+-- Name: COLUMN threads.network_tier; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.threads.network_tier IS 'Network of the session''s workspace (no-internet, internet-only or home-allowed): the value admission resolved for the session, written once in the INSERT that creates it. NULL only for sessions admitted before this column existed; those follow the project''s network and then the installation''s default.';
 
 
 --
@@ -29528,6 +29536,7 @@ CREATE TABLE public.jobs (
     workspace_idle_episode jsonb,
     harness_image text,
     title text,
+    network_tier text,
     CONSTRAINT jobs_diff_status_check CHECK (((diff_status IS NULL) OR (diff_status = ANY (ARRAY['pending'::text, 'accepted'::text, 'rejected'::text])))),
     CONSTRAINT jobs_runner_kind_check CHECK ((runner_kind = ANY (ARRAY['user'::text, 'lifecycle'::text, 'service'::text]))),
     CONSTRAINT jobs_wake_delivery_claim_attempt_check CHECK (((wake_delivery_claim_attempt IS NULL) OR (wake_delivery_claim_attempt >= 0))),
@@ -29646,6 +29655,13 @@ COMMENT ON COLUMN public.jobs.wake_delivery_claim_attempt IS '0174 rolling-upgra
 --
 
 COMMENT ON COLUMN public.jobs.title IS 'Display name a person gave the job after creating it (PATCH /api/jobs/{id}, at most 200 characters, enforced by the API). NULL means the job was never named: readers show jobs.description instead. The agent never sees it; the task text stays in description.';
+
+
+--
+-- Name: COLUMN jobs.network_tier; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.jobs.network_tier IS 'Network of the job''s workspace (no-internet, internet-only or home-allowed): the value admission resolved for the job, written once in the INSERT that creates it. NULL only for jobs admitted before this column existed; those follow the project''s network and then the installation''s default.';
 
 
 --
@@ -31412,13 +31428,13 @@ CREATE TABLE public.projects (
     cloud_storage_read_only boolean DEFAULT false NOT NULL,
     main_cloud_backend text,
     main_cloud_folder_handle text,
-    network_tier text DEFAULT 'internet-only'::text NOT NULL,
+    network_tier text,
     main_cloud_backend_instance_id uuid,
     manifest_resource_id uuid,
     main_cloud_folder_error text,
     deletion_requested_at timestamp with time zone,
     personal_memory_enabled boolean DEFAULT true NOT NULL,
-    CONSTRAINT projects_network_tier_check CHECK ((network_tier = ANY (ARRAY['internet-only'::text, 'home-allowed'::text]))),
+    CONSTRAINT projects_network_tier_check CHECK ((network_tier = ANY (ARRAY['no-internet'::text, 'internet-only'::text, 'home-allowed'::text]))),
     CONSTRAINT valid_project_status CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'archived'::character varying])::text[])))
 );
 
@@ -31434,7 +31450,7 @@ COMMENT ON COLUMN public.projects.status IS 'Project lifecycle: active|archived,
 -- Name: COLUMN projects.network_tier; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.projects.network_tier IS 'Workspace pod-network egress tier. Controls which CIDRs the project''s workspace pods can reach. The orchestrator emits this value as the srw.io/network-tier pod label; the matching helm NetworkPolicy (one per tier) enforces the allowlist. See docs/features/workspace_network_isolation.md §3.';
+COMMENT ON COLUMN public.projects.network_tier IS 'Default network for the project''s jobs and sessions (no-internet, internet-only or home-allowed); a job or session may choose otherwise, and its own resolved value is jobs.network_tier / threads.network_tier. NULL means the installation''s default. Set through the project''s settings.';
 
 
 --
@@ -36295,6 +36311,14 @@ ALTER TABLE public.jobs
 
 
 --
+-- Name: jobs jobs_network_tier_check; Type: CHECK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.jobs
+    ADD CONSTRAINT jobs_network_tier_check CHECK ((network_tier = ANY (ARRAY['no-internet'::text, 'internet-only'::text, 'home-allowed'::text]))) NOT VALID;
+
+
+--
 -- Name: jobs jobs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -37954,6 +37978,14 @@ ALTER TABLE public.threads
 --
 
 COMMENT ON CONSTRAINT threads_main_cloud_instance_pairing ON public.threads IS 'A thread that names a main-cloud provider must also record which installation of it holds the session folder. See the projects sibling.';
+
+
+--
+-- Name: threads threads_network_tier_check; Type: CHECK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.threads
+    ADD CONSTRAINT threads_network_tier_check CHECK ((network_tier = ANY (ARRAY['no-internet'::text, 'internet-only'::text, 'home-allowed'::text]))) NOT VALID;
 
 
 --
