@@ -1209,3 +1209,43 @@ def test_an_audit_gap_is_judged_from_the_record_served_after_the_delete(
         "DELETE FROM llm_requests" in s and "DELETE FROM agent_audit" in s
         for s in calls["audit_sql"]
     )
+
+
+def test_a4_compares_the_main_container_and_ignores_an_unchanged_init_container(
+    tmp_path, monkeypatch
+):
+    # The second live run: both starts carry the same wait-for-orchestrator
+    # digest, which must not count as "still on the old image".
+    g, _calls = _fake_gate(tmp_path, monkeypatch)
+    g.admin = "admin-bearer-secret"
+    g.jobs["B_SL"] = "22222222-2222-2222-2222-222222222222"
+
+    def start(started_at: str, main: str) -> dict:
+        return {
+            "started_at": started_at,
+            "agent": {"pod_name": "srw-agent-stateless-y"},
+            "images": [
+                _entry("stateless_executor", "wait-for-orchestrator", IMAGE_B),
+                _entry("stateless_executor", "agent", main),
+            ],
+        }
+
+    new_image = f"srw-registry:5000/srw-agent@{DIGEST_O}"
+    record = {
+        "format": gate.FORMAT,
+        "starts": [
+            start("2026-12-03T19:11:16.005266Z", IMAGE_A),
+            start("2026-12-03T19:15:07.941818Z", new_image),
+        ],
+    }
+    body = _envelope(record, {})
+    monkeypatch.setattr(g, "get_record", lambda *a, **k: gate.Fetched(200, {}, body))
+    g.two_starts("B_SL", "stateless_executor", {DIGEST_A})
+    rows = [row for row in g.report.rows if row.name.startswith("A4 B_SL")]
+    assert [row.status for row in rows] == [gate.PASS], [r.detail for r in rows]
+
+    record["starts"].reverse()
+    body = _envelope(record, {})
+    monkeypatch.setattr(g, "get_record", lambda *a, **k: gate.Fetched(200, {}, body))
+    g.two_starts("B_SL", "stateless_executor", {DIGEST_A})
+    assert g.report.rows[-1].status == gate.FAIL

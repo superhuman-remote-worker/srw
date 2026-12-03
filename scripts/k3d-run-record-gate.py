@@ -2403,22 +2403,27 @@ class Gate:
                 "; ".join(problems)
                 or f"name_seen {name_seen!r} plane {fact.get('plane')}",
             )
-            # "Delivered" is SRW handing the connector over; whether the agent
-            # bound it shows in the model inputs, not in the start row (the
-            # agent drops a connector it cannot open: the gate's PostgreSQL
-            # host is .invalid on purpose, so its URL can carry seeded
-            # secrets). Recorded, not judged.
+            # "Delivered" is SRW handing the connector over; what the agent
+            # made of it shows in the model inputs, not in the start row. The
+            # agent describes connectors in its workspace README, not in the
+            # system message, binds tools only for some kinds, and drops a
+            # connector it cannot open (the gate's PostgreSQL host is
+            # .invalid on purpose, so its URL can carry seeded secrets).
+            # Recorded, not judged.
             if row is None:
-                bound = "no main call in the audit store"
+                seen_note = "no main call in the audit store"
             elif name_seen and str(name_seen) in seen:
-                bound = "bound: its name is in the first call"
+                seen_note = "its name is in the first call's system message or tools"
             else:
-                bound = (
-                    "not bound by the agent: its name is in neither the first "
-                    "call's system message nor its tools"
+                seen_note = (
+                    "its name is in neither the first call's system message nor "
+                    "its tools (connectors are described in the workspace README)"
                 )
             self.report.record(
-                S, f"A2 {label}: whether the agent bound it", NOTE, bound
+                S,
+                f"A2 {label}: the first model call and the connector",
+                NOTE,
+                seen_note,
             )
             if label == "echo":
                 self.echo_digest_row(fact)
@@ -3298,7 +3303,13 @@ class Gate:
             for s in ((document or {}).get("record") or {}).get("starts") or []
             if isinstance(s, dict)
         ]
-        digests = [role_digests(s.get("images") or [], role) for s in starts]
+        # The main container only: the old set holds the main containers'
+        # digests, and an init container (wait-for-orchestrator) keeps its
+        # image across a rebuild of the agent.
+        main = EXECUTOR_CONTAINER if role == "stateless_executor" else "agent"
+        digests = [
+            role_digests(s.get("images") or [], role, container=main) for s in starts
+        ]
         if len(starts) < 2:
             problems.append(f"{len(starts)} starts")
         else:
