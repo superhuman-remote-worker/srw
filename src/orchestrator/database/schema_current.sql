@@ -6415,6 +6415,20 @@ $$;
 
 
 --
+-- Name: enforce_run_record_start_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.enforce_run_record_start_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'a run record start is immutable'
+        USING ERRCODE = '55000';
+END;
+$$;
+
+
+--
 -- Name: enforce_thread_agent_k8s_authority_adoption(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -32210,6 +32224,64 @@ ALTER TABLE public.run_queue ALTER COLUMN enqueue_ord ADD GENERATED ALWAYS AS ID
 
 
 --
+-- Name: run_record_starts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.run_record_starts (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    job_id uuid,
+    thread_id uuid,
+    lane text NOT NULL,
+    start_kind text NOT NULL,
+    start_key text NOT NULL,
+    started_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    execution_id uuid,
+    execution_generation bigint,
+    execution_revision text,
+    delivery_path text,
+    agent jsonb DEFAULT '{}'::jsonb NOT NULL,
+    images jsonb DEFAULT '[]'::jsonb NOT NULL,
+    orchestrator jsonb DEFAULT '{}'::jsonb NOT NULL,
+    workspace jsonb DEFAULT '{}'::jsonb NOT NULL,
+    network jsonb DEFAULT '{}'::jsonb NOT NULL,
+    delivered jsonb DEFAULT '{}'::jsonb NOT NULL,
+    model_routes jsonb DEFAULT '[]'::jsonb NOT NULL,
+    connectors jsonb DEFAULT '[]'::jsonb NOT NULL,
+    capture_errors jsonb DEFAULT '[]'::jsonb NOT NULL,
+    CONSTRAINT run_record_starts_array_parts_check CHECK (((jsonb_typeof(images) = 'array'::text) AND (jsonb_typeof(model_routes) = 'array'::text) AND (jsonb_typeof(connectors) = 'array'::text) AND (jsonb_typeof(capture_errors) = 'array'::text))),
+    CONSTRAINT run_record_starts_delivery_path_check CHECK (((delivery_path IS NULL) OR (delivery_path = ANY (ARRAY['snapshot'::text, 're_resolved'::text, 'flat'::text])))),
+    CONSTRAINT run_record_starts_execution_generation_check CHECK (((execution_generation IS NULL) OR (execution_generation > 0))),
+    CONSTRAINT run_record_starts_lane_check CHECK ((lane = ANY (ARRAY['pinned'::text, 'stateless'::text, 'session_pinned'::text, 'session_stateless'::text]))),
+    CONSTRAINT run_record_starts_lane_owner_check CHECK (((job_id IS NOT NULL) = (lane = ANY (ARRAY['pinned'::text, 'stateless'::text])))),
+    CONSTRAINT run_record_starts_object_parts_check CHECK (((jsonb_typeof(agent) = 'object'::text) AND (jsonb_typeof(orchestrator) = 'object'::text) AND (jsonb_typeof(workspace) = 'object'::text) AND (jsonb_typeof(network) = 'object'::text) AND (jsonb_typeof(delivered) = 'object'::text))),
+    CONSTRAINT run_record_starts_owner_check CHECK ((num_nonnulls(job_id, thread_id) = 1)),
+    CONSTRAINT run_record_starts_start_key_check CHECK ((start_key ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT run_record_starts_start_kind_check CHECK ((start_kind = ANY (ARRAY['start'::text, 'resume'::text, 'batch'::text, 'attach'::text, 'turn'::text, 'delivery'::text])))
+);
+
+
+--
+-- Name: TABLE run_record_starts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.run_record_starts IS 'Starts of the job run record: one immutable row per start of a job or session, written after the start is confirmed. Deleted only with its job or thread.';
+
+
+--
+-- Name: COLUMN run_record_starts.start_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.run_record_starts.start_key IS 'SHA-256 (hex) of the claim''s identity; unique per job and per thread.';
+
+
+--
+-- Name: COLUMN run_record_starts.delivery_path; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.run_record_starts.delivery_path IS 'snapshot, re_resolved (a blob built at that dispatch) or flat (no blob); NULL when the writer could not tell.';
+
+
+--
 -- Name: runtime_actor_access_tokens; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -37262,6 +37334,14 @@ ALTER TABLE ONLY public.run_queue
 
 
 --
+-- Name: run_record_starts run_record_starts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run_record_starts
+    ADD CONSTRAINT run_record_starts_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: runtime_actor_access_tokens runtime_actor_access_tokens_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -40047,6 +40127,27 @@ CREATE INDEX idx_run_queue_expiry ON public.run_queue USING btree (leased_until)
 
 
 --
+-- Name: idx_run_record_starts_job; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_run_record_starts_job ON public.run_record_starts USING btree (job_id, started_at, id) WHERE (job_id IS NOT NULL);
+
+
+--
+-- Name: idx_run_record_starts_started_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_run_record_starts_started_at ON public.run_record_starts USING btree (started_at);
+
+
+--
+-- Name: idx_run_record_starts_thread; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_run_record_starts_thread ON public.run_record_starts USING btree (thread_id, started_at, id) WHERE (thread_id IS NOT NULL);
+
+
+--
 -- Name: idx_runtime_actor_access_expiry; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -41321,6 +41422,20 @@ CREATE UNIQUE INDEX uq_project_knowledge_repo ON public.project_repositories USI
 
 
 --
+-- Name: uq_run_record_starts_job_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_run_record_starts_job_key ON public.run_record_starts USING btree (job_id, start_key) WHERE (job_id IS NOT NULL);
+
+
+--
+-- Name: uq_run_record_starts_thread_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_run_record_starts_thread_key ON public.run_record_starts USING btree (thread_id, start_key) WHERE (thread_id IS NOT NULL);
+
+
+--
 -- Name: uq_runtime_actor_grants_live_officer_agent; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -42564,6 +42679,13 @@ CREATE CONSTRAINT TRIGGER resource_publication_plans_manifest_complete AFTER INS
 --
 
 CREATE TRIGGER retained_vm_network_profile BEFORE INSERT OR UPDATE OF backend_state ON public.srw_workspace_instances FOR EACH ROW EXECUTE FUNCTION public.guard_retained_vm_network_profile();
+
+
+--
+-- Name: run_record_starts run_record_starts_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER run_record_starts_immutable BEFORE UPDATE ON public.run_record_starts FOR EACH ROW EXECUTE FUNCTION public.enforce_run_record_start_immutable();
 
 
 --
@@ -45371,6 +45493,22 @@ ALTER TABLE ONLY public.run_queue_bg_tasks
 
 ALTER TABLE ONLY public.run_queue_bg_tasks
     ADD CONSTRAINT run_queue_bg_tasks_unit_id_fkey FOREIGN KEY (unit_id) REFERENCES public.run_queue(unit_id) ON DELETE CASCADE;
+
+
+--
+-- Name: run_record_starts run_record_starts_job_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run_record_starts
+    ADD CONSTRAINT run_record_starts_job_id_fkey FOREIGN KEY (job_id) REFERENCES public.jobs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: run_record_starts run_record_starts_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run_record_starts
+    ADD CONSTRAINT run_record_starts_thread_id_fkey FOREIGN KEY (thread_id) REFERENCES public.threads(id) ON DELETE CASCADE;
 
 
 --
