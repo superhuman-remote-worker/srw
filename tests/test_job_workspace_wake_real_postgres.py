@@ -1401,6 +1401,71 @@ async def test_the_stateless_queue_does_not_hold_the_batch_for_a_record_of_anoth
 
 
 @pytest.mark.asyncio
+async def test_the_stateless_queue_holds_the_batch_of_a_sleeping_workspace(
+    db, monkeypatch
+):
+    w = await released_job(db, monkeypatch)
+    await db.execute("UPDATE jobs SET execution_lane='stateless' WHERE id=$1", w.job_id)
+
+    assert await db.queue_stateless_job_for_resume(
+        str(w.job_id),
+        {"queued_feedback": REPLY},
+        expected_status="pending_review",
+    )
+
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["context"]["workspace_container"]["status"] == "suspended"
+    # Held for the leader's preflight: no worker can claim the job.
+    assert (await worker_unit(db, w))["state"] == "done"
+    assert await claim_as_a_worker(db) is None
+
+
+@pytest.mark.asyncio
+async def test_the_stateless_queue_does_not_hold_a_legacy_vm_job_for_its_old_container(
+    db, monkeypatch
+):
+    """A legacy row without a stamped contract whose configuration assigns
+    the VM tier, with a sleeping container left from before. Only
+    ``config_override`` says it is a VM job: the locked re-read must select
+    it, or the predicate holds the batch for a container that is not the
+    job's workspace."""
+    w = await released_job(db, monkeypatch)
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET execution_lane='stateless',"
+        "config_override=$2::jsonb,"
+        "context=context - '_workspace_contract' WHERE id=$1",
+        w.job_id,
+        json.dumps({"workspace": {"backend": "vm"}}),
+    )
+    full = dict(await db.fetchrow("SELECT * FROM jobs WHERE id=$1", w.job_id))
+    assert full["context"] and "_workspace_contract" not in _context_of_row(full)
+    assert _context_of_row(full)["workspace_container"]["status"] == "suspended"
+    # The premise: the whole row is the VM tier's; without config_override
+    # the same row reads as a container job whose workspace is asleep.
+    assert job_workspace_needs_wake(full) is False
+    assert (
+        job_workspace_needs_wake(
+            {key: full[key] for key in ("id", "parent_job_id", "context")}
+        )
+        is True
+    )
+
+    assert await db.queue_stateless_job_for_resume(
+        str(w.job_id),
+        {"queued_feedback": REPLY},
+        expected_status="pending_review",
+    )
+
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["context"]["queued_feedback"] == REPLY
+    # As for any VM job: the worker batch is runnable at once.
+    assert (await worker_unit(db, w))["state"] == "queued"
+
+
+@pytest.mark.asyncio
 async def test_resume_waiting_for_attestation_holds_the_batch_of_a_job_under_a_release(
     db, monkeypatch, tmp_path
 ):

@@ -37544,8 +37544,14 @@ class PostgresDB:
                         # enqueues a fresh wake.
                         await cancel_queued_worker_batch(conn, job_id=job_uuid)
                     else:
+                        # What the predicate reads, and nothing else: the
+                        # owner test (id, parent_job_id, context) and the
+                        # VM-tier test, which reads config_override for a
+                        # row without a stamped contract.
                         locked = await conn.fetchrow(
-                            "SELECT * FROM jobs WHERE id=$1 FOR UPDATE", job_uuid
+                            "SELECT id,parent_job_id,config_override,context "
+                            "FROM jobs WHERE id=$1 FOR UPDATE",
+                            job_uuid,
                         )
                         if locked is not None and job_workspace_needs_wake(
                             dict(locked)
