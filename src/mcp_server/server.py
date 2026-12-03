@@ -49,6 +49,10 @@ DatasourceOwnership = Literal["mine", "shared"]
 DatasourceAvailability = Literal["all", "projects", "unavailable"]
 
 from mcp_server.capabilities import TOOL_CAPABILITIES  # noqa: E402
+from mcp_server.run_record_summary import (  # noqa: E402
+    NotARunRecord,
+    summarise_run_record,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -264,7 +268,9 @@ def _format_action_error(
 # "19": create_job / create_project_job / create_persistent_thread take
 # `network_tier` (the work's network; omitted means the default), and
 # update_project takes it as the project's default ("" clears it).
-MCP_TOOL_SCHEMA_REVISION = "19"
+# "20": get_job_run_record, a summary of a job's run record (digest, starts
+# with image digests and connectors, model-input hashes, not_recorded).
+MCP_TOOL_SCHEMA_REVISION = "20"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 
@@ -509,6 +515,55 @@ async def get_workspace_file(job_id: str, path: str) -> str:
         return f"Workspace file: {path} (job {job_id})\n---\n{content}"
     except Exception as e:
         return fmt.format_workspace_error(f"read workspace file '{path}'", job_id, e)
+
+
+# =============================================================================
+# Run record
+# =============================================================================
+
+
+@mcp_tool
+async def get_job_run_record(job_id: str) -> str:
+    """Summarise how a job ran, from its run record.
+
+    The run record is one JSON document per job that says what SRW recorded
+    about it: the configuration as requested and as resolved, every start
+    (agent build, pod image digests, connectors as delivered) and what the
+    model received. This tool returns a summary as JSON, not the document:
+
+    - digest: SHA-256 of the record, the value to cite; digest_verified and
+      texts_verified say whether the served bytes match it
+    - work: kind, id, status, final (false while the job runs; its record
+      still changes then)
+    - starts: per start its time, lane, start_kind, delivery_path, the
+      agent's build_sha, image digests by role, and each connector by the
+      name the agent saw, with whether it was delivered
+    - model_inputs: how many distinct (system message, tool list) variants
+      the job sent, each by the SHA-256 of both texts; the models the
+      provider said answered; null when the audit store holds none
+    - not_recorded: what SRW cannot say about this job, and why
+    - full_document: the REST path of the whole document (also
+      `srw record job/<id>` or "Download run record" in the Cockpit)
+
+    Args:
+        job_id: Job UUID
+
+    Returns:
+        The summary as JSON, or why the record could not be read (while the
+        audit store cannot be read, the answer says to try again later)
+    """
+    client = _get_client()
+    try:
+        body = await client.get_job_run_record(job_id)
+        summary = summarise_run_record(body, job_id=job_id)
+    except NotARunRecord as e:
+        return (
+            f"Failed to read the run record for job {job_id}:\n"
+            f"{e}; this orchestrator may be older than run records."
+        )
+    except Exception as e:
+        return fmt.format_workspace_error("read the run record", job_id, e)
+    return json.dumps(summary, indent=2, ensure_ascii=False)
 
 
 # =============================================================================

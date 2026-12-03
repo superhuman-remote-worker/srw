@@ -167,6 +167,7 @@ _READ_CAPABILITIES = (
     _read("list_job_evidence", "GET /api/jobs/{job_id}/evidence"),
     _read("read_job_evidence", "GET /api/jobs/{job_id}/evidence/{evidence_id}"),
     _read("get_job_completion_report", "GET /api/jobs/{job_id}/completion-report"),
+    _read("get_job_run_record", "GET /api/jobs/{job_id}/run-record"),
     _read("get_job_stats", "GET /api/stats/jobs"),
     _read("get_agent_stats", "GET /api/stats/agents", authorization=_ADMIN_AUTH),
     _read("get_stuck_jobs", "GET /api/stats/stuck"),
@@ -591,7 +592,7 @@ WORKFLOW_DECISIONS: tuple[WorkflowDecision, ...] = (
     ),
     WorkflowDecision(
         "job export",
-        "POST /api/jobs/{id}/export",
+        "POST /api/jobs/{job_id}/export-to-shared-folder",
         "required",
         _RESOURCE_AUTH,
         "portable deliverable retrieval is a supported user workflow",

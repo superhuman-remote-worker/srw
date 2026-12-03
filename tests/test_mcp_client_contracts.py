@@ -581,3 +581,49 @@ async def test_connector_tool_name_is_sent_and_an_empty_one_clears_it() -> None:
     assert bodies[2] == {"tool_name": "kg"}
     assert bodies[3] == {"tool_name": None}
     assert bodies[4] == {"description": "Edited"}
+
+
+@pytest.mark.asyncio
+async def test_run_record_is_returned_as_the_bytes_the_orchestrator_served() -> None:
+    # A canonical body whose digest covers its exact bytes: no parse, no
+    # re-serialisation, nothing normalised (key order, escapes, no newline).
+    body = (
+        b'{"digest":"sha256:' + b"0" * 64 + b'","record":{"format":'
+        b'"srw/run-record-v1","work":{"id":"job-1","note":"caf\xc3\xa9 \\u0007"}},'
+        b'"texts":{}}'
+    )
+    requests: list[tuple[str, str]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.method, request.url.path))
+        return httpx.Response(
+            200, content=body, headers={"content-type": "application/json"}
+        )
+
+    client = AsyncCockpitClient(
+        "http://orchestrator.test", transport=httpx.MockTransport(handler)
+    )
+    try:
+        served = await client.get_job_run_record("job-1")
+    finally:
+        await client.close()
+
+    assert requests == [("GET", "/api/jobs/job-1/run-record")]
+    assert served == body
+
+
+@pytest.mark.asyncio
+async def test_run_record_errors_reach_the_caller() -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, json={"detail": "Try again later."})
+
+    client = AsyncCockpitClient(
+        "http://orchestrator.test", transport=httpx.MockTransport(handler)
+    )
+    try:
+        with pytest.raises(httpx.HTTPStatusError) as raised:
+            await client.get_job_run_record("job-1")
+    finally:
+        await client.close()
+
+    assert raised.value.response.status_code == 503

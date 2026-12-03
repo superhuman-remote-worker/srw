@@ -1720,6 +1720,25 @@ class AsyncCockpitClient:
         resp.raise_for_status()
         return resp.json()
 
+    @_create_retry_decorator()
+    async def get_job_run_record(self, job_id: str) -> bytes:
+        """Get a job's run record exactly as the orchestrator served it.
+
+        The body is returned as bytes, never parsed and re-serialised: its
+        digest covers the canonical bytes of the ``record`` inside it, and
+        anything that re-encodes the document breaks that check.
+
+        Args:
+            job_id: Job UUID
+
+        Returns:
+            The response body (``{"digest", "record", "texts"}`` in RFC 8785
+            bytes)
+        """
+        resp = await self._client.get(f"/api/jobs/{job_id}/run-record")
+        resp.raise_for_status()
+        return resp.content
+
     # =========================================================================
     # System Monitoring
     # =========================================================================
