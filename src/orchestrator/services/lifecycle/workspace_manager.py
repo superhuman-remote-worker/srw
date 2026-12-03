@@ -565,7 +565,9 @@ class WorkspaceInstanceManager:
         ``waiting_for_reply`` or ``paused`` whose Pod is ``Running`` and has
         an address, with no live shared child and no deferred completion
         command (a Pod in any other phase is the unhealthy path's, or not up
-        yet). One read-only query (:func:`due_idle_release_job_ids`) says
+        yet). A Pod whose restore has not finished (``restore_required``) is
+        never a candidate; its restore is :meth:`continue_restores`' work.
+        One read-only query (:func:`due_idle_release_job_ids`) says
         which of them get a turn and in which order; their ids are submitted
         in that order until ``container_idle_release_max_per_tick()`` were
         accepted. A refused submission (already queued, queue full) does not
@@ -596,6 +598,7 @@ class WorkspaceInstanceManager:
                 or not inst.metadata.get("pod_ip")
                 or inst.metadata.get("has_live_shared_child")
                 or inst.metadata.get("completion_lifecycle_deferred")
+                or inst.metadata.get("restore_required") is True
             ):
                 continue
             candidates.setdefault(str(inst.bound_to), None)

@@ -719,7 +719,8 @@ async def test_a_restored_workspace_is_released_again(db, monkeypatch, quiesce):
     await asyncio.sleep(ELAPSED)
     outcome = await w.service.release_job(str(w.job_id))
 
-    assert outcome != ReleaseOutcome("abandoned", "identity_changed")
+    # The fake delete writes no process-zero receipt: the settle waits for it.
+    assert outcome == ReleaseOutcome("skipped", "settle_pending")
     assert quiesce[-1]["host_key_fingerprint"] == NEW_KEY
     assert w.snapshots.captures[-1]["expected_host_key_fingerprint"] == NEW_KEY
     assert w.restore.deleted == [new_uid]

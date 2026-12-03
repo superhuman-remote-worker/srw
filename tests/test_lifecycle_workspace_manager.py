@@ -3814,6 +3814,34 @@ class TestIdleReleaseQueue:
         assert self._submitted(service) == [running.bound_to]
 
     @pytest.mark.asyncio
+    async def test_a_pod_under_restore_is_not_offered_to_the_idle_release(self):
+        service = _release_service()
+        mgr, db = _manager_with(service)
+        prefilter = AsyncMock(side_effect=lambda _db, *, job_ids, **_: job_ids)
+        under_restore = _waiting_job(_job_id(1), restore_required=True)
+        with patch(self._PREFILTER, prefilter):
+            queued = await mgr.queue_idle_releases([under_restore])
+        prefilter.assert_not_awaited()
+        db.acquire.assert_not_called()
+        service.submit.assert_not_called()
+        assert queued == 0
+
+    @pytest.mark.asyncio
+    async def test_pods_under_restore_do_not_take_the_ticks_slots(self):
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        prefilter = AsyncMock(side_effect=lambda _db, *, job_ids, **_: job_ids)
+        under_restore = [
+            _waiting_job(_job_id(n), restore_required=True) for n in range(1, 4)
+        ]
+        restored = _waiting_job(_job_id(4))
+        with patch(self._PREFILTER, prefilter):
+            queued = await mgr.queue_idle_releases([*under_restore, restored])
+        assert prefilter.await_args.kwargs["job_ids"] == [restored.bound_to]
+        assert self._submitted(service) == [restored.bound_to]
+        assert queued == 1
+
+    @pytest.mark.asyncio
     async def test_no_snapshot_store_queues_nothing(self):
         service = _release_service()
         mgr, db = _manager_with(service, snapshot_available=False)
