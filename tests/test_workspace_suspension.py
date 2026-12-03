@@ -361,6 +361,13 @@ MIDDLE_SUSPENSION = "78787878-7878-4787-8787-787878787878"
 FOREIGN_RUNTIME = "9a9a9a9a-9a9a-49a9-89a9-9a9a9a9a9a9a"
 FOREIGN_SUSPENSION = "bcbcbcbc-bcbc-4bcb-8bcb-bcbcbcbcbcbc"
 
+#: The WARNING of a first attempt whose chain stops at a missing restore
+#: reservation (one a cancellation re-claimed).
+CANCELLED_LINK_WARNING = (
+    "The restore of job some-job-id cannot follow a cancelled restore back to "
+    "its released archive; it is restored without the release's checksum"
+)
+
 
 def settled_suspension(suspension_id):
     """A settled suspension in the shape get_settled_workspace_suspension returns."""
@@ -1406,19 +1413,20 @@ class TestReleasedRestoreSource:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("record_runtime", "chain", "expected"),
+        ("record_runtime", "chain", "expected", "warned"),
         [
             # One step: B, the Pod of A's restore, was put back to sleep.
-            (RELEASED_RUNTIME, one_step_chain(), "abc"),
+            (RELEASED_RUNTIME, one_step_chain(), "abc", False),
             # Two steps: M, then B, the Pod of M's restore.
-            (RELEASED_RUNTIME, two_step_chain(), "abc"),
+            (RELEASED_RUNTIME, two_step_chain(), "abc", False),
             # The reservation that bound B is not a restore's.
             (
                 RELEASED_RUNTIME,
                 one_step_chain(claimed_by=f"container-create:{RELEASED_SUSPENSION}"),
                 None,
+                False,
             ),
-            (RELEASED_RUNTIME, one_step_chain(operation_kind="create"), None),
+            (RELEASED_RUNTIME, one_step_chain(operation_kind="create"), None, False),
             # B held a restored home: its archive is not A's any more.
             (
                 RELEASED_RUNTIME,
@@ -1427,15 +1435,18 @@ class TestReleasedRestoreSource:
                     restore_work_result_kind="ready",
                 ),
                 None,
+                False,
             ),
             # A has no settled suspension.
             (
                 RELEASED_RUNTIME,
                 {**one_step_chain(), "suspensions": {}},
                 None,
+                False,
             ),
-            # No restore reservation was made for A's suspension.
-            (RELEASED_RUNTIME, {**one_step_chain(), "restores": {}}, None),
+            # No restore reservation can be read for A's suspension: a
+            # cancellation re-claimed it. The restore says so.
+            (RELEASED_RUNTIME, {**one_step_chain(), "restores": {}}, None, True),
             # The record names a Pod outside the chain: its own restore bound
             # another Pod, which was never put back to sleep.
             (
@@ -1453,6 +1464,23 @@ class TestReleasedRestoreSource:
                     },
                 },
                 None,
+                False,
+            ),
+            # A's restore bound A itself: a Pod seen twice.
+            (
+                RELEASED_RUNTIME,
+                {
+                    "suspensions": {
+                        RELEASED_RUNTIME: settled_suspension(RELEASED_SUSPENSION)
+                    },
+                    "restores": {
+                        RELEASED_SUSPENSION: failed_restore_reservation(
+                            RELEASED_SUSPENSION, RELEASED_RUNTIME
+                        )
+                    },
+                },
+                None,
+                False,
             ),
         ],
         ids=[
@@ -1464,17 +1492,22 @@ class TestReleasedRestoreSource:
             "missing-suspension",
             "missing-reservation",
             "record-outside-the-chain",
+            "pod-seen-twice",
         ],
     )
     async def test_a_first_attempt_follows_the_chain_to_the_released_pod(
-        self, record_runtime, chain, expected
+        self, caplog, record_runtime, chain, expected, warned
     ):
         svc = make_service()
         self._first_attempt(svc, record_runtime=record_runtime, **chain)
 
-        assert await svc.restore_workspace("some-job-id") is True
+        with caplog.at_level(logging.WARNING, logger=suspension_module.__name__):
+            assert await svc.restore_workspace("some-job-id") is True
 
         assert self._expected_checksum(svc) == expected
+        assert [
+            r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+        ] == ([CANCELLED_LINK_WARNING] if warned else [])
 
     @pytest.mark.asyncio
     async def test_a_chain_longer_than_the_limit_has_no_checksum(
@@ -1495,23 +1528,18 @@ class TestReleasedRestoreSource:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("fingerprint", "warned"),
-        [
-            (json.dumps({"cancelled_creation_generation": 2}), True),
-            ({"cancelled_creation_generation": 2}, True),
-            (json.dumps({"runtime_status": "creating"}), False),
-            (None, False),
-        ],
-        ids=["cancelled-json", "cancelled-object", "not-cancelled", "none"],
+        "fingerprint",
+        [json.dumps({"cancelled_creation_generation": 2}), None],
+        ids=["handed-off-by-the-cancellation", "retired-normally"],
     )
     async def test_a_chain_that_stops_at_a_cancelled_restore_warns(
-        self, caplog, fingerprint, warned
+        self, caplog, fingerprint
     ):
-        # A released; B (WORKSPACE_RUNTIME), the Pod of A's restore, was lost
-        # and put back to sleep, which cancelled its restore reservation. The
+        # A released; the reservation of A's restore was cancelled, and its
         # cancellation re-claimed it, so the read by A's suspension finds
-        # nothing; B's settled suspension was handed off from that
-        # cancellation and says so in its lifecycle fingerprint.
+        # nothing. The Pod this restore starts from (WORKSPACE_RUNTIME) was
+        # put back to sleep by that cancellation, or normally after a later
+        # restore: the restore says so either way, with no further read.
         svc = make_service()
         retired = settled_suspension(CLEANUP_ID)
         if fingerprint is not None:
@@ -1530,18 +1558,18 @@ class TestReleasedRestoreSource:
             assert await svc.restore_workspace("some-job-id") is True
 
         assert self._expected_checksum(svc) is None
-        warnings = [
+        assert [
             r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING
+        ] == [CANCELLED_LINK_WARNING]
+        # The restore's own suspension (WORKSPACE_RUNTIME) and A's: no
+        # further read that could fail the restore.
+        reads = svc._container_provisioner.get_settled_workspace_suspension
+        assert [
+            c.kwargs["expected_runtime_incarnation"] for c in reads.await_args_list
+        ] == [
+            WORKSPACE_RUNTIME,
+            RELEASED_RUNTIME,
         ]
-        assert warnings == (
-            [
-                "The restore of job some-job-id cannot follow a cancelled restore "
-                "back to its released archive; it is restored without the "
-                "release's checksum"
-            ]
-            if warned
-            else []
-        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

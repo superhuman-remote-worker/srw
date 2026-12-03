@@ -30,6 +30,7 @@ import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 from kubernetes.client.exceptions import ApiException
 
+from orchestrator.services import thread_retirement
 from orchestrator.services import workspace_suspension as suspension_module
 from orchestrator.services.container_idle_release import ReleaseOutcome
 from orchestrator.services.container_provisioner import WorkspaceImagePullError
@@ -63,6 +64,7 @@ from tests.test_job_workspace_wake_real_postgres import (
     restore_reservations,
     step_past_the_restore_backoff,
     suspension_for,
+    teardown_dependencies,
     wake,
 )
 
@@ -608,6 +610,8 @@ async def test_a_cut_off_creation_whose_pod_was_drained_is_put_back_to_sleep_and
         "settled",
     )
     assert "pod" not in w.cluster.resources
+    row = await job_row(db, w.job_id)
+    assert (row["status"], row["assigned_agent_id"]) == ("pending_review", None)
 
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger=suspension_module.__name__):
@@ -618,6 +622,8 @@ async def test_a_cut_off_creation_whose_pod_was_drained_is_put_back_to_sleep_and
     workspace = (await context_of(db, w))["workspace_container"]
     assert (workspace["status"], workspace[MARKER]) == ("ready", False)
     assert workspace["_runtime_incarnation"] == restored != created
+    row = await job_row(db, w.job_id)
+    assert (row["status"], row["assigned_agent_id"]) == ("pending_review", None)
     # The cancellation re-claimed the reservation, so the chain cannot read
     # which suspension it was made for: the restore has no expected checksum,
     # and says so.
@@ -631,6 +637,207 @@ async def test_a_cut_off_creation_whose_pod_was_drained_is_put_back_to_sleep_and
         f"The restore of job {w.job_id} cannot follow a cancelled restore back "
         "to its released archive; it is restored without the release's checksum"
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_restore_after_a_cancelled_creation_and_one_more_lost_pod_says_it_has_no_checksum(
+    db, monkeypatch, caplog
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "5")
+    w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
+    extract = FakeExtract(db)
+    # B's creation is cut off after the write and B is drained: the
+    # retirement cancels B's reservation (a cancellation re-claims it).
+    first, _ = await cut_off(db, w, extract, after="created")
+    drain(w)
+    service = suspension_for(db, w, extract)
+    assert await service.restore_workspace(str(w.job_id)) is False
+    # C, the next Pod, is lost and put back to sleep normally.
+    start_running = pods_start_slowly(w, monkeypatch)
+    second = await lose_a_restore_pod(db, w, service)
+    suspension = await w.provisioner.get_settled_workspace_suspension(
+        w.owner, expected_runtime_incarnation=second
+    )
+    assert "cancelled_creation_generation" not in json.loads(
+        suspension["lifecycle_fingerprint"]
+    )
+
+    # D: the restore from C's suspension stops at A's re-claimed reservation.
+    start_running()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=suspension_module.__name__):
+        assert await service.restore_workspace(str(w.job_id)) is True
+
+    [_, _, restored] = w.restore.created
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", False)
+    assert workspace["_runtime_incarnation"] == restored not in {first, second}
+    [call] = extract.calls
+    assert call["expected_checksum_sha256"] is None
+    assert [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == suspension_module.__name__ and r.levelno >= logging.WARNING
+    ] == [
+        f"The restore of job {w.job_id} cannot follow a cancelled restore back "
+        "to its released archive; it is restored without the release's checksum"
+    ]
+
+
+def evict(w):
+    """The kubelet evicts the restore Pod: its containers are stopped and its
+    phase is ``Failed``, and nobody deleted it (no deletion timestamp)."""
+    pod = w.cluster.resources["pod"]
+    stop_every_container(pod)
+    assert pod.metadata.deletion_timestamp is None
+    return pod.metadata.uid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after", ["created", "bound"])
+async def test_a_cut_off_creation_whose_pod_was_evicted_ends_in_a_new_pod_or_a_hold(
+    db, monkeypatch, after
+):
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "5")
+    w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
+    short_ready_wait(w, monkeypatch)
+    extract = FakeExtract(db)
+    evicted, cut_off_reservation = await cut_off(db, w, extract, after=after)
+    evict(w)
+    service = suspension_for(db, w, extract)
+
+    def name(runtime):
+        if runtime == evicted:
+            return "B"
+        if runtime == w.runtime:
+            return "A"
+        return "new" if runtime in w.restore.created else runtime
+
+    sequence = []
+    attempts = 0
+    for _ in range(5):
+        await step_past_the_restore_backoff(db, w)
+        restored = await service.restore_workspace(str(w.job_id))
+        context = await context_of(db, w)
+        workspace = context["workspace_container"]
+        record = context.get("workspace_restore") or {}
+        reservations = sorted(
+            await restore_reservations(db, w), key=lambda r: r["reservation_generation"]
+        )
+        sequence.append(
+            (
+                restored,
+                record.get("attempts", 0),
+                record.get("held", False),
+                record.get("last_error"),
+                workspace["status"],
+                name(workspace["_runtime_incarnation"]),
+                workspace[MARKER],
+                [
+                    (r["phase"], r["cancel_requested_at"] is not None)
+                    for r in reservations
+                ],
+            )
+        )
+        if restored or record.get("held"):
+            break
+        # Every call that does not restore counts exactly one attempt.
+        assert record.get("attempts", 0) == attempts + 1, sequence
+        attempts += 1
+        await w.provisioner.reconcile_pending_workspace_cleanup_intents()
+    restored, _, held, last_error, status, runtime, marker, _ = sequence[-1]
+    if restored:
+        # A new Pod with a restored home.
+        assert (status, marker) == ("ready", False)
+        assert runtime == "new"
+    else:
+        # Held, with a visible reason.
+        assert held is True and last_error
+    assert (await job_row(db, w.job_id))["status"] == "pending_review"
+    # Observed, cut after the write or after the bind alike: the evicted Pod
+    # is not lost (its object is there, not being deleted), so the call
+    # re-enters the open reservation, which settles on it and publishes it;
+    # its first attestation is refused, B counts as failed to start and,
+    # its object being there, is put back to sleep. No cancellation is ever
+    # asked. The next call restores into a new Pod.
+    assert sequence == [
+        (
+            False,
+            1,
+            False,
+            FAILED_TO_START,
+            "suspended",
+            "B",
+            True,
+            [("settled", False)],
+        ),
+        (
+            True,
+            0,
+            False,
+            None,
+            "ready",
+            "new",
+            False,
+            [("settled", False), ("settled", False)],
+        ),
+    ]
+    assert w.restore.deleted == [evicted]
+
+
+@pytest.mark.asyncio
+async def test_a_retirement_asked_after_the_job_ended_changes_nothing(db, monkeypatch):
+    w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
+    # The restore's new Pod B is ready with the marker (its extract failed),
+    # then it is lost: the state just before a retirement.
+    service = suspension_for(db, w, FakeExtract(db, answers=[False]))
+    assert await service.restore_workspace(str(w.job_id)) is False
+    [lost] = w.restore.created
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", True)
+    drain(w)
+
+    # The job is cancelled and its teardown settles B's cleanup.
+    assert await db.cancel_job(str(w.job_id)) is True
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    await thread_retirement.archive_and_cleanup_workspace(
+        str(w.job_id), dependencies=await teardown_dependencies(db, w)
+    )
+    before = await job_row(db, w.job_id)
+    assert before["status"] == "cancelled"
+    workspace = before["context"]["workspace_container"]
+    assert (workspace["status"], workspace["_runtime_incarnation"]) == (
+        "deleted",
+        lost,
+    )
+    [teardown] = await cleanup_intents_of(db, w, lost)
+    assert (teardown["target_disposition"], teardown["result_kind"]) == (
+        "deleted",
+        "settled",
+    )
+
+    # Asked now, the retirement is refused by the database (a settled
+    # retired runtime may not be reactivated): nothing is written.
+    admitted = await service._retire_unrestored_restore_pod(
+        w.owner, runtime_incarnation=lost
+    )
+
+    assert admitted is False
+    after = await job_row(db, w.job_id)
+    assert after["status"] == "cancelled"
+    assert after["context"]["workspace_container"] == workspace
+    assert await cleanup_intents_of(db, w, lost) == [teardown]
+    assert (
+        await db.fetch(
+            "SELECT id FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='job' AND owner_id=$1 AND result_kind IS NULL",
+            w.job_id,
+        )
+        == []
+    )
 
 
 @pytest.mark.asyncio

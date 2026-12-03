@@ -479,27 +479,6 @@ def _restore_pod_retirable(
     )
 
 
-def _handed_off_from_a_cancelled_creation(suspension: Any) -> bool:
-    """Whether a settled suspension was handed off from the cancellation of
-    the creation that made its Pod: the database's handoff records the
-    cancelled reservation's generation in the intent's lifecycle fingerprint
-    (``cancelled_creation_generation``)."""
-    fingerprint = (
-        suspension.get("lifecycle_fingerprint")
-        if isinstance(suspension, dict)
-        else None
-    )
-    if isinstance(fingerprint, str):
-        try:
-            fingerprint = json.loads(fingerprint)
-        except ValueError:
-            return False
-    return (
-        isinstance(fingerprint, dict)
-        and fingerprint.get("cancelled_creation_generation") is not None
-    )
-
-
 def _thread_is_vm_tier(metadata: dict, ws_ctx: dict, vm_ctx: dict) -> bool:
     """Is this THREAD's workspace a VM rather than a container?
 
@@ -1471,11 +1450,14 @@ class WorkspaceSuspensionService:
 
         A restore reservation that was cancelled cannot be followed: its
         cancellation re-claims it, so the read by the suspension it was made
-        for finds nothing, and no read shows which suspension that was. When
-        the chain stops at such a missing reservation and the Pod a first
-        attempt starts from was put back to sleep by the cancellation of its
-        creation (:func:`_handed_off_from_a_cancelled_creation`, read on its
-        settled suspension), one WARNING says so.
+        for finds nothing, and no read shows which suspension that was. No
+        code deletes a reservation and only a cancellation re-claims one, so
+        on a first attempt a chain that stops because that read finds nothing
+        has passed a cancelled restore: one WARNING says so. A chain that
+        stops for another reason (a reservation that is not this suspension's
+        restore or whose restore finished ``ready``, a suspension that is not
+        settled, a Pod seen twice) and a continued attempt stay silent; a
+        chain longer than the limit has its own WARNING.
         """
         record = idle_release_from_context(context)
         if record is None or record.phase != "released":
@@ -1519,15 +1501,7 @@ class WorkspaceSuspensionService:
                 restore, operation_id=suspension_id
             )
             if next_runtime is None:
-                if (
-                    restore is None
-                    and retired_runtime is not None
-                    and _handed_off_from_a_cancelled_creation(
-                        await self._container_provisioner.get_settled_workspace_suspension(
-                            owner, expected_runtime_incarnation=retired_runtime
-                        )
-                    )
-                ):
+                if restore is None and retired_runtime is not None:
                     logger.warning(
                         "The restore of job %s cannot follow a cancelled restore "
                         "back to its released archive; it is restored without "
