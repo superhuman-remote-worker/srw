@@ -74,6 +74,8 @@ from uuid import UUID
 from fastapi import HTTPException
 
 from orchestrator.services.pinned_k8s_effect import run_bounded_k8s_call
+from orchestrator.services.pod_image_observations import pod_image_observations
+from shared.image_identity import ImageObservation
 
 logger = logging.getLogger(__name__)
 
@@ -140,8 +142,13 @@ async def attest_stateless_executor_pod(
     namespace: str,
     expected_name: str,
     expected_instance: str,
-) -> None:
+) -> tuple[ImageObservation, ...]:
     """Observe one exact pooled executor Pod, or raise 403/503.
+
+    Returns, for the run record, the image each container of the attested Pod
+    reports in this same read (role ``stateless_executor``; the init
+    container that waits for the orchestrator included). A caller that only
+    needs the verdict ignores it.
 
     Raises:
         HTTPException(403, "Lease validation failed"): permanent identity
@@ -185,6 +192,7 @@ async def attest_stateless_executor_pod(
     )
     if mismatch is not None:
         raise HTTPException(403, "Lease validation failed")
+    return pod_image_observations(pod, role="stateless_executor")
 
 
 def build_claimant_attestor(
@@ -199,7 +207,7 @@ def build_claimant_attestor(
     and test ``monkeypatch.setenv`` remain visible per claim.
     """
 
-    async def _attest(pod_name: str, pod_uid: str) -> None:
+    async def _attest(pod_name: str, pod_uid: str) -> tuple[ImageObservation, ...]:
         from orchestrator.services.stateless_capacity import load_core_api
 
         factory = core_api_factory or load_core_api
@@ -210,7 +218,7 @@ def build_claimant_attestor(
             raise HTTPException(503, "Claimant authority unavailable") from None
         namespace = (namespace_factory or executor_namespace)()
         expected_name, expected_instance = (identity_factory or pool_identity)()
-        await attest_stateless_executor_pod(
+        return await attest_stateless_executor_pod(
             pod_name,
             pod_uid,
             core_api=core_api,

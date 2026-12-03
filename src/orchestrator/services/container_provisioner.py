@@ -37,6 +37,7 @@ from urllib3.exceptions import (
     ReadTimeoutError,
 )
 from shared.container_recovery import ContainerRecoveryCleanup
+from shared.image_identity import ImageObservation
 from shared.kubernetes_quantities import normalize_byte_quantity
 from shared.workspace_disk import (
     WorkspaceTermination,
@@ -70,6 +71,7 @@ from orchestrator.services import (
     workspace_metering,
 )
 from orchestrator.services.blocking_effect import joined_blocking_call
+from orchestrator.services.pod_image_observations import pod_image_observations
 from orchestrator.services.ssh_helpers import (
     SSHPrivateKeyError,
     wait_for_agent_ssh,
@@ -399,6 +401,12 @@ class WorkspaceRuntimeAttestation:
     launcher_pod_uid: str | None = None
     vmi_uid: str | None = None
     rootdisk_pvc_uid: str | None = None
+    # What the Pod read reported about each container's image (init
+    # containers included), for the run record. Not part of the identity:
+    # ``pinned_k8s_job_workspace_authority_is_current`` compares two
+    # attestations by equality, and an image observation must neither make
+    # nor break that match.
+    image_observations: tuple[ImageObservation, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -1912,6 +1920,7 @@ class ContainerProvisioner:
             ssh_host_key_fingerprint=fingerprint,
             host=self._workspace_dns(owner) if pvc_name else pod_ip,
             pod_ip=pod_ip,
+            image_observations=pod_image_observations(pod, role="workspace"),
         )
 
     async def _session_observation_checkpoint(
