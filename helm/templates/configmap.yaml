@@ -725,7 +725,7 @@ data:
   S3_ENDPOINT: {{ include "srw.effectiveS3Endpoint" . | quote }}
   S3_BUCKET: {{ .Values.s3.bucket | quote }}
   S3_REGION: {{ .Values.s3.region | quote }}
-  SNAPSHOT_MAX_SIZE_GB: {{ .Values.s3.snapshotMaxSizeGb | quote }}
+  SNAPSHOT_MAX_SIZE_GB: {{ include "srw.snapshotMaxSizeGb" . | quote }}
   SNAPSHOT_RETENTION_DAYS: {{ .Values.s3.snapshotRetentionDays | quote }}
   # Opt-in fail-closed: when "true" the orchestrator refuses to start unless
   # both object-store seams are configured (default warn-only).

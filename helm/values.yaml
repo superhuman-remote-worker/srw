@@ -640,15 +640,15 @@ orchestrator:
   # the workspace is restored when the job continues. A workspace with a volume
   # is never released this way. Off: nothing new is released; workspaces
   # already released still come back.
-  # Not complete in this version: an open IDE or SSH connection does not keep
-  # a workspace from being released, and opening the IDE does not bring a
-  # released workspace back. Leave the switch off where people use them.
+  # Not complete in this version: an open SSH connection does not keep a
+  # workspace from being released. Leave the switch off where people use SSH.
   # Do not turn it on together with completionCommandsEnabled: a completion
   # command does not yet wait for, or wake, a workspace that is being
   # released.
   containerIdleRelease:
     enabled: false
-    # -- Minutes a waiting job's workspace stays warm after the wait starts.
+    # -- Minutes a waiting job's workspace stays warm after the wait starts,
+    # or after the last IDE connection ends, whichever is later.
     waitMinutes: 15
   # -- Admit exact never-Ready cancelled Job VM retention. New admissions only:
   # persisted retention guards, retries and typed permanent Delete stay active
@@ -4599,9 +4599,9 @@ s3:
   endpoint: ""
   bucket: "srw-snapshots"
   region: "us-east-1"
-  # Largest compressed snapshot archive, in GB. Unless it is set, the
-  # orchestrator's snapshot temp volume (orchestrator.snapshotTmp.sizeLimit)
-  # is sized from it.
+  # Largest compressed snapshot archive, in GiB, as a whole number. The
+  # orchestrator uses at most 100. The orchestrator's snapshot temp volume is
+  # sized from it unless orchestrator.snapshotTmp.sizeLimit is set.
   snapshotMaxSizeGb: "10"
   snapshotRetentionDays: "90"
   # Fail-closed policy (opt-in). Default false = the orchestrator logs one loud

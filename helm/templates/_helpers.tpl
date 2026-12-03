@@ -1992,30 +1992,44 @@ generates once and keeps (templates/connector-driver-ca.yaml).
 {{- end }}
 
 {{/*
+s3.snapshotMaxSizeGb as the whole number of GiB that the orchestrator reads
+from SNAPSHOT_MAX_SIZE_GB with int(). Empty or unset, it is the orchestrator's
+own default of 10. An integer (--set), a number without a fraction (a values
+file hands 20 and 20.0 over as floats) or a string of digits is that number,
+printed without an exponent; a string goes through float64 because int64
+would read a leading 0 as octal. Anything else (a fraction, a unit, a sign,
+a word) fails the render: the orchestrator could not read it.
+*/}}
+{{- define "srw.snapshotMaxSizeGb" -}}
+{{- $given := (.Values.s3 | default dict).snapshotMaxSizeGb -}}
+{{- $gib := -1 -}}
+{{- if or (kindIs "invalid" $given) (eq (toString $given) "") -}}
+{{- $gib = 10 -}}
+{{- else if or (kindIs "int64" $given) (kindIs "int" $given) -}}
+{{- $gib = int64 $given -}}
+{{- else if and (kindIs "float64" $given) (eq (floor $given) (float64 $given)) -}}
+{{- $gib = int64 $given -}}
+{{- else if and (kindIs "string" $given) (regexMatch "^[0-9]+$" (toString $given)) -}}
+{{- $gib = int64 (float64 $given) -}}
+{{- end -}}
+{{- if lt (int64 $gib) 0 -}}
+{{- fail (printf "s3.snapshotMaxSizeGb must be a whole number of GiB, got %q" (toString $given)) -}}
+{{- end -}}
+{{- printf "%d" (int64 $gib) -}}
+{{- end }}
+
+{{/*
 Size limit of the orchestrator's snapshot temp volume (snapshot-tmp). An
 explicit orchestrator.snapshotTmp.sizeLimit is used as given. Empty or null,
-it is the larger of 32 and three times s3.snapshotMaxSizeGb, in Gi, rounded
-up. s3.snapshotMaxSizeGb may be a string or a number; unset, it is the
-orchestrator's own default of 10. A value that is not a number of GB fails
-the render rather than produce a wrong limit.
+it is the larger of 32 and three times s3.snapshotMaxSizeGb, in Gi. The
+value of s3.snapshotMaxSizeGb is checked (srw.snapshotMaxSizeGb) either way.
 */}}
 {{- define "srw.snapshotTmpSizeLimit" -}}
+{{- $maxGib := include "srw.snapshotMaxSizeGb" . | atoi -}}
 {{- $explicit := (.Values.orchestrator.snapshotTmp | default dict).sizeLimit -}}
 {{- if $explicit -}}
 {{- $explicit -}}
 {{- else -}}
-{{- $given := (.Values.s3 | default dict).snapshotMaxSizeGb -}}
-{{- $maxGb := -1.0 -}}
-{{- if or (kindIs "invalid" $given) (eq (toString $given) "") -}}
-{{- $maxGb = 10.0 -}}
-{{- else if or (kindIs "float64" $given) (kindIs "int64" $given) (kindIs "int" $given) -}}
-{{- $maxGb = float64 $given -}}
-{{- else if and (kindIs "string" $given) (regexMatch "^[0-9]+(\\.[0-9]+)?$" $given) -}}
-{{- $maxGb = float64 $given -}}
-{{- end -}}
-{{- if lt $maxGb 0.0 -}}
-{{- fail (printf "s3.snapshotMaxSizeGb must be a number of GB, got %q" (toString $given)) -}}
-{{- end -}}
-{{- printf "%dGi" (int (ceil (maxf 32 (mulf 3 $maxGb)))) -}}
+{{- printf "%dGi" (max 32 (mul 3 $maxGib)) -}}
 {{- end -}}
 {{- end }}

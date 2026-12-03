@@ -163,19 +163,96 @@ def _render_with_values(tmp_path, values, *, check=True):
 
 @pytest.mark.parametrize(
     ("given", "expected"),
-    [("20", "60Gi"), (20, "60Gi"), (20.0, "60Gi"), ("12.5", "38Gi")],
-    ids=["string", "integer", "float", "decimal_string"],
+    [("20", "60Gi"), (20, "60Gi"), (20.0, "60Gi"), (0, "32Gi"), (2000, "6000Gi")],
+    ids=["string", "integer", "float", "zero", "large"],
 )
 def test_snapshot_max_size_may_be_a_string_or_a_number(tmp_path, given, expected):
     rendered = _render_with_values(tmp_path, {"s3": {"snapshotMaxSizeGb": given}})
     assert _size_limit(rendered) == expected
 
 
-@pytest.mark.parametrize("given", ["lots", "20Gi", "-5"])
+def _refusal(given):
+    return f's3.snapshotMaxSizeGb must be a whole number of GiB, got "{given}"'
+
+
+@pytest.mark.parametrize(
+    "given",
+    ["lots", "20Gi", "-5", -5, "12.5", 12.5],
+    ids=[
+        "word",
+        "unit",
+        "negative_string",
+        "negative_number",
+        "decimal_string",
+        "decimal_number",
+    ],
+)
 def test_a_snapshot_max_size_that_is_not_a_number_fails_the_render(tmp_path, given):
     result = _render_with_values(
         tmp_path, {"s3": {"snapshotMaxSizeGb": given}}, check=False
     )
     assert result.returncode != 0
-    assert "s3.snapshotMaxSizeGb" in result.stderr
-    assert given in result.stderr
+    assert _refusal(given) in result.stderr
+
+
+def test_a_decimal_snapshot_size_fails_even_with_an_explicit_tmp_limit(tmp_path):
+    result = _render_with_values(
+        tmp_path,
+        {
+            "orchestrator": {"snapshotTmp": {"sizeLimit": "50Gi"}},
+            "s3": {"snapshotMaxSizeGb": "12.5"},
+        },
+        check=False,
+    )
+    assert result.returncode != 0
+    assert _refusal("12.5") in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [
+        (20.0, "20"),
+        (20, "20"),
+        ("20", "20"),
+        (10, "10"),
+        (0, "0"),
+        (2000, "2000"),
+        # A values file hands numbers over as floats; a large one must not
+        # reach the orchestrator in scientific notation.
+        (1000000, "1000000"),
+        # Unset or empty, the orchestrator's own default.
+        (None, "10"),
+        ("", "10"),
+    ],
+    ids=[
+        "float",
+        "integer",
+        "string",
+        "ten",
+        "zero",
+        "large",
+        "very_large",
+        "unset",
+        "empty",
+    ],
+)
+def test_the_snapshot_size_reaches_the_orchestrator_as_a_whole_number(
+    tmp_path, given, expected
+):
+    rendered = _render_with_values(tmp_path, {"s3": {"snapshotMaxSizeGb": given}})
+    env = _env(rendered, _orchestrator(rendered))
+    assert env["SNAPSHOT_MAX_SIZE_GB"] == expected
+
+
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [("s3.snapshotMaxSizeGb=20", "20"), ("s3.snapshotMaxSizeGb=null", "10")],
+    ids=["integer", "unset"],
+)
+def test_a_snapshot_size_set_on_the_command_line_reaches_the_orchestrator(
+    setting, expected
+):
+    """``--set`` hands an integer over as an integer, not a float."""
+    rendered = render(setting)
+    env = _env(rendered, _orchestrator(rendered))
+    assert env["SNAPSHOT_MAX_SIZE_GB"] == expected
