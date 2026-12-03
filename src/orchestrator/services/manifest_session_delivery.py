@@ -9,6 +9,7 @@ from shared.permission_modes import DEFAULT_PERMISSION_MODE
 from orchestrator.services.manifest_execution_snapshot import (
     object_value,
     rendered_srw_snapshot,
+    stamp_rendered_by,
 )
 from orchestrator.services.manifest_store import ManifestStore
 from orchestrator.services.manifest_runtime_ownership import (
@@ -86,6 +87,8 @@ async def capture_session_delivery(db, thread, resolved, status, *, project_ids)
         for fragment in (private["resolved"]["agent"], private["policy"]):
             fragment["interactive"] = {**fragment.get("interactive", {}), **controls}
     prepared["revision"] = content_revision(prepared["resolved"]["spec"])
+    # The attachment was resolved by this process, like a new session's.
+    stamp_rendered_by(prepared)
     async with db.thread_configuration_transaction(str(thread["id"])) as conn:
         current = await conn.fetchrow(
             "SELECT * FROM threads WHERE id=$1 FOR UPDATE", UUID(str(thread["id"]))

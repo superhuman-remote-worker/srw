@@ -19,7 +19,12 @@ from fastapi import HTTPException
 
 from shared.permission_modes import DEFAULT_PERMISSION_MODE
 from orchestrator.services.config_overrides import NETWORK_CONFIG_KEY as NETWORK_KEY
-from orchestrator.services.manifest_store import ManifestStore, decoded
+from orchestrator.services.manifest_store import (
+    RENDERED_BY_ANNOTATION,
+    ManifestStore,
+    decoded,
+    without_rendered_by,
+)
 from shared.manifests.resolution import content_revision
 
 
@@ -96,6 +101,41 @@ def _snapshot_agent(prepared: dict) -> dict | None:
     except (KeyError, TypeError):
         return None
     return agent if isinstance(agent, dict) else None
+
+
+def stamp_rendered_by(prepared: dict, identity: dict | None = None) -> dict:
+    """Name the orchestrator that rendered an SRW snapshot, in place.
+
+    The annotation ``srw.io/rendered-by`` holds ``identity`` (default: this
+    process's ``current_orchestrator_identity()``: release, revision and its
+    own pod's image) as compact JSON with sorted keys, since annotations are
+    strings. It sits in ``metadata``, outside ``spec``, so the snapshot's
+    ``revision`` (``content_revision(spec)``) does not move, and the store
+    compares configurations without it (``manifest_store.without_rendered_by``).
+
+    ``resolved`` always carries it. When ``document`` is a copy of
+    ``resolved`` (every snapshot SRW renders itself) it carries it too, so the
+    copy stays a copy; a Job manifest's ``document`` is what its author wrote
+    and is left as written.
+    """
+    from orchestrator.services.orchestrator_identity import (
+        current_orchestrator_identity,
+    )
+
+    value = json.dumps(
+        current_orchestrator_identity() if identity is None else identity,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    keys = ["resolved"]
+    if without_rendered_by(prepared.get("document")) == without_rendered_by(
+        prepared.get("resolved")
+    ):
+        keys.append("document")
+    for key in keys:
+        metadata = prepared[key].setdefault("metadata", {})
+        metadata.setdefault("annotations", {})[RENDERED_BY_ANNOTATION] = value
+    return prepared
 
 
 def _stamp_rendered_network(prepared: dict, network_tier: str) -> dict:
@@ -968,6 +1008,12 @@ async def capture_execution(
             prepared = _stamp_rendered_network(execution_manifest, network_tier)
         else:
             prepared = deepcopy(execution_manifest)
+        if prepared.get("harness_adapter") == SRW_ADAPTER:
+            # SRW renders this configuration from this process's own
+            # ``config/`` (a Job manifest's in the same request, ahead of the
+            # INSERT; a session update's just before), so this process names
+            # itself. ``prepared`` is a copy owned here.
+            stamp_rendered_by(prepared)
         if replace_session:
             if work_kind != "Session":
                 raise ValueError("Only session specifications may be updated")
