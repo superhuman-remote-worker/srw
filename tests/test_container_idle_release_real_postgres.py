@@ -25,6 +25,7 @@ from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 
 from orchestrator.services import container_idle_release as release_module
+from orchestrator.services import container_lifecycle_view as lifecycle_view_module
 from orchestrator.services.container_idle_release import (
     ContainerIdleReleaseService,
     ReleaseOutcome,
@@ -371,6 +372,31 @@ async def test_the_job_list_shows_a_released_workspace_asleep(db):
         workspace["suspended_at"]
     )
     assert "_workspace_context" not in listed and "context" not in listed
+
+
+@pytest.mark.asyncio
+async def test_the_job_list_hands_the_view_a_decoded_row(db, monkeypatch):
+    # The list decodes each row's context and configuration once and hands
+    # the view dicts; it does not leave the view to decode JSON text again.
+    w = await waiting_pod_job(db)
+    seen = []
+    real_view = lifecycle_view_module.container_job_lifecycle_view
+
+    def recording_view(row, **kwargs):
+        seen.append(row)
+        return real_view(row, **kwargs)
+
+    monkeypatch.setattr(
+        lifecycle_view_module, "container_job_lifecycle_view", recording_view
+    )
+
+    await db.query_jobs(limit=500)
+
+    [row] = [row for row in seen if str(row["id"]) == str(w.job_id)]
+    assert isinstance(row["context"], dict)
+    assert row["context"]["workspace_container"]["status"] == "ready"
+    assert isinstance(row["config_override"], dict)
+    assert set(row) == {"id", "status", "parent_job_id", "config_override", "context"}
 
 
 @pytest.mark.asyncio

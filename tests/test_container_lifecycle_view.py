@@ -22,6 +22,7 @@ import pytest_asyncio
 from orchestrator.services.container_idle_release_store import (
     IDLE_RELEASE_STALE_SECONDS,
 )
+from orchestrator.services import container_lifecycle_view as view_module
 from orchestrator.services.container_lifecycle_view import (
     container_job_lifecycle_view,
 )
@@ -171,6 +172,38 @@ def upgraded_job(**leftover):
 def test_a_job_in_a_vm_has_no_view_of_the_container_it_left(leftover):
     row = upgraded_job(**leftover)
     assert job_needs_vm(row) is True
+
+    assert view(row) is None
+
+
+def test_a_subjob_on_its_parents_workspace_has_no_view_of_a_workspace_in_its_row():
+    # A child that rides its parent's workspace owns none: a workspace record
+    # in its own row is not its workspace, whatever it says. The predicate
+    # answers the same by the same test.
+    row = job(ws=asleep(), inherits_parent_workspace=True)
+    row["parent_job_id"] = PARENT_ID
+
+    assert job_workspace_needs_wake(row) is False
+    assert view(row) is None
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(job(status="completed", ws=asleep()), id="finished"),
+        pytest.param(job(), id="no-workspace"),
+        pytest.param(job(ws=asleep(provisioner="docker")), id="docker"),
+    ],
+)
+def test_a_row_without_a_kubernetes_workspace_or_a_hold_never_resolves_a_contract(
+    row, monkeypatch
+):
+    # The cheap exits come first: the contract is resolved only for a row
+    # the view could show something for.
+    def resolve(job):
+        raise AssertionError("the contract was resolved")
+
+    monkeypatch.setattr(view_module, "job_needs_vm", resolve)
 
     assert view(row) is None
 
@@ -494,6 +527,35 @@ def test_a_context_stored_as_text_is_read():
     row["context"] = json.dumps({"workspace_container": asleep()})
 
     assert view(row) == shown("suspended", since=SUSPENDED_AT)
+
+
+def subjob_with_a_workspace_in_its_row():
+    row = job(ws=asleep(), inherits_parent_workspace=True)
+    row["parent_job_id"] = PARENT_ID
+    return row
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(job(ws=asleep()), id="asleep"),
+        pytest.param(job(ws=asleep(), workspace_restore=held()), id="held"),
+        pytest.param(job(workspace_restore=held()), id="held-without-a-workspace"),
+        pytest.param(job(ws=workspace("ready", marker=True)), id="waking"),
+        pytest.param(
+            job(ws=workspace("ready"), idle_release=release_record("captured")),
+            id="releasing",
+        ),
+        pytest.param(upgraded_job(ws=asleep()), id="vm-tier"),
+        pytest.param(subjob_with_a_workspace_in_its_row(), id="subjob"),
+    ],
+)
+def test_a_row_given_as_dicts_or_as_json_text_shows_the_same(row):
+    as_text = {**row, "context": json.dumps(row["context"])}
+    if "config_override" in row:
+        as_text["config_override"] = json.dumps(row["config_override"])
+
+    assert view(as_text) == view(row)
 
 
 @pytest.mark.parametrize(

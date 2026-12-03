@@ -4527,8 +4527,13 @@ class PostgresDB:
         )
 
         for row in rows:
-            workspace_context = row.pop("_workspace_context", None)
-            workspace_config = row.pop("_workspace_config_override", None)
+            # Decoded once; every reader below takes the dicts.
+            workspace_context = _json_object_or_empty(
+                row.pop("_workspace_context", None)
+            )
+            workspace_config = _json_object_or_empty(
+                row.pop("_workspace_config_override", None)
+            )
             # What the job's container workspace is doing, read from the
             # row's own context before it is dropped here (no wider query);
             # the projection keeps it and the router lets a VM state win.
@@ -4547,7 +4552,7 @@ class PostgresDB:
                 "error_message"
             ):
                 row["error_message"] = vm_provisioning_message(
-                    _json_object_or_empty(workspace_context).get("vm")
+                    workspace_context.get("vm")
                 )
             row["workspace_contract"] = workspace_contract_projection(
                 {

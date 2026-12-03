@@ -28,7 +28,10 @@ from orchestrator.services.job_workspace_restore_record import (
     RESTORE_STORE_UNAVAILABLE,
     WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
-from orchestrator.services.job_workspace_runtime import job_needs_vm
+from orchestrator.services.job_workspace_runtime import (
+    job_needs_vm,
+    stateless_worker_workspace_owner,
+)
 
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
 # Workspace statuses the wake restores from or continues, besides suspended:
@@ -48,8 +51,13 @@ def container_job_lifecycle_view(
     ``since`` is ISO 8601 in UTC or None, and the last two are always None.
     The first rule that matches answers:
 
-    1. A finished job, or a job whose contract assigns the VM tier (a
-       container it left behind at the upgrade is not its workspace): None.
+    1. A finished job, a job that does not own its workspace (a subjob that
+       rides its parent's: a workspace record in its own row is not its
+       workspace; the predicate's test, ``stateless_worker_workspace_owner``),
+       or a job whose contract assigns the VM tier (a container it left
+       behind at the upgrade is not its workspace): None. The contract is
+       resolved only for a row with a held restore or a Kubernetes
+       workspace; for any other row rules 2 and 3 answer None anyway.
     2. A held restore (``workspace_restore.held``), with or without a
        Kubernetes workspace: ``wake_held`` since ``held_at``, with the reason
        its ``last_error`` gives.
@@ -77,25 +85,35 @@ def container_job_lifecycle_view(
     workspace that is not ``ready``, ``suspended``, ``restoring`` or
     ``retiring_process_zero`` and has no marker.
 
-    A ``context`` stored as JSON text is decoded; anything else that is not
-    an object counts as no workspace.
+    ``context`` and ``config_override`` may be dicts (the job list decodes
+    them once per row) or JSON text, as the store returns them; a
+    ``context`` that is not an object counts as no workspace.
     """
     if not isinstance(job, dict):
         return None
-    if _text(job.get("status")) in _TERMINAL_JOB_STATUSES or job_needs_vm(job):
+    if _text(job.get("status")) in _TERMINAL_JOB_STATUSES:
         return None
     context = _context(job.get("context"))
-
+    if not _owns_its_workspace(job, context):
+        return None
     restore = context.get(RESTORE_KEY)
-    if isinstance(restore, dict) and restore.get("held") is True:
+    held = isinstance(restore, dict) and restore.get("held") is True
+    workspace = context.get("workspace_container")
+    kubernetes = isinstance(workspace, dict) and workspace.get("provisioner") == "k8s"
+    if not held and not kubernetes:
+        return None
+    if job_needs_vm(
+        {"config_override": job.get("config_override"), "context": context}
+    ):
+        return None
+
+    if held:
         return _view(
             "wake_held",
             since=restore.get("held_at"),
             reason_code=_held_reason(restore.get("last_error")),
         )
-
-    workspace = context.get("workspace_container")
-    if not isinstance(workspace, dict) or workspace.get("provisioner") != "k8s":
+    if not kubernetes:
         return None
 
     status = _text(workspace.get("status"))
@@ -119,6 +137,18 @@ def container_job_lifecycle_view(
     ):
         return _view("releasing", since=release.recorded_at)
     return None
+
+
+def _owns_its_workspace(job: dict, context: dict) -> bool:
+    """The predicate's owner test, on the context decoded here."""
+    owner = stateless_worker_workspace_owner(
+        {
+            "id": job.get("id"),
+            "parent_job_id": job.get("parent_job_id"),
+            "context": context,
+        }
+    )
+    return owner.id == str(job.get("id"))
 
 
 def _held_reason(last_error: Any) -> str:
