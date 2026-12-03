@@ -849,7 +849,7 @@
     "all_tools": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -867,7 +867,7 @@
     "phase_tools_only": {
       "config/prompts/systemprompt.txt": "systemprompt__3e6665caf0a3.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__98167af4be2e.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__905254d00c84.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__7c27e5abddea.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__0db8fc859c15.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__82fa9af04f9f.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__6f2a24649cea.txt",
@@ -885,7 +885,7 @@
     "expert_bughunter": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -903,7 +903,7 @@
     "expert_critic": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -921,7 +921,7 @@
     "expert_curator": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -939,7 +939,7 @@
     "expert_designer": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -957,7 +957,7 @@
     "expert_developer": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -975,7 +975,7 @@
     "expert_engineer": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -993,7 +993,7 @@
     "expert_general-worker": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -1011,7 +1011,7 @@
     "expert_product-qa": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -1029,7 +1029,7 @@
     "expert_receptionist": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -1047,7 +1047,7 @@
     "expert_scholar": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
@@ -1065,7 +1065,7 @@
     "expert_writer": {
       "config/prompts/systemprompt.txt": "systemprompt__a26b6eb36f55.txt",
       "config/prompts/systemprompt_codex_spark.txt": "systemprompt_codex_spark__cb07ec2624ac.txt",
-      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__92138eb80000.txt",
+      "config/prompts/systemprompt_deepseek.txt": "systemprompt_deepseek__d13fb2bbf586.txt",
       "config/prompts/systemprompt_gemini_4_argon.txt": "systemprompt_gemini_4_argon__36feda45a955.txt",
       "config/prompts/systemprompt_gemma.txt": "systemprompt_gemma__6094ae9da05e.txt",
       "config/prompts/systemprompt_glm.txt": "systemprompt_glm__f6f8ec127fbd.txt",
