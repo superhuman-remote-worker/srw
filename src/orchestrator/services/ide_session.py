@@ -221,18 +221,50 @@ IDE_RESTORE_HELD_ERROR = (
 
 
 def git_objects_repair_fragment(workspace_dir: str) -> str:
-    """Shell text that gives ``<workspace_dir>/.git`` back its ``objects/``.
+    """Shell text that gives ``<workspace_dir>/.git`` back its ``objects/``
+    and drops the refs that named the objects it lost.
 
-    A snapshot leaves ``.git/objects`` out (``snapshot_service``'s exclude
-    list), and Git does not take a ``.git`` folder without ``objects/`` for a
-    repository: every Git command in it fails until the folder exists again.
-    With an empty ``objects/`` the next ``git fetch`` fills it. A whole
-    repository and a folder without ``.git`` are left as they are.
+    A job-end snapshot leaves ``.git/objects`` out (``snapshot_service``'s
+    exclude list) but keeps every ref, and Git does not take a ``.git``
+    folder without ``objects/`` for a repository: every Git command in it
+    fails until the folder exists again. Every ref named an object of the
+    store the snapshot left out, and the next ``git fetch`` of the job's
+    branch brings only that branch's objects: a ref outside it (the agent's
+    frozen-phase tag, another local branch, the stash) would still name a
+    missing object and fail the fetch's connectivity check. So the repair
+    also removes ``refs/`` and ``packed-refs`` and leaves empty
+    ``refs/heads`` and ``refs/tags``; ``git_fetch_and_repoint_fragment``
+    then fills the store and points ``HEAD`` at the fetched branch. What is
+    lost: local tags, other local branches and the stash. Their objects were
+    not in the archive, so they were unusable anyway.
+
+    A whole repository (with ``objects/``) and a folder without ``.git`` are
+    left exactly as they are: the refs of a repository that has its objects
+    are never touched.
     """
     quoted = shlex.quote(workspace_dir)
     return (
         f"if test -d {quoted}/.git && ! test -d {quoted}/.git/objects; "
-        f"then mkdir -p {quoted}/.git/objects; fi; "
+        f"then mkdir -p {quoted}/.git/objects; "
+        f"rm -rf {quoted}/.git/refs {quoted}/.git/packed-refs; "
+        f"mkdir -p {quoted}/.git/refs/heads {quoted}/.git/refs/tags; fi; "
+    )
+
+
+def git_fetch_and_repoint_fragment(workspace_dir: str, branch: str) -> str:
+    """Shell text that fetches ``branch`` from ``origin`` into
+    ``<workspace_dir>`` and, when ``HEAD`` does not resolve, points it at the
+    fetched commit.
+
+    ``HEAD`` resolves in a whole repository, and the second command then does
+    nothing. It does not resolve after ``git_objects_repair_fragment``
+    dropped the refs: ``HEAD``'s branch is then created at ``FETCH_HEAD``.
+    """
+    quoted = shlex.quote(workspace_dir)
+    return (
+        f"git -C {quoted} fetch origin {shlex.quote(branch)}; "
+        f"git -C {quoted} rev-parse -q --verify HEAD >/dev/null "
+        f"|| git -C {quoted} update-ref HEAD FETCH_HEAD; "
     )
 
 
@@ -284,7 +316,12 @@ def ide_workspace_wake_state(
     5. Anything else: None. A Pod retired for another reason (the older
        automatic cleanup, the idle Pod release of an installation that keeps
        the switch off) is not put to sleep, so the IDE answers as it did
-       before it woke the job's workspace. A ``ready`` Pod without the marker
+       before it woke the job's workspace. One such removal does end asleep:
+       the automatic cleanup of a crashed Pod of an unfinished job that has a
+       snapshot. While that Pod terminates its record looks like any other
+       removal, so the IDE answers as before (it builds its own Pod), and the
+       status poll answers ``available`` once the workspace is asleep; a
+       second click wakes the workspace. A ``ready`` Pod without the marker
        under an open release record is live (the IDE socket's lease keeps
        it), and the wake cannot restore a row the view holds without a hold.
     """
@@ -2245,11 +2282,11 @@ class IdeSessionService:
         clone_clause = (
             f"if test -d {quoted_workspace}/.git; then "
             f"git -C {quoted_workspace} remote set-url origin {quoted_url}; "
-            f"git -C {quoted_workspace} fetch origin {quoted_branch}; "
-            "else "
-            f'test -z "$(ls -A {quoted_workspace} 2>/dev/null)"; '
-            f"git clone --branch {quoted_branch} {quoted_url} {quoted_workspace}; "
-            "fi"
+            + git_fetch_and_repoint_fragment(workspace_path, branch)
+            + "else "
+            + f'test -z "$(ls -A {quoted_workspace} 2>/dev/null)"; '
+            + f"git clone --branch {quoted_branch} {quoted_url} {quoted_workspace}; "
+            + "fi"
         )
         command = (
             "set -eu; umask 077; "

@@ -4,7 +4,6 @@ import asyncio
 import copy
 import logging
 import os
-import shlex
 import shutil
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -3703,6 +3702,7 @@ def _git_env(tmp_path):
     env.update(
         HOME=str(home),
         GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
         GIT_CEILING_DIRECTORIES=str(tmp_path),
     )
     return env
@@ -3743,7 +3743,10 @@ def _listing(folder):
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_git_folder_without_objects_is_repaired(tmp_path):
-    from orchestrator.services.ide_session import git_objects_repair_fragment
+    from orchestrator.services.ide_session import (
+        git_fetch_and_repoint_fragment,
+        git_objects_repair_fragment,
+    )
 
     env = _git_env(tmp_path)
     ws = _repository_with_one_commit(env, tmp_path)
@@ -3757,7 +3760,7 @@ def test_git_folder_without_objects_is_repaired(tmp_path):
         "bash",
         "-c",
         git_objects_repair_fragment(str(ws))
-        + f"git -C {shlex.quote(str(ws))} fetch origin main",
+        + git_fetch_and_repoint_fragment(str(ws), "main"),
     )
 
     assert repaired.returncode == 0, repaired.stderr
@@ -3765,6 +3768,103 @@ def test_git_folder_without_objects_is_repaired(tmp_path):
     assert status.returncode == 0, status.stderr
     assert status.stdout == ""
     assert _run(env, "git", "-C", str(ws), "rev-parse", "HEAD").stdout.strip() == head
+
+
+_FROZEN_TAG = "abcd1234-job-frozen-phase-0"
+_AUTHOR = ("-c", "user.name=t", "-c", "user.email=t@t")
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+@pytest.mark.parametrize(
+    "shape",
+    ["pushed_tag_loose", "pushed_tag_packed", "local_tag", "unpushed_commit"],
+)
+def test_git_folder_without_objects_and_outside_refs_is_repaired(tmp_path, shape):
+    """A job-end snapshot keeps every ref but leaves ``.git/objects`` out.
+    ``fetch origin main`` brings only the branch's objects, so a ref outside
+    it (the agent's frozen-phase tag, a local tag, an unpushed commit) would
+    still name a missing object and fail the fetch's connectivity check."""
+    from orchestrator.services.ide_session import (
+        git_fetch_and_repoint_fragment,
+        git_objects_repair_fragment,
+    )
+
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    git = ("git", "-C", str(ws))
+    if shape == "unpushed_commit":
+        (ws / "b.txt").write_text("b\n")
+        steps = [
+            git + ("add", "b.txt"),
+            git + _AUTHOR + ("commit", "-q", "-m", "two"),
+        ]
+    else:
+        steps = [git + _AUTHOR + ("tag", "-a", "-m", "frozen", _FROZEN_TAG)]
+        if shape.startswith("pushed_tag"):
+            steps.append(git + ("push", "-q", "origin", f"refs/tags/{_FROZEN_TAG}"))
+        if shape == "pushed_tag_packed":
+            steps.append(git + ("pack-refs", "--all"))
+    for step in steps:
+        done = _run(env, *step)
+        assert done.returncode == 0, done.stderr
+    shutil.rmtree(ws / ".git" / "objects")
+
+    repaired = _run(
+        env,
+        "bash",
+        "-c",
+        "set -eu; "
+        + git_objects_repair_fragment(str(ws))
+        + git_fetch_and_repoint_fragment(str(ws), "main"),
+    )
+
+    assert repaired.returncode == 0, repaired.stderr
+    every_object = _run(env, *git, "rev-list", "--all", "--objects", "--quiet")
+    assert every_object.returncode == 0, every_object.stderr
+    origin_main = _run(
+        env, "git", "-C", str(tmp_path / "remote.git"), "rev-parse", "main"
+    ).stdout.strip()
+    assert _run(env, *git, "rev-parse", "HEAD").stdout.strip() == origin_main
+    status = _run(env, *git, "status", "--porcelain")
+    assert status.returncode == 0, status.stderr
+    if shape == "unpushed_commit":
+        # The unpushed commit itself was already lost with the object store;
+        # its file is still in the working tree and shows as a change
+        # against the branch.
+        assert (ws / "b.txt").read_text() == "b\n"
+        assert "b.txt" in status.stdout
+    else:
+        assert status.stdout == ""
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_repository_with_its_objects_keeps_its_refs(tmp_path):
+    from orchestrator.services.ide_session import (
+        git_fetch_and_repoint_fragment,
+        git_objects_repair_fragment,
+    )
+
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    git = ("git", "-C", str(ws))
+    tagged = _run(env, *git, *_AUTHOR, "tag", "-a", "-m", "frozen", _FROZEN_TAG)
+    assert tagged.returncode == 0, tagged.stderr
+    tag_ref = f"refs/tags/{_FROZEN_TAG}"
+    before = _run(env, *git, "rev-parse", tag_ref).stdout.strip()
+
+    done = _run(
+        env,
+        "bash",
+        "-c",
+        "set -eu; "
+        + git_objects_repair_fragment(str(ws))
+        + git_fetch_and_repoint_fragment(str(ws), "main"),
+    )
+
+    assert done.returncode == 0, done.stderr
+    after = _run(env, *git, "rev-parse", "--verify", tag_ref)
+    assert after.returncode == 0, after.stderr
+    assert after.stdout.strip() == before
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
@@ -3808,6 +3908,7 @@ def test_managed_git_command_contains_the_repair_before_its_git_branch(
 ):
     from orchestrator.services.ide_session import (
         IdeSessionService,
+        git_fetch_and_repoint_fragment,
         git_objects_repair_fragment,
     )
 
@@ -3823,8 +3924,25 @@ def test_managed_git_command_contains_the_repair_before_its_git_branch(
     assert fragment == (
         "if test -d /home/agent-host/workspace/.git && "
         "! test -d /home/agent-host/workspace/.git/objects; "
-        "then mkdir -p /home/agent-host/workspace/.git/objects; fi; "
+        "then mkdir -p /home/agent-host/workspace/.git/objects; "
+        "rm -rf /home/agent-host/workspace/.git/refs "
+        "/home/agent-host/workspace/.git/packed-refs; "
+        "mkdir -p /home/agent-host/workspace/.git/refs/heads "
+        "/home/agent-host/workspace/.git/refs/tags; fi; "
+    )
+    fetch = git_fetch_and_repoint_fragment(workspace, "main")
+    assert fetch == (
+        "git -C /home/agent-host/workspace fetch origin main; "
+        "git -C /home/agent-host/workspace rev-parse -q --verify HEAD >/dev/null "
+        "|| git -C /home/agent-host/workspace update-ref HEAD FETCH_HEAD; "
     )
     assert command.count(fragment) == 1
+    assert command.count(fetch) == 1
     assert command.index(fragment) < command.index("remote set-url origin")
     assert command.index(fragment) < command.index(f"if test -d {workspace}/.git; then")
+    assert (
+        command.index("remote set-url origin")
+        < command.index(fetch)
+        < command.index("else test -z")
+        < command.index("git clone --branch main")
+    )
