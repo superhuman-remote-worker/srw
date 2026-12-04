@@ -263,6 +263,7 @@ GET    /api/internal/persistent/threads/{thread_id}/canvases/main               
 POST   /api/internal/persistent/threads/{thread_id}/canvases/main/set                   pat=refused         gated:require_thread_owner
 POST   /api/internal/ssh-attachments                                                    pat=refused         gated:user_can_access_ide_entity
 POST   /api/internal/ssh-attachments/{attachment_id}/close                              pat=refused         gated:user_can_access_ide_entity
+POST   /api/internal/ssh-container-access/{action}                                      pat=refused         gated:user_can_access_ide_entity
 POST   /api/internal/ssh-keys/used                                                      pat=refused         internal:require_internal
 POST   /api/internal/ssh-native-first-use                                               pat=refused         gated:user_can_access_ide_entity
 GET    /api/internal/ssh-targets/{handle}                                               pat=refused         gated:user_can_access_ide_entity

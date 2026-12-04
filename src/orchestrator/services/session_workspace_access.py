@@ -1,0 +1,354 @@
+"""A person's connection to a stateless Session's workspace Pod.
+
+An SSH (or SFTP) connection through the gateway and the browser IDE each hold
+an access lease (``orchestrator.services.workspace_access_leases``) on the
+Session while they are open. The idle release's Begin refuses a Session with a
+live lease, and one whose last lease ended less than the wait ago, under the
+thread's row lock; taking a lease takes the same lock.
+
+A caller reads the Session before it takes its lease, so a release can Begin
+in between. :func:`confirm_session_access_lease`, called once the lease is
+taken, closes that gap: the acquire's row lock orders it against Begin and
+against the release's mark, so reading the thread again sees every release
+the lease did not stop. A release that has not reached its mark is cancelled
+(the person connected); anything else that no longer serves the same live Pod
+gives the lease back.
+
+An SSH connection to a Session whose workspace an idle release put to sleep
+wakes it (:func:`admit_session_ssh_access`): no message, no input and no
+agent turn; the scheduled ensure restores its files into a new Pod and the
+person is told to reconnect. The IDE never wakes a Session.
+
+Every decision about a pending release goes by its marker, never by the
+workspace's status.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+from collections.abc import Callable, Mapping
+from typing import Any
+from uuid import UUID
+
+from orchestrator.services.ssh_gateway_targets import (
+    STATE_ENDED,
+    STATE_ENDING,
+    STATE_LIVE,
+    STATE_STALE_BINDING,
+    STATE_WAKING,
+    resolve_workspace_state,
+)
+from orchestrator.services.stateless_workspace_gate import thread_metadata_object
+from orchestrator.services.workspace_access_leases import (
+    acquire_access_lease,
+    close_access_lease,
+    renew_access_lease,
+)
+from shared.session_retirement import (
+    CLAIM_RETIREMENT_KEY,
+    WORKSPACE_RETIREMENT_PENDING_KEY,
+    stateless_retirement_authority,
+)
+
+STATE_READY = "ready"
+# The idle release's record for people names why a connection cancelled it.
+PERSON_CONNECTED = "person_connected"
+# A Session in one of these was woken already; the ensure brings its
+# workspace back (it is single-flight, so scheduling it again costs nothing).
+_AWAKE_STATUSES = frozenset({"created", "active", "awaiting_user"})
+
+
+def container_access_binding(runtime_incarnation: str) -> str:
+    """The binding an SSH lease carries: the live Pod, named by its UID only.
+
+    ``_workspace_binding`` is not proof of the live Pod's host key (a restore
+    need not refresh it), so it is not part of the binding.
+    """
+    return hashlib.sha256(runtime_incarnation.encode()).hexdigest()
+
+
+def _pending_retirement(metadata: Mapping[str, Any]) -> tuple[str, dict | None]:
+    """``("none", None)``, ``("idle", marker)`` for a well-formed pending idle
+    release, or ``("other", None)`` for End's marker or a malformed one."""
+    if (
+        WORKSPACE_RETIREMENT_PENDING_KEY not in metadata
+        and CLAIM_RETIREMENT_KEY not in metadata
+    ):
+        return "none", None
+    try:
+        marker = stateless_retirement_authority(metadata)
+    except RuntimeError:
+        return "other", None
+    if (
+        marker is None
+        or marker.get("disposition") != "suspended"
+        or marker["terminal_token"] <= 0
+        or type(marker.get("process_stage_started")) is not bool
+    ):
+        return "other", None
+    return "idle", marker
+
+
+def _is_ended(thread: Mapping[str, Any] | None) -> bool:
+    return thread is None or (thread.get("status") or "") == "ended"
+
+
+def _session_refusal_state(
+    thread: Mapping[str, Any] | None, metadata: Mapping[str, Any]
+) -> str:
+    """What a connection to a Session that does not serve it is told."""
+    if _is_ended(thread):
+        return STATE_ENDED
+    kind, _marker = _pending_retirement(metadata)
+    if kind == "idle":
+        return STATE_WAKING
+    if kind == "other":
+        return STATE_ENDING
+    state = resolve_workspace_state(dict(thread), dict(metadata))
+    # Ready, but no longer the Pod the connection was given.
+    return STATE_STALE_BINDING if state == STATE_LIVE else state
+
+
+def _serves(
+    thread: Mapping[str, Any] | None,
+    metadata: Mapping[str, Any],
+    runtime_incarnation: str | None,
+) -> bool:
+    """The Session still serves the same live Pod: not ended, no pending
+    retirement, the workspace ``ready`` with that Pod's UID."""
+    if _is_ended(thread) or _pending_retirement(metadata)[0] != "none":
+        return False
+    workspace = metadata.get("workspace_container")
+    return (
+        isinstance(workspace, Mapping)
+        and workspace.get("status") == "ready"
+        and isinstance(runtime_incarnation, str)
+        and bool(runtime_incarnation)
+        and workspace.get("_runtime_incarnation") == runtime_incarnation
+    )
+
+
+async def confirm_session_access_lease(
+    store: Any,
+    thread_id: str,
+    lease_id: str,
+    *,
+    runtime_incarnation: str | None,
+) -> str:
+    """Keep or give back a lease just taken on a Session's workspace Pod.
+
+    Reads the thread again. A pending idle release that has not reached its
+    mark is cancelled (the person connected) and the lease is kept; a cancel
+    that loses (the release was marked, or End took it over) is judged by the
+    thread read after it. Answers ``"ready"`` while the Session still serves
+    the same live Pod; otherwise closes the lease and answers the state the
+    person is told. A thread that is not on the stateless lane has no idle
+    release: its lease stands.
+    """
+    thread = await store.get_thread(thread_id)
+    if thread is not None and thread.get("execution_lane") != "stateless":
+        return STATE_READY
+    metadata = thread_metadata_object(thread)
+    kind, marker = _pending_retirement(metadata)
+    if not _is_ended(thread) and kind == "idle" and not marker["process_stage_started"]:
+        await store.cancel_stateless_thread_idle_release(
+            thread_id,
+            terminal_token=marker["terminal_token"],
+            reason=PERSON_CONNECTED,
+        )
+        thread = await store.get_thread(thread_id)
+        metadata = thread_metadata_object(thread)
+    if _serves(thread, metadata, runtime_incarnation):
+        return STATE_READY
+    await close_access_lease(store, lease_id)
+    return _session_refusal_state(thread, metadata)
+
+
+def _is_container_session(
+    thread: Mapping[str, Any],
+    metadata: Mapping[str, Any],
+    thread_is_vm_tier: Callable[[dict, dict, dict], bool],
+) -> bool:
+    """A stateless Session whose workspace is a Kubernetes Pod without a volume."""
+    if thread.get("execution_lane") != "stateless":
+        return False
+    workspace = metadata.get("workspace_container")
+    vm = metadata.get("vm")
+    if thread_is_vm_tier(
+        dict(metadata),
+        dict(workspace) if isinstance(workspace, Mapping) else {},
+        dict(vm) if isinstance(vm, Mapping) else {},
+    ):
+        return False
+    binding = metadata.get("_workspace_binding")
+    return isinstance(binding, Mapping) and str(
+        binding.get("backing_id") or ""
+    ).startswith("k8s-pod:")
+
+
+async def _wake(
+    store: Any,
+    thread_id: str,
+    schedule_stateless_workspace_ensure: Callable[[str], Any] | None,
+) -> None:
+    """Wake an asleep Session for a connection, and have its workspace
+    brought back; schedule the ensure also when it was awake already."""
+    woken = await store.wake_suspended_stateless_thread_for_access(thread_id)
+    if not woken:
+        current = await store.get_thread(thread_id)
+        woken = current is not None and (current.get("status") or "") in (
+            _AWAKE_STATUSES
+        )
+    if woken and schedule_stateless_workspace_ensure is not None:
+        schedule_stateless_workspace_ensure(thread_id)
+
+
+async def admit_session_ssh_access(
+    store: Any,
+    thread_id: str,
+    thread: Mapping[str, Any],
+    *,
+    holder: str,
+    thread_is_vm_tier: Callable[[dict, dict, dict], bool],
+    container_provisioner: Any,
+    schedule_stateless_workspace_ensure: Callable[[str], Any] | None,
+) -> dict[str, Any]:
+    """What one SSH connection to a Session's workspace is given.
+
+    ``{"state": "ready", "lease_id", "binding"}`` with a lease on the live
+    Pod (``ready``, with or without an old restore marker); otherwise
+    ``{"state": ...}``: ``waking`` for a release past its mark, a release cut
+    off between its settle and its finish, and an asleep Session (which this
+    wakes); ``ending`` for End's pending marker; and the target read's own
+    state for anything else, including a thread that is not such a Session.
+    """
+    from orchestrator.services.thread_retirement import stateless_workspace_asleep_for
+
+    metadata = thread_metadata_object(thread)
+    if not _is_container_session(thread, metadata, thread_is_vm_tier):
+        return {"state": resolve_workspace_state(dict(thread), metadata)}
+
+    may_cancel = True
+    while True:
+        if _is_ended(thread):
+            return {"state": STATE_ENDED}
+        kind, marker = _pending_retirement(metadata)
+        if kind == "other":
+            return {"state": STATE_ENDING}
+        if kind == "none":
+            break
+        if marker["process_stage_started"] or not may_cancel:
+            return {"state": STATE_WAKING}
+        # Before its mark the release touched nothing: the Pod serves on.
+        await store.cancel_stateless_thread_idle_release(
+            thread_id,
+            terminal_token=marker["terminal_token"],
+            reason=PERSON_CONNECTED,
+        )
+        may_cancel = False
+        thread = await store.get_thread(thread_id)
+        metadata = thread_metadata_object(thread)
+
+    workspace = metadata.get("workspace_container")
+    workspace = workspace if isinstance(workspace, Mapping) else {}
+    runtime_incarnation = workspace.get("_runtime_incarnation")
+    if await stateless_workspace_asleep_for(
+        thread_id,
+        workspace,
+        runtime_incarnation,
+        container_provisioner=container_provisioner,
+    ):
+        await _wake(store, thread_id, schedule_stateless_workspace_ensure)
+        return {"state": STATE_WAKING}
+    if (
+        workspace.get("status") == "ready"
+        and isinstance(runtime_incarnation, str)
+        and runtime_incarnation
+    ):
+        lease_id = await acquire_access_lease(
+            store,
+            owner_kind="thread",
+            owner_id=thread_id,
+            access_kind="ssh",
+            holder=holder,
+            runtime_incarnation=runtime_incarnation,
+        )
+        state = await confirm_session_access_lease(
+            store, thread_id, lease_id, runtime_incarnation=runtime_incarnation
+        )
+        if state != STATE_READY:
+            return {"state": state}
+        return {
+            "state": STATE_READY,
+            "lease_id": lease_id,
+            "binding": container_access_binding(runtime_incarnation),
+        }
+    return {"state": resolve_workspace_state(dict(thread), metadata)}
+
+
+async def _session_lease_is_held_by(
+    pool: Any, lease_id: str, *, thread_id: str, holder: str
+) -> bool:
+    try:
+        lease_uuid = UUID(str(lease_id))
+    except ValueError:
+        return False
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "SELECT owner_kind, owner_id, holder FROM workspace_access_leases "
+            "WHERE id = $1",
+            lease_uuid,
+        )
+    return (
+        row is not None
+        and row["owner_kind"] == "thread"
+        and str(row["owner_id"]) == str(thread_id)
+        and row["holder"] == holder
+    )
+
+
+async def renew_session_ssh_access(
+    store: Any,
+    thread_id: str,
+    thread: Mapping[str, Any],
+    *,
+    lease_id: str,
+    holder: str,
+    binding: str,
+) -> bool:
+    """Extend one connection's lease while it still names the live Pod.
+
+    False for a lease of another thread or holder, and when the workspace's
+    current Pod is not the one the binding names (a replaced Pod ends the
+    lease), as when the lease is closed or expired.
+    """
+    if not await _session_lease_is_held_by(
+        store, lease_id, thread_id=thread_id, holder=holder
+    ):
+        return False
+    workspace = thread_metadata_object(thread).get("workspace_container")
+    runtime_incarnation = (
+        workspace.get("_runtime_incarnation")
+        if isinstance(workspace, Mapping)
+        else None
+    )
+    if not isinstance(runtime_incarnation, str) or not runtime_incarnation:
+        return False
+    if not hmac.compare_digest(
+        container_access_binding(runtime_incarnation), str(binding)
+    ):
+        return False
+    return await renew_access_lease(store, lease_id)
+
+
+async def close_session_ssh_access(
+    store: Any, thread_id: str, *, lease_id: str, holder: str
+) -> bool:
+    """Close one connection's lease; False for a lease that is not its own."""
+    if not await _session_lease_is_held_by(
+        store, lease_id, thread_id=thread_id, holder=holder
+    ):
+        return False
+    await close_access_lease(store, lease_id)
+    return True

@@ -444,7 +444,7 @@ async def test_an_ide_access_lease_during_capture_keeps_the_pod(db):
 
     async def attach(job_id):
         await IdeAccessLease(
-            db, job_id=str(w.job_id), runtime_incarnation=pod_uid
+            db, owner_id=str(w.job_id), runtime_incarnation=pod_uid
         ).open()
 
     w.snapshots.hook = attach

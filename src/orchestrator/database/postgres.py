@@ -50281,6 +50281,38 @@ class PostgresDB:
         async with self.acquire() as own:
             return await _cancel(own)
 
+    async def wake_suspended_stateless_thread_for_access(self, thread_id: str) -> bool:
+        """Wake an asleep Session for a person's connection (SSH), in one statement.
+
+        The Session waits for its person again (``awaiting_user`` from now, so
+        a full wait passes before it can be released again), without an agent;
+        no message, no input and no queue change. The caller schedules the
+        ensure, which restores the workspace's files into a new Pod. True only
+        for the asleep shape of a stateless ``k8s-pod`` Session with no pending
+        retirement.
+        """
+        async with self.acquire() as conn:
+            woken = await conn.fetchval(
+                """
+                UPDATE threads
+                   SET status = 'awaiting_user', awaiting_user_since = now(),
+                       agent_id = NULL, control_admission_agent_id = NULL
+                 WHERE id = $1::uuid
+                   AND execution_lane = 'stateless'
+                   AND status = 'suspended'
+                   AND NOT (metadata ? '_stateless_workspace_retirement_pending')
+                   AND metadata->'workspace_container'->>'status' = 'suspended'
+                   AND metadata->'workspace_container'->'_snapshot_restore_required'
+                       = 'true'::jsonb
+                   AND metadata->'workspace_container'->>'_runtime_incarnation'
+                       IS NOT NULL
+                   AND metadata->'_workspace_binding'->>'backing_id' LIKE 'k8s-pod:%'
+                RETURNING id
+                """,
+                thread_id,
+            )
+        return woken is not None
+
     async def finish_stateless_thread_idle_release(
         self,
         thread_id: str,

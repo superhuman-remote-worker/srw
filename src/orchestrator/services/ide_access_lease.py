@@ -1,7 +1,8 @@
-"""The access lease an open IDE WebSocket holds on its job's workspace.
+"""The access lease an open IDE WebSocket holds on its owner's workspace.
 
-While a person has a job's browser IDE open, its WebSocket proxy holds one
-lease in ``workspace_access_leases`` (``orchestrator.services.workspace_access_leases``),
+While a person has a job's or a Session's browser IDE open on its Kubernetes
+workspace Pod, its WebSocket proxy holds one lease in
+``workspace_access_leases`` (``orchestrator.services.workspace_access_leases``),
 which the idle release respects. The proxy opens it once the browser's socket
 is accepted, renews it on each pass of its lifecycle supervisor and closes it
 when the socket ends. A socket that drops without that close stops renewing,
@@ -15,7 +16,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 from orchestrator.services.workspace_access_leases import (
@@ -34,7 +35,7 @@ _last_prune_at: float | None = None
 
 
 def ide_target_takes_lease(target: Any) -> bool:
-    """True only for a job's own Kubernetes workspace Pod.
+    """True only for a job's or a Session's own Kubernetes workspace Pod.
 
     Read with ``getattr``: callers (and tests) pass targets that do not carry
     every field of ``IdeProxyTarget``.
@@ -42,7 +43,7 @@ def ide_target_takes_lease(target: Any) -> bool:
     return (
         getattr(target, "backend", None) == "k8s"
         and getattr(target, "scope", None) == "workspace_container"
-        and getattr(target, "owner_kind", None) == "job"
+        and getattr(target, "owner_kind", None) in {"job", "thread"}
     )
 
 
@@ -70,16 +71,29 @@ async def _prune_if_due(pool: Any) -> None:
 
 
 class IdeAccessLease:
-    """One IDE WebSocket's lease on its job's workspace Pod."""
+    """One IDE WebSocket's lease on its job's or Session's workspace Pod."""
 
-    def __init__(self, pool: Any, *, job_id: str, runtime_incarnation: str | None):
+    def __init__(
+        self,
+        pool: Any,
+        *,
+        owner_id: str,
+        owner_kind: Literal["job", "thread"] = "job",
+        runtime_incarnation: str | None,
+    ):
         self._pool = pool
-        self._job_id = job_id
+        self._owner_id = owner_id
+        self._owner_kind = owner_kind
         self._runtime_incarnation = runtime_incarnation
         self._holder = "ws:" + uuid4().hex
         self._lease_id: str | None = None
         self._closed = False
         self._warned = False
+
+    @property
+    def lease_id(self) -> str | None:
+        """The lease's id once taken; None when it could not be written."""
+        return self._lease_id
 
     async def open(self) -> None:
         """Take the lease; also prunes ended leases once an hour."""
@@ -121,8 +135,8 @@ class IdeAccessLease:
             return
         lease_id = await acquire_access_lease(
             self._pool,
-            owner_kind="job",
-            owner_id=self._job_id,
+            owner_kind=self._owner_kind,
+            owner_id=self._owner_id,
             access_kind="ide",
             holder=self._holder,
             runtime_incarnation=self._runtime_incarnation,
@@ -136,8 +150,9 @@ class IdeAccessLease:
         log = logger.debug if self._warned else logger.warning
         self._warned = True
         log(
-            "IDE access lease %s failed for job %s; the IDE goes on: %s",
+            "IDE access lease %s failed for %s %s; the IDE goes on: %s",
             action,
-            self._job_id,
+            self._owner_kind,
+            self._owner_id,
             exc,
         )

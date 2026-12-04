@@ -41,6 +41,7 @@ from orchestrator.security import access, auth
 from orchestrator.seed import llm_config
 from orchestrator.services import (
     access_tokens as access_token_operations,
+    container_provisioner as container_provisioner_module,
     deployment_gates,
     diagnostics as diagnostics_operations,
     email,
@@ -51,6 +52,7 @@ from orchestrator.services import (
     project_provisioning as project_provisioning_operations,
     snapshot_service as snapshot_service_module,
     ssh_access as ssh_access_operations,
+    stateless_workspace_scheduler,
     subscription_management as subscription_management_operations,
     system_settings as system_settings_operations,
     usage_reporting as usage_reporting_operations,
@@ -343,6 +345,12 @@ def ssh_access_dependencies(
         vm_provisioner=vm_provisioner_module.vm_provisioner,
         native_mutation_dependencies=sessions_composition.pinned_session_mutation_target_dependencies(
             resources
+        ),
+        container_provisioner=container_provisioner_module.container_provisioner,
+        schedule_stateless_workspace_ensure=bound(
+            stateless_workspace_scheduler.schedule_stateless_workspace_ensure,
+            preparation_composition.stateless_workspace_schedule_dependencies,
+            resources,
         ),
     )
 

@@ -15,20 +15,31 @@ Nothing here runs a quiesce or sends a command to a Pod.
 
 import asyncio
 import json
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from uuid import uuid4
 
 import asyncpg
+import asyncssh
 import pytest
 from fastapi import HTTPException
 from kubernetes.client.exceptions import ApiException
 
 from agent.api import turn_executor as executor_module
+from orchestrator.routers import ide as ide_routes
+from orchestrator.routers.ide import IdeDependencies
+from orchestrator.routers.ssh_access import (
+    SshAccessDependencies,
+    internal_container_ssh_access,
+)
+from orchestrator.schemas.ssh_access import VMGatewayAccessRequest
 from orchestrator.services import agent_cloud_mounts
+from orchestrator.services import ide_access_lease as ide_lease_module
+from orchestrator.services import session_workspace_access as session_access
 from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import stateless_input_admission
 from orchestrator.services import stateless_session_retirement as protocol
@@ -38,6 +49,7 @@ from orchestrator.services.container_idle_release import (
     ContainerIdleReleaseService,
     ReleaseOutcome,
 )
+from orchestrator.services.ide_access_lease import IdeAccessLease
 from orchestrator.services.session_attention import (
     IdleReleaseOffers,
     due_idle_release_session_ids,
@@ -46,6 +58,7 @@ from orchestrator.services.session_attention import (
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_identity import thread_accepts_runtime
 from orchestrator.services.snapshot_service import SnapshotStoreUnreachable
+from orchestrator.services.ssh_gateway_vm_access_proof import mint_vm_access_proof
 from orchestrator.services.ssh_helpers import EXTRACT_HOME_REMOTE_CMD
 from orchestrator.services.stateless_input_admission import (
     StatelessInputDependencies,
@@ -65,12 +78,14 @@ from orchestrator.services.workspace_access_leases import (
     close_access_lease,
 )
 from orchestrator.services.workspace_lifecycle import EnsureOutcome
+from orchestrator.services.workspace_suspension import _thread_is_vm_tier
 from orchestrator.services.workspace_tier_policy import (
     backend_from_override,
     thread_workspace_backend,
 )
 from shared.run_queue import UNIT_KIND_SESSION_TURN, claim_unit
 from tests import _b09_control_seams as control_seams
+from tests import test_ide_access_lease as ide_lease_tests
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
 from tests import test_stateless_failed_start_end_real_postgres as initial
 from tests import test_stateless_idle_release_protocol_real_postgres as idle_protocol
@@ -2450,3 +2465,378 @@ async def test_due_list_never_offers_a_new_release_for_a_session_set_to_never_au
     await set_never_auto_suspend(database, case, actor, monkeypatch, set_by)
 
     assert await due(database, limit=10) == []
+
+
+# SSH and the IDE keep a Session's workspace warm, and SSH wakes one that is
+# asleep (Task 6). The gateway's route runs against the real schema; only the
+# person's handle and key are resolved by a fake (the route's proof check and
+# owner gate are covered without a database in test_ssh_container_access.py).
+
+PERSONS_CONNECTION = "a" * 32
+
+
+class PersonsStore:
+    """The production database, with the person's SSH handle and key mapped
+    to the Session and its owner."""
+
+    def __init__(self, database, thread_id, user):
+        self._database = database
+        self._thread_id = thread_id
+        self._user = user
+
+    def __getattr__(self, name):
+        return getattr(self._database, name)
+
+    async def get_thread_id_by_ssh_handle(self, handle):
+        return self._thread_id
+
+    async def resolve_user_by_ssh_fingerprint(self, fingerprint):
+        return self._user
+
+
+def ssh_gateway(database, case, actor, monkeypatch):
+    """The gateway's signed calls to the container access route. Returns the
+    caller and the Sessions whose workspace ensure the route scheduled."""
+    signer = asyncssh.generate_private_key("ssh-ed25519")
+    monkeypatch.setenv("SSH_GATEWAY_PUBLIC_HOST_KEYS", "/public/gateway.pub")
+    scheduled = []
+    dependencies = SshAccessDependencies(
+        store=PersonsStore(database, case.thread_id, {"id": str(actor["id"])}),
+        operations=SimpleNamespace(
+            host_keys=SimpleNamespace(
+                load=lambda _paths: [
+                    {"public_key": signer.export_public_key().decode()}
+                ]
+            ),
+            thread_is_vm_tier=_thread_is_vm_tier,
+        ),
+        require_internal=AsyncMock(),
+        user_can_access_ide_entity=AsyncMock(return_value=True),
+        container_provisioner=case.provisioner,
+        schedule_stateless_workspace_ensure=scheduled.append,
+    )
+
+    async def connect(action="admit", *, connection=PERSONS_CONNECTION, **lease):
+        return await internal_container_ssh_access(
+            action,
+            object(),
+            VMGatewayAccessRequest(
+                proof=mint_vm_access_proof(
+                    signer,
+                    connection_id=connection,
+                    handle="s-7f3a91c2",
+                    fingerprint="SHA256:person",
+                    action=action,
+                    **lease,
+                )
+            ),
+            dependencies=dependencies,
+        )
+
+    return connect, scheduled
+
+
+async def session_leases(database, case):
+    return [
+        dict(row)
+        for row in await database.fetch(
+            "SELECT id::text AS id, access_kind, holder, runtime_incarnation::text "
+            "AS runtime_incarnation, closed_at FROM workspace_access_leases "
+            "WHERE owner_kind='thread' AND owner_id=$1::uuid ORDER BY acquired_at",
+            case.thread_id,
+        )
+    ]
+
+
+def begin_before_the_lease(database, case, monkeypatch, module, *, mark=False):
+    """A release Begins (and, with ``mark``, reaches its mark) between the
+    caller's read of the Session and the lease it takes."""
+    acquire = module.acquire_access_lease
+    begun = []
+
+    async def acquire_after_a_begin(pool, **kwargs):
+        token = (await idle_protocol.begin_idle(database, case))["terminal_token"]
+        begun.append(token)
+        if mark:
+            assert await database.mark_stateless_thread_idle_release_process_stage(
+                case.thread_id, terminal_token=token
+            )
+        return await acquire(pool, **kwargs)
+
+    monkeypatch.setattr(module, "acquire_access_lease", acquire_after_a_begin)
+    return begun
+
+
+def assert_cancelled_by_a_connection(thread):
+    assert thread["status"] == "awaiting_user"
+    state = metadata(thread)
+    assert_no_pending_release(state)
+    assert (
+        state["last_idle_release"]["outcome"],
+        state["last_idle_release"]["reason"],
+    ) == ("cancelled", "person_connected")
+    assert state["workspace_container"]["status"] == "ready"
+
+
+def assert_still_past_its_mark(thread, token):
+    assert thread["status"] == "suspended"
+    authority = metadata(thread)["_stateless_claim_retirement"]
+    assert authority["disposition"] == "suspended"
+    assert authority["terminal_token"] == token
+    assert authority["process_stage_started"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_live_lease_holds_the_session(database, actor, monkeypatch):
+    case = await idle_case(database, actor, monkeypatch)
+    connect, _scheduled = ssh_gateway(database, case, actor, monkeypatch)
+
+    ssh = await connect()
+    assert ssh["state"] == "ready"
+    ide = IdeAccessLease(
+        database,
+        owner_id=case.thread_id,
+        owner_kind="thread",
+        runtime_incarnation=case.pod_uid,
+    )
+    await ide.open()
+    leases = await session_leases(database, case)
+    assert [(lease["access_kind"], lease["holder"]) for lease in leases] == [
+        ("ssh", f"{actor['id']}:{PERSONS_CONNECTION}"),
+        ("ide", leases[1]["holder"]),
+    ]
+    assert {lease["runtime_incarnation"] for lease in leases} == {case.pod_uid}
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "access_lease"
+    )
+    assert await connect("close", lease_id=ssh["lease_id"], binding=ssh["binding"]) == {
+        "closed": True
+    }
+    # The IDE still holds the Session.
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "access_lease"
+    )
+    await ide.close()
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "warm"
+    )
+    assert (await database.get_thread(case.thread_id))["status"] == "awaiting_user"
+    assert case.process_stage == []
+
+    # Both closed longer ago than the wait (15 minutes by default).
+    await database.execute(
+        "UPDATE workspace_access_leases "
+        "SET closed_at = clock_timestamp() - interval '20 minutes' "
+        "WHERE owner_kind='thread' AND owner_id=$1::uuid",
+        case.thread_id,
+    )
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_connection_wakes_an_asleep_session_and_its_files_come_back(
+    database, actor, monkeypatch
+):
+    case = await asleep_session(database, actor, monkeypatch)
+    connect, scheduled = ssh_gateway(database, case, actor, monkeypatch)
+    _thread, queue_before = await idle_protocol.rows(database, case)
+    messages_before = await human_messages(database, case)
+
+    assert await connect() == {"state": "waking"}
+
+    # Woken without a message, an input or an agent: the Session waits for
+    # its person again, and the ensure was scheduled once.
+    assert scheduled == [case.thread_id]
+    thread, queue = await idle_protocol.rows(database, case)
+    assert thread["status"] == "awaiting_user"
+    assert thread["awaiting_user_since"] > case.awaiting_user_since
+    assert thread["agent_id"] is None
+    assert thread["control_admission_agent_id"] is None
+    assert queue == queue_before
+    assert await human_messages(database, case) == messages_before
+    assert await session_leases(database, case) == []
+
+    passes = await end_resume.ensure_passes(case, database)
+
+    assert passes[-1].outcome == EnsureOutcome.READY
+    case.suspension._extract_snapshot.assert_awaited_once()
+    assert case.suspension._extract_snapshot.await_args.args[0] == case.thread_id
+    workspace = metadata(await database.get_thread(case.thread_id))[
+        "workspace_container"
+    ]
+    new_pod = case.cluster.objects["pod"].metadata.uid
+    assert new_pod != case.pod_uid
+    assert workspace["status"] == "ready"
+    assert workspace.get("_snapshot_restore_required") is not True
+    assert workspace["_runtime_incarnation"] == new_pod
+    assert (await database.get_thread(case.thread_id))["agent_id"] is None
+    _thread, queue = await idle_protocol.rows(database, case)
+    assert queue == queue_before
+
+    again = await connect(connection="b" * 32)
+
+    assert again["state"] == "ready"
+    [lease] = await session_leases(database, case)
+    assert lease["id"] == again["lease_id"]
+    assert lease["runtime_incarnation"] == new_pod
+    assert lease["closed_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_session_woken_by_a_connection_is_not_released_again_before_the_wait(
+    database, actor, monkeypatch
+):
+    case = await asleep_session(database, actor, monkeypatch)
+    connect, _scheduled = ssh_gateway(database, case, actor, monkeypatch)
+    assert await connect() == {"state": "waking"}
+    passes = await end_resume.ensure_passes(case, database)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    deletes = list(case.pod_deletes)
+
+    # The wake restarted the Session's wait: a full period must pass again.
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "warm"
+    )
+
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] == "awaiting_user"
+    assert_no_pending_release(metadata(thread))
+    assert metadata(thread)["workspace_container"]["status"] == "ready"
+    assert case.pod_deletes == deletes
+
+
+@pytest.mark.asyncio
+async def test_a_release_begun_while_a_connection_was_being_admitted_is_cancelled(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    connect, _scheduled = ssh_gateway(database, case, actor, monkeypatch)
+    begun = begin_before_the_lease(database, case, monkeypatch, session_access)
+
+    answer = await connect()
+
+    assert len(begun) == 1
+    assert answer["state"] == "ready"
+    assert_cancelled_by_a_connection(await database.get_thread(case.thread_id))
+    [lease] = await session_leases(database, case)
+    assert (lease["id"], lease["closed_at"]) == (answer["lease_id"], None)
+    # The release cannot begin again while the connection holds its lease.
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "access_lease"
+    )
+    assert case.process_stage == []
+    assert case.pod_deletes == []
+
+
+@pytest.mark.asyncio
+async def test_a_connection_admitted_after_the_mark_gives_its_lease_back(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    connect, scheduled = ssh_gateway(database, case, actor, monkeypatch)
+    begun = begin_before_the_lease(
+        database, case, monkeypatch, session_access, mark=True
+    )
+
+    assert await connect() == {"state": "waking"}
+
+    [token] = begun
+    assert_still_past_its_mark(await database.get_thread(case.thread_id), token)
+    [lease] = await session_leases(database, case)
+    assert lease["closed_at"] is not None
+    assert scheduled == []
+
+
+async def open_the_ide_of(database, case, actor, monkeypatch):
+    """The browser IDE's websocket to the Session's workspace Pod, through the
+    production proxy route; the upstream code-server is a fake."""
+    import websockets
+
+    connected = []
+
+    @asynccontextmanager
+    async def connect(url, **_kwargs):
+        connected.append(url)
+        yield ide_lease_tests._Upstream()
+
+    monkeypatch.setattr(websockets, "connect", connect)
+    monkeypatch.setattr(ide_routes, "_require_stateless_ide_lifecycle", AsyncMock())
+    monkeypatch.setattr(
+        "orchestrator.services.ssh_helpers.orchestrator_can_reach",
+        lambda _host: True,
+    )
+    target = SimpleNamespace(
+        entity_id=case.thread_id,
+        owner_kind="thread",
+        backend="k8s",
+        scope="workspace_container",
+        host=case.pod_ip,
+        port=38080,
+        authority=f"{case.pod_ip}:38080",
+        credential="c0ffee",
+        identity=("agent-workspaces", "workspace", case.pod_uid, case.pod_ip),
+    )
+    ws = ide_lease_tests._ws()
+    await ide_routes.ide_proxy_ws(
+        ws,
+        case.thread_id,
+        "",
+        dependencies=IdeDependencies(
+            store=database,
+            ide_sessions=SimpleNamespace(),
+            ide_proxy=SimpleNamespace(
+                resolve_target=AsyncMock(return_value=target), evict=MagicMock()
+            ),
+            resolve_ws_user=AsyncMock(
+                return_value={"id": str(actor["id"]), "is_approved": True}
+            ),
+            user_can_access_ide_entity=AsyncMock(return_value=True),
+            log_security_event=AsyncMock(),
+        ),
+    )
+    return ws, connected
+
+
+@pytest.mark.asyncio
+async def test_the_ide_of_a_session_cancels_a_release_begun_while_it_opened(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    begun = begin_before_the_lease(database, case, monkeypatch, ide_lease_module)
+
+    ws, connected = await open_the_ide_of(database, case, actor, monkeypatch)
+
+    assert len(begun) == 1
+    assert_cancelled_by_a_connection(await database.get_thread(case.thread_id))
+    # The IDE was served; its lease closed when the socket ended.
+    assert connected == [f"ws://{case.pod_ip}:38080/"]
+    assert all(call.kwargs.get("code") != 4409 for call in ws.close.await_args_list)
+    [lease] = await session_leases(database, case)
+    assert lease["access_kind"] == "ide"
+    assert lease["closed_at"] is not None
+    assert case.process_stage == []
+
+
+@pytest.mark.asyncio
+async def test_the_ide_of_a_session_whose_release_passed_its_mark_is_closed(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    begun = begin_before_the_lease(
+        database, case, monkeypatch, ide_lease_module, mark=True
+    )
+
+    ws, connected = await open_the_ide_of(database, case, actor, monkeypatch)
+
+    [token] = begun
+    assert connected == []
+    assert ws.close.await_args_list[0].kwargs == {
+        "code": 4409,
+        "reason": "Workspace lifecycle fenced",
+    }
+    [lease] = await session_leases(database, case)
+    assert lease["closed_at"] is not None
+    assert_still_past_its_mark(await database.get_thread(case.thread_id), token)

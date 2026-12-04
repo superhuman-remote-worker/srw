@@ -65,7 +65,7 @@ import logging
 import os
 import secrets
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Optional
 
 import asyncssh
@@ -160,7 +160,22 @@ async def drain_background_tasks(timeout: float = DRAIN_TIMEOUT_SECONDS) -> int:
 # ceiling rather than by this one, and by a Kubernetes
 # terminationGracePeriodSeconds either way.
 UPSTREAM_CLOSE_TIMEOUT_SECONDS = 3.0
+# Also the renew interval of a Session's container access lease.
 VM_RENEW_INTERVAL_SECONDS = 30.0
+
+# The target-read states after which an authenticated connection asks the
+# container access admit: a pending idle release reads as "ending" and an
+# asleep workspace as "suspended"; the admit tells them apart from an End and
+# from a workspace that is merely suspended, and wakes an asleep Session.
+CONTAINER_ADMIT_AFTER_STATES = frozenset({"suspended", "ending"})
+
+
+@dataclass(frozen=True)
+class _ContainerLease:
+    """What ``container_access`` reads from its target to renew or close."""
+
+    lease_id: str
+    binding: str
 
 
 async def _await_upstream_closed(connection) -> None:
@@ -232,6 +247,12 @@ class GatewayContext:
     vm_renew: Optional[Callable] = None
     vm_close: Optional[Callable] = None
     native_first_use: Optional[Callable] = None
+    # A stateless Session's workspace Pod: the access lease that keeps it
+    # while the connection is open, and the wake of an asleep Session. Read
+    # with getattr; a context without them serves as before, without a lease.
+    container_admit: Optional[Callable] = None
+    container_renew: Optional[Callable] = None
+    container_close: Optional[Callable] = None
 
     # Not every field is optional in the same sense, and the uniform
     # ``Optional[Callable]`` typing hides that. ``resolve``, ``limiter`` and
@@ -406,6 +427,9 @@ class GatewaySSHServer(asyncssh.SSHServer):
         self._authenticated = False
         self._vm_renew_task: asyncio.Task | None = None
         self._vm_access_closed = False
+        self._container_lease: _ContainerLease | None = None
+        self._container_renew_task: asyncio.Task | None = None
+        self._container_access_closed = False
 
     # --- observable state (read by tests and by Task 8's logging) ---------
 
@@ -616,6 +640,9 @@ class GatewaySSHServer(asyncssh.SSHServer):
         if self._vm_renew_task is not None:
             self._vm_renew_task.cancel()
         self._close_vm_access()
+        if self._container_renew_task is not None:
+            self._container_renew_task.cancel()
+        self._close_container_access()
 
     def _close_vm_access(self) -> None:
         target = self._target
@@ -654,6 +681,171 @@ class GatewaySSHServer(asyncssh.SSHServer):
             if not valid:
                 self._close_upstream()
                 self._close_vm_access()
+                return
+
+    # --- a Session's container access lease ---------------------------------
+
+    async def _admit_container_target(self, target: SshTarget) -> SshTarget:
+        """Take the access lease of a live Session's Pod for this connection.
+
+        ``ready`` keeps the target with the lease; any other answer is the
+        refusal the person reads. An admit that fails serves the target
+        without a lease, as before the lease existed.
+        """
+        admit = getattr(self._context, "container_admit", None)
+        if (
+            target.backend != "container"
+            or target.execution_lane != "stateless"
+            or not self._authenticated
+            or admit is None
+        ):
+            return target
+        try:
+            answer = await admit(
+                connection_id=self._connection_id,
+                handle=self.handle,
+                fingerprint=self.presented_fingerprint,
+            )
+        except Exception:
+            logger.warning(
+                "ssh gateway: no access lease for workspace %s; serving it without one",
+                target.thread_id,
+                exc_info=True,
+            )
+            return target
+        if answer["state"] != "ready":
+            raise TargetUnavailable(answer["state"])
+        self._container_lease = _ContainerLease(answer["lease_id"], answer["binding"])
+        return replace(target, lease_id=answer["lease_id"], binding=answer["binding"])
+
+    async def _admit_after_refusal(self, refusal: TargetUnavailable) -> SshTarget:
+        """The VM admit after ``vm_unsupported``, as before; the container
+        access admit after ``suspended`` or ``ending``, which may wake an
+        asleep Session (``waking``) or cancel an idle release before its mark
+        (``ready``: the target is read again and served with the lease)."""
+        if (
+            refusal.state == "vm_unsupported"
+            and self._authenticated
+            and self._context.vm_admit is not None
+        ):
+            return await self._context.vm_admit(
+                connection_id=self._connection_id,
+                handle=self.handle,
+                fingerprint=self.presented_fingerprint,
+            )
+        admit = getattr(self._context, "container_admit", None)
+        if (
+            refusal.state not in CONTAINER_ADMIT_AFTER_STATES
+            or not self._authenticated
+            or admit is None
+        ):
+            raise refusal
+        try:
+            answer = await admit(
+                connection_id=self._connection_id,
+                handle=self.handle,
+                fingerprint=self.presented_fingerprint,
+            )
+        except Exception:
+            logger.warning(
+                "ssh gateway: the workspace access admit failed; refusing as "
+                "the target read said",
+                exc_info=True,
+            )
+            raise refusal from None
+        if answer["state"] != "ready":
+            raise TargetUnavailable(answer["state"])
+        self._container_lease = _ContainerLease(answer["lease_id"], answer["binding"])
+        try:
+            target = await self._context.resolve(
+                self.handle, self.presented_fingerprint
+            )
+        except BaseException:
+            self._give_back_container_lease()
+            raise
+        return replace(target, lease_id=answer["lease_id"], binding=answer["binding"])
+
+    def _give_back_container_lease(self) -> None:
+        """Close the lease this connection holds, if any; the connection may
+        try again on its next channel."""
+        lease, self._container_lease = self._container_lease, None
+        close = getattr(self._context, "container_close", None)
+        if lease is None or close is None:
+            return
+        self._schedule(self._close_container_lease(close, lease))
+
+    def _close_container_access(self) -> None:
+        """This connection keeps no lease any more: the peer is gone, or its
+        lease was refused. Later channels are refused like the VM's."""
+        if self._container_access_closed:
+            return
+        self._container_access_closed = True
+        self._give_back_container_lease()
+
+    async def _close_container_lease(self, close, lease: _ContainerLease) -> None:
+        try:
+            await close(
+                connection_id=self._connection_id,
+                handle=self.handle,
+                fingerprint=self.presented_fingerprint,
+                target=lease,
+            )
+        except Exception:
+            logger.debug(
+                "ssh gateway: a workspace access lease was not closed; it runs "
+                "out by itself",
+                exc_info=True,
+            )
+
+    def _start_container_renewal(self) -> None:
+        renew = getattr(self._context, "container_renew", None)
+        if (
+            self._container_lease is None
+            or renew is None
+            or self._container_renew_task is not None
+            or self._connection_closed
+            or self._container_access_closed
+        ):
+            return
+        self._container_renew_task = asyncio.create_task(
+            self._renew_container_access(renew, self._container_lease)
+        )
+
+    async def _renew_container_access(self, renew, lease: _ContainerLease) -> None:
+        """Renew the lease while the connection is open.
+
+        A refusal (the lease closed or expired, the Pod replaced, not this
+        connection's) ends the connection's upstream and its lease, as the VM
+        path does; an orchestrator that cannot be reached is asked again at
+        the next interval (the lease outlives three missed renewals).
+        """
+        while True:
+            await asyncio.sleep(VM_RENEW_INTERVAL_SECONDS)
+            if (
+                self._connection_closed
+                or self._container_access_closed
+                or self._container_lease is not lease
+            ):
+                return
+            try:
+                renewed = await renew(
+                    connection_id=self._connection_id,
+                    handle=self.handle,
+                    fingerprint=self.presented_fingerprint,
+                    target=lease,
+                )
+            except TargetDenied:
+                renewed = False
+            except Exception:
+                logger.debug(
+                    "ssh gateway: renewing a workspace access lease failed; "
+                    "trying again",
+                    exc_info=True,
+                )
+                continue
+            if renewed is not True:
+                self._close_upstream()
+                self._close_container_access()
                 return
 
     def _close_upstream(self) -> None:
@@ -869,16 +1061,11 @@ class GatewaySSHServer(asyncssh.SSHServer):
                     self.handle, self.presented_fingerprint
                 )
             except TargetUnavailable as exc:
-                if exc.state != "vm_unsupported" or not self._authenticated:
-                    raise
-                if self._context.vm_admit is None:
-                    raise
-                target = await self._context.vm_admit(
-                    connection_id=self._connection_id,
-                    handle=self.handle,
-                    fingerprint=self.presented_fingerprint,
-                )
+                target = await self._admit_after_refusal(exc)
+            else:
+                target = await self._admit_container_target(target)
             if not self._context.limiter.try_attach(target.thread_id):
+                self._give_back_container_lease()
                 raise AttachmentLimitReached(target.thread_id)
             self._attached_workspace = target.thread_id
             self._target = target
@@ -905,6 +1092,8 @@ class GatewaySSHServer(asyncssh.SSHServer):
             if self._connection_closed:
                 self._release_attachment()
                 self._close_vm_access()
+                self._close_container_access()
+        self._start_container_renewal()
         return self._target
 
     async def _open_attachment_record(self) -> None:
@@ -960,7 +1149,7 @@ class GatewaySSHServer(asyncssh.SSHServer):
         the pod answering) rather than an outage.
         """
         connection = self._upstream_conn
-        if self._vm_access_closed:
+        if self._vm_access_closed or self._container_access_closed:
             raise TargetUnavailable("stale_binding")
         if connection is not None:
             return connection

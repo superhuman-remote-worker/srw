@@ -245,7 +245,7 @@ async def test_a_dropped_socket_lets_the_lease_expire(db):
     """An IDE socket that drops without a close: no beat, no close, and the
     lease runs out by itself within its 120 s."""
     job = await new_job(db)
-    await IdeAccessLease(db, job_id=job, runtime_incarnation=str(uuid4())).open()
+    await IdeAccessLease(db, owner_id=job, runtime_incarnation=str(uuid4())).open()
     assert (await state(db, job)).live is True
 
     await db.execute(

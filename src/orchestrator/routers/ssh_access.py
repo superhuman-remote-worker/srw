@@ -31,7 +31,7 @@ from orchestrator.security.access import (
     user_can_access_ide_entity,
 )
 from orchestrator.security.auth import require_approved_user
-from orchestrator.services import ssh_access
+from orchestrator.services import session_workspace_access, ssh_access
 from orchestrator.services.ssh_handles import is_valid_handle
 from orchestrator.services.ssh_gateway_vm_access_proof import verify_vm_access_proof
 from orchestrator.services.native_workspace_first_use import (
@@ -63,6 +63,10 @@ class SshAccessDependencies:
     vm_access_store: Any = None
     vm_provisioner: Any = None
     native_mutation_dependencies: Any = None
+    # A stateless Session's container access: the asleep-shape read and the
+    # ensure a connection that wakes the Session schedules. Read with getattr.
+    container_provisioner: Any = None
+    schedule_stateless_workspace_ensure: Callable[[str], Any] | None = None
 
 
 def get_ssh_access_dependencies(request: Request) -> SshAccessDependencies:
@@ -765,6 +769,92 @@ async def internal_vm_ssh_access(
         "binding": binding,
     }
     return {**result, **description[0]} if description else result
+
+
+@router.post("/api/internal/ssh-container-access/{action}")
+async def internal_container_ssh_access(
+    action: str,
+    request: Request,
+    body: VMGatewayAccessRequest,
+    *,
+    dependencies: SshAccessDependencies = Depends(get_ssh_access_dependencies),
+) -> dict[str, Any]:
+    """One verified gateway SSH connection to a Session's workspace Pod.
+
+    Verified exactly as ``internal_vm_ssh_access`` verifies: the internal key,
+    the gateway's host-key signature over this connection and action, and the
+    handle and key resolved again to an approved owner; every failure is the
+    same opaque 404. ``admit`` gives a connection to a live Session's Pod a
+    lease (cancelling an idle release that has not reached its mark), wakes an
+    asleep Session, or answers the state the person is told; a thread that is
+    not a stateless Session with a Kubernetes Pod answers its target state,
+    never a 404. ``renew`` and ``close`` act only on this connection's own
+    lease of this thread; ``renew`` also requires the binding to name the
+    workspace's current Pod.
+    """
+    await dependencies.require_internal(request)
+    opaque = HTTPException(status_code=404, detail="No such workspace")
+    if action not in {"admit", "renew", "close"}:
+        raise opaque
+    payload = body.proof
+    entries = dependencies.operations.host_keys.load(
+        os.environ.get("SSH_GATEWAY_PUBLIC_HOST_KEYS", "")
+    )
+    if not verify_vm_access_proof(
+        payload,
+        [entry["public_key"] for entry in entries],
+        action=action,
+    ):
+        raise opaque
+    handle = str(payload["handle"])
+    fingerprint = str(payload["fingerprint"])
+    thread_id = await dependencies.store.get_thread_id_by_ssh_handle(handle)
+    user = await dependencies.store.resolve_user_by_ssh_fingerprint(fingerprint)
+    if (
+        not thread_id
+        or not user
+        or not await dependencies.user_can_access_ide_entity(
+            user,
+            dependencies.store,
+            thread_id,
+        )
+    ):
+        raise opaque
+    thread = await dependencies.store.get_thread(thread_id)
+    if not thread:
+        raise opaque
+    holder = f"{user['id']}:{payload['connection_id']}"
+    if action == "admit":
+        return await session_workspace_access.admit_session_ssh_access(
+            dependencies.store,
+            thread_id,
+            thread,
+            holder=holder,
+            thread_is_vm_tier=dependencies.operations.thread_is_vm_tier,
+            container_provisioner=getattr(dependencies, "container_provisioner", None),
+            schedule_stateless_workspace_ensure=getattr(
+                dependencies, "schedule_stateless_workspace_ensure", None
+            ),
+        )
+    if action == "close":
+        return {
+            "closed": await session_workspace_access.close_session_ssh_access(
+                dependencies.store,
+                thread_id,
+                lease_id=str(payload["lease_id"]),
+                holder=holder,
+            )
+        }
+    return {
+        "renewed": await session_workspace_access.renew_session_ssh_access(
+            dependencies.store,
+            thread_id,
+            thread,
+            lease_id=str(payload["lease_id"]),
+            holder=holder,
+            binding=str(payload["binding"]),
+        )
+    }
 
 
 @router.post("/api/internal/ssh-keys/used")

@@ -39,7 +39,7 @@ from shared.native_workspace_first_use import mint_native_first_use_proof
 
 # state -> (message shown on stderr, process exit code)
 # 75 EX_TEMPFAIL    -- genuinely retryable without anything else changing:
-#                      suspended, reclaimed, ending, restoring,
+#                      suspended, reclaimed, ending, restoring, waking,
 #                      stale_binding (a resume/re-provision plausibly
 #                      rewrites the binding, so this is user-recoverable
 #                      the same way suspended/reclaimed are -- not the
@@ -65,6 +65,7 @@ REFUSAL_MESSAGES: dict[str, tuple[str, int]] = {
     "ending": ("workspace is shutting down - try again once it has stopped", 75),
     "ended": ("this session has ended", 69),
     "restoring": ("workspace is still starting - reconnect in a moment", 75),
+    "waking": ("workspace is waking - reconnect in a moment", 75),
     "never_provisioned": ("this session has no workspace yet", 69),
     "vm_unsupported": ("this workspace is VM-tier - SSH access is not supported", 77),
     # These three are real, currently-written workspace_container statuses
@@ -632,5 +633,73 @@ async def vm_access(
             no_boot_watchdog=no_watchdog,
             native_recipient=native_recipient,
         )
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise TargetUnavailable("unreachable") from exc
+
+
+_CONTAINER_BINDING = re.compile(r"[0-9a-f]{64}\Z")
+
+
+async def container_access(
+    config,
+    signer,
+    *,
+    action: str,
+    connection_id: str,
+    handle: str,
+    fingerprint: str,
+    target: SshTarget | None = None,
+) -> dict[str, Any] | bool:
+    """A post-key.verify, signed gateway action on a Session's workspace Pod.
+
+    The same signed proof as ``vm_access``; ``renew`` and ``close`` carry the
+    ``lease_id`` and ``binding`` of ``target`` (anything with those two
+    fields). ``admit`` answers ``{"state": "ready", "lease_id", "binding"}``
+    when the connection holds a lease on the live Pod, else ``{"state":
+    <a refusal state>}``; ``renew`` and ``close`` answer whether the
+    orchestrator did it. A transport failure or a malformed answer is
+    ``TargetUnavailable("unreachable")``; a 404 is ``TargetDenied``.
+    """
+    if signer is None or not is_valid_handle(handle):
+        raise TargetUnavailable("unreachable")
+    proof = mint_vm_access_proof(
+        signer,
+        action=action,
+        connection_id=connection_id,
+        handle=handle,
+        fingerprint=fingerprint,
+        lease_id=(target.lease_id or "") if target and action != "admit" else "",
+        binding=(target.binding or "") if target and action != "admit" else "",
+    )
+    try:
+        response = await _http_post(
+            f"{config.orchestrator_url}/api/internal/ssh-container-access/{action}",
+            headers=_audit_headers(config),
+            json={"proof": proof},
+            timeout=config.orchestrator_request_timeout,
+        )
+    except Exception:
+        raise TargetUnavailable("unreachable") from None
+    if response.status_code == 404:
+        raise TargetDenied()
+    if response.status_code != 200:
+        raise TargetUnavailable("unreachable")
+    try:
+        payload = response.json()
+        if action != "admit":
+            return payload["renewed" if action == "renew" else "closed"] is True
+        state = payload["state"]
+        if state != "ready":
+            return {"state": state if state in REFUSAL_MESSAGES else "unreachable"}
+        lease_id = payload["lease_id"]
+        binding = payload["binding"]
+        if (
+            not isinstance(lease_id, str)
+            or str(UUID(lease_id)) != lease_id
+            or not isinstance(binding, str)
+            or _CONTAINER_BINDING.match(binding) is None
+        ):
+            raise TargetUnavailable("unreachable")
+        return {"state": "ready", "lease_id": lease_id, "binding": binding}
     except (AttributeError, KeyError, TypeError, ValueError) as exc:
         raise TargetUnavailable("unreachable") from exc

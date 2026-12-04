@@ -167,6 +167,40 @@ def test_stateless_retirement_flags_mean_ending():
     )
 
 
+def test_a_ready_workspace_with_an_old_restore_marker_is_still_live():
+    """A ``ready`` record with the restore marker is a Session from older code
+    whose Pod serves today; nothing can clear the marker, so refusing it would
+    lock the Session out of SSH for good (ruling V51). A Session under restore
+    is ``restoring``, not this."""
+    assert (
+        resolve_workspace_state(
+            _thread(execution_lane="stateless"),
+            {
+                "workspace_container": {
+                    "status": "ready",
+                    "_snapshot_restore_required": True,
+                }
+            },
+        )
+        == "live"
+    )
+
+
+def test_a_ready_workspace_after_its_restore_is_live():
+    assert (
+        resolve_workspace_state(
+            _thread(execution_lane="stateless"),
+            {
+                "workspace_container": {
+                    "status": "ready",
+                    "_snapshot_restore_required": False,
+                }
+            },
+        )
+        == "live"
+    )
+
+
 def test_session_suspended_is_not_workspace_suspended():
     """threads.status='suspended' means awaiting-user, not a stopped workspace."""
     assert (

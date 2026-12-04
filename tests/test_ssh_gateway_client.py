@@ -547,6 +547,9 @@ _EXPECTED_EXIT_CODES = {
     "ending": 75,
     "restoring": 75,
     "stale_binding": 75,
+    # A Session's workspace being brought back (an idle release past its
+    # point of no return, or an asleep workspace the connection woke).
+    "waking": 75,
     # 69 EX_UNAVAILABLE -- broken or gone, not fixed by retrying alone.
     "failed": 69,
     "deleted": 69,
@@ -851,3 +854,148 @@ async def test_client_ip_is_omitted_rather_than_sent_as_null(monkeypatch):
     await record_attachment(_config(), "SHA256:abc", "s-7f3a91c2")
 
     assert "client_ip" not in post.calls[0]["json"]
+
+
+# =====================================================================
+# A Session's workspace: the signed container access calls
+# =====================================================================
+
+_LEASE = "6f9619ff-8b86-4011-b42d-00cf4fc964ff"
+_BINDING = "b" * 64
+
+
+def _container_target():
+    return SshTarget(
+        thread_id="t1",
+        user_id="u1",
+        pod_ip="10.1.2.3",
+        pod_port=30022,
+        host_key_fingerprint="SHA256:xyz",
+        state="live",
+        lease_id=_LEASE,
+        binding=_BINDING,
+        execution_lane="stateless",
+        no_boot_watchdog=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_container_access_posts_the_signed_proof(monkeypatch):
+    import asyncssh
+
+    from orchestrator.services.ssh_gateway_client import container_access
+    from orchestrator.services.ssh_gateway_vm_access_proof import (
+        verify_vm_access_proof,
+    )
+
+    signer = asyncssh.generate_private_key("ssh-ed25519")
+    public = [signer.export_public_key().decode()]
+    post = _patch_post(
+        monkeypatch,
+        _PostRecorder(
+            FakeResponse(
+                200, {"state": "ready", "lease_id": _LEASE, "binding": _BINDING}
+            )
+        ),
+    )
+
+    answer = await container_access(
+        _config(),
+        signer,
+        action="admit",
+        connection_id="a" * 32,
+        handle="s-7f3a91c2",
+        fingerprint="SHA256:abc",
+    )
+
+    assert answer == {"state": "ready", "lease_id": _LEASE, "binding": _BINDING}
+    [admit] = post.calls
+    assert admit["url"] == (
+        "http://orchestrator:8085/api/internal/ssh-container-access/admit"
+    )
+    assert admit["headers"] == {"X-Internal-Key": "internal"}
+    assert set(admit["json"]) == {"proof"}
+    proof = admit["json"]["proof"]
+    assert proof["action"] == "admit"
+    assert (proof["lease_id"], proof["binding"]) == ("", "")
+    assert verify_vm_access_proof(proof, public, action="admit")
+
+    for action, key in (("renew", "renewed"), ("close", "closed")):
+        post = _patch_post(monkeypatch, _PostRecorder(FakeResponse(200, {key: True})))
+        assert (
+            await container_access(
+                _config(),
+                signer,
+                action=action,
+                connection_id="a" * 32,
+                handle="s-7f3a91c2",
+                fingerprint="SHA256:abc",
+                target=_container_target(),
+            )
+            is True
+        )
+        [sent] = post.calls
+        assert sent["url"].endswith(f"/api/internal/ssh-container-access/{action}")
+        assert set(sent["json"]) == {"proof"}
+        proof = sent["json"]["proof"]
+        assert (proof["action"], proof["lease_id"], proof["binding"]) == (
+            action,
+            _LEASE,
+            _BINDING,
+        )
+        assert verify_vm_access_proof(proof, public, action=action)
+
+
+@pytest.mark.asyncio
+async def test_container_access_answers_refusals_and_fails_closed(monkeypatch):
+    import asyncssh
+
+    from orchestrator.services.ssh_gateway_client import container_access
+
+    signer = asyncssh.generate_private_key("ssh-ed25519")
+
+    async def admit(response=None, raises=None):
+        _patch_post(monkeypatch, _PostRecorder(response, raises=raises))
+        return await container_access(
+            _config(),
+            signer,
+            action="admit",
+            connection_id="a" * 32,
+            handle="s-7f3a91c2",
+            fingerprint="SHA256:abc",
+        )
+
+    assert await admit(FakeResponse(200, {"state": "waking"})) == {"state": "waking"}
+    assert await admit(FakeResponse(200, {"state": "no-such-state"})) == {
+        "state": "unreachable"
+    }
+    with pytest.raises(TargetDenied):
+        await admit(FakeResponse(404))
+    for failure in (
+        dict(response=FakeResponse(500)),
+        dict(raises=OSError("connection refused")),
+        dict(response=NonJsonResponse()),
+        dict(response=FakeResponse(200, {"state": "ready", "lease_id": "x"})),
+        dict(
+            response=FakeResponse(
+                200, {"state": "ready", "lease_id": _LEASE, "binding": "z" * 64}
+            )
+        ),
+    ):
+        with pytest.raises(TargetUnavailable) as refused:
+            await admit(**failure)
+        assert refused.value.state == "unreachable"
+
+    _patch_post(monkeypatch, _PostRecorder(FakeResponse(200, {"renewed": "yes"})))
+    assert (
+        await container_access(
+            _config(),
+            signer,
+            action="renew",
+            connection_id="a" * 32,
+            handle="s-7f3a91c2",
+            fingerprint="SHA256:abc",
+            target=_container_target(),
+        )
+        is False
+    )

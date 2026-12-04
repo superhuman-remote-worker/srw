@@ -44,6 +44,13 @@ STATE_DELETED = "deleted"
 # attestation doesn't. Defined here (not inline in main.py) so it shares
 # the same import/reuse path as the other STATE_* constants.
 STATE_STALE_BINDING = "stale_binding"
+# Not returned by resolve_workspace_state() either: the container access
+# admit (routers/ssh_access.internal_container_ssh_access) answers it for a
+# stateless Session whose workspace is being brought back -- an idle release
+# past its point of no return, or an asleep workspace the connection woke.
+# The resolver keeps answering "ending" for a pending idle release and
+# "suspended" for an asleep workspace; the gateway asks the admit then.
+STATE_WAKING = "waking"
 
 
 def resolve_workspace_state(thread: dict[str, Any], metadata: dict[str, Any]) -> str:

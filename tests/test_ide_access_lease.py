@@ -26,6 +26,7 @@ from orchestrator.services.ide_access_lease import (
 )
 
 JOB = "55555555-5555-4555-8555-555555555555"
+SESSION = "66666666-6666-4666-8666-666666666666"
 POD_UID = "0b7f8c1e-2d3a-4c5b-9e6f-7a8b9c0d1e2f"
 POOL = object()
 
@@ -98,15 +99,41 @@ def workspace_target(**overrides):
     return SimpleNamespace(**base)
 
 
-def test_only_a_job_workspace_target_takes_a_lease():
+def test_only_a_workspace_target_takes_a_lease():
     assert ide_target_takes_lease(workspace_target()) is True
+    assert ide_target_takes_lease(workspace_target(owner_kind="thread")) is True
 
     assert ide_target_takes_lease(workspace_target(scope="ide")) is False
     assert ide_target_takes_lease(workspace_target(backend="vm", scope="vm")) is False
     assert ide_target_takes_lease(workspace_target(backend="docker")) is False
-    assert ide_target_takes_lease(workspace_target(owner_kind="thread")) is False
+    assert ide_target_takes_lease(workspace_target(owner_kind="other")) is False
     # The router tests pass targets that carry no scope at all.
     assert ide_target_takes_lease(SimpleNamespace(backend="k8s")) is False
+
+
+def test_a_session_workspace_target_takes_a_lease():
+    session = workspace_target(entity_id=SESSION, owner_kind="thread")
+
+    assert ide_target_takes_lease(session) is True
+    assert ide_target_runtime_incarnation(session) == POD_UID
+
+
+@pytest.mark.asyncio
+async def test_lease_owner_kind_is_passed_through(store):
+    lease = IdeAccessLease(
+        POOL, owner_id=SESSION, owner_kind="thread", runtime_incarnation=POD_UID
+    )
+
+    await lease.open()
+
+    [acquired] = store.named("acquire")
+    assert acquired["owner_kind"] == "thread"
+    assert acquired["owner_id"] == SESSION
+    assert acquired["access_kind"] == "ide"
+    assert lease.lease_id == store.lease_id
+    # A job's lease is still a job's by default.
+    await IdeAccessLease(POOL, owner_id=JOB, runtime_incarnation=POD_UID).open()
+    assert store.named("acquire")[-1]["owner_kind"] == "job"
 
 
 def test_the_runtime_incarnation_is_the_pods_uid():
@@ -122,7 +149,7 @@ def test_the_runtime_incarnation_is_the_pods_uid():
 
 @pytest.mark.asyncio
 async def test_open_beat_close(store):
-    lease = IdeAccessLease(POOL, job_id=JOB, runtime_incarnation=POD_UID)
+    lease = IdeAccessLease(POOL, owner_id=JOB, runtime_incarnation=POD_UID)
 
     await lease.open()
     [acquired] = store.named("acquire")
@@ -149,7 +176,7 @@ async def test_open_beat_close(store):
 
     # An instance whose open() failed has nothing to close.
     store.failure = RuntimeError("database down")
-    failed = IdeAccessLease(POOL, job_id=JOB, runtime_incarnation=POD_UID)
+    failed = IdeAccessLease(POOL, owner_id=JOB, runtime_incarnation=POD_UID)
     await failed.open()
     store.failure = None
     closes_before = len(store.named("close"))
@@ -163,7 +190,7 @@ async def test_a_beat_that_overlaps_the_close_does_not_revive_the_lease(
 ):
     """close() runs while a beat's renew is in flight; the renew then says
     False (the lease was just closed) and the beat must stop there."""
-    lease = IdeAccessLease(POOL, job_id=JOB, runtime_incarnation=POD_UID)
+    lease = IdeAccessLease(POOL, owner_id=JOB, runtime_incarnation=POD_UID)
     await lease.open()
 
     async def renew_while_closing(pool, lease_id):
@@ -181,7 +208,7 @@ async def test_a_beat_that_overlaps_the_close_does_not_revive_the_lease(
 
 @pytest.mark.asyncio
 async def test_beat_reacquires_after_an_expiry(store):
-    lease = IdeAccessLease(POOL, job_id=JOB, runtime_incarnation=POD_UID)
+    lease = IdeAccessLease(POOL, owner_id=JOB, runtime_incarnation=POD_UID)
     await lease.open()
     store.renew_answer = False
 
@@ -195,7 +222,7 @@ async def test_beat_reacquires_after_an_expiry(store):
 @pytest.mark.asyncio
 async def test_a_failing_store_does_not_raise(store, caplog):
     store.failure = RuntimeError("database down")
-    lease = IdeAccessLease(POOL, job_id=JOB, runtime_incarnation=POD_UID)
+    lease = IdeAccessLease(POOL, owner_id=JOB, runtime_incarnation=POD_UID)
 
     with caplog.at_level(logging.DEBUG, logger=lease_module.__name__):
         await lease.open()
@@ -209,14 +236,14 @@ async def test_a_failing_store_does_not_raise(store, caplog):
 
 @pytest.mark.asyncio
 async def test_open_prunes_at_most_once_an_hour(store, monkeypatch):
-    await IdeAccessLease(POOL, job_id=JOB, runtime_incarnation=POD_UID).open()
-    await IdeAccessLease(POOL, job_id=JOB, runtime_incarnation=POD_UID).open()
+    await IdeAccessLease(POOL, owner_id=JOB, runtime_incarnation=POD_UID).open()
+    await IdeAccessLease(POOL, owner_id=JOB, runtime_incarnation=POD_UID).open()
     assert store.named("prune") == [{"pool": POOL}]
 
     monkeypatch.setattr(
         lease_module, "_last_prune_at", lease_module._last_prune_at - 3601
     )
-    await IdeAccessLease(POOL, job_id=JOB, runtime_incarnation=POD_UID).open()
+    await IdeAccessLease(POOL, owner_id=JOB, runtime_incarnation=POD_UID).open()
     assert len(store.named("prune")) == 2
 
 
@@ -229,7 +256,7 @@ async def test_a_failing_prune_is_not_raised_and_the_lease_still_opens(
         raise RuntimeError("database down")
 
     monkeypatch.setattr(lease_module, "prune_access_leases", prune_fails)
-    lease = IdeAccessLease(POOL, job_id=JOB, runtime_incarnation=POD_UID)
+    lease = IdeAccessLease(POOL, owner_id=JOB, runtime_incarnation=POD_UID)
 
     await lease.open()
 
@@ -265,9 +292,9 @@ def _ws(receive=None):
     return ws
 
 
-def _dependencies(target):
+def _dependencies(target, store=POOL):
     return IdeDependencies(
-        store=POOL,
+        store=store,
         ide_sessions=SimpleNamespace(),
         ide_proxy=SimpleNamespace(
             resolve_target=AsyncMock(return_value=target), evict=MagicMock()
@@ -373,3 +400,106 @@ class TestTheIdeProxyHoldsTheLease:
         )
 
         assert store.calls == []
+
+
+class _SessionStore:
+    """A Session's thread as the IDE's lease check reads it again."""
+
+    def __init__(self, thread):
+        self.thread = thread
+        self.reads = 0
+
+    async def get_thread(self, thread_id):
+        assert thread_id == SESSION
+        self.reads += 1
+        return self.thread
+
+
+def _session_thread(**marker):
+    metadata = {
+        "workspace_container": {
+            "status": "ready",
+            "provisioner": "k8s",
+            "_runtime_incarnation": POD_UID,
+        },
+        "_workspace_binding": {"backing_id": f"k8s-pod:ns:{POD_UID}"},
+    }
+    if marker:
+        metadata["_stateless_workspace_retirement_pending"] = True
+        metadata["_stateless_claim_retirement"] = {
+            "terminal_token": 3,
+            "disposition": "suspended",
+            "claimant_quiesced": True,
+            "shell_retirement_required": True,
+            "resident_cleanup_required": True,
+            "residents_retired": False,
+            "remote_retired": False,
+            "permanent": False,
+            "runtime_incarnation": POD_UID,
+            **marker,
+        }
+    return {
+        "id": SESSION,
+        "status": "suspended" if marker else "awaiting_user",
+        "execution_lane": "stateless",
+        "metadata": metadata,
+    }
+
+
+class TestTheIdeOfASessionHoldsALease:
+    @pytest.mark.asyncio
+    async def test_a_session_socket_holds_a_thread_lease(self, store, upstream):
+        session_store = _SessionStore(_session_thread())
+        ws = _ws()
+
+        await ide_routes.ide_proxy_ws(
+            ws,
+            SESSION,
+            "",
+            dependencies=_dependencies(
+                workspace_target(entity_id=SESSION, owner_kind="thread"),
+                store=session_store,
+            ),
+        )
+
+        [acquired] = store.named("acquire")
+        assert acquired["pool"] is session_store
+        assert (acquired["owner_kind"], acquired["owner_id"]) == ("thread", SESSION)
+        assert acquired["runtime_incarnation"] == POD_UID
+        # The thread was read again after the lease: still the same live Pod.
+        assert session_store.reads == 1
+        assert store.named("close") == [
+            {"pool": session_store, "lease_id": store.lease_id}
+        ]
+        assert all(call.kwargs.get("code") != 4409 for call in ws.close.await_args_list)
+
+    @pytest.mark.asyncio
+    async def test_a_session_whose_release_passed_its_mark_closes_the_socket(
+        self, store, upstream, monkeypatch
+    ):
+        from orchestrator.services import session_workspace_access
+
+        monkeypatch.setattr(
+            session_workspace_access, "close_access_lease", store.close_access_lease
+        )
+        session_store = _SessionStore(_session_thread(process_stage_started=True))
+        ws = _ws()
+
+        await ide_routes.ide_proxy_ws(
+            ws,
+            SESSION,
+            "",
+            dependencies=_dependencies(
+                workspace_target(entity_id=SESSION, owner_kind="thread"),
+                store=session_store,
+            ),
+        )
+
+        assert ws.close.await_args_list[0].kwargs == {
+            "code": 4409,
+            "reason": "Workspace lifecycle fenced",
+        }
+        assert store.named("close")[0] == {
+            "pool": session_store,
+            "lease_id": store.lease_id,
+        }
