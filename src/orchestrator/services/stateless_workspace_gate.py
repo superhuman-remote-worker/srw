@@ -184,8 +184,15 @@ def _idle_release_pending(metadata: dict[str, Any]) -> bool:
     Read as every retirement reader reads it (a malformed marker is not one).
     The release's process stage leaves the workspace ``retiring_process_zero``
     while the Session only sleeps, and a message is kept behind it. No caller
-    starts work on such a workspace: each one also meets the pending marker
-    (a stop marker) or the Session's ``suspended`` status in its own checks.
+    starts work on such a workspace. The claim, input, control, interrupt,
+    upload, Canvas, browser, IDE, background-push, Resume, End and upgrade
+    paths also meet the pending marker (a stop marker) or the Session's
+    ``suspended`` status in their own checks. Three do not, and start
+    nothing: the Session settings PATCH only changes settings; the workspace
+    ensure reads the Pod and is then refused any creation by the creation
+    context (a ``suspended`` Session or a pending marker arms none); the
+    creation continuation acts only on an armed creation, of which this shape
+    has none.
     """
     if metadata.get("_stateless_workspace_retirement_pending") is not True:
         return False

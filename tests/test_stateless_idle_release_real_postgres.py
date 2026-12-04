@@ -41,6 +41,7 @@ from orchestrator.services.container_idle_release import (
 from orchestrator.services.session_attention import (
     IdleReleaseOffers,
     due_idle_release_session_ids,
+    due_idle_release_sessions,
 )
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.session_runtime_identity import thread_accepts_runtime
@@ -69,6 +70,7 @@ from orchestrator.services.workspace_tier_policy import (
     thread_workspace_backend,
 )
 from shared.run_queue import UNIT_KIND_SESSION_TURN, claim_unit
+from tests import _b09_control_seams as control_seams
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
 from tests import test_stateless_failed_start_end_real_postgres as initial
 from tests import test_stateless_idle_release_protocol_real_postgres as idle_protocol
@@ -1599,11 +1601,6 @@ async def test_end_during_a_release_that_holds_the_lock_answers_a_refusal_that_c
     await assert_ended_from_the_released_pod(database, case)
 
 
-# A message during an idle release (Task 5). Before the release's mark (its
-# point of no return) the message gives the release back and is admitted as
-# for any waiting Session; after it the message is kept behind the release and
-# wakes the Session when the release has finished.
-
 # A soft End waits for an idle release that is settling (Task 4, ruling V45).
 
 SETTLING_WINDOWS = ["pod_terminating", "pod_live"]
@@ -1798,6 +1795,11 @@ async def test_delete_of_a_session_left_ready_with_the_restore_marker_settles(
     assert terminal["result_kind"] == "settled"
 
 
+# A message during an idle release (Task 5). Before the release's mark (its
+# point of no return) the message gives the release back and is admitted as
+# for any waiting Session; after it the message is kept behind the release and
+# wakes the Session when the release has finished.
+
 CLAIMANT_POD = "srw-agent-stateless-c1"
 CLAIMANT_POD_UID = "11111111-2222-4333-8444-555555555555"
 
@@ -1985,6 +1987,7 @@ async def test_message_before_the_process_stage_cancels_the_release(
     database, actor, monkeypatch
 ):
     case = await idle_case(database, actor, monkeypatch)
+    lease_id = await idle_protocol.issue_connector_lease(database, case)
     marks = counting(
         monkeypatch, database, "mark_stateless_thread_idle_release_process_stage"
     )
@@ -2005,6 +2008,12 @@ async def test_message_before_the_process_stage_cancels_the_release(
     assert scheduled == [case.thread_id]
     thread = await database.get_thread(case.thread_id)
     assert thread["status"] == "awaiting_user"
+    # The cancel gives the wait back as it was, and the message, as for any
+    # waiting Session, leaves it until a claim makes the Session active.
+    assert thread["awaiting_user_since"] == case.awaiting_user_since
+    # Before its mark the release revoked nothing: the Session's execution
+    # leases still hold.
+    assert await idle_protocol.lease_state(database, lease_id) == (True, None)
     state = metadata(thread)
     assert_no_pending_release(state)
     assert state["last_idle_release"] == {
@@ -2022,8 +2031,10 @@ async def test_message_before_the_process_stage_cancels_the_release(
         "skipped", "person_acted"
     )
 
-    # The release never reached its mark: nothing was stopped or deleted.
+    # The release never reached its mark: nothing was stopped, revoked or
+    # deleted.
     assert marks == []
+    assert await idle_protocol.lease_state(database, lease_id) == (True, None)
     assert case.process_stage == []
     assert case.pod_deletes == []
     case.release_snapshots.capture_vm_snapshot.assert_not_awaited()
@@ -2364,3 +2375,78 @@ async def test_message_during_an_end_is_still_refused(database, actor, monkeypat
     assert refused.value.status_code == 409
     assert await idle_protocol.rows(database, case) == before
     assert await human_messages(database, case) == []
+
+
+# A release that has begun is offered whatever the Session's settings say now
+# (ruling V48): the conditions that decide whether a Session may be released
+# apply only to candidates for a new release.
+
+NEVER_AUTO_SUSPEND_SET_BY = ["session", "owner"]
+
+
+async def set_never_auto_suspend(database, case, actor, monkeypatch, set_by):
+    """ "Never auto-suspend" (attention sleep 0) through the production writers:
+    the Session's settings PATCH, or its owner's preferences."""
+    if set_by == "session":
+        import orchestrator.main as main
+
+        monkeypatch.setattr(main.app.state.resources, "postgres_db", database)
+        await control_seams.apply_thread_config_update(
+            case.thread_id,
+            await database.get_thread(case.thread_id),
+            {"headless": {"attention_sleep_minutes": 0}},
+            None,
+            request=None,
+            actor=None,
+        )
+        override = metadata(await database.get_thread(case.thread_id))[
+            "config_override"
+        ]
+        assert override["headless"]["attention_sleep_minutes"] == 0
+    else:
+        assert await database.update_user_settings(
+            str(actor["id"]),
+            {"persistent_agent": {"headless_attention_sleep_minutes": 0}},
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("set_by", NEVER_AUTO_SUSPEND_SET_BY)
+async def test_due_list_offers_a_pending_release_of_a_session_now_set_to_never_auto_suspend(
+    database, actor, monkeypatch, set_by
+):
+    case = await message_kept_behind_a_failed_capture(database, actor, monkeypatch)
+
+    await set_never_auto_suspend(database, case, actor, monkeypatch, set_by)
+
+    async with database.acquire() as conn:
+        assert await due_idle_release_sessions(
+            conn, wait_seconds=900, default_attention_minutes=60, limit=10
+        ) == [(case.thread_id, True)]
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+    thread, queue = await idle_protocol.rows(database, case)
+    assert (thread["status"], queue["state"]) == ("created", "queued")
+    claim, answers, delivered = await claim_the_woken_session(
+        database, case, monkeypatch
+    )
+    await assert_restored_from_the_snapshot(database, case, answers)
+    assert claim.input_seq == case.kept_seq
+    assert [(row["seq"], row["content"]) for row in delivered] == [
+        (case.kept_seq, "wait for me")
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("set_by", NEVER_AUTO_SUSPEND_SET_BY)
+async def test_due_list_never_offers_a_new_release_for_a_session_set_to_never_auto_suspend(
+    database, actor, monkeypatch, set_by
+):
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
+    case = await plain_session(database, actor, monkeypatch)
+    assert await due(database, limit=10) == [case.thread_id]
+
+    await set_never_auto_suspend(database, case, actor, monkeypatch, set_by)
+
+    assert await due(database, limit=10) == []

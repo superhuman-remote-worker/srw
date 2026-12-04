@@ -532,9 +532,11 @@ async def thread_permission_notify_sweeper(
 # retire: waiting longer than the wait period, with a ready emptyDir Pod and
 # no pending release, or with a pending idle release to retry. Officer and
 # conference Sessions, volume-backed workspaces and Sessions set to "Never
-# auto-suspend" are never listed. With the feature switched off ($5 false)
-# only the pending releases are listed: the switch means "begin no new
-# release". Pending releases come first on every pass (a release that has
+# auto-suspend" are never listed as candidates for a new release. A release
+# that has begun is listed whatever the Session's settings, class or backing
+# say now: it must be finished or given back. With the feature switched off
+# ($5 false) only the pending releases are listed: the switch means "begin no
+# new release". Pending releases come first on every pass (a release that has
 # begun is retried every time, and new releases are begun only in the slots
 # they leave); within each group, candidates not offered before ($4) come
 # first (then the oldest wait), and after them the ones offered before, the
@@ -544,16 +546,16 @@ SELECT t.id::text, (t.status = 'suspended') AS pending
   FROM threads t
   LEFT JOIN users u ON u.id = t.user_id
  WHERE t.execution_lane = 'stateless'
-   AND COALESCE(t.metadata->'config_override'->'officer'->>'enabled', 'false') <> 'true'
-   AND COALESCE(t.metadata->'config_override'->'officer'->>'conference', 'false') <> 'true'
-   AND t.metadata->'workspace_container'->>'provisioner' = 'k8s'
-   AND t.metadata->'_workspace_binding'->>'backing_id' LIKE 'k8s-pod:%'
-   AND COALESCE(
-         NULLIF(t.metadata->'config_override'->'headless'->>'attention_sleep_minutes', '')::int,
-         NULLIF(u.settings->'persistent_agent'->>'headless_attention_sleep_minutes', '')::int,
-         $3::int) > 0
    AND (
          ($5::boolean
+          AND COALESCE(t.metadata->'config_override'->'officer'->>'enabled', 'false') <> 'true'
+          AND COALESCE(t.metadata->'config_override'->'officer'->>'conference', 'false') <> 'true'
+          AND t.metadata->'workspace_container'->>'provisioner' = 'k8s'
+          AND t.metadata->'_workspace_binding'->>'backing_id' LIKE 'k8s-pod:%'
+          AND COALESCE(
+                NULLIF(t.metadata->'config_override'->'headless'->>'attention_sleep_minutes', '')::int,
+                NULLIF(u.settings->'persistent_agent'->>'headless_attention_sleep_minutes', '')::int,
+                $3::int) > 0
           AND t.status = 'awaiting_user'
           AND t.awaiting_user_since IS NOT NULL
           AND t.awaiting_user_since < now() - make_interval(secs => $1::int)
