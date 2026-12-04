@@ -562,3 +562,32 @@ async def test_the_internal_key_is_checked_first_and_the_access_check_gets_the_p
     assert refused.value.status_code == 401
     assert order == []
     assert len(leases.named("acquire")) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["awaiting_user", "active"])
+async def test_admit_on_a_stateless_session_with_a_volume_answers_live_and_takes_no_lease(
+    gateway, leases, status
+):
+    """A Session on a volume is never released: the admit answers the target
+    read's ``live`` (the gateway serves it as before the stage) and touches
+    nothing."""
+    thread = session(status=status)
+    thread["metadata"]["_workspace_binding"] = {
+        "backing_id": "k8s-pvc:agent-workspaces:workspace-22222222"
+    }
+    store = Store(leases, thread)
+    provisioner = Provisioner()
+    scheduled = []
+
+    answer = await call(
+        gateway, route(gateway, store, provisioner=provisioner, scheduled=scheduled)
+    )
+
+    assert answer == {"state": "live"}
+    assert leases.calls == []
+    assert store.reads == 1
+    assert provisioner.reads == []
+    assert scheduled == []
+    store.cancel_stateless_thread_idle_release.assert_not_awaited()
+    store.wake_suspended_stateless_thread_for_access.assert_not_awaited()

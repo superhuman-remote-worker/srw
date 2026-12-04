@@ -2637,6 +2637,33 @@ async def test_a_live_lease_holds_the_session(database, actor, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_connection_to_a_session_with_a_volume_is_admitted_as_live(
+    database, actor, monkeypatch
+):
+    """A Session on a volume is never released: the gateway is told ``live``
+    and serves it as before, with no lease and nothing else written."""
+    case = await plain_session(database, actor, monkeypatch, pvc_enabled=True)
+    assert metadata(case.before)["_workspace_binding"]["backing_id"].startswith(
+        "k8s-pvc:"
+    )
+    connect, scheduled = ssh_gateway(database, case, actor, monkeypatch)
+    before = dict(
+        await database.fetchrow("SELECT * FROM threads WHERE id=$1", case.thread_id)
+    )
+
+    assert await connect() == {"state": "live"}
+
+    assert await session_leases(database, case) == []
+    assert scheduled == []
+    assert (
+        dict(
+            await database.fetchrow("SELECT * FROM threads WHERE id=$1", case.thread_id)
+        )
+        == before
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_connection_wakes_an_asleep_session_and_its_files_come_back(
     database, actor, monkeypatch
 ):

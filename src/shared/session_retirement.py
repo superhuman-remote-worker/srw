@@ -500,13 +500,15 @@ PENDING_RETIREMENT_OTHER = "other"
 
 
 def is_idle_release_marker(marker: Any) -> bool:
-    """The pending retirement record is an idle release's.
+    """The pending retirement record has an idle release's shape.
 
     Its disposition is ``suspended``, its terminal token an exact integer
     above zero (a release at token 0 could never be cancelled, marked or
     finished), and ``process_stage_started`` an exact boolean. Reads the
-    record as stored or as parsed; every reader of an idle release's marker
-    decides with this.
+    record as stored or as parsed. :func:`classify_pending_retirement` (and
+    so the SSH and IDE access module and message admission) and the
+    database's own reader ``PostgresDB._pending_idle_release_marker`` decide
+    with it; some other readers of the marker look at its disposition only.
     """
     return bool(
         isinstance(marker, dict)
@@ -525,7 +527,19 @@ def classify_pending_retirement(metadata: Any) -> tuple[str, dict[str, Any] | No
     as :func:`stateless_retirement_authority` parses it.
     ``(PENDING_RETIREMENT_OTHER, None)``: any other pending marker: End's or
     Delete's, one the parser refuses, or a metadata root that is not an object.
-    Decided from the marker alone, never from the workspace's record.
+
+    Never decided from the workspace's status. The parser does read more than
+    the marker: the acknowledgement records, the claim-loss ledger and, once
+    a protocol acknowledgement is recorded, the workspace's binding and
+    record (it refuses drift from the attested Pod), so such a refusal makes
+    the marker "other".
+
+    The database's reader (``PostgresDB._pending_idle_release_marker``,
+    under the thread's row lock) checks the shape only, not the parser, so
+    it accepts a superset. That difference fails closed: where this says
+    "other" and the database says "idle release", SSH answers ``ending``,
+    message admission refuses, no lease is taken and nothing is cancelled,
+    and the release runs to its finish.
     """
     try:
         root = _json_object(metadata)

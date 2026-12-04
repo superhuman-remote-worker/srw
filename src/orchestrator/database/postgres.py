@@ -1075,13 +1075,18 @@ def _pending_idle_release_marker(
     """The pending idle-release marker of a locked thread row at that token.
 
     None unless the row is a stateless thread in ``suspended`` whose pending
-    retirement marker is an idle release's (``is_idle_release_marker``, the
-    one shape check every reader shares) at that exact token. Decides from the
-    marker only, never from the release's record for people. It does not run
-    the protocol parser that ``classify_pending_retirement`` runs: the
-    parser's acknowledgement, claim-loss and workspace-drift checks would add
+    retirement marker has an idle release's shape (``is_idle_release_marker``,
+    the check ``classify_pending_retirement`` also makes) at that exact token.
+    Decides from the marker only, never from the release's record for people.
+
+    It does not run the protocol parser that ``classify_pending_retirement``
+    runs (its acknowledgement, claim-loss and workspace-drift checks would add
     refusals to the mark, the cancel, the wake flag and the finish that they
-    do not have.
+    do not have), so it accepts a superset of what that classifier calls an
+    idle release. The difference fails closed: where the classifier says
+    "other" and this says "idle release", SSH answers ``ending``, message
+    admission refuses, no lease is taken and no connection cancels, and the
+    release runs to its finish.
     """
     if row is None or type(terminal_token) is not int or terminal_token <= 0:
         return None

@@ -999,3 +999,34 @@ async def test_container_access_answers_refusals_and_fails_closed(monkeypatch):
         )
         is False
     )
+
+
+@pytest.mark.asyncio
+async def test_a_live_answer_is_passed_through(monkeypatch):
+    """``live`` from the admit: the workspace is served as before the stage,
+    with no lease (a Session that is never released). It is neither a
+    refusal nor ``unreachable``; an unknown state still is ``unreachable``."""
+    import asyncssh
+
+    from orchestrator.services.ssh_gateway_client import container_access
+
+    signer = asyncssh.generate_private_key("ssh-ed25519")
+
+    async def admit(payload):
+        _patch_post(monkeypatch, _PostRecorder(FakeResponse(200, payload)))
+        return await container_access(
+            _config(),
+            signer,
+            action="admit",
+            connection_id="a" * 32,
+            handle="s-7f3a91c2",
+            fingerprint="SHA256:abc",
+        )
+
+    assert "live" not in REFUSAL_MESSAGES
+    assert await admit({"state": "live"}) == {"state": "live"}
+    # Nothing else of a live answer is read or passed on.
+    assert await admit({"state": "live", "lease_id": _LEASE, "binding": "a" * 64}) == {
+        "state": "live"
+    }
+    assert await admit({"state": "no-such-state"}) == {"state": "unreachable"}

@@ -637,6 +637,9 @@ async def vm_access(
         raise TargetUnavailable("unreachable") from exc
 
 
+# The admit's answer for a workspace the gateway serves as before the idle
+# release existed: no lease to hold (not a refusal, so not in REFUSAL_MESSAGES).
+CONTAINER_ADMIT_LIVE = "live"
 _CONTAINER_BINDING = re.compile(r"[0-9a-f]{64}\Z")
 
 
@@ -655,8 +658,10 @@ async def container_access(
     The same signed proof as ``vm_access``; ``renew`` and ``close`` carry the
     ``lease_id`` and ``binding`` of ``target`` (anything with those two
     fields). ``admit`` answers ``{"state": "ready", "lease_id", "binding"}``
-    when the connection holds a lease on the live Pod, else ``{"state":
-    <a refusal state>}``; ``renew`` and ``close`` answer whether the
+    when the connection holds a lease on the live Pod; ``{"state": "live"}``
+    for a workspace served as before, without a lease (a Session the idle
+    release never takes, such as one on a volume); else ``{"state": <a
+    refusal state>}``; ``renew`` and ``close`` answer whether the
     orchestrator did it. A transport failure or a malformed answer is
     ``TargetUnavailable("unreachable")``; a 404 is ``TargetDenied``.
     """
@@ -690,7 +695,8 @@ async def container_access(
             return payload["renewed" if action == "renew" else "closed"] is True
         state = payload["state"]
         if state != "ready":
-            return {"state": state if state in REFUSAL_MESSAGES else "unreachable"}
+            known = state == CONTAINER_ADMIT_LIVE or state in REFUSAL_MESSAGES
+            return {"state": state if known else "unreachable"}
         lease_id = payload["lease_id"]
         binding = payload["binding"]
         if (

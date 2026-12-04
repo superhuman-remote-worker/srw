@@ -76,6 +76,7 @@ from asyncssh.constants import (
 from asyncssh.sftp import MIN_SFTP_VERSION
 
 from orchestrator.services.ssh_gateway_client import (
+    CONTAINER_ADMIT_LIVE,
     REFUSAL_MESSAGES,
     SshTarget,
     TargetDenied,
@@ -694,14 +695,45 @@ class GatewaySSHServer(asyncssh.SSHServer):
         The connection's holder re-opens the same lease row on every admit,
         so a give-back still running finishes first: landing after this
         admit, it would close the lease the admit just took.
+
+        The call itself runs on: when the caller is cancelled (the peer is
+        leaving, its channel or renew task goes), a lease the orchestrator
+        grants anyway is given back once its answer arrives, and the next
+        admit on this connection waits for that too.
         """
         pending = self._container_give_back
         if pending is not None and not pending.done():
             await asyncio.wait({pending})
-        return await admit(
-            connection_id=self._connection_id,
-            handle=self.handle,
-            fingerprint=self.presented_fingerprint,
+        asking = asyncio.ensure_future(
+            admit(
+                connection_id=self._connection_id,
+                handle=self.handle,
+                fingerprint=self.presented_fingerprint,
+            )
+        )
+        try:
+            return await asyncio.shield(asking)
+        except asyncio.CancelledError:
+            self._container_give_back = self._schedule(
+                self._give_back_when_answered(asking)
+            )
+            raise
+
+    async def _give_back_when_answered(self, asking: asyncio.Future) -> None:
+        """Close the lease an admit nobody waits for any more was granted."""
+        try:
+            answer = await asking
+        except (Exception, asyncio.CancelledError):
+            return
+        close = getattr(self._context, "container_close", None)
+        if (
+            close is None
+            or not isinstance(answer, dict)
+            or answer.get("state") != "ready"
+        ):
+            return
+        await self._close_container_lease(
+            close, _ContainerLease(answer["lease_id"], answer["binding"])
         )
 
     def _adopt_container_lease(self, answer: dict) -> None:
@@ -711,8 +743,10 @@ class GatewaySSHServer(asyncssh.SSHServer):
     async def _admit_container_target(self, target: SshTarget) -> SshTarget:
         """Take the access lease of a live Session's Pod for this connection.
 
-        ``ready`` keeps the target with the lease; any other answer is the
-        refusal the person reads. An admit that fails serves the target
+        ``ready`` keeps the target with the lease; ``live`` (a Session the
+        idle release never takes, such as one on a volume) serves it as
+        before, with no lease and nothing to ask again; any other answer is
+        the refusal the person reads. An admit that fails serves the target
         without a lease (one WARNING), and the renew loop asks again.
         """
         admit = getattr(self._context, "container_admit", None)
@@ -734,6 +768,8 @@ class GatewaySSHServer(asyncssh.SSHServer):
             )
             self._container_lease_missing = True
             return target
+        if answer["state"] == CONTAINER_ADMIT_LIVE:
+            return target
         if answer["state"] != "ready":
             raise TargetUnavailable(answer["state"])
         self._adopt_container_lease(answer)
@@ -743,7 +779,10 @@ class GatewaySSHServer(asyncssh.SSHServer):
         """The VM admit after ``vm_unsupported``, as before; the container
         access admit after ``suspended`` or ``ending``, which may wake an
         asleep Session (``waking``) or cancel an idle release before its mark
-        (``ready``: the target is read again and served with the lease)."""
+        (``ready``: the target is read again and served with the lease).
+        ``live`` cannot sensibly follow such a refusal (the workspace changed
+        between the two reads): the person is told the refusal the gateway
+        had, as before the stage."""
         if (
             refusal.state == "vm_unsupported"
             and self._authenticated
@@ -770,6 +809,8 @@ class GatewaySSHServer(asyncssh.SSHServer):
                 exc_info=True,
             )
             raise refusal from None
+        if answer["state"] == CONTAINER_ADMIT_LIVE:
+            raise refusal
         if answer["state"] != "ready":
             raise TargetUnavailable(answer["state"])
         self._adopt_container_lease(answer)
@@ -887,19 +928,20 @@ class GatewaySSHServer(asyncssh.SSHServer):
     async def _ask_again_for_a_container_lease(self) -> bool:
         """Ask once more for the lease a failed admit did not give.
 
-        ``ready``: the connection adopts it and renews it from then on. Any
-        other state, or a refusal of the person (as a renew's): the workspace
-        is no longer the one this connection was given, so its upstream is
-        closed as for a refused renew. A failure to ask: again at the next
-        interval (logged at DEBUG; the first failure had its WARNING).
+        ``ready``: the connection adopts it and renews it from then on.
+        ``live``: the workspace is served without a lease (a Session the idle
+        release never takes); asking ends and the connection stays. Any other
+        state: the workspace is no longer the one this connection was given,
+        so its upstream is closed as for a refused renew. A failure to ask,
+        a 404 included (as for the first admit; an orchestrator older than
+        the gateway has no such route): again at the next interval, logged
+        at DEBUG (the first failure had its WARNING).
         """
         admit = getattr(self._context, "container_admit", None)
         if admit is None:
             return False
         try:
             answer = await self._ask_container_admit(admit)
-        except TargetDenied:
-            answer = {"state": "denied"}
         except Exception:
             logger.debug(
                 "ssh gateway: asking again for a workspace access lease "
@@ -913,6 +955,9 @@ class GatewaySSHServer(asyncssh.SSHServer):
                 self._give_back_container_lease()
                 return False
             return True
+        if answer["state"] == CONTAINER_ADMIT_LIVE:
+            self._container_lease_missing = False
+            return False
         self._close_upstream()
         self._close_container_access()
         return False
