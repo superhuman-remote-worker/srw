@@ -53,6 +53,34 @@ STATE_STALE_BINDING = "stale_binding"
 STATE_WAKING = "waking"
 
 
+def workspace_restore_on_its_way(workspace: Any) -> bool:
+    """A stateless Session's workspace record at a stage of a restore into a
+    new Pod: its files are on their way back.
+
+    A ``restore`` creation armed on the asleep record (a wake) or on the
+    deleted one (a Resume, or a wake once the released Pod's runtime is
+    cleared), the new Pod ``created``, all with the restore marker; then
+    ``restoring`` until the extract publishes the record ready. The asleep
+    record without an armed creation is not one: nothing brings it back yet.
+    Decided from the workspace record alone; the caller checks that the
+    Session is not ended. The one reader of this shape for SSH
+    (:func:`resolve_workspace_state`) and for the IDE status
+    (``routers/thread_files``).
+    """
+    if not isinstance(workspace, dict):
+        return False
+    status = workspace.get("status")
+    if status == "restoring":
+        return True
+    creation = workspace.get("_runtime_creation")
+    return (
+        status in {"suspended", "deleted", "created"}
+        and workspace.get("_snapshot_restore_required") is True
+        and isinstance(creation, dict)
+        and creation.get("mode") == "restore"
+    )
+
+
 def resolve_workspace_state(thread: dict[str, Any], metadata: dict[str, Any]) -> str:
     """Collapse the three axes into the single state the gateway reports.
 
@@ -87,6 +115,12 @@ def resolve_workspace_state(thread: dict[str, Any], metadata: dict[str, Any]) ->
     if status == "failed":
         return STATE_FAILED
     if status == "deleted":
+        # During every wake, and after End followed by Resume, the released
+        # Pod's record is ``deleted`` for some seconds with a restore armed:
+        # the files are on their way into a new Pod, not gone. The thread is
+        # not ended here (checked above).
+        if workspace_restore_on_its_way(container):
+            return STATE_RESTORING
         return STATE_DELETED
     # Everything in the spec's §7.1 status set is now matched above, so this
     # is reached only by a status this module has never heard of. Reporting

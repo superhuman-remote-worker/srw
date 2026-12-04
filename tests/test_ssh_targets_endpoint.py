@@ -211,6 +211,74 @@ def test_session_suspended_is_not_workspace_suspended():
     )
 
 
+def _restore_armed_on_deleted(**over):
+    """What every wake (and End followed by Resume) leaves for some seconds:
+    the released Pod's record ``deleted``, the files waiting in the snapshot,
+    and a restore-mode creation armed for the new Pod."""
+    workspace = {
+        "status": "deleted",
+        "_snapshot_restore_required": True,
+        "_runtime_creation": {"mode": "restore", "generation": "g-2"},
+    }
+    workspace.update(over)
+    return {"workspace_container": workspace}
+
+
+def test_a_deleted_record_whose_restore_is_on_its_way_is_restoring():
+    """Not "workspace was deleted - start a new session": the person's files
+    are on their way into a new Pod."""
+    assert (
+        resolve_workspace_state(
+            _thread(status="created", execution_lane="stateless"),
+            _restore_armed_on_deleted(),
+        )
+        == "restoring"
+    )
+
+
+def test_an_ended_session_with_a_restore_armed_is_ended():
+    assert (
+        resolve_workspace_state(
+            _thread(status="ended", execution_lane="stateless"),
+            _restore_armed_on_deleted(),
+        )
+        == "ended"
+    )
+
+
+@pytest.mark.parametrize(
+    "workspace",
+    [
+        {"_runtime_creation": None},
+        {"_snapshot_restore_required": False},
+        {"_runtime_creation": {"mode": "create", "generation": "g-1"}},
+    ],
+    ids=["no_creation", "no_restore_marker", "first_creation"],
+)
+def test_every_other_deleted_record_is_deleted(workspace):
+    metadata = _restore_armed_on_deleted(**workspace)
+    if metadata["workspace_container"]["_runtime_creation"] is None:
+        del metadata["workspace_container"]["_runtime_creation"]
+    assert (
+        resolve_workspace_state(
+            _thread(status="created", execution_lane="stateless"), metadata
+        )
+        == "deleted"
+    )
+
+
+def test_ssh_and_the_ide_status_share_one_restore_predicate():
+    """The IDE's ``restoring`` and SSH's are decided by the same reader."""
+    from orchestrator.routers import thread_files
+    from orchestrator.services import ssh_gateway_targets
+
+    assert (
+        thread_files.workspace_restore_on_its_way
+        is ssh_gateway_targets.workspace_restore_on_its_way
+    )
+    assert not hasattr(thread_files, "_session_files_on_their_way_back")
+
+
 @pytest.fixture
 def harness():
     """The application's own composition, with the real VM-tier predicate."""
