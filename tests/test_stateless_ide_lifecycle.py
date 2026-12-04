@@ -432,12 +432,58 @@ def _session(shape):
     still ``ready``; ``released_past_its_process_stage``: process zero is
     recorded; ``asleep``: what a finished release leaves; ``old_restore_marker``:
     ``ready`` with the marker, as restores before 2026-09 left it.
+
+    The earlier stages of a restore, as their writers leave the record:
+    ``woken_not_armed``: a woken Session whose workspace is still asleep;
+    ``woken_armed``: the wake's ensure armed a ``restore`` creation that
+    replaces the released Pod (``prepare_stateless_thread_workspace_creation``);
+    ``woken_cleared``: the released Pod's runtime cleared
+    (``clear_stateless_thread_workspace_runtime_for_recreation``), the creation
+    claimed; ``resumed_armed``: Resume after End armed its ``restore`` creation;
+    ``woken_created``: the new Pod published (``publish_stateless_thread_
+    workspace_runtime``); ``first_creation``: the same stage of a Session's
+    first Pod, without the marker.
     """
     thread = _valid_sandbox_thread()
     metadata = thread["metadata"]
     workspace = metadata["workspace_container"]
+    released_pod = workspace["_runtime_incarnation"]
     if shape == "being_restored":
         workspace.update({"status": "restoring", "_snapshot_restore_required": True})
+    elif shape in {
+        "woken_not_armed",
+        "woken_armed",
+        "woken_cleared",
+        "resumed_armed",
+        "woken_created",
+        "first_creation",
+    }:
+        restore = shape != "first_creation"
+        workspace.update({"status": "suspended", "_snapshot_restore_required": True})
+        if shape != "woken_not_armed":
+            workspace["_runtime_creation"] = {
+                "generation": "33333333-3333-4333-8333-333333333333",
+                "mode": "restore" if restore else "create",
+                "attempted": shape in {"woken_cleared", "woken_created"},
+                "replaces_uid": released_pod if restore else None,
+            }
+        if shape in {"woken_cleared", "resumed_armed", "woken_created"}:
+            workspace.update(
+                {"status": "deleted", "pod_ip": None, "_runtime_incarnation": None}
+            )
+        if shape in {"woken_created", "first_creation"}:
+            workspace.update(
+                {
+                    "status": "created",
+                    "pod_ip": None,
+                    "_runtime_incarnation": "55555555-5555-4555-8555-555555555555",
+                    "_canvas_workspace_generation": None,
+                }
+            )
+        if not restore:
+            workspace.pop("_snapshot_restore_required")
+        if shape in {"resumed_armed", "first_creation"}:
+            thread["status"] = "created"
     elif shape == "asleep":
         thread["status"] = "suspended"
         workspace.update({"status": "suspended", "_snapshot_restore_required": True})
@@ -560,14 +606,81 @@ async def test_thread_ide_status_of_a_session_being_restored_is_restoring(
     session_ide.read_pod.assert_not_called()
 
 
+async def _assert_restoring(session_ide, shape):
+    answer = await _ide_status(session_ide, _session(shape))
+
+    assert answer == {
+        "status": "restoring",
+        "code_server_url": None,
+        "gitea_url": None,
+    }
+    session_ide.db.get_thread.assert_not_awaited()
+    session_ide.read_pod.assert_not_called()
+
+
 @pytest.mark.asyncio
+async def test_thread_ide_status_once_a_woken_sessions_restore_is_armed_is_restoring(
+    session_ide,
+):
+    await _assert_restoring(session_ide, "woken_armed")
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_status_once_the_released_pod_is_cleared_is_restoring(
+    session_ide,
+):
+    await _assert_restoring(session_ide, "woken_cleared")
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_status_of_a_resumed_session_whose_restore_is_armed_is_restoring(
+    session_ide,
+):
+    await _assert_restoring(session_ide, "resumed_armed")
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_status_once_the_new_pod_is_created_is_restoring(
+    session_ide,
+):
+    await _assert_restoring(session_ide, "woken_created")
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_status_of_a_woken_session_whose_restore_is_not_armed_is_unavailable(
+    session_ide,
+):
+    # The asleep shape: nothing is bringing the files back yet (V4: the IDE
+    # does not start it).
+    answer = await _ide_status(session_ide, _session("woken_not_armed"))
+
+    assert answer == {
+        "status": "unavailable",
+        "code_server_url": None,
+        "gitea_url": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_status_of_a_first_creation_is_unchanged(session_ide):
+    answer = await _ide_status(session_ide, _session("first_creation"))
+
+    assert answer == {
+        "status": "unavailable",
+        "code_server_url": None,
+        "gitea_url": None,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage", ["being_restored", "woken_armed", "woken_created"])
 @pytest.mark.parametrize(
     "who", ["deleted_while_restoring", "ended", "claim_loss_hold", "pinned"]
 )
-async def test_thread_ide_status_of_a_restoring_record_is_restoring_only_for_a_live_session(
-    session_ide, who
+async def test_thread_ide_status_of_a_restore_is_restoring_only_for_a_live_session(
+    session_ide, who, stage
 ):
-    thread = _session("being_restored")
+    thread = _session(stage)
     metadata = thread["metadata"]
     if who == "deleted_while_restoring":
         # A permanent Delete of a Session whose restore has not finished.
@@ -724,6 +837,10 @@ async def _open_the_ide(session_ide, monkeypatch, thread):
     ("shape", "close"),
     [
         ("being_restored", {"code": 4503, "reason": "IDE session not active"}),
+        ("woken_armed", {"code": 4503, "reason": "IDE session not active"}),
+        ("woken_cleared", {"code": 4503, "reason": "IDE session not active"}),
+        ("resumed_armed", {"code": 4503, "reason": "IDE session not active"}),
+        ("woken_created", {"code": 4503, "reason": "IDE session not active"}),
         (
             "released_past_its_mark",
             {"code": 4409, "reason": "Workspace lifecycle fenced"},

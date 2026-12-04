@@ -2883,12 +2883,9 @@ async def released_past_its_process_stage(database, actor, monkeypatch):
     return case
 
 
-async def what_the_ide_gets(database, case, actor, monkeypatch):
-    """The person's IDE for the Session as its row is now: the status GET's
-    answer, the proxy's target and the websocket, through the production
-    route functions and proxy service."""
-    import websockets
-
+def browser_ide(database, case, actor, monkeypatch):
+    """The production proxy service for the Session, and its status GET
+    (``GET /api/persistent/threads/{thread_id}/ide``) on the row as it is."""
     from orchestrator.routers.thread_files import get_thread_ide_status
     from orchestrator.services import ide_proxy
 
@@ -2897,6 +2894,57 @@ async def what_the_ide_gets(database, case, actor, monkeypatch):
     service = ide_proxy.IdeProxyService()
     service.connect(database, case.provisioner)
     monkeypatch.setattr(ide_proxy, "ide_proxy_service", service)
+    user = {"id": str(actor["id"]), "is_approved": True}
+
+    async def status():
+        return await get_thread_ide_status(
+            case.thread_id,
+            object(),
+            dependencies=SimpleNamespace(
+                store=database,
+                require_thread_owner=AsyncMock(
+                    return_value=(user, await database.get_thread(case.thread_id))
+                ),
+            ),
+        )
+
+    return SimpleNamespace(service=service, user=user, status=status)
+
+
+def enforce_the_ide_credential(case):
+    """The Session's current Pod runs a code-server that enforces its
+    credential (the fake cluster's Pod spec carries none)."""
+    from orchestrator.services.ide_credentials import (
+        IDE_CREDENTIAL_ENV,
+        ide_credential,
+    )
+
+    pod = case.cluster.objects["pod"]
+    pod.spec.containers = [
+        SimpleNamespace(
+            env=[
+                SimpleNamespace(
+                    name=IDE_CREDENTIAL_ENV,
+                    value=ide_credential(
+                        namespace="agent-workspaces",
+                        owner_kind="session",
+                        owner_id=case.thread_id,
+                        pod_name=pod.metadata.name,
+                    ),
+                )
+            ]
+        )
+    ]
+
+
+async def what_the_ide_gets(database, case, actor, monkeypatch):
+    """The person's IDE for the Session as its row is now: the status GET's
+    answer, the proxy's target and the websocket, through the production
+    route functions and proxy service."""
+    import websockets
+
+    ide = browser_ide(database, case, actor, monkeypatch)
+    service, user = ide.service, ide.user
     connected = []
 
     @asynccontextmanager
@@ -2909,19 +2957,9 @@ async def what_the_ide_gets(database, case, actor, monkeypatch):
         "orchestrator.services.ssh_helpers.orchestrator_can_reach",
         lambda _host: True,
     )
-    user = {"id": str(actor["id"]), "is_approved": True}
 
     before = await idle_protocol.rows(database, case)
-    status = await get_thread_ide_status(
-        case.thread_id,
-        object(),
-        dependencies=SimpleNamespace(
-            store=database,
-            require_thread_owner=AsyncMock(
-                return_value=(user, await database.get_thread(case.thread_id))
-            ),
-        ),
-    )
+    status = await ide.status()
     # The GET is a read.
     assert await idle_protocol.rows(database, case) == before
     target = await service.resolve_target(case.thread_id)
@@ -2983,30 +3021,9 @@ async def test_the_ide_of_a_session_is_not_served_while_it_is_restored_released_
 async def test_the_ide_of_a_ready_session_is_served_and_takes_its_lease(
     database, actor, monkeypatch
 ):
-    from orchestrator.services.ide_credentials import (
-        IDE_CREDENTIAL_ENV,
-        ide_credential,
-    )
-
     case = await idle_case(database, actor, monkeypatch)
     monkeypatch.setenv("IDE_CREDENTIAL_KEY", "test-root-key")
-    pod = case.cluster.objects["pod"]
-    # The Pod's code-server enforces the Session's credential.
-    pod.spec.containers = [
-        SimpleNamespace(
-            env=[
-                SimpleNamespace(
-                    name=IDE_CREDENTIAL_ENV,
-                    value=ide_credential(
-                        namespace="agent-workspaces",
-                        owner_kind="session",
-                        owner_id=case.thread_id,
-                        pod_name=pod.metadata.name,
-                    ),
-                )
-            ]
-        )
-    ]
+    enforce_the_ide_credential(case)
 
     ide = await what_the_ide_gets(database, case, actor, monkeypatch)
 
@@ -3023,3 +3040,78 @@ async def test_the_ide_of_a_ready_session_is_served_and_takes_its_lease(
         case.pod_uid,
     )
     assert lease["closed_at"] is not None
+
+
+# The writers of a wake's restore, in the order the ensure calls them.
+RESTORE_WRITERS = (
+    "prepare_stateless_thread_workspace_creation",
+    "clear_stateless_thread_workspace_runtime_for_recreation",
+    "claim_stateless_thread_workspace_creation_attempt",
+    "publish_stateless_thread_workspace_runtime",
+    "complete_stateless_thread_workspace_creation",
+)
+
+
+@pytest.mark.asyncio
+async def test_the_ide_status_is_restoring_from_the_wake_until_the_files_are_back(
+    database, actor, monkeypatch
+):
+    case = await asleep_session(database, actor, monkeypatch)
+    restored_pods_have_their_own_host_key(monkeypatch)
+    ide = browser_ide(database, case, actor, monkeypatch)
+    seen = []
+
+    async def look():
+        """What the person's IDE is told now, beside the row it is told it of."""
+        thread = await database.get_thread(case.thread_id)
+        workspace = metadata(thread)["workspace_container"]
+        creation = workspace.get("_runtime_creation") or {}
+        answer = await ide.status()
+        if answer["status"] != "active":
+            assert answer["code_server_url"] is None
+        stage = (
+            thread["status"],
+            workspace["status"],
+            creation.get("mode"),
+            answer["status"],
+        )
+        if not seen or seen[-1] != stage:
+            seen.append(stage)
+
+    # The IDE looks right after each writer of the restore has committed.
+    for name in RESTORE_WRITERS:
+        original = getattr(type(database), name)
+
+        async def looking(self, *args, _original=original, **kwargs):
+            result = await _original(self, *args, **kwargs)
+            await look()
+            return result
+
+        monkeypatch.setattr(type(database), name, looking)
+
+    await look()
+    await admit(database, case)
+    await look()
+    passes = await end_resume.ensure_passes(case, database)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    enforce_the_ide_credential(case)
+    await look()
+
+    assert seen == [
+        # Asleep, then woken by the message (the Session is ``created``):
+        # nothing is bringing the files back yet, and the IDE starts nothing
+        # (V4).
+        ("suspended", "suspended", None, "unavailable"),
+        ("created", "suspended", None, "unavailable"),
+        # The wake's ensure armed a restore that replaces the released Pod.
+        ("created", "suspended", "restore", "restoring"),
+        # The released Pod's runtime cleared; then the creation claimed.
+        ("created", "deleted", "restore", "restoring"),
+        # The new Pod created and published.
+        ("created", "created", "restore", "restoring"),
+        # The new Pod is Ready; its files are being extracted.
+        ("created", "restoring", None, "restoring"),
+        # The files are back.
+        ("created", "ready", None, "active"),
+    ]
+    case.suspension._extract_snapshot.assert_awaited_once()

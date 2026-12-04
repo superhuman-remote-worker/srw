@@ -99,6 +99,29 @@ def _stateless_stop_marked(metadata: Any) -> bool:
         return True
 
 
+def _session_files_on_their_way_back(workspace: Any) -> bool:
+    """The Session's workspace record at a stage of a restore into a new Pod.
+
+    A ``restore`` creation armed on the asleep record (a wake) or on the
+    deleted one (a Resume, or a wake once the released Pod's runtime is
+    cleared), the new Pod ``created``, all with the restore marker; then
+    ``restoring`` until the extract publishes the record ready. The asleep
+    record without an armed creation is not one: nothing brings it back yet.
+    """
+    if not isinstance(workspace, dict):
+        return False
+    status = workspace.get("status")
+    if status == "restoring":
+        return True
+    creation = workspace.get("_runtime_creation")
+    return (
+        status in {"suspended", "deleted", "created"}
+        and workspace.get("_snapshot_restore_required") is True
+        and isinstance(creation, dict)
+        and creation.get("mode") == "restore"
+    )
+
+
 def _vm_thread_ide_url(thread_id: str, lease_id: str) -> str:
     base = os.environ.get("IDE_PROXY_BASE_URL", "http://localhost:8085").rstrip("/")
     return (
@@ -461,12 +484,12 @@ async def get_thread_ide_status(
         return {"status": "restoring", "code_server_url": None, "gitea_url": gitea_url}
 
     # A stateless Session's files are being brought back into a new Pod (a
-    # wake or a Resume): its record says "restoring" until the extract
-    # publishes it ready. The IDE does not wait for it or start it, and a
+    # wake or a Resume), from the restore's arming until the extract publishes
+    # the record ready. The IDE does not wait for it or start it, and a
     # Session that is ended or stopped is not being restored for anyone.
     if (
         thread.get("execution_lane") == "stateless"
-        and ws_ctx.get("status") == "restoring"
+        and _session_files_on_their_way_back(ws_ctx)
         and thread.get("status") != "ended"
         and not _stateless_stop_marked(metadata)
     ):
