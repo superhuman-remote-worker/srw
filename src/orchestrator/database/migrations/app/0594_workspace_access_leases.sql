@@ -13,6 +13,8 @@
 -- locks:         none on existing tables
 -- transactional: yes
 
+BEGIN;
+
 CREATE TABLE public.workspace_access_leases (
     id                  UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     owner_kind          TEXT NOT NULL CHECK (owner_kind IN ('job', 'thread')),
@@ -29,3 +31,5 @@ CREATE TABLE public.workspace_access_leases (
 
 CREATE INDEX workspace_access_leases_owner_idx
     ON public.workspace_access_leases (owner_kind, owner_id, expires_at);
+
+COMMIT;
