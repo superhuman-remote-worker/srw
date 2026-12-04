@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -409,3 +410,359 @@ async def test_present_falsey_stop_marker_refuses_admin_unpark(marker_key, value
         )
 
     assert exc.value.status_code == 409
+
+
+# The browser IDE of a Session while its workspace is being restored, released
+# or asleep. The status GET, the websocket and the proxy service run their
+# production code; the Session's row (a plain dictionary) and the cluster's read
+# of its Pod are the only fakes. The IDE never wakes a Session and its GET stays
+# a read.
+
+_LIVE_SESSION_URL = (
+    "https://srw.test/api/ide/thread-a/proxy/?folder=/home/agent-host/workspace"
+)
+
+
+def _session(shape):
+    """``_valid_sandbox_thread`` in one of the shapes a Session can have.
+
+    ``being_restored``: a wake's restore published the new Pod with
+    ``restoring``; ``released_before_its_mark`` / ``released_past_its_mark``: an
+    idle release is pending (Begin leaves the Session ``suspended``), its Pod
+    still ``ready``; ``released_past_its_process_stage``: process zero is
+    recorded; ``asleep``: what a finished release leaves; ``old_restore_marker``:
+    ``ready`` with the marker, as restores before 2026-09 left it.
+    """
+    thread = _valid_sandbox_thread()
+    metadata = thread["metadata"]
+    workspace = metadata["workspace_container"]
+    if shape == "being_restored":
+        workspace.update({"status": "restoring", "_snapshot_restore_required": True})
+    elif shape == "asleep":
+        thread["status"] = "suspended"
+        workspace.update({"status": "suspended", "_snapshot_restore_required": True})
+    elif shape.startswith("released_"):
+        thread["status"] = "suspended"
+        metadata["_stateless_workspace_retirement_pending"] = True
+        metadata["_stateless_claim_retirement"] = {
+            "terminal_token": 3,
+            "disposition": "suspended",
+            "process_stage_started": shape != "released_before_its_mark",
+            "runtime_incarnation": workspace["_runtime_incarnation"],
+        }
+        if shape == "released_past_its_process_stage":
+            workspace["status"] = "retiring_process_zero"
+    elif shape == "old_restore_marker":
+        workspace["_snapshot_restore_required"] = True
+    else:
+        assert shape == "ready"
+    return thread
+
+
+def _session_pod(thread):
+    """The cluster's view of the Session's Pod; it enforces its credential."""
+    from orchestrator.services.ide_credentials import (
+        IDE_CREDENTIAL_ENV,
+        ide_credential,
+    )
+
+    workspace = thread["metadata"]["workspace_container"]
+    credential = ide_credential(
+        namespace="agent-workspaces",
+        owner_kind="session",
+        owner_id=thread["id"],
+        pod_name=workspace["pod_name"],
+    )
+    return SimpleNamespace(
+        metadata=SimpleNamespace(
+            name=workspace["pod_name"],
+            namespace="agent-workspaces",
+            uid=workspace["_runtime_incarnation"],
+            deletion_timestamp=None,
+            labels={
+                "srw/thread-id": thread["id"],
+                "app": "srw-workspace",
+                "srw/component": "thread-workspace",
+                "srw.io/component": "agent-workspace",
+            },
+        ),
+        status=SimpleNamespace(
+            phase="Running",
+            pod_ip=workspace["pod_ip"],
+            container_statuses=[SimpleNamespace(ready=True)],
+        ),
+        spec=SimpleNamespace(
+            containers=[
+                SimpleNamespace(
+                    env=[SimpleNamespace(name=IDE_CREDENTIAL_ENV, value=credential)]
+                )
+            ]
+        ),
+    )
+
+
+@pytest.fixture
+def session_ide(monkeypatch):
+    """The production proxy service over one Session row and its Pod."""
+    from orchestrator.services import ide_proxy
+
+    monkeypatch.setenv("IDE_CREDENTIAL_KEY", "test-root-key")
+    monkeypatch.setenv("IDE_PROXY_BASE_URL", "https://srw.test")
+    state = SimpleNamespace(thread=None)
+    # Reads only: the proxy service has nothing else to call.
+    db = SimpleNamespace(
+        get_job=AsyncMock(return_value=None),
+        get_thread=AsyncMock(side_effect=lambda _id: state.thread),
+    )
+    read_pod = MagicMock(side_effect=lambda **_: _session_pod(state.thread))
+    service = ide_proxy.IdeProxyService()
+    service.connect(
+        db,
+        SimpleNamespace(
+            is_available=True,
+            _namespace="agent-workspaces",
+            _core_api=SimpleNamespace(read_namespaced_pod=read_pod),
+        ),
+    )
+    monkeypatch.setattr(ide_proxy, "ide_proxy_service", service)
+    return SimpleNamespace(state=state, db=db, read_pod=read_pod, service=service)
+
+
+async def _ide_status(session_ide, thread):
+    """``GET /api/persistent/threads/{thread_id}/ide`` for ``thread``."""
+    from orchestrator.routers.thread_files import get_thread_ide_status
+
+    session_ide.state.thread = thread
+    return await get_thread_ide_status(
+        thread["id"],
+        MagicMock(),
+        # A store without attributes: the GET may call nothing on it.
+        dependencies=SimpleNamespace(
+            store=SimpleNamespace(),
+            require_thread_owner=AsyncMock(return_value=({"id": "u"}, thread)),
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_status_of_a_session_being_restored_is_restoring(
+    session_ide,
+):
+    answer = await _ide_status(session_ide, _session("being_restored"))
+
+    assert answer == {
+        "status": "restoring",
+        "code_server_url": None,
+        "gitea_url": None,
+    }
+    # A read of the row the owner gate returned: nothing resolved or started.
+    session_ide.db.get_thread.assert_not_awaited()
+    session_ide.read_pod.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "who", ["deleted_while_restoring", "ended", "claim_loss_hold", "pinned"]
+)
+async def test_thread_ide_status_of_a_restoring_record_is_restoring_only_for_a_live_session(
+    session_ide, who
+):
+    thread = _session("being_restored")
+    metadata = thread["metadata"]
+    if who == "deleted_while_restoring":
+        # A permanent Delete of a Session whose restore has not finished.
+        thread["status"] = "ended"
+        metadata["_stateless_workspace_retirement_pending"] = True
+        metadata["_stateless_claim_retirement"] = {
+            "terminal_token": 3,
+            "permanent": True,
+        }
+    elif who == "ended":
+        thread["status"] = "ended"
+    elif who == "claim_loss_hold":
+        metadata["_stateless_claim_loss_hold"] = {"since": "2026-12-04T00:00:00Z"}
+    else:
+        thread["execution_lane"] = "pinned"
+
+    answer = await _ide_status(session_ide, thread)
+
+    assert answer == {
+        "status": "unavailable",
+        "code_server_url": None,
+        "gitea_url": None,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "shape", ["released_past_its_mark", "released_past_its_process_stage"]
+)
+async def test_thread_ide_status_of_a_session_whose_release_is_past_its_mark_is_unavailable(
+    session_ide, shape
+):
+    answer = await _ide_status(session_ide, _session(shape))
+
+    assert answer["status"] == "unavailable"
+    assert answer["code_server_url"] is None
+    session_ide.read_pod.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_status_of_a_session_whose_release_has_not_reached_its_mark_is_unavailable(
+    session_ide,
+):
+    # Today's answer: from Begin on the Session is ``suspended`` with a stop
+    # marker, and the proxy does not serve its still-live Pod.
+    answer = await _ide_status(session_ide, _session("released_before_its_mark"))
+
+    assert answer["status"] == "unavailable"
+    assert answer["code_server_url"] is None
+    session_ide.read_pod.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_status_of_an_asleep_session_is_unavailable(session_ide):
+    answer = await _ide_status(session_ide, _session("asleep"))
+
+    assert answer == {
+        "status": "unavailable",
+        "code_server_url": None,
+        "gitea_url": None,
+    }
+    session_ide.read_pod.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_status_with_an_old_restore_marker_is_still_active(
+    session_ide,
+):
+    answer = await _ide_status(session_ide, _session("old_restore_marker"))
+
+    assert answer == {
+        "status": "active",
+        "code_server_url": _LIVE_SESSION_URL,
+        "source": "live_workspace",
+        "gitea_url": None,
+    }
+    session_ide.read_pod.assert_called()
+
+
+@pytest.mark.asyncio
+async def test_thread_ide_status_of_a_ready_session_is_active(session_ide):
+    answer = await _ide_status(session_ide, _session("ready"))
+
+    assert answer == {
+        "status": "active",
+        "code_server_url": _LIVE_SESSION_URL,
+        "source": "live_workspace",
+        "gitea_url": None,
+    }
+
+
+class _EmptyUpstream:
+    async def send(self, _message):
+        return None
+
+    def __aiter__(self):
+        async def empty():
+            if False:
+                yield None
+
+        return empty()
+
+
+async def _open_the_ide(session_ide, monkeypatch, thread):
+    """The browser IDE's websocket to the Session, through the production
+    route and proxy service; the lease store and code-server are fakes."""
+    from orchestrator.routers.ide import ide_proxy_ws
+    from orchestrator.services import ide_access_lease
+
+    session_ide.state.thread = thread
+    acquire = AsyncMock(return_value="44444444-4444-4444-8444-444444444444")
+    monkeypatch.setattr(ide_access_lease, "acquire_access_lease", acquire)
+    monkeypatch.setattr(ide_access_lease, "close_access_lease", AsyncMock())
+    monkeypatch.setattr(ide_access_lease, "prune_access_leases", AsyncMock())
+    connected = []
+
+    @asynccontextmanager
+    async def connect(url, **_kwargs):
+        connected.append(url)
+        yield _EmptyUpstream()
+
+    ws = MagicMock()
+    ws.url.query = ""
+    ws.accept = AsyncMock()
+    ws.close = AsyncMock()
+    ws.receive = AsyncMock(return_value={"type": "websocket.disconnect"})
+    ws.send_text = AsyncMock()
+    ws.send_bytes = AsyncMock()
+    with (
+        patch(
+            "orchestrator.services.ssh_helpers.orchestrator_can_reach",
+            return_value=True,
+        ),
+        patch("websockets.connect", side_effect=connect),
+    ):
+        await ide_proxy_ws(
+            ws,
+            thread["id"],
+            "",
+            dependencies=_ide_dependencies(
+                session_ide.db,
+                session_ide.service,
+                resolve_ws_user=AsyncMock(
+                    return_value={"id": "u", "is_approved": True}
+                ),
+                user_can_access_ide_entity=AsyncMock(return_value=True),
+            ),
+        )
+    return ws, acquire, connected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shape", "close"),
+    [
+        ("being_restored", {"code": 4503, "reason": "IDE session not active"}),
+        (
+            "released_past_its_mark",
+            {"code": 4409, "reason": "Workspace lifecycle fenced"},
+        ),
+        (
+            "released_past_its_process_stage",
+            {"code": 4409, "reason": "Workspace lifecycle fenced"},
+        ),
+        ("asleep", {"code": 4409, "reason": "Workspace lifecycle fenced"}),
+        (
+            "released_before_its_mark",
+            {"code": 4409, "reason": "Workspace lifecycle fenced"},
+        ),
+    ],
+)
+async def test_the_ide_websocket_takes_no_lease_on_a_session_it_does_not_serve(
+    session_ide, monkeypatch, shape, close
+):
+    ws, acquire, connected = await _open_the_ide(
+        session_ide, monkeypatch, _session(shape)
+    )
+
+    ws.accept.assert_not_awaited()
+    ws.close.assert_awaited_once_with(**close)
+    acquire.assert_not_awaited()
+    assert connected == []
+    session_ide.read_pod.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_the_ide_websocket_of_a_ready_session_takes_its_lease(
+    session_ide, monkeypatch
+):
+    ws, acquire, connected = await _open_the_ide(
+        session_ide, monkeypatch, _session("ready")
+    )
+
+    ws.accept.assert_awaited_once()
+    acquire.assert_awaited_once()
+    assert acquire.await_args.kwargs["owner_kind"] == "thread"
+    assert acquire.await_args.kwargs["owner_id"] == "thread-a"
+    assert connected == ["ws://10.42.0.25:38080/"]

@@ -1236,6 +1236,173 @@ class TestKubernetesIdeProxyAuthority:
 
         assert IdeProxyService._classify_target(ctx) == expected
 
+    # A stateless Session's own workspace Pod while it is restored, released or
+    # asleep: the proxy serves it only while the Session serves that Pod.
+
+    _GENERATION = "66666666-6666-4666-8666-666666666666"
+
+    def _session(
+        self,
+        *,
+        status="awaiting_user",
+        workspace_status="ready",
+        marker=False,
+        release=None,
+    ) -> dict:
+        """A stateless Session row; ``release`` is ``"before_its_mark"`` or
+        ``"past_its_mark"`` for a pending idle release (Begin leaves the
+        Session ``suspended``)."""
+
+        workspace = self._runtime(
+            scope="workspace_container", entity_id=self._THREAD_ID
+        )
+        workspace.update(
+            {
+                "status": workspace_status,
+                "port": 30022,
+                "_canvas_workspace_generation": self._GENERATION,
+            }
+        )
+        if marker:
+            workspace["_snapshot_restore_required"] = True
+        metadata = {
+            "config_override": {"workspace": {"backend": "sandbox"}},
+            "workspace_container": workspace,
+            "_workspace_binding": {
+                "generation": self._GENERATION,
+                "kind": "remote",
+                "backing_id": f"k8s-pod:agent-workspaces:{self._RUNTIME_A}",
+                "ssh_host_key_fingerprint": "SHA256:trusted",
+            },
+        }
+        if release is not None:
+            metadata["_stateless_workspace_retirement_pending"] = True
+            metadata["_stateless_claim_retirement"] = {
+                "terminal_token": 3,
+                "disposition": "suspended",
+                "process_stage_started": release == "past_its_mark",
+                "runtime_incarnation": self._RUNTIME_A,
+            }
+        return {
+            "id": self._THREAD_ID,
+            "status": status,
+            "execution_lane": "stateless",
+            "metadata": metadata,
+        }
+
+    def _session_service(self, row):
+        return self._service(
+            thread=row,
+            pod=self._pod(
+                owner_kind="thread",
+                entity_id=self._THREAD_ID,
+                scope="workspace_container",
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_session_workspace_being_restored_is_not_served(self):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        # A restore publishes the new Pod's address with ``restoring``; its
+        # files are not there until the extract publishes ``ready``.
+        row = self._session(status="active", workspace_status="restoring", marker=True)
+        service, core_api = self._session_service(row)
+
+        assert IdeProxyService._classify_target(row["metadata"]) == (
+            "fenced",
+            None,
+            None,
+            None,
+        )
+        assert await service.resolve_target(self._THREAD_ID) is None
+        core_api.read_namespaced_pod.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("workspace_status", ["retiring_process_zero", "ready"])
+    async def test_the_ide_of_a_session_whose_release_is_past_its_mark_is_not_served(
+        self, workspace_status
+    ):
+        # Past its mark the Pod's processes are stopped (or about to be) and
+        # the Pod is captured and deleted; the record says ``ready`` until the
+        # process stage records process zero.
+        row = self._session(
+            status="suspended",
+            workspace_status=workspace_status,
+            release="past_its_mark",
+        )
+        service, core_api = self._session_service(row)
+
+        assert await service.resolve_target(self._THREAD_ID) is None
+        core_api.read_namespaced_pod.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_ide_of_a_session_whose_release_has_not_reached_its_mark_is_not_served(
+        self,
+    ):
+        # Today's answer: the Session is ``suspended`` with a stop marker from
+        # Begin on, so the proxy does not serve its still-live Pod.
+        row = self._session(status="suspended", release="before_its_mark")
+        service, core_api = self._session_service(row)
+
+        assert await service.resolve_target(self._THREAD_ID) is None
+        core_api.read_namespaced_pod.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_an_asleep_session_workspace_is_not_served(self):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        row = self._session(
+            status="suspended", workspace_status="suspended", marker=True
+        )
+        service, core_api = self._session_service(row)
+
+        assert IdeProxyService._classify_target(row["metadata"]) == (
+            "fenced",
+            None,
+            None,
+            None,
+        )
+        assert await service.resolve_target(self._THREAD_ID) is None
+        core_api.read_namespaced_pod.assert_not_called()
+
+    async def _assert_the_session_workspace_is_served(self, row):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        service, core_api = self._session_service(row)
+
+        assert IdeProxyService._classify_target(row["metadata"]) == (
+            "k8s",
+            "workspace_container",
+            row["metadata"]["workspace_container"],
+            None,
+        )
+        target = await service.resolve_target(self._THREAD_ID)
+        assert target is not None
+        assert (target.backend, target.scope, target.owner_kind) == (
+            "k8s",
+            "workspace_container",
+            "thread",
+        )
+        assert target.host == self._POD_IP
+        core_api.read_namespaced_pod.assert_called_once_with(
+            name=f"ws-thread-{self._THREAD_ID[:12]}",
+            namespace="agent-workspaces",
+            _request_timeout=(5.0, 10.0),
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_session_workspace_with_an_old_restore_marker_is_still_served(
+        self,
+    ):
+        # A restore before 2026-09 left ``ready`` with the marker; nothing can
+        # clear it and its Pod serves (ruling V51).
+        await self._assert_the_session_workspace_is_served(self._session(marker=True))
+
+    @pytest.mark.asyncio
+    async def test_a_ready_session_workspace_is_served(self):
+        await self._assert_the_session_workspace_is_served(self._session())
+
 
 class TestVmIdeProxyAuthority:
     """A guest-bound target never downgrades to a launcher HTTP address."""

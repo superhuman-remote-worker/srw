@@ -90,6 +90,15 @@ def _vm_thread(thread: dict[str, Any]) -> bool:
     )
 
 
+def _stateless_stop_marked(metadata: Any) -> bool:
+    """A stop marker (End's or an idle release's retirement, a claim loss) is
+    present; a malformed metadata root counts as one."""
+    try:
+        return bool(stateless_stop_markers(metadata))
+    except RuntimeError:
+        return True
+
+
 def _vm_thread_ide_url(thread_id: str, lease_id: str) -> str:
     base = os.environ.get("IDE_PROXY_BASE_URL", "http://localhost:8085").rstrip("/")
     return (
@@ -448,6 +457,18 @@ async def get_thread_ide_status(
     if ws_ctx.get("status") in ("provisioning", "pending") or vm_ctx.get("status") in (
         "provisioning",
         "pending",
+    ):
+        return {"status": "restoring", "code_server_url": None, "gitea_url": gitea_url}
+
+    # A stateless Session's files are being brought back into a new Pod (a
+    # wake or a Resume): its record says "restoring" until the extract
+    # publishes it ready. The IDE does not wait for it or start it, and a
+    # Session that is ended or stopped is not being restored for anyone.
+    if (
+        thread.get("execution_lane") == "stateless"
+        and ws_ctx.get("status") == "restoring"
+        and thread.get("status") != "ended"
+        and not _stateless_stop_marked(metadata)
     ):
         return {"status": "restoring", "code_server_url": None, "gitea_url": gitea_url}
 

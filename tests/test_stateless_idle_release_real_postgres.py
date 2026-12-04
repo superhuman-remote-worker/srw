@@ -2840,3 +2840,180 @@ async def test_the_ide_of_a_session_whose_release_passed_its_mark_is_closed(
     [lease] = await session_leases(database, case)
     assert lease["closed_at"] is not None
     assert_still_past_its_mark(await database.get_thread(case.thread_id), token)
+
+
+# The browser IDE of a Session while its workspace is released, asleep or
+# being restored (Task 7): the status GET, the proxy service and the websocket
+# run their production code on the rows the production writers left; the
+# cluster and code-server are the fakes. The IDE wakes nothing (V4).
+
+
+async def released_before_its_mark(database, actor, monkeypatch):
+    case = await idle_case(database, actor, monkeypatch)
+    await idle_protocol.begin_idle(database, case)
+    return case
+
+
+async def released_past_its_mark(database, actor, monkeypatch):
+    """Marked, the process stage not yet recorded: the record says ``ready``."""
+    case = await idle_case(database, actor, monkeypatch)
+    token = (await idle_protocol.begin_idle(database, case))["terminal_token"]
+    assert await database.mark_stateless_thread_idle_release_process_stage(
+        case.thread_id, terminal_token=token
+    )
+    return case
+
+
+async def released_past_its_process_stage(database, actor, monkeypatch):
+    case = await idle_case(database, actor, monkeypatch)
+    token = (await idle_protocol.begin_idle(database, case))["terminal_token"]
+    await idle_protocol.stop_processes(database, case, token)
+    assert (
+        metadata(await database.get_thread(case.thread_id))["workspace_container"][
+            "status"
+        ]
+        == "retiring_process_zero"
+    )
+    return case
+
+
+async def what_the_ide_gets(database, case, actor, monkeypatch):
+    """The person's IDE for the Session as its row is now: the status GET's
+    answer, the proxy's target and the websocket, through the production
+    route functions and proxy service."""
+    import websockets
+
+    from orchestrator.routers.thread_files import get_thread_ide_status
+    from orchestrator.services import ide_proxy
+
+    monkeypatch.setenv("IDE_CREDENTIAL_KEY", "test-root-key")
+    monkeypatch.setenv("IDE_PROXY_BASE_URL", "https://srw.test")
+    service = ide_proxy.IdeProxyService()
+    service.connect(database, case.provisioner)
+    monkeypatch.setattr(ide_proxy, "ide_proxy_service", service)
+    connected = []
+
+    @asynccontextmanager
+    async def connect(url, **_kwargs):
+        connected.append(url)
+        yield ide_lease_tests._Upstream()
+
+    monkeypatch.setattr(websockets, "connect", connect)
+    monkeypatch.setattr(
+        "orchestrator.services.ssh_helpers.orchestrator_can_reach",
+        lambda _host: True,
+    )
+    user = {"id": str(actor["id"]), "is_approved": True}
+
+    before = await idle_protocol.rows(database, case)
+    status = await get_thread_ide_status(
+        case.thread_id,
+        object(),
+        dependencies=SimpleNamespace(
+            store=database,
+            require_thread_owner=AsyncMock(
+                return_value=(user, await database.get_thread(case.thread_id))
+            ),
+        ),
+    )
+    # The GET is a read.
+    assert await idle_protocol.rows(database, case) == before
+    target = await service.resolve_target(case.thread_id)
+    ws = ide_lease_tests._ws()
+    await ide_routes.ide_proxy_ws(
+        ws,
+        case.thread_id,
+        "",
+        dependencies=IdeDependencies(
+            store=database,
+            ide_sessions=SimpleNamespace(),
+            ide_proxy=service,
+            resolve_ws_user=AsyncMock(return_value=user),
+            user_can_access_ide_entity=AsyncMock(return_value=True),
+            log_security_event=AsyncMock(),
+        ),
+    )
+    return SimpleNamespace(status=status, target=target, ws=ws, connected=connected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shape", "status", "close"),
+    [
+        pytest.param(restore_not_finished, "restoring", 4503, id="being_restored"),
+        pytest.param(released_past_its_mark, "unavailable", 4409, id="past_its_mark"),
+        pytest.param(
+            released_past_its_process_stage,
+            "unavailable",
+            4409,
+            id="past_its_process_stage",
+        ),
+        pytest.param(asleep_session, "unavailable", 4409, id="asleep"),
+        pytest.param(
+            released_before_its_mark, "unavailable", 4409, id="before_its_mark"
+        ),
+    ],
+)
+async def test_the_ide_of_a_session_is_not_served_while_it_is_restored_released_or_asleep(
+    database, actor, monkeypatch, shape, status, close
+):
+    case = await shape(database, actor, monkeypatch)
+    thread_before = await database.get_thread(case.thread_id)
+
+    ide = await what_the_ide_gets(database, case, actor, monkeypatch)
+
+    assert ide.status["status"] == status
+    assert ide.status["code_server_url"] is None
+    assert ide.target is None
+    ide.ws.accept.assert_not_awaited()
+    assert ide.ws.close.await_args_list[0].kwargs["code"] == close
+    assert ide.connected == []
+    assert await session_leases(database, case) == []
+    # Nothing was woken, cancelled or started.
+    assert await database.get_thread(case.thread_id) == thread_before
+
+
+@pytest.mark.asyncio
+async def test_the_ide_of_a_ready_session_is_served_and_takes_its_lease(
+    database, actor, monkeypatch
+):
+    from orchestrator.services.ide_credentials import (
+        IDE_CREDENTIAL_ENV,
+        ide_credential,
+    )
+
+    case = await idle_case(database, actor, monkeypatch)
+    monkeypatch.setenv("IDE_CREDENTIAL_KEY", "test-root-key")
+    pod = case.cluster.objects["pod"]
+    # The Pod's code-server enforces the Session's credential.
+    pod.spec.containers = [
+        SimpleNamespace(
+            env=[
+                SimpleNamespace(
+                    name=IDE_CREDENTIAL_ENV,
+                    value=ide_credential(
+                        namespace="agent-workspaces",
+                        owner_kind="session",
+                        owner_id=case.thread_id,
+                        pod_name=pod.metadata.name,
+                    ),
+                )
+            ]
+        )
+    ]
+
+    ide = await what_the_ide_gets(database, case, actor, monkeypatch)
+
+    assert ide.status["status"] == "active"
+    assert ide.status["code_server_url"].startswith(
+        f"https://srw.test/api/ide/{case.thread_id}/proxy/"
+    )
+    assert (ide.target.backend, ide.target.scope) == ("k8s", "workspace_container")
+    ide.ws.accept.assert_awaited_once()
+    assert ide.connected == [f"ws://{case.pod_ip}:38080/"]
+    [lease] = await session_leases(database, case)
+    assert (lease["access_kind"], lease["runtime_incarnation"]) == (
+        "ide",
+        case.pod_uid,
+    )
+    assert lease["closed_at"] is not None
