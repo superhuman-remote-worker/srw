@@ -49524,6 +49524,12 @@ class PostgresDB:
                         work=work,
                         claim_debt=bool(claim_losses) or loss_hold is not None,
                         idle_wait_seconds=int(idle_wait_seconds or 0),
+                        # The row's kind was checked above (``incompatible``).
+                        queue_lease_token=(
+                            int(queue["lease_token"] or 0)
+                            if queue is not None
+                            else None
+                        ),
                     )
                     if refusal is not None:
                         return {"state": "busy", "reason": refusal}
@@ -49974,12 +49980,16 @@ class PostgresDB:
         work: dict[str, Any],
         claim_debt: bool,
         idle_wait_seconds: int,
+        queue_lease_token: int | None,
     ) -> str | None:
         """Why a waiting Session's Pod may not be released now, or None.
 
         Begin calls it under the thread's row lock, which an access lease also
         takes, so no IDE or SSH connection can open between this check and the
         fence. A release is optional: every doubt refuses it before any write.
+        ``queue_lease_token`` is the Session's queue row's token, None without
+        a row: a release needs a terminal token above zero, or it could never
+        be cancelled, marked or finished.
         """
         from orchestrator.services.workspace_access_leases import (
             read_access_state_on_conn,
@@ -49990,7 +50000,9 @@ class PostgresDB:
         workspace = metadata.get("workspace_container")
         binding = metadata.get("_workspace_binding")
         if (
-            not isinstance(workspace, dict)
+            queue_lease_token is None
+            or queue_lease_token + 1 <= 0
+            or not isinstance(workspace, dict)
             or not isinstance(binding, dict)
             or workspace.get("status") != "ready"
             or not workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY)
@@ -50454,6 +50466,17 @@ class PostgresDB:
                       metadata->'_stateless_claim_retirement'->>'disposition',
                       'ended'
                   )
+                  -- An idle release acknowledges no process stage before
+                  -- its point of no return, the mark that revokes leases.
+                  AND (
+                      COALESCE(
+                          metadata->'_stateless_claim_retirement'->>'disposition',
+                          'ended'
+                      ) <> 'suspended'
+                      OR metadata #>
+                          '{_stateless_claim_retirement,process_stage_started}'
+                          = 'true'::jsonb
+                  )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
                   AND metadata #>
@@ -50555,6 +50578,17 @@ class PostgresDB:
                   AND status::text = COALESCE(
                       metadata->'_stateless_claim_retirement'->>'disposition',
                       'ended'
+                  )
+                  -- An idle release acknowledges no process stage before
+                  -- its point of no return, the mark that revokes leases.
+                  AND (
+                      COALESCE(
+                          metadata->'_stateless_claim_retirement'->>'disposition',
+                          'ended'
+                      ) <> 'suspended'
+                      OR metadata #>
+                          '{_stateless_claim_retirement,process_stage_started}'
+                          = 'true'::jsonb
                   )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
@@ -50714,6 +50748,17 @@ class PostgresDB:
                       metadata->'_stateless_claim_retirement'->>'disposition',
                       'ended'
                   )
+                  -- An idle release acknowledges no process stage before
+                  -- its point of no return, the mark that revokes leases.
+                  AND (
+                      COALESCE(
+                          metadata->'_stateless_claim_retirement'->>'disposition',
+                          'ended'
+                      ) <> 'suspended'
+                      OR metadata #>
+                          '{_stateless_claim_retirement,process_stage_started}'
+                          = 'true'::jsonb
+                  )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
                   AND metadata #>
@@ -50845,6 +50890,17 @@ class PostgresDB:
                   AND status::text = COALESCE(
                       metadata->'_stateless_claim_retirement'->>'disposition',
                       'ended'
+                  )
+                  -- An idle release acknowledges no process stage before
+                  -- its point of no return, the mark that revokes leases.
+                  AND (
+                      COALESCE(
+                          metadata->'_stateless_claim_retirement'->>'disposition',
+                          'ended'
+                      ) <> 'suspended'
+                      OR metadata #>
+                          '{_stateless_claim_retirement,process_stage_started}'
+                          = 'true'::jsonb
                   )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
