@@ -3685,11 +3685,14 @@ workspace:
   #     Resume has tried, it can be neither ended nor deleted; a job that is
   #     held after its Pod died without a volume answers 409 on Resume.
   #     Setting the value back to false lets them be restored.
-  #   * on → off: by the code (not yet seen on a cluster), a Session with a
-  #     volume that is ended and resumed, and a job whose idle Pod was
-  #     released, get a new Pod without their volume (the claim stays in the
-  #     cluster, unmounted), and a job held after its Pod died with a volume
-  #     fails on Resume. Set the value back to true before they are resumed.
+  #   * on → off: a Session with a volume that is ended and resumed gets a
+  #     new Pod WITHOUT its volume and starts with an empty home. Nothing
+  #     tells the person. The claim stays in the cluster, unmounted, and the
+  #     Session cannot be deleted permanently until that claim is removed.
+  #     By the code (not yet seen on a cluster), a job whose idle Pod was
+  #     released comes back the same way, and a job held after its Pod died
+  #     with a volume fails on Resume. Set the value back to true before
+  #     they are resumed.
   # The orchestrator logs an ERROR that names the workspace and this value
   # each time it refuses to restore a Session or to recover a held job's
   # workspace for this reason. A job's Resume that is refused with 409 is
