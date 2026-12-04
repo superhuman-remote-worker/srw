@@ -67,7 +67,7 @@
     "cytoscape": "^3.33.1",
     "cytoscape-fcose": "^2.2.0",
     "dexie": "^4.2.1",
-    "dompurify": "^3.4.17",
+    "dompurify": "^3.5.1",
     "express": "^5.1.0",
     "katex": "^0.16.47",
     "marked": "^17.0.3",
