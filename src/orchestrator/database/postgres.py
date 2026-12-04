@@ -49450,10 +49450,10 @@ class PostgresDB:
                         )
                     if disposition == "ended" and pending_disposition == "suspended":
                         # End or Delete takes a pending idle release over and
-                        # continues from the acknowledgements it recorded. A
-                        # non-forced End refuses pending work as it does for
-                        # any other Session; a forced End and a Delete do not.
-                        if not force and not permanent:
+                        # continues from the acknowledgements it recorded.
+                        # Without force, End and Delete refuse pending work as
+                        # they do for any other Session; only force skips it.
+                        if not force:
                             work = await _pending_work()
                             if _refuses_end(work):
                                 return _busy(work)
@@ -49928,13 +49928,12 @@ class PostgresDB:
                     revoke_execution_leases,
                 )
 
-                await revoke_execution_leases(
-                    conn,
-                    thread_id=thread_id,
-                    reason="session_end"
-                    if disposition == "ended"
-                    else "session_suspended",
-                )
+                # An idle release revokes at its process-stage mark instead:
+                # until then a cancel leaves the Pod serving with what it had.
+                if disposition == "ended":
+                    await revoke_execution_leases(
+                        conn, thread_id=thread_id, reason="session_end"
+                    )
                 return {
                     "state": "closed",
                     "terminal_token": terminal_token,
@@ -50108,8 +50107,14 @@ class PostgresDB:
 
         From here on the release cannot be cancelled: the process stage leaves
         the Pod ``retiring_process_zero``, which nothing returns to ``ready``.
-        True when set now or already set for this release.
+        So the Session's execution leases are revoked here, in the mark's own
+        transaction, and not at Begin. True when set now or already set for
+        this release; only the call that sets it revokes.
         """
+        from orchestrator.services.connector_credential_leases import (
+            revoke_execution_leases,
+        )
+
         async with self.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
@@ -50128,7 +50133,12 @@ class PostgresDB:
                     "'true'::jsonb, true) WHERE id = $1::uuid RETURNING id",
                     thread_id,
                 )
-                return updated is not None
+                if updated is None:
+                    return False
+                await revoke_execution_leases(
+                    conn, thread_id=thread_id, reason="session_suspended"
+                )
+                return True
 
     async def set_stateless_thread_idle_release_wake(
         self, conn: Any, thread_id: str, *, terminal_token: int
@@ -50136,7 +50146,8 @@ class PostgresDB:
         """Ask a release past its process stage to wake the Session at finish.
 
         Runs on the caller's connection and transaction; the caller holds the
-        thread's row lock.
+        thread's row lock. The write repeats the marker's guards, so even
+        without that lock it never lands on a release End took over.
         """
         row = await conn.fetchrow(
             "SELECT status::text AS status, execution_lane, metadata "
@@ -50149,10 +50160,28 @@ class PostgresDB:
         if marker.get("wake_after_release") is True:
             return True
         updated = await conn.fetchval(
-            "UPDATE threads SET metadata = jsonb_set(metadata, "
-            "'{_stateless_claim_retirement,wake_after_release}', "
-            "'true'::jsonb, true) WHERE id = $1::uuid RETURNING id",
+            """
+            UPDATE threads
+               SET metadata = jsonb_set(
+                   metadata,
+                   '{_stateless_claim_retirement,wake_after_release}',
+                   'true'::jsonb,
+                   true)
+             WHERE id = $1::uuid
+               AND execution_lane = 'stateless'
+               AND status = 'suspended'
+               AND metadata #> '{_stateless_workspace_retirement_pending}'
+                   = 'true'::jsonb
+               AND metadata #> '{_stateless_claim_retirement,terminal_token}'
+                   = to_jsonb($2::bigint)
+               AND metadata #>> '{_stateless_claim_retirement,disposition}'
+                   = 'suspended'
+               AND metadata #> '{_stateless_claim_retirement,process_stage_started}'
+                   = 'true'::jsonb
+            RETURNING id
+            """,
             thread_id,
+            terminal_token,
         )
         return updated is not None
 
@@ -50168,7 +50197,9 @@ class PostgresDB:
 
         The queue row stays ``done`` at the release's token, so input admission
         revives it as for any idle Session. False once the process stage has
-        started or when no such release is pending.
+        started, once the workspace has left ``ready`` or its residents were
+        retired (whoever did it: that is the point of no return), or when no
+        such release is pending.
         """
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("an idle release cancel names its reason")
@@ -50182,6 +50213,15 @@ class PostgresDB:
                 )
                 marker = _pending_idle_release_marker(row, terminal_token)
                 if marker is None or marker["process_stage_started"] is not False:
+                    return False
+                workspace = _strict_json_object(
+                    row["metadata"], label="thread metadata"
+                ).get("workspace_container")
+                if (
+                    not isinstance(workspace, dict)
+                    or workspace.get("status") != "ready"
+                    or marker.get("residents_retired") is True
+                ):
                     return False
                 updated = await connection.fetchval(
                     """
@@ -50267,38 +50307,9 @@ class PostgresDB:
                         or int(queue["lease_token"] or 0) != terminal_token
                     ):
                         return False
-                    pending_delivery_seq = await conn.fetchval(
-                        "SELECT max(message.seq) "
-                        "FROM thread_input_deliveries AS delivery "
-                        "JOIN thread_messages AS message "
-                        "  ON message.id = delivery.message_id "
-                        "WHERE delivery.thread_id = $1::uuid "
-                        "AND delivery.execution_lane = 'stateless' "
-                        "AND delivery.state IN "
-                        "('persisted', 'owned', 'queued', 'deferred') "
-                        "AND message.rewound_at IS NULL",
-                        thread_id,
-                    )
-                    revived = await conn.fetchval(
-                        "UPDATE run_queue SET "
-                        "input_seq = CASE WHEN $2::bigint IS NULL "
-                        "THEN input_seq ELSE GREATEST(input_seq, $2::bigint) END, "
-                        "state = CASE WHEN $2::bigint IS NOT NULL "
-                        "OR (input_seq IS NOT NULL "
-                        "AND input_seq > COALESCE(consumed_seq, -1)) "
-                        "OR control_input_seq > control_consumed_seq "
-                        "THEN 'queued' ELSE 'done' END, "
-                        "attempts_since_completion = 0, leased_by = NULL, "
-                        "last_leased_by = NULL, leased_until = NULL, "
-                        "interrupt_admission_lease_token = NULL, "
-                        "interrupt_admission_turn_id = NULL, queued_at = now(), "
-                        "run_after = now() WHERE unit_id = $1::uuid "
-                        "AND unit_kind = 'session_turn' AND state = 'done' "
-                        "RETURNING unit_id",
-                        thread_id,
-                        pending_delivery_seq,
-                    )
-                    if revived is None:
+                    if not await self._revive_stateless_session_queue_on_conn(
+                        conn, thread_id, queue=queue
+                    ):
                         return False
                 updated = await conn.fetchval(
                     """
@@ -51218,6 +51229,68 @@ class PostgresDB:
                 )
                 return row is not None
 
+    async def _revive_stateless_session_queue_on_conn(
+        self, conn: Any, thread_id: str, *, queue: Any
+    ) -> bool:
+        """Revive a stateless Session's fenced queue for its pending input.
+
+        The one rule for which input wakes a Session's queue, shared by
+        Resume and by an idle release that finishes with a wake. ``queue`` is
+        the caller's ``run_queue`` row, already locked ``FOR UPDATE`` in the
+        caller's transaction (None when the Session has none). The input the
+        Session's delivery ledger still owes becomes the queue's input; the
+        row is ``queued`` when anything is pending and stays ``done``
+        otherwise. A missing row is created only for owed input. False when
+        the row is not a Session's ``done`` queue or another writer won.
+        """
+        pending_delivery_seq = await conn.fetchval(
+            "SELECT max(message.seq) "
+            "FROM thread_input_deliveries AS delivery "
+            "JOIN thread_messages AS message "
+            "  ON message.id = delivery.message_id "
+            "WHERE delivery.thread_id = $1::uuid "
+            "AND delivery.execution_lane = 'stateless' "
+            "AND delivery.state IN "
+            "('persisted', 'owned', 'queued', 'deferred') "
+            "AND message.rewound_at IS NULL",
+            thread_id,
+        )
+        if queue is not None:
+            if str(queue["unit_kind"] or "") != "session_turn":
+                return False
+            revived = await conn.fetchval(
+                "UPDATE run_queue SET "
+                "input_seq = CASE WHEN $2::bigint IS NULL "
+                "THEN input_seq ELSE GREATEST(input_seq, $2::bigint) END, "
+                "state = CASE WHEN $2::bigint IS NOT NULL "
+                "OR (input_seq IS NOT NULL "
+                "AND input_seq > COALESCE(consumed_seq, -1)) "
+                "OR control_input_seq > control_consumed_seq "
+                "THEN 'queued' ELSE 'done' END, "
+                "attempts_since_completion = 0, leased_by = NULL, "
+                "last_leased_by = NULL, leased_until = NULL, "
+                "interrupt_admission_lease_token = NULL, "
+                "interrupt_admission_turn_id = NULL, queued_at = now(), "
+                "run_after = now() WHERE unit_id = $1::uuid "
+                "AND unit_kind = 'session_turn' AND state = 'done' "
+                "RETURNING unit_id",
+                thread_id,
+                pending_delivery_seq,
+            )
+            return revived is not None
+        if pending_delivery_seq is not None:
+            created_queue = await conn.fetchval(
+                "INSERT INTO run_queue "
+                "(unit_id, unit_kind, state, input_seq, consumed_seq) "
+                "VALUES ($1::uuid, 'session_turn', 'queued', "
+                "$2::bigint, $2::bigint - 1) "
+                "ON CONFLICT (unit_id) DO NOTHING RETURNING unit_id",
+                thread_id,
+                pending_delivery_seq,
+            )
+            return created_queue is not None
+        return True
+
     async def resume_thread(self, thread_id: str) -> bool:
         """Resume a thread and revive only its durably pending session work."""
         async with self.acquire() as conn:
@@ -51369,54 +51442,10 @@ class PostgresDB:
                         "WHERE unit_id = $1::uuid FOR UPDATE",
                         thread_id,
                     )
-                    pending_delivery_seq = await conn.fetchval(
-                        "SELECT max(message.seq) "
-                        "FROM thread_input_deliveries AS delivery "
-                        "JOIN thread_messages AS message "
-                        "  ON message.id = delivery.message_id "
-                        "WHERE delivery.thread_id = $1::uuid "
-                        "AND delivery.execution_lane = 'stateless' "
-                        "AND delivery.state IN "
-                        "('persisted', 'owned', 'queued', 'deferred') "
-                        "AND message.rewound_at IS NULL",
-                        thread_id,
-                    )
-                    if queue is not None:
-                        if str(queue["unit_kind"] or "") != "session_turn":
-                            return False
-                        revived = await conn.fetchval(
-                            "UPDATE run_queue SET "
-                            "input_seq = CASE WHEN $2::bigint IS NULL "
-                            "THEN input_seq ELSE GREATEST(input_seq, $2::bigint) END, "
-                            "state = CASE WHEN $2::bigint IS NOT NULL "
-                            "OR (input_seq IS NOT NULL "
-                            "AND input_seq > COALESCE(consumed_seq, -1)) "
-                            "OR control_input_seq > control_consumed_seq "
-                            "THEN 'queued' ELSE 'done' END, "
-                            "attempts_since_completion = 0, leased_by = NULL, "
-                            "last_leased_by = NULL, leased_until = NULL, "
-                            "interrupt_admission_lease_token = NULL, "
-                            "interrupt_admission_turn_id = NULL, queued_at = now(), "
-                            "run_after = now() WHERE unit_id = $1::uuid "
-                            "AND unit_kind = 'session_turn' AND state = 'done' "
-                            "RETURNING unit_id",
-                            thread_id,
-                            pending_delivery_seq,
-                        )
-                        if revived is None:
-                            return False
-                    elif pending_delivery_seq is not None:
-                        created_queue = await conn.fetchval(
-                            "INSERT INTO run_queue "
-                            "(unit_id, unit_kind, state, input_seq, consumed_seq) "
-                            "VALUES ($1::uuid, 'session_turn', 'queued', "
-                            "$2::bigint, $2::bigint - 1) "
-                            "ON CONFLICT (unit_id) DO NOTHING RETURNING unit_id",
-                            thread_id,
-                            pending_delivery_seq,
-                        )
-                        if created_queue is None:
-                            return False
+                    if not await self._revive_stateless_session_queue_on_conn(
+                        conn, thread_id, queue=queue
+                    ):
+                        return False
                 if stateless:
                     row = await conn.fetchval(
                         """

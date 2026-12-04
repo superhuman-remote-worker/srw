@@ -22,9 +22,11 @@ Properties moved unchanged:
   non-``bool`` with ``type(...) is not bool``, so ``1`` is not ``True`` here.
 * **Fail closed.** Every unknown, future or malformed shape refuses rather than
   guessing. ``require_stateless_end_workspace`` admits exactly one extra state
-  — an ended thread in ``retiring_process_zero`` with a structurally valid
-  pending retirement authority — and falls back to the ordinary gate for
-  everything else.
+  — a workspace in ``retiring_process_zero`` with a structurally valid
+  pending retirement authority whose disposition is the thread's status: an
+  ended thread (End or Delete in progress) or a suspended one (an idle
+  release past its process stage, which End and Delete take over) — and
+  falls back to the ordinary gate for everything else.
 * **This module does not re-derive the workspace classification.**
   ``stateless_workspace_gate.stateless_session_workspace_check`` stays the one
   authority; the functions here translate its refusal reason into HTTP.
