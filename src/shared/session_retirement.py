@@ -506,9 +506,9 @@ def is_idle_release_marker(marker: Any) -> bool:
     above zero (a release at token 0 could never be cancelled, marked or
     finished), and ``process_stage_started`` an exact boolean. Reads the
     record as stored or as parsed. :func:`classify_pending_retirement` (and
-    so the SSH and IDE access module and message admission) and the
-    database's own reader ``PostgresDB._pending_idle_release_marker`` decide
-    with it; some other readers of the marker look at its disposition only.
+    so the SSH and IDE access module, message admission and the durable
+    event delivery) and the database's own reader
+    :func:`pending_idle_release_marker` decide with it; some other readers of the marker look at its disposition only.
     """
     return bool(
         isinstance(marker, dict)
@@ -534,8 +534,8 @@ def classify_pending_retirement(metadata: Any) -> tuple[str, dict[str, Any] | No
     record (it refuses drift from the attested Pod), so such a refusal makes
     the marker "other".
 
-    The database's reader (``PostgresDB._pending_idle_release_marker``,
-    under the thread's row lock) checks the shape only, not the parser, so
+    The database's reader (:func:`pending_idle_release_marker`, under the
+    thread's row lock) checks the shape only, not the parser, so
     it accepts a superset. That difference fails closed: where this says
     "other" and the database says "idle release", SSH answers ``ending``,
     message admission refuses, no lease is taken and nothing is cancelled,
@@ -557,6 +557,171 @@ def classify_pending_retirement(metadata: Any) -> tuple[str, dict[str, Any] | No
     if marker is None or not is_idle_release_marker(marker):
         return PENDING_RETIREMENT_OTHER, None
     return PENDING_IDLE_RELEASE, marker
+
+
+def pending_idle_release_marker(row: Any, terminal_token: Any) -> dict[str, Any] | None:
+    """The pending idle-release marker of a locked thread row at that token.
+
+    None unless the row is a stateless thread in ``suspended`` whose pending
+    retirement marker has an idle release's shape (:func:`is_idle_release_marker`,
+    the check :func:`classify_pending_retirement` also makes) at that exact
+    token. Decides from the marker only, never from the release's record for
+    people. ``row`` carries ``status``, ``execution_lane`` and ``metadata``.
+
+    It does not run the protocol parser that :func:`classify_pending_retirement`
+    runs (its acknowledgement, claim-loss and workspace-drift checks would add
+    refusals to the mark, the cancel, the wake flag and the finish that they
+    do not have), so it accepts a superset of what that classifier calls an
+    idle release. The difference fails closed: where the classifier says
+    "other" and this says "idle release", SSH answers ``ending``, message and
+    event admission refuse, no lease is taken and no connection cancels, and
+    the release runs to its finish.
+    """
+    if row is None or type(terminal_token) is not int or terminal_token <= 0:
+        return None
+    if (
+        str(row["execution_lane"] or "") != "stateless"
+        or str(row["status"] or "") != "suspended"
+    ):
+        return None
+    try:
+        metadata = _json_object(row["metadata"])
+    except RuntimeError:
+        return None
+    marker = metadata.get(CLAIM_RETIREMENT_KEY)
+    if (
+        metadata.get(WORKSPACE_RETIREMENT_PENDING_KEY) is not True
+        or not is_idle_release_marker(marker)
+        or marker["terminal_token"] != terminal_token
+    ):
+        return None
+    return dict(marker)
+
+
+_LOCK_IDLE_RELEASE_THREAD_SQL = (
+    "SELECT status::text AS status, execution_lane, metadata "
+    "FROM threads WHERE id = $1::uuid FOR UPDATE"
+)
+
+
+async def cancel_idle_release_on_conn(
+    conn: Any, thread_id: Any, *, terminal_token: int, reason: str
+) -> bool:
+    """Give an idle release up before its process stage; the Session waits again.
+
+    THE cancel statement: ``PostgresDB.cancel_stateless_thread_idle_release``
+    and the durable event delivery (``shared.persistent_input_delivery``) both
+    run it. It runs in the caller's transaction and takes the thread's row
+    lock (a no-op for a caller that holds it).
+
+    Before its mark the release has touched nothing of the workspace, so the
+    cancel gives back exactly the state the Session would have without a
+    release, whatever the workspace record says by then: it reads only the
+    marker. The queue row stays ``done`` at the release's token, so input
+    admission revives it as for any idle Session. False once the process
+    stage has started (the point of no return), or when no such release is
+    pending (End or Delete took it over).
+    """
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("an idle release cancel names its reason")
+    row = await conn.fetchrow(_LOCK_IDLE_RELEASE_THREAD_SQL, thread_id)
+    marker = pending_idle_release_marker(row, terminal_token)
+    if marker is None or marker["process_stage_started"] is not False:
+        return False
+    updated = await conn.fetchval(
+        """
+        UPDATE threads
+           SET status = 'awaiting_user',
+               metadata = (COALESCE(metadata, '{}'::jsonb)
+                             - '_stateless_workspace_retirement_pending'
+                             - '_stateless_claim_retirement'
+                             - '_stateless_resident_retirement_ack'
+                             - '_stateless_shell_retirement_ack'
+                             - 'idle_release')
+                   || jsonb_build_object(
+                       'last_idle_release', jsonb_build_object(
+                           'release_id',
+                           metadata #> '{idle_release,release_id}',
+                           'outcome', 'cancelled',
+                           'reason', $2::text,
+                           'finished_at', clock_timestamp(),
+                           'durations_ms', '{}'::jsonb))
+         WHERE id = $1::uuid
+           AND execution_lane = 'stateless'
+           AND status = 'suspended'
+        RETURNING id
+        """,
+        thread_id,
+        reason,
+    )
+    return updated is not None
+
+
+async def set_idle_release_wake_on_conn(
+    conn: Any, thread_id: Any, *, terminal_token: int
+) -> bool:
+    """Ask a release past its process stage to wake the Session at finish.
+
+    THE wake-flag write: ``PostgresDB.set_stateless_thread_idle_release_wake``
+    (message admission) and the durable event delivery both run it. It runs
+    in the caller's transaction and takes the thread's row lock. The write
+    repeats the marker's guards, so it never lands on a release End took
+    over.
+    """
+    row = await conn.fetchrow(_LOCK_IDLE_RELEASE_THREAD_SQL, thread_id)
+    marker = pending_idle_release_marker(row, terminal_token)
+    if marker is None or marker["process_stage_started"] is not True:
+        return False
+    if marker.get("wake_after_release") is True:
+        return True
+    updated = await conn.fetchval(
+        """
+        UPDATE threads
+           SET metadata = jsonb_set(
+               metadata,
+               '{_stateless_claim_retirement,wake_after_release}',
+               'true'::jsonb,
+               true)
+         WHERE id = $1::uuid
+           AND execution_lane = 'stateless'
+           AND status = 'suspended'
+           AND metadata #> '{_stateless_workspace_retirement_pending}'
+               = 'true'::jsonb
+           AND metadata #> '{_stateless_claim_retirement,terminal_token}'
+               = to_jsonb($2::bigint)
+           AND metadata #>> '{_stateless_claim_retirement,disposition}'
+               = 'suspended'
+           AND metadata #> '{_stateless_claim_retirement,process_stage_started}'
+               = 'true'::jsonb
+        RETURNING id
+        """,
+        thread_id,
+        terminal_token,
+    )
+    return updated is not None
+
+
+async def keep_input_behind_idle_release_on_conn(
+    conn: Any, thread_id: Any, input_seq: int
+) -> str | None:
+    """Advance only the input counter of a release's fenced queue.
+
+    THE statement that keeps an input behind an idle release past its process
+    stage: message admission and the durable event delivery both run it, with
+    :func:`set_idle_release_wake_on_conn`. No status write and no revive: the
+    release's finish revives the queue for the kept input. The queue's state
+    (``done``), or None when the Session has no fenced queue row.
+    """
+    return await conn.fetchval(
+        """
+        UPDATE run_queue
+           SET input_seq = GREATEST(COALESCE(input_seq, 0), $2::bigint)
+         WHERE unit_id = $1::uuid AND unit_kind = 'session_turn' AND state = 'done'
+        RETURNING state
+        """,
+        thread_id,
+        int(input_seq),
+    )
 
 
 def stateless_retirement_release_authorized(metadata: Any) -> dict[str, Any]:
@@ -1182,11 +1347,15 @@ __all__ = [
     "ClaimantAuthority",
     "active_claim_authority",
     "acknowledge_session_claim_quiesced",
+    "cancel_idle_release_on_conn",
     "claim_loss_hold",
     "classify_pending_retirement",
     "is_idle_release_marker",
+    "keep_input_behind_idle_release_on_conn",
     "mark_stateless_claim_active",
     "mark_session_claim_eviction_requested",
+    "pending_idle_release_marker",
+    "set_idle_release_wake_on_conn",
     "stateless_stop_markers",
     "stateless_retirement_authority",
     "stateless_retirement_release_authorized",

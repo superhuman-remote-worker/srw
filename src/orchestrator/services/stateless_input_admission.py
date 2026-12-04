@@ -26,6 +26,7 @@ from shared.session_retirement import (
     PENDING_IDLE_RELEASE,
     PENDING_RETIREMENT_NONE,
     classify_pending_retirement,
+    keep_input_behind_idle_release_on_conn,
 )
 
 logger = logging.getLogger(__name__)
@@ -35,16 +36,6 @@ _LOCKED_THREAD_SQL = (
     "       total_turns, metadata, conversation_revision "
     "FROM threads WHERE id = $1 FOR UPDATE"
 )
-
-# A message kept behind an idle release past its process stage advances only
-# the input counter of the release's fenced queue; the release's finish
-# revives the queue for it.
-_KEEP_INPUT_BEHIND_RELEASE_SQL = """
-UPDATE run_queue
-   SET input_seq = GREATEST(COALESCE(input_seq, 0), $2::bigint)
- WHERE unit_id = $1::uuid AND unit_kind = 'session_turn' AND state = 'done'
-RETURNING state
-"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,8 +326,10 @@ async def admit_stateless_input(
                     raise RuntimeError(
                         "stateless idle release wake lost thread authority"
                     )
-                state = await conn.fetchval(
-                    _KEEP_INPUT_BEHIND_RELEASE_SQL, thread_id, int(seq)
+                # A kept message advances only the input counter of the
+                # release's fenced queue; the release's finish revives it.
+                state = await keep_input_behind_idle_release_on_conn(
+                    conn, thread_id, int(seq)
                 )
                 if state is None:
                     raise RuntimeError(

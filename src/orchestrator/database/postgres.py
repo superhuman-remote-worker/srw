@@ -156,7 +156,9 @@ from shared.pinned_workspace_evidence import (
     soft_fenced_workspace,
 )
 from shared.session_retirement import (
-    is_idle_release_marker,
+    cancel_idle_release_on_conn,
+    pending_idle_release_marker as _pending_idle_release_marker,
+    set_idle_release_wake_on_conn,
     stateless_settled_retirement_authority,
 )
 from shared.subagent_parent_authority import (
@@ -1067,46 +1069,6 @@ def _canonical_uuid_text(value: Any, *, label: str) -> str:
     if value != canonical:
         raise RuntimeError(f"{label} is malformed")
     return canonical
-
-
-def _pending_idle_release_marker(
-    row: Any, terminal_token: Any
-) -> dict[str, Any] | None:
-    """The pending idle-release marker of a locked thread row at that token.
-
-    None unless the row is a stateless thread in ``suspended`` whose pending
-    retirement marker has an idle release's shape (``is_idle_release_marker``,
-    the check ``classify_pending_retirement`` also makes) at that exact token.
-    Decides from the marker only, never from the release's record for people.
-
-    It does not run the protocol parser that ``classify_pending_retirement``
-    runs (its acknowledgement, claim-loss and workspace-drift checks would add
-    refusals to the mark, the cancel, the wake flag and the finish that they
-    do not have), so it accepts a superset of what that classifier calls an
-    idle release. The difference fails closed: where the classifier says
-    "other" and this says "idle release", SSH answers ``ending``, message
-    admission refuses, no lease is taken and no connection cancels, and the
-    release runs to its finish.
-    """
-    if row is None or type(terminal_token) is not int or terminal_token <= 0:
-        return None
-    if (
-        str(row["execution_lane"] or "") != "stateless"
-        or str(row["status"] or "") != "suspended"
-    ):
-        return None
-    try:
-        metadata = _strict_json_object(row["metadata"], label="thread metadata")
-    except RuntimeError:
-        return None
-    marker = metadata.get("_stateless_claim_retirement")
-    if (
-        metadata.get("_stateless_workspace_retirement_pending") is not True
-        or not is_idle_release_marker(marker)
-        or marker["terminal_token"] != terminal_token
-    ):
-        return None
-    return dict(marker)
 
 
 def _idle_release_durations(durations_ms: Any) -> dict[str, int]:
@@ -50189,43 +50151,13 @@ class PostgresDB:
 
         Runs on the caller's connection and transaction; the caller holds the
         thread's row lock. The write repeats the marker's guards, so even
-        without that lock it never lands on a release End took over.
+        without that lock it never lands on a release End took over. The
+        statement is ``shared.session_retirement.set_idle_release_wake_on_conn``,
+        which the durable event delivery runs too.
         """
-        row = await conn.fetchrow(
-            "SELECT status::text AS status, execution_lane, metadata "
-            "FROM threads WHERE id = $1::uuid FOR UPDATE",
-            thread_id,
+        return await set_idle_release_wake_on_conn(
+            conn, thread_id, terminal_token=terminal_token
         )
-        marker = _pending_idle_release_marker(row, terminal_token)
-        if marker is None or marker["process_stage_started"] is not True:
-            return False
-        if marker.get("wake_after_release") is True:
-            return True
-        updated = await conn.fetchval(
-            """
-            UPDATE threads
-               SET metadata = jsonb_set(
-                   metadata,
-                   '{_stateless_claim_retirement,wake_after_release}',
-                   'true'::jsonb,
-                   true)
-             WHERE id = $1::uuid
-               AND execution_lane = 'stateless'
-               AND status = 'suspended'
-               AND metadata #> '{_stateless_workspace_retirement_pending}'
-                   = 'true'::jsonb
-               AND metadata #> '{_stateless_claim_retirement,terminal_token}'
-                   = to_jsonb($2::bigint)
-               AND metadata #>> '{_stateless_claim_retirement,disposition}'
-                   = 'suspended'
-               AND metadata #> '{_stateless_claim_retirement,process_stage_started}'
-                   = 'true'::jsonb
-            RETURNING id
-            """,
-            thread_id,
-            terminal_token,
-        )
-        return updated is not None
 
     async def cancel_stateless_thread_idle_release(
         self,
@@ -50243,48 +50175,21 @@ class PostgresDB:
         the marker. The queue row stays ``done`` at the release's token, so
         input admission revives it as for any idle Session. False once the
         process stage has started (the point of no return), or when no such
-        release is pending (End or Delete took it over).
+        release is pending (End or Delete took it over). The statement is
+        ``shared.session_retirement.cancel_idle_release_on_conn``, which the
+        durable event delivery runs too.
         """
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("an idle release cancel names its reason")
 
         async def _cancel(connection: Any) -> bool:
             async with connection.transaction():
-                row = await connection.fetchrow(
-                    "SELECT status::text AS status, execution_lane, metadata "
-                    "FROM threads WHERE id = $1::uuid FOR UPDATE",
+                return await cancel_idle_release_on_conn(
+                    connection,
                     thread_id,
+                    terminal_token=terminal_token,
+                    reason=reason,
                 )
-                marker = _pending_idle_release_marker(row, terminal_token)
-                if marker is None or marker["process_stage_started"] is not False:
-                    return False
-                updated = await connection.fetchval(
-                    """
-                    UPDATE threads
-                       SET status = 'awaiting_user',
-                           metadata = (COALESCE(metadata, '{}'::jsonb)
-                                         - '_stateless_workspace_retirement_pending'
-                                         - '_stateless_claim_retirement'
-                                         - '_stateless_resident_retirement_ack'
-                                         - '_stateless_shell_retirement_ack'
-                                         - 'idle_release')
-                               || jsonb_build_object(
-                                   'last_idle_release', jsonb_build_object(
-                                       'release_id',
-                                       metadata #> '{idle_release,release_id}',
-                                       'outcome', 'cancelled',
-                                       'reason', $2::text,
-                                       'finished_at', clock_timestamp(),
-                                       'durations_ms', '{}'::jsonb))
-                     WHERE id = $1::uuid
-                       AND execution_lane = 'stateless'
-                       AND status = 'suspended'
-                    RETURNING id
-                    """,
-                    thread_id,
-                    reason,
-                )
-                return updated is not None
 
         if conn is not None:
             return await _cancel(conn)
