@@ -142,6 +142,14 @@
   &:empty { display: none; }
 }
 
+// A caller that wraps its buttons in one element (`<div appDialogActions>`)
+// hands the footer a single flex item, and the gap above never reaches the
+// buttons. `display: contents` lifts them into this row. Projected content
+// carries the caller's encapsulation attribute, hence ::ng-deep.
+:host ::ng-deep .app-dialog__actions > [appDialogActions] {
+  display: contents;
+}
+
 @keyframes app-dialog-backdrop-in {
   from { opacity: 0; }
   to { opacity: 1; }

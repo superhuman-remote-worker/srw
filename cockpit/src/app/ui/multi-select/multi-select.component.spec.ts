@@ -218,6 +218,33 @@ describe('AppMultiSelectComponent', () => {
       expect(document.querySelector('.app-multi-select__panel')).toBeNull();
     });
 
+    it('portals the panel at the first render, so the first open is like every later one', async () => {
+      await render();
+      expect(panel().parentElement).toBe(document.body);
+      expect(panel().hasAttribute('data-open')).toBe(false);
+    });
+
+    it('is already under the trigger, as wide as it, when it is shown', async () => {
+      const h = await render();
+      const rect = {left: 120, top: 300, right: 520, bottom: 336, width: 400, height: 36, x: 120, y: 300};
+      trigger(h).getBoundingClientRect = () => ({...rect, toJSON: () => rect}) as DOMRect;
+
+      // Record where the panel stands at the very moment it becomes visible.
+      const el = panel();
+      const shownAt: Array<{left: string; top: string; minWidth: string}> = [];
+      const setAttribute = el.setAttribute.bind(el);
+      el.setAttribute = (name: string, value: string) => {
+        if (name === 'data-open' && !el.hasAttribute('data-open')) {
+          shownAt.push({left: el.style.left, top: el.style.top, minWidth: el.style.minWidth});
+        }
+        setAttribute(name, value);
+      };
+
+      openPanel(h);
+      expect(shownAt).toEqual([{left: '120px', top: '340px', minWidth: '400px'}]);
+      expect(el.style.visibility).toBe('');
+    });
+
     it('moves focus to the filter on open', async () => {
       const h = await render();
       openPanel(h);
@@ -252,6 +279,27 @@ describe('AppMultiSelectComponent', () => {
 
       expect(h.component.isOpen()).toBe(false);
       expect(document.activeElement).toBe(trigger(h));
+    });
+
+    it('keeps the Escape that closes it from reaching a dialog listening on document', async () => {
+      const h = await render();
+      openPanel(h);
+      // app-dialog closes on a bubbling document keydown.escape.
+      const dialogSaw: string[] = [];
+      const dialogListener = (event: KeyboardEvent) => dialogSaw.push(event.key);
+      document.addEventListener('keydown', dialogListener);
+      try {
+        press(filterInput(), 'Escape', 27);
+        h.fixture.detectChanges();
+        expect(h.component.isOpen()).toBe(false);
+        expect(dialogSaw).toEqual([]);
+
+        // Once the panel is closed, Escape is the dialog's again.
+        press(trigger(h), 'Escape', 27);
+        expect(dialogSaw).toEqual(['Escape']);
+      } finally {
+        document.removeEventListener('keydown', dialogListener);
+      }
     });
   });
 
