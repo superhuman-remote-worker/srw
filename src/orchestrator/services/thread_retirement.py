@@ -348,6 +348,48 @@ def idle_release_stop_reason(thread: Mapping[str, Any] | None) -> str:
     return "person_acted"
 
 
+async def _restore_need_not_finish_before_end(
+    thread_id: str,
+    *,
+    workspace: Mapping[str, Any],
+    pending_authority: Any,
+    permanent: bool,
+    container_provisioner: Any,
+) -> bool:
+    """A Session whose files wait in its snapshot that End need not restore.
+
+    Two shapes, both with the restore marker, no creation armed, and any
+    pending retirement marker naming the same Pod:
+
+    - asleep: an idle release retired the Pod (``suspended``), and the
+      cleanup protocol settled that exact Pod's suspension. End and Delete
+      retire it as an absent Pod; its snapshot is the release's.
+    - a permanent Delete of a Session whose restore into a new Pod has not
+      finished (``restoring``: the Pod is published, its files are not
+      extracted): the Delete gives the snapshot up and retires that Pod as
+      any other live Pod. The caller holds the lifecycle lock, so no restore
+      is running beside it.
+
+    Every other shape with the marker is restored first, as before.
+    """
+
+    runtime = workspace.get("_runtime_incarnation")
+    if not isinstance(runtime, str) or not runtime:
+        return False
+    if isinstance(pending_authority, Mapping) and (
+        pending_authority.get("runtime_incarnation") != runtime
+    ):
+        return False
+    if permanent and workspace.get("status") == "restoring":
+        return True
+    if workspace.get("status") != "suspended":
+        return False
+    settled = await container_provisioner.get_settled_workspace_suspension(
+        WorkspaceOwner.session(thread_id), expected_runtime_incarnation=runtime
+    )
+    return isinstance(settled, dict)
+
+
 async def reconcile_stateless_thread_retirement(
     thread_id: str,
     *,
@@ -479,6 +521,20 @@ async def reconcile_stateless_thread_retirement(
             # An idle release never drives a creation or a restore: a Session
             # whose workspace is not exactly Ready is left as it is.
             return {"state": "busy", "reason": "not_releasable"}
+        if (
+            restore_pending
+            and not creation_pending
+            and await _restore_need_not_finish_before_end(
+                thread_id,
+                workspace=preflight_workspace,
+                pending_authority=pending_authority,
+                permanent=permanent,
+                container_provisioner=container_provisioner,
+            )
+        ):
+            # An asleep Session ends from its snapshot, and a Delete gives the
+            # snapshot up: neither waits for a restore into a new Pod.
+            restore_pending = False
         # The durable creation marker is the only authority that may bridge a
         # committed Kubernetes create and its exact UID publication. Markerless
         # historical rows remain fail-closed.

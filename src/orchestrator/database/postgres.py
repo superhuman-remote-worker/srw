@@ -24774,11 +24774,13 @@ class PostgresDB:
     ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
         """Resolve the settled predecessor A a restore replaces, under owner lock.
 
-        Two sources are accepted: suspended A, or its exact cleared projection
-        (the derived receipt); and the settled deletion a soft End left for A
-        (``_stateless_end_restore_predecessor_on_conn``). Returns the source
-        and the settled receipt that cleared A's runtime from the projection,
-        or None as the receipt while suspended A is still projected.
+        Two sources are accepted, told apart by A's latest settled cleanup:
+        suspended A, or its exact cleared projection (the derived receipt);
+        and the settled deletion a soft End left for A
+        (``_stateless_end_restore_predecessor_on_conn``), also when an idle
+        release had suspended A before that End. Returns the source and the
+        settled receipt that cleared A's runtime from the projection, or None
+        as the receipt while suspended A is still projected.
         """
         try:
             metadata, workspace, runtime, marker = _stateless_runtime_creation_context(
@@ -24795,11 +24797,17 @@ class PostgresDB:
             or workspace.get("_snapshot_restore_required") is not True
         ):
             return None
+        # The latest settled cleanup of A decides which shape A is in: its
+        # suspension (or that suspension's cleared projection), or a soft End
+        # that retired A, also when an idle release had suspended A before.
         if runtime is None and not await conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents "
+            "SELECT target_disposition='suspended' "
+            "OR lifecycle_fingerprint->>'admitted_by'="
+            "'stateless_restore_predecessor_clear' "
+            "FROM managed_repository_workspace_cleanup_intents "
             "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
-            "AND runtime_incarnation=$2::uuid AND target_disposition='suspended' "
-            "AND result_kind='settled')",
+            "AND runtime_incarnation=$2::uuid AND result_kind='settled' "
+            "ORDER BY intent_generation DESC LIMIT 1",
             thread_uuid,
             expected_runtime,
         ):

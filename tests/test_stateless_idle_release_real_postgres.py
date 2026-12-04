@@ -21,12 +21,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import asyncpg
 import pytest
+from fastapi import HTTPException
 from kubernetes.client.exceptions import ApiException
 
 from orchestrator.services import agent_cloud_mounts
+from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import stateless_input_admission
 from orchestrator.services import stateless_session_retirement as protocol
+from orchestrator.services import thread_retirement
 from orchestrator.services.container_idle_release import (
     ContainerIdleReleaseService,
     ReleaseOutcome,
@@ -41,13 +45,17 @@ from orchestrator.services.stateless_input_admission import (
     StatelessInputDependencies,
     admit_stateless_input,
 )
-from orchestrator.services.thread_retirement import ThreadRetirementOperations
+from orchestrator.services.thread_retirement import (
+    ThreadRetirementOperations,
+    end_thread_flow,
+)
 from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     close_access_lease,
 )
 from orchestrator.services.workspace_lifecycle import EnsureOutcome
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
+from tests import test_stateless_failed_start_end_real_postgres as initial
 from tests import test_stateless_idle_release_protocol_real_postgres as idle_protocol
 from tests import test_stateless_workspace_continuation_real_postgres as continuation
 from tests.test_workspace_pull_failure_real_postgres import (
@@ -1149,3 +1157,418 @@ async def test_the_due_list_lists_only_pending_releases_with_the_switch_off(
 
     assert await due(database, limit=10) == [retry.thread_id, plain.thread_id]
     assert await due(database, limit=10, begin_new=False) == [retry.thread_id]
+
+
+# End, Delete and Resume of a Session whose workspace is asleep (Task 4).
+
+# The host key of the Pod a restore creates; the released Pod had FINGERPRINT.
+RESTORED_FINGERPRINT = "SHA256:" + "B" * 43
+
+
+async def asleep_session(database, actor, monkeypatch):
+    case = await idle_case(database, actor, monkeypatch)
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+    return case
+
+
+async def settled_before_its_finish(database, actor, monkeypatch):
+    """The release stopped after its settle (a restart): the workspace is
+    asleep for the marker's Pod, the pending release is still there."""
+    case = await idle_case(database, actor, monkeypatch)
+    token = (await idle_protocol.begin_idle(database, case))["terminal_token"]
+    await idle_protocol.stop_processes(database, case, token)
+    assert await idle_protocol.settle_asleep(case)
+    state = metadata(await database.get_thread(case.thread_id))
+    assert state["_stateless_claim_retirement"]["process_stage_started"] is True
+    assert state["workspace_container"]["status"] == "suspended"
+    assert "pod" not in case.cluster.objects
+    return case
+
+
+async def end_or_delete(database, case, *, permanent, force=False):
+    return await end_thread_flow(
+        case.thread_id,
+        await database.get_thread(case.thread_id),
+        permanent=permanent,
+        force=force,
+        dependencies=case.dependencies,
+    )
+
+
+async def assert_ended_from_the_released_pod(database, case):
+    """The shape a soft End of a live Session leaves since Task 1, for the
+    released Pod: its record `deleted`, End's preserve deletion of it settled,
+    the tombstone naming it with the restore marker. Returns End's cleanup."""
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] == "ended"
+    state = metadata(thread)
+    tombstone = state["_stateless_workspace_retirement_settled"]
+    assert tombstone["runtime_incarnation"] == case.pod_uid
+    assert tombstone["snapshot_restore_required"] is True
+    assert tombstone["backing_id"] == f"k8s-pod:agent-workspaces:{case.pod_uid}"
+    assert tombstone["permanent"] is False
+    assert "_stateless_workspace_retirement_pending" not in state
+    assert_no_pending_release(state)
+    workspace = state["workspace_container"]
+    assert workspace["status"] == "deleted"
+    assert workspace["_runtime_incarnation"] is None
+    assert workspace["_snapshot_restore_required"] is True
+    assert "suspended_at" not in workspace
+    suspension, end_cleanup = await end_resume.cleanup_intents(database, case.thread_id)
+    assert (suspension["target_disposition"], suspension["result_kind"]) == (
+        "suspended",
+        "settled",
+    )
+    assert str(suspension["pod_uid"]) == case.pod_uid
+    assert end_cleanup["target_disposition"] == "deleted"
+    assert end_cleanup["resource_policy"] == "preserve"
+    assert end_cleanup["reclaim_shared_resources"] is False
+    assert end_cleanup["result_kind"] == "settled"
+    assert str(end_cleanup["pod_uid"]) == case.pod_uid
+    return end_cleanup
+
+
+async def assert_deleted_with_the_released_pod(database, case):
+    assert await database.get_thread(case.thread_id) is None
+    *_, terminal = await end_resume.cleanup_intents(database, case.thread_id)
+    assert str(terminal["pod_uid"]) == case.pod_uid
+    assert terminal["target_disposition"] == "deleted"
+    assert terminal["resource_policy"] == "terminal_reclaim"
+    assert terminal["reclaim_shared_resources"] is True
+    assert terminal["result_kind"] == "settled"
+    case.dependencies.snapshot_service.delete_snapshot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_end_of_an_asleep_session_settles(database, actor, monkeypatch):
+    case = await asleep_session(database, actor, monkeypatch)
+    ensures = counting(monkeypatch, thread_retirement, "ensure_session_workspace")
+    pods_created = case.cluster.pod_create_calls
+
+    assert await end_resume.end(case, database) == {"status": "ended"}
+
+    await assert_ended_from_the_released_pod(database, case)
+    # The files stay in the release's snapshot: End drove no restore, created
+    # no Pod, captured nothing and deleted nothing more.
+    assert ensures == []
+    assert case.cluster.pod_create_calls == pods_created
+    case.suspension._extract_snapshot.assert_not_awaited()
+    case.snapshots.capture_vm_snapshot.assert_not_awaited()
+    case.release_snapshots.capture_vm_snapshot.assert_awaited_once()
+    assert metadata(await database.get_thread(case.thread_id))["snapshot"] == {
+        "status": "available",
+        "checksum_sha256": CHECKSUM,
+    }
+    assert case.pod_deletes == [case.pod_uid]
+
+
+@pytest.mark.asyncio
+async def test_resume_after_end_of_an_asleep_session_restores(
+    database, actor, monkeypatch
+):
+    case = await asleep_session(database, actor, monkeypatch)
+    assert await end_resume.end(case, database) == {"status": "ended"}
+    end_cleanup = await assert_ended_from_the_released_pod(database, case)
+    cleanups = await end_resume.cleanup_intents(database, case.thread_id)
+
+    assert await initial.resume_case(database, case, actor) == {
+        "status": "created",
+        "thread_id": case.thread_id,
+    }
+
+    # Resume took Task 1's path: the restore replaces the released Pod, and
+    # End's settled deletion of that Pod is its predecessor, although the
+    # release's suspension of the same Pod is older.
+    resumed = await database.get_thread(case.thread_id)
+    creation = metadata(resumed)["workspace_container"]["_runtime_creation"]
+    assert creation["mode"] == "restore"
+    assert creation["replaces_uid"] == case.pod_uid
+    predecessor = await database.get_stateless_thread_workspace_restore_predecessor(
+        case.thread_id, generation=creation["generation"]
+    )
+    assert predecessor["id"] == end_cleanup["id"]
+    passes = await end_resume.ensure_passes(case, database)
+
+    assert passes[-1].outcome == EnsureOutcome.READY
+    # One extract of the Session's own snapshot (the release's), home only,
+    # strict, into the new Pod before it was published ready.
+    case.suspension._extract_snapshot.assert_awaited_once()
+    extract = case.suspension._extract_snapshot.await_args
+    assert extract.args[0] == case.thread_id
+    assert extract.kwargs["entity_type"] == "threads"
+    assert extract.kwargs["remote_cmd"] == EXTRACT_HOME_REMOTE_CMD
+    assert extract.kwargs["require_pipefail"] is True
+    assert extract.kwargs["expected_host_key_fingerprint"] == continuation.FINGERPRINT
+    case.release_snapshots.capture_vm_snapshot.assert_awaited_once()
+    case.snapshots.capture_vm_snapshot.assert_not_awaited()
+    restored = metadata(await database.get_thread(case.thread_id))
+    assert restored["snapshot"] == {"status": "available", "checksum_sha256": CHECKSUM}
+    workspace = restored["workspace_container"]
+    new_pod = case.cluster.objects["pod"].metadata.uid
+    assert workspace["status"] == "ready"
+    assert workspace["_runtime_incarnation"] == new_pod
+    assert new_pod != case.pod_uid
+    assert workspace.get("_snapshot_restore_required") is not True
+    assert case.cluster.pod_create_calls == 2
+    assert all(entry.pods_created - 1 == entry.extracts for entry in passes)
+    assert all(entry.extracts == 1 for entry in passes if entry.status == "ready")
+    restore = await case.provisioner.get_current_workspace_creation_result(
+        case.owner, operation_kind="restore"
+    )
+    assert restore["claimed_by"] == f"container-restore:{end_cleanup['id']}"
+    assert restore["result_kind"] == "settled"
+    assert restore["restore_work_result_kind"] == "ready"
+    # Nothing new was written for the released Pod.
+    assert await end_resume.cleanup_intents(database, case.thread_id) == cleanups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("force", [False, True])
+async def test_delete_of_an_asleep_session_settles(database, actor, monkeypatch, force):
+    case = await asleep_session(database, actor, monkeypatch)
+    idle_protocol.with_deletable_snapshots(case)
+    ensures = counting(monkeypatch, thread_retirement, "ensure_session_workspace")
+    pods_created = case.cluster.pod_create_calls
+
+    assert await end_or_delete(database, case, permanent=True, force=force) == {
+        "status": "deleted"
+    }
+
+    await assert_deleted_with_the_released_pod(database, case)
+    assert ensures == []
+    assert case.cluster.pod_create_calls == pods_created
+    case.suspension._extract_snapshot.assert_not_awaited()
+    assert case.pod_deletes == [case.pod_uid]
+
+
+async def restore_not_finished(database, actor, monkeypatch):
+    """A message woke the asleep Session; its restore created a new Pod, but
+    the extract failed: the workspace is `restoring` for the new Pod, with
+    the restore marker (a Session's restore publishes Ready only together
+    with the extract)."""
+    case = await asleep_session(database, actor, monkeypatch)
+    # The released Pod is gone; the Pod the restore creates has its own host
+    # key (every fake Pod had the same one).
+    monkeypatch.setattr(
+        provisioner_module,
+        "_isolated_pod_exec",
+        lambda *args, **kwargs: f"256 {RESTORED_FINGERPRINT} workspace (ED25519)",
+    )
+    await admit(database, case)
+    case.suspension._extract_snapshot.return_value = False
+    passes = await end_resume.ensure_passes(case, database, limit=2)
+    assert all(entry.outcome != EnsureOutcome.READY for entry in passes)
+    state = metadata(await database.get_thread(case.thread_id))
+    case.restored_pod = case.cluster.objects["pod"].metadata.uid
+    assert case.restored_pod != case.pod_uid
+    workspace = state["workspace_container"]
+    assert workspace["status"] == "restoring"
+    assert workspace["_runtime_incarnation"] == case.restored_pod
+    assert workspace["_snapshot_restore_required"] is True
+    assert "_runtime_creation" not in workspace
+    # The restore bound the Session to the new Pod and its own host key.
+    binding = state["_workspace_binding"]
+    assert binding["backing_id"].endswith(f":{case.restored_pod}")
+    assert binding["ssh_host_key_fingerprint"] == RESTORED_FINGERPRINT
+    case.suspension._extract_snapshot.assert_awaited_once()
+    return case
+
+
+@pytest.mark.asyncio
+async def test_delete_of_a_session_whose_restore_has_not_finished_settles(
+    database, actor, monkeypatch
+):
+    case = await restore_not_finished(database, actor, monkeypatch)
+    idle_protocol.with_deletable_snapshots(case)
+    extracts = case.suspension._extract_snapshot.await_count
+    ensures = counting(monkeypatch, thread_retirement, "ensure_session_workspace")
+    # The message that woke the Session is still queued: as for any Session
+    # with a queued message, a Delete without force is refused and writes
+    # nothing.
+    before = await idle_protocol.rows(database, case)
+    with pytest.raises(HTTPException) as busy:
+        await end_or_delete(database, case, permanent=True)
+    assert busy.value.status_code == 409
+    assert busy.value.detail["code"] == "stateless_end_busy"
+    assert await idle_protocol.rows(database, case) == before
+
+    assert await end_or_delete(database, case, permanent=True, force=True) == {
+        "status": "deleted"
+    }
+
+    # The Delete gave the snapshot up: it did not finish the restore first.
+    assert ensures == []
+    assert case.suspension._extract_snapshot.await_count == extracts
+    # It retired the restored Pod it attested with that Pod's own key.
+    assert case.pod_deletes == [case.pod_uid, case.restored_pod]
+    assert "pod" not in case.cluster.objects
+    assert await database.get_thread(case.thread_id) is None
+    (terminal,) = [
+        cleanup
+        for cleanup in await end_resume.cleanup_intents(database, case.thread_id)
+        if str(cleanup["runtime_incarnation"]) == case.restored_pod
+    ]
+    assert str(terminal["pod_uid"]) == case.restored_pod
+    assert terminal["target_disposition"] == "deleted"
+    assert terminal["reclaim_shared_resources"] is True
+    assert terminal["result_kind"] == "settled"
+    case.dependencies.snapshot_service.delete_snapshot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_end_of_a_session_whose_restore_has_not_finished_is_unchanged(
+    database, actor, monkeypatch
+):
+    case = await restore_not_finished(database, actor, monkeypatch)
+    ensures = counting(monkeypatch, thread_retirement, "ensure_session_workspace")
+
+    with pytest.raises(HTTPException) as refused:
+        await end_resume.end(case, database)
+
+    # As before: End drives the restore first, and refuses while it has not
+    # finished.
+    assert refused.value.status_code == 503
+    assert str(refused.value.detail).startswith(
+        "Stateless workspace creation and restore must reach"
+    )
+    assert len(ensures) == 1
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] != "ended"
+    assert "_stateless_workspace_retirement_pending" not in metadata(thread)
+    assert case.cluster.objects["pod"].metadata.uid == case.restored_pod
+
+
+@pytest.mark.asyncio
+async def test_end_of_a_session_whose_release_had_settled_before_its_finish(
+    database, actor, monkeypatch
+):
+    case = await settled_before_its_finish(database, actor, monkeypatch)
+    ensures = counting(monkeypatch, thread_retirement, "ensure_session_workspace")
+    pods_created = case.cluster.pod_create_calls
+
+    assert await end_resume.end(case, database) == {"status": "ended"}
+
+    await assert_ended_from_the_released_pod(database, case)
+    record = metadata(await database.get_thread(case.thread_id))["last_idle_release"]
+    assert (record["outcome"], record["reason"]) == ("ended", "end")
+    assert ensures == []
+    assert case.cluster.pod_create_calls == pods_created
+    case.suspension._extract_snapshot.assert_not_awaited()
+    case.snapshots.capture_vm_snapshot.assert_not_awaited()
+    assert case.pod_deletes == [case.pod_uid]
+
+
+@pytest.mark.asyncio
+async def test_delete_of_a_session_whose_release_had_settled_before_its_finish(
+    database, actor, monkeypatch
+):
+    case = await settled_before_its_finish(database, actor, monkeypatch)
+    idle_protocol.with_deletable_snapshots(case)
+    pods_created = case.cluster.pod_create_calls
+
+    assert await end_or_delete(database, case, permanent=True, force=True) == {
+        "status": "deleted"
+    }
+
+    await assert_deleted_with_the_released_pod(database, case)
+    assert case.cluster.pod_create_calls == pods_created
+    case.suspension._extract_snapshot.assert_not_awaited()
+    assert case.pod_deletes == [case.pod_uid]
+
+
+@pytest.mark.asyncio
+async def test_end_of_a_suspended_workspace_without_the_restore_marker_is_refused_as_today(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    token = (await idle_protocol.begin_idle(database, case))["terminal_token"]
+    await idle_protocol.stop_processes(database, case, token)
+    assert await idle_protocol.settle_asleep(case, snapshot_restore_required=False)
+    assert (
+        metadata(await database.get_thread(case.thread_id))["workspace_container"][
+            "_snapshot_restore_required"
+        ]
+        is False
+    )
+    before = await idle_protocol.rows(database, case)
+
+    with pytest.raises(asyncpg.CheckViolationError) as refused:
+        await end_resume.end(case, database)
+
+    assert (
+        refused.value.constraint_name
+        == "managed_repository_retired_workspace_runtime_reactivation"
+    )
+    assert await idle_protocol.rows(database, case) == before
+    case.suspension._extract_snapshot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resume_refuses_a_tombstone_for_another_uid(database, actor, monkeypatch):
+    case = await asleep_session(database, actor, monkeypatch)
+    assert await end_resume.end(case, database) == {"status": "ended"}
+    await assert_ended_from_the_released_pod(database, case)
+    other = str(uuid4())
+    await database.execute(
+        "UPDATE threads SET metadata = jsonb_set(metadata, "
+        "'{_stateless_workspace_retirement_settled,runtime_incarnation}', "
+        "to_jsonb($2::text)) WHERE id=$1::uuid",
+        case.thread_id,
+        other,
+    )
+    cleanups = await end_resume.cleanup_intents(database, case.thread_id)
+    pods_created = case.cluster.pod_create_calls
+
+    assert await initial.resume_case(database, case, actor)
+    resumed = await database.get_thread(case.thread_id)
+    creation = metadata(resumed)["workspace_container"]["_runtime_creation"]
+    assert creation["replaces_uid"] == other
+
+    # End's settled deletion is of the released Pod, not of the Pod the
+    # tombstone names: no predecessor, so no Pod and no extract.
+    assert (
+        await database.get_stateless_thread_workspace_restore_predecessor(
+            case.thread_id, generation=creation["generation"]
+        )
+        is None
+    )
+    passes = await end_resume.ensure_passes(case, database)
+    assert len(passes) == 10
+    assert all(entry.pods_created == pods_created for entry in passes)
+    assert all(entry.extracts == 0 for entry in passes)
+    assert await database.get_thread(case.thread_id) == resumed
+    assert await end_resume.cleanup_intents(database, case.thread_id) == cleanups
+
+
+@pytest.mark.asyncio
+async def test_end_during_a_release_that_holds_the_lock_answers_a_refusal_that_can_be_retried(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    # End's wait for the release, short so the test does not wait 30 seconds.
+    monkeypatch.setattr(thread_retirement, "SESSION_END_WORKSPACE_HANDOFF_TIMEOUT_S", 1)
+    refusals = []
+
+    async def end_arrives_during_the_capture():
+        before = await idle_protocol.rows(database, case)
+        with pytest.raises(HTTPException) as refused:
+            await end_resume.end(case, database)
+        refusals.append(refused.value)
+        # The refusal wrote nothing.
+        assert await idle_protocol.rows(database, case) == before
+
+    case.release_snapshots.during_capture = end_arrives_during_the_capture
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+
+    (refusal,) = refusals
+    assert refusal.status_code == 503
+    assert refusal.headers == {"Retry-After": "1"}
+    assert refusal.detail["code"] == "session_workspace_lifecycle_busy"
+    # The same End, once the release let the lock go.
+    assert await end_resume.end(case, database) == {"status": "ended"}
+    await assert_ended_from_the_released_pod(database, case)
