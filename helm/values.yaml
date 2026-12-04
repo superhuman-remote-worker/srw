@@ -650,6 +650,9 @@ orchestrator:
   # ResourceQuota is used up), that Session can afterwards be neither
   # restored nor ended nor deleted. Leave the switch off where a quota or
   # an admission policy can refuse workspace Pods.
+  # Do not change workspace.pvcEnabled while workspaces are asleep (see the
+  # comment there): a workspace saved without a volume is not restored while
+  # that value is true.
   # Do not turn it on together with completionCommandsEnabled: a completion
   # command does not yet wait for, or wake, a workspace that is being
   # released.
@@ -3671,10 +3674,24 @@ workspace:
   #     concurrency — size `resourceQuota` and the backing pool for that, and
   #     prune threads you do not intend to reopen.
   #
-  # Default off → emptyDir (pre-Branch-a behavior) and the rollback posture.
-  # Mixed fleets are safe — the reaper reads each pod's actual volume mode — so
-  # this is a rolling flip, not a cutover; flipping it back off leaves existing
-  # PVCs to drain as their work finishes.
+  # Default off → emptyDir (pre-Branch-a behavior).
+  #
+  # Do not change this value while workspaces exist that were made under the
+  # other one. A saved workspace is brought back with the value as it is NOW,
+  # and where that does not fit what was saved, the restore is refused or the
+  # volume is left behind:
+  #   * off → on: a Session that is asleep (idle release) or was ended without
+  #     a volume cannot be restored, and once a message, an SSH connection or
+  #     Resume has tried, it can be neither ended nor deleted; a job that is
+  #     held after its Pod died without a volume answers 409 on Resume.
+  #     Setting the value back to false lets them be restored.
+  #   * on → off: by the code (not yet seen on a cluster), a Session with a
+  #     volume that is ended and resumed, and a job whose idle Pod was
+  #     released, get a new Pod without their volume (the claim stays in the
+  #     cluster, unmounted), and a job held after its Pod died with a volume
+  #     fails on Resume. Set the value back to true before they are resumed.
+  # The orchestrator logs an ERROR that names the workspace and this value
+  # each time it refuses for this reason.
   pvcEnabled: false
   # -- Size of each workspace PVC (only used when pvcEnabled). Applies to every
   # claim: job workspace, session workspace, and session agent.

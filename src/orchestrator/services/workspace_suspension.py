@@ -554,9 +554,13 @@ def _volume_survived_teardown(
     """
     if not prior_backing_id.startswith(_K8S_PVC_BACKING_PREFIX):
         # emptyDir (or never bound at all): storage died with the pod, so the
-        # S3 snapshot is the only copy and must be unrolled. This is also the
-        # mixed-fleet upgrade case — a session suspended before PVCs were
-        # enabled restores onto a brand-new empty volume.
+        # S3 snapshot is the only copy and must be unrolled. On the pinned
+        # lane this is also the mixed-fleet upgrade case: a session suspended
+        # before PVCs were enabled restores onto a brand-new empty volume. A
+        # stateless Session never gets here in that case: its restore is
+        # refused earlier, when the installation's volume setting differs
+        # from the saved workspace's
+        # (`ContainerProvisioner._prepare_workspace_reserved`).
         return False, ""
     if not current_backing_id:
         # The post-create rebind is best-effort (create_workspace logs and

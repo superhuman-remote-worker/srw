@@ -867,6 +867,58 @@ def _pvc_name_for(owner: WorkspaceOwner) -> str:
     return f"{prefix}-{owner.id[:12]}"
 
 
+def _log_session_restore_refused_for_volume_setting(
+    session_id: str, *, volumes_on: bool
+) -> None:
+    """Say why a Session's restore is refused: the installation's volume
+    setting is not the one its workspace was saved under.
+
+    ``volumes_on`` is the creation plan's ``pvc.enabled``; the saved
+    workspace has the other shape.
+    """
+    if volumes_on:
+        logger.error(
+            "Restore of Session %s refused before anything was created: its "
+            "workspace was saved without a volume and workspace.pvcEnabled is "
+            "now true. Set workspace.pvcEnabled back to false to restore it.",
+            session_id,
+        )
+    else:
+        logger.error(
+            "Restore of Session %s refused before anything was created: its "
+            "workspace was saved with a volume and workspace.pvcEnabled is now "
+            "false. Set workspace.pvcEnabled back to true to restore it.",
+            session_id,
+        )
+
+
+def _log_recovery_refused_for_volume_setting(
+    owner: WorkspaceOwner, *, volumes_on: bool
+) -> None:
+    """Say why a held workspace's recovery creation is refused: the
+    installation's volume setting is not the one its dead runtime had.
+
+    ``volumes_on`` is the creation plan's ``pvc.enabled``; the dead runtime
+    had the other shape.
+    """
+    if volumes_on:
+        logger.error(
+            "Recovery of the workspace of %s %s refused before anything was "
+            "created: it had no volume and workspace.pvcEnabled is now true. "
+            "Set workspace.pvcEnabled back to false, or cancel it.",
+            owner.kind,
+            owner.id,
+        )
+    else:
+        logger.error(
+            "Recovery of the workspace of %s %s refused before anything was "
+            "created: it had a volume and workspace.pvcEnabled is now false. "
+            "Set workspace.pvcEnabled back to true, or cancel it.",
+            owner.kind,
+            owner.id,
+        )
+
+
 # A workspace PVC grown because its disk was full records the size it had. A
 # retried completion effect recognizes its own growth by this annotation.
 _PVC_GROWN_FROM_ANNOTATION = "srw.io/workspace-disk-grown-from"
@@ -3396,13 +3448,15 @@ class ContainerProvisioner:
                 retained = await self._db.get_workspace_recovery_storage(owner.id)
                 # A runtime with a claim gets it back exactly; one that never
                 # had a claim (an emptyDir home) gets a new Pod without one.
-                if (
-                    retained is None
-                    or "_operator_pause_hold" in previous_context
-                    or bool((_creation_plan.get("pvc") or {}).get("enabled"))
-                    != (retained["pvc_uid"] is not None)
-                    or not await self.validate_workspace_recovery_storage(owner.id)
-                ):
+                if retained is None or "_operator_pause_hold" in previous_context:
+                    return False
+                volumes_on = bool((_creation_plan.get("pvc") or {}).get("enabled"))
+                if volumes_on != (retained["pvc_uid"] is not None):
+                    _log_recovery_refused_for_volume_setting(
+                        owner, volumes_on=volumes_on
+                    )
+                    return False
+                if not await self.validate_workspace_recovery_storage(owner.id):
                     return False
                 if retained["pvc_uid"] is not None:
                     expected_retained_pvc_uid = str(retained["pvc_uid"])
@@ -3428,9 +3482,13 @@ class ContainerProvisioner:
                 or _creation_reservation.get("claimed_by")
                 != f"container-restore:{predecessor['id']}"
                 or predecessor["resource_location"].get("namespace") != self._namespace
-                or bool((_creation_plan.get("pvc") or {}).get("enabled"))
-                != (predecessor["pvc_uid"] is not None)
             ):
+                return False
+            volumes_on = bool((_creation_plan.get("pvc") or {}).get("enabled"))
+            if volumes_on != (predecessor["pvc_uid"] is not None):
+                _log_session_restore_refused_for_volume_setting(
+                    owner.id, volumes_on=volumes_on
+                )
                 return False
             # The existing retained-PVC path performs GET-only validation
             # before any CREATE; missing/replaced storage never becomes fresh.

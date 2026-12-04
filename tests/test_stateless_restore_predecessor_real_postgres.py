@@ -1,5 +1,6 @@
 """Restore clears only a proven suspended predecessor, preserving its volume."""
 
+import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -15,6 +16,7 @@ from orchestrator.services.workspace_suspension import (
     WorkspaceSuspensionService,
     _settled_restore_runtime,
 )
+from tests import test_stateless_idle_release_real_postgres as idle
 from tests import test_stateless_workspace_continuation_real_postgres as continuation
 
 actor = continuation.actor
@@ -297,6 +299,137 @@ async def test_restore_refuses_lost_retained_pvc_before_any_create(
     assert case.cluster.pod_create_calls == 1
     assert "pod" not in case.cluster.objects
     case.suspension._extract_snapshot.assert_not_called()
+
+
+# A restore refused because the installation's volume setting
+# (workspace.pvcEnabled) no longer fits the saved workspace says so in the
+# orchestrator's log; a refusal for any other reason does not name it.
+PROVISIONER_LOGGER = "orchestrator.services.container_provisioner"
+
+
+def forbid_creates(case, monkeypatch):
+    """Record every Kubernetes CREATE; each one is a failure of the refusal."""
+    creates = []
+    for name in (
+        "create_namespaced_persistent_volume_claim",
+        "create_namespaced_pod",
+        "create_namespaced_service",
+        "create_namespaced_config_map",
+    ):
+
+        def forbidden(*args, _name=name, **kwargs):
+            creates.append(_name)
+            raise AssertionError("unexpected Kubernetes CREATE")
+
+        monkeypatch.setattr(case.cluster, name, forbidden, raising=False)
+    return creates
+
+
+def log_lines_naming_the_setting(caplog):
+    """The provisioner's ERROR lines that name workspace.pvcEnabled."""
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == PROVISIONER_LOGGER
+        and record.levelno == logging.ERROR
+        and "workspace.pvcEnabled" in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_session_restore_refused_for_the_volume_setting_says_so(
+    database, actor, monkeypatch, caplog
+):
+    # Put to sleep by idle release without a volume; then the installation
+    # switched volumes on, and a message wakes the Session.
+    case = await idle.asleep_session(database, actor, monkeypatch)
+    await idle.admit(database, case)
+    case.provisioner._pvc_enabled = True
+    creates = forbid_creates(case, monkeypatch)
+    pods_created = case.cluster.pod_create_calls
+    caplog.set_level(logging.ERROR, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    await ensure(case, database)
+
+    assert creates == []
+    assert case.cluster.pod_create_calls == pods_created
+    assert "pod" not in case.cluster.objects
+    assert "pvc" not in case.cluster.objects
+    case.suspension._extract_snapshot.assert_not_awaited()
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] == "created"
+    workspace = continuation.metadata(thread)["workspace_container"]
+    assert workspace["status"] == "deleted"
+    assert workspace["_snapshot_restore_required"] is True
+    assert workspace["_runtime_creation"]["mode"] == "restore"
+    assert workspace["_runtime_creation"]["attempted"] is False
+    # The restore's reservation was given back before any effect.
+    restores = await database.fetch(
+        "SELECT phase, result_kind, external_mutation_started_at "
+        "FROM managed_repository_workspace_creation_reservations "
+        "WHERE owner_kind='thread' AND owner_id=$1::uuid "
+        "AND operation_kind='restore'",
+        case.thread_id,
+    )
+    assert [dict(row) for row in restores] == [
+        {
+            "phase": "aborted",
+            "result_kind": "aborted",
+            "external_mutation_started_at": None,
+        }
+    ]
+    (line,) = log_lines_naming_the_setting(caplog)
+    assert str(case.thread_id) in line
+    assert "saved without a volume" in line
+    assert "Set workspace.pvcEnabled back to false" in line
+
+
+@pytest.mark.asyncio
+async def test_a_session_restore_refused_for_a_lost_volume_does_not_blame_the_setting(
+    database, actor, monkeypatch, caplog
+):
+    case = await suspended_case(database, actor, monkeypatch)
+    del case.cluster.objects["pvc"]
+    creates = forbid_creates(case, monkeypatch)
+    caplog.set_level(logging.ERROR, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    await ensure(case, database)
+
+    await assert_cleared(case, database)
+    assert creates == []
+    assert "pod" not in case.cluster.objects
+    assert not [
+        record
+        for record in caplog.records
+        if "workspace.pvcEnabled" in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_session_restore_with_a_volume_refused_when_volumes_are_off_says_so(
+    database, actor, monkeypatch, caplog
+):
+    # Saved with its volume; then the installation switched volumes off.
+    case = await suspended_case(database, actor, monkeypatch)
+    case.provisioner._pvc_enabled = False
+    creates = forbid_creates(case, monkeypatch)
+    caplog.set_level(logging.ERROR, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    await ensure(case, database)
+
+    await assert_cleared(case, database)
+    assert creates == []
+    assert case.cluster.pod_create_calls == 1
+    assert "pod" not in case.cluster.objects
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    case.suspension._extract_snapshot.assert_not_called()
+    (line,) = log_lines_naming_the_setting(caplog)
+    assert str(case.thread_id) in line
+    assert "saved with a volume" in line
+    assert "Set workspace.pvcEnabled back to true" in line
 
 
 @pytest.mark.asyncio

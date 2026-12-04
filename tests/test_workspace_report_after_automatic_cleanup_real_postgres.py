@@ -16,6 +16,7 @@ completion claim and the recovery arm.
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock
@@ -601,6 +602,187 @@ async def test_resume_without_a_volume_never_hides_a_lost_one(
     assert refused.value.status_code == 409
     assert await current_job(db, held["id"]) == held
     assert cluster.objects == {}
+
+
+# A recovery creation refused because the installation's volume setting
+# (workspace.pvcEnabled) no longer fits the dead runtime says so in the
+# orchestrator's log; a refusal for any other reason does not name it.
+PROVISIONER_LOGGER = "orchestrator.services.container_provisioner"
+
+
+def _log_lines_naming_the_setting(caplog):
+    """The provisioner's ERROR lines that name workspace.pvcEnabled."""
+
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == PROVISIONER_LOGGER
+        and record.levelno == logging.ERROR
+        and "workspace.pvcEnabled" in record.getMessage()
+    ]
+
+
+async def _held_with_a_volume(db, monkeypatch):
+    """A stateless job on a volume whose Pod died, held for Resume. Report
+    first: the arm's recovery cleanup kept the claim."""
+
+    original, owner, _, provisioner, resources = await _stateless_job(db, monkeypatch)
+    runner = await _accept_report(db, original["id"])
+    outcome = await _recover(
+        db,
+        original,
+        runner,
+        provisioner,
+        probe=AsyncMock(return_value=False),
+        dispatch=Mock(),
+    )
+    await CompletionFinalizer(db)._finish(runner.command_id, runner.owner, outcome)
+    return await current_job(db, original["id"]), owner, resources["pvc"]
+
+
+def _watch_recovery_storage(monkeypatch, db, provider):
+    """Pass through and record the recovery creation's storage reads: the
+    retained-storage lookup that opens it, and the storage validation it
+    awaits last."""
+
+    lookups = AsyncMock(wraps=db.get_workspace_recovery_storage)
+    monkeypatch.setattr(db, "get_workspace_recovery_storage", lookups)
+    validations = AsyncMock(wraps=provider.validate_workspace_recovery_storage)
+    monkeypatch.setattr(provider, "validate_workspace_recovery_storage", validations)
+    return lookups, validations
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_without_a_volume_refused_for_the_volume_setting_says_so(
+    db, monkeypatch, tmp_path, caplog
+):
+    """Resume was accepted while the install had no volumes; volumes were
+    switched on before the dispatcher created the new Pod."""
+
+    from tests import test_workspace_pull_failure_real_postgres as creator_cases
+
+    held, _, owner, _, _ = await _held_without_a_volume(db, monkeypatch)
+    assert "recovery_cleanup" in held["context"]["workspace_container"]
+    cluster = creator_cases.NeverPullingCluster()
+    provider = creator_cases._provisioner(monkeypatch, db, cluster)
+    provider._pvc_enabled = False
+    await _job_controls(db, tmp_path, provider).resume_job_internal(
+        owner.id, user={"id": str(uuid4())}, job=held
+    )
+    queued = await current_job(db, held["id"])
+    assert "_operator_pause_hold" not in queued["context"]
+    provider._pvc_enabled = True
+    lookups, validations = _watch_recovery_storage(monkeypatch, db, provider)
+    caplog.set_level(logging.ERROR, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    assert not await provider.create_workspace(owner)
+
+    assert cluster.objects == {}
+    lookups.assert_awaited_once_with(owner.id)
+    validations.assert_not_awaited()
+    workspace = (await current_job(db, held["id"]))["context"]["workspace_container"]
+    assert workspace["status"] == "deleted"
+    assert "recovery_cleanup" in workspace
+    (line,) = _log_lines_naming_the_setting(caplog)
+    assert f"job {owner.id}" in line
+    assert "it had no volume" in line
+    assert "Set workspace.pvcEnabled back to false, or cancel it" in line
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_with_a_volume_refused_when_volumes_are_off_says_so(
+    db, monkeypatch, tmp_path, caplog
+):
+    """The Resume gate checks the kept claim, not the setting: Resume is
+    accepted on an install without volumes, and the dispatcher's creation is
+    refused."""
+
+    from tests import test_workspace_pull_failure_real_postgres as creator_cases
+
+    held, owner, pvc = await _held_with_a_volume(db, monkeypatch)
+    assert "recovery_cleanup" in held["context"]["workspace_container"]
+    cluster = creator_cases.NeverPullingCluster()
+    cluster.objects["pvc"] = pvc
+    provider = creator_cases._provisioner(monkeypatch, db, cluster)
+    provider._pvc_enabled = False
+    await _job_controls(db, tmp_path, provider).resume_job_internal(
+        owner.id, user={"id": str(uuid4())}, job=held
+    )
+    assert "_operator_pause_hold" not in (await current_job(db, held["id"]))["context"]
+    lookups, validations = _watch_recovery_storage(monkeypatch, db, provider)
+    caplog.set_level(logging.ERROR, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    assert not await provider.create_workspace(owner)
+
+    assert cluster.objects == {"pvc": pvc}
+    lookups.assert_awaited_once_with(owner.id)
+    validations.assert_not_awaited()
+    workspace = (await current_job(db, held["id"]))["context"]["workspace_container"]
+    assert workspace["status"] == "deleted"
+    assert "recovery_cleanup" in workspace
+    (line,) = _log_lines_naming_the_setting(caplog)
+    assert f"job {owner.id}" in line
+    assert "it had a volume" in line
+    assert "Set workspace.pvcEnabled back to true, or cancel it" in line
+
+
+@pytest.mark.asyncio
+async def test_a_recovery_refused_for_its_hold_does_not_blame_the_setting(
+    db, monkeypatch, tmp_path, caplog
+):
+    """A hold that arrives after the recovery creation was reserved is the
+    first thing it refuses for (the reservation itself refuses a held
+    recovery). Volumes are now on, so the setting would refuse too, but it
+    is not named and the storage is not validated."""
+
+    from tests import test_workspace_pull_failure_real_postgres as creator_cases
+
+    held, _, owner, _, _ = await _held_without_a_volume(db, monkeypatch)
+    hold = held["context"]["_operator_pause_hold"]
+    assert "recovery_cleanup" in held["context"]["workspace_container"]
+    cluster = creator_cases.NeverPullingCluster()
+    provider = creator_cases._provisioner(monkeypatch, db, cluster)
+    provider._pvc_enabled = False
+    await _job_controls(db, tmp_path, provider).resume_job_internal(
+        owner.id, user={"id": str(uuid4())}, job=held
+    )
+    assert "_operator_pause_hold" not in (await current_job(db, held["id"]))["context"]
+    provider._pvc_enabled = True
+    reserve = type(db).reserve_managed_repository_workspace_creation
+
+    async def reserve_then_held_again(self, *args, **kwargs):
+        reservation = await reserve(self, *args, **kwargs)
+        assert isinstance(reservation, dict)
+        await self.execute(
+            "UPDATE jobs SET context = jsonb_set(context, "
+            "'{_operator_pause_hold}', $2::jsonb) WHERE id=$1",
+            held["id"],
+            json.dumps(hold),
+        )
+        return reservation
+
+    monkeypatch.setattr(
+        type(db),
+        "reserve_managed_repository_workspace_creation",
+        reserve_then_held_again,
+    )
+    lookups, validations = _watch_recovery_storage(monkeypatch, db, provider)
+    caplog.set_level(logging.ERROR, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    assert not await provider.create_workspace(owner)
+
+    assert cluster.objects == {}
+    # The recovery creation was reached and refused before its validation.
+    lookups.assert_awaited_once_with(owner.id)
+    validations.assert_not_awaited()
+    assert not [
+        record
+        for record in caplog.records
+        if "workspace.pvcEnabled" in record.getMessage()
+    ]
 
 
 async def _retired_report(db, monkeypatch, *, retire=True):
