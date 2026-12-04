@@ -68,7 +68,12 @@ from langgraph.graph import StateGraph, END
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode
 
-from agent.core.archiver import get_archiver, inflight_tool_calls
+from agent.core.archiver import (
+    bound_model_kwargs,
+    bound_tool_schemas,
+    get_archiver,
+    inflight_tool_calls,
+)
 from agent.core.bound_tools import binds_phase_tool, binds_todo_tool
 from agent.core.brief_pointer import brief_pointer_after_compaction
 from shared.runtime.llm.reasoning_chat import record_wire_attempts
@@ -968,36 +973,11 @@ def create_execute_node(
             legacy paths.
     """
 
-    # Extract tool schemas from bound LLMs once at creation time for archiving
-    def _extract_tool_schemas(
-        bound_llm: BaseChatModel,
-    ) -> Optional[List[Dict[str, Any]]]:
-        """Extract OpenAI-format tool schemas from a bound LLM."""
-        if hasattr(bound_llm, "kwargs"):
-            return bound_llm.kwargs.get("tools")
-        return None
-
-    tool_schemas = _extract_tool_schemas(llm_with_tools)
-
-    # Extract model kwargs (temperature, etc.) for archiving
-    def _extract_model_kwargs(bound_llm: BaseChatModel) -> Dict[str, Any]:
-        """Extract model configuration from LLM."""
-        kwargs: Dict[str, Any] = {}
-        for attr in ("temperature", "model_name", "max_tokens"):
-            if hasattr(bound_llm, attr):
-                val = getattr(bound_llm, attr)
-                if val is not None:
-                    kwargs[attr] = val
-        # For bound LLMs, check the underlying LLM too
-        if hasattr(bound_llm, "bound"):
-            for attr in ("temperature", "model_name", "max_tokens"):
-                if hasattr(bound_llm.bound, attr):
-                    val = getattr(bound_llm.bound, attr)
-                    if val is not None:
-                        kwargs[attr] = val
-        return kwargs
-
-    model_kwargs = _extract_model_kwargs(llm_with_tools)
+    # The tool schemas and model parameters the llm_requests rows record, read
+    # once: one binding serves every turn of the job (U2), so they hold for
+    # every call it makes. The session loop reads them the same way, per turn.
+    tool_schemas = bound_tool_schemas(llm_with_tools)
+    model_kwargs = bound_model_kwargs(llm_with_tools)
 
     # Track consecutive tool_use_failed errors (mutable container for closure access)
     _tool_use_failed_streak = [0]

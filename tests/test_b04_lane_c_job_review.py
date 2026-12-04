@@ -183,12 +183,15 @@ def _export_deps(*, job=None, backend=None, forge=None, store=None, gate=None):
         trusted_thread_seed=MagicMock(),
         bundled_expert_bundle=MagicMock(return_value=None),
     )
+    gate = gate or AsyncMock(return_value=(USER, job if job is not None else _job()))
     return JobReviewDependencies(
         store=SimpleNamespace(name="auth-store"),
         export=export,
         review_session=review,
-        require_job_access=gate
-        or AsyncMock(return_value=(USER, job if job is not None else _job())),
+        # One gate object in both fields: the export asks the control gate,
+        # the PR status and the review session the visibility gate.
+        require_job_access=gate,
+        require_job_control=gate,
     )
 
 

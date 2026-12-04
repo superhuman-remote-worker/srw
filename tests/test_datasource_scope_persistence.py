@@ -300,6 +300,8 @@ async def test_create_job_materializes_links_in_job_transaction(monkeypatch):
         {"is_admin": False, "is_approved": True},
         {"id": UUID(JOB_ID), "status": "created"},
     ]
+    # The project's network column: the installation's default.
+    conn.fetchval.return_value = None
     db = _make_db(conn)
 
     result = await db.create_job(
@@ -408,7 +410,10 @@ async def test_create_thread_always_materializes_empty_selection_metadata(monkey
     await db.create_thread()
 
     metadata = json.loads(conn.fetchrow.await_args.args[7])
-    assert metadata == {"datasource_ids": []}
+    assert metadata == {
+        "datasource_ids": [],
+        "workspace_sources": {"network": "installation"},
+    }
 
 
 @pytest.mark.asyncio
@@ -436,6 +441,7 @@ async def test_create_thread_locks_policy_and_persists_revision_snapshot(monkeyp
             "origin": "explicit",
             "policy_revisions": {DATASOURCE_ID: 4},
         },
+        "workspace_sources": {"network": "installation"},
     }
     assert thread_id == THREAD_ID
 

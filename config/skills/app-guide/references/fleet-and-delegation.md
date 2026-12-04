@@ -89,6 +89,14 @@ a batch. Pass `true` for long or open-ended work: the job then plans, works
 through todos in phases and reviews its result. Pass `false` to make an
 expert that plans in phases do a small task directly.
 
+`create_job` also takes `network_tier`: `no-internet` (the cluster's own
+services only), `internet-only` (and the public internet) or `home-allowed`
+(and private and LAN addresses). Omit it and the job gets the narrower of
+this session's network and its project's default. A job started from a
+session never gets a wider network than the session's or the project's, also
+for an administrator; a wider request is refused with the networks it may
+have.
+
 Some workspace tiers also expose a project-repository checkout or a workspace
 upgrade request. Treat those as current-session capabilities, not universal
 Fleet features.

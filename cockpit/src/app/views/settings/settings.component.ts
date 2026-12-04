@@ -861,7 +861,7 @@ const EXPIRY_OPTIONS = [
               </div>
             </section>
 
-            <!-- Persistent Agent Section -->
+            <!-- Sessions Section -->
             <section class="settings-section section-spacer">
               <h2 class="section-title">{{ 'settings.persistent.title' | transloco }}</h2>
               <p class="section-desc">{{ 'settings.persistent.desc' | transloco }}</p>

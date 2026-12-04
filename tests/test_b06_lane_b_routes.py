@@ -155,6 +155,8 @@ def _config_deps(**over: Any) -> tcu.ThreadConfigUpdateDependencies:
         ),
         merge_thread_vm_context=AsyncMock(),
         get_user=AsyncMock(return_value=USER),
+        # The session's network: a VM upgrade needs one with internet.
+        get_workspace_network_tier=AsyncMock(return_value="internet-only"),
     )
     for key, value in store_over.items():
         setattr(store, key, value)
@@ -357,6 +359,16 @@ class TestCreationPreview:
                 if backend in ("sandbox", "vm")
                 else [GENERATION]
             ),
+            # No project: the installation's default is the ceiling.
+            "network": {
+                "stored": None,
+                "effective": {"tier": "internet-only", "source": "installation"},
+                "installation": "internet-only",
+                "choices": [
+                    {"tier": "internet-only", "allowed": True},
+                    {"tier": "home-allowed", "allowed": False},
+                ],
+            },
         }
         deps.store.create_thread.assert_not_awaited()
         deps.provision_or_assign.assert_not_awaited()
@@ -415,6 +427,51 @@ class TestCreationPreview:
         assert explicit.status_code == 200, explicit.text
         assert explicit.json()["workspace_backend"] == "none"
         assert explicit.json()["datasource_ids"] == [GENERATION]
+        deps.store.create_thread.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("is_admin", "allowed"),
+        [(False, [True, False, False]), (True, [True, True, True])],
+    )
+    def test_the_preview_names_the_projects_network_and_the_callers_choices(
+        self, monkeypatch, is_admin, allowed
+    ):
+        monkeypatch.setenv(
+            "WORKSPACE_NETWORK_TIERS",
+            json.dumps(
+                {
+                    "no-internet": {"public": False},
+                    "internet-only": {"public": True},
+                    "home-allowed": {"public": True},
+                }
+            ),
+        )
+        monkeypatch.delenv("WORKSPACE_NETWORK_DEFAULT", raising=False)
+        deps, _ = self.dependencies()
+        deps.require_approved_user.return_value = {**USER, "is_admin": is_admin}
+        deps.store.get_project = AsyncMock(
+            return_value={"id": THREAD, "network_tier": "no-internet"}
+        )
+        # No workspace defaults row for the project.
+        deps.store.fetchrow = AsyncMock(return_value=None)
+        response = _client(admission=deps).post(
+            "/api/persistent/threads/preview",
+            json={"project_id": THREAD, "use_datasource_defaults": True},
+        )
+        assert response.status_code == 200, response.text
+        # A form has no project default to set: no project_choices here.
+        assert response.json()["network"] == {
+            "stored": "no-internet",
+            "effective": {"tier": "no-internet", "source": "project"},
+            "installation": "internet-only",
+            "choices": [
+                {"tier": tier, "allowed": ok}
+                for tier, ok in zip(
+                    ("no-internet", "internet-only", "home-allowed"), allowed
+                )
+            ],
+        }
+        deps.store.get_project.assert_awaited_with(THREAD)
         deps.store.create_thread.assert_not_awaited()
 
     def test_explicit_repository_is_still_refused_and_opt_out_is_empty(self):

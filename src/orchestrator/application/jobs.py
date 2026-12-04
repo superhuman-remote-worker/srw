@@ -32,6 +32,7 @@ from orchestrator.routers import (
     job_inspection as job_inspection_routes,
     job_lifecycle as job_lifecycle_routes,
     job_reads as job_reads_routes,
+    run_records as run_record_routes,
 )
 from orchestrator.schemas.job_create import JobCreate
 from orchestrator.security import access, auth
@@ -61,6 +62,7 @@ from orchestrator.services import (
     job_workspace_runtime,
     manifest_experts,
     project_loop_spawn as project_loop_spawn_service,
+    run_record,
     session_tool_policy,
     subjob_completion as subjob_completion_operations,
     subjob_output as subjob_output_operations,
@@ -278,6 +280,28 @@ def job_audit_dependencies(
         require_admin=functools.partial(access_composition.require_admin, resources),
         require_approved_user=auth.require_approved_user,
         require_job_access=access.require_job_access,
+    )
+
+
+def run_record_dependencies(
+    resources: ApplicationResources,
+) -> run_record_routes.RunRecordDependencies:
+    """The run record routes of jobs, sessions and project exports.
+
+    Composed here with the job reads; the session route uses the same
+    collaborators (the application store and the audit store).
+    """
+    return run_record_routes.RunRecordDependencies(
+        store=resources.postgres_db,
+        records=run_record.RunRecordReadDependencies(
+            store=resources.postgres_db,
+            audit_reader=resources.audit_reader,
+        ),
+        require_job_access=access.require_job_access,
+        require_thread_owner=access.require_thread_owner,
+        require_project_member=access.require_project_member,
+        require_personal_scope=access.require_personal_scope,
+        require_token_scopes=access.require_token_scopes,
     )
 
 

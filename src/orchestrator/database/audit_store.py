@@ -23,12 +23,24 @@ shapes live in ``main.py`` and stay verbatim.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import math
 import uuid
-from datetime import timezone
-from typing import Any, AsyncIterator, Dict, List, Literal, Optional, Sequence
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from typing import (
+    Any,
+    AsyncIterator,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import asyncpg
 
@@ -362,6 +374,472 @@ def _keyset_bounds(
     return terms
 
 
+# -- run record: what the model received, read strictly ------------------------
+#
+# The readers above turn every failure into "nothing there", which is right for
+# the debug views and wrong for a record someone cites: a store that is down
+# must not read as a job that made no calls. The ``*_strict`` family below
+# tells three states apart. No store configured raises ``AuditStoreOff`` (the
+# operator's choice: model inputs were never recorded). A configured store that
+# is not connected, or a query that fails, raises ``AuditReadError`` (a passing
+# state: serve nothing rather than a record that says less than the store
+# holds). A store that answers returns what it holds, which may be no rows.
+
+
+class AuditStoreOff(Exception):
+    """No audit store is configured, so nothing about model calls was recorded."""
+
+
+class AuditReadError(RuntimeError):
+    """The audit store is configured but could not be read (down, or a query failed)."""
+
+
+# What a failed read raises: server errors, a connection the client lost, the
+# network, and the pool's command timeout. Anything else is a bug in this
+# module and stays itself.
+_STRICT_READ_FAILURES = (
+    asyncpg.PostgresError,
+    asyncpg.InterfaceError,
+    asyncpg.InternalClientError,
+    OSError,
+    asyncio.TimeoutError,
+)
+
+#: The date line SRW puts in every system message starts with this
+#: (``shared.runtime.core.loader.current_date_line``), and ``with_current_date``
+#: rewrites the first line that starts with it. That line is the only text that
+#: changes from day to day, so a reader masks it to see whether the rest changed.
+CURRENT_DATE_PREFIX = "Current date:"
+#: The masked date line.
+CURRENT_DATE_MASK = "Current date: <date>"
+#: How far before a work's creation its audit reads start. The bound lets the
+#: planner skip the monthly partitions before the work; rows carry the agent's
+#: clock, which may run behind the orchestrator's database, so the margin is
+#: generous (with monthly partitions it costs nothing but at a month boundary).
+AUDIT_READ_MARGIN = timedelta(hours=1)
+
+
+def audit_read_since(created_at: datetime) -> datetime:
+    """The ``since`` bound for the strict reads of a work created at ``created_at``."""
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=timezone.utc)
+    return created_at - AUDIT_READ_MARGIN
+
+
+def mask_current_date(text: str) -> Tuple[str, Optional[str]]:
+    """``text`` with its date line masked, and what that line said.
+
+    Mirrors ``with_current_date``: the FIRST line that starts with
+    ``Current date:`` is the date line (a session prompt has text after it).
+    Returns the masked text and the line's text after the prefix (e.g.
+    ``"2026-12-03 (Thursday, UTC)"``), or ``(text, None)`` without such a
+    line. The SQL in ``_MAIN_VARIANTS_SQL`` masks the same way.
+    """
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith(CURRENT_DATE_PREFIX):
+            lines[index] = CURRENT_DATE_MASK
+            return "\n".join(lines), line[len(CURRENT_DATE_PREFIX) :].strip()
+    return text, None
+
+
+def _system_content(message: Any) -> Any:
+    """The content of an archived first message when it is the system message.
+
+    The archiver stores LangChain messages as ``{type, role, content}``
+    (``archiver._message_to_dict``) with the content joined to a string.
+    """
+    if not isinstance(message, dict):
+        return None
+    if message.get("role") != "system" and message.get("type") != "SystemMessage":
+        return None
+    return message.get("content")
+
+
+def _call_status(status: Optional[str]) -> str:
+    """``metadata.status`` of an ``llm_requests`` row: absent means the call
+    was answered and used (``archive``); ``error`` and ``rejected`` are
+    written by ``archive_error`` and ``archive(rejected=...)``."""
+    return status if status else "ok"
+
+
+def _work_uuid(work_id: Union[str, uuid.UUID]) -> uuid.UUID:
+    """A job or thread id. Not a UUID is the caller's bug, not an empty work."""
+    return work_id if isinstance(work_id, uuid.UUID) else uuid.UUID(str(work_id))
+
+
+def _utc(since: Optional[datetime]) -> Optional[datetime]:
+    if since is not None and since.tzinfo is None:
+        return since.replace(tzinfo=timezone.utc)
+    return since
+
+
+def _since_sql(column: str, bounded: bool) -> str:
+    """The lower time bound as SQL text, or nothing. Written into the query
+    rather than as ``($2 IS NULL OR ...)`` so the bound prunes partitions
+    whatever plan the statement gets."""
+    return f" AND {column} >= $2::timestamptz" if bounded else ""
+
+
+# Every ``request -> ...`` decompresses the whole stored request (the
+# conversation so far), so each part is taken out once, in a lateral subquery
+# that ``OFFSET 0`` keeps the planner from inlining, and every later operator
+# works on that small value. Spelling ``request -> 'messages' -> 0`` in each
+# operator would decompress the request once per operator, and
+# ``jsonb_to_record`` copies the whole conversation; both measured slower.
+_SYSTEM_TEXT_SQL = """CASE WHEN e.first_message ->> 'role' = 'system'
+                     OR e.first_message ->> 'type' = 'SystemMessage'
+                THEN e.first_message ->> 'content' END"""
+
+# Every distinct (system message with its date line masked, tool list) pair of
+# a work's main calls, in order of first appearance, with the number of calls
+# that sent it and the date lines it was sent with. md5 only tells pairs apart
+# and never leaves this query. With the flag ``n`` ``^`` matches after every
+# newline and ``.`` never crosses one, and without ``g`` only the first match
+# is replaced: ``mask_current_date`` in SQL.
+_MAIN_VARIANTS_SQL = f"""
+WITH keyed AS (
+    SELECT r.id, r."timestamp" AS ts,
+           md5(regexp_replace(s.system_text, '^Current date:.*',
+                              'Current date: <date>', 'n')) AS system_key,
+           (regexp_match(s.system_text, '^Current date:(.*)', 'n'))[1] AS date_text,
+           md5(e.tools::text) AS tools_key
+    FROM llm_requests r
+    CROSS JOIN LATERAL (
+        SELECT r.request -> 'messages' -> 0 AS first_message,
+               r.request -> 'tools' AS tools
+        OFFSET 0
+    ) e
+    CROSS JOIN LATERAL (SELECT {_SYSTEM_TEXT_SQL} AS system_text) s
+    WHERE r.job_id = $1::uuid AND r.call_type = 'main'{{since}}
+)
+SELECT count(*) AS calls,
+       (array_agg(id ORDER BY ts, id))[1] AS first_id,
+       min(ts) AS first_at,
+       max(ts) AS last_at,
+       array_agg(date_text ORDER BY ts, id)
+           FILTER (WHERE date_text IS NOT NULL) AS dates
+FROM keyed
+GROUP BY system_key, tools_key
+ORDER BY first_at, first_id
+"""
+
+# The first subagent call of every subagent of a work (the child's own system
+# message), with its number of calls. Rows without a subagent id group as one.
+_SUBAGENT_FIRSTS_SQL = """
+SELECT r.auxiliary_metadata ->> 'subagent_id' AS subagent_id,
+       count(*) AS calls,
+       (array_agg(r.id ORDER BY r."timestamp", r.id))[1] AS first_id,
+       min(r."timestamp") AS first_at,
+       max(r."timestamp") AS last_at
+FROM llm_requests r
+WHERE r.job_id = $1::uuid AND r.call_type = 'subagent'{since}
+GROUP BY 1
+ORDER BY first_at, first_id
+"""
+
+# The parts of chosen rows a record shows; ``first_message`` is
+# ``request.messages[0]`` and ``wire_params`` is ``request.wire[0].params``.
+# ``"timestamp" = ANY`` lets the planner skip the other partitions. These are
+# a handful of rows (one per variant), so each part is read on its own.
+_REQUEST_ROWS_SQL = """
+SELECT r.id, r."timestamp" AS ts, r.model, r.agent_type,
+       r.metadata ->> 'status' AS status,
+       r.auxiliary_metadata ->> 'subagent_type' AS subagent_type,
+       r.auxiliary_metadata ->> 'subagent_handle' AS subagent_handle,
+       r.request -> 'messages' -> 0 AS first_message,
+       r.request -> 'tools' AS tools,
+       r.request -> 'model_kwargs' AS model_kwargs,
+       r.request -> 'wire' -> 0 -> 'params' AS wire_params
+FROM llm_requests r
+WHERE r.job_id = $1::uuid
+  AND r.id = ANY($2::bigint[])
+  AND r."timestamp" = ANY($3::timestamptz[])
+"""
+
+# The model the provider says answered (``response.response_metadata
+# .model_name``) per requested model, and the finish reasons, over the main
+# calls that got a reply: a failed try (``status = 'error'``) has none, a
+# rejected reply has one. One pass over the replies for both lists.
+_RETURNED_MODELS_SQL = """
+SELECT GROUPING(x.meta ->> 'finish_reason') = 1 AS is_model,
+       r.model AS requested,
+       x.meta ->> 'model_name' AS returned,
+       x.meta ->> 'finish_reason' AS finish_reason,
+       count(*) AS calls,
+       min(r."timestamp") AS first_at
+FROM llm_requests r
+CROSS JOIN LATERAL (SELECT r.response -> 'response_metadata' AS meta OFFSET 0) x
+WHERE r.job_id = $1::uuid AND r.call_type = 'main'{since}
+  AND (r.metadata ->> 'status') IS DISTINCT FROM 'error'
+GROUP BY GROUPING SETS ((r.model, x.meta ->> 'model_name'),
+                        (x.meta ->> 'finish_reason'))
+ORDER BY first_at, requested NULLS LAST, returned NULLS LAST,
+         finish_reason NULLS LAST
+"""
+
+# Every row of the work by call type and status. A row written again after an
+# outage (``metrics.audit_replayed``) may exist twice, so those are counted.
+_CALL_COUNTS_SQL = """
+SELECT r.call_type, r.metadata ->> 'status' AS status, count(*) AS calls,
+       count(*) FILTER (WHERE r.metrics ->> 'audit_replayed' = 'true') AS replayed
+FROM llm_requests r
+WHERE r.job_id = $1::uuid{since}
+GROUP BY 1, 2
+ORDER BY 1, 2
+"""
+
+# One receipt per process piece of a job (``LLMArchiver.close_job_record``);
+# on the ``(job_id, step_type, id)`` index of the pre rows.
+_RECEIPTS_SQL = """
+SELECT a.id, a."timestamp" AS ts, a.agent_type, a.payload
+FROM agent_audit a
+WHERE a.job_id = $1::uuid AND a.event_phase = 'pre'
+  AND a.step_type = 'audit_receipt'{since}
+ORDER BY a.id
+"""
+
+
+def _request_parts(row: asyncpg.Record) -> Dict[str, Any]:
+    """The parts of a fetched row every model-input entry carries."""
+    system, date = None, None
+    content = _system_content(row["first_message"])
+    if isinstance(content, str):
+        system, date = mask_current_date(content)
+    elif content is not None:
+        # Not text: the SQL could not mask it either, so it is shown as stored.
+        system = content
+    return {
+        "request_id": row["id"],
+        "status": _call_status(row["status"]),
+        "model": row["model"],
+        "agent_type": row["agent_type"],
+        "system_message": system,
+        "date": date,
+        "tools": row["tools"],
+        "wire_params": row["wire_params"],
+        "model_kwargs": row["model_kwargs"],
+    }
+
+
+async def _fetch_request_rows(
+    conn: asyncpg.Connection,
+    work: uuid.UUID,
+    keys: Sequence[Tuple[int, datetime]],
+) -> Dict[int, asyncpg.Record]:
+    if not keys:
+        return {}
+    rows = await conn.fetch(
+        _REQUEST_ROWS_SQL,
+        work,
+        [key[0] for key in keys],
+        [key[1] for key in keys],
+    )
+    return {row["id"]: row for row in rows}
+
+
+async def _read_main_variants(
+    conn: asyncpg.Connection, work: uuid.UUID, since: Optional[datetime]
+) -> List[Dict[str, Any]]:
+    bound = [since] if since is not None else []
+    groups = await conn.fetch(
+        _MAIN_VARIANTS_SQL.format(since=_since_sql('r."timestamp"', since is not None)),
+        work,
+        *bound,
+    )
+    firsts = await _fetch_request_rows(
+        conn, work, [(g["first_id"], g["first_at"]) for g in groups]
+    )
+    variants: List[Dict[str, Any]] = []
+    for group in groups:
+        row = firsts.get(group["first_id"])
+        if row is None:  # pragma: no cover - same snapshot, same rows
+            raise AuditReadError(
+                f"llm_requests row {group['first_id']} vanished between two reads"
+            )
+        parts = _request_parts(row)
+        parts.pop("date")
+        dates: List[str] = []
+        for raw in group["dates"] or []:
+            date = raw.strip()
+            if date not in dates:
+                dates.append(date)
+        variants.append(
+            {
+                **parts,
+                "first_at": group["first_at"],
+                "last_at": group["last_at"],
+                "calls": group["calls"],
+                "dates": dates,
+            }
+        )
+    return variants
+
+
+async def _read_subagents(
+    conn: asyncpg.Connection, work: uuid.UUID, since: Optional[datetime]
+) -> List[Dict[str, Any]]:
+    bound = [since] if since is not None else []
+    groups = await conn.fetch(
+        _SUBAGENT_FIRSTS_SQL.format(
+            since=_since_sql('r."timestamp"', since is not None)
+        ),
+        work,
+        *bound,
+    )
+    firsts = await _fetch_request_rows(
+        conn, work, [(g["first_id"], g["first_at"]) for g in groups]
+    )
+    subagents: List[Dict[str, Any]] = []
+    for group in groups:
+        row = firsts.get(group["first_id"])
+        if row is None:  # pragma: no cover - same snapshot, same rows
+            raise AuditReadError(
+                f"llm_requests row {group['first_id']} vanished between two reads"
+            )
+        subagents.append(
+            {
+                "subagent_id": group["subagent_id"],
+                "subagent_type": row["subagent_type"],
+                "subagent_handle": row["subagent_handle"],
+                **_request_parts(row),
+                "first_at": group["first_at"],
+                "last_at": group["last_at"],
+                "calls": group["calls"],
+            }
+        )
+    return subagents
+
+
+async def _read_returned_models(
+    conn: asyncpg.Connection, work: uuid.UUID, since: Optional[datetime]
+) -> Dict[str, List[Dict[str, Any]]]:
+    bound = [since] if since is not None else []
+    rows = await conn.fetch(
+        _RETURNED_MODELS_SQL.format(
+            since=_since_sql('r."timestamp"', since is not None)
+        ),
+        work,
+        *bound,
+    )
+    models: List[Dict[str, Any]] = []
+    finish_reasons: List[Dict[str, Any]] = []
+    for row in rows:
+        if row["is_model"]:
+            models.append(
+                {
+                    "requested": row["requested"],
+                    "returned": row["returned"],
+                    "calls": row["calls"],
+                }
+            )
+        else:
+            finish_reasons.append(
+                {"finish_reason": row["finish_reason"], "calls": row["calls"]}
+            )
+    return {"models": models, "finish_reasons": finish_reasons}
+
+
+async def _read_call_counts(
+    conn: asyncpg.Connection, work: uuid.UUID, since: Optional[datetime]
+) -> Dict[str, Any]:
+    bound = [since] if since is not None else []
+    rows = await conn.fetch(
+        _CALL_COUNTS_SQL.format(since=_since_sql('r."timestamp"', since is not None)),
+        work,
+        *bound,
+    )
+
+    def _empty() -> Dict[str, int]:
+        return {"total": 0, "ok": 0, "error": 0, "rejected": 0}
+
+    by_call_type: Dict[str, Dict[str, int]] = {}
+    by_status: Dict[str, int] = {"ok": 0, "error": 0, "rejected": 0}
+    total = replayed = 0
+    for row in rows:
+        status = _call_status(row["status"])
+        counts = by_call_type.setdefault(row["call_type"], _empty())
+        counts["total"] += row["calls"]
+        counts[status] = counts.get(status, 0) + row["calls"]
+        by_status[status] = by_status.get(status, 0) + row["calls"]
+        total += row["calls"]
+        replayed += row["replayed"]
+    return {
+        "total": total,
+        "by_call_type": by_call_type,
+        "by_status": by_status,
+        "replayed": replayed,
+    }
+
+
+def _sum_receipts(receipts: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """The pieces' counts added up (``SyncAuditWriter.job_stats`` shape)."""
+    rows: Dict[str, Dict[str, int]] = {}
+    totals: Dict[str, Any] = {"spooled": 0, "dropped": 0, "replayed": 0, "outages": 0}
+    for receipt in receipts:
+        for kind, counts in (receipt.get("rows") or {}).items():
+            if not isinstance(counts, dict):
+                continue
+            summed = rows.setdefault(kind, {})
+            for name, value in counts.items():
+                if isinstance(value, int):
+                    summed[name] = summed.get(name, 0) + value
+        for name in totals:
+            value = receipt.get(name)
+            if isinstance(value, int):
+                totals[name] += value
+    return {"rows": rows, **totals}
+
+
+async def _read_receipts(
+    conn: asyncpg.Connection, work: uuid.UUID, since: Optional[datetime]
+) -> Dict[str, Any]:
+    bound = [since] if since is not None else []
+    rows = await conn.fetch(
+        _RECEIPTS_SQL.format(since=_since_sql('a."timestamp"', since is not None)),
+        work,
+        *bound,
+    )
+    pieces: List[Dict[str, Any]] = []
+    for row in rows:
+        payload = row["payload"] if isinstance(row["payload"], dict) else {}
+        receipt = payload.get("audit_receipt")
+        pieces.append(
+            {
+                "audit_id": row["id"],
+                "timestamp": row["ts"],
+                "agent_type": row["agent_type"],
+                "closed_at": payload.get("closed_at"),
+                "receipt": receipt if isinstance(receipt, dict) else None,
+            }
+        )
+    states = [
+        piece["receipt"].get("complete") if piece["receipt"] else None
+        for piece in pieces
+    ]
+    # No receipt says nothing: the process may have died before writing one,
+    # or the store came back too late. One incomplete piece makes the work
+    # incomplete; a piece whose counts are missing leaves it unknown.
+    if not pieces:
+        complete: Optional[bool] = None
+    elif any(state is False for state in states):
+        complete = False
+    elif all(state is True for state in states):
+        complete = True
+    else:
+        complete = None
+    return {
+        "state": {True: "complete", False: "incomplete", None: "unknown"}[complete],
+        "complete": complete,
+        "pieces": pieces,
+        "totals": (
+            _sum_receipts([piece["receipt"] for piece in pieces if piece["receipt"]])
+            if pieces
+            else None
+        ),
+    }
+
+
 class AuditStore:
     """Async reader over the audit Postgres read pool."""
 
@@ -376,6 +854,16 @@ class AuditStore:
     def is_available(self) -> bool:
         """Startup-latched (connect/disconnect only)."""
         return self._available
+
+    @property
+    def is_configured(self) -> bool:
+        """Whether an audit store is configured at all.
+
+        ``is_available`` is false both without a store and for a configured
+        store that did not answer at startup; only the first means "the
+        operator runs without an audit store".
+        """
+        return bool(self._dsn)
 
     @property
     def pool(self) -> Optional[asyncpg.Pool]:
@@ -1097,11 +1585,157 @@ class AuditStore:
             logger.warning(f"get_job_version failed: {e}")
             return None
 
+    # -- run record: what the model received (strict) ------------------------
+    #
+    # Every method takes the work's id: a job id, or a session's thread id
+    # (a session's rows are archived with ``job_id = thread_id``). ``since``
+    # is the lower bound on the rows' ``timestamp`` that keeps a read off the
+    # partitions before the work: pass ``audit_read_since(created_at)``.
+    # None reads every partition (still one index probe per partition).
+    #
+    # Raises ``AuditStoreOff`` without a configured store and
+    # ``AuditReadError`` when a configured store cannot be read; a work
+    # without rows reads as empty lists and zero counts. Ids are ints and
+    # times timezone-aware datetimes; formatting is the caller's.
+
+    @asynccontextmanager
+    async def _strict_connection(self) -> AsyncIterator[asyncpg.Connection]:
+        if not self.is_configured:
+            raise AuditStoreOff("no audit store is configured")
+        if not self._available or self._pool is None:
+            raise AuditReadError(
+                "the audit store is configured but was not reachable at startup"
+            )
+        try:
+            async with self._pool.acquire() as conn:
+                yield conn
+        except _STRICT_READ_FAILURES as exc:
+            raise AuditReadError(f"audit store read failed: {exc}") from exc
+
+    async def list_main_input_variants_strict(
+        self, work_id: Union[str, uuid.UUID], *, since: Optional[datetime]
+    ) -> List[Dict[str, Any]]:
+        """Every distinct (system message, tool list) the work's main calls sent.
+
+        In order of first appearance; a return to an earlier pair counts
+        toward that pair (A, B, A gives A with two calls and B with one). The
+        system message is ``request.messages[0]`` when that is the system
+        message, with its date line masked (``mask_current_date``); ``dates``
+        are the date lines it was sent with, in order of first appearance. A
+        system message stored as something other than text is shown as stored.
+        ``tools`` is ``request.tools`` as stored (JSONB: key order is not the
+        order sent), None when the row has none. From the variant's first row:
+        ``request_id``, ``first_at``, ``status`` (``ok``, ``error``,
+        ``rejected``), ``model`` (as requested), ``agent_type``,
+        ``wire_params`` (``request.wire[0].params``, OpenAI-compatible
+        transports only) and ``model_kwargs``; None where the row has none.
+        """
+        work, since = _work_uuid(work_id), _utc(since)
+        async with self._strict_connection() as conn:
+            return await _read_main_variants(conn, work, since)
+
+    async def list_subagent_inputs_strict(
+        self, work_id: Union[str, uuid.UUID], *, since: Optional[datetime]
+    ) -> List[Dict[str, Any]]:
+        """The first call of every subagent of the work (``call_type='subagent'``).
+
+        One entry per ``auxiliary_metadata.subagent_id`` in order of first
+        call: ``subagent_type``, ``subagent_handle``, ``calls``, ``last_at``,
+        and from the first row the fields of a main variant, with ``date``
+        (that row's date line) in place of ``dates``. ``tools`` is None on rows
+        archived before subagent calls carried their tool schemas.
+        """
+        work, since = _work_uuid(work_id), _utc(since)
+        async with self._strict_connection() as conn:
+            return await _read_subagents(conn, work, since)
+
+    async def list_returned_models_strict(
+        self, work_id: Union[str, uuid.UUID], *, since: Optional[datetime]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Which model answered the work's main calls, and how they finished.
+
+        ``models``: ``{requested, returned, calls}`` per requested model and
+        ``response.response_metadata.model_name``; ``finish_reasons``:
+        ``{finish_reason, calls}``. Both over the main calls that got a reply
+        (failed tries have none), in order of first appearance; None where the
+        provider sent no value.
+        """
+        work, since = _work_uuid(work_id), _utc(since)
+        async with self._strict_connection() as conn:
+            return await _read_returned_models(conn, work, since)
+
+    async def count_llm_calls_strict(
+        self, work_id: Union[str, uuid.UUID], *, since: Optional[datetime]
+    ) -> Dict[str, Any]:
+        """Every ``llm_requests`` row of the work, counted.
+
+        ``total``; ``by_call_type``: per call type ``{total, ok, error,
+        rejected}``; ``by_status``: ``{ok, error, rejected}`` (another status
+        would be added under its own name); ``replayed``: rows written again
+        after an outage, which may also exist once from the first try.
+        """
+        work, since = _work_uuid(work_id), _utc(since)
+        async with self._strict_connection() as conn:
+            return await _read_call_counts(conn, work, since)
+
+    async def read_audit_receipts_strict(
+        self, work_id: Union[str, uuid.UUID], *, since: Optional[datetime]
+    ) -> Dict[str, Any]:
+        """The work's audit receipts and whether its audit record is complete.
+
+        A job leaves one ``audit_receipt`` row per process piece
+        (``LLMArchiver.close_job_record``); sessions leave none. ``pieces``:
+        ``{audit_id, timestamp, agent_type, closed_at, receipt}`` with the
+        writer's counts as ``receipt``; ``totals``: their sum (None without
+        pieces); ``complete``: True when every piece is complete, False when
+        one is not, None when unknown (no receipt, or one without counts);
+        ``state``: the same as ``complete`` / ``incomplete`` / ``unknown``.
+        """
+        work, since = _work_uuid(work_id), _utc(since)
+        async with self._strict_connection() as conn:
+            return await _read_receipts(conn, work, since)
+
+    async def read_model_inputs_strict(
+        self, work_id: Union[str, uuid.UUID], *, since: Optional[datetime]
+    ) -> Dict[str, Any]:
+        """All of the above for one work, from one consistent snapshot.
+
+        One connection and one read-only REPEATABLE READ transaction, so a job
+        still writing cannot make the counts and the variants disagree.
+        Returns ``{has_rows, main, subagents, returned_models, finish_reasons,
+        calls, receipts}``; ``has_rows`` is whether the work has any
+        ``llm_requests`` row.
+        """
+        work, since = _work_uuid(work_id), _utc(since)
+        async with self._strict_connection() as conn:
+            async with conn.transaction(isolation="repeatable_read", readonly=True):
+                calls = await _read_call_counts(conn, work, since)
+                main = await _read_main_variants(conn, work, since)
+                subagents = await _read_subagents(conn, work, since)
+                returned = await _read_returned_models(conn, work, since)
+                receipts = await _read_receipts(conn, work, since)
+        return {
+            "has_rows": calls["total"] > 0,
+            "main": main,
+            "subagents": subagents,
+            "returned_models": returned["models"],
+            "finish_reasons": returned["finish_reasons"],
+            "calls": calls,
+            "receipts": receipts,
+        }
+
 
 __all__ = [
     "AUDIT_KINDS",
+    "AUDIT_READ_MARGIN",
     "AuditKind",
+    "AuditReadError",
     "AuditStore",
+    "AuditStoreOff",
+    "CURRENT_DATE_MASK",
+    "CURRENT_DATE_PREFIX",
     "FILTER_MAPPINGS",
     "FilterCategory",
+    "audit_read_since",
+    "mask_current_date",
 ]

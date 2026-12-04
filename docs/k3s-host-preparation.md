@@ -97,7 +97,9 @@ kubelet-arg:
 ```
 
 For the multi-host ingress preset, omit `disable` so the bundled Traefik and
-ServiceLB can serve ports 80/443. Keep the K3s network-policy controller enabled.
+ServiceLB can serve ports 80/443. Keep the K3s network-policy controller enabled:
+SRW's container workspaces don't start on a cluster that enforces no
+NetworkPolicy (see [The start-up check](security-model.md#the-start-up-check)).
 `selinux: true` is for SELinux hosts with the K3s policy installed. Image GC
 thresholds are percentages, not a fixed SSD budget. If the host uses swap,
 decide its Kubernetes swap policy explicitly before starting; do not disable

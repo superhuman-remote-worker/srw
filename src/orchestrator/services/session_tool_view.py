@@ -516,8 +516,13 @@ async def preview_tool_groups(
         },
         grants=grants,
     )
+    from orchestrator.services.project_workspace_defaults_view import preview_network
+
     return {
         "workspace": preview_workspace,
+        # The network a job or session created by this form gets, and what
+        # this caller may choose instead.
+        "network": await preview_network(store, user, body.project_id),
         "source": "legacy" if use_legacy else "resolved",
         **origin_fields(
             unmeasured(

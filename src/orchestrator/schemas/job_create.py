@@ -26,6 +26,7 @@ from orchestrator.services.job_create_ingress import (
     _SERVER_OWNED_RAW_CREATE_CONTEXT_KEYS,
     _strip_raw_repository_authority,
 )
+from shared.network_tiers import NetworkTier
 
 
 class JobCreate(BaseModel):
@@ -245,6 +246,19 @@ class JobCreate(BaseModel):
             "plans in phases, so false cannot be combined with live_session."
         ),
     )
+    network_tier: NetworkTier | None = Field(
+        None,
+        description=(
+            "The network of the job's workspace: no-internet (the cluster's "
+            "own services only), internet-only (and the public internet) or "
+            "home-allowed (and private and LAN addresses). Omit for the "
+            "project's default, then the installation's; a job started by a "
+            "job or session gets no more than the narrower of its creator's "
+            "and its project's network. Anyone may choose a narrower network "
+            "than the default; only an administrator may choose a wider one. "
+            "A network the installation has no policy for is refused."
+        ),
+    )
 
     @model_validator(mode="after")
     def reject_null_datasource_selection(self) -> "JobCreate":
@@ -305,6 +319,7 @@ PUBLIC_JOB_CREATE_FIELDS = (
     "execution_lane",
     "live_session",
     "phases",
+    "network_tier",
 )
 
 

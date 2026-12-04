@@ -12,6 +12,8 @@ from pydantic import (
     model_validator,
 )
 
+from shared.network_tiers import NetworkTier
+
 
 class ExternalKnowledgeBase(BaseModel):
     """An existing private GitHub repo to use as a project's live vault.
@@ -114,8 +116,11 @@ class ProjectUpdate(BaseModel):
     status: Literal["active", "archived"] | None = None
     default_config_name: str | None = None
     default_config_override: dict[str, Any] | None = None
-    # Workspace egress tier. Admin-only — see PATCH /api/projects/{id}.
-    network_tier: str | None = None
+    # The project's default network. Absent leaves it; an explicit null
+    # clears it to the installation's default (model_fields_set). An owner
+    # may choose no wider than the installation's default, an administrator
+    # any network the installation renders.
+    network_tier: NetworkTier | None = None
 
 
 WorkspaceMode = Literal["none", "virtual", "container", "vm"]

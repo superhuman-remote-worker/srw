@@ -566,6 +566,7 @@ async def create_datasource(
                 if registration is not None
                 else {}
             ),
+            **({"tool_name": body.tool_name} if body.tool_name is not None else {}),
         )
     except DatasourceProjectAuthorizationError as exc:
         raise HTTPException(
@@ -580,13 +581,11 @@ async def create_datasource(
     except HTTPException:
         raise
     except Exception as e:
-        error_msg = str(e)
-        if "unique" in error_msg.lower() or "duplicate" in error_msg.lower():
+        if _is_unique_violation(e):
             raise HTTPException(
-                status_code=409,
-                detail=f"A connector named '{body.name}' of type '{body.type}' already exists",
+                status_code=409, detail=_name_taken(body.name, body.type)
             ) from e
-        raise HTTPException(status_code=500, detail=error_msg) from e
+        raise HTTPException(status_code=500, detail=str(e)) from e
     created["project_ids"] = project_ids
 
     if isinstance(driver, SupportsWriteEffects):
@@ -597,6 +596,17 @@ async def create_datasource(
             knowledge_index=dependencies.knowledge_index,
         )
     return redact_datasource(created)
+
+
+def _is_unique_violation(error: Exception) -> bool:
+    """Whether a store write failed on a unique index: the account's
+    (name, type, owner) one, the only one a connector write can hit."""
+    message = str(error).lower()
+    return "unique" in message or "duplicate" in message
+
+
+def _name_taken(name: Any, ds_type: Any) -> str:
+    return f"A connector named '{name}' of type '{ds_type}' already exists"
 
 
 def _validation_context(
@@ -681,6 +691,17 @@ async def update_datasource(
         raise HTTPException(
             status_code=409, detail=managed_refusal(existing_ds, "edit")
         )
+    if kind == PROJECT_KB and "tool_name" in body.model_fields_set:
+        # SRW names the knowledge base the agent searches; its alias follows
+        # the connector's own name.
+        raise HTTPException(
+            status_code=409, detail=managed_refusal(existing_ds, "edit")
+        )
+    # Sent to the store only when the request names it: left out = unchanged,
+    # null = cleared.
+    tool_name_update: dict[str, Any] = (
+        {"tool_name": body.tool_name} if "tool_name" in body.model_fields_set else {}
+    )
     # Publish gate (spec: knowledge-base/knowledge/features/public_datasources.md). Only the
     # false→true transition needs the capability; unpublishing must always
     # work for creator/admin (a revoked grant must not trap a public row).
@@ -761,6 +782,7 @@ async def update_datasource(
         policy_result: dict[str, Any] | None = None
         content_fields = {
             "name",
+            "tool_name",
             "description",
             "connection_url",
             "credentials",
@@ -793,6 +815,7 @@ async def update_datasource(
                 config=datasource_config,
                 is_global=body.is_global,
                 read_only=read_only,
+                **tool_name_update,
                 authority_user_id=str(user["id"]),
                 authority_is_admin=bool(user.get("is_admin")),
                 authority_project_scope_id=(
@@ -816,6 +839,7 @@ async def update_datasource(
                 config=datasource_config,
                 is_global=body.is_global,
                 read_only=read_only,
+                **tool_name_update,
             )
             if scope_project_id:
                 update_kwargs["authority_project_scope_id"] = str(scope_project_id)
@@ -900,6 +924,12 @@ async def update_datasource(
     except HTTPException:
         raise
     except Exception as e:
+        if _is_unique_violation(e):
+            # A rename onto a name the account already uses for this type.
+            raise HTTPException(
+                status_code=409,
+                detail=_name_taken(body.name, existing_ds.get("type")),
+            ) from e
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
@@ -980,7 +1010,12 @@ async def get_job_datasources(
         rows = await dependencies.store.resolve_datasources_for_job(job_id)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
-    return redact_datasources(rows)
+    # ``_project_note`` is the resolver's input to the run record's connector
+    # facts (which description the agent saw), not part of this response.
+    return [
+        {key: value for key, value in row.items() if key != "_project_note"}
+        for row in redact_datasources(rows)
+    ]
 
 
 # =============================================================================

@@ -122,6 +122,9 @@ async def test_detail_reads_exact_authorized_row_and_preserves_optional_audit(
         "expert_display_name": None,
         "model": None,
         "model_source": None,
+        # Nor a network (a job from before jobs had their own).
+        "network_tier": None,
+        "network_tier_source": None,
     }
     # Existing access-row mutation remains observable to in-process callers.
     assert row["audit_count"] == count
@@ -172,6 +175,53 @@ async def test_detail_reports_the_phases_setting_from_the_unredacted_row(
 
     assert result["phases"] is expected
     assert "resolved_config" not in result and "config_override" not in result
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        (
+            {
+                "network_tier": "no-internet",
+                "context": {"workspace_sources": {"tier": "project", "network": "job"}},
+            },
+            ("no-internet", "job"),
+        ),
+        (
+            {
+                "network_tier": "internet-only",
+                # asyncpg hands a JSONB column back as text.
+                "context": json.dumps(
+                    {"workspace_sources": {"network": "installation"}}
+                ),
+            },
+            ("internet-only", "installation"),
+        ),
+        # Admitted before jobs had a network: no column value, no record.
+        (
+            {"network_tier": None, "context": {"workspace_sources": {"tier": "x"}}},
+            (None, None),
+        ),
+        ({}, (None, None)),
+    ],
+)
+async def test_detail_reports_the_network_and_where_it_came_from(reads, row, expected):
+    """The column passes through and the source is read from the server-owned
+    ``workspace_sources`` record of the unredacted row, so it is there even
+    when the projection drops the job's context."""
+
+    def redact(job):
+        return {key: value for key, value in job.items() if key != "context"}
+
+    reads.deps.redact_job.side_effect = redact
+
+    result = await read_job(
+        job_id=JOB, authorized_job={"id": JOB, **row}, dependencies=reads.deps
+    )
+
+    assert (result["network_tier"], result["network_tier_source"]) == expected
+    assert "context" not in result
 
 
 EXPERT = "40000000-0000-4000-8000-000000000004"

@@ -376,8 +376,7 @@ APP_INPUT_DELIVERY_CONSTRAINTS_NOT_VALID = (
     / "src/orchestrator/database/migrations/app/0213_input_delivery_constraints_not_valid.sql"
 )
 APP_CURRENT_MIGRATION_HEAD = (
-    ROOT
-    / "src/orchestrator/database/migrations/app/0583_model_selection_helper_backfill.sql"
+    ROOT / "src/orchestrator/database/migrations/app/0591_run_record_starts.sql"
 )
 AUDIT_EXPANSION = (
     ROOT
@@ -390,6 +389,9 @@ AUDIT_VALIDATION = (
 AUDIT_PROJECT_INDEX = (
     ROOT
     / "src/orchestrator/database/migrations/audit/0005_usage_events_project_ts_idx.sql"
+)
+AUDIT_CURRENT_MIGRATION_HEAD = (
+    ROOT / "src/orchestrator/database/migrations/audit/0006_audit_table_comments.sql"
 )
 
 
@@ -903,7 +905,7 @@ def test_migration_heads_are_unique_and_snapshots_are_not_the_contract() -> None
         prefixes = [path.name.split("_", 1)[0] for path in files]
         assert len(prefixes) == len(set(prefixes))
     assert app_files[-1].name == APP_CURRENT_MIGRATION_HEAD.name
-    assert audit_files[-1].name == AUDIT_PROJECT_INDEX.name
+    assert audit_files[-1].name == AUDIT_CURRENT_MIGRATION_HEAD.name
     assert "schema_current" not in APP_MIGRATION.read_text()
     assert "schema_current" not in APP_INGESTION_MIGRATION.read_text()
     assert "schema_current" not in APP_INGESTION_SIZE_FIX.read_text()

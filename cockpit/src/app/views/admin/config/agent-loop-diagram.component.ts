@@ -9,7 +9,7 @@ import {ChangeDetectionStrategy, Component} from '@angular/core';
  *                            TACTICAL (execute todos) phases. The system prompt
  *                            is the same in both; each phase opens with its
  *                            phase skill (strategic-phase | tactical-phase).
- *   - PERSISTENT (sessions) -> src/persistent_graph.py — a turn-based loop with
+ *   - SESSIONS            -> src/persistent_graph.py — a turn-based loop with
  *                            no phases; every turn uses one conversational
  *                            prompt (systemprompt_interactive.txt).
  *
@@ -33,7 +33,7 @@ import {ChangeDetectionStrategy, Component} from '@angular/core';
         viewBox="0 0 760 424"
         preserveAspectRatio="xMidYMid meet"
         role="img"
-        aria-label="Comparison of the worker agent loop and the persistent agent loop, showing which prompt each uses at each step."
+        aria-label="Comparison of the worker agent loop and the session agent loop, showing which prompt each uses at each step."
       >
         <defs>
           <marker
@@ -91,8 +91,8 @@ import {ChangeDetectionStrategy, Component} from '@angular/core';
           <tspan class="diag-box-sep"> │ </tspan><tspan class="ink-tactical">TACTICAL</tspan> tactical-phase
         </text>
 
-        <!-- ============ RIGHT · PERSISTENT (sessions) ============ -->
-        <text x="570" y="26" text-anchor="middle" class="diag-title">PERSISTENT · sessions</text>
+        <!-- ============ RIGHT · SESSIONS ============ -->
+        <text x="570" y="26" text-anchor="middle" class="diag-title">SESSIONS</text>
         <text x="570" y="42" text-anchor="middle" class="diag-sub">interactive · streaming</text>
 
         <rect x="500" y="58" width="140" height="34" rx="7" class="diag-node" />

@@ -834,7 +834,7 @@
     },
     "create": {
       "title": "New Session",
-      "hint": "Creates a thread via the orchestrator and connects through its WebSocket proxy. Requires a persistent agent pod to be registered and bound to the thread.",
+      "hint": "Creates a session through the orchestrator and connects through its WebSocket proxy. Needs a session agent pod that is registered and bound to the session.",
       "titleLabel": "Title",
       "titlePlaceholder": "Untitled Session",
       "configLabel": "Config",
@@ -900,6 +900,8 @@
     "readinessDeadline": "Workspace needs attention: it didn't become ready in time. If it uses your own image, check that the image keeps running SRW's SSH server: build it FROM an SRW base image and don't override its ENTRYPOINT or USER. The cluster may also have stopped it, for example when it ran out of memory: try a template with more memory.",
     "sshDeadline": "Workspace needs attention: SSH authentication grace expired.",
     "containerExited": "Workspace needs attention: its container exited with code {{exitCode}} before it was ready. A workspace image must keep running SRW's SSH server: build it FROM an SRW base image and don't override its ENTRYPOINT or USER.",
+    "networkPolicyUnenforced": "The workspace was not started: the cluster did not enforce its network policy in time. An administrator must turn on NetworkPolicy enforcement in the cluster, or set workspace.networkPolicy.startupGate.enabled to false to run workspaces without this check.",
+    "networkGateUnreachable": "The workspace was not started: its network check could not reach the start-up probe on its node. An administrator should check that the srw-workspace-gate pods run on every node.",
     "legacyHeld": "Checking an older workspace creation; completion evidence is unavailable."
   },
   "jobs": {
@@ -1100,7 +1102,8 @@
       "openCloudFolder": "Open cloud folder",
       "resyncCloudFolder": "Re-sync cloud folder",
       "exported": "Exported",
-      "approveRequest": "Approve request"
+      "approveRequest": "Approve request",
+      "downloadRunRecord": "Download run record"
     },
     "tooltip": {
       "approveRequest": "This job is waiting on a sudo/VM-upgrade decision — open the request in the inbox",
@@ -1734,8 +1737,8 @@
       "scopes": {
         "jobsRead": "List and inspect jobs, projects, audit trail; validate, preview and export manifests.",
         "jobsWrite": "Create, cancel, resume jobs; send messages; attach files.",
-        "chatRead": "Read persistent threads and message history.",
-        "chatWrite": "Create threads, send messages, run slash commands.",
+        "chatRead": "Read sessions and their message history.",
+        "chatWrite": "Create sessions, send messages, run slash commands.",
         "knowledgeRead": "Search knowledge, list sources and citations.",
         "knowledgeWrite": "Create, update, delete knowledge notes and citations.",
         "resourcesWrite": "Apply and delete manifests: change the configuration of your account and of projects you can edit. This changes what later jobs run.",
@@ -1894,8 +1897,8 @@
       }
     },
     "persistent": {
-      "title": "Persistent Agent",
-      "desc": "Default settings for interactive persistent agent sessions. Can be overridden per-session.",
+      "title": "Sessions",
+      "desc": "Default settings for your sessions. You can override them in each session.",
       "model": "Model",
       "modelPlaceholder": "e.g. claude-sonnet-4-6",
       "defaultPrefix": "Default:",
@@ -1912,7 +1915,7 @@
       "headlessModePolite": "Polite — park between turns until you return",
       "attentionSleep": "Attention Sleep (minutes)",
       "attentionSleepHint": "How long to keep the workspace warm after the agent reaches a natural pause and no one is watching. Leave blank for the system default (60 min).",
-      "save": "Save Persistent Agent Settings"
+      "save": "Save session settings"
     },
     "communication": {
       "title": "Communication",
@@ -2319,11 +2322,9 @@
         "notConnected": "This project has no cloud folder: SRW is not connected to the cloud yet (an administrator sees why under Settings → Main cloud). SRW creates the folder when the project is opened after that, at most once an hour.",
         "other": "This project has no cloud folder: creating it failed. SRW retries when the project is opened, at most once an hour."
       },
-      "workspaceNetwork": "Workspace Network",
-      "networkTier": "Egress Tier",
-      "networkTierInternetOnly": "Internet only (default)",
-      "networkTierHomeAllowed": "Home LAN allowed",
-      "networkTierDesc": "Controls which networks this project's workspaces can reach. \"Internet only\" denies cluster-internal hosts and the home LAN. \"Home LAN allowed\" adds the home LAN back — only enable for trusted operator projects on the homelab.",
+      "workspaceNetwork": "Network",
+      "networkDefault": "Default for jobs and sessions",
+      "networkDesc": "The network the workspaces of this project's jobs and sessions get unless they choose their own. \"No internet\" reaches the cluster's own services only, \"Internet only\" adds the public internet, \"Home LAN allowed\" adds private and LAN addresses. On \"No internet\" the model provider, attached connectors and the cluster's own services stay reachable, internet names still resolve, and the agent's web tools refuse. Anyone can choose a narrower network for a job or session; only an administrator can choose a wider one.",
       "workspaceDefaults": "Workspace defaults",
       "workspaceDefaultsHint": "What Jobs and Sessions in this Project get when they don't pick a workspace.",
       "workspaceDefaultsManaged": "These defaults are managed by the Project manifest.",
@@ -2383,7 +2384,7 @@
   },
   "chat": {
     "personalMemoryOff": "Personal memory is off in this project.",
-    "defaultTitle": "Persistent Agent",
+    "defaultTitle": "New session",
     "attachment": {
       "openPreview": "Open {{name}}"
     },
@@ -2675,6 +2676,8 @@
       "title": "Session settings",
       "close": "Close settings",
       "fixedNote": "Expert and projects are set at session creation and shown in the session list.",
+      "downloadRunRecord": "Download run record",
+      "runRecordHint": "How this session ran: its settings, starts and model inputs, as one JSON file.",
       "upgradeConfirm": {
         "sandbox": {
           "title": "Upgrade to a container?",
@@ -3672,6 +3675,7 @@
     },
     "driversLink": "Driver capabilities",
     "driversLinkHint": "What each connector driver offers, and what enforces it",
+    "toolNameShown": "agent sees: {{name}}",
     "driverEnvNames": "Sets:",
     "generic": {
       "previewToggle": "Show this connector through the generic form",
@@ -3792,6 +3796,10 @@
       "newTitle": "New Connector",
       "nameLabel": "Name",
       "namePlaceholder": "e.g. Production Analytics DB",
+      "toolNameLabel": "Name the agent sees",
+      "toolNameHint": "The agent knows this connector by this name: its tools are called mcp__<name>__…, and its working folder's README names it. Several connectors may share it, one per project for example. Empty: the connector's name.",
+      "toolNameInvalid": "Lower-case letters and digits with single - or _ between them, starting with a letter, at most 16 characters.",
+      "toolNamePlaceholder": "e.g. graph",
       "typeLabel": "Connector Type",
       "typeGroupCli": "CLI-based",
       "typeGroupKnowledge": "Knowledge and repositories",
@@ -4434,6 +4442,7 @@
       "feedbackPlaceholder": "Write feedback or additional instructions for the agent...",
       "resuming": "Resuming...",
       "continueWithFeedback": "Continue with Feedback",
+      "viewerHint": "Only the job's owner and project editors can approve this job, continue it or send feedback.",
       "exportingToCloud": "Exporting...",
       "exportToCloud": "Export to cloud",
       "resyncCloudFolder": "Re-sync cloud folder",
@@ -5279,6 +5288,11 @@
       "diffLoadFailed": "Couldn't load the job's changes.",
       "diffFileLoadFailed": "Couldn't load this file's changes."
     },
+    "runRecord": {
+      "notAvailable": "Run record not available.",
+      "auditStoreUnreachable": "The audit store is unreachable; try again later.",
+      "downloadFailed": "Couldn't download the run record."
+    },
     "ide": {
       "startFailed": "Couldn't start the IDE session.",
       "stopFailed": "Couldn't stop the IDE session."
@@ -5853,5 +5867,20 @@
       "not_read": "read",
       "not_resolved": "settled"
     }
+  },
+  "network": {
+    "label": "Network",
+    "tier": {"no-internet": "No internet", "internet-only": "Internet only", "home-allowed": "Home LAN allowed"},
+    "source": {
+      "job": "set on this job",
+      "session": "set on this session",
+      "lineage": "from the job or session that started it",
+      "project": "project default",
+      "installation": "installation default"
+    },
+    "value": "{{tier}} ({{source}})",
+    "adminOnly": "Only an administrator can choose a wider network",
+    "notOffered": "not offered on this installation",
+    "noWorkspacePod": "\"Virtual\" and \"No workspace\" have no workspace pod, so this setting only blocks the agent's web tools."
   }
 }

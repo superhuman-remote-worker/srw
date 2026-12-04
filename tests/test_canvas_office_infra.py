@@ -104,7 +104,11 @@ def test_collabora_public_example_and_ci_wiring_is_complete() -> None:
         ROOT / ".github/workflows/main.yml",
         ROOT / ".github/workflows/develop.yml",
     ):
-        assert "helm dependency build helm/" in workflow.read_text()
+        assert "bash scripts/helm-dependency-build.sh helm/" in workflow.read_text()
+
+    build = (ROOT / "scripts/helm-dependency-build.sh").read_text()
+    assert "helm repo add collabora https://collaboraonline.github.io/online" in build
+    assert 'helm dependency build "$chart_dir"' in build
 
 
 def test_collabora_values_schema_pins_boolean_gate() -> None:

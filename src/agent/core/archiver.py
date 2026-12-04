@@ -40,6 +40,7 @@ Usage:
 import logging
 import os
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple
 
@@ -121,6 +122,62 @@ def _lean_job_metadata(
 def _iso_utc_now() -> str:
     """Current UTC time as an ISO-8601 'Z' string (for JSONB ``completed_at``)."""
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+# The model parameters a main-call row records as ``request.model_kwargs``.
+_ARCHIVED_MODEL_ATTRS = ("temperature", "model_name", "max_tokens")
+
+
+def bound_tool_schemas(bound_llm: Any) -> Optional[List[Dict[str, Any]]]:
+    """The tool schemas a ``bind_tools`` binding sends, for ``request.tools``.
+
+    ``bind_tools`` keeps the provider-format list in the binding's
+    ``kwargs["tools"]`` and every call made through the binding sends it. The
+    row gets that very list, never a copy or an edited one: what is archived
+    is what was bound, and archiving cannot change what a later call sends
+    (the provider's prompt cache keys on those bytes). None for a model
+    without tools bound (a subagent's synthesis turn) or anything that is not
+    a binding.
+    """
+    kwargs = getattr(bound_llm, "kwargs", None)
+    if not isinstance(kwargs, Mapping):
+        return None
+    tools = kwargs.get("tools")
+    return tools if isinstance(tools, list) and tools else None
+
+
+def bound_model_kwargs(bound_llm: Any) -> Dict[str, Any]:
+    """``temperature``, ``model_name`` and ``max_tokens`` of a (bound) model.
+
+    Read from the binding, then from the model under it, where a binding
+    holds its own value. Only plain values are kept: a model that does not
+    set one has none, and a stand-in object is never recorded as a value.
+    """
+    kwargs: Dict[str, Any] = {}
+    for source in (bound_llm, getattr(bound_llm, "bound", None)):
+        if source is None:
+            continue
+        for attr in _ARCHIVED_MODEL_ATTRS:
+            value = getattr(source, attr, None)
+            if isinstance(value, (str, int, float)):
+                kwargs[attr] = value
+    return kwargs
+
+
+def bound_request_fields(bound_llm: Any) -> Dict[str, Any]:
+    """``tool_schemas`` / ``model_kwargs`` for :meth:`LLMArchiver.archive`.
+
+    Only the fields the binding has: a model without tools or parameters adds
+    nothing, so a caller passing them on as keywords sends none.
+    """
+    fields: Dict[str, Any] = {}
+    tool_schemas = bound_tool_schemas(bound_llm)
+    if tool_schemas:
+        fields["tool_schemas"] = tool_schemas
+    model_kwargs = bound_model_kwargs(bound_llm)
+    if model_kwargs:
+        fields["model_kwargs"] = model_kwargs
+    return fields
 
 
 def _normalize_content(content) -> str:

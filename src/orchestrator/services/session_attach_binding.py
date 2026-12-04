@@ -76,7 +76,7 @@ from uuid import UUID, uuid4
 
 import httpx
 
-from orchestrator.services import connector_credential_leases
+from orchestrator.services import connector_credential_leases, run_record_capture
 from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
@@ -189,6 +189,45 @@ async def bind_registered_persistent_agent(
     fails closed if an out-of-band lane edit lands between precheck and bind.
     """
     attach_token = str(uuid4())
+    bound_token = await _bind_registered_persistent_agent(
+        thread_id,
+        agent_id,
+        expected_agent_id,
+        expected_runtime_generation,
+        attach_token,
+        dependencies=dependencies,
+    )
+    if bound_token is not None:
+        # The binding is committed: this dedicated pod is the session's
+        # process now. Its configuration and connectors reach it later, at
+        # its workspace poll, which records them as a delivery of this
+        # attach (job_run_record.md § Design 2).
+        try:
+            await run_record_capture.record_dedicated_session_attach(
+                dependencies.store,
+                thread_id=thread_id,
+                agent_id=agent_id,
+                attach_token=bound_token,
+            )
+        except Exception:
+            logger.warning(
+                "Run record: attach of thread %s not recorded",
+                thread_id,
+                exc_info=True,
+            )
+    return bound_token
+
+
+async def _bind_registered_persistent_agent(
+    thread_id: str,
+    agent_id: str,
+    expected_agent_id: str | None,
+    expected_runtime_generation: str,
+    attach_token: str,
+    *,
+    dependencies: SessionAttachBindingDependencies,
+) -> str | None:
+    """The binding transaction of :func:`bind_registered_persistent_agent`."""
     async with dependencies.store.acquire() as conn:
         async with conn.transaction():
             if expected_agent_id is None:
@@ -827,6 +866,40 @@ async def acknowledge_retiring_failed_attach(
     return receipt is not None or await _settled_readback()
 
 
+async def _record_pool_attach(
+    store: Any,
+    *,
+    thread_id: str,
+    thread: Mapping[str, Any] | None,
+    attach_token: str,
+    target: Any,
+    payload: Mapping[str, Any],
+    facts: run_record_capture.StartFacts,
+) -> None:
+    """Write the run record row of a warm-pool attach the agent accepted.
+
+    Inside the delivery's ``try``, but it can neither raise nor change the
+    answer: an accepted attach stays accepted (job_run_record.md Principle 2).
+    """
+    try:
+        from orchestrator.services.stateless_workspace_gate import (
+            declared_thread_workspace_backend,
+        )
+
+        await run_record_capture.record_pinned_session_attach(
+            store,
+            thread_id=thread_id,
+            attach_token=attach_token,
+            target=target,
+            payload=payload,
+            workspace_backend=declared_thread_workspace_backend(thread or {}),
+            facts=facts,
+            vm=run_record_capture.thread_vm(thread),
+        )
+    except Exception:
+        logger.warning("Run record: session attach not recorded", exc_info=True)
+
+
 async def send_session_attach_locked(
     agent: dict,
     thread_id: str,
@@ -933,11 +1006,14 @@ async def send_session_attach_locked(
         return True
     if attach_token is None:
         return False
+    # What this attach delivers, for its run record row after the 200.
+    record_facts = run_record_capture.StartFacts()
     payload = await dependencies.assemble_session_attach_payload(
         thread_id,
         config_override=config_override,
         config_name=config_name,
         runtime_agent_id=agent_id,
+        run_record=record_facts,
     )
     if payload is not None:
         # Credential leases (connector drivers C2), under the datasource lock
@@ -951,6 +1027,7 @@ async def send_session_attach_locked(
                 store,
                 payload.get("datasources"),
                 owner=connector_credential_leases.LeaseOwner.thread(thread_id),
+                **run_record_capture.lease_facts_kwargs(record_facts),
             )
         except Exception:
             logger.warning(
@@ -1051,6 +1128,8 @@ async def send_session_attach_locked(
         agent_id=agent_id,
         runtime_generation=runtime_authority.generation,
         attach_token=attach_token,
+        # The session agent Pod's images, from the attestation's own read.
+        observations=[],
     )
     if target is None:
         try:
@@ -1103,6 +1182,15 @@ async def send_session_attach_locked(
                 target.agent["id"],
                 target.agent["pod_ip"],
                 target.agent["pod_port"],
+            )
+            await _record_pool_attach(
+                store,
+                thread_id=thread_id,
+                thread=current,
+                attach_token=attach_token,
+                target=target,
+                payload=payload,
+                facts=record_facts,
             )
             return True
         logger.error(

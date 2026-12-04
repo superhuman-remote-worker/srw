@@ -86,6 +86,93 @@ def menu_names(blob) -> list[str]:
     return [item["name"] for item in (blob.get("skills") or {}).get("menu", [])]
 
 
+TOOL_AWARE = (
+    'Always.\n{% if has_tool("generate_image") %}Make one.{% else %}Describe it.'
+    "{% endif %}"
+)
+TEMPLATED_CATALOG = {
+    "menu": [
+        *CATALOG["menu"],
+        {"id": "tool-aware", "name": "tool-aware", "description": "Follows tools."},
+        {"id": "quotes", "name": "quotes", "description": "Quotes curly text."},
+    ],
+    "files": {
+        **CATALOG["files"],
+        "tool-aware": {"SKILL.md": skill_md("tool-aware", TOOL_AWARE)},
+        "quotes": {"SKILL.md": skill_md("quotes", "Replace `{{PLACEHOLDER}}` keys.")},
+    },
+    "sources": {**CATALOG["sources"], "tool-aware": "bundled", "quotes": "bundled"},
+}
+
+
+# ── Skills loaded on demand: which bodies use_skill may render ───────────────
+class TestTemplatesLoadedOnDemand:
+    """A bundled skill's ``{% if has_tool(...) %}`` blocks reached the model
+    raw when the skill was loaded with ``use_skill``. The frozen configuration
+    now names the listed skills whose body is a framework template; user text
+    (D5) and a skill of unknown source are never on that list."""
+
+    def test_the_default_list_names_only_the_framework_template(self):
+        blob = session_blob(catalog=TEMPLATED_CATALOG)
+
+        # my-method holds template syntax too, but it is a user's own skill;
+        # quotes is bundled, but has no block to resolve.
+        assert blob["skills"]["templates"] == ["tool-aware"]
+
+    def test_a_declared_list_names_it_too_and_never_an_inline_skill(self):
+        blob = session_blob(
+            [{"$ref": "tool-aware"}, inline("mine", "{% if x %}raw{% endif %}")],
+            catalog=TEMPLATED_CATALOG,
+        )
+
+        assert sorted(menu_names(blob)) == ["mine", "tool-aware"]
+        assert blob["skills"]["templates"] == ["tool-aware"]
+
+    def test_a_bound_template_is_rendered_at_deployment_not_at_load(self):
+        blob = session_blob(
+            [{"$ref": "tool-aware", "trigger": "before_tool:read_file"}],
+            catalog=TEMPLATED_CATALOG,
+        )
+
+        assert "templates" not in blob["skills"]
+
+    def test_a_list_without_a_template_has_no_such_key(self):
+        assert "templates" not in session_blob()["skills"]
+
+    def test_a_skill_of_unknown_source_counts_as_user_text(self):
+        catalog = {**TEMPLATED_CATALOG, "sources": {}}
+
+        assert "templates" not in session_blob(catalog=catalog)["skills"]
+
+    def test_a_roster_entrys_own_list_names_its_templates(self):
+        blob = resolve_config(
+            base_config_name="session_base",
+            expert_row={
+                "name": "e",
+                "config": {
+                    "subagents": {
+                        "roster": {
+                            "helper": {
+                                "skills": [{"$ref": "tool-aware"}, inline("mine")]
+                            }
+                        }
+                    }
+                },
+            },
+            expert_type="session",
+            skills=TEMPLATED_CATALOG,
+        )
+
+        own = blob["agent"]["subagents"]["roster"]["helper"]["_resolved_skills"]
+        assert own["templates"] == ["tool-aware"]
+
+    def test_the_tool_scoping_keeps_the_list(self):
+        blob = session_blob(catalog=TEMPLATED_CATALOG)
+
+        scoped = scope_skills_for_tools(blob["skills"], ["use_skill"])
+        assert scoped["templates"] == ["tool-aware"]
+
+
 # ── D2: null / None are "no skills", per layer, before the merge ─────────────
 class TestNormalize:
     @pytest.mark.parametrize("value", [None, "None", "none", " NONE ", ""])

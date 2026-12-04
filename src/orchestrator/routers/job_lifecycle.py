@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from orchestrator.schemas.job_controls import JobUpdateRequest
 from orchestrator.schemas.job_create import PublicJobCreateBody
 from orchestrator.services.config_overrides import (
+    refuse_caller_network_key,
     refuse_caller_transport_keys,
     refuse_execution_owned_workspace_keys,
 )
@@ -44,7 +45,8 @@ class JobControlRouteDependencies:
     operations: JobControlOperations
     store: Any
     require_job_access: Callable[..., Awaitable[tuple[dict[str, Any], dict[str, Any]]]]
-    require_internal_or_job_access: Callable[
+    require_job_control: Callable[..., Awaitable[tuple[dict[str, Any], dict[str, Any]]]]
+    require_internal_or_job_control: Callable[
         ..., Awaitable[tuple[dict[str, Any], dict[str, Any]]]
     ]
     require_internal: Callable[[Request], Awaitable[Any]]
@@ -121,6 +123,7 @@ async def admit_job_request(
     # request still gets 401 first.
     refuse_caller_transport_keys(job.config_override)
     refuse_execution_owned_workspace_keys(job.config_override)
+    refuse_caller_network_key(job.config_override)
     return await dependencies.admit_job(
         command=job,
         actor=JobAdmissionActor(
@@ -142,14 +145,15 @@ async def update_job(
         get_job_control_route_dependencies
     ),
 ) -> dict[str, Any]:
-    """Rename a job. Caller must be able to see it (``require_job_access``).
+    """Rename a job. Caller must be allowed to change it
+    (``require_job_control``: the owner, an admin, or a project editor).
 
     Sets the job's display title, the name shown in lists. The task text
     (``description``) is what the agent was asked to do and never changes
     here. A null or blank title clears the name, and the job is shown by its
     description again.
     """
-    await dependencies.require_job_access(request, dependencies.store, job_id)
+    await dependencies.require_job_control(request, dependencies.store, job_id)
     return await rename_job(dependencies.store, job_id, body.title)
 
 
@@ -221,14 +225,14 @@ async def cancel_job(
         get_job_control_route_dependencies
     ),
 ) -> JobCancelResponse:
-    """Cancel a running job. **Dual-callable** (P4b): cockpit user with job
-    access (``require_job_access``) OR agent with valid ``X-Internal-Key``
-    (agent's `cancel_job` tool path).
+    """Cancel a running job. **Dual-callable** (P4b): cockpit user who may
+    change the job (``require_job_control``; a project viewer may not) OR
+    agent with valid ``X-Internal-Key`` (agent's `cancel_job` tool path).
 
     If the job is assigned to an agent, this will also send a cancel request
     to the agent pod.
     """
-    _, job = await dependencies.require_internal_or_job_access(
+    _, job = await dependencies.require_internal_or_job_control(
         request, dependencies.store, job_id
     )
     return await dependencies.operations.cancel(job_id, job=job)
@@ -243,8 +247,9 @@ async def pause_job(
         get_job_control_route_dependencies
     ),
 ) -> dict[str, str]:
-    """Pause a running job. **Dual-callable** (P4b): cockpit user with
-    job access OR agent with ``X-Internal-Key`` (`pause_job` tool).
+    """Pause a running job. **Dual-callable** (P4b): cockpit user who may
+    change the job (not a project viewer) OR agent with ``X-Internal-Key``
+    (`pause_job` tool).
 
     If the job is assigned to an agent, sends a graceful pause request
     to the agent pod. The agent finishes its current graph node, saves
@@ -255,7 +260,7 @@ async def pause_job(
     claim, nor an internal resume will cross, so it runs again only after an
     explicit ``POST /api/jobs/{job_id}/resume`` (or an admin assignment).
     """
-    user, job = await dependencies.require_internal_or_job_access(
+    user, job = await dependencies.require_internal_or_job_control(
         request, dependencies.store, job_id
     )
     return await dependencies.operations.pause(

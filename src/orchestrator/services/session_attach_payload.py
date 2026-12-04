@@ -40,6 +40,12 @@ from orchestrator.services.config_overrides import deep_merge_dicts as _deep_mer
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
 )
+from orchestrator.services.manifest_execution_snapshot import (
+    RUN_RECORD_EXECUTION_STATUS_KEY,
+    delivered_network,
+    with_delivered_network,
+)
+from orchestrator.services import run_record_capture
 from orchestrator.services.model_availability import (
     REASON_NOT_ALLOWED,
     ModelUnavailable,
@@ -126,6 +132,7 @@ async def assemble_session_attach_payload(
     config_override: Optional[dict] = None,
     config_name: Optional[str] = None,
     runtime_agent_id: str | None = None,
+    run_record: "run_record_capture.StartFacts | None" = None,
     dependencies: SessionAttachPayloadDependencies,
 ) -> Optional[dict[str, Any]]:
     """Assemble the session-attach payload for a thread — the ONE assembly.
@@ -144,6 +151,11 @@ async def assemble_session_attach_payload(
     not distinguish refusal reasons (no enumeration oracle; details go to the
     server log only). Call under ``postgres_db.thread_datasource_lock`` to
     serialize with live connector-selection updates.
+
+    ``run_record``, when given, is filled with what the attach delivers (the
+    snapshot generation and its stored blob, the delivered configuration,
+    the connector facts, the network) for the caller to record once the
+    attach is confirmed. Nothing of it enters the payload.
     """
 
     # Bind every collaborator to the name the moved body already uses, so
@@ -266,7 +278,9 @@ async def assemble_session_attach_payload(
         from orchestrator.services.job_delivery import apply_review_delivery_branch
 
         resolved_datasources = apply_review_delivery_branch(_meta, resolved_datasources)
-        datasources = _build_datasources_payload(resolved_datasources)
+        datasources = run_record_capture.build_payload_with_facts(
+            _build_datasources_payload, resolved_datasources, run_record
+        )
         # The agent binds a knowledge base only when its connector is among
         # these entries. A session that was never offered its project's
         # knowledge-base connector keeps the knowledge base all the same.
@@ -276,6 +290,8 @@ async def assemble_session_attach_payload(
             project_ids=project_ids,
             created_at=_thread.get("created_at"),
         )
+        if run_record is not None:
+            run_record.connector_payload = datasources
         config_override = _build_datasource_tool_override(
             resolved_datasources, config_override
         )
@@ -454,6 +470,18 @@ async def assemble_session_attach_payload(
             )
             return None
 
+    # The session's network, read from its row now: a session admitted before
+    # sessions had one, a historical or experts-off attach and a patched
+    # snapshot all deliver it the same. Without it, no attach.
+    try:
+        network = await delivered_network(postgres_db, thread_id, "thread")
+    except Exception:
+        logger.exception(
+            "Session attach: network of thread %s unreadable; refusing (fail closed)",
+            thread_id,
+        )
+        return None
+
     # Config/datasource/repository assembly crosses several awaits. End may
     # commit during any of them, so the response-side credential boundary owns
     # one authoritative final lifecycle read. Nothing after this read may
@@ -577,6 +605,23 @@ async def assemble_session_attach_payload(
         )
         return None
 
+    resolved_config, config_override = with_delivered_network(
+        resolved_config, config_override, network
+    )
+    if run_record is not None:
+        # The generation delivered: the snapshot row the resolution (or this
+        # attach's first capture) read, else the reference the blob names.
+        execution = _sess_status.get(RUN_RECORD_EXECUTION_STATUS_KEY)
+        if not isinstance(execution, dict) and isinstance(resolved_config, dict):
+            execution = resolved_config.get("execution_snapshot")
+        run_record_capture.note_execution(run_record, execution)
+        run_record_capture.note_delivery(
+            run_record,
+            resolved_config=resolved_config,
+            config_override=config_override,
+            network=network,
+            stored_override=(_meta.get("config_override") or None),
+        )
     return {
         "thread_id": thread_id,
         # Exact post-0185 contract. The maintenance gate drains old writers;

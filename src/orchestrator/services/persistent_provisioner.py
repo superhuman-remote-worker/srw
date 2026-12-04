@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Dict, Optional
 
+from shared.image_identity import ImageObservation
 from shared.runtime.core.loader import canonical_config_name
 from shared.tls_trust import TrustCaSource
 
@@ -30,6 +31,7 @@ from orchestrator.services.agent_pod_entrypoint import (
     agent_exec_command,
     validate_config_name,
 )
+from orchestrator.services.pod_image_observations import pod_image_observations
 from orchestrator.services.runtime_actor import issue_runtime_actor_bootstrap
 from orchestrator.services.pinned_k8s_effect import (
     PINNED_AUTHORITY_FINALIZER,
@@ -966,9 +968,17 @@ class PersistentProvisioner:
         expected_pod_uid: str,
         expected_pod_ip: str,
         namespace: str,
+        observations: list[ImageObservation] | None = None,
     ) -> bool:
-        """Freshly attest one exact dedicated session Pod before mutation I/O."""
+        """Freshly attest one exact dedicated session Pod before mutation I/O.
 
+        ``observations``, when given, is emptied and, only if the Pod is
+        attested, filled with the image each of its containers reports in
+        this same read (role ``session_agent``), for the run record.
+        """
+
+        if observations is not None:
+            observations.clear()
         name = str(pod_name or "").strip()
         tid = str(thread_id or "").strip()
         generation = str(expected_runtime_generation or "").strip()
@@ -1011,9 +1021,12 @@ class PersistentProvisioner:
         ):
             return False
         statuses = getattr(status, "container_statuses", None) or []
-        return bool(statuses) and all(
+        attested = bool(statuses) and all(
             getattr(item, "ready", None) is True for item in statuses
         )
+        if attested and observations is not None:
+            observations.extend(pod_image_observations(pod, role="session_agent"))
+        return attested
 
     async def agent_pod_authority(
         self,

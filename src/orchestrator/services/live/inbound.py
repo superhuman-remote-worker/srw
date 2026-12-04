@@ -190,6 +190,8 @@ def job_from_automation(automation: Mapping[str, Any], provider_session_id: str)
     if "workspace" in shape:
         # The tri-state survives: a missing key is the default, null is none.
         body["workspace"] = shape["workspace"]
+    if shape.get("network_tier") is not None:
+        body["network_tier"] = shape["network_tier"]
     return JobCreate(**body)
 
 

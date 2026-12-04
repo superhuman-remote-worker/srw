@@ -15,8 +15,9 @@ The mapping (connector_drivers.md, "Datasources become Connectors"):
   stored selection, PR authority and drift key already names the Connector;
 * ``metadata.name`` is ``<slug>-<12 hex of the id>``, fixed when the resource
   is created, so one owner's ``prod`` Postgres and ``prod`` Neo4j never
-  collide.  The free-text name is the ``srw.io/display-name`` annotation and
-  the description ``srw.io/description``;
+  collide.  The free-text name is the ``srw.io/display-name`` annotation,
+  the description ``srw.io/description`` and the name the agent sees
+  (``tool_name``, when set) ``srw.io/tool-name``;
 * the scope: a project's own knowledge base belongs to that project; any
   other row to its creator's Account; an ownerless row to its one linked
   project.  An ownerless row linked to no project or to several, when it is
@@ -86,6 +87,8 @@ logger = logging.getLogger(__name__)
 KIND = "Connector"
 DISPLAY_NAME = "srw.io/display-name"
 DESCRIPTION = "srw.io/description"
+#: The name the agent sees (``datasources.tool_name``), when the row has one.
+TOOL_NAME = "srw.io/tool-name"
 #: Rows the startup backfill writes per transaction: one savepoint and an
 #: identity lock each, so a batch stays under PostgreSQL's 64 cached
 #: subtransactions and holds few advisory locks.
@@ -255,6 +258,10 @@ def connector_document(
         annotations[DESCRIPTION] = str(row["description"])
     else:
         annotations.pop(DESCRIPTION, None)
+    if row.get("tool_name"):
+        annotations[TOOL_NAME] = str(row["tool_name"])
+    else:
+        annotations.pop(TOOL_NAME, None)
     spec: dict[str, Any] = {
         "driver": driver,
         "config": connector_config(row, credential_config, declared=declared),

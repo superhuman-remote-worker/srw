@@ -19,6 +19,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from shared.connectors.contract import DriverSpec, bound_read_only
+from shared.connectors.platform import connector_name_for_agent
 
 #: What each managed-connection tool does, by tool name.
 TOOL_HELP: dict[str, str] = {
@@ -44,7 +45,8 @@ _UNKNOWN_TOOLS = "- Check available tools for this connector type"
 
 
 def _name(row: Mapping[str, Any]) -> str:
-    return str(row.get("name", "Unnamed"))
+    # The note is for the project's agents: the name they know it by.
+    return connector_name_for_agent(row) or "Unnamed"
 
 
 def _description(row: Mapping[str, Any]) -> str:

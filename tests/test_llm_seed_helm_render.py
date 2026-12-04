@@ -421,6 +421,84 @@ def test_reconcile_flags_render_through(tmp_path: Path) -> None:
     }
 
 
+def test_enabled_false_renders_false_in_both_model_blocks(tmp_path: Path) -> None:
+    """Sprig's ``default true false`` is true, so a switched-off entry was seeded on."""
+    payload = _render_seed_payload(
+        tmp_path,
+        {
+            "systemApiKeys": {"openai": {"secretName": "s", "key": "k"}},
+            "systemEndpoints": [
+                {
+                    "label": "Gemma",
+                    "baseUrl": "http://g/v1",
+                    "models": [
+                        {"id": "gemma-off", "capability": "chat", "enabled": False},
+                        {"id": "gemma-on", "capability": "chat", "enabled": True},
+                        {"id": "gemma-unset", "capability": "chat"},
+                    ],
+                }
+            ],
+            "systemModels": [
+                {
+                    "provider": "openai",
+                    "id": "gpt-off",
+                    "capability": "chat",
+                    "enabled": False,
+                },
+                {
+                    "provider": "openai",
+                    "id": "gpt-on",
+                    "capability": "chat",
+                    "enabled": True,
+                },
+                {"provider": "openai", "id": "gpt-unset", "capability": "chat"},
+            ],
+        },
+    )
+    endpoint_models = {m["id"]: m for m in payload["systemEndpoints"][0]["models"]}
+    assert endpoint_models["gemma-off"]["enabled"] is False
+    assert endpoint_models["gemma-on"]["enabled"] is True
+    # An entry that does not say stays enabled, as before (same reconcile hash).
+    assert endpoint_models["gemma-unset"]["enabled"] is True
+    system_models = {m["id"]: m for m in payload["systemModels"]}
+    assert system_models["gpt-off"]["enabled"] is False
+    assert system_models["gpt-on"]["enabled"] is True
+    assert system_models["gpt-unset"]["enabled"] is True
+
+
+@pytest.mark.parametrize("written", ["false", "False", "FALSE", "no", "off"])
+def test_a_switch_written_as_text_still_switches_the_model_off(
+    tmp_path: Path, written: str
+) -> None:
+    """``--set …enabled=False`` and a quoted "no" arrive as strings. They used
+    to render unquoted, which the seeder's YAML read as false."""
+    payload = _render_seed_payload(
+        tmp_path,
+        {
+            "systemApiKeys": {"openai": {"secretName": "s", "key": "k"}},
+            "systemEndpoints": [
+                {
+                    "label": "Gemma",
+                    "baseUrl": "http://g/v1",
+                    "models": [
+                        {"id": "gemma", "capability": "chat", "enabled": written}
+                    ],
+                }
+            ],
+            "systemModels": [
+                {
+                    "provider": "openai",
+                    "id": "gpt",
+                    "capability": "chat",
+                    "enabled": written,
+                }
+            ],
+        },
+    )
+    assert payload["systemEndpoints"][0]["models"][0]["enabled"] is False
+    assert payload["systemModels"][0]["enabled"] is False
+
+
 def test_defaults_mapping_form_without_model_is_dropped(tmp_path: Path) -> None:
     payload = _render_seed_payload(
         tmp_path, {"defaults": {"chat": {"reconcile": True}, "vision": {"model": ""}}}

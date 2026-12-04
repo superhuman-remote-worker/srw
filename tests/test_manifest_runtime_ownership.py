@@ -145,7 +145,7 @@ async def test_legacy_mutations_refuse_generic_before_effects(monkeypatch, opera
     monkeypatch.setattr(main.app.state.resources, "postgres_db", db)
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=({"id": USER}, work)),
     )
     monkeypatch.setattr(

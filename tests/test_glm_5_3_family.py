@@ -53,7 +53,7 @@ def test_loaded_defaults_and_prompts(tmp_path, model, role):
     assert config.llm.temperature == 1.0
     assert config.llm.top_p == 0.95
     assert config.llm.multimodal is model.endswith("flash")
-    assert config.llm.parallel_tool_calls is False
+    assert config.llm.parallel_tool_calls is True
     assert config.extra["shell"]["mode"] == "persistent"
     assert config.llm.max_output_tokens == 131072
     assert config.limits.model_max_context_tokens == 1000000
@@ -208,7 +208,7 @@ async def test_serialized_request(
         assert body["temperature"] == 1.0
         assert body["top_p"] == 0.95
         assert body["tools"][0]["function"]["name"] == "read_note"
-        assert body["parallel_tool_calls"] is False
+        assert body["parallel_tool_calls"] is True
         assert body.get("max_tokens", body.get("max_completion_tokens")) == 131072
         if provider == "openrouter":
             assert body.get("reasoning") == ({"effort": expected} if expected else None)

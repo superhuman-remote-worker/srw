@@ -153,6 +153,19 @@ describe('AgentSettingsComponent — three sections', () => {
     expect(locked).not.toContain('can be upgraded');
   });
 
+  it('live: the workspace section shows the network locked, with where it came from', () => {
+    const {el} = mount({...LIVE, network: {tier: 'no-internet', source: 'project'}});
+    const row = section(el, WORKSPACE).querySelector('[data-testid="network-locked"]');
+    expect(row?.textContent).toContain(en.network.label);
+    expect(row?.textContent).toContain('Fixed at creation');
+    expect(row?.querySelector('.locked-value')?.textContent?.trim()).toBe('No internet (project default)');
+  });
+
+  it('live: no network row for a session from before sessions had one', () => {
+    const {el} = mount(LIVE);
+    expect(el.querySelector('[data-testid="network-locked"]')).toBeNull();
+  });
+
   it('live without the frozen config says so instead of showing fallback values', () => {
     const {el} = mount(LIVE);
     const expert = section(el, EXPERT);

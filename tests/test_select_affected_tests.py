@@ -7,7 +7,7 @@ all nine test files that actually failed. Six of those nine share no name with a
 changed file, which is the entire reason this is a graph and not a naming rule.
 
 Unit tests build a synthetic repo so they stay fast and can assert exact sets;
-the real-repo test is deliberately one test, because the graph build is ~9s.
+the real-repo tests share one graph, because the build costs ~11 s.
 """
 
 from __future__ import annotations
@@ -152,11 +152,10 @@ class TestFailOpen:
         (repo / "src" / "shared" / "leaf.py").unlink()
         assert sel(["src/shared/leaf.py"], repo) == ALL
 
-    def test_a_python_file_outside_the_scanned_trees_runs_everything(self, repo: Path):
-        (repo / "generator.py").write_text("x = 1\n")
-        # Top-level .py IS scanned; a nested unscanned tree is not.
-        (repo / "vm").mkdir()
-        (repo / "vm" / "helper.py").write_text("y = 2\n")
+    def test_a_deleted_python_file_outside_the_scanned_trees_runs_everything(
+        self, repo: Path
+    ):
+        """A test may still load it; nothing is left to say who."""
         assert sel(["vm/helper.py"], repo) == ALL
 
     def test_an_unparseable_file_runs_everything(self, repo: Path):
@@ -170,6 +169,101 @@ class TestFailOpen:
     def test_no_changed_files_selects_nothing_rather_than_everything(self, repo: Path):
         """An empty diff is not an ambiguity — there is nothing to test."""
         assert sel([], repo) == set()
+
+
+class TestOutsideFiles:
+    """Scripts and tools outside src/ and tests/ select the tests that load them.
+
+    Until 2026-12-03 any such change printed ALL, so editing one k3d gate script
+    ran the whole suite.
+    """
+
+    @pytest.fixture
+    def repo(self, repo: Path) -> Path:
+        scripts = repo / "scripts"
+        scripts.mkdir()
+        (scripts / "gate.py").write_text("import common\n\nCHECK = common.VALUE\n")
+        (scripts / "common.py").write_text("VALUE = 1\n")
+        (scripts / "lonely.py").write_text("print('no test loads me')\n")
+        (scripts / "broken_gate.py").write_text("import common\ndef (\n")
+        (repo / "bench").mkdir()
+        (repo / "bench" / "submit.py").write_text("SUBMIT = 1\n")
+        (repo / "bench" / "other.py").write_text("OTHER = 1\n")
+        (repo / "eval" / "suite").mkdir(parents=True)
+        (repo / "eval" / "__init__.py").write_text("")
+        (repo / "eval" / "suite" / "__init__.py").write_text("")
+        (repo / "eval" / "suite" / "run.py").write_text("RUN = 1\n")
+        harness = repo / "harnesses" / "claude-code" / "srw_harness"
+        harness.mkdir(parents=True)
+        (harness / "orchestrator.py").write_text("CALLS = 1\n")
+
+        tests = repo / "tests"
+        # By its exact path only: no folder string that would match any script.
+        (tests / "test_gate.py").write_text(
+            "from pathlib import Path\n"
+            "def test_x(): assert Path('scripts/gate.py').is_file()\n"
+        )
+        (tests / "test_broken_gate.py").write_text(
+            "def test_x(): assert 'scripts/broken_gate.py'\n"
+        )
+        # The common spelling: folder and file name are separate strings.
+        (tests / "test_submit.py").write_text(
+            "from pathlib import Path\n"
+            "SCRIPT = Path(__file__).parents[1] / 'bench' / 'submit.py'\n"
+            "def test_x(): assert SCRIPT\n"
+        )
+        (tests / "test_other_bench_script.py").write_text(
+            "def test_x(): assert 'bench/other.py'\n"
+        )
+        (tests / "test_dotted.py").write_text(
+            "from scripts.common import VALUE\n\ndef test_x(): assert VALUE\n"
+        )
+        (tests / "test_eval_run.py").write_text(
+            "from eval.suite.run import RUN\n\ndef test_x(): assert RUN\n"
+        )
+        (tests / "test_scan_scripts.py").write_text(
+            "from pathlib import Path\n"
+            "def test_x(): assert list(Path('scripts').glob('*.py'))\n"
+        )
+        (tests / "support").mkdir()
+        (tests / "support" / "__init__.py").write_text("")
+        (tests / "support" / "loaders.py").write_text("GATE = 'scripts/gate.py'\n")
+        (tests / "test_via_loader.py").write_text(
+            "from tests.support.loaders import GATE\n\ndef test_x(): assert GATE\n"
+        )
+        return repo
+
+    def test_a_script_selects_the_tests_that_name_its_path(self, repo: Path):
+        assert sel(["scripts/gate.py"], repo) == {
+            "tests/test_gate.py",
+            "tests/test_via_loader.py",  # the path is spelled in its helper
+            "tests/test_scan_scripts.py",  # globs the folder
+        }
+
+    def test_folder_and_file_name_as_separate_strings_still_match(self, repo: Path):
+        got = sel(["bench/submit.py"], repo)
+        assert "tests/test_submit.py" in got
+        # Names a sibling by its exact path, so it does not run for this one.
+        assert "tests/test_other_bench_script.py" not in got
+
+    def test_a_script_reaches_the_tests_of_the_scripts_that_import_it(self, repo: Path):
+        got = sel(["scripts/common.py"], repo)
+        assert "tests/test_gate.py" in got  # gate.py imports common
+        assert "tests/test_dotted.py" in got  # imports scripts.common itself
+        # broken_gate.py does not parse; naming `common` is enough to count.
+        assert "tests/test_broken_gate.py" in got
+
+    def test_a_package_init_selects_the_tests_that_import_through_it(self, repo: Path):
+        assert "tests/test_eval_run.py" in sel(["eval/suite/__init__.py"], repo)
+
+    def test_a_script_no_test_names_selects_only_the_folder_scans(self, repo: Path):
+        assert sel(["scripts/lonely.py"], repo) == {"tests/test_scan_scripts.py"}
+        assert sel(["eval/suite/run.py"], repo) == {"tests/test_eval_run.py"}
+
+    def test_a_first_party_import_is_not_a_script_import(self, repo: Path):
+        """harnesses/…/orchestrator.py must not pull in every orchestrator test."""
+        got = sel(["harnesses/claude-code/srw_harness/orchestrator.py"], repo)
+        assert "tests/test_via_main.py" not in got
 
 
 class TestChangedTests:
@@ -279,7 +373,11 @@ class TestGraphInternals:
 # The anchor: a real change, and the tests it really broke
 # =============================================================================
 class TestAgainstTheRealRepo:
-    """One test, because building the real graph costs ~9s."""
+    """The real graph costs ~11 s to build, so the class builds it once."""
+
+    @pytest.fixture(scope="class")
+    def graph(self) -> Graph:
+        return Graph(REPO)
 
     #: Commit a1d92680 paths mapped to the current application packages.
     CHANGED = [
@@ -312,8 +410,8 @@ class TestAgainstTheRealRepo:
         "tests/test_session_tool_groups_endpoint.py",  # *
     ]
 
-    def test_selects_every_test_that_really_failed(self):
-        got = select(self.CHANGED, REPO)
+    def test_selects_every_test_that_really_failed(self, graph: Graph):
+        got = select(self.CHANGED, REPO, graph)
         assert got != ALL, "should narrow on this change, not bail out"
         missing = [t for t in self.MUST_SELECT if t not in got]
         assert not missing, (
@@ -322,11 +420,11 @@ class TestAgainstTheRealRepo:
             f"relax this list."
         )
 
-    def test_a_leaf_change_narrows_hard(self):
+    def test_a_leaf_change_narrows_hard(self, graph: Graph):
         """The saving has to be real, or selection is only added risk."""
         # Workspace tools execute the eager tools/API package initializers;
         # they are not leaves once those dependency edges are resolved correctly.
-        got = select(["src/vm_controller/lifecycle_auth.py"], REPO)
+        got = select(["src/vm_controller/lifecycle_auth.py"], REPO, graph)
         assert got != ALL
         assert "tests/test_vm_lifecycle_auth.py" in got
         total = len(list((REPO / "tests").glob("test_*.py")))
@@ -335,7 +433,7 @@ class TestAgainstTheRealRepo:
             f"changes cannot narrow, the graph is not buying anything"
         )
 
-    def test_never_emits_a_path_pytest_cannot_collect(self):
+    def test_never_emits_a_path_pytest_cannot_collect(self, graph: Graph):
         """The 2026-08-25 CI break: the e2e fixture's entrypoint was a target.
 
         ``tests/e2e/app/deterministic_provider/run.py`` imports ``provider`` as
@@ -350,6 +448,7 @@ class TestAgainstTheRealRepo:
                 "tests/e2e/app/deterministic_provider/run.py",
             ],
             REPO,
+            graph,
         )
         assert got != ALL
         assert "tests/e2e/app/deterministic_provider/run.py" not in got
@@ -362,8 +461,10 @@ class TestAgainstTheRealRepo:
         assert "tests/e2e/app/test_harness.py" in got
         assert "tests/e2e/app/deterministic_provider/test_provider.py" in got
 
-    def test_workspace_change_keeps_eager_consumers_and_always_run_tripwires(self):
-        got = select(["src/agent/tools/workspace/files.py"], REPO)
+    def test_workspace_change_keeps_eager_consumers_and_always_run_tripwires(
+        self, graph: Graph
+    ):
+        got = select(["src/agent/tools/workspace/files.py"], REPO, graph)
         # Importing a module executes its eager package initializers. Losing
         # these edges made workspace tools look like a much narrower leaf.
         assert "tests/citation_engine/test_integration_postgres.py" in got
@@ -373,3 +474,11 @@ class TestAgainstTheRealRepo:
         assert "tests/test_endpoint_inventory.py" in got
         assert "tests/test_notification_producer_manifest.py" in got
         assert "tests/test_runtime_coordinate_inventory.py" in got
+
+    def test_a_k3d_gate_script_selects_its_own_test_not_the_suite(self, graph: Graph):
+        """The 12-01 push ran all 64k tests for one edited gate script."""
+        got = select(["scripts/k3d-canvas-visuals-gate.py"], REPO, graph)
+        assert got != ALL
+        assert "tests/test_k3d_canvas_visuals_gate.py" in got
+        total = len(graph.test_files())
+        assert len(got) < total * 0.1, f"{len(got)}/{total} test files"

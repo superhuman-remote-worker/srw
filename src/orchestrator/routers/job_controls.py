@@ -34,7 +34,8 @@ class JobControlRouteDependencies:
     store: Any
     require_admin: Callable[..., Awaitable[Any]]
     require_job_access: Callable[..., Awaitable[Any]]
-    require_internal_or_job_access: Callable[..., Awaitable[Any]]
+    require_job_control: Callable[..., Awaitable[Any]]
+    require_internal_or_job_control: Callable[..., Awaitable[Any]]
     require_approved_user: Callable[..., Awaitable[Any]]
     require_sudo_request_authority: Callable[..., Awaitable[Any]]
     user_can_access_job_or_thread: Callable[..., Awaitable[bool]]
@@ -56,14 +57,14 @@ async def create_vm(
 ) -> dict[str, Any]:
     """Create a VM for a job.
 
-    **P4f** — gated by `require_job_access` on ``body.job_id``. VM
-    provisioning is job-scoped, so callers must already be able to see
-    the job. Admins (and project members) inherit access via the gate.
+    **P4f** — gated by `require_job_control` on ``body.job_id``. VM
+    provisioning is job-scoped and changes the job's workspace, so the
+    caller must be the job's owner, an admin, or a project editor.
 
     Uses NATS (cross-cluster) or direct Kubernetes API (same-cluster).
     Returns 503 if no VM provisioning backend is available.
     """
-    _caller, job = await dependencies.require_job_access(
+    _caller, job = await dependencies.require_job_control(
         request,
         dependencies.store,
         body.job_id,
@@ -453,7 +454,8 @@ async def resume_job(
     dependencies: JobControlRouteDependencies = Depends(get_job_control_dependencies),
 ) -> dict[str, str]:
     """Resume a failed or paused job from its checkpoint. **Dual-callable**
-    (P4b): cockpit user with job access OR agent with ``X-Internal-Key``
+    (P4b): cockpit user who may change the job (not a project viewer) OR
+    agent with ``X-Internal-Key``
     (autoresume + ``resume_job_with_feedback`` tool). The Pydantic body keeps the
     historical ``request`` name; the FastAPI Request handle is ``req``.
 
@@ -469,7 +471,7 @@ async def resume_job(
     Returns:
         Status message indicating resume result
     """
-    user, job = await dependencies.require_internal_or_job_access(
+    user, job = await dependencies.require_internal_or_job_control(
         req,
         dependencies.store,
         job_id,
@@ -491,9 +493,9 @@ async def retry_workspace_recovery(
     *,
     dependencies: JobControlRouteDependencies = Depends(get_job_control_dependencies),
 ) -> dict[str, Any]:
-    """Retry a paused recovery after the ordinary job access gate."""
+    """Retry a paused recovery; the caller must be allowed to change the job."""
 
-    user, _job = await dependencies.require_job_access(req, dependencies.store, job_id)
+    user, _job = await dependencies.require_job_control(req, dependencies.store, job_id)
     return await dependencies.operations.retry_workspace_recovery(
         job_id,
         user=user,
@@ -510,7 +512,8 @@ async def approve_job(
     dependencies: JobControlRouteDependencies = Depends(get_job_control_dependencies),
 ) -> dict[str, Any]:
     """Approve a frozen job, marking it as completed. **Dual-callable** (P4b):
-    cockpit user with job access OR agent with ``X-Internal-Key`` (autonomous
+    cockpit user who may change the job (not a project viewer) OR agent with
+    ``X-Internal-Key`` (autonomous
     approve flow + ``approve_job`` tool). Body keeps the historical
     ``request`` name; FastAPI Request handle is ``req``.
 
@@ -524,7 +527,7 @@ async def approve_job(
     4. Removes job_frozen.json from the Gitea repo
     5. Updates DB status to 'completed' with completed_at timestamp
     """
-    user, job = await dependencies.require_internal_or_job_access(
+    user, job = await dependencies.require_internal_or_job_control(
         req,
         dependencies.store,
         job_id,
@@ -550,7 +553,7 @@ async def upgrade_job_to_vm(
     (i.e. the agent attempted a sudo command in a hardened container). See
     :func:`_upgrade_job_to_vm_internal` for the mechanics.
     """
-    await dependencies.require_job_access(request, dependencies.store, job_id)
+    await dependencies.require_job_control(request, dependencies.store, job_id)
     return await dependencies.operations.upgrade_job_to_vm_internal(job_id)
 
 

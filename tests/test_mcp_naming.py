@@ -7,6 +7,7 @@ collision appends a deterministic 4-char hash.
 
 import re
 
+from agent.tools.mcp.manager import MCPManager
 from agent.tools.mcp.naming import mcp_server_slug, namespace_mcp_tool
 
 
@@ -49,3 +50,28 @@ class TestNamespaceTool:
         a = namespace_mcp_tool("srv", "toolname" * 20, set())
         b = namespace_mcp_tool("srv", "toolname" * 20, set())
         assert a == b
+
+
+class TestUniqueServerSlug:
+    """``MCPManager._unique_slug``: the second server with a slug a job already
+    has gets ``_2``, ``_3`` …, still within 16 characters."""
+
+    def test_first_keeps_the_plain_slug(self):
+        assert MCPManager._unique_slug("graph", set()) == "graph"
+
+    def test_suffixes_count_up(self):
+        taken = {"graph", "graph_2"}
+        assert MCPManager._unique_slug("graph", {"graph"}) == "graph_2"
+        assert MCPManager._unique_slug("Graph", taken) == "graph_3"
+
+    def test_suffix_fits_in_sixteen_characters(self):
+        long_name = "knowledge-graph-server"
+        base = mcp_server_slug(long_name)
+        assert base == "knowledge_graph"
+        slug = MCPManager._unique_slug(long_name, {base})
+        assert slug == "knowledge_grap_2"
+        assert len(slug) <= 16
+
+    def test_empty_name_is_server(self):
+        assert MCPManager._unique_slug(None, set()) == "server"
+        assert MCPManager._unique_slug("", {"server"}) == "server_2"

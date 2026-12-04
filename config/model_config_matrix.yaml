@@ -311,7 +311,10 @@ glm:
     temperature: 1.0           # Z.ai published default for GLM-5.2 (thinking on by default)
     top_p: 0.95                # Z.ai published default
     multimodal: false          # text-only; vision is the separate GLM-5V-Turbo
-    parallel_tool_calls: false # brand-new model — start safe, flip to true once validated
+    # On since 2026-12-03. Z.ai documents no `parallel_tool_calls` and no
+    # OpenRouter provider honours it, so `false` was never enforced; the model
+    # batches calls (E-Bench, arXiv 2607.23722).
+    parallel_tool_calls: true
     model_max_context_tokens: 1000000  # usable 1M-token window
     max_output_tokens: 65536  # reasoning headroom (resolver clamps to ctx backstop)
 
@@ -343,7 +346,11 @@ glm-5.3:
     # Explicit expert/user/catalog settings still win.
     reasoning_level: *glm53_default_effort
     multimodal: false
-    parallel_tool_calls: false
+    # On since 2026-12-03 (GLM-5.3 and, through this anchor, 5.3-Flash). Z.ai
+    # documents no `parallel_tool_calls` and only 2-3 OpenRouter providers
+    # honour it. The October empty-argument incident (worst in batches) was
+    # fixed on Z.ai's side by 2026-10-13 (Flash 10-06).
+    parallel_tool_calls: true
     # Z.ai's documented 1M window; larger OpenRouter windows depend on provider.
     model_max_context_tokens: 1000000
     max_output_tokens: 131072  # documented 128K output, including reasoning
@@ -385,7 +392,10 @@ muse-spark-1.3:
     # Override inherited expert-base high; explicit settings still win.
     reasoning_level: *muse13_default_effort
     multimodal: true
-    parallel_tool_calls: false
+    # On since 2026-12-03. Meta: "The model may return multiple calls in
+    # `tool_calls` in one turn" (default true); sending false collapsed a
+    # batch to one call per turn and looped (demo finding F13, 2026-10).
+    parallel_tool_calls: true
     model_max_context_tokens: 1048576
     # SRW's per-response ceiling, including reasoning. OpenRouter advertises
     # up to 943,718 output tokens; the existing runtime cap is 131,072.
@@ -445,9 +455,12 @@ kimi-k3:
     # expert/user/catalog settings still win.
     reasoning_level: *kimik3_default_effort
     multimodal: true  # images as base64 data URLs; native API rejects public image URLs
-    # Moonshot documents parallel tool calls, but OpenRouter does not list the
-    # param for K3 — start safe like every new family, flip once validated.
-    parallel_tool_calls: false
+    # On since 2026-12-03. Moonshot: the model "can return multiple tool_calls
+    # in a single response" and batches independent ones. Neither Moonshot
+    # nor any OpenRouter provider takes the param, so `false` was never sent
+    # through. Moonshot 400s on a batch split from its results; compaction
+    # keeps them paired (agent.core.context.repair_tool_pairing).
+    parallel_tool_calls: true
     model_max_context_tokens: 1048576
     # Moonshot's own max_completion_tokens default (reasoning included); the
     # provider allows up to the full window.
@@ -506,7 +519,11 @@ qwen3.8-27b:
     # the model default; explicit expert/user/catalog settings still win.
     reasoning_level: *qwen38_default_effort
     multimodal: true
-    parallel_tool_calls: false  # new family — start safe, flip once validated
+    # On since 2026-12-03. Self-hosted vLLM needs a current qwen3_coder parser:
+    # vllm#43713 (two calls in one block, closed 2026-11-29) and PR #66988
+    # (Rust frontend ignored `false`, 2026-11-18). An INT4 build drops calls
+    # with thinking on (vllm#69190, open) whatever this flag says.
+    parallel_tool_calls: true
     model_max_context_tokens: 262144
     max_output_tokens: 65536  # reasoning headroom (resolver clamps to ctx backstop)
     # 16px patches merged 2x2 -> one token per 32x32 px, at most 16,777,216 px
@@ -557,7 +574,9 @@ qwen3.8-max:
     # expert/user/catalog settings still win.
     reasoning_level: *qwen38max_default_effort
     multimodal: true
-    parallel_tool_calls: false  # new family — start safe, flip once validated
+    # On since 2026-12-03. Model Studio: `parallel_tool_calls` defaults to true
+    # and "the model can include multiple tool call messages in a single response".
+    parallel_tool_calls: true
     model_max_context_tokens: 1000000
     max_output_tokens: 131072  # API max (reasoning is budgeted separately)
     # One token per 32x32 px; the API downsizes to its default max_pixels
@@ -597,7 +616,7 @@ grok-4.7:
     temperature: 0.7
     top_p: 0.95
     multimodal: true
-    parallel_tool_calls: false  # documented and on by default upstream; start safe, flip once validated
+    parallel_tool_calls: true  # xAI: on by default upstream; turned on here 2026-12-03
     model_max_context_tokens: 500000
     max_output_tokens: 128000  # xAI's default when unset (resolver clamps to ctx backstop)
     # Current docs don't say how images are counted. The last published formula
@@ -1107,7 +1126,10 @@ gpt-oss:
     # top_k: DO NOT SET — HuggingFace defaults to 50 if present; must stay disabled
     # repetition_penalty: DO NOT SET — some clients enable by default; OpenAI says disable
     multimodal: false  # gpt-oss-120b is text-only (MoE architecture)
-    parallel_tool_calls: false  # Served via vLLM; parallel calls need provider support
+    # Harmony stops at `<|call|>` (an EOS token since HF 8b193b0), so a
+    # response holds at most one call on vLLM >= 0.25 (harmony#68, HF
+    # discussion #151). Older vLLM can run past it and break the parser.
+    parallel_tool_calls: false
     model_max_context_tokens: 131072  # True 128K context (MoE: 117B total, 5.1B active)
     max_output_tokens: 65536  # reasoning headroom (resolver clamps to ctx backstop)
 
@@ -1177,7 +1199,12 @@ gemma:
     repetition_penalty: 1.05
     frequency_penalty: 0.1  # Additional defense-in-depth against loop output
     multimodal: true  # Gemma 4 31B accepts text + image + video (no audio on 31B)
-    parallel_tool_calls: false  # vllm#39392: concurrent tool calls can emit <pad> tokens
+    # Off: vLLM's gemma4 parser merges or drops calls of one response before
+    # v0.30.0 (vllm#53642 fixed in 0.29, #53431 in 0.30; #54256 still open),
+    # and the endpoint ran v0.19.1. Turn on, with the one-call lines in
+    # systemprompt_gemma.txt and instructions_gemma.md, once it runs >= 0.30.
+    # vllm#39392 (<pad> under concurrent REQUESTS) does not depend on this flag.
+    parallel_tool_calls: false
     model_max_context_tokens: 131072  # Endpoint reports 131072 for current deployment
     # Flat per image (Gemma 4 default 280; pan-and-scan off in vLLM). 320 =
     # 280 x ~1.14 bias. Forward-looking — gemma is the text-only summarizer.

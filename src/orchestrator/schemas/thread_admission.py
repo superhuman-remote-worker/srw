@@ -43,6 +43,7 @@ from orchestrator.schemas.inline_expert import (
     EXPERT_BASED_ON_DESCRIPTION,
     InlineExpertSelection,
 )
+from shared.network_tiers import NetworkTier
 
 
 #: An access level id (``shared.connectors.contract.AccessLevel.id``).
@@ -202,6 +203,17 @@ class ThreadCreateRequest(BaseModel):
             "staged for review, not live. Refused with 422 when that folder is "
             "not selected or datasource_access gives it another level. "
             "Container tier only (design §3, §9.2)."
+        ),
+    )
+    network_tier: NetworkTier | None = Field(
+        None,
+        description=(
+            "The network of the session's workspace: no-internet, "
+            "internet-only or home-allowed. Omit for the project's default, "
+            "then the installation's. Anyone may choose a narrower network "
+            "than the default; only an administrator may choose a wider one. "
+            "Without a workspace pod (virtual or none) it blocks only the "
+            "agent's web tools."
         ),
     )
 

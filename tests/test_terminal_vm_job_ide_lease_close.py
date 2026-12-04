@@ -29,7 +29,7 @@ def dependencies(store, user, job):
             stop_session=AsyncMock(return_value={"status": "stopped"})
         ),
         ide_proxy=object(),
-        require_job_access=AsyncMock(return_value=(user, job)),
+        require_job_control=AsyncMock(return_value=(user, job)),
     )
 
 
@@ -239,13 +239,13 @@ async def test_explicit_lease_close_requires_job_access_before_database(code):
     owner = str(uuid4())
     store = no_database_store()
     deps = dependencies(store, {"id": uuid4()}, {"status": "cancelled"})
-    deps.require_job_access.side_effect = HTTPException(code, "access denied")
+    deps.require_job_control.side_effect = HTTPException(code, "access denied")
     request = SimpleNamespace()
 
     with pytest.raises(HTTPException) as refused:
         await stop_ide_session(request, owner, lease_id=str(uuid4()), dependencies=deps)
 
     assert refused.value.status_code == code
-    deps.require_job_access.assert_awaited_once_with(request, store, owner)
+    deps.require_job_control.assert_awaited_once_with(request, store, owner)
     store.acquire.assert_not_called()
     deps.ide_sessions.stop_session.assert_not_awaited()

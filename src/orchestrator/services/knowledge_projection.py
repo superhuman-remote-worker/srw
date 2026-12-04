@@ -25,6 +25,7 @@ from orchestrator.services.connector_drivers.knowledge_note import (
     bare_note,
     connection_phrases,
 )
+from shared.connectors.platform import connector_name_for_agent
 
 
 class KnowledgeGraphHandle:
@@ -129,7 +130,7 @@ async def sync_datasource_knowledge(
     failures: list[str] = []
     ds_id = str(datasource["id"]).replace("-", "")[:8]
     note_id = f"ds-{ds_id}"
-    ds_name = datasource.get("name", "Unnamed")
+    ds_name = connector_name_for_agent(datasource) or "Unnamed"
     ds_type = datasource.get("type", "unknown")
     drivers = dependencies.connector_drivers
     content = build_datasource_note_content(datasource, drivers=drivers)

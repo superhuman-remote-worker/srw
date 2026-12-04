@@ -1,4 +1,5 @@
-"""The built ``srw`` binary against the real manifest, identity and version routes.
+"""The built ``srw`` binary against the real manifest, identity, version and
+run record routes.
 
 The Go client is written against an API without typed responses, so nothing
 but a real request shows when the two drift apart. These cases run the binary
@@ -11,6 +12,8 @@ sees: exit codes, tables and messages, not only ``-o json``.
 from __future__ import annotations
 
 import json
+import urllib.request
+from uuid import uuid4
 
 import pytest
 from testcontainers.postgres import PostgresContainer
@@ -299,3 +302,124 @@ def test_api_reaches_any_route_and_exits_by_status(srw, installation, user):
     missing = srw(token, "api", "/api/resources/00000000-0000-0000-0000-000000000009")
     assert missing.code == 4
     assert "Resource does not exist." in missing.out
+
+
+# --- Run records -------------------------------------------------------------
+
+#: A task of more than 1 KiB: a record names it by hash and lists it in texts.
+LONG_TASK = (
+    "Summarise the field notes \u201egenau\u201c and keep every citation.\n" * 30
+)
+#: Where a record's bytes start in a served document.
+RECORD_START = len(b'{"digest":"sha256:') + 64 + len(b'","record":')
+
+
+def project_with_jobs(installation, user: str, count: int) -> tuple[str, list[str]]:
+    """A project the user owns with ``count`` finished jobs, oldest first."""
+
+    async def seed():
+        db = installation.db
+        project = await db.fetchval(
+            "INSERT INTO projects (name) VALUES ($1) RETURNING id",
+            f"thesis-{uuid4().hex[:6]}",
+        )
+        await db.execute(
+            "INSERT INTO project_members (project_id, user_id, role) "
+            "VALUES ($1, $2::uuid, 'owner')",
+            project,
+            user,
+        )
+        jobs = []
+        for minutes in range(count, 0, -1):
+            jobs.append(
+                str(
+                    await db.fetchval(
+                        "INSERT INTO jobs (description, status, user_id, project_id, "
+                        "created_at, config_name) VALUES ($1, 'completed', $2::uuid, "
+                        "$3, now() - make_interval(mins => $4), 'worker_base') "
+                        "RETURNING id",
+                        LONG_TASK,
+                        user,
+                        project,
+                        minutes,
+                    )
+                )
+            )
+        return str(project), jobs
+
+    return installation.run(seed())
+
+
+def served(installation, token: str, path: str):
+    """The API's own bytes for a route, read without the CLI."""
+    request = urllib.request.Request(
+        installation.url + path, headers={"Authorization": f"Bearer {token}"}
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return response.read(), response.headers
+
+
+def test_record_writes_the_bytes_the_api_serves(srw, installation, user, tmp_path):
+    token = installation.token(user, *READ)
+    _project, (job,) = project_with_jobs(installation, user, 1)
+    body, headers = served(installation, token, f"/api/jobs/{job}/run-record")
+    document = json.loads(body)
+    assert headers.get("ETag") == f'"{document["digest"]}"'
+    # The task went into texts, so the record names a text by its hash.
+    assert document["texts"]
+
+    target = tmp_path / "run-record.json"
+    written = srw(token, "record", f"job/{job}", "--file", str(target))
+    assert written.code == 0, written.err
+    assert target.read_bytes() == body
+    printed = srw(token, "record", job)
+    assert printed.code == 0, printed.err
+    assert printed.out == body.decode("utf-8")
+
+    missing = srw(token, "record", f"job/{uuid4()}")
+    assert missing.code == 4, missing.err
+    assert "not found" in missing.err
+
+
+def test_record_exports_a_project(srw, installation, user, tmp_path):
+    token = installation.token(user, *READ)
+    project, jobs = project_with_jobs(installation, user, 2)
+    directory = tmp_path / "export"
+    exported = srw(token, "record", "--project", project, "--dir", str(directory))
+    assert exported.code == 0, exported.err
+    assert "Exported 2 run records" in exported.err
+
+    # Each line holds the digest and the record bytes of the single download.
+    singles = [
+        served(installation, token, f"/api/jobs/{job}/run-record")[0] for job in jobs
+    ]
+    digests = [json.loads(body)["digest"] for body in singles]
+    lines = (directory / "records.ndjson").read_bytes().splitlines()
+    assert lines == [
+        b'{"digest":"'
+        + digest.encode("ascii")
+        + b'","record":'
+        + body[RECORD_START : body.rindex(b',"texts":')]
+        + b"}"
+        for digest, body in zip(digests, singles)
+    ]
+    assert (directory / "SHA256SUMS").read_text() == "".join(
+        f"{job}  {digest}\n" for job, digest in zip(jobs, digests)
+    )
+    texts = {}
+    for body in singles:
+        texts.update(json.loads(body)["texts"])
+    # Both jobs share their task: it is written once.
+    assert sorted(path.name for path in (directory / "texts").iterdir()) == sorted(
+        key.removeprefix("sha256:") for key in texts
+    )
+    for key, text in texts.items():
+        name = key.removeprefix("sha256:")
+        assert (directory / "texts" / name).read_bytes() == text.encode("utf-8")
+    cursor = json.loads((directory / "cursor").read_text())
+    assert cursor["complete"] is True and cursor["records"] == 2
+    assert cursor["project"] == project and cursor["kind"] == "job"
+
+    again = srw(token, "record", "--project", project, "--dir", str(directory))
+    assert again.code == 0, again.err
+    assert "is complete: 2 run records" in again.err

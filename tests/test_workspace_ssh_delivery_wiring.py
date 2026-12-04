@@ -72,6 +72,11 @@ def _dispatch_patches(stack: ExitStack, row: dict) -> None:
             AsyncMock(return_value=None),
         ),
         (
+            orch_main.app.state.resources.postgres_db,
+            "get_workspace_network_tier",
+            AsyncMock(return_value="internet-only"),
+        ),
+        (
             job_datasource_selection_module,
             "resolve_authorized_job_datasources",
             AsyncMock(return_value=[row]),
@@ -311,5 +316,18 @@ def _project_knowledge_connector_has_always_existed():
         store,
         "get_datasource_by_managed_key",
         connector_has_always_existed(store),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _work_runs_on_a_network():
+    """Every delivery reads the work's network from its row, which the
+    unconnected application store cannot answer."""
+    store = orch_main.app.state.resources.postgres_db
+    with patch.object(
+        store,
+        "get_workspace_network_tier",
+        AsyncMock(return_value="internet-only"),
     ):
         yield

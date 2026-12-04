@@ -2284,14 +2284,18 @@ class GitSwapGate:
 
     def home_allowed(self) -> None:
         """The project on the tier that lets its connectors' pods reach the
-        LAN name: by the API when the owner is an admin (the tier is
-        admin-gated), else on the app database (a disposable project)."""
+        LAN name, before any of its sessions exist (a session keeps the
+        network it was created with): by the API when the owner may choose
+        it (an admin, or an installation whose default is already that
+        wide), else on the app database (a disposable project)."""
         path = f"/api/projects/{self.project}"
         status, _body = self.owner.call(
             "PATCH", path, {"network_tier": SELF_HOSTED_TIER}
         )
         how = "the API"
-        if status in (401, 403):
+        # 422: wider than the installation's default, which only an admin may
+        # choose; 401/403 from a release where the field was admin-only.
+        if status in (401, 403, 422):
             sql(
                 f"UPDATE projects SET network_tier = {lit(SELF_HOSTED_TIER)} "
                 f"WHERE id = {lit(self.project)}"

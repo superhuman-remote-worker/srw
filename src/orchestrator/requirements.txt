@@ -61,6 +61,10 @@ aiohttp>=3.9.0
 # (services/cron_dispatcher.py). Pairs with zoneinfo (stdlib) for
 # DST-aware next-fire-time computation against IANA-named timezones.
 croniter>=2.0.0
+# RFC 8785 (JSON Canonicalization Scheme) for the job run record's bytes and
+# digest (services/run_record.py). Pure Python, no dependencies, Apache-2.0.
+# Below 0.2: the 0.x line may change its API.
+rfc8785>=0.1.4,<0.2
 # VM workspace recovery telemetry (services/vm_workspace_recovery_telemetry.py)
 # imports `opentelemetry.metrics` at startup via main.py. API package only —
 # SDK/exporter installation remains an ops choice. Without this the

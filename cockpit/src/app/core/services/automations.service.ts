@@ -2,6 +2,7 @@ import {Injectable, inject, signal} from '@angular/core';
 import {HttpClient, HttpParams} from '@angular/common/http';
 import {Observable, catchError, of, tap} from 'rxjs';
 import {WorkspaceBinding} from '../models/workspace-template.model';
+import {NetworkTier} from '../models/api.model';
 import {environment} from '../environment';
 
 /**
@@ -56,6 +57,10 @@ export interface AutomationJobShape {
   execution?: {connectors: Record<string, {ref: {uid: string}}>};
   /** Omitted = default; null = no workspace. */
   workspace?: WorkspaceBinding;
+  /** The network of the jobs this automation fires; absent = the project's
+   *  default at each fire. Read only: it is set through the request's
+   *  top-level `network_tier`, and a request's `job_shape` may not carry it. */
+  network_tier?: NetworkTier;
 }
 
 /** Request shape for `POST /api/automations`. */
@@ -78,11 +83,16 @@ export interface CreateAutomationRequest {
   max_chain_depth?: number;
   max_fires_per_day?: number;
   project_id?: string | null;
+  /** The network of the jobs it fires, for every trigger type; omitted (or
+   *  null) = the project's default at each fire. Checked when saved and again
+   *  at each fire; a network the caller may not choose is a 422. */
+  network_tier?: NetworkTier | null;
 }
 
 /** Patchable subset for `PATCH /api/automations/{id}`. Server recomputes
  *  next_run_at when cron_expr / timezone / enabled changes. The trigger and
- *  the project are fixed at create. */
+ *  the project are fixed at create. An explicit `network_tier: null` removes
+ *  the automation's own network; omitted keeps the stored one. */
 export type UpdateAutomationRequest = Partial<Omit<CreateAutomationRequest, 'trigger_type' | 'project_id'>>;
 
 /** Minimal job shape returned by the runs list — full job detail lives in

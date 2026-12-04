@@ -17,6 +17,10 @@ class PinnedJobMutationTarget(NamedTuple):
     #: The ``capabilities`` the pod's ``/ready`` declared: what its harness
     #: image implements (``jobs``, ``pause``, ``model_protocols``, ...).
     capabilities: dict[str, Any] = {}
+    #: What the agent Pod's containers ran from, in the attestation's own
+    #: read (``ImageObservation``), for the run record. Empty when the agent
+    #: has no Pod UID, so no Pod was read.
+    image_observations: tuple[Any, ...] = ()
 
 
 # A freshly pinned recipient can still be mid-attestation when a mutation
@@ -95,6 +99,9 @@ async def prepare_pinned_job_mutation_target(
         return None
 
     pod_uid = str(fresh.get("pod_uid") or "").strip() or None
+    # Filled by the attestation that is accepted (the provisioner empties it
+    # on every try), from the Pod read that attestation already makes.
+    observations: list[Any] = []
     ready_url = f"http://{fresh['pod_ip']}:{fresh['pod_port']}/ready"
     try:
         async with dependencies.http_client_factory(timeout=5.0) as client:
@@ -134,6 +141,7 @@ async def prepare_pinned_job_mutation_target(
                 str(fresh.get("hostname") or ""),
                 expected_pod_uid=pod_uid,
                 expected_pod_ip=str(fresh["pod_ip"]),
+                observations=observations,
             )
             if attested:
                 if attempt:
@@ -164,6 +172,7 @@ async def prepare_pinned_job_mutation_target(
             expected_job_id=job_id,
         ),
         capabilities=dict(ready_payload["capabilities"]),
+        image_observations=tuple(observations),
     )
 
 

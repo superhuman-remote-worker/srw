@@ -1,0 +1,385 @@
+{
+  "_about": "Pod objects read back from k3s v1.31.5 (k3d) for restartPolicy Never pods whose first init container, canary-wait, exited 1 or 3, with and without a later init container. metadata and spec are trimmed to the fields the classifier and the process-zero proof read; status is verbatim. The status stayed byte for byte the same after deletion while a finalizer held each pod (deletionTimestamp 2026-12-03T09:43:08Z, deletionGracePeriodSeconds 0).",
+  "exit-1": {
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {
+      "name": "init-exit-1",
+      "namespace": "nt-gate-scratch",
+      "uid": "ac28539f-f78b-4cdf-83dd-4eb79a6c4c8a",
+      "creationTimestamp": "2026-12-03T09:42:46Z",
+      "finalizers": [
+        "example.test/hold"
+      ]
+    },
+    "spec": {
+      "restartPolicy": "Never",
+      "nodeName": "k3d-srw-server-0",
+      "initContainers": [
+        {
+          "name": "canary-wait",
+          "image": "busybox:1.36",
+          "terminationMessagePolicy": "FallbackToLogsOnError"
+        }
+      ],
+      "containers": [
+        {
+          "name": "workspace",
+          "image": "busybox:1.36"
+        }
+      ]
+    },
+    "status": {
+      "conditions": [
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:48Z",
+          "status": "False",
+          "type": "PodReadyToStartContainers"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "message": "containers with incomplete status: [canary-wait]",
+          "reason": "ContainersNotInitialized",
+          "status": "False",
+          "type": "Initialized"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "reason": "PodFailed",
+          "status": "False",
+          "type": "Ready"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "reason": "PodFailed",
+          "status": "False",
+          "type": "ContainersReady"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "status": "True",
+          "type": "PodScheduled"
+        }
+      ],
+      "containerStatuses": [
+        {
+          "image": "busybox:1.36",
+          "imageID": "",
+          "lastState": {},
+          "name": "workspace",
+          "ready": false,
+          "restartCount": 0,
+          "started": false,
+          "state": {
+            "waiting": {
+              "reason": "PodInitializing"
+            }
+          }
+        }
+      ],
+      "hostIP": "172.18.0.2",
+      "hostIPs": [
+        {
+          "ip": "172.18.0.2"
+        }
+      ],
+      "initContainerStatuses": [
+        {
+          "containerID": "containerd://5595bd32a7075fafdd783eeb9f12257915fc6ace29c7e19dc890bc8a251e51d3",
+          "image": "docker.io/library/busybox:1.36",
+          "imageID": "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
+          "lastState": {},
+          "name": "canary-wait",
+          "ready": false,
+          "restartCount": 0,
+          "started": false,
+          "state": {
+            "terminated": {
+              "containerID": "containerd://5595bd32a7075fafdd783eeb9f12257915fc6ace29c7e19dc890bc8a251e51d3",
+              "exitCode": 1,
+              "finishedAt": "2026-12-03T09:42:46Z",
+              "message": "srw-driver-shim: canary-wait: measured verdict, exit 1\n",
+              "reason": "Error",
+              "startedAt": "2026-12-03T09:42:46Z"
+            }
+          }
+        }
+      ],
+      "phase": "Failed",
+      "podIP": "10.42.0.179",
+      "podIPs": [
+        {
+          "ip": "10.42.0.179"
+        }
+      ],
+      "qosClass": "BestEffort",
+      "startTime": "2026-12-03T09:42:46Z"
+    }
+  },
+  "exit-3": {
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {
+      "name": "init-exit-3",
+      "namespace": "nt-gate-scratch",
+      "uid": "d453d561-3746-48c7-8ab7-81d15b7b0f9f",
+      "creationTimestamp": "2026-12-03T09:42:46Z",
+      "finalizers": [
+        "example.test/hold"
+      ]
+    },
+    "spec": {
+      "restartPolicy": "Never",
+      "nodeName": "k3d-srw-server-0",
+      "initContainers": [
+        {
+          "name": "canary-wait",
+          "image": "busybox:1.36",
+          "terminationMessagePolicy": "FallbackToLogsOnError"
+        }
+      ],
+      "containers": [
+        {
+          "name": "workspace",
+          "image": "busybox:1.36"
+        }
+      ]
+    },
+    "status": {
+      "conditions": [
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:48Z",
+          "status": "False",
+          "type": "PodReadyToStartContainers"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "message": "containers with incomplete status: [canary-wait]",
+          "reason": "ContainersNotInitialized",
+          "status": "False",
+          "type": "Initialized"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "reason": "PodFailed",
+          "status": "False",
+          "type": "Ready"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "reason": "PodFailed",
+          "status": "False",
+          "type": "ContainersReady"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "status": "True",
+          "type": "PodScheduled"
+        }
+      ],
+      "containerStatuses": [
+        {
+          "image": "busybox:1.36",
+          "imageID": "",
+          "lastState": {},
+          "name": "workspace",
+          "ready": false,
+          "restartCount": 0,
+          "started": false,
+          "state": {
+            "waiting": {
+              "reason": "PodInitializing"
+            }
+          }
+        }
+      ],
+      "hostIP": "172.18.0.2",
+      "hostIPs": [
+        {
+          "ip": "172.18.0.2"
+        }
+      ],
+      "initContainerStatuses": [
+        {
+          "containerID": "containerd://e969b962a930a4eebecbb5241df63fd147bea70ad77525d8b75051f9b4c6440d",
+          "image": "docker.io/library/busybox:1.36",
+          "imageID": "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
+          "lastState": {},
+          "name": "canary-wait",
+          "ready": false,
+          "restartCount": 0,
+          "started": false,
+          "state": {
+            "terminated": {
+              "containerID": "containerd://e969b962a930a4eebecbb5241df63fd147bea70ad77525d8b75051f9b4c6440d",
+              "exitCode": 3,
+              "finishedAt": "2026-12-03T09:42:46Z",
+              "message": "srw-driver-shim: canary-wait: measured verdict, exit 3\n",
+              "reason": "Error",
+              "startedAt": "2026-12-03T09:42:46Z"
+            }
+          }
+        }
+      ],
+      "phase": "Failed",
+      "podIP": "10.42.0.180",
+      "podIPs": [
+        {
+          "ip": "10.42.0.180"
+        }
+      ],
+      "qosClass": "BestEffort",
+      "startTime": "2026-12-03T09:42:46Z"
+    }
+  },
+  "two-inits": {
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {
+      "name": "two-inits-first-fails",
+      "namespace": "nt-gate-scratch",
+      "uid": "18dddb55-e76a-42db-8d40-ca2ab1b123a8",
+      "creationTimestamp": "2026-12-03T09:42:46Z",
+      "finalizers": [
+        "example.test/hold"
+      ]
+    },
+    "spec": {
+      "restartPolicy": "Never",
+      "nodeName": "k3d-srw-server-0",
+      "initContainers": [
+        {
+          "name": "canary-wait",
+          "image": "busybox:1.36",
+          "terminationMessagePolicy": "FallbackToLogsOnError"
+        },
+        {
+          "name": "second-init",
+          "image": "busybox:1.36",
+          "terminationMessagePolicy": "File"
+        }
+      ],
+      "containers": [
+        {
+          "name": "workspace",
+          "image": "busybox:1.36"
+        }
+      ]
+    },
+    "status": {
+      "conditions": [
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:48Z",
+          "status": "False",
+          "type": "PodReadyToStartContainers"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "message": "containers with incomplete status: [canary-wait second-init]",
+          "reason": "ContainersNotInitialized",
+          "status": "False",
+          "type": "Initialized"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "reason": "PodFailed",
+          "status": "False",
+          "type": "Ready"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "reason": "PodFailed",
+          "status": "False",
+          "type": "ContainersReady"
+        },
+        {
+          "lastProbeTime": null,
+          "lastTransitionTime": "2026-12-03T09:42:46Z",
+          "status": "True",
+          "type": "PodScheduled"
+        }
+      ],
+      "containerStatuses": [
+        {
+          "image": "busybox:1.36",
+          "imageID": "",
+          "lastState": {},
+          "name": "workspace",
+          "ready": false,
+          "restartCount": 0,
+          "started": false,
+          "state": {
+            "waiting": {
+              "reason": "PodInitializing"
+            }
+          }
+        }
+      ],
+      "hostIP": "172.18.0.2",
+      "hostIPs": [
+        {
+          "ip": "172.18.0.2"
+        }
+      ],
+      "initContainerStatuses": [
+        {
+          "containerID": "containerd://a59fdaeb845f1e27a60cd5204b73e662206a32a1f43e45d0bf6be22e7a0f3854",
+          "image": "docker.io/library/busybox:1.36",
+          "imageID": "docker.io/library/busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662",
+          "lastState": {},
+          "name": "canary-wait",
+          "ready": false,
+          "restartCount": 0,
+          "started": false,
+          "state": {
+            "terminated": {
+              "containerID": "containerd://a59fdaeb845f1e27a60cd5204b73e662206a32a1f43e45d0bf6be22e7a0f3854",
+              "exitCode": 1,
+              "finishedAt": "2026-12-03T09:42:46Z",
+              "message": "srw-driver-shim: canary-wait: measured verdict, exit 1\n",
+              "reason": "Error",
+              "startedAt": "2026-12-03T09:42:46Z"
+            }
+          }
+        },
+        {
+          "image": "busybox:1.36",
+          "imageID": "",
+          "lastState": {},
+          "name": "second-init",
+          "ready": false,
+          "restartCount": 0,
+          "started": false,
+          "state": {
+            "waiting": {
+              "reason": "PodInitializing"
+            }
+          }
+        }
+      ],
+      "phase": "Failed",
+      "podIP": "10.42.0.181",
+      "podIPs": [
+        {
+          "ip": "10.42.0.181"
+        }
+      ],
+      "qosClass": "BestEffort",
+      "startTime": "2026-12-03T09:42:46Z"
+    }
+  }
+}

@@ -39,7 +39,7 @@ from tests.test_vm_end_actuator_handoff_real_postgres import (
     db as _db,
     pg_dsn as _pg_dsn,
 )
-from tests._connector_lease_migrations import LEASE_TABLE_MIGRATIONS
+from tests._connector_lease_migrations import is_lease_table_migration
 from tests.test_vm_thread_retained_disk_purge_real_postgres import (
     RetainedDisk,
     predecessor_snapshot,
@@ -450,10 +450,11 @@ async def test_populated_0297_retained_source_survives_0298(
         stage = tmp_path / "migrations"
         stage.mkdir()
         for path in migrations.glob("*.sql"):
-            # Today's Begin revokes credential leases (C2), so the old head
-            # carries the lease tables the code it runs needs.
-            if path.name.split("_", 1)[0] <= "0297" or path.name.startswith(
-                LEASE_TABLE_MIGRATIONS
+            # Today's Begin revokes credential leases (C2) and today's
+            # provisioning reads the session's own network (0586), so the old
+            # head carries what the code it runs needs.
+            if path.name.split("_", 1)[0] <= "0297" or is_lease_table_migration(
+                path.name
             ):
                 (stage / path.name).write_bytes(path.read_bytes())
         pool = await asyncpg.create_pool(dsn, min_size=1, max_size=3)

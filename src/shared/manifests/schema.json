@@ -617,6 +617,10 @@
             "connector": {"$ref": "#/$defs/Name"},
             "id": {"$ref": "#/$defs/NonemptyString"}
           }
+        },
+        "network": {
+          "description": "The network of the Job's workspace: no-internet reaches only the cluster's own services, internet-only also the public internet, home-allowed also private and LAN addresses. Omit it for the Project's default, then the installation's. Anyone may choose a narrower network than the default; only an administrator may choose a wider one. A network without internet is refused for a VM workspace and for a generic image's workspace.",
+          "enum": ["no-internet", "internet-only", "home-allowed"]
         }
       }
     },

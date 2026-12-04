@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import functools
 import hashlib
 import json
 import logging
@@ -53,6 +54,7 @@ from orchestrator.services import (
     job_start_bundle,
     job_workspace_authority,
     refused_workspace_credentials,
+    run_record_capture,
     session_attach_payload,
 )
 from orchestrator.services.job_workspace_runtime import (
@@ -63,8 +65,10 @@ from orchestrator.services.job_workspace_runtime import (
     stateless_worker_workspace_owner,
 )
 from orchestrator.services.model_availability import WHERE_SESSION, ModelUnavailable
+from orchestrator.services import stateless_claimant_attestation
 from orchestrator.services.session_class_policy import require_stateless_workspace
 from orchestrator.services.stateless_workspace_gate import (
+    declared_thread_workspace_backend,
     stateless_session_workspace_check,
 )
 from orchestrator.services.stateless_workspace_upgrade import (
@@ -159,8 +163,10 @@ class UnitClaimBundleDependencies:
     recovery_store: Any = None
     #: Read-only pooled-executor attestation (K8s Pod UID + pool membership).
     #: Injected so routes/services stay testable without a cluster. ``None``
-    #: is unknown authority (503), never success.
-    attest_stateless_claimant: Callable[[str, str], Awaitable[None]] | None = None
+    #: is unknown authority (503), never success. It returns the image each
+    #: container of the attested Pod reports in that same read
+    #: (``ImageObservation``s), for the run record.
+    attest_stateless_claimant: Callable[[str, str], Awaitable[Any]] | None = None
     #: The operator's session fan-out switch for a lane
     #: (``DeploymentSettings.session_subagent_fanout``), read at every claim.
     #: The default keeps fan-out off for a composition that does not wire it.
@@ -196,18 +202,20 @@ async def _deliver_claim_leases(
     *,
     owner: connector_credential_leases.LeaseOwner,
     refusal: str,
+    facts: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     """Put lease tokens into a claim's datasources, in its transaction.
 
     A lease that cannot be delivered refuses the claim with the lane's
     generic detail (the reason stays in the server log), so the transaction
-    rolls back and no bundle crosses the credential boundary.
+    rolls back and no bundle crosses the credential boundary. ``facts`` is
+    the run record's lease sink (``StartFacts.lease_sink``).
     """
     if not connector_credential_leases.needs_leases(entries):
         return
     try:
         await connector_credential_leases.deliver_connector_leases(
-            conn, entries, owner=owner
+            conn, entries, owner=owner, **({} if facts is None else {"facts": facts})
         )
     except connector_credential_leases.LeaseDeliveryError as exc:
         logger.warning(
@@ -346,18 +354,20 @@ async def _validate_worker_lease(
 
 async def _attest_worker_claimant(
     *, pod_name: str, pod_uid: str, dependencies: UnitClaimBundleDependencies
-) -> None:
+) -> tuple[Any, ...]:
     """Read-only executor-Pod attestation for a pooled worker claimant.
 
     The slow Kubernetes read stays outside database transactions; callers
     re-read the exact lease under the existing short transactional boundary
     after it returns. ``None`` (unwired collaborator) is unknown authority,
-    never success.
+    never success. Returns the image observations of the attested Pod (empty
+    from an attestor that returns none).
     """
     attestor = getattr(dependencies, "attest_stateless_claimant", None)
     if attestor is None:
         raise HTTPException(503, "Claimant authority unavailable")
-    await attestor(str(pod_name or ""), str(pod_uid or ""))
+    observed = await attestor(str(pod_name or ""), str(pod_uid or ""))
+    return tuple(observed) if isinstance(observed, (tuple, list)) else ()
 
 
 # Retained alias for suites that still resolve the pre-fix validator name.
@@ -495,7 +505,11 @@ async def claim_bundle_for_unit(
     pod_uid: str,
     dependencies: UnitClaimBundleDependencies,
     claimant_capabilities: frozenset[str] = frozenset(),
+    executor_identity: run_record_capture.ExecutorIdentity | None = None,
 ) -> dict[str, Any]:
+    """The claim bundle; ``executor_identity`` is what the executor said
+    about its build (``run_record_capture.parse_executor_identity``), only
+    ever recorded, never a reason to refuse."""
     try:
         return await _assemble_when_upgrade_container_ready(
             unit_id,
@@ -504,6 +518,7 @@ async def claim_bundle_for_unit(
             pod_uid=pod_uid,
             dependencies=dependencies,
             claimant_capabilities=claimant_capabilities,
+            executor_identity=executor_identity,
         )
     except _WorkspaceRecoveryRefusal as exc:
         if not workspace_recovery_enabled() or dependencies.recovery_store is None:
@@ -550,6 +565,7 @@ async def _assemble_when_upgrade_container_ready(
     pod_uid: str,
     dependencies: UnitClaimBundleDependencies,
     claimant_capabilities: frozenset[str] = frozenset(),
+    executor_identity: run_record_capture.ExecutorIdentity | None = None,
 ) -> dict[str, Any]:
     """The claim bundle, held open while an upgrade creates its container.
 
@@ -575,6 +591,7 @@ async def _assemble_when_upgrade_container_ready(
                 dependencies=dependencies,
                 claimant_capabilities=claimant_capabilities,
                 upgrade_wait_deadline=deadline,
+                executor_identity=executor_identity,
             )
         except _UpgradeContainerPending:
             waited = True
@@ -620,6 +637,7 @@ async def _assemble_claim_bundle(
     dependencies: UnitClaimBundleDependencies,
     claimant_capabilities: frozenset[str] = frozenset(),
     upgrade_wait_deadline: float | None = None,
+    executor_identity: run_record_capture.ExecutorIdentity | None = None,
 ) -> dict[str, Any]:
     """Claim bundle for a leased stateless unit — internal (agent executor).
 
@@ -895,10 +913,13 @@ async def _assemble_claim_bundle(
             )
         attested_job["context"] = attested_context
 
+        # What this batch delivers, for its run record row once authorized.
+        record_facts = run_record_capture.StartFacts()
         job_start = await job_start_bundle.build_job_start_request(
             attested_job,
             persist_dispatch_state=False,
             deliver_connector_leases=False,
+            run_record=record_facts,
             dependencies=dependencies.job_start_bundle_dependencies(),
         )
         if isinstance(job_start, job_start_bundle.JobStartRefusal):
@@ -942,7 +963,7 @@ async def _assemble_claim_bundle(
         # atomic transaction — and is documented, not hidden; the short
         # transactional lease recheck before authorization narrows it to
         # milliseconds for the lease half.
-        await _attest_worker_claimant(
+        executor_images = await _attest_worker_claimant(
             pod_name=pod_name, pod_uid=pod_uid, dependencies=dependencies
         )
         # Repeat the full control-plane + host-key attestation so a
@@ -1132,6 +1153,7 @@ async def _assemble_claim_bundle(
                         job_start.datasources,
                         owner=connector_credential_leases.job_lease_owner(job),
                         refusal="Job bundle assembly refused",
+                        facts=record_facts.lease_sink(),
                     )
         except _ClaimLeasesRefused as refused:
             # The claim transaction rolled back. A bind or provider mint that
@@ -1148,6 +1170,24 @@ async def _assemble_claim_bundle(
                     dependencies=dependencies,
                 )
             raise
+        # The batch is authorized (committed above): only now is it a start.
+        try:
+            await run_record_capture.record_stateless_batch_start(
+                dependencies.db,
+                job=job,
+                lease_token=lease_token,
+                pod_name=pod_name,
+                pod_uid=pod_uid,
+                identity=executor_identity,
+                executor_images=executor_images,
+                workspace_attestation=confirmed_attestation,
+                workspace_backend=assigned_backend,
+                facts=record_facts,
+            )
+        except Exception:
+            logger.warning(
+                "Run record: batch of job %s not recorded", unit_id, exc_info=True
+            )
         return {
             "unit_id": unit_id,
             "job_id": unit_id,
@@ -1272,12 +1312,15 @@ async def _assemble_claim_bundle(
 
     # Same serialization the pinned sender takes (_send_session_attach): the
     # assembly must not race a live connector-selection update.
+    # What this turn delivers, for its run record row once the claim is stamped.
+    record_facts = run_record_capture.StartFacts()
     async with dependencies.db.thread_datasource_lock(unit_id):
         try:
             attach = await session_attach_payload.assemble_session_attach_payload(
                 unit_id,
                 config_override=co,
                 config_name=config_name,
+                run_record=record_facts,
                 dependencies=dependencies.session_attach_payload_dependencies(),
             )
         except ModelUnavailable as unavailable:
@@ -1414,6 +1457,7 @@ async def _assemble_claim_bundle(
                         attach.get("datasources"),
                         owner=connector_credential_leases.LeaseOwner.thread(unit_id),
                         refusal="Attach assembly refused",
+                        facts=record_facts.lease_sink(),
                     )
     if not lease_still_current:
         raise HTTPException(status_code=403, detail="Lease validation failed")
@@ -1427,6 +1471,30 @@ async def _assemble_claim_bundle(
         _t_end - _t_creds,
         _t_end - _t_start,
     )
+    # The claim is stamped (committed above): this turn has started. Written
+    # after the timing line, which keeps measuring the assembly alone.
+    try:
+        await run_record_capture.record_stateless_session_turn(
+            dependencies.db,
+            thread_id=unit_id,
+            lease_token=lease_token,
+            pod_name=claimant_pod,
+            pod_uid=claimant_uid,
+            identity=executor_identity,
+            observe_executor=functools.partial(
+                stateless_claimant_attestation.observe_executor_pod_images,
+                claimant_pod,
+                claimant_uid,
+            ),
+            attach=attach,
+            workspace_backend=declared_thread_workspace_backend(thread),
+            facts=record_facts,
+            vm=run_record_capture.thread_vm(thread),
+        )
+    except Exception:
+        logger.warning(
+            "Run record: turn of thread %s not recorded", unit_id, exc_info=True
+        )
 
     bundle: dict[str, Any] = {
         "unit_id": unit_id,

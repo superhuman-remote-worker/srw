@@ -76,6 +76,22 @@ spec:
               cpu: "100m"
               memory: "64Mi"
         {{- end }}
+        {{- if include "srw.workspaceStartupGateEnabled" . }}
+        # The start-up gate's canary-wait runs first in every workspace pod,
+        # from the shim image. It is a static binary on scratch with no
+        # shell; `version` is its no-op.
+        - name: pull-shim
+          image: {{ include "srw.imageRef" (dict "image" .Values.connectors.drivers.shim.image) | quote }}
+          imagePullPolicy: Always
+          command: ["/srw-driver-shim", "version"]
+          resources:
+            requests:
+              cpu: "1m"
+              memory: "8Mi"
+            limits:
+              cpu: "100m"
+              memory: "64Mi"
+        {{- end }}
       containers:
         - name: pause
           image: {{ .Values.workspace.prewarm.pauseImage | default "registry.k8s.io/pause:3.10" | quote }}

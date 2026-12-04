@@ -164,6 +164,7 @@ func (a *App) Root() *cobra.Command {
 		a.describeCommand(),
 		a.filesCommand(),
 		a.cpCommand(),
+		a.recordCommand(),
 		a.memoryCommand(),
 	)
 	root.AddCommand(a.lifecycleCommands()...)

@@ -28,6 +28,33 @@ def decoded(row):
     return result
 
 
+#: The annotation naming the orchestrator that rendered an SRW execution
+#: snapshot (``manifest_execution_snapshot.stamp_rendered_by``). It records who
+#: rendered the content, not the content: two renders that differ only here
+#: are the same configuration.
+RENDERED_BY_ANNOTATION = "srw.io/rendered-by"
+
+
+def without_rendered_by(document):
+    """``document`` without :data:`RENDERED_BY_ANNOTATION`, for comparing
+    execution configurations; anything that is not such a document is
+    returned as it is."""
+    annotations = (
+        document.get("metadata", {}).get("annotations")
+        if isinstance(document, dict) and isinstance(document.get("metadata"), dict)
+        else None
+    )
+    if not isinstance(annotations, dict) or RENDERED_BY_ANNOTATION not in annotations:
+        return document
+    result = deepcopy(document)
+    del result["metadata"]["annotations"][RENDERED_BY_ANNOTATION]
+    return result
+
+
+def _same_configuration(left, right):
+    return without_rendered_by(left) == without_rendered_by(right)
+
+
 INSTALLATION_MANAGED_MESSAGE = (
     "This template is managed by the installation. Duplicate it to change it."
 )
@@ -464,8 +491,10 @@ class ManifestStore:
         )
         if existing is None or any(
             (
-                existing["resolved"] != resolved,
-                existing["document"] != document,
+                # A replay rendered by another orchestrator build or replica
+                # is still the same admission.
+                not _same_configuration(existing["resolved"], resolved),
+                not _same_configuration(existing["document"], document),
                 existing["dependencies"] != dependencies,
                 existing["revision"] != revision,
                 existing["harness_adapter"] != harness_adapter,
@@ -549,9 +578,12 @@ class ManifestStore:
             raise HTTPException(
                 409, "A config update cannot change execution ownership or harness."
             )
+        # Publish a generation only when the configuration changed: a
+        # settings update that renders the same content on another
+        # orchestrator keeps the current generation and the build it names.
         if (
-            current["document"] == document
-            and current["resolved"] == resolved
+            _same_configuration(current["document"], document)
+            and _same_configuration(current["resolved"], resolved)
             and current["dependencies"] == dependencies
             and current["revision"] == revision
             and {str(value) for value in current.get("project_ids", [])}

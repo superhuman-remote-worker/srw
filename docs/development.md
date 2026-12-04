@@ -17,7 +17,7 @@ For contribution scope and pull-request expectations, read
 | Path | Responsibility |
 |---|---|
 | `src/orchestrator/` | FastAPI API, authentication, dispatch, provisioning, persistence, and migrations |
-| `src/agent/` | LangGraph worker and persistent-session runtime, tools, and graph execution |
+| `src/agent/` | LangGraph worker and session runtime, tools, and graph execution |
 | `src/mcp_server/` | MCP API client and service |
 | `src/vm_controller/` | Workspace VM lifecycle controller |
 | `src/shared/` | Framework-free contracts and helpers; `runtime/` holds common configuration, LLM, memory, and transport support for agent and orchestrator |
@@ -131,7 +131,7 @@ The agent is an HTTP service driven by the orchestrator; job descriptions and
 feedback are not command-line inputs.
 
 ```bash
-# Jobs and persistent sessions (default)
+# Jobs and sessions (default)
 python -m agent --port 8001 --loop
 
 # Jobs only
@@ -305,8 +305,8 @@ git config core.hooksPath scripts/git-hooks
 The runner defaults to the smaller of the detected CPU count and eight workers.
 It uses `--dist loadfile`, keeping all tests from a file on the same worker so
 module-scoped fixtures retain their normal lifetime. Both `main` and `develop`
-Python CI jobs use this runner inside two independent shards; `develop` can
-select affected test files. CI completes both shards even when a test fails.
+Python CI jobs use this runner inside six independent shards; `develop` can
+select affected test files. CI completes every shard even when a test fails.
 
 The runner uses the active `python`. Select an interpreter explicitly with
 `SRW_PYTHON`, and override the worker count with `SRW_PYTEST_WORKERS` when needed:
@@ -329,26 +329,36 @@ defaults but runs serially unless parallelism is requested. Database integration
 tests still need a working Docker-compatible container runtime; compare skipped
 tests as well as failures when measuring performance.
 
-CI partitions pytest's actual collection by file, balancing measured durations
-from `policy/pytest_file_timings.json`. New files are included automatically;
-stale timing data affects balance, never coverage. Each shard uploads its exact
-selection, JUnit results and file durations as a `python-shard-*` artifact.
-Reproduce one shard from the repository root with the active environment:
+CI partitions pytest's actual collection by file, balancing measured durations.
+New files are included automatically; stale timing data affects balance, never
+coverage. Each shard uploads its exact selection, JUnit results and file
+durations as a `python-shard-*` artifact; `develop` also uploads the durations
+alone as `python-file-timings-*`.
+
+The weights are computed once per workflow run, by the `pytest-weights` job, and
+every shard downloads that one file: shards that weighed files differently would
+partition differently, and a test file could run twice or not at all. The job
+starts from `policy/pytest_file_timings.json` and sets each file that recent
+`develop` runs measured to the median of its newest durations
+(`scripts/pytest_recent_timings.py`). If the measurements cannot be read, it
+uses the committed file unchanged.
+
+Reproduce one shard from the repository root with the active environment,
+optionally with the weights file of a CI run (its `pytest-weights` artifact):
 
 ```bash
-python scripts/pytest_shard.py --index 0 --count 2 \
+python scripts/pytest_shard.py --index 0 --count 6 \
   --report-dir /tmp/srw-python-shard-0 tests/
-python scripts/pytest_shard.py --index 1 --count 2 \
-  --report-dir /tmp/srw-python-shard-1 tests/
 ```
 
-Run both to cover the suite. Worker overrides apply to each shard separately;
-two local shards with four workers each use eight workers in total. Add
-`--plan-only` to inspect the partition without executing tests. To refresh the
-advisory weights from a complete pair of downloaded reports:
+Run every index from 0 to 5 to cover the suite. Worker overrides apply to each
+shard separately; two local shards with four workers each use eight workers in
+total. Add `--plan-only` to inspect the partition without executing tests, and
+`--timings <file>` to partition with a downloaded weights file. To refresh the
+committed weights from the reports of one complete run:
 
 ```bash
-python scripts/pytest_file_timings.py /tmp/shard-0/junit.xml /tmp/shard-1/junit.xml \
+python scripts/pytest_file_timings.py /tmp/shard-*/junit.xml \
   --output policy/pytest_file_timings.json
 ```
 
@@ -424,6 +434,22 @@ interrupted run, pass the gate id to clean up:
 after a change to a job, manifest or token route that the client calls: the
 API has no typed responses, so only a run against a real installation shows
 that the two still fit.
+
+The workspace networks and the workspace start-up check have a gate of the
+same kind. It checks admission through the API, runs jobs and sessions on each
+network on a cheap model (`--model`), probes from settled workspace pods
+against an online control, and tests the start-up check in a scratch
+namespace:
+
+```bash
+python scripts/k3d-network-tiers-gate.py                                   # prints the plan
+python scripts/k3d-network-tiers-gate.py --run --confirm LOCAL-K3D-DISPOSABLE
+python scripts/k3d-network-tiers-gate.py --cleanup-only --gate-id ntg-<id> --confirm LOCAL-K3D-DISPOSABLE
+```
+
+It needs NetworkPolicy enforced on the k3d node; its preflight checks that.
+Public reach is probed by address. When the cluster resolver cannot reach its
+upstream, the rows about public names come out inconclusive and say so.
 
 The release archives are built by `scripts/release/build_cli.sh VERSION
 COMMIT OUT_DIR` (six archives, `checksums.txt` and the installer). The same

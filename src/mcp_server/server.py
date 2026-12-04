@@ -30,6 +30,7 @@ from shared.expert_reference import (
     ExpertReferenceConflict,
     resolve_expert_selection,
 )
+from shared.network_tiers import NetworkTier
 from shared.orch_surface import formatters as fmt
 from shared.orch_surface.client import AsyncCockpitClient, MutationOutcomeUnknown
 from shared.orch_surface.jobs import AUTH_CONTEXT_FAILURE_NOTICE, CallerCtx
@@ -48,6 +49,10 @@ DatasourceOwnership = Literal["mine", "shared"]
 DatasourceAvailability = Literal["all", "projects", "unavailable"]
 
 from mcp_server.capabilities import TOOL_CAPABILITIES  # noqa: E402
+from mcp_server.run_record_summary import (  # noqa: E402
+    NotARunRecord,
+    summarise_run_record,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -260,7 +265,12 @@ def _format_action_error(
 # reject_job_diff decide a job's pending project-folder diff (MCP + officer).
 # "18": create_job / create_project_job take `phases` (whether the job plans in
 # phases; omitted means the expert's own setting). "17" was never released.
-MCP_TOOL_SCHEMA_REVISION = "18"
+# "19": create_job / create_project_job / create_persistent_thread take
+# `network_tier` (the work's network; omitted means the default), and
+# update_project takes it as the project's default ("" clears it).
+# "20": get_job_run_record, a summary of a job's run record (digest, starts
+# with image digests and connectors, model-input hashes, not_recorded).
+MCP_TOOL_SCHEMA_REVISION = "20"
 _tool_schema_cache: tuple[list[dict[str, Any]], str] | None = None
 
 
@@ -505,6 +515,55 @@ async def get_workspace_file(job_id: str, path: str) -> str:
         return f"Workspace file: {path} (job {job_id})\n---\n{content}"
     except Exception as e:
         return fmt.format_workspace_error(f"read workspace file '{path}'", job_id, e)
+
+
+# =============================================================================
+# Run record
+# =============================================================================
+
+
+@mcp_tool
+async def get_job_run_record(job_id: str) -> str:
+    """Summarise how a job ran, from its run record.
+
+    The run record is one JSON document per job that says what SRW recorded
+    about it: the configuration as requested and as resolved, every start
+    (agent build, pod image digests, connectors as delivered) and what the
+    model received. This tool returns a summary as JSON, not the document:
+
+    - digest: SHA-256 of the record, the value to cite; digest_verified and
+      texts_verified say whether the served bytes match it
+    - work: kind, id, status, final (false while the job runs; its record
+      still changes then)
+    - starts: per start its time, lane, start_kind, delivery_path, the
+      agent's build_sha, image digests by role, and each connector by the
+      name the agent saw, with whether it was delivered
+    - model_inputs: how many distinct (system message, tool list) variants
+      the job sent, each by the SHA-256 of both texts; the models the
+      provider said answered; null when the audit store holds none
+    - not_recorded: what SRW cannot say about this job, and why
+    - full_document: the REST path of the whole document (also
+      `srw record job/<id>` or "Download run record" in the Cockpit)
+
+    Args:
+        job_id: Job UUID
+
+    Returns:
+        The summary as JSON, or why the record could not be read (while the
+        audit store cannot be read, the answer says to try again later)
+    """
+    client = _get_client()
+    try:
+        body = await client.get_job_run_record(job_id)
+        summary = summarise_run_record(body, job_id=job_id)
+    except NotARunRecord as e:
+        return (
+            f"Failed to read the run record for job {job_id}:\n"
+            f"{e}; this orchestrator may be older than run records."
+        )
+    except Exception as e:
+        return fmt.format_workspace_error("read the run record", job_id, e)
+    return json.dumps(summary, indent=2, ensure_ascii=False)
 
 
 # =============================================================================
@@ -1323,7 +1382,7 @@ async def get_thread_log(
     grep: str | None = None,
     level: str | None = None,
 ) -> str:
-    """Read the archived agent-pod log for a persistent session.
+    """Read the archived agent-pod log for a session.
 
     Post-mortem debugging for sessions whose agent pod has been torn down
     (idle timeout, session end, crash + reap): the pod's full log is archived
@@ -1510,7 +1569,8 @@ async def list_projects(
 async def get_project(project_id: str) -> str:
     """Get full details for a specific project.
 
-    Returns name, description, goal, default config, and timestamps.
+    Returns name, description, goal, default config, the default network of
+    its new jobs and sessions, and timestamps.
 
     Args:
         project_id: Project UUID
@@ -1520,7 +1580,13 @@ async def get_project(project_id: str) -> str:
     """
     client = _get_client()
     project = await client.get_project(project_id)
-    return fmt.format_project_detail(project)
+    try:
+        # Names the installation's default network when the project has none
+        # of its own; the rest of the answer does not depend on it.
+        workspace_defaults = await client.get_project_workspace_defaults(project_id)
+    except (httpx.HTTPError, ValueError):
+        workspace_defaults = None
+    return fmt.format_project_detail(project, workspace_defaults)
 
 
 @mcp_tool
@@ -1603,6 +1669,7 @@ async def create_project_job(
     required_deliverables: list[str] | None = None,
     workspace: str | dict[str, Any] | None = None,
     phases: bool | None = None,
+    network_tier: NetworkTier | None = None,
 ) -> str:
     """Create a job within a project context.
 
@@ -1649,6 +1716,16 @@ async def create_project_job(
             one unit of a batch. True: the planned procedure (plan, work
             through todos in phases, review the result); use it for long or
             open-ended work that will outlive several context compactions.
+        network_tier: The network of the job's workspace: "no-internet"
+            reaches only the cluster's own services, "internet-only" also
+            the public internet, "home-allowed" also private and LAN
+            addresses. Omit it to use the default, the project's network or
+            the installation's. Anyone may choose a narrower network than
+            the default; a wider one is refused unless an administrator
+            asks, and a job started by an agent never gets a wider network
+            than the agent's own or its project's. Without a workspace pod
+            (workspace "none" or a virtual one) it only blocks the agent's
+            web tools.
 
     Returns:
         Created job summary with ID
@@ -1683,6 +1760,7 @@ async def create_project_job(
         workspace=workspace_binding,
         workspace_supplied=workspace_supplied,
         phases=phases,
+        network_tier=network_tier,
     )
     return fmt.format_created_job(result, choice.config_name, expert=choice.reference)
 
@@ -1701,6 +1779,8 @@ async def update_project(
     status: str | None = None,
     default_config_name: str | None = None,
     default_config_override: dict[str, Any] | None = None,
+    network_tier: Literal["no-internet", "internet-only", "home-allowed", ""]
+    | None = None,
 ) -> str:
     """Update a project's metadata or default config.
 
@@ -1714,6 +1794,13 @@ async def update_project(
         status: New status (optional)
         default_config_name: Default agent config for new jobs (optional)
         default_config_override: Default per-job config overrides (optional)
+        network_tier: The default network of the project's new jobs and
+            sessions (optional): "no-internet" reaches only the cluster's own
+            services, "internet-only" also the public internet,
+            "home-allowed" also private and LAN addresses. An empty string
+            clears it, so new work gets the installation's default. Work that
+            already exists keeps its network. Only an administrator may set
+            one wider than the installation's default.
 
     Returns:
         Update confirmation
@@ -1727,6 +1814,7 @@ async def update_project(
         status=status,
         default_config_name=default_config_name,
         default_config_override=default_config_override,
+        network_tier=network_tier,
     )
     s = result.get("status", "unknown")
     message = f"Project {project_id} updated ({s})."
@@ -1926,6 +2014,7 @@ async def create_datasource(
     scope_mode: DatasourceScopeMode = "all",
     project_ids: list[str] = None,  # type: ignore[assignment]
     auto_attach: bool = False,
+    tool_name: str | None = None,
 ) -> str:
     """Create a new connector.
 
@@ -1959,6 +2048,11 @@ async def create_datasource(
             mode requires a nonempty list. Explicit null is invalid.
         auto_attach: Preselect for the creator's new work when available.
             This is a default only and never force-attaches the connector.
+        tool_name: Name the agent sees (optional): the agent is told this name
+            instead of ``name``, in its tool names (mcp__<tool_name>__<tool>,
+            - shown as _) and its README. Not unique, so connectors of several
+            projects can share it. Lower case, a letter first, single - or _
+            between letters and digits, at most 16 characters.
 
     Returns:
         Created connector summary with masked URL
@@ -1978,6 +2072,7 @@ async def create_datasource(
         scope_mode=scope_mode,
         project_ids=project_ids,
         auto_attach=auto_attach,
+        tool_name=tool_name,
     )
     return fmt.format_created_datasource(result)
 
@@ -1998,6 +2093,7 @@ async def update_datasource(
     project_ids: list[str] = None,  # type: ignore[assignment]
     auto_attach: bool = None,  # type: ignore[assignment]
     policy_revision: int = None,  # type: ignore[assignment]
+    tool_name: str | None = None,
 ) -> str:
     """Update an existing connector's connection details or metadata.
 
@@ -2023,6 +2119,9 @@ async def update_datasource(
         auto_attach: New owner-only default-selection preference
         policy_revision: Revision returned by the management API. Required
             whenever scope_mode, project_ids, or auto_attach is changed.
+        tool_name: New name the agent sees (optional); an empty string clears
+            it, so the agent sees the connector's name again. Same rule as on
+            create.
 
     Returns:
         Update confirmation
@@ -2043,6 +2142,7 @@ async def update_datasource(
         project_ids=project_ids,
         auto_attach=auto_attach,
         policy_revision=policy_revision,
+        tool_name=tool_name,
     )
     status = result.get("status") or "updated"
     lines = [f"Connector {datasource_id} updated ({status})."]
@@ -2715,12 +2815,14 @@ async def create_persistent_thread(
     temperature: float | None = None,
     workspace: str | dict[str, Any] | None = None,
     datasource_access: dict[str, str] | None = None,
+    network_tier: NetworkTier | None = None,
 ) -> str:
-    """Create a new persistent thread (interactive agent session).
+    """Create a new session (an interactive agent conversation; the API calls it
+    a persistent thread).
 
-    MUTATION: This creates a persistent thread, provisions a workspace
-    container and agent pod. The thread starts in 'created' status and
-    waits for an agent to connect.
+    MUTATION: This creates the session and provisions a workspace container
+    and agent pod. The session starts in 'created' status and waits for an
+    agent to connect.
 
     **Deliberately exposes no ``config_override``, and adding one is a
     security decision, not a convenience.** Session create accepts any tool
@@ -2759,6 +2861,14 @@ async def create_persistent_thread(
             a template name is looked up in the project, your own templates, then
             the shared catalog. Inline recipes are refused, deliberately, for the
             same reason this tool has no config_override.
+        network_tier: The network of the session's workspace: "no-internet"
+            reaches only the cluster's own services, "internet-only" also
+            the public internet, "home-allowed" also private and LAN
+            addresses. Omit it to use the default, the project's network or
+            the installation's. Anyone may choose a narrower network than
+            the default; a wider one is refused unless an administrator
+            asks. Without a workspace pod (workspace "none" or a virtual
+            one) it only blocks the agent's web tools.
 
     Returns:
         Created thread ID and status
@@ -2805,6 +2915,7 @@ async def create_persistent_thread(
             temperature=temperature,
             **extra,
             **({"datasource_access": datasource_access} if datasource_access else {}),
+            **({"network_tier": network_tier} if network_tier else {}),
         )
         return fmt.format_created_thread(result, config_name, title)
     except Exception as e:
@@ -2816,9 +2927,9 @@ async def list_persistent_threads(
     project_id: str | None = None,
     status: Literal["created", "active", "ended"] | None = None,
 ) -> str:
-    """List persistent threads for the authenticated user.
+    """List the authenticated user's sessions.
 
-    Returns all persistent sessions with status, config, and activity info.
+    Returns every session with its status, config, and activity info.
     Use filters to narrow results.
 
     Args:
@@ -2826,7 +2937,7 @@ async def list_persistent_threads(
         status: Filter by thread status (created, active, ended)
 
     Returns:
-        Formatted list of persistent threads
+        Formatted list of sessions
     """
     client = _get_client()
     data = await client.list_persistent_threads(project_id=project_id, status=status)
@@ -2835,7 +2946,7 @@ async def list_persistent_threads(
 
 @mcp_tool
 async def get_persistent_thread(thread_id: str) -> str:
-    """Get detailed information about a specific persistent thread.
+    """Get detailed information about one session.
 
     Returns full thread details including status, config, workspace state,
     and metadata.
@@ -2853,7 +2964,7 @@ async def get_persistent_thread(thread_id: str) -> str:
 
 @mcp_tool
 async def end_persistent_thread(thread_id: str, permanent: bool = False) -> str:
-    """End or permanently delete a persistent thread.
+    """End a session, or delete it permanently.
 
     MUTATION: If permanent=False (default), the thread is soft-ended and
     can be resumed later. If permanent=True, the thread and ALL its
@@ -2881,7 +2992,7 @@ async def end_persistent_thread(thread_id: str, permanent: bool = False) -> str:
 async def resume_persistent_thread(
     thread_id: str, acknowledge: list[str] | None = None
 ) -> str:
-    """Resume an ended persistent thread.
+    """Resume an ended session.
 
     MUTATION: Resets the thread status to 'created', clears the stale
     agent binding, and re-provisions the agent pod. The thread must be
@@ -2917,7 +3028,7 @@ async def get_persistent_thread_messages(
     full_content: bool = False,
     newest_first: bool = False,
 ) -> str:
-    """Get message history for a persistent thread session.
+    """Get the message history of a session.
 
     Returns conversation messages in chronological order with role,
     content preview, and tool call info. Paginated.
@@ -2960,7 +3071,7 @@ async def get_persistent_thread_messages(
 
 @mcp_tool
 async def get_persistent_thread_ide(thread_id: str) -> str:
-    """Get IDE/workspace session status for a persistent thread.
+    """Get the IDE/workspace status of a session.
 
     Returns the workspace container or VM status with a code-server URL
     when the workspace is ready.

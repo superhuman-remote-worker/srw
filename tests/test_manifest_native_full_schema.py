@@ -894,6 +894,7 @@ async def test_manifest_job_without_workspace_uses_the_project_row(
         "tier": "project",
         "template": "project",
         "template_name": None,
+        "network": "installation",
     }
     assert stored(job["config_override"])["workspace"]["backend"] == "vm"
     # The manifest-owned row pins the Project generation it came from.
@@ -921,6 +922,7 @@ async def test_manifest_null_beats_a_project_default(database, actor, builtins_o
         "tier": "explicit",
         "template": "explicit",
         "template_name": None,
+        "network": "installation",
     }
 
 
@@ -940,6 +942,7 @@ async def test_manifest_job_without_a_project_default_gets_a_container(
         "tier": "installation",
         "template": "builtin",
         "template_name": None,
+        "network": "installation",
     }
 
 
@@ -988,6 +991,7 @@ async def test_manifest_job_without_workspace_gets_the_builtin_container(
         "tier": "installation",
         "template": "builtin",
         "template_name": "container-full",
+        "network": "installation",
     }
     workspace = stored(job["config_override"])["workspace"]
     assert workspace["backend"] == "sandbox"

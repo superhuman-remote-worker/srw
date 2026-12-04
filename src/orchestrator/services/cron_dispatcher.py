@@ -36,7 +36,8 @@ from zoneinfo import ZoneInfo
 from croniter import croniter
 
 from orchestrator.services.automations import (
-    AutomationWorkspaceRefused,
+    FIRE_FAILED_STATUS,
+    classify_fire_error,
     create_job_from_automation,
 )
 from orchestrator.services.notification_service import notification_service
@@ -55,6 +56,30 @@ TICK_SECONDS = int(os.getenv("AUTOMATIONS_TICK_SECONDS", "60"))
 # the orchestrator; if we ever legitimately hit this cap we should
 # investigate before raising it.
 MAX_FIRES_PER_TICK = int(os.getenv("AUTOMATIONS_MAX_FIRES_PER_TICK", "50"))
+
+
+# A transient error (a selection race, a connector policy that changed under
+# the fire, a database hiccup) keeps the row for the next tick. Bounded per
+# scheduled slot: a row that kept "retrying" would be first in the queue on
+# every tick and hold up every other cron automation, which is the failure
+# this dispatcher must not have. After the last retry the error is recorded
+# like any other and the schedule advances.
+MAX_FIRE_RETRIES = int(os.getenv("AUTOMATIONS_MAX_FIRE_RETRIES", "3"))
+# automation id -> (the slot being retried, attempts so far). Per process; a
+# second replica counts for itself, so a slot is tried at most
+# MAX_FIRE_RETRIES + 1 times per replica.
+_fire_retries: dict[str, tuple[datetime, int]] = {}
+
+
+def _retry_allowed(automation_id: str, scheduled_for: datetime) -> bool:
+    """Count one more transient failure of this slot; False when it used up
+    its retries."""
+    slot, attempts = _fire_retries.get(automation_id, (scheduled_for, 0))
+    if slot != scheduled_for:
+        attempts = 0
+    attempts += 1
+    _fire_retries[automation_id] = (scheduled_for, attempts)
+    return attempts <= MAX_FIRE_RETRIES
 
 
 # Callback type: invoked once per tick after at least one job was created.
@@ -221,30 +246,47 @@ async def _process_one_due_automation(
                         )
                         pending_disable = _build_disable_payload(row, reason)
                     else:
-                        # Fire the job. If create_job_from_automation raises,
-                        # the transaction rolls back and the row stays
-                        # unfired; the next tick will re-claim it.
-                        # At-least-once semantics.
+                        # Fire the job. An error here is this automation's
+                        # alone: it is recorded as the row's last status and
+                        # the schedule advances, so the tick goes on to the
+                        # next due automation. Leaving the row unfired would
+                        # put it first in the queue again on every tick, and
+                        # every other cron automation of the installation
+                        # would wait behind it. Only a transient error keeps
+                        # the row for the next pass, and only a few times.
                         try:
                             job = await create_job_from_automation(
                                 db, row, trigger_kind="cron"
                             )
-                        except AutomationWorkspaceRefused as exc:
-                            # The owner's workspace defaults refused this
-                            # fire. That is configuration, not an outage:
-                            # record it where the owner reads the
-                            # automation's last status and advance, so this
-                            # row can't hold up every later automation.
-                            logger.warning(
-                                "Automation %s fire refused: %s",
-                                automation_id,
-                                exc.detail,
-                            )
+                        except Exception as exc:
+                            kind, reason = classify_fire_error(exc)
+                            if kind == "retry":
+                                if _retry_allowed(automation_id, scheduled_for):
+                                    raise
+                                kind = "failed"
+                                reason = FIRE_FAILED_STATUS.format(
+                                    error=type(exc).__name__
+                                )
+                            _fire_retries.pop(automation_id, None)
+                            if kind == "refused":
+                                # Configuration, not an outage: the owner or
+                                # an administrator can change it.
+                                logger.warning(
+                                    "Automation %s fire refused: %s",
+                                    automation_id,
+                                    reason,
+                                )
+                            else:
+                                logger.exception(
+                                    "Automation %s fire failed; recorded as its "
+                                    "last status, the schedule advances",
+                                    automation_id,
+                                )
                             await db.refuse_automation_fire(
                                 conn,
                                 automation_id,
                                 next_run_at=next_run,
-                                reason=str(exc.detail),
+                                reason=reason,
                             )
                         else:
                             if job is None:
@@ -259,6 +301,7 @@ async def _process_one_due_automation(
                                     next_run_at=next_run,
                                 )
                             else:
+                                _fire_retries.pop(automation_id, None)
                                 await db.advance_automation_after_fire(
                                     conn,
                                     automation_id,

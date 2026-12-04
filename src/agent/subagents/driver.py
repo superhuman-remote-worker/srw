@@ -883,7 +883,9 @@ class SubagentDriver:
         ``history_messages`` (keyword, append-only context injection): the
         request before the carrier fold, forwarded so the chat delta archives
         a typed context entry as context; absent on a request without
-        entries."""
+        entries. ``tool_schemas`` / ``model_kwargs`` (keywords): what the
+        loop's turn binding sent with this call, forwarded as on a job's main
+        rows; the tool-less synthesis turn has no ``tool_schemas``."""
         self.provider_calls += 1
         self._activity()
         try:
@@ -908,12 +910,11 @@ class SubagentDriver:
             or "unknown"
         )
         archive = self._archive_fn
-        history_messages = kwargs.get("history_messages")
-        extra: Dict[str, Any] = (
-            {"history_messages": history_messages}
-            if history_messages is not None
-            else {}
-        )
+        extra: Dict[str, Any] = {
+            key: kwargs[key]
+            for key in ("history_messages", "tool_schemas", "model_kwargs")
+            if kwargs.get(key) is not None
+        }
 
         def _do() -> None:
             try:

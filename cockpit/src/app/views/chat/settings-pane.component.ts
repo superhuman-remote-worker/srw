@@ -32,9 +32,11 @@ import {
 } from '../../core/services/persistent-chat.service';
 import {ApiService, SessionToolGroupsResponse} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
+import {RunRecordDownloadService} from '../../core/services/run-record-download.service';
 import {ConnectorDriversService} from '../../core/services/connector-drivers.service';
 import {ModelService} from '../../core/services/model.service';
 import {Datasource} from '../../core/models/api.model';
+import {NetworkFact, networkFactOf} from '../../core/util/network-tier';
 import {AppIconComponent} from '../../ui/icon';
 import {AppIconButtonComponent} from '../../ui/icon-button';
 import {AppButtonComponent} from '../../ui/button';
@@ -137,6 +139,7 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
             [upgradeInProgress]="chat.workspaceUpgradeInProgress()"
             [expertName]="expertLabel()"
             [projectName]="projectLabel()"
+            [network]="networkFact()"
             [lockedConfig]="lockedConfig()"
             (settingsChange)="onSettingsChange()"
             (retryDatasources)="retryDatasourceLoad()"
@@ -147,6 +150,19 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
             <p class="text-muted personal-memory-off" data-testid="personal-memory-off">
               {{ 'chat.personalMemoryOff' | transloco }}
             </p>
+          }
+          @if (chat.threadId(); as threadId) {
+            <!-- How this session ran, as one JSON file: its settings, starts
+                 and model inputs. Saved as the server sent it. -->
+            <div class="run-record" data-testid="run-record">
+              <app-button variant="secondary" size="sm"
+                          [loading]="runRecords.isDownloading('session', threadId)"
+                          (clicked)="downloadRunRecord()">
+                <app-icon size="sm">download</app-icon>
+                {{ 'chat.settingsPane.downloadRunRecord' | transloco }}
+              </app-button>
+              <p class="text-muted run-record-hint">{{ 'chat.settingsPane.runRecordHint' | transloco }}</p>
+            </div>
           }
         </div>
       </div>
@@ -208,6 +224,16 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
         padding: 12px;
         min-height: 0;
       }
+      .run-record {
+        margin-top: 16px;
+        padding-top: 12px;
+        border-top: 1px solid var(--border-color);
+      }
+      .run-record-hint {
+        margin: 6px 0 0;
+        font-size: 12px;
+        line-height: 1.4;
+      }
       .upgrade-body {
         margin: 0 0 10px;
         font-size: 13px;
@@ -223,6 +249,7 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
 export class SettingsPaneComponent {
     readonly chat = inject(PersistentChatService);
     readonly capabilities = inject(CapabilitiesService);
+    readonly runRecords = inject(RunRecordDownloadService);
     private readonly api = inject(ApiService);
     private readonly modelService = inject(ModelService);
     private readonly connectorDrivers = inject(ConnectorDriversService);
@@ -315,6 +342,8 @@ export class SettingsPaneComponent {
         () => this.projectPersonalMemoryOff() && this.capabilities.personalMemoryAvailable(),
     );
     readonly lockedConfig = signal<Record<string, unknown> | null>(null);
+    /** The session's network, fixed at creation; null when the read has none. */
+    readonly networkFact = signal<NetworkFact | null>(null);
     private labelRequestSerial = 0;
     /** Thread id the pane last prefilled for (re-prefill on session switch). */
     private prefilledThread: string | null = null;
@@ -444,6 +473,12 @@ export class SettingsPaneComponent {
         this.pendingTier.set(tier);
     }
 
+    /** Save this session's run record to the device; the service toasts a failure. */
+    downloadRunRecord(): void {
+        const threadId = this.chat.threadId();
+        if (threadId) void this.runRecords.download('session', threadId);
+    }
+
     confirmUpgrade(): void {
         const tier = this.pendingTier();
         this.pendingTier.set(null);
@@ -513,6 +548,7 @@ export class SettingsPaneComponent {
         this.projectLabel.set('');
         this.projectPersonalMemoryOff.set(false);
         this.lockedConfig.set(null);
+        this.networkFact.set(null);
         // Honest "unknown" while loading: the tools surface degrades to its
         // static list until the server answers, so nothing is shown as
         // measured that has not been measured.
@@ -533,6 +569,7 @@ export class SettingsPaneComponent {
             if (this.chat.threadId() !== threadId) return;
             this.loadingThread.set(false);
             this.resolvedToolset.set(toolGroups);
+            this.networkFact.set(networkFactOf(thread));
             const metadata = (thread?.['metadata'] ?? {}) as Record<string, unknown>;
             const override = (metadata['config_override'] ?? {}) as Record<string, unknown>;
             this.threadOverride.set(override);

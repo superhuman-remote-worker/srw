@@ -171,7 +171,7 @@ async def test_cancel_authorization_failure_does_not_query_workspace_access(
         raise HTTPException(status_code=403, detail="Job access denied")
 
     async with _cancel_client(main, monkeypatch, store) as client:
-        monkeypatch.setattr(access_module, "require_internal_or_job_access", denied)
+        monkeypatch.setattr(access_module, "require_internal_or_job_control", denied)
         response = await client.put(f"/api/jobs/{JOB_ID}/cancel")
     assert response.status_code == 403
     store.get_job.assert_not_awaited()

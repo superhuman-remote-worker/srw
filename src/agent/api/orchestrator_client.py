@@ -46,6 +46,7 @@ from shared.session_subagent_authority import (
 from shared.session_subagent_batch import session_subagent_batch_delivery_id
 from shared.session_attach_cleanup_identity import PreSetupWorkspaceIdentity
 from shared.workspace_upgrade import WORKSPACE_UPGRADE_SEED_CAPABILITY
+from shared import run_record_executor_identity
 
 logger = logging.getLogger(__name__)
 
@@ -261,6 +262,36 @@ def _too_early_retry_after(response: httpx.Response) -> float | None:
     if not math.isfinite(seconds) or seconds < 0:
         return None
     return seconds
+
+
+def executor_identity_parameter(
+    environ: Mapping[str, str] | None = None,
+) -> str | None:
+    """This executor's build identity for a claim-bundle request, encoded.
+
+    The same three values a registering agent sends (``register``), so the
+    orchestrator can record which build ran each batch and turn of a pooled
+    executor, which never registers (job_run_record.md § Design 2). ``None``
+    when they cannot be encoded: the claim then goes out without them, and
+    the orchestrator records the build as not reported. Never raises.
+    """
+    env = os.environ if environ is None else environ
+    try:
+        provenance = component_provenance_from_environment(
+            env, ProductComponent.AGENT, include_common=True
+        )
+        return run_record_executor_identity.encode_executor_identity(
+            {
+                "build_sha": env.get("BUILD_SHA", ""),
+                "image": env.get("AGENT_IMAGE", ""),
+                "product_provenance": provenance.model_dump(mode="json"),
+            }
+        )
+    except Exception as exc:
+        logger.warning(
+            "claim-bundle: executor identity not sent (%s)", type(exc).__name__
+        )
+        return None
 
 
 MODEL_UNAVAILABLE_CODE = "model.unavailable"
@@ -2206,18 +2237,20 @@ class OrchestratorClient:
         if not self._client:
             await self.connect()
         url = f"{self.orchestrator_url}/internal/units/{unit_id}/claim-bundle"
-        response = await self._client.get(
-            url,
-            params={
-                "lease_token": int(lease_token),
-                "pod_name": os.environ.get("POD_NAME")
-                or os.environ.get("HOSTNAME", ""),
-                "pod_uid": os.environ.get("POD_UID", ""),
-                # This executor can make a stateless workspace upgrade's copy;
-                # without it, a Session that owes one answers 425.
-                "capabilities": WORKSPACE_UPGRADE_SEED_CAPABILITY,
-            },
-        )
+        params: dict[str, Any] = {
+            "lease_token": int(lease_token),
+            "pod_name": os.environ.get("POD_NAME") or os.environ.get("HOSTNAME", ""),
+            "pod_uid": os.environ.get("POD_UID", ""),
+            # This executor can make a stateless workspace upgrade's copy;
+            # without it, a Session that owes one answers 425.
+            "capabilities": WORKSPACE_UPGRADE_SEED_CAPABILITY,
+        }
+        # Which build this executor is, for the run record. An orchestrator
+        # that predates the parameter ignores it.
+        identity = executor_identity_parameter()
+        if identity is not None:
+            params[run_record_executor_identity.PARAMETER] = identity
+        response = await self._client.get(url, params=params)
         if response.status_code == 200:
             return response.json()
         detail = ""

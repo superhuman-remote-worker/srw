@@ -263,22 +263,30 @@ func TestRunSendsWhatWasAskedAndNothingElse(t *testing.T) {
 	}
 
 	h.run("", "run", "Task", "--expert", "scholar", "-p", "website", "--model", "gpt-x", "--autonomy", "full",
-		"--phases", "--lane", "stateless", "--priority", "8", "--connector", "c1", "--connector", "c2")
+		"--phases", "--network", "no-internet", "--lane", "stateless", "--priority", "8", "--connector", "c1", "--connector", "c2")
 	sent = (*created)[1]
 	override := sent["config_override"].(map[string]any)
 	if sent["expert"] != "scholar" || sent["project_id"] != "bbbbbbbb-0000-4000-8000-000000000001" || sent["phases"] != true ||
+		sent["network_tier"] != "no-internet" ||
 		sent["execution_lane"] != "stateless" || sent["priority"] != float64(8) || override["autonomy"] != "full" ||
 		override["llm"].(map[string]any)["model"] != "gpt-x" || len(sent["datasource_ids"].([]any)) != 2 || sent["use_datasource_defaults"] != nil {
 		t.Errorf("every flag: %v", sent)
 	}
-	// phases goes into its own field, never into config_override.
-	if _, inOverride := override["phases"]; inOverride {
-		t.Errorf("phases in config_override: %v", override)
+	// phases and the network go into their own fields, never into
+	// config_override.
+	for _, key := range []string{"phases", "network_tier", "network"} {
+		if _, inOverride := override[key]; inOverride {
+			t.Errorf("%s in config_override: %v", key, override)
+		}
 	}
 	h.run("", "run", "Task", "--phases=false", "--no-connectors")
 	sent = (*created)[2]
 	if sent["phases"] != false || len(sent["datasource_ids"].([]any)) != 0 {
 		t.Errorf("--phases=false and --no-connectors: %v", sent)
+	}
+	// Without --network the default applies: nothing is sent.
+	if _, sentNetwork := sent["network_tier"]; sentNetwork {
+		t.Errorf("a network without --network: %v", sent)
 	}
 
 	// The task from a file and from standard input.
@@ -314,6 +322,31 @@ func TestRunSendsWhatWasAskedAndNothingElse(t *testing.T) {
 	h.terminal = true
 	if _, _, code := h.run("", "run"); code != exit.Usage || len(*created) != before {
 		t.Errorf("no task on a terminal: %d", code)
+	}
+}
+
+func TestRunShowsTheServersNetworkRefusalAsItIs(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	refusal := "This job may run on `no-internet` or `internet-only`: the project's default is `internet-only`, " +
+		"and only an administrator can choose a wider network."
+	created := h.record("POST /api/jobs", 422, map[string]any{"detail": refusal})
+	out, errOut, code := h.run("", "run", "Task", "--network", "home-allowed")
+	if code != exit.Failed || out != "" || !strings.Contains(errOut, refusal) {
+		t.Errorf("%d %q %q", code, out, errOut)
+	}
+	// srw keeps no list of networks: a name it does not know goes to the
+	// server, whose validation names the field and the allowed values.
+	h.record("POST /api/jobs", 422, map[string]any{"detail": []any{map[string]any{
+		"type": "literal_error", "loc": []any{"body", "network_tier"},
+		"msg": "Input should be 'no-internet', 'internet-only' or 'home-allowed'", "input": "offline"}}})
+	_, errOut, code = h.run("", "run", "Task", "--network", "offline")
+	if code != exit.Failed || !strings.Contains(errOut, "network_tier") ||
+		!strings.Contains(errOut, "Input should be 'no-internet', 'internet-only' or 'home-allowed'") {
+		t.Errorf("an unknown network: %d %q", code, errOut)
+	}
+	if len(*created) != 1 || (*created)[0]["network_tier"] != "home-allowed" {
+		t.Errorf("sent: %v", *created)
 	}
 }
 
@@ -865,7 +898,8 @@ func TestDescribeJob(t *testing.T) {
 	h := newHarness(t)
 	h.login()
 	h.record("GET /api/jobs/"+jobID, 200, map[string]any{"id": jobID, "title": "Summary", "description": "Summarise\nthe issues", "config_name": "scholar",
-		"execution_lane": "pinned", "phases": false, "created_at": "2026-11-17T09:00:00Z"})
+		"execution_lane": "pinned", "phases": false, "network_tier": "no-internet", "network_tier_source": "project",
+		"created_at": "2026-11-17T09:00:00Z"})
 	h.record("GET "+jobRoute("/progress"), 200, map[string]any{"status": "paused", "state": "waiting", "reasons": []string{"paused by control plane"}, "held_by": "operator"})
 	h.record("GET "+jobRoute("/todos"), 200, map[string]any{"current": []any{map[string]any{"content": "Read the issues", "status": "completed"}, map[string]any{"content": "Write the summary", "status": "pending"}}, "archives": []any{1}})
 	h.record("GET "+jobRoute("/frozen"), 200, map[string]any{"summary": "Half done", "deliverables": []string{"output/summary.md"}})
@@ -876,7 +910,8 @@ func TestDescribeJob(t *testing.T) {
 		t.Fatal(errOut)
 	}
 	want(t, out, "Job:              "+jobID, "Title:            Summary", "Status:           paused", "State:            waiting: paused by control plane",
-		"Held by:          operator", "Plans in phases:  no", "Expert:           scholar", "Task:\n  Summarise\n  the issues",
+		"Held by:          operator", "Plans in phases:  no", "Network:          No internet (project default)",
+		"Expert:           scholar", "Task:\n  Summarise\n  the issues",
 		"[completed] Read the issues", "[pending] Write the summary", "Archived to-do lists: 1", "summary: Half done", `deliverables: ["output/summary.md"]`)
 	if strings.Contains(out, "Completion report") {
 		t.Errorf("a missing report was printed:\n%s", out)
@@ -889,6 +924,10 @@ func TestDescribeJob(t *testing.T) {
 	h.record("GET "+jobRoute("/completion-report"), 200, map[string]any{"report": map[string]any{"summary": "All done"}})
 	out, _, _ = h.run("", "describe", "job", jobID)
 	want(t, out, "Expert:   Scholar", "Project:  website (bbbbbbbb-0000-4000-8000-000000000001)", "Completion report:\n  summary: All done")
+	// A job from before jobs had a network of their own gets no line.
+	if strings.Contains(out, "Network:") {
+		t.Errorf("a network for a job without one:\n%s", out)
+	}
 	if strings.Contains(out, "Handed over") {
 		t.Errorf("the hand-over was printed beside the report:\n%s", out)
 	}

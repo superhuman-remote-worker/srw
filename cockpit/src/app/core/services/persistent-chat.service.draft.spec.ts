@@ -56,6 +56,8 @@ function createService(opts: {
     createError?: unknown;
     policyAvailable?: boolean;
     workspaceSources?: {tier: string; template: string};
+    /** The preview's `network` block. */
+    network?: Record<string, unknown>;
 } = {}) {
     const mockHttp: any = {
         get: vi.fn().mockImplementation((url: string) => {
@@ -74,6 +76,7 @@ function createService(opts: {
                     ? {workspace_sources: opts.workspaceSources, workspace_template_name: 'container-full'}
                     : {}),
                 datasource_ids: body.datasource_ids ?? opts.datasourceIds ?? [],
+                ...(opts.network ? {network: opts.network} : {}),
             });
             if (isThreadsCreate(url)) {
                 return opts.createFails
@@ -674,6 +677,55 @@ describe('PersistentChatService — instant-landing draft sessions', () => {
         await flushTick();
         expect(createPosts(ctx)).toHaveLength(1);
         expect(ctx.service.isVmSession()).toBe(true);
+    });
+
+    describe('network', () => {
+        const NETWORK = {
+            effective: {tier: 'internet-only', source: 'installation'},
+            installation: 'internet-only',
+            choices: [{tier: 'no-internet', allowed: true}, {tier: 'internet-only', allowed: true}],
+        };
+
+        it("keeps the preview's network for the picker and sends no network_tier without a choice", async () => {
+            const ctx = createService({network: NETWORK});
+            ctx.service.enterDraftSession();
+            await flushTick();
+            expect(ctx.service.draftNetworkPreview()).toEqual(NETWORK);
+            expect(ctx.service.draftNetworkTier()).toBeNull();
+
+            await ctx.service.sendMessage('hello');
+            await flushTick();
+            expect(createPosts(ctx)[0][1]).not.toHaveProperty('network_tier');
+        });
+
+        it('creates with the chosen network, which starts no preview of its own', async () => {
+            const ctx = createService({network: NETWORK});
+            ctx.service.enterDraftSession();
+            await flushTick();
+            const previews = () => ctx.mockHttp.post.mock.calls.filter((c: any) => String(c[0]).endsWith('/preview')).length;
+            const before = previews();
+
+            ctx.service.setDraftNetworkTier('no-internet');
+            await flushTick();
+            expect(previews()).toBe(before);
+
+            await ctx.service.sendMessage('work offline');
+            await flushTick();
+            expect(createPosts(ctx)[0][1]).toMatchObject({network_tier: 'no-internet'});
+        });
+
+        it('a new landing forgets the previous choice and preview', async () => {
+            const ctx = createService({network: NETWORK});
+            ctx.service.enterDraftSession();
+            await flushTick();
+            ctx.service.setDraftNetworkTier('no-internet');
+            ctx.mockHttp.post.mockImplementation(() => new Subject());
+
+            ctx.service.enterDraftSession();
+
+            expect(ctx.service.draftNetworkTier()).toBeNull();
+            expect(ctx.service.draftNetworkPreview()).toBeNull();
+        });
     });
 
     it('connecting to a real thread leaves draft mode', async () => {

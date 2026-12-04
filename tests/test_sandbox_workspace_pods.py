@@ -29,6 +29,7 @@ def build(provisioner, profile, *, pvc_name=None):
         memory_limit=profile.memory_limit,
         pvc_name=pvc_name,
         profile=profile,
+        network_tier="internet-only",
     )
 
 
@@ -51,6 +52,7 @@ def test_empty_profile_builds_todays_pod():
         memory="1Gi",
         cpu_limit="2000m",
         memory_limit="4Gi",
+        network_tier="internet-only",
     )
     assert build(provisioner, profile) == legacy
 
@@ -185,6 +187,7 @@ def test_workspace_pod_never_mounts_a_service_account_token(owner, image, pvc_na
         pvc_name=pvc_name,
         seed_configmap="workspace-111111112222-seed",
         profile=profile,
+        network_tier="internet-only",
     )
     spec = manifest["spec"]
     assert spec["automountServiceAccountToken"] is False

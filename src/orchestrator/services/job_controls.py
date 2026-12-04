@@ -2793,6 +2793,7 @@ class JobControlOperations:
                 project_id=str(job["project_id"]) if job.get("project_id") else None,
                 current_backend="sandbox",
                 requested_backend="vm",
+                work_id=job_id,
             )
             vm_updates = {
                 "requested": True,

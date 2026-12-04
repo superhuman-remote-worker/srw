@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -148,7 +149,11 @@ func TestCanaryRefusesWhenTheOrchestratorHasNoEndpoints(t *testing.T) {
 	targets := scripted{"10.43.0.20:8089": {false}, "10.43.0.20:8088": {false}}
 	clock := &fakeClock{now: time.Unix(0, 0)}
 	err := canaryWait(config(), targets.probe(&calls), clock, silent)
-	if err == nil || !strings.Contains(err.Error(), "10.43.0.20:8088 stayed unreachable") {
+	if !errors.Is(err, errAllowUnreachable) || !strings.Contains(err.Error(), "10.43.0.20:8088 was unreachable") {
+		t.Fatalf("err = %v", err)
+	}
+	// It says what an unreachable allowed target means: not a missing policy.
+	if strings.Contains(err.Error(), "not enforced") || strings.Contains(err.Error(), "not in force") {
 		t.Fatalf("err = %v", err)
 	}
 	for _, call := range calls {
@@ -163,7 +168,22 @@ func TestCanaryFailsWhenTheDenyNeverHolds(t *testing.T) {
 	targets := scripted{"10.43.0.20:8089": {true}, "10.43.0.20:8088": {true}}
 	clock := &fakeClock{now: time.Unix(0, 0)}
 	err := canaryWait(config(), targets.probe(&calls), clock, silent)
-	if err == nil || !strings.Contains(err.Error(), "default deny is not enforced") {
+	if !errors.Is(err, errDenyReachable) || !strings.Contains(err.Error(), "default deny is not enforced") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// A run of good rounds cut short by the timeout is still "not seen in force".
+func TestCanaryFailsAsNotEnforcedWhenTheGoodRunIsTooShort(t *testing.T) {
+	var calls []string
+	cfg := config()
+	cfg.expect = nil
+	cfg.timeout = 4 * time.Second
+	// Rounds at 0 to 4 s: the canary reachable three times, then refused
+	// twice when the deadline comes, one round short of three.
+	targets := scripted{"10.43.0.20:8088": {true}, "10.43.0.20:8089": {true, true, true, false}}
+	err := canaryWait(cfg, targets.probe(&calls), &fakeClock{now: time.Unix(0, 0)}, silent)
+	if !errors.Is(err, errDenyReachable) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -300,6 +320,67 @@ func TestServeRefusesWhatItCannotStart(t *testing.T) {
 	}
 	if err := serve([]string{"no-such-driver-program"}, writeFiles(t, serviceRequest(), testIdentity), never); err == nil {
 		t.Fatal("a missing program must be refused")
+	}
+}
+
+// listening returns the address of a port that accepts and closes, open
+// until the test ends.
+func listening(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+	return listener.Addr().String()
+}
+
+// closedPort returns an address where nothing listens.
+func closedPort(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := listener.Addr().String()
+	listener.Close()
+	return addr
+}
+
+// The exit code is the pod's typed verdict: 1 the policy was not seen in
+// force, 3 the allowed target did not answer, 2 a usage error.
+func TestDispatchCanaryExitCodes(t *testing.T) {
+	open, closed := listening(t), closedPort(t)
+	quick := []string{"--consecutive", "2", "--interval", "20ms", "--timeout", "300ms", "--dial-timeout", "200ms"}
+	cases := []struct {
+		name        string
+		allow, deny string
+		want        int
+	}{
+		{"no policy: the deny target answers", open, listening(t), exitPolicyNotEnforced},
+		{"the allowed target does not answer", closed, closedPort(t), exitAllowUnreachable},
+		{"enforced", open, closed, 0},
+	}
+	for _, c := range cases {
+		args := append([]string{"canary-wait", "--allow", c.allow, "--deny", c.deny}, quick...)
+		if got := dispatch(args); got != c.want {
+			t.Errorf("%s: exit %d, want %d", c.name, got, c.want)
+		}
+	}
+	if exitPolicyNotEnforced != 1 || exitAllowUnreachable != 3 || exitUsage != 2 {
+		t.Fatal("the exit codes are part of the pod contract")
+	}
+	if got := dispatch([]string{"canary-wait", "--allow", open}); got != exitUsage {
+		t.Fatalf("a missing --deny: exit %d", got)
 	}
 }
 

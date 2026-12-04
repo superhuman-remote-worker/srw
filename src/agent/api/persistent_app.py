@@ -8798,6 +8798,8 @@ def _loop_archive_llm_call(
     response: Any,
     metrics: dict,
     history_messages: Optional[Sequence[Any]] = None,
+    tool_schemas: Optional[List[Dict[str, Any]]] = None,
+    model_kwargs: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Audit one main-LLM call to the llm_requests trail, in the background.
 
@@ -8811,6 +8813,12 @@ def _loop_archive_llm_call(
     the folded request the provider got, and the chat_history delta reads the
     history, so a typed context entry is archived as context. None: the
     delta reads ``prepared``.
+
+    ``tool_schemas`` / ``model_kwargs`` are what the loop's turn binding sent
+    with this call (``archiver.bound_request_fields``), recorded as
+    ``request.tools`` / ``request.model_kwargs`` as on a job's main rows. Not
+    read from ``_session.llm_with_tools`` here: a rebind during the turn
+    replaces it, while the call was made with the turn's binding.
     """
     if _session is None or _session_identity.thread_id is None:
         return
@@ -8846,6 +8854,8 @@ def _loop_archive_llm_call(
                     "cached_tokens": metrics.get("cached_tokens"),
                 },
                 history_messages=history_messages,
+                tool_schemas=tool_schemas,
+                model_kwargs=model_kwargs,
             )
         except Exception as e:
             logger.debug(f"llm_requests archive failed (non-fatal): {e}")

@@ -376,6 +376,45 @@ describe('SessionCreateComponent submit flow', () => {
     expect(api.previewToolGroups).not.toHaveBeenCalled();
   });
 
+  it('sends no network_tier without a choice, so the project default decides', async () => {
+    const {fixture, http} = setup();
+    const pending = fixture.componentInstance.createSession();
+    const request = http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+    expect(request.request.body).not.toHaveProperty('network_tier');
+    request.flush({thread_id: 'thread-xyz'});
+    await pending;
+  });
+
+  it('sends the chosen network, starts no preview for it, and the manifest view shows it', async () => {
+    const {fixture, http} = setup();
+    const component = fixture.componentInstance;
+    const api = TestBed.inject(ApiService) as unknown as ReturnType<typeof stubApi>;
+    component.toggleManifest();
+    expect(component.manifestText()).not.toContain('network:');
+
+    component.onNetworkChoice('no-internet');
+
+    expect(api.previewToolGroups).not.toHaveBeenCalled();
+    expect(component.manifestText()).toContain('network: no-internet');
+    const pending = component.createSession();
+    const request = http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+    expect(request.request.body.network_tier).toBe('no-internet');
+    request.flush({thread_id: 'thread-xyz'});
+    await pending;
+  });
+
+  it('back to the default sends nothing again', async () => {
+    const {fixture, http} = setup();
+    const component = fixture.componentInstance;
+    component.onNetworkChoice('no-internet');
+    component.onNetworkChoice(null);
+    const pending = component.createSession();
+    const request = http.expectOne((r) => r.url.endsWith('/persistent/threads') && r.method === 'POST');
+    expect(request.request.body).not.toHaveProperty('network_tier');
+    request.flush({thread_id: 'thread-xyz'});
+    await pending;
+  });
+
   it('omits workspace for the default choice', async () => {
     const {fixture, http} = setup();
     const pending = fixture.componentInstance.createSession();

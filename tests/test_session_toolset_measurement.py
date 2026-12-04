@@ -762,6 +762,63 @@ class TestPreviewEndpoint:
         assert set(report_categories()) <= set(result["categories"])
 
     @pytest.mark.asyncio
+    async def test_the_form_reads_the_network_and_what_its_caller_may_choose(
+        self, user_a, fake_db, fake_request, project_a, monkeypatch
+    ):
+        monkeypatch.setenv(
+            "WORKSPACE_NETWORK_TIERS",
+            json.dumps(
+                {
+                    "no-internet": {"public": False},
+                    "internet-only": {"public": True},
+                    "home-allowed": {"public": True},
+                }
+            ),
+        )
+        monkeypatch.setenv("WORKSPACE_NETWORK_DEFAULT", "home-allowed")
+        project_a["network_tier"] = "internet-only"
+        # No workspace defaults row for the project.
+        fake_db.fetchrow = AsyncMock(return_value=None)
+        with (
+            patch(
+                "orchestrator.security.auth.require_approved_user", _approved(user_a)
+            ),
+            patch("orchestrator.main.app.state.resources.postgres_db", fake_db),
+            patch(
+                "orchestrator.services.grant_enforcement.resolve_runner_grants",
+                AsyncMock(return_value=None),
+            ),
+        ):
+            in_project = await _preview_tool_groups(
+                ToolGroupPreviewRequest(
+                    config_name="session_base", project_id=str(project_a["id"])
+                ),
+                fake_request,
+            )
+            no_project = await _preview_tool_groups(
+                ToolGroupPreviewRequest(config_name="session_base"), fake_request
+            )
+
+        def choices(*allowed):
+            tiers = ("no-internet", "internet-only", "home-allowed")
+            return [{"tier": t, "allowed": ok} for t, ok in zip(tiers, allowed)]
+
+        # The project's own default is the ceiling of work in it.
+        assert in_project["network"] == {
+            "stored": "internet-only",
+            "effective": {"tier": "internet-only", "source": "project"},
+            "installation": "home-allowed",
+            "choices": choices(True, True, False),
+        }
+        # Without a project, the installation's default is.
+        assert no_project["network"] == {
+            "stored": None,
+            "effective": {"tier": "home-allowed", "source": "installation"},
+            "installation": "home-allowed",
+            "choices": choices(True, True, True),
+        }
+
+    @pytest.mark.asyncio
     async def test_reflects_the_requested_override(self, user_a, fake_db, fake_request):
         with (
             patch(

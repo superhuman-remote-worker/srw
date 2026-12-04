@@ -13,7 +13,7 @@ import {FileHandlingService} from '../../core/services/file-handling.service';
 import {JobArtifactService} from '../../core/services/job-artifact.service';
 import {UserService} from '../../core/services/user.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
-import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertDetail, ExpertTemplateSource, JobCreateRequest, Project} from '../../core/models/api.model';
+import {EffectiveModels, EligibleDatasource, Expert, ExpertDefaultsResponse, ExpertDetail, ExpertTemplateSource, JobCreateRequest, NetworkTier, Project} from '../../core/models/api.model';
 import {FilePreview, UploadStatus} from '../../core/models/file.model';
 import {hasGrant} from '../agent-settings/capability-gates';
 import {AgentSettingsComponent} from '../agent-settings/agent-settings.component';
@@ -295,10 +295,15 @@ import {ViewportService} from '../../core/services/viewport.service';
               [disabled]="isSubmitting()"
               [choice]="workspaceChoice()"
               (choiceChange)="onWorkspaceChoice($event)"
-            />
-            @if (noShellNoteKey(); as noteKey) {
-              <span workspacePicker class="field-warning" data-testid="no-shell-note">{{ noteKey | transloco }}</span>
-            }
+              [showNetwork]="true"
+              [networkPreview]="toolPreview()?.network ?? null"
+              [networkTier]="networkTier()"
+              (networkTierChange)="onNetworkChoice($event)"
+            >
+              @if (noShellNoteKey(); as noteKey) {
+                <span class="field-warning" data-testid="no-shell-note">{{ noteKey | transloco }}</span>
+              }
+            </app-workspace-picker>
           </app-agent-settings>
 
           @if (manifestOpen()) {
@@ -1416,6 +1421,9 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
   ));
   readonly workspaceChoice = signal<WorkspaceChoice>({kind: 'default'});
   readonly pickerBackend = computed(() => choiceBackend(this.workspaceChoice(), this.toolPreview()?.workspace));
+  /** The job's Network; null (the default) sends no `network_tier`, so the
+   *  project's default, then the installation's, decides. */
+  readonly networkTier = signal<NetworkTier | null>(null);
 
   /** Why a hand-picked container/VM workspace can't run commands for this Expert, or null.
    *  A note only: it never blocks submit. Default is skipped on purpose (Helm makes most
@@ -1449,6 +1457,12 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
   onWorkspaceChoice(choice: WorkspaceChoice): void {
     this.workspaceChoice.set(choice);
     this.loadToolPreview();
+    this.refreshManifest();
+  }
+
+  /** The Network changes nothing the preview predicts, so it starts none. */
+  onNetworkChoice(tier: NetworkTier | null): void {
+    this.networkTier.set(tier);
     this.refreshManifest();
   }
 
@@ -1865,6 +1879,8 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
 
     const workspaceFields = workspaceCreationFields(overrides, this.workspaceChoice());
     if ("workspace" in workspaceFields) request.workspace = workspaceFields.workspace;
+    const network = this.networkTier();
+    if (network) request.network_tier = network;
     const configOverride = workspaceFields.config_override;
     if (configOverride && Object.keys(configOverride).length > 0) {
       request.config_override = configOverride;
@@ -1909,6 +1925,7 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
       task: request.description,
       expert: request.expert ?? request.config_name ?? request.expert_id ?? null,
       workspace: request.workspace,
+      network: request.network_tier,
       connectors: this.availableDatasources().filter((d) => selected.has(d.id)).map((d) => ({id: d.id, name: d.name})),
       settings,
     });
@@ -1961,6 +1978,7 @@ export class JobCreateComponent implements OnInit, AfterViewInit {
     this.expertDetail.set(null);
     this.selectedPriority.set(5);
     this.workspaceChoice.set({kind: 'default'});
+    this.networkTier.set(null);
     this.picker?.reset();
     this.agentSettings?.resetAll();
     this.selectDefaultProject(this.projects());

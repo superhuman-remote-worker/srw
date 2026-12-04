@@ -3,6 +3,14 @@
 Runtime tool modules re-export these declarations. Descriptor-backed job tools
 are still derived from the shared job surface, so its schema remains the source
 of truth instead of a copied snapshot.
+
+Every entry declares ``public_internet``: True when the tool itself fetches
+from the public internet out of the agent's pod, so work on a network without
+internet must refuse its calls. Traffic to the orchestrator, to an attached
+connector or to an administrator's model or image provider is False; the
+workspace's own traffic (shell, browser, git) is held by the workspace's
+network policy instead. The key has no default: a test fails on an entry that
+leaves it out.
 """
 
 from typing import Any, Dict
@@ -22,12 +30,13 @@ CANVAS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "module": "canvas",
         "function": "get_canvas",
         "description": (
-            "Inspect the persistent thread's shared Canvas before replacing its "
+            "Inspect the session's shared Canvas before replacing its "
             "stage or changing a file the user may be viewing. Returns logical "
             "presentation metadata, not source bytes or credentials."
         ),
         "category": "canvas",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Inspect the current shared Canvas presentation.",
         "phases": ["strategic", "tactical"],
     },
@@ -49,6 +58,7 @@ CANVAS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "canvas",
         "effect": "bookkeeping",
+        "public_internet": False,
         "short_description": "Present or refresh a workspace source on Canvas.",
         "phases": ["strategic", "tactical"],
     },
@@ -56,11 +66,12 @@ CANVAS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "module": "canvas",
         "function": "clear_canvas",
         "description": (
-            "Clear the persistent thread's shared Canvas presentation. This does "
+            "Clear the session's shared Canvas presentation. This does "
             "not delete its source file or stop any workspace process."
         ),
         "category": "canvas",
         "effect": "bookkeeping",
+        "public_internet": False,
         "short_description": "Clear the shared Canvas without deleting its source.",
         "phases": ["strategic", "tactical"],
     },
@@ -75,6 +86,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Create a verified citation for document content",
         "category": "citation",
         "effect": "write",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Create verified citation for document content.",
         "phases": ["strategic", "tactical"],
@@ -85,6 +97,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Create a verified citation for web content",
         "category": "citation",
         "effect": "write",
+        "public_internet": True,
         "defer_to_workspace": True,
         "short_description": "Create verified citation for web content.",
         "phases": ["strategic", "tactical"],
@@ -95,6 +108,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List all registered citation sources",
         "category": "citation",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "List all registered citation sources.",
         "phases": ["strategic", "tactical"],
@@ -105,6 +119,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Get details about a specific citation",
         "category": "citation",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Get details about a specific citation by ID.",
         "phases": ["strategic", "tactical"],
@@ -115,6 +130,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List all citations created in this session",
         "category": "citation",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "List all citations with status and source info.",
         "phases": ["strategic", "tactical"],
@@ -125,6 +141,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Edit fields of an existing citation",
         "category": "citation",
         "effect": "write",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Edit citation fields (claim, quote, confidence, etc.).",
         "phases": ["strategic", "tactical"],
@@ -135,6 +152,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Withdraw a citation you no longer use, keeping its record",
         "category": "citation",
         "effect": "write",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Withdraw an unused or unfixable citation; the record stays.",
         "phases": ["strategic", "tactical"],
@@ -145,6 +163,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Add a note, highlight, summary, question, or critique to a source",
         "category": "citation",
         "effect": "write",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Add annotation to a citation source.",
         "phases": ["strategic", "tactical"],
@@ -155,6 +174,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Get annotations for a source",
         "category": "citation",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Get annotations for a citation source.",
         "phases": ["strategic", "tactical"],
@@ -165,6 +185,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Add or remove tags on a citation source",
         "category": "citation",
         "effect": "write",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Add or remove tags on a citation source.",
         "phases": ["strategic", "tactical"],
@@ -175,6 +196,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Search the source library using keyword, semantic, or hybrid search",
         "category": "citation",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Search source library with hybrid retrieval and evidence labels.",
         "phases": ["strategic", "tactical"],
@@ -185,6 +207,7 @@ CITATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Generate a formatted bibliography/references file from citations",
         "category": "citation",
         "effect": "write",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Generate formatted bibliography file from citations.",
         "phases": ["strategic", "tactical"],
@@ -204,6 +227,7 @@ COMMUNICATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "communication",
         "effect": "external",
+        "public_internet": False,
         "short_description": "Email the job owner. Supports async and blocking modes.",
         "phases": ["strategic", "tactical"],
     },
@@ -218,6 +242,7 @@ JOB_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Signal task/phase completion with structured report",
         "category": "core",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],  # Both modes
     },
     "job_complete": {
@@ -226,6 +251,7 @@ JOB_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Signal FINAL job completion - call when all phases are done",
         "category": "core",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["strategic"],  # Strategic-only: prevents premature termination
     },
 }
@@ -243,6 +269,7 @@ OFFICER_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "core",
         "effect": "bookkeeping",
+        "public_internet": False,
         "short_description": "End the wake; sleep until the timer or an event.",
         "phases": ["strategic", "tactical"],  # phase-free in sessions
         # No config lists this; persistent_session.py:1554-1557 appends it.
@@ -261,6 +288,7 @@ OFFICER_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "core",
         "effect": "external",
+        "public_internet": False,
         "short_description": "Message the user: log, digest, or page.",
         "phases": ["strategic", "tactical"],
         # No config lists this; persistent_session.py:1554-1557 appends it.
@@ -278,6 +306,7 @@ SESSION_TASK_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Add a task to the session task list",
         "category": "session_task",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "task_complete": {
@@ -286,6 +315,7 @@ SESSION_TASK_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Mark a session task as completed",
         "category": "session_task",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "task_list": {
@@ -294,6 +324,7 @@ SESSION_TASK_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List all session tasks with status",
         "category": "session_task",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
 }
@@ -307,6 +338,7 @@ TODO_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Stage todos for the next tactical phase",
         "category": "core",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["strategic"],  # Strategic-only: creates work for tactical phase
     },
     "todo_complete": {
@@ -315,6 +347,7 @@ TODO_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Mark a single task as complete (one at a time)",
         "category": "core",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],  # Both: used in all phases
     },
     "todo_list": {
@@ -323,6 +356,7 @@ TODO_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List all todos with IDs and status",
         "category": "core",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],  # Both: helps see current state
     },
     "request_replan": {
@@ -331,6 +365,7 @@ TODO_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "End this phase early and return to planning, keeping all work and todo state",
         "category": "core",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["tactical"],  # Tactical-only: the in-flight adaptation path
     },
 }
@@ -350,6 +385,7 @@ WORKSPACE_UPGRADE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "core",
         "effect": "bookkeeping",
+        "public_internet": False,
         "short_description": "Ask to upgrade to a workspace with a shell.",
         "phases": ["strategic", "tactical"],  # Available in both modes
         # No config lists this; persistent_session.py:1547 and agent.py:3078
@@ -383,6 +419,7 @@ def _metadata(
 CONTROL_PLANE_METADATA: Dict[str, Dict[str, Any]] = {
     "wait_agent": {
         "effect": "read",
+        "public_internet": False,
         **_metadata(
             "Wait for one background subagent, or for any background "
             "subagent when handle is omitted. Use this only when its next "
@@ -398,6 +435,7 @@ CONTROL_PLANE_METADATA: Dict[str, Dict[str, Any]] = {
     },
     "message_agent": {
         "effect": "external",
+        "public_internet": False,
         **_metadata(
             "Send a concise steering message to an addressable background "
             "subagent by handle. A queued or running child accepts steering. "
@@ -414,6 +452,7 @@ CONTROL_PLANE_METADATA: Dict[str, Dict[str, Any]] = {
     },
     "stop_agent": {
         "effect": "bookkeeping",
+        "public_internet": False,
         **_metadata(
             "Ask a background subagent to stop by handle. It gets a bounded "
             "grace window for a tool-less partial synthesis before a hard "
@@ -425,6 +464,7 @@ CONTROL_PLANE_METADATA: Dict[str, Dict[str, Any]] = {
     },
     "list_agents": {
         "effect": "read",
+        "public_internet": False,
         **_metadata(
             "List this parent's addressable background subagents as a "
             "bounded status view. It never returns transcripts or full "
@@ -453,6 +493,7 @@ DELEGATE_AGENT_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "delegation",
         "effect": "external",
+        "public_internet": False,
         "short_description": (
             "Delegate a bounded brief in the foreground or durable background."
         ),
@@ -474,6 +515,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "email_list_folders",
         "category": "email",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "description": "List accessible mailbox folders with message/unseen counts",
     },
@@ -482,6 +524,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "email_list",
         "category": "email",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "description": "List message envelopes in a folder (UIDs, newest first)",
     },
@@ -490,6 +533,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "email_search",
         "category": "email",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "description": (
             "Search messages by text/sender/subject/date across allowed folders"
@@ -500,6 +544,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "email_read",
         "category": "email",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "description": (
             "Read one message: headers + bounded snippet; body saved to workspace"
@@ -510,6 +555,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "email_move",
         "category": "email",
         "effect": "external",
+        "public_internet": False,
         "phases": ["tactical"],
         "description": "Move messages to another folder (archive/trash are moves)",
     },
@@ -518,6 +564,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "email_flag",
         "category": "email",
         "effect": "external",
+        "public_internet": False,
         "phases": ["tactical"],
         "description": "Mark messages read/unread, or star/unstar them",
     },
@@ -526,6 +573,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "email_draft",
         "category": "email",
         "effect": "external",
+        "public_internet": False,
         "phases": ["tactical"],
         "description": (
             "Compose a plain-text draft into the Drafts folder "
@@ -537,6 +585,7 @@ EMAIL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "email_send",
         "category": "email",
         "effect": "external",
+        "public_internet": False,
         "phases": ["tactical"],
         "description": (
             "Send mail as the user via SMTP (gated unless unattended send is enabled)"
@@ -553,6 +602,7 @@ EVALUATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Approve a target job that is pending review",
         "category": "evaluation",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Approve a pending_review job (transitions to completed).",
         "phases": ["strategic"],
     },
@@ -562,6 +612,7 @@ EVALUATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Resume a target job with feedback for the original agent to address",
         "category": "evaluation",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Return a job to the original agent with issues to fix.",
         "phases": ["strategic"],
     },
@@ -576,6 +627,7 @@ GIT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "View commit history with filtering",
         "category": "git",
         "effect": "read",
+        "public_internet": False,
         "short_description": "View commit history (default: last 10 commits). Pass repo='<name>' for an attached repository.",
         "phases": ["strategic", "tactical"],
     },
@@ -585,6 +637,7 @@ GIT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Inspect a specific commit's changes",
         "category": "git",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Show commit details and diff (use stat_only=true for summary). Pass repo='<name>' for an attached repository.",
         "phases": ["strategic", "tactical"],
     },
@@ -594,6 +647,7 @@ GIT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Compare current state to previous commits",
         "category": "git",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Show differences (uncommitted changes or between refs). Pass repo='<name>' for an attached repository.",
         "phases": ["strategic", "tactical"],
     },
@@ -603,6 +657,7 @@ GIT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "See uncommitted changes and workspace state",
         "category": "git",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Show current branch and uncommitted changes. Pass repo='<name>' for an attached repository.",
         "phases": ["strategic", "tactical"],
     },
@@ -612,6 +667,7 @@ GIT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List phase milestone tags",
         "category": "git",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List git tags for this job (use all_jobs=True for all). Pass repo='<name>' for an attached repository.",
         "phases": ["strategic", "tactical"],
     },
@@ -626,6 +682,7 @@ GRAPH_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Execute a read-only Cypher query against Neo4j",
         "category": "graph",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Execute read-only Cypher query against Neo4j.",
         "phases": ["tactical"],
@@ -636,6 +693,7 @@ GRAPH_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Execute a write Cypher statement (CREATE, MERGE, DELETE, SET) against Neo4j",
         "category": "graph",
         "effect": "external",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Execute write Cypher (CREATE/MERGE/DELETE/SET) against Neo4j.",
         "phases": ["tactical"],
@@ -646,6 +704,7 @@ GRAPH_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Get Neo4j database schema (labels, relationships, properties)",
         "category": "graph",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Get Neo4j schema (labels, relationships, properties).",
         "phases": ["tactical"],
@@ -662,6 +721,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Create a new knowledge note (Neo4j + pgvector write-through)",
         "category": "knowledge",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Create a knowledge note in the project knowledge base.",
         "phases": ["strategic", "tactical"],
     },
@@ -671,6 +731,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Update an existing knowledge note",
         "category": "knowledge",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Update a knowledge note (append, status, tags, links).",
         "phases": ["strategic", "tactical"],
     },
@@ -683,6 +744,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "knowledge",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Retire a knowledge note with a reason (archive, reversible).",
         "phases": ["strategic", "tactical"],
     },
@@ -693,6 +755,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Read a full knowledge note with metadata and relationships",
         "category": "knowledge",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Read a knowledge note by slug ID.",
         "phases": ["strategic", "tactical"],
     },
@@ -702,6 +765,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List knowledge notes with optional filters",
         "category": "knowledge",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List knowledge notes (filter by type, tag, status).",
         "phases": ["strategic", "tactical"],
     },
@@ -711,6 +775,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Hybrid search over knowledge base (semantic + keyword + recency)",
         "category": "knowledge",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Search knowledge base with hybrid ranking.",
         "phases": ["strategic", "tactical"],
     },
@@ -720,6 +785,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Enumerate every matching line in the knowledge base (substring or regex, with context)",
         "category": "knowledge",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Grep the knowledge base for a literal or regex.",
         "phases": ["strategic", "tactical"],
     },
@@ -730,6 +796,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Find notes related to a given note (graph traversal)",
         "category": "knowledge",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Find related notes within N hops.",
         "phases": ["strategic", "tactical"],
     },
@@ -739,6 +806,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Find contradicting notes in the knowledge base",
         "category": "knowledge",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List notes connected by CONTRADICTS edges.",
         "phases": ["strategic", "tactical"],
     },
@@ -748,6 +816,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Trace a note's derivation chain (DERIVED_FROM)",
         "category": "knowledge",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Trace DERIVED_FROM chain for a note.",
         "phases": ["strategic", "tactical"],
     },
@@ -757,6 +826,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List open questions with no answers",
         "category": "knowledge",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List question notes without ANSWERS edges.",
         "phases": ["strategic", "tactical"],
     },
@@ -767,6 +837,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Export knowledge base as OKF/markdown files",
         "category": "knowledge",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Export knowledge base to OKF .md files.",
         "phases": ["strategic", "tactical"],
     },
@@ -777,6 +848,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Lint an OKF knowledge base for structural/link/id issues",
         "category": "knowledge",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Lint the knowledge base (frontmatter, links, ids).",
         "phases": ["strategic", "tactical"],
     },
@@ -786,6 +858,7 @@ KNOWLEDGE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Regenerate the OKF index.md for a knowledge base",
         "category": "knowledge",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Regenerate index.md (grouped links by type).",
         "phases": ["strategic", "tactical"],
     },
@@ -806,6 +879,7 @@ MEMORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "memory",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Search project memory for earlier facts and decisions.",
         "phases": ["strategic", "tactical"],
     },
@@ -829,6 +903,7 @@ LOOP_PLAN_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "loop",
         "effect": "external",
+        "public_internet": False,
         "short_description": "File the next campaign plan (checkpoint critic only).",
         "phases": ["strategic", "tactical"],
     },
@@ -843,6 +918,7 @@ MONGODB_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Query documents from a MongoDB collection with optional filters",
         "category": "mongodb",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Query documents from a MongoDB collection.",
         "phases": ["tactical"],
@@ -853,6 +929,7 @@ MONGODB_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Run an aggregation pipeline on a MongoDB collection",
         "category": "mongodb",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Run aggregation pipeline on a MongoDB collection.",
         "phases": ["tactical"],
@@ -863,6 +940,7 @@ MONGODB_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Inspect MongoDB database schema (collections, sample fields, indexes)",
         "category": "mongodb",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Inspect MongoDB schema (collections, fields, indexes).",
         "phases": ["tactical"],
@@ -873,6 +951,7 @@ MONGODB_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Insert one or more documents into a MongoDB collection",
         "category": "mongodb",
         "effect": "external",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Insert documents into a MongoDB collection.",
         "phases": ["tactical"],
@@ -883,6 +962,7 @@ MONGODB_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Update documents in a MongoDB collection",
         "category": "mongodb",
         "effect": "external",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Update documents in a MongoDB collection.",
         "phases": ["tactical"],
@@ -901,6 +981,7 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "agent_catalog",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List visible experts.",
         "phases": ["strategic", "tactical"],
     },
@@ -913,6 +994,7 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "agent_catalog",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Inspect an expert.",
         "phases": ["strategic", "tactical"],
     },
@@ -922,6 +1004,7 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List bundled and visible user/global skills.",
         "category": "agent_catalog",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List visible skills.",
         "phases": ["strategic", "tactical"],
     },
@@ -934,6 +1017,7 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "agent_catalog",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Search visible skills.",
         "phases": ["strategic", "tactical"],
     },
@@ -946,6 +1030,7 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "agent_catalog",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Inspect a skill.",
         "phases": ["strategic", "tactical"],
     },
@@ -958,6 +1043,7 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "catalog_authoring",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Get editable expert JSON.",
         "phases": ["strategic", "tactical"],
     },
@@ -974,6 +1060,7 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "catalog_authoring",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Create or update an expert from JSON.",
         "phases": ["strategic", "tactical"],
     },
@@ -986,6 +1073,7 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "catalog_authoring",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Get editable skill JSON.",
         "phases": ["strategic", "tactical"],
     },
@@ -999,6 +1087,7 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "catalog_authoring",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Create or update a skill from JSON.",
         "phases": ["strategic", "tactical"],
     },
@@ -1006,22 +1095,35 @@ CATALOG_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
 
 
 # orchestrator/jobs
+def _orchestrator_api_calls(
+    entries: Dict[str, Dict[str, Any]],
+) -> Dict[str, Dict[str, Any]]:
+    """The job-surface entries, declared as not reaching the public internet.
+
+    Their metadata is derived from the job descriptors, whose handlers take
+    the orchestrator's API client as their first argument: each operation is
+    a request to the orchestrator's own API.
+    """
+    return {name: {**meta, "public_internet": False} for name, meta in entries.items()}
+
+
 ORCHESTRATOR_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
     "get_session_context": {
         "module": "orchestrator.jobs",
         "function": "get_session_context",
         "description": (
-            "Summarize the current persistent session context: thread ID, user "
+            "Summarize the current session context: thread ID, user "
             "ID, project scope, workspace availability, backend capabilities, "
             "cloud mount status, knowledge/connector availability, the chat "
             "models this deployment routes, and the caller's effective grants."
         ),
         "category": "orchestrator",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Show current session/project/workspace context.",
         "phases": ["strategic", "tactical"],
     },
-    **registry_metadata(),
+    **_orchestrator_api_calls(registry_metadata()),
 }
 
 
@@ -1036,6 +1138,7 @@ PROJECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "orchestrator",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Get the current session project.",
         "phases": ["strategic", "tactical"],
     },
@@ -1048,6 +1151,7 @@ PROJECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "orchestrator",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List jobs for the current or selected project.",
         "phases": ["strategic", "tactical"],
     },
@@ -1065,6 +1169,7 @@ REPOSITORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "orchestrator",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List project repositories.",
         "phases": ["strategic", "tactical"],
     },
@@ -1077,6 +1182,7 @@ REPOSITORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "orchestrator",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Show the default project repository.",
         "phases": ["strategic", "tactical"],
     },
@@ -1089,6 +1195,7 @@ REPOSITORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "orchestrator",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Clone a project repository into the session workspace.",
         "phases": ["strategic", "tactical"],
         # No config lists this; persistent_session.py:1540 appends it. It is
@@ -1109,6 +1216,7 @@ WORKFLOW_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List visible cron automations for the user or a project.",
         "category": "workflows",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List automations.",
         "phases": ["strategic", "tactical"],
     },
@@ -1118,6 +1226,7 @@ WORKFLOW_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Inspect one visible automation.",
         "category": "workflows",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Inspect an automation.",
         "phases": ["strategic", "tactical"],
     },
@@ -1127,6 +1236,7 @@ WORKFLOW_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List jobs spawned by an automation.",
         "category": "workflows",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List automation runs.",
         "phases": ["strategic", "tactical"],
     },
@@ -1139,6 +1249,7 @@ WORKFLOW_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "workflows",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Draft a disabled automation.",
         "phases": ["strategic", "tactical"],
     },
@@ -1151,6 +1262,7 @@ WORKFLOW_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "catalog_authoring",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Get editable automation JSON.",
         "phases": ["strategic", "tactical"],
     },
@@ -1164,6 +1276,7 @@ WORKFLOW_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "catalog_authoring",
         "effect": "external",
+        "public_internet": False,
         "short_description": "Create or update an automation from JSON.",
         "phases": ["strategic", "tactical"],
     },
@@ -1173,6 +1286,7 @@ WORKFLOW_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Inspect the current or most recent project loop.",
         "category": "workflows",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Inspect the project loop.",
         "phases": ["strategic", "tactical"],
     },
@@ -1182,6 +1296,7 @@ WORKFLOW_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List jobs spawned by the active project loop.",
         "category": "workflows",
         "effect": "read",
+        "public_internet": False,
         "short_description": "List project loop jobs.",
         "phases": ["strategic", "tactical"],
     },
@@ -1194,6 +1309,7 @@ WORKFLOW_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "workflows",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Explain project loop state.",
         "phases": ["strategic", "tactical"],
     },
@@ -1214,6 +1330,7 @@ PRODUCT_CAPABILITY_TOOLS_METADATA: dict[str, dict[str, Any]] = {
         ),
         "category": "product_help",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Check current SRW capability and session state.",
         "phases": ["strategic", "tactical"],
         # Persistent-session floor appended at persistent_session.py:1442-1448
@@ -1240,6 +1357,7 @@ PRODUCT_HELP_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "product_help",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         # Persistent-session floor appended at persistent_session.py:1427-1432
         # and removed again by the operator break-glass. `product_help` has no
@@ -1274,6 +1392,7 @@ PERSONAL_MEMORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "personal_memory",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "grant": "code",
         "gate": _PERSONAL_MEMORY_GATE,
@@ -1287,6 +1406,7 @@ PERSONAL_MEMORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "personal_memory",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "grant": "code",
         "gate": _PERSONAL_MEMORY_GATE,
@@ -1300,6 +1420,7 @@ PERSONAL_MEMORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "personal_memory",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "grant": "code",
         "gate": _PERSONAL_MEMORY_GATE,
@@ -1314,6 +1435,7 @@ PERSONAL_MEMORY_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "personal_memory",
         "effect": "bookkeeping",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "grant": "code",
         "gate": _PERSONAL_MEMORY_GATE,
@@ -1344,6 +1466,7 @@ PAST_SESSIONS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "past_sessions",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "grant": "code",
         "gate": _PAST_SESSIONS_GATE,
@@ -1358,6 +1481,7 @@ PAST_SESSIONS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "past_sessions",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "grant": "code",
         "gate": _PAST_SESSIONS_GATE,
@@ -1374,6 +1498,7 @@ PAST_SESSIONS_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "past_sessions",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "grant": "code",
         "gate": _PAST_SESSIONS_GATE,
@@ -1389,6 +1514,7 @@ REPO_TOOLS_METADATA = {
     "repo_checkout": {
         "category": "repo",
         "effect": "write",
+        "public_internet": False,
         "description": (
             "Switch an attached repository to a branch, optionally creating it."
         ),
@@ -1397,24 +1523,28 @@ REPO_TOOLS_METADATA = {
     "repo_commit": {
         "category": "repo",
         "effect": "write",
+        "public_internet": False,
         "description": "Stage all changes and commit them in an attached repository.",
         "short_description": "Stage and commit changes in an attached repository.",
     },
     "repo_push": {
         "category": "repo",
         "effect": "external",
+        "public_internet": False,
         "description": "Push a branch of an attached repository to its remote.",
         "short_description": "Push the current branch of an attached repository.",
     },
     "repo_pull": {
         "category": "repo",
         "effect": "write",
+        "public_internet": False,
         "description": "Fast-forward pull in an attached repository.",
         "short_description": "Fast-forward pull in an attached repository.",
     },
     "repo_open_pr": {
         "category": "repo",
         "effect": "external",
+        "public_internet": False,
         "description": (
             "Open a pull request (merge request on GitLab) for an attached repository."
         ),
@@ -1423,6 +1553,7 @@ REPO_TOOLS_METADATA = {
     "repo_pr_status": {
         "category": "repo",
         "effect": "read",
+        "public_internet": False,
         "description": (
             "Read the live open, merged, or closed state of a pull request "
             "(merge request on GitLab) in an attached repository."
@@ -1443,6 +1574,7 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "browser_direct",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Navigate to URL and return page DOM + screenshot.",
         "phases": ["tactical"],
     },
@@ -1455,6 +1587,7 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "browser_direct",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Return current page DOM snapshot + screenshot.",
         "phases": ["tactical"],
     },
@@ -1464,6 +1597,7 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Click an element on the page by its reference number from the DOM snapshot.",
         "category": "browser_direct",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Click element by DOM reference number.",
         "phases": ["tactical"],
     },
@@ -1473,6 +1607,7 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Type literal text or a workspace credential environment variable (env_var) into an input field identified by its reference number. Supply exactly one of text or env_var.",
         "category": "browser_direct",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Type text into input field by reference number.",
         "phases": ["tactical"],
     },
@@ -1482,6 +1617,7 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Select an option from a dropdown by its reference number.",
         "category": "browser_direct",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Select dropdown option by reference number.",
         "phases": ["tactical"],
     },
@@ -1493,6 +1629,7 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "browser_direct",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Scroll page or element in a direction.",
         "phases": ["tactical"],
     },
@@ -1502,6 +1639,7 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Take a screenshot of the current page. Always returns an image regardless of multimodal setting.",
         "category": "browser_direct",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Take full screenshot of current page.",
         "phases": ["tactical"],
     },
@@ -1511,6 +1649,7 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Navigate back to the previous page in browser history.",
         "category": "browser_direct",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Go back one page in browser history.",
         "phases": ["tactical"],
     },
@@ -1520,6 +1659,7 @@ BROWSER_DIRECT_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Close the browser and free resources. The browser will restart on next use.",
         "category": "browser_direct",
         "effect": "bookkeeping",
+        "public_internet": False,
         "short_description": "Close the browser session.",
         "phases": ["tactical"],
     },
@@ -1534,6 +1674,7 @@ PAPER_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Search academic databases for papers",
         "category": "research",
         "effect": "read",
+        "public_internet": True,
         "short_description": "Search arXiv or Semantic Scholar for academic papers.",
         "phases": ["tactical"],
     },
@@ -1543,6 +1684,7 @@ PAPER_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Download paper PDF to workspace",
         "category": "research",
         "effect": "read",
+        "public_internet": True,
         "short_description": "Download paper PDF using arXiv/Unpaywall/browser fallback chain.",
         "phases": ["tactical"],
     },
@@ -1552,6 +1694,7 @@ PAPER_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Get metadata and citation info for a paper",
         "category": "research",
         "effect": "read",
+        "public_internet": True,
         "short_description": "Get paper metadata, abstract, and citations via Semantic Scholar.",
         "phases": ["tactical"],
     },
@@ -1570,6 +1713,7 @@ IMAGE_GENERATION_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "image_generation",
         "effect": "write",
+        "public_internet": False,
         "short_description": (
             "Generate or edit images (pinned image model); saves them in the workspace."
         ),
@@ -1589,6 +1733,7 @@ RESEARCH_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "research",
         "effect": "read",
+        "public_internet": True,
         "defer_to_workspace": True,
         "short_description": (
             "Search the web; archive full text and return compact snippets."
@@ -1604,6 +1749,7 @@ RESEARCH_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "research",
         "effect": "read",
+        "public_internet": True,
         "short_description": (
             "Extract and archive page content from URLs with bounded inline output."
         ),
@@ -1618,6 +1764,7 @@ RESEARCH_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "research",
         "effect": "read",
+        "public_internet": True,
         "short_description": "Crawl and archive website pages with compact snippets.",
         "phases": ["tactical"],
     },
@@ -1627,6 +1774,7 @@ RESEARCH_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Map website structure to discover URLs",
         "category": "research",
         "effect": "read",
+        "public_internet": True,
         "short_description": "Discover URLs in a website's structure.",
         "phases": ["tactical"],
     },
@@ -1641,6 +1789,7 @@ RESEARCH_WORKFLOW_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Comprehensive literature search across multiple databases",
         "category": "research",
         "effect": "read",
+        "public_internet": True,
         "short_description": "Search arXiv + Semantic Scholar, deduplicate, download OA papers.",
         "phases": ["tactical"],
     },
@@ -1659,6 +1808,7 @@ SHELL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Execute a shell command and return its output",
         "category": "shell",
         "effect": "shell",
+        "public_internet": False,
         "short_description": "Run a shell command and get output.",
         "phases": ["strategic", "tactical"],
     },
@@ -1668,6 +1818,7 @@ SHELL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Abort a stuck/hung command by sending Ctrl+C to the shell tab",
         "category": "shell",
         "effect": "write",
+        "public_internet": False,
         "short_description": "Cancel a stuck shell command (Ctrl+C).",
         "phases": ["strategic", "tactical"],
     },
@@ -1677,6 +1828,7 @@ SHELL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Execute a command or send keystrokes in an independent persistent terminal tab",
         "category": "shell",
         "effect": "shell",
+        "public_internet": False,
         "short_description": "Run commands in a persistent terminal tab.",
         "phases": ["strategic", "tactical"],
     },
@@ -1686,6 +1838,7 @@ SHELL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Read scrollback output from a persistent terminal tab",
         "category": "shell",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Read output from a terminal tab.",
         "phases": ["strategic", "tactical"],
     },
@@ -1695,6 +1848,7 @@ SHELL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Show rclone cloud mount status, cache usage, and rclone RC stats",
         "category": "shell",
         "effect": "read",
+        "public_internet": False,
         "short_description": "Show cloud mount/cache status.",
         "phases": ["strategic", "tactical"],
         # No config lists this; persistent_session.py:1526 appends it. Keeping
@@ -1715,6 +1869,7 @@ SQL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Execute a read-only SQL query against the PostgreSQL connector",
         "category": "sql",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Execute a read-only SQL query against PostgreSQL.",
         "phases": ["tactical"],
@@ -1729,6 +1884,7 @@ SQL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "category": "sql",
         # Reads the database; what it changes is a workspace file.
         "effect": "write",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": (
             "Run a read-only SQL query and write all of its rows to a workspace "
@@ -1744,6 +1900,7 @@ SQL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Inspect the PostgreSQL connector schema (tables, columns, types)",
         "category": "sql",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Inspect the PostgreSQL schema (tables, columns, types).",
         "phases": ["tactical"],
@@ -1754,6 +1911,7 @@ SQL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Execute a write SQL statement (INSERT, UPDATE, DELETE, DDL) against the PostgreSQL connector",
         "category": "sql",
         "effect": "external",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Execute write SQL (INSERT/UPDATE/DELETE/DDL) against PostgreSQL.",
         "phases": ["tactical"],
@@ -1768,6 +1926,7 @@ WEBDAV_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "webdav_list",
         "category": "webdav",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "description": "List files and folders in WebDAV",
     },
@@ -1776,6 +1935,7 @@ WEBDAV_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "webdav_read",
         "category": "webdav",
         "effect": "write",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "description": "Download a file from WebDAV into the workspace",
     },
@@ -1784,6 +1944,7 @@ WEBDAV_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "webdav_info",
         "category": "webdav",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
         "description": "Get metadata about a file or folder in WebDAV",
     },
@@ -1792,6 +1953,7 @@ WEBDAV_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "webdav_write",
         "category": "webdav",
         "effect": "external",
+        "public_internet": False,
         "phases": ["tactical"],
         "description": "Upload a file from the workspace to WebDAV",
     },
@@ -1800,6 +1962,7 @@ WEBDAV_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "function": "webdav_delete",
         "category": "webdav",
         "effect": "external",
+        "public_internet": False,
         "phases": ["tactical"],
         "description": "Delete a file or folder from WebDAV",
     },
@@ -1814,6 +1977,7 @@ FILE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Read content from a file in the workspace",
         "category": "workspace",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "write_file": {
@@ -1822,6 +1986,7 @@ FILE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Write content to a file (requires read_file first for existing files)",
         "category": "workspace",
         "effect": "write",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "edit_file": {
@@ -1830,6 +1995,7 @@ FILE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Edit a file: replace text, or use position='end'/'start' to append/prepend (requires read_file first)",
         "category": "workspace",
         "effect": "write",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "compose_images": {
@@ -1841,6 +2007,7 @@ FILE_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         ),
         "category": "workspace",
         "effect": "write",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
 }
@@ -1854,6 +2021,7 @@ FILESYSTEM_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "List files and directories in the workspace",
         "category": "workspace",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "delete_file": {
@@ -1862,6 +2030,7 @@ FILESYSTEM_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Delete a file or empty directory",
         "category": "workspace",
         "effect": "external",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "search_files": {
@@ -1870,6 +2039,7 @@ FILESYSTEM_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Search workspace files for literal text (not a regex)",
         "category": "workspace",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "file_exists": {
@@ -1878,6 +2048,7 @@ FILESYSTEM_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Check if a file or directory exists",
         "category": "workspace",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "move_file": {
@@ -1886,6 +2057,7 @@ FILESYSTEM_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Move or rename a file/directory in the workspace",
         "category": "workspace",
         "effect": "write",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "rename_file": {
@@ -1894,6 +2066,7 @@ FILESYSTEM_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Rename a file or directory (keeps it in the same location)",
         "category": "workspace",
         "effect": "write",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "copy_file": {
@@ -1902,6 +2075,7 @@ FILESYSTEM_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Copy a file within the workspace",
         "category": "workspace",
         "effect": "write",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "get_document_info": {
@@ -1910,6 +2084,7 @@ FILESYSTEM_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Get document metadata (page count, size) for planning access",
         "category": "workspace",
         "effect": "read",
+        "public_internet": False,
         "defer_to_workspace": True,
         "short_description": "Get PDF/document metadata (pages, size) for planning access.",
         "phases": ["strategic", "tactical"],
@@ -1920,6 +2095,7 @@ FILESYSTEM_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Create a directory (and parents) in the workspace",
         "category": "workspace",
         "effect": "write",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
     "delete_directory": {
@@ -1928,6 +2104,7 @@ FILESYSTEM_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Delete a directory and all its contents",
         "category": "workspace",
         "effect": "external",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
 }
@@ -1944,6 +2121,7 @@ SKILL_TOOLS_METADATA: Dict[str, Dict[str, Any]] = {
         "description": "Load a skill's SKILL.md guidance into context for the current task",
         "category": "skills",
         "effect": "read",
+        "public_internet": False,
         "phases": ["strategic", "tactical"],
     },
 }

@@ -8,6 +8,7 @@ import {afterEach, describe, expect, it, vi} from 'vitest';
 import {
   Datasource,
   Job,
+  NetworkDefaults,
   ProjectDatasource,
   ProjectMemberRole,
   ProjectRepository,
@@ -625,7 +626,7 @@ describe('ProjectDetailPageComponent archived read-only settings', () => {
     // The name the header shows is still the stored one — no optimistic edit
     // was applied and then rolled back.
     expect(component.project()?.name).toBe('Better Resavio');
-    expect(component.settingsNetworkTier()).toBe('internet-only');
+    expect(component.settingsNetworkTier()).toBeNull();
   });
 
   it('offers no way into overview edit mode while archived', () => {
@@ -839,6 +840,122 @@ describe('ProjectDetailPageComponent workspace defaults', () => {
 
   it("account_templates: false does not list Account/me, even when the Project is_default", () => {
     expect(personalProject(false)).toEqual(['Catalog/shared', 'Project/project-a']);
+  });
+});
+
+describe('ProjectDetailPageComponent network', () => {
+  /** A non-admin owner's view: the installation's default is Internet only,
+   *  so Home LAN allowed is wider than they may store. */
+  const NETWORK: NetworkDefaults = {
+    stored: null,
+    effective: {tier: 'internet-only', source: 'installation'},
+    installation: 'internet-only',
+    choices: [
+      {tier: 'no-internet', allowed: true},
+      {tier: 'internet-only', allowed: true},
+      {tier: 'home-allowed', allowed: false},
+    ],
+    project_choices: [
+      {tier: 'no-internet', allowed: true},
+      {tier: 'internet-only', allowed: true},
+      {tier: 'home-allowed', allowed: false},
+    ],
+  };
+  const me = (role: ProjectMemberRole) => [{project_id: 'project-a', user_id: 'user-1', role, joined_at: ''}];
+
+  function owner(network: NetworkDefaults | null = NETWORK, stored: string | null = null) {
+    const made = createComponent({userRole: 'owner'});
+    made.api.getProject.mockReturnValue(
+      of({id: 'project-a', status: 'active', is_default: false, network_tier: stored}),
+    );
+    made.api.getProjectMembers.mockReturnValue(of(me('owner')));
+    made.api.getProjectWorkspaceDefaults.mockReturnValue(
+      of(network ? {...WORKSPACE_DEFAULTS, network: {...network, stored: stored as never}} : WORKSPACE_DEFAULTS),
+    );
+    made.component.loadAll();
+    return made;
+  }
+
+  it('shows the card to an owner and an admin, not to an editor', () => {
+    expect(owner().component.canSetNetwork()).toBe(true);
+
+    const editor = createComponent({userRole: 'editor'});
+    editor.component.members.set(me('editor'));
+    expect(editor.component.canSetNetwork()).toBe(false);
+
+    editor.currentUser.set({id: 'user-1', is_admin: true});
+    expect(editor.component.canSetNetwork()).toBe(true);
+  });
+
+  it('shows no card when the server sends no network block (an older server)', () => {
+    const {component} = owner(null);
+    expect(component.projectNetwork()).toBeNull();
+  });
+
+  it('starts with the installation default, then the networks, a wider one disabled', () => {
+    const {component} = owner();
+    expect(component.settingsNetworkTier()).toBeNull();
+    expect(component.networkTierLabel(component.projectNetwork()!.installation)).toBe('network.tier.internet-only');
+    expect(component.networkChoices()).toEqual([
+      {value: 'no-internet', label: 'network.tier.no-internet', disabled: false},
+      {value: 'internet-only', label: 'network.tier.internet-only', disabled: false},
+      {value: 'home-allowed', label: 'network.tier.home-allowed (network.adminOnly)', disabled: true},
+    ]);
+  });
+
+  it('saves a network through the PATCH, then refreshes the default it shows', () => {
+    const {api, component} = owner();
+    api.getProjectWorkspaceDefaults.mockReturnValue(
+      of({...WORKSPACE_DEFAULTS, network: {...NETWORK, stored: 'no-internet', effective: {tier: 'no-internet', source: 'project'}}}),
+    );
+
+    component.onNetworkTierChange('no-internet');
+
+    expect(api.updateProjectFields).toHaveBeenCalledExactlyOnceWith('project-a', {network_tier: 'no-internet'});
+    expect(api.putProjectWorkspaceDefaults).not.toHaveBeenCalled();
+    expect(component.settingsNetworkTier()).toBe('no-internet');
+    expect(component.projectNetwork()?.effective).toEqual({tier: 'no-internet', source: 'project'});
+  });
+
+  it('the installation default option clears it with an explicit null', () => {
+    const {api, component} = owner(NETWORK, 'no-internet');
+    expect(component.settingsNetworkTier()).toBe('no-internet');
+
+    component.onNetworkTierChange('');
+
+    expect(api.updateProjectFields).toHaveBeenCalledExactlyOnceWith('project-a', {network_tier: null});
+    expect(component.settingsNetworkTier()).toBeNull();
+  });
+
+  it("shows the server's 422 and goes back to the stored network", () => {
+    const {api, component} = owner(NETWORK, 'no-internet');
+    const detail =
+      'This project may default to no-internet or internet-only: the installation\'s default is ' +
+      'internet-only, and only an administrator can choose a wider network.';
+    api.updateProjectFields.mockReturnValue(
+      throwError(() => new HttpErrorResponse({status: 422, error: {detail}})),
+    );
+
+    component.onNetworkTierChange('home-allowed');
+
+    expect(component.editError()).toBe(detail);
+    expect(component.settingsNetworkTier()).toBe('no-internet');
+  });
+
+  it('keeps unsaved workspace defaults edits when the network refresh lands', () => {
+    const {component} = owner();
+    component.wdJobs.set('virtual');
+
+    component.onNetworkTierChange('no-internet');
+
+    expect(component.wdJobs()).toBe('virtual');
+  });
+
+  it('sends nothing for a name it does not know, or for the stored value', () => {
+    const {api, component} = owner(NETWORK, 'internet-only');
+    component.onNetworkTierChange('intranet');
+    component.onNetworkTierChange('internet-only');
+    expect(api.updateProjectFields).not.toHaveBeenCalled();
   });
 });
 

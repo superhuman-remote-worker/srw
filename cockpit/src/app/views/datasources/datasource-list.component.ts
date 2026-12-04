@@ -148,6 +148,9 @@ export function storedServerQuestions(
   return value === 'decline' || value === 'accept' ? value : 'inherit';
 }
 
+/** A connector's `tool_name`, as the API checks it (TOOL_NAME_PATTERN). */
+const TOOL_NAME_PATTERN = /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/;
+
 /**
  * Datasource management panel with full CRUD, type filtering, and connection testing.
  */
@@ -386,6 +389,27 @@ export function storedServerQuestions(
                 </app-select>
               </app-form-field>
             </div>
+
+            <!-- The name the agent sees (tool_name): not unique, so one
+                 account's graph-c01 and graph-c02 can each be "graph" to the
+                 job of their own project. SRW names the connectors it keeps. -->
+            @if (!editingKept()) {
+              <app-form-field
+                [label]="'datasources.form.toolNameLabel' | transloco"
+                [optional]="'datasources.form.optional' | transloco"
+                [hint]="'datasources.form.toolNameHint' | transloco"
+                [error]="toolNameInvalid() ? ('datasources.form.toolNameInvalid' | transloco) : ''"
+              >
+                <app-input
+                  size="sm"
+                  data-tool-name
+                  [value]="formData.tool_name"
+                  (valueChange)="formData.tool_name = $event"
+                  [placeholder]="'datasources.form.toolNamePlaceholder' | transloco"
+                  [disabled]="isSaving()"
+                />
+              </app-form-field>
+            }
 
             <!-- Development only: render this built-in through the generic
                  form instead of its bespoke section (connector-form-registry). -->
@@ -1729,6 +1753,11 @@ export function storedServerQuestions(
               <span class="ds-name" [title]="ds.name">{{ typeLabelKey(ds) | transloco }}</span>
             } @else {
               <span class="ds-name">{{ ds.name }}</span>
+              @if (ds.tool_name && ds.tool_name !== ds.name) {
+                <span class="ds-tool-name" data-tool-name-shown [title]="'datasources.form.toolNameLabel' | transloco">
+                  {{ 'datasources.toolNameShown' | transloco: {name: ds.tool_name} }}
+                </span>
+              }
               <span class="ds-type">{{ typeLabelKey(ds) | transloco }}</span>
             }
           </span>
@@ -2899,6 +2928,13 @@ export function storedServerQuestions(
         overflow-wrap: anywhere;
       }
 
+      .ds-tool-name {
+        font-family: var(--font-mono, monospace);
+        font-size: 12px;
+        color: var(--text-muted);
+        white-space: nowrap;
+      }
+
       .ds-type {
         font-size: 12px;
         color: var(--text-muted);
@@ -3580,9 +3616,23 @@ export class DatasourceListComponent implements OnInit {
     env_var: string;
   }> = [];
 
+  /** The name the agent sees breaks the server's rule (schemas/datasources
+   *  TOOL_NAME_PATTERN): lower case, a letter first, single - or _ between
+   *  letters and digits, at most 16 characters. */
+  toolNameInvalid(): boolean {
+    const value = (this.formData.tool_name ?? '').trim();
+    return value !== '' && (value.length > 16 || !TOOL_NAME_PATTERN.test(value));
+  }
+
+  /** Editing a connector SRW keeps: its names are SRW's. */
+  editingKept(): boolean {
+    return !!this.editingId() && !!this.editingOriginal && isPlatformOwned(this.editingOriginal);
+  }
+
   // Whether the form can be saved (method, not computed, because formData is a plain object)
   canSave(): boolean {
     if (!this.formData.name) return false;
+    if (this.toolNameInvalid()) return false;
     if (this.capabilities.datasourceScopeAutoAttachAvailable()) {
       if (this.scopeTargetsLoading() || this.scopeTargetsError()) return false;
       if (this.formData.scope_mode === null) return false;
@@ -3656,6 +3706,8 @@ export class DatasourceListComponent implements OnInit {
   // Form data (mutable object, not a signal, matching job-create pattern)
   formData: {
     name: string;
+    /** The name the agent sees; '' = the connector's name. */
+    tool_name: string;
     type: DatasourceType;
     connection_url: string;
     description: string;
@@ -3677,6 +3729,7 @@ export class DatasourceListComponent implements OnInit {
     policy_revision: number | null;
   } = {
     name: '',
+    tool_name: '',
     type: 'generic',
     connection_url: '',
     description: '',
@@ -4271,6 +4324,7 @@ export class DatasourceListComponent implements OnInit {
     });
     this.formData = {
       name: ds.name,
+      tool_name: ds.tool_name || '',
       type: ds.type,
       connection_url: ds.connection_url || '',
       description: ds.description || '',
@@ -4927,6 +4981,10 @@ export class DatasourceListComponent implements OnInit {
       };
       const connectionUrl = this.connectionUrlForPayload();
       if (connectionUrl !== undefined) update.connection_url = connectionUrl;
+      // Sent only when it changed: a connector SRW keeps refuses the field,
+      // and an empty field clears it (null), the connector's name again.
+      const toolName = (this.formData.tool_name ?? '').trim() || null;
+      if (toolName !== (this.editingOriginal?.tool_name ?? null)) update.tool_name = toolName;
       if (
         this.capabilities.datasourceScopeAutoAttachAvailable() &&
         !this.isNativeProjectConnector()
@@ -4970,6 +5028,7 @@ export class DatasourceListComponent implements OnInit {
     } else {
       const create: DatasourceCreateRequest = {
         name: this.formData.name,
+        tool_name: (this.formData.tool_name ?? '').trim() || undefined,
         type: this.formData.type,
         connection_url: this.connectionUrlForPayload(),
         description: this.formData.description || undefined,
@@ -5039,6 +5098,7 @@ export class DatasourceListComponent implements OnInit {
 
       const create: DatasourceCreateRequest = {
         name: this.formData.name,
+        tool_name: (this.formData.tool_name ?? '').trim() || undefined,
         type: this.formData.type,
         connection_url: this.connectionUrlForPayload(),
         description: this.formData.description || undefined,
@@ -5555,6 +5615,7 @@ export class DatasourceListComponent implements OnInit {
   private resetFormData(): void {
     this.formData = {
       name: '',
+      tool_name: '',
       type: 'generic',
       connection_url: '',
       description: '',

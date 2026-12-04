@@ -24,6 +24,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 from uuid import UUID, uuid4
 
+from shared.image_identity import ImageObservation
 from shared.runtime.core.loader import canonical_config_name
 from shared.tls_trust import TrustCaSource
 
@@ -36,6 +37,7 @@ from orchestrator.services.manifest_experts import (
     harness_image_class,
     trusted_srw_image,
 )
+from orchestrator.services.pod_image_observations import pod_image_observations
 from orchestrator.services.runtime_actor import (
     issue_runtime_actor_bootstrap,
     issue_runtime_actor_pod_bootstrap,
@@ -1255,9 +1257,18 @@ class AgentProvisioner:
         *,
         expected_pod_uid: str,
         expected_pod_ip: str,
+        observations: list[ImageObservation] | None = None,
     ) -> bool:
-        """Freshly attest one exact, ready job-agent Pod before mutation I/O."""
+        """Freshly attest one exact, ready job-agent Pod before mutation I/O.
 
+        ``observations``, when given, is emptied and, only if the Pod is
+        attested, filled with the image each of its containers reports in
+        this same read (role ``agent``), for the run record. A caller that
+        retries keeps the observations of the read that was accepted.
+        """
+
+        if observations is not None:
+            observations.clear()
         name = str(pod_name or "").strip()
         expected_uid = str(expected_pod_uid or "").strip()
         expected_ip = str(expected_pod_ip or "").strip()
@@ -1288,11 +1299,14 @@ class AgentProvisioner:
         ):
             return False
 
-        return any(
+        attested = any(
             str(getattr(item, "name", "") or "") == "agent"
             and getattr(item, "ready", None) is True
             for item in getattr(status, "container_statuses", None) or []
         )
+        if attested and observations is not None:
+            observations.extend(pod_image_observations(pod, role="agent"))
+        return attested
 
     async def attest_pinned_session_recipient(
         self,
@@ -1304,6 +1318,7 @@ class AgentProvisioner:
         expected_pod_ip: str,
         authority_kind: str = "provisioned",
         namespace: str | None = None,
+        observations: list[ImageObservation] | None = None,
     ) -> bool:
         """Freshly attest one exact, ready pinned-session Pod before I/O.
 
@@ -1312,8 +1327,13 @@ class AgentProvisioner:
         publication may replace those with the exact thread/generation session
         identity. Its authority in either shape comes from the bound protection
         receipt already selected by PostgreSQL plus the finalizer checked here.
+
+        ``observations`` works as in :meth:`attest_pinned_job_recipient`
+        (role ``session_agent``).
         """
 
+        if observations is not None:
+            observations.clear()
         name = str(pod_name or "").strip()
         tid = str(thread_id or "").strip()
         generation = str(expected_runtime_generation or "").strip()
@@ -1373,11 +1393,14 @@ class AgentProvisioner:
         ):
             return False
 
-        return any(
+        attested = any(
             str(getattr(item, "name", "") or "") == "agent"
             and getattr(item, "ready", None) is True
             for item in getattr(status, "container_statuses", None) or []
         )
+        if attested and observations is not None:
+            observations.extend(pod_image_observations(pod, role="session_agent"))
+        return attested
 
     async def agent_pod_provision_intent_authority(
         self,

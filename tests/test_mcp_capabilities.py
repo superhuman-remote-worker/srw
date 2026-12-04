@@ -97,8 +97,9 @@ def test_every_registered_tool_has_exactly_one_capability_contract() -> None:
     assert _registered_tool_names() == set(TOOL_CAPABILITIES)
     # 115 existing tools, seven native manifest/resource operations, the
     # connector driver capability matrix, the four officer lifecycle tools and
-    # the project-folder diff decision (accept_job_diff, reject_job_diff).
-    assert len(TOOL_CAPABILITIES) == 129
+    # the project-folder diff decision (accept_job_diff, reject_job_diff) and
+    # the run record summary (get_job_run_record).
+    assert len(TOOL_CAPABILITIES) == 130
 
 
 def test_capability_contract_records_required_risk_and_transport_fields() -> None:
@@ -161,11 +162,11 @@ def test_health_build_info_reports_digest_provenance_and_artifact_match(
 
     info = _build_info(artifact)
 
-    assert info["tool_schema_revision"] == "18"
+    assert info["tool_schema_revision"] == "20"
     assert info["tool_schema_digest"] == schema["digest"]
     assert info["schema_artifact_digest"] == schema["digest"]
     assert info["schema_artifact_status"] == "match"
-    assert info["tool_count"] == 129
+    assert info["tool_count"] == 130
     assert info["source_revision"] == "source-test-revision"
     assert info["release_version"] == "test-release"
     assert info["artifact_digest"] == "sha256:image-test-digest"
@@ -194,6 +195,7 @@ def test_priority_job_project_and_connector_schema_drift_is_closed() -> None:
         "slot",
         "workspace",
         "phases",
+        "network_tier",
     } <= set(job_fields)
     # project_id is deliberately model-visible on both lanes (explicit value
     # wins over the hidden lineage default); the rest of the lineage stays
@@ -217,6 +219,7 @@ def test_priority_job_project_and_connector_schema_drift_is_closed() -> None:
         "required_deliverables",
         "workspace",
         "phases",
+        "network_tier",
     } <= set(project_job_fields)
     # ``phases`` is an optional boolean on both creation tools: the raw MCP
     # schema types it, so a client sees true/false without prose, and an
@@ -236,6 +239,27 @@ def test_priority_job_project_and_connector_schema_drift_is_closed() -> None:
     assert persistent_thread_fields["datasource_ids"]["type"] == "array"
     assert "anyOf" not in persistent_thread_fields["datasource_ids"]
     assert "datasource_ids" not in persistent_thread_schema.get("required", [])
+
+    # The network is a closed vocabulary on every tool that creates work: the
+    # raw schema names the three networks, in reach order, so a client sees
+    # them without prose. Omitted (null) is the default.
+    from shared.network_tiers import NETWORK_TIERS
+
+    for fields in (job_fields, project_job_fields, persistent_thread_fields):
+        (choice,) = [
+            branch for branch in fields["network_tier"]["anyOf"] if "enum" in branch
+        ]
+        assert choice["enum"] == list(NETWORK_TIERS)
+        assert {"type": "null"} in fields["network_tier"]["anyOf"]
+        assert fields["network_tier"].get("default") is None
+    # A project's default takes the same three, and "" to clear it back to
+    # the installation's default.
+    project_network = tools["update_project"]["inputSchema"]["properties"][
+        "network_tier"
+    ]
+    (choice,) = [branch for branch in project_network["anyOf"] if "enum" in branch]
+    assert choice["enum"] == [*NETWORK_TIERS, ""]
+    assert project_network.get("default") is None
 
     for tool_name in ("create_project", "update_project"):
         properties = tools[tool_name]["inputSchema"]["properties"]

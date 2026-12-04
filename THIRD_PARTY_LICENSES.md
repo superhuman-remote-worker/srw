@@ -473,6 +473,7 @@ that tolerates `1` must still fail on `2`.
 | [requests](https://github.com/psf/requests) | 2.34.2 | Apache Software License | ALLOW |
 | requests-oauthlib | 2.0.0 | BSD License | ALLOW |
 | [requests-toolbelt](https://github.com/requests/toolbelt) | 1.0.0 | Apache Software License | ALLOW |
+| [rfc8785](https://pypi.org/project/rfc8785) | 0.1.4 | Apache Software License | ALLOW |
 | [rich](https://github.com/Textualize/rich) | 15.0.0 | MIT License | ALLOW |
 | [rich-rst](https://github.com/wasi-master/rich-rst) | 2.1.0 | MIT | ALLOW |
 | [rpds-py](https://github.com/crate-py/rpds) | 2026.6.3 | MIT | ALLOW |

@@ -512,6 +512,71 @@ describe('DatasourceListComponent MCP support', () => {
   });
 });
 
+describe('DatasourceListComponent name the agent sees (tool_name)', () => {
+  const storedGraph = (over: Partial<Datasource> = {}): Datasource => ({
+    ...kbDatasource(),
+    id: 'mcp-graph',
+    name: 'graph-c03',
+    tool_name: 'graph',
+    type: 'mcp',
+    connection_url: 'https://graph.example.com/mcp',
+    config: {},
+    ...over,
+  });
+
+  it('sends the name the agent sees on create, and nothing when it is empty', () => {
+    const {api, component} = createComponent();
+    component.openCreateForm();
+    component.formData.name = 'graph-c03';
+    component.onTypeSelect('mcp');
+    component.formData.connection_url = 'https://graph.example.com/mcp';
+    component.formData.tool_name = ' graph ';
+    component.saveForm();
+    expect(api.createDatasource.mock.calls[0][0].tool_name).toBe('graph');
+
+    component.openCreateForm();
+    component.formData.name = 'Docs';
+    component.onTypeSelect('mcp');
+    component.formData.connection_url = 'https://docs.example.com/mcp';
+    component.saveForm();
+    expect(api.createDatasource.mock.calls[1][0].tool_name).toBeUndefined();
+  });
+
+  it('holds back a name the agent could not see as typed', () => {
+    const {component} = createComponent();
+    component.openCreateForm();
+    component.formData.name = 'graph-c03';
+    for (const bad of ['Graph', 'graph db', '-graph', 'graph--db', 'a'.repeat(17)]) {
+      component.formData.tool_name = bad;
+      expect(component.toolNameInvalid()).toBe(true);
+      expect(component.canSave()).toBe(false);
+    }
+    for (const good of ['', 'graph', 'run-query-env', 'a'.repeat(16)]) {
+      component.formData.tool_name = good;
+      expect(component.toolNameInvalid()).toBe(false);
+    }
+  });
+
+  it('loads it for editing and sends it only when it changed; empty clears it', () => {
+    const {api, component} = createComponent(false, null, BUILTIN_DRIVERS);
+    component.openEditForm(storedGraph());
+    expect(component.formData.tool_name).toBe('graph');
+    component.formData.description = 'Edited';
+    component.saveForm();
+    expect('tool_name' in api.updateDatasource.mock.calls[0][1]).toBe(false);
+
+    component.openEditForm(storedGraph());
+    component.formData.tool_name = '';
+    component.saveForm();
+    expect(api.updateDatasource.mock.calls[1][1].tool_name).toBeNull();
+
+    component.openEditForm(storedGraph({tool_name: null}));
+    component.formData.tool_name = 'kg';
+    component.saveForm();
+    expect(api.updateDatasource.mock.calls[2][1].tool_name).toBe('kg');
+  });
+});
+
 describe('DatasourceListComponent MCP Test before Save', () => {
   // Test in an open form tested the saved connector: a token typed and not
   // yet saved was never sent, and the server logged a request without one.

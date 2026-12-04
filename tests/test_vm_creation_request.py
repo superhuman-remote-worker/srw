@@ -46,7 +46,7 @@ def test_builder_preserves_wire_options_and_owns_nested_values():
     storage = {"pvc_uid": "pinned-disk", "owner_id": JOB}
     request = build_vm_creation_request(
         **options(),
-        network_tier="restricted",
+        network_tier="internet-only",
         workspace_storage=storage,
         orchestrator_url="https://orchestrator.example",
         disk_size="100Gi",
@@ -61,7 +61,7 @@ def test_builder_preserves_wire_options_and_owns_nested_values():
         "memory": "16Gi",
         "description": "work",
         "nats_url": "",
-        "network_tier": "restricted",
+        "network_tier": "internet-only",
         "provision_generation": GENERATION,
         "orchestrator_url": "https://orchestrator.example",
         "disk_size": "100Gi",
@@ -76,7 +76,7 @@ class CreationDB:
         self.generation = GENERATION
         self.snapshot = None
         self.updates = []
-        self.get_workspace_network_tier = AsyncMock(return_value="restricted")
+        self.get_workspace_network_tier = AsyncMock(return_value="internet-only")
         self.refuse_status = False
 
     async def capture_vm_creation_request_if_generation(
@@ -132,7 +132,7 @@ async def test_capture_precedes_post_and_remains_unproven_without_controller_con
     provisioner, sent = creator
     assert await provisioner._create_http(**options())
     snapshot = provisioner._db.snapshot
-    assert sent[0]["network_tier"] == "restricted"
+    assert sent[0]["network_tier"] == "internet-only"
     assert snapshot["version"] == 1
     assert snapshot["controller_configuration_digest"] is None
     assert snapshot["controller_configuration_authenticated"] is False
@@ -233,7 +233,7 @@ async def test_rejection_facts_require_authenticated_same_generation_reply(
 @pytest.mark.asyncio
 async def test_capture_rejects_tampered_returned_snapshot(creator):
     provisioner, _ = creator
-    request = build_vm_creation_request(**options(), network_tier="restricted")
+    request = build_vm_creation_request(**options(), network_tier="internet-only")
     await capture_vm_creation_request(
         provisioner._db, job_id=JOB, generation=GENERATION, request=request
     )
@@ -265,7 +265,7 @@ async def test_postgres_concurrent_capture_returns_one_immutable_snapshot(db):
                     **options(
                         job_id=str(job), provision_generation=generation, memory=memory
                     ),
-                    network_tier="restricted",
+                    network_tier="internet-only",
                 ),
             )
             for memory in ("16Gi", "32Gi")
@@ -293,7 +293,7 @@ async def test_capture_can_bind_already_authenticated_controller_configuration(c
         provisioner._db,
         job_id=JOB,
         generation=GENERATION,
-        request=build_vm_creation_request(**options(), network_tier="restricted"),
+        request=build_vm_creation_request(**options(), network_tier="internet-only"),
         controller_configuration_digest="sha256:" + "a" * 64,
     )
     assert snapshot["controller_configuration_digest"] == "sha256:" + "a" * 64
@@ -348,7 +348,7 @@ async def test_legacy_poll_capture_does_not_claim_to_be_original_request(creator
 )
 async def test_capture_rejects_malformed_or_unearned_stored_evidence(creator, change):
     provisioner, _ = creator
-    request = build_vm_creation_request(**options(), network_tier="restricted")
+    request = build_vm_creation_request(**options(), network_tier="internet-only")
     await capture_vm_creation_request(
         provisioner._db, job_id=JOB, generation=GENERATION, request=request
     )
@@ -368,7 +368,7 @@ async def test_supplied_controller_configuration_cannot_change_existing_snapshot
         provisioner._db,
         job_id=JOB,
         generation=GENERATION,
-        request=build_vm_creation_request(**options(), network_tier="restricted"),
+        request=build_vm_creation_request(**options(), network_tier="internet-only"),
         controller_configuration_digest="sha256:" + "a" * 64,
     )
     with pytest.raises(ValueError):

@@ -37,6 +37,7 @@ from urllib3.exceptions import (
     ReadTimeoutError,
 )
 from shared.container_recovery import ContainerRecoveryCleanup
+from shared.image_identity import ImageObservation
 from shared.kubernetes_quantities import normalize_byte_quantity
 from shared.workspace_disk import (
     WorkspaceTermination,
@@ -70,6 +71,7 @@ from orchestrator.services import (
     workspace_metering,
 )
 from orchestrator.services.blocking_effect import joined_blocking_call
+from orchestrator.services.pod_image_observations import pod_image_observations
 from orchestrator.services.ssh_helpers import (
     SSHPrivateKeyError,
     wait_for_agent_ssh,
@@ -98,7 +100,21 @@ from orchestrator.services.in_pod_mount import (
 )
 from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
+    WorkspaceNetworkUnavailable,
     WorkspaceOwner,
+    workspace_network_tier,
+)
+from orchestrator.services.workspace_startup_gate import (
+    CONTAINER_NAME as NETWORK_GATE_CONTAINER,
+    InvalidWorkspaceStartupGate,
+    WorkspaceNetworkGateError,
+    WorkspaceStartupGate,
+    WorkspaceStartupGateUnavailable,
+    canary_wait_container,
+    log_network_gate_failure,
+    network_gate_failure,
+    network_gate_passed_at,
+    startup_gate_from_env,
 )
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.managed_repository_process_retirement import (
@@ -151,12 +167,6 @@ def _isolated_pod_exec(*args: Any, **kwargs: Any) -> Any:
         api_client.close()
 
 
-# Pod-network egress tier applied to workspaces whose owning project has
-# no resolvable tier (no DB, no project, or pre-migration project rows).
-# Matches the projects.network_tier column default; the closed CHECK set
-# in 0016_project_network_tier.sql is the source of truth for valid names.
-DEFAULT_NETWORK_TIER = "internet-only"
-
 # Private control-plane attestation paired with the stable workspace backing
 # generation. Unlike the PVC-backed generation, this value changes whenever
 # Kubernetes replaces the workspace pod.
@@ -191,6 +201,8 @@ if PINNED_K8S_CREATE_FENCE_HORIZON_SECONDS < (
     )
 STATELESS_WORKSPACE_PROCESS_ZERO_FINALIZER = "lifecycle.srw.dev/stateless-process-zero"
 _UNSPECIFIED_RESOURCE_BINDING = object()
+# How long the start-up probe's ClusterIP is reused before it is read again.
+_STARTUP_GATE_ADDRESS_TTL_SECONDS = 300.0
 
 
 class WorkspaceSSHAuthenticationError(RuntimeError):
@@ -278,6 +290,23 @@ def _canonical_manifest_digest(payload: dict[str, Any]) -> str:
         payload, sort_keys=True, separators=(",", ":"), default=str
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _add_network_gate(plan: dict[str, Any], entry: Mapping[str, Any] | None) -> None:
+    """Record the start-up gate in a creation plan, so its digest covers it.
+
+    Present only while the gate is on: every other plan's digest stays
+    byte-identical, and a creation recorded without it replays without it.
+    """
+    if entry is not None:
+        plan["runtime_policy"]["network_gate"] = dict(entry)
+
+
+def _plan_network_gate(plan: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """The gate a recorded plan builds its Pod with (``None``: none)."""
+    policy = plan.get("runtime_policy")
+    entry = policy.get("network_gate") if isinstance(policy, Mapping) else None
+    return entry if isinstance(entry, Mapping) else None
 
 
 @dataclass(frozen=True)
@@ -372,6 +401,12 @@ class WorkspaceRuntimeAttestation:
     launcher_pod_uid: str | None = None
     vmi_uid: str | None = None
     rootdisk_pvc_uid: str | None = None
+    # What the Pod read reported about each container's image (init
+    # containers included), for the run record. Not part of the identity:
+    # ``pinned_k8s_job_workspace_authority_is_current`` compares two
+    # attestations by equality, and an image observation must neither make
+    # nor break that match.
+    image_observations: tuple[ImageObservation, ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True)
@@ -537,7 +572,8 @@ def _deleted_pod_stopped_before_its_containers_started(pod: Any) -> bool:
       created *and* the Pod never initialized: the ``Initialized`` condition
       is False and an init container was never created, so the kubelet could
       not have started any regular container.  A Pod without init
-      containers gets no such exception;
+      containers gets no such exception (a Pod stopped by its failed
+      start-up check has its own proof, :func:`_pod_stopped_by_its_network_gate`);
     - an ephemeral (debug) container is terminated.
     """
 
@@ -613,11 +649,122 @@ def _deleted_pod_stopped_before_its_containers_started(pod: Any) -> bool:
     return True
 
 
+def _network_gate_stopped_initialization(pod: Any) -> bool:
+    """The Pod's first init container, the start-up check ``canary-wait``,
+    stopped non-zero under ``restartPolicy: Never``, so the Pod can never
+    initialize: Kubernetes treats it as failed, retries no init container
+    and starts no later container. Its own verdict (exit 1, 2 or 3) or a
+    kill (the Pod deleted while it checked) count alike."""
+
+    spec = getattr(pod, "spec", None)
+    if getattr(spec, "restart_policy", None) != "Never":
+        return False
+    declared = getattr(spec, "init_containers", None)
+    if (
+        not isinstance(declared, (list, tuple))
+        or not declared
+        or _resource_field(declared[0], "name") != NETWORK_GATE_CONTAINER
+        or _resource_field(declared[0], "restart_policy", "restartPolicy") is not None
+    ):
+        return False
+    statuses = [
+        item
+        for item in (
+            getattr(getattr(pod, "status", None), "init_container_statuses", None) or ()
+        )
+        if _resource_field(item, "name") == NETWORK_GATE_CONTAINER
+    ]
+    if len(statuses) != 1:
+        return False
+    terminated = getattr(getattr(statuses[0], "state", None), "terminated", None)
+    exit_code = getattr(terminated, "exit_code", None)
+    return (
+        terminated is not None
+        and type(exit_code) is int
+        and exit_code != 0
+        and getattr(statuses[0], "restart_count", None) == 0
+    )
+
+
+def _pod_stopped_by_its_network_gate(pod: Any) -> bool:
+    """Prove a Pod that failed its start-up check runs nothing, deleted or not.
+
+    The shape measured on k3s v1.31 for a ``restartPolicy: Never`` Pod whose
+    first init container exited non-zero, identical before and after its
+    deletion: phase ``Failed`` with ``Initialized`` False, ``canary-wait``
+    terminated, and every later init container and every regular container
+    waiting (``PodInitializing``) with no container ID, never started.
+    Without this a gated Pod with nothing after its check but the workspace
+    would have no process-zero proof: not every container terminates, and no
+    init container stays uncreated.  Native sidecar init containers (the
+    cloud-mount pair, ``restartPolicy: Always``) come after the check, so the
+    kubelet, which starts init containers in order and none after a failed
+    one, never creates them either (the init-container and sidecar
+    documentation; not part of the measurement).  PodGC's terminal marking of
+    a Pod without a kubelet is refused, as in the deleted-Pod proof.
+    """
+
+    spec = getattr(pod, "spec", None)
+    status = getattr(pod, "status", None)
+    if (
+        getattr(status, "phase", None) != "Failed"
+        or _resource_field(spec, "node_name", "nodeName") in (None, "")
+        or not _network_gate_stopped_initialization(pod)
+    ):
+        return False
+    conditions = getattr(status, "conditions", None) or ()
+    if not isinstance(conditions, (list, tuple)):
+        return False
+    initialized = None
+    for condition in conditions:
+        kind = getattr(condition, "type", None)
+        if (
+            kind == "DisruptionTarget"
+            and getattr(condition, "reason", None) == "DeletionByPodGC"
+        ):
+            return False
+        if kind == "Initialized":
+            initialized = getattr(condition, "status", None)
+    if initialized != "False":
+        return False
+    for status_field, spec_field in (
+        ("container_statuses", "containers"),
+        ("init_container_statuses", "init_containers"),
+        ("ephemeral_container_statuses", "ephemeral_containers"),
+    ):
+        raw_statuses = getattr(status, status_field, None)
+        if raw_statuses is None:
+            statuses: list[Any] = []
+        elif isinstance(raw_statuses, (list, tuple)):
+            statuses = list(raw_statuses)
+        else:
+            return False
+        raw_declared = getattr(spec, spec_field, None)
+        declared = list(raw_declared) if isinstance(raw_declared, (list, tuple)) else []
+        declared_names = {str(_resource_field(item, "name") or "") for item in declared}
+        observed_names = {str(_resource_field(item, "name") or "") for item in statuses}
+        if "" in declared_names or declared_names != observed_names:
+            return False
+        if spec_field == "containers" and not statuses:
+            return False
+        for item in statuses:
+            if spec_field == "ephemeral_containers":
+                if getattr(getattr(item, "state", None), "terminated", None) is None:
+                    return False
+            elif spec_field == "containers" or (
+                _resource_field(item, "name") != NETWORK_GATE_CONTAINER
+            ):
+                if not _container_never_started(item):
+                    return False
+    return True
+
+
 def _pod_has_exact_process_zero(pod: Any) -> bool:
     return (
         _all_pod_container_statuses_terminated(pod)
         or _deleting_pod_was_never_scheduled(pod)
         or _deleted_pod_stopped_before_its_containers_started(pod)
+        or _pod_stopped_by_its_network_gate(pod)
     )
 
 
@@ -750,6 +897,15 @@ def _pod_is_terminal_before_first_ready(pod: Any) -> bool:
     """A scheduled Never Pod ran its workspace container and then stopped."""
 
     return _workspace_container_exit_before_first_ready(pod) is not None
+
+
+def _pod_stopped_before_first_ready(pod: Any) -> bool:
+    """A scheduled Never Pod that can never become Ready: its workspace
+    container ran and stopped, or its start-up check failed first."""
+
+    return _pod_is_terminal_before_first_ready(pod) or _pod_stopped_by_its_network_gate(
+        pod
+    )
 
 
 def _workspace_container_exited_error(pod: Any) -> WorkspaceContainerExitedError:
@@ -969,6 +1125,19 @@ class ContainerProvisioner:
         # detail rides on it: attach withholds the sidecars' credentials from
         # any planless Pod's workspace whatever it says.
         self._cloud_plan_failed: set[str] = set()
+        # The workspace start-up gate (chart workspace.networkPolicy
+        # .startupGate), None while it is off. A value that can't be read
+        # keeps its reason, and every creation then fails closed rather than
+        # start a Pod without the check.
+        self._startup_gate: WorkspaceStartupGate | None = None
+        self._startup_gate_error: str | None = None
+        try:
+            self._startup_gate = startup_gate_from_env()
+        except InvalidWorkspaceStartupGate as exc:
+            self._startup_gate_error = str(exc)
+            logger.error("%s No container workspace is created until it is fixed.", exc)
+        # (service name, ClusterIP, loop time it is trusted until).
+        self._startup_gate_address: tuple[str, str, float] | None = None
 
     @property
     def is_available(self) -> bool:
@@ -1417,6 +1586,61 @@ class ContainerProvisioner:
     # Lifecycle
     # =========================================================================
 
+    async def _network_gate_entry(self) -> dict[str, Any] | None:
+        """The start-up gate a new workspace Pod is created with, as its
+        creation plan records it, or ``None`` while the gate is off.
+
+        Raises :class:`WorkspaceStartupGateUnavailable` (a
+        ``WorkspaceNetworkUnavailable``) when the gate is on but its value or
+        its probe Service can't be read: nothing is created then, and the
+        caller's own retry tries again.
+        """
+        if self._startup_gate_error is not None:
+            raise WorkspaceStartupGateUnavailable(
+                "The workspace start-up check is misconfigured: "
+                f"{self._startup_gate_error}"
+            )
+        gate = self._startup_gate
+        if gate is None:
+            return None
+        return gate.plan_entry(await self._startup_gate_cluster_ip(gate))
+
+    async def _startup_gate_cluster_ip(self, gate: WorkspaceStartupGate) -> str:
+        """The probe Service's ClusterIP, read from the API: a literal address
+        keeps the cluster resolver and the workspace's search list out of
+        every start. Kept for a while, since it changes only when the Service
+        is replaced."""
+        now = asyncio.get_running_loop().time()
+        cached = self._startup_gate_address
+        if cached is not None and cached[0] == gate.service and cached[2] > now:
+            return cached[1]
+        try:
+            service = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_service,
+                name=gate.service,
+                namespace=self._namespace,
+            )
+        except Exception as exc:
+            raise WorkspaceStartupGateUnavailable(
+                f"The start-up probe Service {self._namespace}/{gate.service} "
+                f"can't be read ({type(exc).__name__} "
+                f"{getattr(exc, 'status', '') or ''})".rstrip()
+            ) from exc
+        address = _resource_field(
+            _resource_field(service, "spec"), "cluster_ip", "clusterIP"
+        )
+        if not isinstance(address, str) or not address or address == "None":
+            raise WorkspaceStartupGateUnavailable(
+                f"The start-up probe Service {self._namespace}/{gate.service} "
+                "has no ClusterIP"
+            )
+        self._startup_gate_address = (
+            gate.service,
+            address,
+            now + _STARTUP_GATE_ADDRESS_TTL_SECONDS,
+        )
+        return address
+
     async def _workspace_creation_plan(
         self,
         owner: WorkspaceOwner,
@@ -1464,6 +1688,7 @@ class ContainerProvisioner:
                 "fuse_privileged": profile.fuse_privileged,
             },
         }
+        _add_network_gate(plan, await self._network_gate_entry())
         extension = profile.plan_extension()
         if extension is not None:
             plan["sandbox"] = extension
@@ -1507,6 +1732,7 @@ class ContainerProvisioner:
                 "fuse_privileged": self._fuse_privileged,
             },
         }
+        _add_network_gate(plan, await self._network_gate_entry())
         plan["digest"] = _canonical_manifest_digest(plan)
         return plan
 
@@ -1607,15 +1833,19 @@ class ContainerProvisioner:
                 "workspace Kubernetes authority is unavailable"
             )
 
-        expected_network_tier = await self._resolve_network_tier(
-            owner.id, kind=owner.network_tier_kind
-        )
         try:
+            expected_network_tier = await self._resolve_network_tier(
+                owner.id, kind=owner.network_tier_kind
+            )
             pod = await self._bounded_kubernetes_call(
                 self._core_api.read_namespaced_pod,
                 name=owner.pod_name,
                 namespace=self._namespace,
             )
+        except WorkspaceNetworkUnavailable as exc:
+            raise WorkspaceRuntimeAuthorityError(
+                f"workspace network is unavailable: {exc}"
+            ) from exc
         except Exception as exc:
             raise WorkspaceRuntimeAuthorityError(
                 "workspace Pod authority probe failed"
@@ -1690,6 +1920,7 @@ class ContainerProvisioner:
             ssh_host_key_fingerprint=fingerprint,
             host=self._workspace_dns(owner) if pvc_name else pod_ip,
             pod_ip=pod_ip,
+            image_observations=pod_image_observations(pod, role="workspace"),
         )
 
     async def _session_observation_checkpoint(
@@ -3687,6 +3918,7 @@ class ContainerProvisioner:
             creation_reservation_id=str(_creation_reservation["id"]),
             profile=_creation_profile,
             cloud_plan=_creation_cloud_plan,
+            network_gate=_plan_network_gate(_creation_plan),
         )
 
         # Once the durable false->true attempt CAS is submitted, its outcome is
@@ -4684,6 +4916,7 @@ class ContainerProvisioner:
         network_tier = await self._resolve_network_tier(
             owner.id, kind=owner.network_tier_kind
         )
+        network_gate = await self._network_gate_entry()
 
         # Resolve every deterministic Kubernetes name before the first create.
         # Reads/config rendering are side-effect free; the row-locked pinned
@@ -4722,6 +4955,7 @@ class ContainerProvisioner:
                 seed_needs_state=seed_needs_state,
                 profile=plan_profile,
                 cloud_plan=plan,
+                network_gate=network_gate,
             )
 
         async def intent_fingerprint(
@@ -5071,6 +5305,7 @@ class ContainerProvisioner:
             pinned_provision_attempt=(pinned_attempt_id if strict_pinned else None),
             profile=profile,
             cloud_plan=cloud_plan,
+            network_gate=network_gate,
         )
 
         # Once the durable false->true attempt CAS is submitted, its outcome is
@@ -6561,7 +6796,7 @@ class ContainerProvisioner:
                     or _creation_reservation.get("startup_first_ready_at") is not None
                     or _creation_reservation.get("claim_token")
                     != expected_creation.claim_token
-                    or not _pod_is_terminal_before_first_ready(pod)
+                    or not _pod_stopped_before_first_ready(pod)
                 ):
                     return False
                 pvc_name = self._workspace_pvc_name_from_pod(pod, owner=owner)
@@ -13704,6 +13939,7 @@ class ContainerProvisioner:
             network_tier=network_tier,
             seed_configmap=seed_cm,
             creation_reservation_id=str(_creation_reservation["id"]),
+            network_gate=_plan_network_gate(_creation_plan),
         )
 
         # Override labels to distinguish IDE pods from workspace pods
@@ -14404,6 +14640,7 @@ class ContainerProvisioner:
 
         pod_name = f"ide-{job_id[:12]}"
         network_tier = await self._resolve_network_tier(job_id, kind="job")
+        network_gate = await self._network_gate_entry()
 
         owner = WorkspaceOwner.job(job_id)
         seed_files = await self._resolve_ide_seed_files(owner)
@@ -14427,6 +14664,7 @@ class ContainerProvisioner:
             memory_limit=memory_limit,
             network_tier=network_tier,
             seed_configmap=seed_cm,
+            network_gate=network_gate,
         )
 
         # Override labels to distinguish IDE pods from workspace pods
@@ -14825,7 +15063,12 @@ class ContainerProvisioner:
 
         pod_name = f"ide-{job_id[:12]}"
         owner = WorkspaceOwner.job(job_id)
-        network_tier = await self._resolve_network_tier(job_id, kind="job")
+        try:
+            network_tier = await self._resolve_network_tier(job_id, kind="job")
+        except WorkspaceNetworkUnavailable as exc:
+            raise WorkspaceRuntimeAuthorityError(
+                f"IDE network is unavailable: {exc}"
+            ) from exc
         pod = await self._bounded_kubernetes_call(
             self._core_api.read_namespaced_pod,
             name=pod_name,
@@ -15741,7 +15984,7 @@ class ContainerProvisioner:
     def _build_workspace_labels(
         self,
         owner: WorkspaceOwner,
-        network_tier: str = DEFAULT_NETWORK_TIER,
+        network_tier: str,
         image: str | None = None,
     ) -> dict[str, str]:
         labels = {
@@ -15751,8 +15994,8 @@ class ContainerProvisioner:
             # Fleet-wide selector shared with KubeVirt VM workspaces.
             # See knowledge-base/knowledge/features/workspace_network_policy_unification.md
             "srw.io/component": "agent-workspace",
-            # Per-project egress tier — selected by one NetworkPolicy per
-            # tier in helm. See knowledge-base/knowledge/features/workspace_network_isolation.md §3.
+            # The job's or session's own network: selected by one
+            # NetworkPolicy per rendered tier in helm.
             "srw.io/network-tier": network_tier,
         }
         # Phase 2a: build SHA label parity with agent pods. Lets the
@@ -15782,6 +16025,7 @@ class ContainerProvisioner:
         seed_needs_state: bool,
         profile: SandboxPodProfile | None = None,
         cloud_plan: CloudMountPlan | None = None,
+        network_gate: Mapping[str, Any] | None = None,
     ) -> str:
         """Digest the complete deterministic pinned create rendering contract.
 
@@ -15848,6 +16092,9 @@ class ContainerProvisioner:
         cloud_mounts = self._cloud_plan_digest_input(cloud_plan)
         if cloud_mounts is not None:
             contract["cloud_mounts"] = cloud_mounts
+        # Likewise only while the start-up gate is on.
+        if network_gate is not None:
+            contract["network_gate"] = dict(network_gate)
         return hashlib.sha256(
             json.dumps(
                 contract,
@@ -15858,26 +16105,10 @@ class ContainerProvisioner:
         ).hexdigest()
 
     async def _resolve_network_tier(self, work_id: str, kind: str) -> str:
-        """Resolve the egress tier for a job/thread, falling back to the default.
-
-        DB-less environments (tests, local dev without a project linkage)
-        and pre-migration deployments both surface as a ``None`` row and
-        get the default tier. The helm chart always emits the default-tier
-        policy, so an unlabeled pod is never reachability-broken — it just
-        inherits the strictest policy.
-        """
-        if self._db is None:
-            return DEFAULT_NETWORK_TIER
-        try:
-            tier = await self._db.get_workspace_network_tier(work_id, kind)
-        except Exception:
-            logger.exception(
-                "Failed to resolve network_tier for %s=%s; using default",
-                kind,
-                work_id,
-            )
-            return DEFAULT_NETWORK_TIER
-        return tier or DEFAULT_NETWORK_TIER
+        """The network tier a job's or thread's Pod is labelled and attested
+        with. Never a guess: raises ``WorkspaceNetworkUnavailable`` when it
+        can't be read or the installation renders no policy for it."""
+        return await workspace_network_tier(self._db, work_id, kind)
 
     # =========================================================================
     # code-server settings seeding
@@ -17045,7 +17276,7 @@ class ContainerProvisioner:
         memory: str,
         cpu_limit: str,
         memory_limit: str,
-        network_tier: str = DEFAULT_NETWORK_TIER,
+        network_tier: str,
         pvc_name: Optional[str] = None,
         seed_configmap: Optional[str] = None,
         stateless_creation_generation: str | None = None,
@@ -17054,6 +17285,7 @@ class ContainerProvisioner:
         pinned_provision_attempt: str | None = None,
         profile: SandboxPodProfile | None = None,
         cloud_plan: CloudMountPlan | None = None,
+        network_gate: Mapping[str, Any] | None = None,
     ) -> dict:
         """Build the Kubernetes Pod manifest for a workspace container.
 
@@ -17065,6 +17297,10 @@ class ContainerProvisioner:
         ``cloud_plan`` (connector drivers D7) annotates the Pod with its
         recorded cloud mount plan and, when it has mounts, adds the in-pod
         plane's mount sidecars; the caller passes a profile without FUSE.
+
+        ``network_gate`` (a creation plan's ``runtime_policy.network_gate``)
+        makes the start-up check ``canary-wait`` the Pod's first init
+        container; ``None`` (the gate off) adds nothing.
         """
         code_server_credential = ide_credential(
             namespace=self._namespace,
@@ -17359,6 +17595,11 @@ class ContainerProvisioner:
                 trust_ca.volume_mount()
             )
             manifest["spec"]["volumes"].append(trust_ca.volume())
+        if network_gate is not None:
+            # First of all, before the cloud-mount sidecars (which reach
+            # Nextcloud, OpenCloud or a provider) and the workspace: nothing
+            # of this Pod runs until its NetworkPolicy is seen in force.
+            manifest["spec"]["initContainers"] = [canary_wait_container(network_gate)]
         workspace_container = manifest["spec"]["containers"][0]
         if profile is not None and profile.pull_policy:
             workspace_container["imagePullPolicy"] = profile.pull_policy
@@ -17846,7 +18087,7 @@ class ContainerProvisioner:
         self._require_workspace_creation_reservation_annotation(
             pod, reservation_id=str(reservation["id"])
         )
-        if terminal_observation_only and not _pod_is_terminal_before_first_ready(pod):
+        if terminal_observation_only and not _pod_stopped_before_first_ready(pod):
             return None
         if observation_check is not None:
             observation_check.start()
@@ -17945,6 +18186,20 @@ class ContainerProvisioner:
                 return None
 
         if (
+            current.get("startup_first_ready_at") is None
+            and current.get("scheduled_at") is not None
+        ):
+            # Positive evidence for jobs and sessions alike: the Pod's
+            # start-up check stopped it before anything of the workspace ran,
+            # so it can never become Ready. Not the workspace's own fault, so
+            # unlike an exited container it carries no exit code.
+            gate_failure = network_gate_failure(pod)
+            if gate_failure is not None:
+                log_network_gate_failure(pod_name, gate_failure)
+                await record(StartupAttention(gate_failure.reason_code))
+                return None
+
+        if (
             owner.kind == "job"
             and current.get("startup_first_ready_at") is None
             and current.get("scheduled_at") is not None
@@ -17972,7 +18227,23 @@ class ContainerProvisioner:
             ):
                 return None
             if current.get("startup_first_ready_at") is None:
-                if not await record(ReadyObservedAt(ready_at.astimezone(timezone.utc))):
+                ready_utc = ready_at.astimezone(timezone.utc)
+                verified_at = network_gate_passed_at(pod)
+                if verified_at is not None:
+                    verified_at = verified_at.astimezone(timezone.utc)
+                    if verified_at > ready_utc:
+                        # The check finishes before the workspace starts; a
+                        # later finish is a clock this record cannot trust.
+                        verified_at = None
+                    else:
+                        logger.info(
+                            "Workspace Pod %s passed its network start-up check at %s",
+                            pod_name,
+                            verified_at.isoformat(),
+                        )
+                if not await record(
+                    ReadyObservedAt(ready_utc, network_verified_at=verified_at)
+                ):
                     return None
                 current = await refresh()
                 if current is None or current.get("startup_state") == "attention":
@@ -18149,6 +18420,10 @@ class ContainerProvisioner:
                 (unmarked, gate-off) wait: the exact Pod's workspace container
                 ran and stopped before the first Ready, so it can never become
                 Ready. The version-1 observer never raises it.
+            WorkspaceNetworkGateError: on the legacy wait, for every caller:
+                the exact Pod stopped in its start-up check ``canary-wait``.
+                The version-1 observer records it as start-up attention
+                instead.
         """
         if (
             startup_reservation is not None
@@ -18263,6 +18538,14 @@ class ContainerProvisioner:
                         raise WorkspaceImagePullError(verdict.message)
                     if verdict.state == "pulling" and pull_deadline is not None:
                         deadline = max(deadline, pull_deadline)
+                gate_failure = network_gate_failure(pod)
+                if gate_failure is not None:
+                    # Whoever waits: the Pod stopped in its start-up check,
+                    # before anything of the workspace ran, and can never
+                    # become Ready. Its Pod is exact process zero, so its
+                    # cleanup needs no SSH.
+                    log_network_gate_failure(pod_name, gate_failure)
+                    raise WorkspaceNetworkGateError(pod_name, gate_failure)
                 if fail_on_exited_container and _pod_is_terminal_before_first_ready(
                     pod
                 ):
@@ -18365,6 +18648,8 @@ class ContainerProvisioner:
             except WorkspaceImagePullError:
                 raise
             except WorkspaceContainerExitedError:
+                raise
+            except WorkspaceNetworkGateError:
                 raise
             except Exception:
                 pass
@@ -18864,7 +19149,8 @@ class ContainerProvisioner:
         *,
         strict_stateless: bool,
     ) -> None:
-        """Give a Job its pull, exit or admission error; never a lifecycle projection.
+        """Give a Job its pull, exit, start-up check or admission error; never a
+        lifecycle projection.
 
         Only ``error`` is written, and only while this reservation is current.
         Sessions log only (A1 refinement 1), and strict stateless creations
@@ -18875,7 +19161,14 @@ class ContainerProvisioner:
             return
         message = (
             str(exc)
-            if isinstance(exc, (WorkspaceImagePullError, WorkspaceContainerExitedError))
+            if isinstance(
+                exc,
+                (
+                    WorkspaceImagePullError,
+                    WorkspaceContainerExitedError,
+                    WorkspaceNetworkGateError,
+                ),
+            )
             else pod_admission_rejection(exc)
         )
         if message is None:

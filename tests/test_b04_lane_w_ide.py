@@ -98,6 +98,7 @@ def wire():
             ide_proxy=holder.ide_proxy,
             require_approved_user=require_approved_user,
             require_job_access=require_job_access,
+            require_job_control=require_job_access,
             resolve_ws_user=resolve_ws_user,
             user_can_access_ide_entity=user_can_access_ide_entity,
             log_security_event=log_security_event,

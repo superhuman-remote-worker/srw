@@ -9,6 +9,12 @@ from fastapi import HTTPException
 from orchestrator.services.project_workspace_defaults import (
     read_current_project_defaults,
 )
+from shared.network_tiers import (
+    InvalidNetworkSettings,
+    NetworkSettings,
+    NetworkTierRefused,
+    network_settings,
+)
 from shared.workspace_defaults import (
     InvalidWorkspaceDefaults,
     Upgrade,
@@ -19,6 +25,10 @@ from shared.workspace_defaults import (
 )
 
 INVALID_INSTALLATION = "The installation's workspace defaults (Helm workspace.defaults) are invalid: {reason}"
+INVALID_NETWORK = (
+    "The installation's network settings (Helm workspace.defaults.network and "
+    "workspace.networkPolicy.tiers) are invalid: {reason}"
+)
 MISSING_PROJECT_TEMPLATE = "This Project's {tier} template '{name}' no longer exists."
 MISSING_INSTALLATION_TEMPLATE = (
     "The installation's {tier} template '{name}' "
@@ -83,10 +93,86 @@ def missing_template_message(resolution: WorkspaceResolution) -> str:
 
 
 def workspace_sources_record(selection: Mapping | None) -> dict | None:
+    """Which layers supplied the workspace: ``tier`` (the workspace mode),
+    ``template`` and ``template_name``. ``create_job`` and ``create_thread``
+    add ``network``, where the network came from (``shared.network_tiers``
+    ``SOURCE_*``), to every row they write."""
     sources = (selection or {}).get("sources")
     if not sources:
         return None
     return {**sources, "template_name": (selection or {}).get("template_name")}
+
+
+def network_source(record_holder: Mapping | str | None) -> str | None:
+    """Where a job's or session's network came from: ``job``, ``session``,
+    ``lineage``, ``project`` or ``installation``, read from a job's
+    ``context`` or a session's ``metadata`` (a dict or its JSON text).
+    ``None`` for work admitted before jobs and sessions had a network."""
+    if isinstance(record_holder, str):
+        import json
+
+        try:
+            record_holder = json.loads(record_holder)
+        except ValueError:
+            return None
+    if not isinstance(record_holder, Mapping):
+        return None
+    sources = record_holder.get("workspace_sources")
+    value = sources.get("network") if isinstance(sources, Mapping) else None
+    return value if isinstance(value, str) else None
+
+
+def installation_network() -> NetworkSettings:
+    """The installation's network settings, read now from the environment
+    (``WORKSPACE_NETWORK_TIERS``, ``WORKSPACE_NETWORK_DEFAULT``). Broken
+    chart values answer 503 naming the Helm keys, as broken
+    ``workspace.defaults`` do."""
+    try:
+        return network_settings()
+    except InvalidNetworkSettings as exc:
+        raise HTTPException(503, INVALID_NETWORK.format(reason=exc)) from None
+
+
+async def check_network_choice(
+    db: Any,
+    *,
+    project_id: str | None,
+    requested: str | None,
+    caller_is_admin: bool,
+) -> None:
+    """Refuse (422) a network a person could not choose for a new job in
+    ``project_id`` now: one the installation does not render, or one wider
+    than the project's default for a non-administrator. For a choice stored
+    ahead of its jobs (an automation); each job is checked again when it is
+    created, with its workspace."""
+    if requested is None:
+        return
+    from uuid import UUID
+
+    from orchestrator.database.network_tiers import admit_network_tier
+
+    settings = installation_network()
+    async with db.acquire() as conn:
+        try:
+            await admit_network_tier(
+                conn,
+                work="job",
+                settings=settings,
+                project_id=UUID(str(project_id)) if project_id else None,
+                requested=requested,
+                caller_is_admin=caller_is_admin,
+            )
+        except NetworkTierRefused as exc:
+            raise HTTPException(422, str(exc)) from None
+
+
+def network_http_error(exc: NetworkTierRefused | InvalidNetworkSettings):
+    """The answer to a network refusal raised by ``create_job`` or
+    ``create_thread``: 422 with the refusal's text, or 503 for broken chart
+    values."""
+    if isinstance(exc, InvalidNetworkSettings):
+        return HTTPException(503, INVALID_NETWORK.format(reason=exc))
+    return HTTPException(422, str(exc))
 
 
 VMS_UNAVAILABLE = "VM workspaces are not available on this installation."
@@ -116,6 +202,10 @@ async def check_installation_workspace_defaults(db: Any) -> list[str]:
     except InvalidWorkspaceDefaults as exc:
         problems.append(INVALID_INSTALLATION.format(reason=exc))
         installation = None
+    try:
+        network_settings()
+    except InvalidNetworkSettings as exc:
+        problems.append(INVALID_NETWORK.format(reason=exc))
     if installation is not None:
         vms_off = vm_mode_from_env() == "off"
         for field in ("jobs", "sessions", "vm"):
@@ -290,6 +380,29 @@ async def render_upgrade_workspace(
     return mode, srw_workspace_config(resolved), sources
 
 
+NETWORK_UNREADABLE = "This work's network can't be read now; try again."
+
+
+async def check_vm_upgrade_network(db: Any, *, role: str, work_id: str) -> None:
+    """Refuse moving a job (``role`` ``worker``) or session onto a VM when its
+    network has no internet, with admission's text (422): a VM can't be held
+    to such a network yet. An upgrade keeps the network the work was admitted
+    with, so it may not reach a workspace admission would have refused."""
+    from orchestrator.services.workspace_lifecycle import vm_network_refusal
+
+    kind = "job" if role == "worker" else "thread"
+    try:
+        settings = network_settings()
+        tier = await db.get_workspace_network_tier(str(work_id), kind)
+    except InvalidNetworkSettings as exc:
+        raise network_http_error(exc) from None
+    if not isinstance(tier, str) or not tier:
+        raise HTTPException(409, NETWORK_UNREADABLE)
+    refusal = vm_network_refusal(tier, settings)
+    if refusal is not None:
+        raise HTTPException(422, refusal)
+
+
 async def upgrade_record(
     db: Any,
     user_id: Any,
@@ -298,6 +411,7 @@ async def upgrade_record(
     project_id: str | None,
     current_backend: str,
     requested_backend: str,
+    work_id: str,
     template_name: str | None = None,
 ) -> tuple[str, dict]:
     """The tier an upgrade moves to and the record it keeps next to it.
@@ -306,25 +420,29 @@ async def upgrade_record(
     <sources>}``. Templates are read as the work's owner. Ownerless work
     (trusted internal Jobs, their subjobs, agent child threads) has nobody to
     read them as: without a named template it keeps its bare provisioning.
+    ``work_id`` is the job's or session's id: an upgrade to a VM is refused
+    for work whose network has no internet (``check_vm_upgrade_network``).
     """
     from shared.workspace_defaults import MODE_BACKEND, backend_mode
 
     if not user_id and not template_name:
-        return backend_mode(requested_backend), {
-            "upgrade_config": {},
-            "upgrade_sources": None,
+        mode = backend_mode(requested_backend)
+        record = {"upgrade_config": {}, "upgrade_sources": None}
+    else:
+        owner = await work_owner(db, user_id)
+        mode, config, sources = await render_upgrade_workspace(
+            db,
+            owner,
+            role=role,
+            project_id=project_id,
+            current_backend=current_backend,
+            requested_backend=requested_backend,
+            template_name=template_name,
+        )
+        record = {
+            "upgrade_config": config.get(MODE_BACKEND[mode], {}),
+            "upgrade_sources": sources,
         }
-    owner = await work_owner(db, user_id)
-    mode, config, sources = await render_upgrade_workspace(
-        db,
-        owner,
-        role=role,
-        project_id=project_id,
-        current_backend=current_backend,
-        requested_backend=requested_backend,
-        template_name=template_name,
-    )
-    return mode, {
-        "upgrade_config": config.get(MODE_BACKEND[mode], {}),
-        "upgrade_sources": sources,
-    }
+    if mode == "vm":
+        await check_vm_upgrade_network(db, role=role, work_id=work_id)
+    return mode, record

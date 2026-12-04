@@ -198,6 +198,7 @@ def test_agent_and_workspace_egress_reach_the_bundled_neo4j():
         f"{FULLNAME}-agent-egress",
         f"{FULLNAME}-workspace-policy-internet-only",
         f"{FULLNAME}-workspace-policy-home-allowed",
+        f"{FULLNAME}-workspace-policy-no-internet",
     }
 
 

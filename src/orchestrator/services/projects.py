@@ -1,19 +1,19 @@
 """Project lifecycle, membership, repository, connector-link and promotion work.
 
 The authorization decisions stay with the router's injected gates; what lives
-here is what happens *after* a gate has said yes. Two operations take a bound
-callable instead of a gate because their escalation is conditional on the
-request body and must keep its position in the existing check order:
-``update_project`` (admin-only ``network_tier``) and the pair
-``resolve_datasource_unlink`` / ``unlink_datasource_from_project`` (project
-owner required only when the caller is neither admin nor the connector's
-owner). Moving either check earlier would change which status code a request
-that trips two rules receives.
+here is what happens *after* a gate has said yes. Two checks depend on the
+request and must keep their position in the existing check order: the
+connector unlink (``resolve_datasource_unlink`` / ``unlink_datasource_from_project``;
+project owner required only when the caller is neither admin nor the
+connector's owner) and the project's default network in ``update_project``
+(after the archived refusal and the override validation). Moving either
+earlier would change which status code a request that trips two rules
+receives.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
@@ -76,6 +76,7 @@ from orchestrator.services.officer_metadata import (
     thread_officer_meta as _thread_officer_meta,
 )
 from orchestrator.services.workspace_access import grant_project_repo_access
+from orchestrator.services.workspace_defaults_resolution import installation_network
 from shared.connectors.builtin import spec_for_row
 from shared.connectors.contract import AccessContext, strict_access
 from shared.connectors.platform import (
@@ -84,6 +85,7 @@ from shared.connectors.platform import (
     managed_refusal,
     platform_owned,
 )
+from shared.network_tiers import NetworkTierRefused, check_project_network_tier
 
 
 def _link_forced_read_only(datasource: dict[str, Any]) -> bool:
@@ -650,7 +652,7 @@ async def update_project(
     body: ProjectUpdate,
     *,
     project: dict[str, Any],
-    escalate_admin: Callable[[], Awaitable[Any]],
+    user: dict[str, Any],
     dependencies: ProjectDependencies,
 ) -> dict[str, Any]:
     """Update a project. Caller must be a project owner or admin.
@@ -666,10 +668,19 @@ async def update_project(
 
     Setting ``status='archived'`` additionally quiesces the project's children
     and reports what it stopped (§4.5).
+
+    ``network_tier`` is the project's default network: an explicit null
+    clears it to the installation's default. The owner may choose a network
+    no wider than the installation's default; an administrator (the
+    shadow-aware ``user["is_admin"]``) any network the installation renders.
     """
     store = dependencies.store
 
-    kwargs = {k: v for k, v in body.model_dump().items() if v is not None}
+    kwargs = {
+        k: v
+        for k, v in body.model_dump().items()
+        if v is not None or (k == "network_tier" and k in body.model_fields_set)
+    }
     if not kwargs:
         raise HTTPException(status_code=400, detail="No fields to update")
     if project_is_archived(project) and set(kwargs) - {"status"}:
@@ -717,13 +728,19 @@ async def update_project(
         kwargs["default_config_name"] = _validated_config_name(
             kwargs["default_config_name"]
         )
-    # network_tier is admin-gated: a tier change widens what the project's
-    # workspaces can reach at the pod-network layer (e.g. home-allowed
-    # exposes the homelab LAN). Letting any project owner choose their own
-    # tier defeats the operator-side control plane. See
-    # knowledge-base/knowledge/features/workspace_network_isolation.md §3.
-    if body.network_tier is not None:
-        await escalate_admin()
+    # Anyone who may edit the project may narrow its network; widening past
+    # the installation's default is the operator's call, so only an
+    # administrator may (a wider network reaches more from every workspace
+    # of the project).
+    if "network_tier" in kwargs:
+        try:
+            check_project_network_tier(
+                kwargs["network_tier"],
+                caller_is_admin=bool(user.get("is_admin")),
+                settings=installation_network(),
+            )
+        except NetworkTierRefused as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
     success = await store.update_project(project_id, **kwargs)
     if not success:
         raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found")

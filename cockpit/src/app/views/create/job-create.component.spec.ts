@@ -888,6 +888,48 @@ describe('JobCreateComponent project picker', () => {
     });
   });
 
+  describe('network', () => {
+    it('sends no network_tier without a choice, so the project default decides', async () => {
+      const {component, api} = setup(null);
+      component.formData.description = 'Do it';
+      await component.onSubmit();
+      expect(api.createJob.mock.calls.at(-1)![0]).not.toHaveProperty('network_tier');
+    });
+
+    it('sends the chosen network, and its manifest view shows it', async () => {
+      const {component, api} = setup(null);
+      component.toggleManifest();
+      expect(component.manifestText()).not.toContain('network:');
+      api.previewToolGroups.mockClear();
+
+      component.onNetworkChoice('no-internet');
+
+      // The network moves nothing the preview predicts.
+      expect(api.previewToolGroups).not.toHaveBeenCalled();
+      expect(component.manifestText()).toContain('network: no-internet');
+      component.formData.description = 'Do it offline';
+      await component.onSubmit();
+      expect(api.createJob.mock.calls.at(-1)![0]).toMatchObject({network_tier: 'no-internet'});
+    });
+
+    it('back to the default sends nothing again', async () => {
+      const {component, api} = setup(null);
+      component.onNetworkChoice('no-internet');
+      component.onNetworkChoice(null);
+      component.formData.description = 'Do it';
+      await component.onSubmit();
+      expect(api.createJob.mock.calls.at(-1)![0]).not.toHaveProperty('network_tier');
+    });
+
+    it('resetForm sets the network back to the default', () => {
+      const {component} = setup(null);
+      component.picker = {reset: vi.fn()} as unknown as JobCreateComponent['picker'];
+      component.onNetworkChoice('no-internet');
+      component.resetForm();
+      expect(component.networkTier()).toBeNull();
+    });
+  });
+
   it('omits workspace entirely for the default choice', async () => {
     const {component, api} = setup(null);
     component.formData.description = 'Do it';

@@ -504,6 +504,55 @@ async def require_personal_scope(
     )
 
 
+# How the resolvers in ``security.auth`` mark a caller that came with an access
+# token: a personal access token (``ak_…``), or an MCP token (``srw_…``) sent as
+# a bearer token or forwarded by the MCP server. A signed-in session (cookie or
+# Keycloak token) carries no ``auth_method``.
+_TOKEN_AUTH_METHODS = frozenset({token_scopes.PAT_AUTH_METHOD, "mcp"})
+
+TOKENS_CANNOT_MANAGE_TOKENS = (
+    "Access tokens cannot create, list, rotate or revoke access tokens or SSH "
+    "keys. Sign in to the Cockpit to manage them."
+)
+
+
+async def require_signed_in_session(
+    request: Any,
+    db,
+    user: dict[str, Any],
+    *,
+    resource_type: str,
+    resource_id: str | None = None,
+) -> None:
+    """Refuse every access token on a route that manages access tokens or SSH keys.
+
+    Tokens never create tokens: only a signed-in session creates, lists,
+    rotates or revokes one. A token minted with a token is a separate row that
+    outlives the revocation of the token that minted it, and it does not carry
+    the first token's restriction: a ``project:<uuid>`` MCP token could mint a
+    personal access token (action scopes, no project) and read every project
+    of its owner with it.
+
+    The route table already refuses a personal access token on these routes
+    (``security.token_scopes``); that table runs only in the personal access
+    token resolver, so an MCP token needs this gate. The scope check stays as
+    a second line for a caller that carries a project restriction without the
+    token mark.
+    """
+    if user.get("auth_method") not in _TOKEN_AUTH_METHODS and _scope_permits_personal(
+        user
+    ):
+        return
+    raise await _denied(
+        request,
+        db,
+        user,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        detail=TOKENS_CANNOT_MANAGE_TOKENS,
+    )
+
+
 # =============================================================================
 # Visibility — set-shaped + SQL-shaped
 # =============================================================================
@@ -717,6 +766,59 @@ async def require_job_access(
     )
 
 
+#: The project role that may change a job: the one that may create a job in
+#: the project (``routers.job_lifecycle.admit_job_request``).
+JOB_CONTROL_MIN_ROLE: Role = "editor"
+
+
+async def _may_change_job(user: dict[str, Any], db, job: dict[str, Any]) -> bool:
+    """The job's owner, an admin, or a project member at ``JOB_CONTROL_MIN_ROLE``.
+
+    Visibility and an MCP ``project:`` scope are the caller's to check first.
+    """
+    if user.get("is_admin"):
+        return True
+    if str(job.get("user_id") or "") == str(user["id"]):
+        return True
+    project_id = job.get("project_id")
+    if not project_id:
+        return False
+    role = await db.get_user_role_in_project(str(project_id), str(user["id"]))
+    return _role_satisfies(role, JOB_CONTROL_MIN_ROLE)
+
+
+async def require_job_control(
+    request: Request,
+    db,
+    job_id: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Require caller to be allowed to change ``job_id``. Returns ``(user, job)``.
+
+    Seeing a job is not enough to steer it. A project viewer reads the
+    project's jobs; cancel, pause, resume, approve, rename, reply and the
+    other routes that change a job or its workspace need the job's owner, an
+    admin, or a project member with ``editor`` or above.
+
+    Visibility is checked first (:func:`require_job_access`), so a caller who
+    cannot see the job gets that gate's answer, and an MCP ``project:`` scope
+    applies as it does there.
+    """
+    user, job = await require_job_access(request, db, job_id)
+    if await _may_change_job(user, db, job):
+        return user, job
+    raise await _denied(
+        request,
+        db,
+        user,
+        resource_type="job",
+        resource_id=job_id,
+        detail=(
+            f"Project role '{JOB_CONTROL_MIN_ROLE}' or higher required to "
+            "change this job"
+        ),
+    )
+
+
 async def user_can_access_any_job(
     user: dict[str, Any], db, job_ids: list[str] | list[UUID]
 ) -> bool:
@@ -875,11 +977,24 @@ async def user_can_access_ide_entity(user: dict[str, Any], db, entity_id: str) -
     """Whether ``user`` can open the embedded IDE for ``entity_id``.
 
     The IDE proxy accepts either a job UUID or a thread UUID in the URL
-    (see ``ide_proxy_service._load_context``). Thin alias over
-    :func:`user_can_access_job_or_thread` (job-first, then thread), kept as a
-    named seam for the ``ide_proxy_http`` / ``ide_proxy_ws`` call sites and the
-    tests that assert the IDE-proxy access behavior.
+    (see ``ide_proxy_service._load_context``). A thread's IDE is its owner's
+    (:func:`user_can_access_job_or_thread`). A job's IDE is an editor and a
+    terminal on the job's workspace: on a running VM job the live one the
+    agent works in, on a finished job a restored copy that can push to the
+    job's repository. So it asks what changing the job asks
+    (:func:`require_job_control`): the job's owner, an admin, or a project
+    editor. A project viewer reads the job and does not open its IDE.
     """
+    if user.get("is_admin") and _scope_project_id(user) is None:
+        return True
+    if not entity_id:
+        return False
+    entity_id = str(entity_id)
+    job = await db.get_job(entity_id)
+    if job:
+        if not _scope_permits_project(user, job.get("project_id")):
+            return False
+        return await _may_change_job(user, db, job)
     return await user_can_access_job_or_thread(user, db, entity_id)
 
 
@@ -1569,3 +1684,27 @@ async def require_internal_or_job_access(
     # Local import to avoid the forward-reference dance — require_job_access
     # is defined earlier in this module.
     return await require_job_access(request, db, job_id)
+
+
+async def require_internal_or_job_control(
+    request: Request,
+    db,
+    job_id: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """:func:`require_internal_or_job_access` for a route that changes a job.
+
+    The same three callers with the same return shape. A bare internal-key
+    call (the agent runtime) passes as before. A user, and the user a
+    delegated internal call names (MCP, session and officer tool calls), must
+    pass :func:`require_job_control`: a viewer's session or MCP client steers
+    a job no more than the viewer does in the Cockpit.
+    """
+    if is_internal_service_call(request):
+        job = await db.get_job(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found")
+        return None, job
+    if is_internal_call(request):
+        _delegated_user, job = await require_job_control(request, db, job_id)
+        return None, job
+    return await require_job_control(request, db, job_id)

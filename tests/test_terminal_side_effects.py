@@ -619,7 +619,7 @@ class TestBestEffort:
 def _patch_approve(stack: ExitStack, job: dict, gitea: MagicMock, db: _FakeDB, tmp):
     stack.enter_context(
         patch(
-            "orchestrator.security.access.require_internal_or_job_access",
+            "orchestrator.security.access.require_internal_or_job_control",
             AsyncMock(return_value=(None, job)),
         )
     )

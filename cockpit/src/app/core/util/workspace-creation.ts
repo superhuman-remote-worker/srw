@@ -27,6 +27,8 @@ export function workspaceCreationMessageKey(view: WorkspaceCreationView): string
         case 'pull_deadline': return 'workspaceCreation.pullDeadline';
         case 'readiness_deadline': return 'workspaceCreation.readinessDeadline';
         case 'ssh_deadline': return 'workspaceCreation.sshDeadline';
+        case 'network_policy_unenforced': return 'workspaceCreation.networkPolicyUnenforced';
+        case 'network_gate_unreachable': return 'workspaceCreation.networkGateUnreachable';
         // The copy names the code, so without an integer code it falls back.
         case 'container_exited':
           return Number.isInteger(view.exit_code) ? 'workspaceCreation.containerExited' : 'workspaceCreation.unknown';

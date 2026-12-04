@@ -171,8 +171,9 @@ async def test_owner_resume_route_merges_held_feedback_and_revokes_token(
     from orchestrator.routers import job_lifecycle as mutation_routes
     from orchestrator.security.access import (
         require_internal,
-        require_internal_or_job_access,
+        require_internal_or_job_control,
         require_job_access,
+        require_job_control,
     )
     from orchestrator.operator_cli.vm_retained_resume_fixture import (
         prepare_fixture,
@@ -231,8 +232,9 @@ async def test_owner_resume_route_merges_held_feedback_and_revokes_token(
     dependencies = routes.JobControlRouteDependencies(
         operations=operations,
         store=db,
-        require_internal_or_job_access=require_internal_or_job_access,
+        require_internal_or_job_control=require_internal_or_job_control,
         require_job_access=require_job_access,
+        require_job_control=require_job_control,
         require_admin=None,
         require_approved_user=None,
         require_sudo_request_authority=None,
@@ -246,8 +248,9 @@ async def test_owner_resume_route_merges_held_feedback_and_revokes_token(
     pause_dependencies = mutation_routes.JobControlRouteDependencies(
         operations=pause_operations(db, commands_enabled=True),
         store=db,
-        require_internal_or_job_access=require_internal_or_job_access,
+        require_internal_or_job_control=require_internal_or_job_control,
         require_job_access=require_job_access,
+        require_job_control=require_job_control,
         require_internal=require_internal,
     )
     app.state.job_control_route_dependencies_factory = lambda: pause_dependencies

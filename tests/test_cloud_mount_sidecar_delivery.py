@@ -373,6 +373,11 @@ async def _poll(
             resources.postgres_db, "list_thread_mounts", AsyncMock(return_value=[])
         ),
         patch.object(
+            resources.postgres_db,
+            "get_workspace_network_tier",
+            AsyncMock(return_value="internet-only"),
+        ),
+        patch.object(
             thread_mount_rows, "thread_project_ids", AsyncMock(return_value=[])
         ),
         patch.object(
@@ -867,6 +872,11 @@ async def _protected_poll(*, recorded_attempt: str, header: str | None = "sideca
     sidecar = agent_cloud_mounts.agent_payload(plan.recorded())
     with (
         patch.object(store, "get_thread", AsyncMock(return_value=thread)),
+        patch.object(
+            store,
+            "get_workspace_network_tier",
+            AsyncMock(return_value="internet-only"),
+        ),
         patch.object(
             container_provisioner_module.container_provisioner,
             "attest_workspace_runtime",

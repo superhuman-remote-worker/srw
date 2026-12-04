@@ -226,6 +226,15 @@ def tool_effect(name: str) -> str:
     return effect if effect in TOOL_EFFECTS else UNDECLARED_EFFECT
 
 
+def reaches_public_internet(name: str) -> bool:
+    """Whether a tool fetches from the public internet out of the agent's pod.
+
+    Only a catalog entry declared ``public_internet: True`` counts. MCP tools
+    discovered at runtime are attached connectors and carry no declaration.
+    """
+    return TOOL_REGISTRY.get(name, {}).get("public_internet") is True
+
+
 def get_categories() -> set[str]:
     """Get all available tool categories.
 

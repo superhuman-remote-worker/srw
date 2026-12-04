@@ -62,11 +62,12 @@ externally managed equivalents.
 
 ### Sessions
 
-A session is an interactive conversation backed by a persistent thread. The
-orchestrator provisions or claims an eligible agent runtime, resolves its
-expert, model, grants, tools, and workspace, then returns a short-lived
-connection credential for the browser-to-agent WebSocket. The user can steer
-work while it happens and resume the thread later.
+A session is an interactive conversation; the API and the code call it a
+persistent thread (`/api/persistent/threads`). The orchestrator provisions or
+claims an eligible agent runtime, resolves its expert, model, grants, tools,
+and workspace, then returns a short-lived connection credential for the
+browser-to-agent WebSocket. The user can steer work while it happens and
+resume the session later.
 
 Sessions use a continuous tool-calling loop rather than the worker job's
 strategic/tactical phase cycle.
@@ -120,6 +121,14 @@ workspace alone never grants a tool.
 
 The platform default is Virtual. A live session can move only along supported
 upgrade paths; moving back to a lower tier requires a new session.
+
+Each job and session also has a network (`no-internet`, `internet-only` or
+`home-allowed`), decided in the same transaction that creates it and never
+changed afterwards. The orchestrator labels the workspace pod with it, and the
+chart's NetworkPolicy for that network applies; a network the installation
+renders no policy for is refused, never approximated. The orchestrator also
+writes the network into the run's frozen configuration, where the agent's web
+tools read it. See [Workspace networks](security-model.md#workspace-networks).
 
 Container and VM workspaces are shaped by WorkspaceTemplates, and admission
 freezes the selected template into the execution. For containers, the

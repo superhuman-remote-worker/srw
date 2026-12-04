@@ -857,6 +857,7 @@ async def test_upgrade_to_vm_commits_contract_before_dispatch(
     store = MagicMock()
     store.get_job = AsyncMock(return_value=job)
     store.get_user = AsyncMock(return_value=owner)
+    store.get_workspace_network_tier = AsyncMock(return_value="internet-only")
     store.acquire = acquire
     control = _completion_control()
     operations = _operations(tmp_path, store=store, completion_control=control)
@@ -906,6 +907,7 @@ async def test_an_ownerless_job_upgrades_to_a_bare_vm(tmp_path: Path) -> None:
     store = MagicMock()
     store.get_job = AsyncMock(return_value={**_frozen_job(), "user_id": None})
     store.get_user = AsyncMock()
+    store.get_workspace_network_tier = AsyncMock(return_value="internet-only")
     store.acquire = acquire
     operations = _operations(
         tmp_path, store=store, completion_control=_completion_control()
@@ -1058,7 +1060,8 @@ async def test_vm_delete_router_preserves_owner_or_project_owner_gate(
                 {"id": JOB_ID, "user_id": "owner", "project_id": "project"},
             )
         ),
-        require_internal_or_job_access=AsyncMock(),
+        require_job_control=AsyncMock(),
+        require_internal_or_job_control=AsyncMock(),
         require_approved_user=AsyncMock(),
         require_sudo_request_authority=AsyncMock(),
         user_can_access_job_or_thread=AsyncMock(),

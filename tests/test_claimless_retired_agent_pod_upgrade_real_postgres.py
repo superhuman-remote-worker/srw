@@ -74,10 +74,29 @@ from shared.persistent_input_delivery import (
     PINNED_ADMISSION_COUNT_INCREMENT,
 )
 from tests import test_pinned_permanent_warm_release_real_postgres as upstream_warm
-from tests._connector_lease_migrations import is_lease_table_migration
+from tests._connector_lease_migrations import (
+    NETWORK_COLUMN_MIGRATIONS,
+    is_lease_table_migration as _staged_for_todays_code,
+)
 from tests import test_self_ended_pinned_retirement_real_postgres as self_end
 
 MIGRATIONS = self_end.authority_fixtures.SCHEMA_FILE.parent / "migrations" / "app"
+
+
+def is_lease_table_migration(name: str) -> bool:
+    """The migrations every stage here carries for today's code, without 0586.
+
+    These suites compare the upgraded catalog with a fresh install's, column
+    positions included. 0586 adds ``threads.network_tier``; staged early it
+    would land before the ``threads`` columns the histories still lack. No
+    fixture here creates or attests a workspace, so none reads the column.
+    """
+
+    return _staged_for_todays_code(name) and not name.startswith(
+        NETWORK_COLUMN_MIGRATIONS
+    )
+
+
 FIXTURES = Path(__file__).parent / "fixtures" / "migrations"
 NAMESPACE = self_end.NAMESPACE
 
@@ -438,6 +457,23 @@ DROPPED_BY_LATER_MIGRATIONS = frozenset({"user_api_keys", "project_api_keys"})
 ADDED_BY_LATER_MIGRATIONS = {"system_settings": ("key", {"models.selection_backfill"})}
 
 
+def _rewritten_by_later_migrations(table, row):
+    """``row`` as a migration published after the capture rewrites it on purpose.
+
+    0587 makes a project's network optional: a project stored with the old
+    column default ``internet-only`` becomes NULL (it follows the
+    installation's default), and the UPDATE moves its ``updated_at`` through
+    the table's trigger. Applied to both sides of the comparison, so every
+    other column of such a project, and every column of a project with a
+    chosen network, must still be unchanged.
+    """
+
+    if table == "projects" and row.get("network_tier") in (None, "internet-only"):
+        row = {key: value for key, value in row.items() if key != "updated_at"}
+        row["network_tier"] = None
+    return row
+
+
 def _project(before, after):
     """``after`` restricted to the tables and columns ``before`` had."""
 
@@ -452,7 +488,12 @@ def _project(before, after):
         projected[table] = (
             columns,
             sorted(
-                ({key: row[key] for key in columns} for row in rows),
+                (
+                    _rewritten_by_later_migrations(
+                        table, {key: row[key] for key in columns}
+                    )
+                    for row in rows
+                ),
                 key=lambda row: json.dumps(row, sort_keys=True),
             ),
         )
@@ -463,7 +504,10 @@ def _sorted(data):
     return {
         table: (
             columns,
-            sorted(rows, key=lambda row: json.dumps(row, sort_keys=True)),
+            sorted(
+                (_rewritten_by_later_migrations(table, row) for row in rows),
+                key=lambda row: json.dumps(row, sort_keys=True),
+            ),
         )
         for table, (columns, rows) in data.items()
         if table not in DROPPED_BY_LATER_MIGRATIONS

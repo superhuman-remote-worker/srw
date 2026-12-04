@@ -39,7 +39,7 @@ import {WorkspaceChoice, WorkspaceBinding} from '../../core/models/workspace-tem
 import {WorkspacePickerComponent} from '../agent-settings/workspace-picker.component';
 import {DatasourcesGroupComponent} from '../agent-settings/datasources-group.component';
 import {choiceRequestFields} from '../workspaces/workspace-template-utils';
-import {Expert, Project, EligibleDatasource} from '../../core/models/api.model';
+import {Expert, Project, EligibleDatasource, NetworkDefaults, NetworkTier} from '../../core/models/api.model';
 import {CronPreviewComponent} from './cron-preview.component';
 import {EscapeHatchPanelComponent} from './escape-hatch-panel.component';
 
@@ -58,6 +58,12 @@ interface EditorState {
   connectorAliases: Record<string, string>;
   primaryConnectorId: string;
   workspaceChoice: WorkspaceChoice;
+  /** The Network select's value; null is the default. */
+  networkTier: NetworkTier | null;
+  /** The automation's own network when the editor opened (null: none, or a
+   *  new automation). A save sends `network_tier` only when the select moved
+   *  off it, so an unrelated edit neither re-checks nor drops it. */
+  storedNetworkTier: NetworkTier | null;
   id: string | null;
   name: string;
   description: string;
@@ -123,6 +129,11 @@ export class AutomationsPageComponent implements OnInit {
   readonly connectorContext = signal('');
   private connectorRequest = 0;
   private editorGeneration = 0;
+  /** The Network default and choices without a project (the installation's),
+   *  from the job form's preview. With a project the picker reads that
+   *  project's own, so this stays unused there. */
+  readonly networkPreview = signal<NetworkDefaults | null>(null);
+  private networkPreviewFor = -1;
   readonly livePicker = viewChild<DatasourcesGroupComponent>('livePicker');
   readonly additionalPicker = viewChild<DatasourcesGroupComponent>('additionalPicker');
   readonly liveConnectors = computed(() => this.connectors().filter((c) => c.type === 'gpt_live_sip'));
@@ -192,6 +203,20 @@ export class AutomationsPageComponent implements OnInit {
     return (
       this.connectors().find((c) => c.id === id)?.name ?? (id ? this.lineNames()[id] : undefined) ?? id ?? ''
     );
+  }
+
+  /** Only a live trigger offers the Network (the workspace picker carries it),
+   *  and only one without a project needs this read; once per editor. */
+  private loadNetworkPreview(): void {
+    const current = this.editor();
+    if (!current || current.triggerType !== 'live' || current.projectId) return;
+    const generation = this.editorGeneration;
+    if (this.networkPreviewFor === generation) return;
+    this.networkPreviewFor = generation;
+    this.networkPreview.set(null);
+    this.api.previewToolGroups({expert_type: 'worker', project_id: null}).subscribe((preview) => {
+      if (generation === this.editorGeneration) this.networkPreview.set(preview?.network ?? null);
+    });
   }
 
   /** The caller's phone lines by id, for list rows whose line is scoped to a
@@ -375,6 +400,8 @@ export class AutomationsPageComponent implements OnInit {
         connectorAliases: Object.fromEntries(Object.entries(automation.job_shape?.execution?.connectors ?? {}).map(([alias, c]) => [c.ref.uid, alias])),
         primaryConnectorId: automation.trigger_connector_id ?? automation.job_shape?.execution?.connectors?.[automation.job_shape?.primary_connector ?? '']?.ref.uid ?? '',
         workspaceChoice: workspaceChoiceOf(automation.job_shape?.workspace),
+        networkTier: automation.job_shape?.network_tier ?? null,
+        storedNetworkTier: automation.job_shape?.network_tier ?? null,
         id: automation.id,
         name: automation.name,
         description: automation.description ?? '',
@@ -400,6 +427,8 @@ export class AutomationsPageComponent implements OnInit {
         connectorAliases: {},
         primaryConnectorId: '',
         workspaceChoice: {kind: 'default'},
+        networkTier: null,
+        storedNetworkTier: null,
         id: null,
         name: '',
         description: '',
@@ -418,6 +447,7 @@ export class AutomationsPageComponent implements OnInit {
         showAdvanced: false,
       });
     }
+    this.loadNetworkPreview();
   }
 
   closeEditor(): void {
@@ -436,6 +466,7 @@ export class AutomationsPageComponent implements OnInit {
     this.connectorContext.set(`automation:${++this.editorGeneration}`);
     this.editor.set({...current, projectId});
     this.loadConnectors(projectId);
+    this.loadNetworkPreview();
   }
 
   updateEditor<K extends keyof EditorState>(field: K, value: EditorState[K]): void {
@@ -443,6 +474,7 @@ export class AutomationsPageComponent implements OnInit {
     if (!current) return;
     if (field === 'triggerType' && current.mode === 'edit') return;
     this.editor.set({...current, [field]: value});
+    if (field === 'triggerType') this.loadNetworkPreview();
   }
 
   saveEditor(): void {
@@ -476,6 +508,11 @@ export class AutomationsPageComponent implements OnInit {
       const bindings = connectorBindings(e.connectorIds, this.connectors(), e.connectorAliases);
       body.primary_connector = bindings.aliases[e.primaryConnectorId];
       body.job_shape = {execution: {connectors: bindings.connectors}, ...choiceRequestFields(e.workspaceChoice)};
+      // A create sends a chosen network; an edit sends a changed one, null
+      // removing the automation's own (back to the project's default).
+      if (e.mode === 'create' ? e.networkTier !== null : e.networkTier !== e.storedNetworkTier) {
+        body.network_tier = e.networkTier;
+      }
     } else {
       body.cron_expr = cron;
       body.timezone = e.timezone;

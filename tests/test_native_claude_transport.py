@@ -8,6 +8,7 @@ knowledge-base/knowledge/issues/website_demo_findings_2026_10_11.md, F1.
 
 import dataclasses
 import json
+from types import SimpleNamespace
 
 import pytest
 from langchain_anthropic import ChatAnthropic
@@ -130,6 +131,78 @@ class TestRequest:
         assert "thinking" not in payload
         for sampling in ("temperature", "top_p", "top_k"):
             assert _sampling(payload, sampling) is None, sampling
+
+
+class TestPromptCache:
+    """Claude on an Anthropic key asks for the API's automatic prompt cache.
+
+    The field is the request's only cache marker: Anthropic caches nothing
+    unless asked, and on 2026-12-01 an Opus session on an Anthropic key sent
+    340k input tokens over 8 calls with none read from cache.
+    """
+
+    @staticmethod
+    def _direct(model="claude-opus-5-5", **overrides) -> loader.LLMConfig:
+        fields = dict(provider="anthropic", base_url=None, api_key="sk-ant-test")
+        fields.update(overrides)
+        return _config(model=model, **fields)
+
+    @pytest.mark.parametrize(
+        "model", ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+    )
+    def test_claude_on_an_anthropic_key_asks_for_the_automatic_cache(self, model):
+        payload = _payload(loader.create_llm(self._direct(model=model)))
+
+        assert payload["cache_control"] == {"type": "ephemeral"}
+        assert payload["model"] == model
+
+    def test_the_marker_stays_top_level_on_every_message_shape(self):
+        llm = loader.create_llm(self._direct())
+        payload = llm._get_request_payload(
+            [
+                HumanMessage("list the files"),
+                AIMessage(
+                    content="",
+                    tool_calls=[{"id": "t1", "name": "ls", "args": {}}],
+                ),
+                ToolMessage("a.txt", tool_call_id="t1"),
+            ]
+        )
+
+        assert payload["cache_control"] == {"type": "ephemeral"}
+        assert "cache_control" not in json.dumps(payload["messages"])
+
+    def test_a_pinned_endpoint_asks_for_it_too(self, monkeypatch):
+        pin = SimpleNamespace(sha256="ab" * 32)
+        monkeypatch.setattr(loader, "_endpoint_tls_pin", lambda config: pin)
+        captured = {}
+
+        class _Pinned(ChatAnthropic):
+            def __init__(self, *, tls_pin, **kwargs):
+                captured.update(kwargs)
+                super().__init__(**kwargs)
+
+        monkeypatch.setattr(
+            "shared.runtime.llm.pinned_anthropic.PinnedChatAnthropic", _Pinned
+        )
+        loader.create_llm(self._direct(base_url="https://claude-gateway.invalid"))
+
+        assert captured["model_kwargs"] == {"cache_control": {"type": "ephemeral"}}
+
+    def test_the_subscription_proxy_places_its_own_breakpoints(self):
+        payload = _payload(loader.create_llm(_config()))
+
+        assert "cache_control" not in payload
+
+    def test_a_non_claude_model_on_the_anthropic_shape_asks_for_nothing(self):
+        config = _config(
+            model="muse-spark-1.3-contributor",
+            provider="anthropic",
+            base_url="https://api.meta.ai",
+        )
+        payload = _payload(loader._create_anthropic_llm(config))
+
+        assert "cache_control" not in payload
 
 
 class TestReplayHygiene:

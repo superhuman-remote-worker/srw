@@ -61,6 +61,10 @@ class PinnedSessionMutationTarget(NamedTuple):
     process_generation: str
     runtime_generation: str
     attach_token: str
+    #: What the session agent Pod's containers ran from, in the attestation's
+    #: own read, when the caller asked (``observations=``): the run record of
+    #: an attach. Empty otherwise and for a pool process without a Pod.
+    image_observations: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,10 +111,17 @@ def agent_process_generation(agent: Mapping[str, Any]) -> str:
 async def attest_pinned_session_mutation_pod(
     *,
     binding: PinnedSessionBinding,
+    observations: list[Any] | None = None,
     dependencies: PinnedSessionMutationTargetDependencies,
 ) -> bool:
-    """Prove the exact namespace/Pod coordinate selected by PostgreSQL."""
+    """Prove the exact namespace/Pod coordinate selected by PostgreSQL.
 
+    ``observations``, when given, is filled from the same Pod read with the
+    image each container reports (the provisioners'
+    ``attest_pinned_session_recipient``); it is passed on only then.
+    """
+
+    extra = {} if observations is None else {"observations": observations}
     if binding.agent_hostname == f"persistent-{binding.thread_id[:12]}":
         return (
             await dependencies.persistent_provisioner.attest_pinned_session_recipient(
@@ -120,6 +131,7 @@ async def attest_pinned_session_mutation_pod(
                 expected_pod_uid=binding.pod_uid,
                 expected_pod_ip=binding.pod_ip,
                 namespace=binding.pod_namespace,
+                **extra,
             )
         )
     return await dependencies.agent_provisioner.attest_pinned_session_recipient(
@@ -130,6 +142,7 @@ async def attest_pinned_session_mutation_pod(
         expected_pod_ip=binding.pod_ip,
         authority_kind=binding.pod_authority_kind,
         namespace=binding.pod_namespace,
+        **extra,
     )
 
 
@@ -173,8 +186,13 @@ async def prepare_pinned_session_mutation_target(
     attach_token: str,
     dependencies: PinnedSessionMutationTargetDependencies,
     required_capability: str | None = None,
+    observations: list[Any] | None = None,
 ) -> PinnedSessionMutationTarget | None:
-    """Resolve one exact registered process before delivering session state."""
+    """Resolve one exact registered process before delivering session state.
+
+    ``observations``: see :func:`attest_pinned_session_mutation_pod`; the
+    target carries what the accepted read reported.
+    """
 
     store = dependencies.store
     agent = await store.get_agent(agent_id)
@@ -241,9 +259,12 @@ async def prepare_pinned_session_mutation_target(
         and observed_thread in {None, "", thread_id}
     ):
         return None
-    if (
-        binding is not None
-        and not await dependencies.attest_pinned_session_mutation_pod(binding=binding)
+    if binding is not None and not await (
+        dependencies.attest_pinned_session_mutation_pod(binding=binding)
+        if observations is None
+        else dependencies.attest_pinned_session_mutation_pod(
+            binding=binding, observations=observations
+        )
     ):
         return None
 
@@ -259,6 +280,7 @@ async def prepare_pinned_session_mutation_target(
             "expected_pod_uid": pod_uid,
             "expected_process_generation": process_generation,
         },
+        image_observations=tuple(observations or ()),
     )
     return (
         target

@@ -612,6 +612,54 @@ kubectl --context k3d-srw --namespace kube-system \
   rollout restart deployment/traefik
 ```
 
+### Workspaces don't start after restarting k3d or Docker
+
+After `k3d cluster stop` and `start`, or a Docker restart, the k3d node can
+come back on another Docker IP. K3s's network-policy controller then starts
+with the old address, installs no rules for pods and enforces nothing,
+without an error. Every container workspace then fails to start after 60
+seconds: the workspace pod's `canary-wait` init container exits with code 1
+and `the default deny is not enforced`, and the job or session reports that
+the cluster did not enforce the workspace's network policy
+(`network_policy_unenforced`). Restart the node container; it keeps its
+address and the rules come back:
+
+```bash
+docker restart k3d-srw-server-0
+```
+
+Keep the check on, as the local values do. `workspace.networkPolicy.startupGate.enabled: false`
+is only for working without enforcement on purpose. See
+[The start-up check](security-model.md#the-start-up-check).
+
+### Jobs fail with "Workspace container could not be created" after changing networks
+
+The k3d node keeps the DNS servers your machine had when the cluster started.
+After a move to another network (a VPN, another Wi-Fi) they may be
+unreachable. Names inside the cluster still resolve, but every lookup that
+needs the upstream waits for seconds, and enough of them hold up the
+orchestrator's other lookups, the database's included. Jobs then fail with
+"Workspace container could not be created", new sessions answer errors, and
+the orchestrator log shows a `TimeoutError` from a database connect although
+PostgreSQL is healthy. Check a lookup from the orchestrator pod:
+
+```bash
+kubectl --context=k3d-srw -n srw exec deploy/srw-orchestrator -c orchestrator -- \
+  python -c "import socket,time;t=time.time();socket.getaddrinfo('example.org',443);print(round(time.time()-t,2))"
+```
+
+An answer after several seconds, or an error, is this problem. Restart the
+node container so that it reads the current DNS servers:
+
+```bash
+docker restart k3d-srw-server-0
+```
+
+Or, without a restart, point the cluster resolver at public DNS servers: in
+the `coredns` ConfigMap in `kube-system`, change `forward . /etc/resolv.conf`
+to `forward . 1.1.1.1 9.9.9.9`. K3s restores its own version at the next node
+restart.
+
 ### Login loops between Cockpit and Keycloak
 
 The local overlay uses same-origin API routing so the BFF session cookie is

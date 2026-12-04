@@ -56,6 +56,7 @@ from orchestrator.services.thread_control_inbox import (
 from orchestrator.services.thread_mount_rows import durable_project_ids
 from orchestrator.services.thread_projection import redact_thread_metadata
 from orchestrator.services.vm_idle_public import read_vm_idle_states
+from orchestrator.services.workspace_defaults_resolution import network_source
 from shared.workspace_upgrade import WORKSPACE_UPGRADE_VERB
 
 logger = logging.getLogger(__name__)
@@ -115,6 +116,11 @@ async def get_thread(
     store = dependencies.store
     user, thread = await dependencies.require_thread_owner(request, store, thread_id)
     result = redact_thread_metadata(dict(thread))
+    # The network the session was created with (its column) and where it came
+    # from (the server-owned workspace_sources record); both null for a session
+    # created before sessions had a network of their own.
+    result["network_tier"] = thread.get("network_tier")
+    result["network_tier_source"] = network_source(thread.get("metadata"))
     creations = {}
     if getattr(store, "supports_vm_creation_retry", False):
         from orchestrator.services.vm_creation_owner_view import thread_creation_views
@@ -139,6 +145,10 @@ async def get_thread(
         if thread.get("status") in {"ended", "suspended"}
         else creations.get(UUID(thread_id))
     )
+    # When the session's latest container workspace saw its network policy
+    # in force before anything of it ran.
+    checks = await store.container_workspace_network_checks("thread", [thread_id])
+    result["workspace_network_verified_at"] = checks.get(UUID(thread_id))
     result["workspace_upgrade"] = (
         None
         if thread.get("status") in {"ended", "suspended"}

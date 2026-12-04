@@ -363,6 +363,7 @@ def _workspace_manifest():
         memory="1Gi",
         cpu_limit="2000m",
         memory_limit="4Gi",
+        network_tier="internet-only",
     )
 
 

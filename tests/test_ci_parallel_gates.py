@@ -16,10 +16,14 @@ def test_parallel_jobs_preserve_publication_gates(branch):
         "jobs"
     ]
     python = jobs["test-python-shards"]
-    assert python["strategy"] == {"fail-fast": False, "matrix": {"shard": [0, 1]}}
+    assert python["strategy"] == {
+        "fail-fast": False,
+        "matrix": {"shard": [0, 1, 2, 3, 4, 5]},
+    }
     run = next(s["run"] for s in python["steps"] if s.get("name") == "Run tests")
     assert "scripts/pytest_shard.py" in run
-    assert "--index ${{ matrix.shard }} --count 2" in run
+    # The shard count must equal the matrix, or files fall between shards.
+    assert "--index ${{ matrix.shard }} --count 6" in run
     assert "test-python-shards" in jobs["test-python"]["needs"]
     assert "always()" in jobs["test-python"]["if"]
     gate = jobs["test-cockpit"]
@@ -95,3 +99,56 @@ def test_all_stage1_writers_record_the_same_input_identity():
         text = (ROOT / ".github/workflows" / workflow).read_text()
         assert "python3 ../../scripts/vm_stage1_image.py" in text
         assert '--build-arg "SRW_STAGE1_INPUTS=${STAGE1_INPUTS}"' in text
+
+
+@pytest.mark.parametrize("branch", ["main", "develop"])
+def test_every_shard_partitions_with_the_one_weights_file_of_its_run(branch):
+    """Shards that weigh files differently partition differently: a test file
+    then runs in two shards or in none, and every shard still passes."""
+    jobs = yaml.safe_load((ROOT / f".github/workflows/{branch}.yml").read_text())[
+        "jobs"
+    ]
+    weights = jobs["pytest-weights"]
+    assert weights["permissions"] == {"contents": "read", "actions": "read"}
+    merge = next(
+        s for s in weights["steps"] if "pytest_recent_timings.py" in s.get("run", "")
+    )
+    assert "--output pytest-weights/pytest_file_timings.json" in merge["run"]
+    upload = next(
+        s["with"]
+        for s in weights["steps"]
+        if s.get("uses", "").startswith("actions/upload-artifact@")
+    )
+    # One stable name: a rerun of failed shards must find this run's file.
+    assert upload["name"] == "pytest-weights"
+    assert upload["overwrite"] is True
+    assert upload["if-no-files-found"] == "error"
+
+    python = jobs["test-python-shards"]
+    assert "pytest-weights" in python["needs"]
+    # No always(): a missing weights file skips the shards, and test-python
+    # turns red instead of shards partitioning without it.
+    assert "always()" not in python.get("if", "")
+    download = next(
+        s["with"]
+        for s in python["steps"]
+        if s.get("uses", "").startswith("actions/download-artifact@")
+    )
+    assert download == {"name": "pytest-weights", "path": "pytest-weights"}
+    run = next(s["run"] for s in python["steps"] if s.get("name") == "Run tests")
+    assert "--timings pytest-weights/pytest_file_timings.json" in run
+
+
+def test_develop_shards_upload_the_durations_the_next_runs_weigh_with():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/develop.yml").read_text())["jobs"]
+    uploads = [
+        s["with"]
+        for s in jobs["test-python-shards"]["steps"]
+        if s.get("uses", "").startswith("actions/upload-artifact@")
+    ]
+    small = next(u for u in uploads if u["name"].startswith("python-file-timings-"))
+    # scripts/pytest_recent_timings.py parses the attempt from this name.
+    assert small["name"] == (
+        "python-file-timings-${{ matrix.shard }}-${{ github.run_attempt }}"
+    )
+    assert small["path"].endswith("/file-timings.json")

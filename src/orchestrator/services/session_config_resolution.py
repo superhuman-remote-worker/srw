@@ -90,6 +90,7 @@ from orchestrator.services.session_tool_policy import (
     session_tool_group_disabled_markers,
 )
 from orchestrator.services.manifest_execution_snapshot import (
+    RUN_RECORD_EXECUTION_STATUS_KEY,
     apply_srw_delivery_bindings,
     read_execution,
     srw_snapshot_config,
@@ -595,6 +596,8 @@ async def resolve_session_config(
             }
             if status is not None:
                 status["state"] = "ok"
+                # The row this delivery was built from, for the run record.
+                status[RUN_RECORD_EXECUTION_STATUS_KEY] = execution
             return delivered
         except GrantDenied as denied:
             if status is not None:

@@ -225,6 +225,164 @@ async def test_real_vm_start_dispatch_posts_accepted_receipt(
 
 
 @pytest.mark.asyncio
+async def test_each_vm_delivery_writes_one_run_record_start(
+    db, monkeypatch, bundle_env
+):  # noqa: F811
+    """Run record WP4: one start row per accepted delivery, VM path included,
+    with the claim's dispatch authority as its key and the delivery intent,
+    the VM's identities and its prepared disk in the row."""
+    from dataclasses import fields
+
+    from agent.api.models import JobStartRequest
+    from agent.api.pinned_delivery import accepted_pinned_job_delivery
+    from orchestrator.database.repositories.run_record_starts import (
+        RunRecordStartsRepository,
+    )
+    from orchestrator.services import run_record_capture, run_record_starts
+    from orchestrator.services.job_control_delivery import (
+        JobDeliveryDependencies,
+        dispatch_job_to_agent,
+    )
+    from orchestrator.services.job_start_bundle import build_job_start_request
+
+    await _schema(db)
+    monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "true")
+    monkeypatch.setenv("VM_LIFECYCLE_HMAC_SECRET", "x" * 64)
+    owner, agent_id, generation, pod_uid, _ = await _pinned_claim(db)
+    recipient = PinnedJobRecipient(
+        expected_agent_id=str(agent_id),
+        expected_pod_uid=str(pod_uid),
+        expected_process_generation=str(generation),
+        expected_job_id=str(owner),
+    )
+    disk = "registry.example/srw-vm@sha256:" + "d" * 64
+    job = _bundle_job(
+        backend="vm", id=str(owner), runtime_kind="srw", execution_lane="pinned"
+    )
+    job["context"]["vm"] = {
+        **READY_VM,
+        "provision_generation": "22222222-2222-2222-2222-222222222222",
+        "ssh_ready_source": "provisioner_probe",
+        "vm_uid": "vm-uid-1",
+        "preparation": {"baseImage": disk},
+    }
+    gathered = run_record_capture.StartFacts()
+    bundle = await build_job_start_request(
+        job, dependencies=_start_bundle_deps(), run_record=gathered
+    )
+    assert gathered.delivery_path is not None
+
+    async def build(_job, *, persist_dispatch_state, run_record):
+        # The facts the real build gathered for this bundle.
+        for item in fields(gathered):
+            setattr(run_record, item.name, getattr(gathered, item.name))
+        return bundle
+
+    class AcceptedAgent:
+        def __init__(self):
+            self.state = SimpleNamespace()
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, url, json):
+            receipt = accepted_pinned_job_delivery(
+                JobStartRequest.model_validate(json), self.state, retry=False
+            )
+            return SimpleNamespace(status_code=202, json=lambda: receipt)
+
+    store = SimpleNamespace(
+        acquire=db.acquire,
+        prepare_pinned_job_delivery=db.prepare_pinned_job_delivery,
+        confirm_pinned_job_dispatch=db.confirm_pinned_job_dispatch,
+        managed_repository_authorities_are_current=AsyncMock(return_value=True),
+        heartbeat=db.heartbeat,
+    )
+    values = {
+        field: MagicMock() for field in JobDeliveryDependencies.__dataclass_fields__
+    }
+    values.update(
+        store=store,
+        logger=logging.getLogger(__name__),
+        completion_commands_enabled=lambda: True,
+        pause_pending_job_ids=set(),
+        prepare_job_workspace_runtime=AsyncMock(
+            side_effect=lambda job: ("proceed", job, None)
+        ),
+        attest_pinned_k8s_job_workspace=AsyncMock(side_effect=lambda job: (job, None)),
+        build_job_start_request=build,
+        pinned_k8s_job_workspace_authority_is_current=AsyncMock(return_value=True),
+        prepare_pinned_job_mutation_target=AsyncMock(
+            return_value=SimpleNamespace(
+                agent={"pod_ip": "10.0.0.2", "pod_port": 8001},
+                recipient=recipient,
+                capabilities={},
+            )
+        ),
+        redispatch_livelock_trip=lambda _job: None,
+        bind_log_context=lambda **_kwargs: None,
+        reset_log_context=lambda _token: None,
+        http_client_factory=lambda **_kwargs: AcceptedAgent(),
+    )
+    dependencies = JobDeliveryDependencies(**values)
+    run_record_starts.reset_counters()
+
+    async def deliver():
+        assert await dispatch_job_to_agent(
+            job, {"id": str(agent_id), "pod_ip": "10.0.0.2"}, dependencies=dependencies
+        )
+        return await db.fetchval(
+            "SELECT context->'_workspace_dispatch_authority' FROM jobs WHERE id=$1",
+            owner,
+        )
+
+    first_marker = await deliver()
+    # The job is paused and claimed again: a second delivery, a second row.
+    await db.execute(
+        "UPDATE jobs SET status='paused',assigned_agent_id=NULL WHERE id=$1", owner
+    )
+    await db.execute(
+        "UPDATE agents SET status='ready',current_job_id=NULL WHERE id=$1", agent_id
+    )
+    assert await db.claim_job_for_agent(str(owner), str(agent_id))
+    second_marker = await deliver()
+
+    rows = await RunRecordStartsRepository(db.acquire).list_job_starts(owner)
+    assert [(row["lane"], row["start_kind"]) for row in rows] == [
+        ("pinned", "start"),
+        ("pinned", "start"),
+    ]
+    assert [row["start_key"] for row in rows] == [
+        run_record_starts.start_key(json.loads(first_marker)),
+        run_record_starts.start_key(json.loads(second_marker)),
+    ]
+    intents = [
+        str(row["id"])
+        for row in await db.fetch(
+            "SELECT id FROM pinned_job_deliveries WHERE job_id=$1 ORDER BY intent_at",
+            owner,
+        )
+    ]
+    assert [row["workspace"]["pinned_delivery_id"] for row in rows] == intents
+    for row in rows:
+        assert row["agent"]["ownership_confirmed"] is True
+        assert row["agent"]["process_generation"] == str(generation)
+        assert row["workspace"]["backend"] == "vm"
+        assert row["workspace"]["vm"]["provision_generation"] == (
+            "22222222-2222-2222-2222-222222222222"
+        )
+        assert row["workspace"]["vm"]["vm_uid"] == "vm-uid-1"
+        (disk_image,) = [i for i in row["images"] if i["role"] == "vm_disk"]
+        assert disk_image["digest"] == "sha256:" + "d" * 64
+        assert disk_image["source"] == "resolved"
+        assert row["delivery_path"] == gathered.delivery_path
+    assert run_record_starts.counters() == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("newer_group", [None, "feedback", "delegation", "both"])
 async def test_vm_resume_wire_accepts_exact_current_claim(
     db,

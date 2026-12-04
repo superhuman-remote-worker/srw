@@ -1,6 +1,7 @@
 import {afterEach, beforeAll, describe, expect, it} from 'vitest';
 import {Component, EventEmitter, Input, Output, Injector, runInInjectionContext, ɵresolveComponentResources} from '@angular/core';
-import {TestBed} from '@angular/core/testing';
+import {ComponentFixture, TestBed} from '@angular/core/testing';
+import {By} from '@angular/platform-browser';
 import {provideRouter} from '@angular/router';
 import {TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
 import {ChatEmptyStateComponent} from './chat-empty-state.component';
@@ -42,6 +43,10 @@ class WorkspacePickerStub {
   @Input() preview: unknown = null;
   @Input() choice: unknown = null;
   @Output() choiceChange = new EventEmitter<unknown>();
+  @Input() showNetwork = false;
+  @Input() networkPreview: unknown = null;
+  @Input() networkTier: unknown = null;
+  @Output() networkTierChange = new EventEmitter<unknown>();
 }
 
 function create() {
@@ -83,6 +88,10 @@ describe('ChatEmptyStateComponent variants', () => {
   afterEach(() => TestBed.resetTestingModule());
 
   async function render(inputs: Record<string, unknown>): Promise<HTMLElement> {
+    return (await mount(inputs)).nativeElement as HTMLElement;
+  }
+
+  async function mount(inputs: Record<string, unknown>): Promise<ComponentFixture<ChatEmptyStateComponent>> {
     TestBed.overrideComponent(ChatEmptyStateComponent, {
       remove: {imports: [AppSelectComponent, AppButtonComponent, WorkspacePickerComponent]},
       add: {imports: [SelectStub, ButtonStub, WorkspacePickerStub]},
@@ -112,7 +121,7 @@ describe('ChatEmptyStateComponent variants', () => {
     // The workspace picker sits in an @defer block; let it resolve and render.
     await fixture.whenStable();
     fixture.detectChanges();
-    return fixture.nativeElement as HTMLElement;
+    return fixture;
   }
 
   const text = (root: HTMLElement) => (root.textContent ?? '').replace(/\s+/g, ' ').trim();
@@ -176,6 +185,21 @@ describe('ChatEmptyStateComponent variants', () => {
     expect(text(root)).toContain('Your messages have not been sent');
     expect(root.querySelector('.draft-advanced')).toBeNull();
     expect(root.querySelector('.empty-mark')).toBeNull();
+  });
+
+  it("offers the draft's network beside its workspace, and passes a choice up", async () => {
+    const network = {effective: {tier: 'internet-only', source: 'project'}, installation: 'internet-only', choices: []};
+    const fixture = await mount({
+      variant: 'recovery', suggestions: [], networkTier: 'no-internet', networkPreview: network,
+    });
+    const picker = fixture.debugElement.query(By.directive(WorkspacePickerStub)).componentInstance as WorkspacePickerStub;
+    expect(picker.showNetwork).toBe(true);
+    expect(picker.networkTier).toBe('no-internet');
+    expect(picker.networkPreview).toBe(network);
+    const seen: unknown[] = [];
+    fixture.componentInstance.networkTierChanged.subscribe((tier) => seen.push(tier));
+    picker.networkTierChange.emit(null);
+    expect(seen).toEqual([null]);
   });
 
   it('keeps correction controls available when the new preview is refused', async () => {
