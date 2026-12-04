@@ -338,15 +338,19 @@ import {TranslocoPipe} from '@jsverse/transloco';
           </section>
         }
 
-        @if (dailyBars().length > 0) {
+        @if (dailyBars(); as d) {
           <section class="admin-section throughput">
             <h2 class="section-title">Job throughput</h2>
-            <div class="bar-chart">
-              @for (b of dailyBars(); track b.date) {
-                <div class="bar-col">
-                  <div class="bar-fill" [style.height.%]="b.height" [title]="b.date + ': ' + b.completed + ' completed'"></div>
-                  <span class="bar-label">{{ b.date.slice(5) }}</span>
+            <div class="bar-chart" [style.gap.px]="d.gap">
+              @for (b of d.bars; track b.date) {
+                <div class="bar-col" [title]="b.date + ': ' + b.completed + ' completed'">
+                  <div class="bar-fill" [style.height.%]="b.height"></div>
                 </div>
+              }
+            </div>
+            <div class="bar-axis">
+              @for (l of d.labels; track l.text) {
+                <span class="bar-label" [style.left.%]="l.pct">{{ l.text }}</span>
               }
             </div>
           </section>
@@ -688,18 +692,18 @@ import {TranslocoPipe} from '@jsverse/transloco';
       .bar-chart {
         display: flex;
         align-items: flex-end;
-        gap: 4px;
         height: 120px;
         padding-top: 8px;
       }
+      /* Columns shrink to whatever the box allows (90 days included); the
+         dates live on their own axis below, so they never set a bar's width. */
       .bar-col {
-        flex: 1;
+        flex: 1 1 0;
+        min-width: 0;
+        height: 100%;
         display: flex;
         flex-direction: column;
-        align-items: center;
-        height: 100%;
         justify-content: flex-end;
-        gap: 4px;
       }
       .bar-fill {
         width: 100%;
@@ -707,11 +711,6 @@ import {TranslocoPipe} from '@jsverse/transloco';
         background: var(--accent-color);
         border-radius: var(--radius-tag) var(--radius-tag) 0 0;
         transition: height 0.2s;
-      }
-      .bar-label {
-        font-size: 10px;
-        color: var(--text-muted);
-        white-space: nowrap;
       }
       .fleet-list {
         display: flex;
@@ -800,12 +799,14 @@ import {TranslocoPipe} from '@jsverse/transloco';
       .ts-svg rect:hover {
         opacity: 0.82;
       }
-      .ts-xaxis {
+      .ts-xaxis,
+      .bar-axis {
         position: relative;
         height: 14px;
         margin-top: 6px;
       }
-      .ts-xlabel {
+      .ts-xlabel,
+      .bar-label {
         position: absolute;
         transform: translateX(-50%);
         font-size: 10px;
@@ -930,14 +931,6 @@ import {TranslocoPipe} from '@jsverse/transloco';
         .ts-side {
           flex: 1 1 100%;
         }
-        /* The nowrap date labels set each bar's min width, so two weeks of
-           bars can't fit — scroll the chart like the tables. */
-        .bar-chart {
-          overflow-x: auto;
-        }
-        .bar-col {
-          min-width: 34px;
-        }
       }
     `,
   ],
@@ -1045,12 +1038,48 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
     (this.summary()?.by_category ?? []).reduce((s, r) => s + r.events, 0));
 
   readonly daily = signal<DailyStatistics[]>([]);
+  /** One column per calendar day of the stats window, oldest on the left.
+   * The API returns only the days that had jobs, newest first, so the days in
+   * between are filled with zero to keep the axis a time axis. Days are UTC,
+   * as the database's DATE(created_at) is. */
   readonly dailyBars = computed(() => {
     const d = this.daily();
+    if (!d.length) return null;
+    const DAY = 86_400_000;
+    const dayMs = (iso: string) => Date.parse(`${iso.slice(0, 10)}T00:00:00Z`);
+    const completedByDay = new Map(d.map((x) => [x.date.slice(0, 10), x.jobs_completed]));
+    const known = [...completedByDay.keys()].map(dayMs).filter((t) => !Number.isNaN(t));
+    const today = dayMs(new Date().toISOString());
+    // The query reaches back N×24h from now, so its oldest day can be a
+    // partial one just before the window's first full day: keep it.
+    const start = Math.min(today - (this.currentStatsDays() - 1) * DAY, ...known);
+    const end = Math.max(today, ...known);
+    const days: string[] = [];
+    for (let t = start; t <= end; t += DAY) days.push(new Date(t).toISOString().slice(0, 10));
     const max = Math.max(1, ...d.map((x) => x.jobs_completed));
-    return d.map((x) => ({date: x.date, completed: x.jobs_completed,
-      height: (x.jobs_completed / max) * 100}));
+    const bars = days.map((date) => {
+      const completed = completedByDay.get(date) ?? 0;
+      return {date, completed, height: (completed / max) * 100};
+    });
+    const gap = days.length > 60 ? 1 : days.length > 20 ? 2 : 4;
+    return {bars, labels: this.axisLabels(days, 7), gap};
   });
+
+  /** Up to `want` evenly spaced `MM-DD` labels for a row of equal-width day
+   * columns, each placed at its column's centre (percent of the row). */
+  private axisLabels(days: string[], want: number): {pct: number; text: string}[] {
+    const n = Math.min(want, days.length);
+    const step = (days.length - 1) / Math.max(1, n - 1);
+    const labels: {pct: number; text: string}[] = [];
+    const seen = new Set<number>();
+    for (let i = 0; i < n; i++) {
+      const idx = Math.round(i * step);
+      if (seen.has(idx)) continue;
+      seen.add(idx);
+      labels.push({pct: ((idx + 0.5) / days.length) * 100, text: days[idx].slice(5)});
+    }
+    return labels;
+  }
 
   readonly modelRows = computed(() => (this.usage.breakdown('model')?.rows ?? []).map((r) => ({
     label: r.label,
@@ -1198,16 +1227,7 @@ export class AdminUsageComponent implements OnInit, OnDestroy {
       }
     });
 
-    const want = Math.min(6, days.length);
-    const step = (days.length - 1) / Math.max(1, want - 1);
-    const xLabels: {pct: number; text: string}[] = [];
-    const seen = new Set<number>();
-    for (let i = 0; i < want; i++) {
-      const idx = Math.round(i * step);
-      if (seen.has(idx)) continue;
-      seen.add(idx);
-      xLabels.push({pct: ((idx + 0.5) / days.length) * 100, text: days[idx].slice(5)});
-    }
+    const xLabels = this.axisLabels(days, 6);
     const grid = [0.25, 0.5, 0.75].map((f) => f * H);
 
     return {bars, xLabels, grid, legend, grandTotal, grandLabel: this.fmtShort(grandTotal)};
