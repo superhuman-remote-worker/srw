@@ -693,7 +693,10 @@ class TestList:
         assert response.status_code == 200
         assert response.json() == {"threads": []}
         deps.store.list_threads.assert_awaited_once_with(
-            user_id=USER["id"], project_id="p-1", status="ended"
+            user_id=USER["id"],
+            project_id="p-1",
+            status="ended",
+            include_other_users=False,
         )
         deps.store.container_workspace_creation_views.assert_awaited_once_with(
             "thread", []
