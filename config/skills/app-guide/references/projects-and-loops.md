@@ -49,7 +49,12 @@ The project page has tabs:
   only when something genuinely needs the user.
 - **Settings** — rename, default agent config, memory sharing across jobs, a
   link to the project's cloud folder under **Cloud Storage**, archive/delete.
-  Workspace network access is admin-controlled.
+  **Network** sets the default network for the project's new jobs and
+  sessions: **Installation default**, **No internet**, **Internet only** or
+  **Home LAN allowed**. An owner may choose the installation's default or a
+  narrower network; only an administrator may choose a wider one. A change
+  applies to new jobs and sessions only, and each job or session may still
+  choose a narrower network for itself.
 
 There is no read-only switch in Settings. What agents may do in the project's
 cloud folder is the folder's **Default access** on the **Connectors** tab under

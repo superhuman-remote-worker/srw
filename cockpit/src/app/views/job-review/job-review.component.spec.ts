@@ -9,6 +9,7 @@ import en from '../../../assets/i18n/en.json';
 import { Datasource, Job, PullRequestStatus } from '../../core/models/api.model';
 import { ApiService } from '../../core/services/api.service';
 import { DataService } from '../../core/services/data.service';
+import { UserService } from '../../core/services/user.service';
 import {
   JobReviewComponent,
   pullRequestFromJob,
@@ -212,12 +213,20 @@ describe('JobReviewComponent delivery section', () => {
   let fixture: ComponentFixture<JobReviewComponent>;
   let api: Record<string, ReturnType<typeof vi.fn>>;
   let router: {navigate: ReturnType<typeof vi.fn>};
+  // Who looks at the review and what their projects are; a test that cares
+  // sets these before it renders.
+  let viewer: {id: string; is_admin?: boolean} | null = {id: 'user-1'};
+  let memberships: {id: string; user_role?: 'viewer' | 'editor' | 'owner'}[] = [];
 
   beforeAll(async () => {
     await ɵresolveComponentResources(() => Promise.resolve(''));
   });
 
-  afterEach(() => TestBed.resetTestingModule());
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    viewer = {id: 'user-1'};
+    memberships = [];
+  });
 
   async function render(
     context: Job['context'] = JSON.stringify({
@@ -257,6 +266,7 @@ describe('JobReviewComponent delivery section', () => {
         access_lease_id: 'lease-1',
         code_server_url: 'https://example.test/api/ide/vm/proxy/_vm/lease-1/',
       })),
+      getProjects: vi.fn().mockReturnValue(of(memberships)),
     };
     router = {navigate: vi.fn().mockResolvedValue(true)};
 
@@ -271,6 +281,7 @@ describe('JobReviewComponent delivery section', () => {
       providers: [
         { provide: ApiService, useValue: api },
         { provide: DataService, useValue: { currentJobId: signal(JOB_ID) } },
+        { provide: UserService, useValue: { currentUser: signal(viewer) } },
         { provide: Router, useValue: router },
       ],
     });
@@ -353,6 +364,56 @@ describe('JobReviewComponent delivery section', () => {
 
     expect(text).toContain('Pull request #1 · Status unavailable');
     expect(fixture.componentInstance.pullRequest()?.url).toBe(PR_URL);
+  });
+
+  it('offers a project viewer no approve, continue or feedback', async () => {
+    memberships = [{id: 'project-1', user_role: 'viewer'}];
+    const root = await render(undefined, OPEN_STATUS, undefined, {
+      project_id: 'project-1',
+      user_id: 'someone-else',
+    });
+
+    expect(root.querySelector('[data-testid="review-viewer-hint"]')?.textContent).toContain(
+      "Only the job's owner and project editors",
+    );
+    const text = (root.textContent ?? '').replace(/\s+/g, ' ');
+    expect(text).not.toContain('or continue with feedback');
+    expect(text).not.toContain('Approve');
+  });
+
+  it('offers a project viewer no IDE and no cloud export, and an editor both', async () => {
+    // A job in review with a repository: the IDE button and the cloud export
+    // are both on offer to whoever may change the job.
+    const job = {project_id: 'project-1', user_id: 'someone-else'};
+
+    memberships = [{id: 'project-1', user_role: 'viewer'}];
+    let root = await render(undefined, OPEN_STATUS, undefined, job);
+    let text = (root.textContent ?? '').replace(/\s+/g, ' ');
+    expect(text).not.toContain('Open in Web IDE');
+    expect(root.querySelector('[data-testid="review-export"]')).toBeNull();
+
+    TestBed.resetTestingModule();
+    memberships = [{id: 'project-1', user_role: 'editor'}];
+    root = await render(undefined, OPEN_STATUS, undefined, job);
+    text = (root.textContent ?? '').replace(/\s+/g, ' ');
+    expect(text).toContain('Open in Web IDE');
+    expect(root.querySelector('[data-testid="review-export"]')).not.toBeNull();
+  });
+
+  it.each([
+    ['a project editor', {id: 'user-1'}, 'editor', 'someone-else'],
+    ['the job owner who only views the project', {id: 'user-1'}, 'viewer', 'user-1'],
+    ['an admin', {id: 'user-1', is_admin: true}, 'viewer', 'someone-else'],
+  ] as const)('offers the review actions to %s', async (_who, user, role, jobOwner) => {
+    viewer = user;
+    memberships = [{id: 'project-1', user_role: role}];
+    const root = await render(undefined, OPEN_STATUS, undefined, {
+      project_id: 'project-1',
+      user_id: jobOwner,
+    });
+
+    expect(root.querySelector('[data-testid="review-viewer-hint"]')).toBeNull();
+    expect((root.textContent ?? '').replace(/\s+/g, ' ')).toContain('or continue with feedback');
   });
 
   it('renders blocked/undelivered as distinct from completed or failed', async () => {

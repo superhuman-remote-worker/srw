@@ -157,25 +157,38 @@ async def thread_project_ids(
     return durable_project_ids(thread, legacy_mounts=mounts)
 
 
+def _build_payload(
+    dependencies: ThreadMountDependencies,
+    resolved: list[dict[str, Any]],
+    facts: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    # The run record's sink is passed on only when a delivery records one.
+    if facts is None:
+        return dependencies.build_datasources_payload(resolved)
+    return dependencies.build_datasources_payload(resolved, facts=facts)
+
+
 async def resolve_thread_datasources(
     thread: dict[str, Any],
     metadata: dict[str, Any],
     *,
     project_ids: list[str] | None = None,
+    facts: list[dict[str, Any]] | None = None,
     dependencies: ThreadMountDependencies,
 ) -> list[dict[str, Any]] | None:
     """Resolve and build datasource payload for a thread.
 
     ``project_ids`` is the canonical input — the caller's
     :func:`thread_project_ids`. ``metadata`` still carries the explicit
-    ``datasource_ids`` list.
+    ``datasource_ids`` list. ``facts`` is a run record's connector sink
+    (``build_datasources_payload``).
     """
     resolved = await dependencies.resolve_authorized_thread_datasources(
         thread,
         metadata.get("datasource_ids"),
         target_project_ids=project_ids,
     )
-    return dependencies.build_datasources_payload(resolved) if resolved else None
+    return _build_payload(dependencies, resolved, facts) if resolved else None
 
 
 async def resolve_thread_datasource_delivery(
@@ -183,6 +196,7 @@ async def resolve_thread_datasource_delivery(
     metadata: dict[str, Any],
     *,
     project_ids: list[str] | None = None,
+    facts: list[dict[str, Any]] | None = None,
     dependencies: ThreadMountDependencies,
 ) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]] | None]:
     """``(datasources, workspace_ssh_identities)`` from ONE authorization.
@@ -200,7 +214,7 @@ async def resolve_thread_datasource_delivery(
     if not resolved:
         return None, None
     return (
-        dependencies.build_datasources_payload(resolved),
+        _build_payload(dependencies, resolved, facts),
         dependencies.build_workspace_ssh_identities(resolved),
     )
 

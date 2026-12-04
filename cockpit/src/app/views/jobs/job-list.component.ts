@@ -16,6 +16,7 @@ import {DatePipe} from '@angular/common';
 import {ActivatedRoute, ParamMap, Router} from '@angular/router';
 import {ApiService} from '../../core/services/api.service';
 import {LiveSessionService} from '../../core/services/live-session.service';
+import {RunRecordDownloadService} from '../../core/services/run-record-download.service';
 import {DataService} from '../../core/services/data.service';
 import {UserService} from '../../core/services/user.service';
 import {environment} from '../../core/environment';
@@ -74,6 +75,8 @@ import {jobWorkspaceUrl} from '../../core/util/job-workspace-url';
 import {JOB_TITLE_MAX_LENGTH, jobDisplayName, jobMayStillBeNamed, jobNameSuggestion} from '../../core/util/job-name';
 import {plansInPhases} from '../../core/util/phases';
 import {AppInlineEditableTextComponent} from '../../ui/inline-editable-text';
+import {mayChangeJob, projectRoles} from '../../core/util/job-control';
+import {ProjectMemberRole} from '../../core/models/api.model';
 
 /**
  * Angular's ParamMap keeps repeated keys, which is how multi-value filters
@@ -321,13 +324,18 @@ export type {JobCloudAction};
                            the task text. The pencil renames; the task text is
                            untouched and stays in the panel below. -->
                       <span class="prompt-text" data-testid="job-name">
-                        <app-inline-editable-text
-                          [value]="jobName(row.job)"
-                          [editValue]="jobNameSuggestion(row.job)"
-                          [maxLength]="jobTitleMaxLength"
-                          [ariaLabel]="'common.rename' | transloco"
-                          (save)="onRenameJob(row.job, $event)"
-                        />
+                        @if (canChange(row.job)) {
+                          <app-inline-editable-text
+                            [value]="jobName(row.job)"
+                            [editValue]="jobNameSuggestion(row.job)"
+                            [maxLength]="jobTitleMaxLength"
+                            [ariaLabel]="'common.rename' | transloco"
+                            (save)="onRenameJob(row.job, $event)"
+                          />
+                        } @else {
+                          <!-- A project viewer reads: no pencil. -->
+                          {{ jobName(row.job) }}
+                        }
                       </span>
                     </div>
                     <div class="job-id" [style.padding-left.px]="row.isChild ? 16 : 0">
@@ -475,7 +483,7 @@ export type {JobCloudAction};
                         >
                           {{ 'jobs.action.review' | transloco }}
                         </app-button>
-                      } @else if (row.job.workspace_recovery?.retryable) {
+                      } @else if (row.job.workspace_recovery?.retryable && canChange(row.job)) {
                         <app-button
                           variant="success"
                           size="sm"
@@ -484,7 +492,7 @@ export type {JobCloudAction};
                         >
                           {{ 'jobs.action.retryRecovery' | transloco }}
                         </app-button>
-                      } @else if (!row.job.workspace_recovery && (!row.job.vm_creation || row.job.vm_creation.resumable) && !isBlockedUndelivered(row.job) && (row.job.status === 'failed' || row.job.status === 'cancelled' || row.job.status === 'paused' || row.job.status === 'created')) {
+                      } @else if (canChange(row.job) && !row.job.workspace_recovery && (!row.job.vm_creation || row.job.vm_creation.resumable) && !isBlockedUndelivered(row.job) && (row.job.status === 'failed' || row.job.status === 'cancelled' || row.job.status === 'paused' || row.job.status === 'created')) {
                         <app-button
                           variant="success"
                           size="sm"
@@ -510,17 +518,17 @@ export type {JobCloudAction};
                         <app-menu-item (activated)="goToApproveRequest(row.job)">{{ 'jobs.action.approveRequest' | transloco }}</app-menu-item>
                       } @else if (row.job.status === 'pending_review') {
                         <app-menu-item (activated)="reviewJob(row.job.id)">{{ 'jobs.action.review' | transloco }}</app-menu-item>
-                      } @else if (row.job.workspace_recovery?.retryable) {
+                      } @else if (row.job.workspace_recovery?.retryable && canChange(row.job)) {
                         <app-menu-item (activated)="retryWorkspaceRecovery(row.job)">{{ 'jobs.action.retryRecovery' | transloco }}</app-menu-item>
-                      } @else if (row.job.status === 'processing') {
+                      } @else if (row.job.status === 'processing' && canChange(row.job)) {
                         <app-menu-item (activated)="pauseJob(row.job.id)">{{ 'jobs.action.pause' | transloco }}</app-menu-item>
-                      } @else if (!row.job.workspace_recovery && (!row.job.vm_creation || row.job.vm_creation.resumable) && !isBlockedUndelivered(row.job) && (row.job.status === 'failed' || row.job.status === 'cancelled' || row.job.status === 'paused' || row.job.status === 'created')) {
+                      } @else if (canChange(row.job) && !row.job.workspace_recovery && (!row.job.vm_creation || row.job.vm_creation.resumable) && !isBlockedUndelivered(row.job) && (row.job.status === 'failed' || row.job.status === 'cancelled' || row.job.status === 'paused' || row.job.status === 'created')) {
                         <app-menu-item (activated)="resumeJob(row.job.id)">{{ 'jobs.action.resume' | transloco }}</app-menu-item>
                       }
                       @if (getWorkspaceUrl(row.job)) {
                         <app-menu-item (activated)="openWorkspace(row.job)">{{ 'jobs.action.workspace' | transloco }}</app-menu-item>
                       }
-                      @if (canOpenIde(row.job)) {
+                      @if (canOpenIde(row.job) && canChange(row.job)) {
                         <app-menu-item (activated)="openIde(row.job.id)">
                           @if (ideLoadingJobIds().has(row.job.id)) {
                             {{ 'jobs.action.starting' | transloco }}
@@ -529,24 +537,38 @@ export type {JobCloudAction};
                           }
                         </app-menu-item>
                       }
-                      @if (row.job.status !== 'completed' && row.job.status !== 'cancelled') {
+                      @if (row.job.status !== 'completed' && row.job.status !== 'cancelled' && canChange(row.job)) {
                         <app-menu-item (activated)="askCancel(row.job)">{{ 'jobs.action.cancel' | transloco }}</app-menu-item>
                       }
                       @if (row.job.status === 'completed' && !row.job.project_id) {
                         <app-menu-item (activated)="togglePromote(row.job.id)">{{ 'jobs.action.promote' | transloco }}</app-menu-item>
                       }
+                      <!-- Exporting or re-syncing writes into the owner's cloud folder:
+                           not for a viewer, who may still open an exported folder. -->
                       @switch (cloudAction(row.job)) {
                         @case ('export') {
-                          <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.exportToCloud' | transloco }}</app-menu-item>
+                          @if (canChange(row.job)) {
+                            <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.exportToCloud' | transloco }}</app-menu-item>
+                          }
                         }
                         @case ('open') {
                           <app-menu-item (activated)="openExportedFolder(row.job)">{{ 'jobs.action.openCloudFolder' | transloco }}</app-menu-item>
-                          <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.resyncCloudFolder' | transloco }}</app-menu-item>
+                          @if (canChange(row.job)) {
+                            <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.resyncCloudFolder' | transloco }}</app-menu-item>
+                          }
                         }
                         @case ('exported') {
-                          <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.resyncCloudFolder' | transloco }}</app-menu-item>
+                          @if (canChange(row.job)) {
+                            <app-menu-item (activated)="exportJobToSharedFolder(row.job.id)">{{ 'jobs.action.resyncCloudFolder' | transloco }}</app-menu-item>
+                          }
                         }
                       }
+                      <!-- What the job ran with, as one JSON file. Reading only:
+                           a viewer gets it too. -->
+                      <app-menu-item
+                        [disabled]="runRecords.isDownloading('job', row.job.id)"
+                        (activated)="downloadRunRecord(row.job.id)"
+                      >{{ 'jobs.action.downloadRunRecord' | transloco }}</app-menu-item>
                       @if (row.job.status !== 'processing' && row.job.status !== 'paused' && row.job.status !== 'reviewing' && row.job.status !== 'waiting') {
                         <app-menu-item tone="danger" (activated)="askDelete(row.job)">{{ 'jobs.action.delete' | transloco }}</app-menu-item>
                       }
@@ -1206,6 +1228,7 @@ export class JobListComponent implements OnInit, OnDestroy {
   private readonly destroyRef = inject(DestroyRef);
   private readonly pageSizePreference = inject(JobPageSizePreference);
   private readonly toast = inject(AppToastService);
+  readonly runRecords = inject(RunRecordDownloadService);
 
   /** Guards against a slow earlier response overwriting a newer one. */
   private requestSerial = 0;
@@ -1230,6 +1253,8 @@ export class JobListComponent implements OnInit, OnDestroy {
   readonly facetTotal = signal<number | null>(null);
 
   readonly projectOptions = signal<MultiSelectOption[]>([]);
+  /** The caller's role in each loaded project, for `canChange`. */
+  private readonly projectRoles = signal<ReadonlyMap<string, ProjectMemberRole>>(new Map());
 
   /** Live-refresh state (§7.5). */
   readonly livePaused = signal(false);
@@ -1553,7 +1578,14 @@ export class JobListComponent implements OnInit, OnDestroy {
       this.projectOptions.set(
         (projects ?? []).map((project) => ({value: project.id, label: project.name})),
       );
+      this.projectRoles.set(projectRoles(projects));
     });
+  }
+
+  /** Whether this row offers the controls that change the job (a project
+   *  viewer reads; the server refuses the rest, see `mayChangeJob`). */
+  canChange(job: JobSummary): boolean {
+    return mayChangeJob(job, this.userService.currentUser(), (id) => this.projectRoles().get(id));
   }
 
   /**
@@ -2269,6 +2301,11 @@ export class JobListComponent implements OnInit, OnDestroy {
       },
       error: () => this.removeExporting(jobId),
     });
+  }
+
+  /** Save the job's run record to the device; the service toasts a failure. */
+  downloadRunRecord(jobId: string): void {
+    void this.runRecords.download('job', jobId);
   }
 
   /** Template binding for {@link jobCloudAction}. */

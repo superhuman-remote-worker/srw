@@ -1,8 +1,9 @@
 import {describe, expect, it, vi} from 'vitest';
-import {Injector, runInInjectionContext} from '@angular/core';
+import {Injector, runInInjectionContext, signal} from '@angular/core';
 import {HttpClient} from '@angular/common/http';
 import {of, Subject, throwError} from 'rxjs';
 import {SessionListService} from './session-list.service';
+import {UserService} from './user.service';
 import type {Thread} from '../models/api.model';
 
 function thread(id: string, lastActivity: string): Thread {
@@ -12,9 +13,15 @@ function thread(id: string, lastActivity: string): Thread {
   } as Thread;
 }
 
-function create(threads: Thread[]) {
+function create(threads: Thread[], viewerId: string | null = 'me') {
   const http = {get: vi.fn(() => of({threads}))};
-  const injector = Injector.create({providers: [{provide: HttpClient, useValue: http}]});
+  const users = {currentUserId: signal(viewerId)};
+  const injector = Injector.create({
+    providers: [
+      {provide: HttpClient, useValue: http},
+      {provide: UserService, useValue: users},
+    ],
+  });
   const service = runInInjectionContext(injector, () => new SessionListService());
   return {service, http};
 }
@@ -61,7 +68,12 @@ describe('SessionListService', () => {
 
   it('resolves rather than rejects when the HTTP call errors, so fire-and-forget callers never see an unhandled rejection', async () => {
     const http = {get: vi.fn(() => throwError(() => new Error('boom')))};
-    const injector = Injector.create({providers: [{provide: HttpClient, useValue: http}]});
+    const injector = Injector.create({
+      providers: [
+        {provide: HttpClient, useValue: http},
+        {provide: UserService, useValue: {currentUserId: signal('me')}},
+      ],
+    });
     const service = runInInjectionContext(injector, () => new SessionListService());
 
     await expect(service.refresh()).resolves.toBeUndefined();
@@ -163,5 +175,25 @@ describe('SessionListService deleted sessions', () => {
     service.removeLocal('a');
     expect(service.threads().map((t) => t.id)).toEqual(['b']);
     expect(http.get).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SessionListService for an admin viewing all users\' data', () => {
+  it('keeps other users\' sessions out of Recents, but in threads for /sessions', async () => {
+    const now = new Date().toISOString();
+    const own = {...thread('mine', now), user_id: 'me'} as Thread;
+    const others = {...thread('theirs', now), user_id: 'someone-else'} as Thread;
+    const ownerless = {...thread('orphan', now), user_id: null} as Thread;
+    const {service} = create([own, others, ownerless]);
+    await service.refresh();
+    expect(service.grouped().flatMap((g) => g.threads.map((t) => t.id))).toEqual(['mine', 'orphan']);
+    expect(service.threads().map((t) => t.id)).toEqual(['mine', 'theirs', 'orphan']);
+  });
+
+  it('filters nothing before the viewer is known', async () => {
+    const now = new Date().toISOString();
+    const {service} = create([{...thread('theirs', now), user_id: 'someone-else'} as Thread], null);
+    await service.refresh();
+    expect(service.grouped().flatMap((g) => g.threads.map((t) => t.id))).toEqual(['theirs']);
   });
 });

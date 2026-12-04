@@ -80,15 +80,16 @@ async def ordinary_lineage_owner(db, monkeypatch):
 
 def resume_route_app(db, operations):
     from orchestrator.routers.job_controls import JobControlRouteDependencies, router
-    from orchestrator.security.access import require_internal_or_job_access
+    from orchestrator.security.access import require_internal_or_job_control
 
     app = FastAPI()
     app.include_router(router)
     app.state.job_control_dependencies_factory = lambda: JobControlRouteDependencies(
         operations=operations,
         store=db,
-        require_internal_or_job_access=require_internal_or_job_access,
+        require_internal_or_job_control=require_internal_or_job_control,
         require_job_access=AsyncMock(),
+        require_job_control=AsyncMock(),
         require_admin=AsyncMock(),
         require_approved_user=AsyncMock(),
         require_sudo_request_authority=AsyncMock(),
@@ -224,7 +225,7 @@ async def test_quota_rejected_retained_vm_effect_survives_ordinary_resume(
 async def test_a1_resume_http_route_requires_actual_bearer_owner(db):
     """A gate token must enter the public Resume route as its non-admin owner."""
     from orchestrator.routers.job_controls import JobControlRouteDependencies, router
-    from orchestrator.security.access import require_internal_or_job_access
+    from orchestrator.security.access import require_internal_or_job_control
     from tests.test_vm_creation_preflight_real_postgres import initial_job
 
     job_id, owner, outsider = await initial_job(db), uuid4(), uuid4()
@@ -259,8 +260,9 @@ async def test_a1_resume_http_route_requires_actual_bearer_owner(db):
     app.state.job_control_dependencies_factory = lambda: JobControlRouteDependencies(
         operations=SimpleNamespace(resume_job=resume),
         store=db,
-        require_internal_or_job_access=require_internal_or_job_access,
+        require_internal_or_job_control=require_internal_or_job_control,
         require_job_access=AsyncMock(),
+        require_job_control=AsyncMock(),
         require_admin=AsyncMock(),
         require_approved_user=AsyncMock(),
         require_sudo_request_authority=AsyncMock(),

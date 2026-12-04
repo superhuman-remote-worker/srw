@@ -16,9 +16,26 @@ from shared.runtime.core.tool_policy import normalize_tool_policy
 
 RESOLVED_PATCH_MARKER = "_srw_resolved_patch"
 
+#: The frozen record of the session's network. The server writes it from the
+#: session's row; a settings change never does.
+NETWORK_KEY = "network"
+
 
 def validate_session_settings_patch(override):
-    """Source replacement requires a new session's complete admission path."""
+    """Source replacement requires a new session's complete admission path.
+
+    The session's network is fixed when the session is created, so a change
+    that names ``network`` is refused too. This one check serves the owner's
+    PATCH, the agent's internal PATCH and the agent's own sanitizer of a live
+    update.
+    """
+    extra = override.get("extra")
+    if NETWORK_KEY in override or (isinstance(extra, dict) and NETWORK_KEY in extra):
+        raise ValueError(
+            "Session settings PATCH cannot change the session's network; it is "
+            "fixed when the session is created. Create a new session with the "
+            "network you need."
+        )
     source_keys = {
         "expert",
         "expert_id",
@@ -34,7 +51,6 @@ def validate_session_settings_patch(override):
         "subagents",
     }
     offending = set(source_keys.intersection(override))
-    extra = override.get("extra")
     if isinstance(extra, dict):
         offending.update("extra." + key for key in source_keys.intersection(extra))
     if offending:

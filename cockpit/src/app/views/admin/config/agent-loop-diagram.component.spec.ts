@@ -32,8 +32,9 @@ describe('AgentLoopDiagramComponent', () => {
     expect(text).toContain('WORKER');
     expect(text).toContain('STRATEGIC');
     expect(text).toContain('TACTICAL');
-    // persistent (session) loop is a single interactive turn loop
-    expect(text).toContain('PERSISTENT');
+    // session loop is a single interactive turn loop
+    expect(text).toContain('SESSIONS');
+    expect(text).not.toContain('PERSISTENT');
     expect(text).toContain('LLM');
   });
 

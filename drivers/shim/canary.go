@@ -30,6 +30,9 @@ import (
 //
 // Connections this container opens end when it exits. Only TCP connects are
 // made; no byte is sent.
+//
+// Workspace pods run the same wait against the node-local probe
+// (probe-serve), whose two ports are such a pair as well.
 
 type canaryConfig struct {
 	deny, allow, expect []string
@@ -86,6 +89,18 @@ func parseCanaryFlags(args []string) (canaryConfig, error) {
 		dialTimeout:   *dialTimeout,
 	}, nil
 }
+
+// The two ways the wait fails, judged by its last round. The shim exits with
+// a different code for each, so a pod's status tells them apart without its
+// message.
+var (
+	// A deny target answered (or the run of good rounds was too short): the
+	// pod's policy was not seen in force.
+	errDenyReachable = errors.New("the default deny is not enforced")
+	// An allowed target did not answer, so no refusal could count. This is
+	// not a missing policy: the target is down, or a policy refuses it.
+	errAllowUnreachable = errors.New("it is down or a policy refuses it, so the deny could not be checked")
+)
 
 // probe reports whether a TCP connection to addr completed.
 type probe func(addr string) bool
@@ -147,9 +162,9 @@ func canaryWait(cfg canaryConfig, reach probe, c clock, logf func(string, ...any
 		}
 		if !c.Now().Before(deadline) {
 			if len(unreachable) > 0 {
-				return fmt.Errorf("%s stayed unreachable for %s: the pod's egress policy is not in force", strings.Join(unreachable, ", "), cfg.timeout)
+				return fmt.Errorf("%s was unreachable when the wait ended after %s: %w", strings.Join(unreachable, ", "), cfg.timeout, errAllowUnreachable)
 			}
-			return fmt.Errorf("no %d rounds in a row with the allowed targets answering and the canaries refused in %s: the default deny is not enforced", cfg.consecutive, cfg.timeout)
+			return fmt.Errorf("no %d rounds in a row with the allowed targets answering and the canaries refused in %s: %w", cfg.consecutive, cfg.timeout, errDenyReachable)
 		}
 		c.Sleep(cfg.interval)
 	}

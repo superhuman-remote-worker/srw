@@ -162,11 +162,25 @@ class Installation:
         return token
 
 
+class _NoAuditStore:
+    """The audit store of the wire tests: none is configured, so a run record
+    says that SRW holds no model inputs for the work."""
+
+    is_configured = False
+
+    async def read_model_inputs_strict(self, work_id, *, since):
+        from orchestrator.database.audit_store import AuditStoreOff
+
+        raise AuditStoreOff()
+
+
 def _application(db):
     from orchestrator.routers import identity as identity_routes
     from orchestrator.routers import manifests as manifest_routes
+    from orchestrator.routers import run_records as run_record_routes
     from orchestrator.routers import version as version_routes
     from orchestrator.security import auth
+    from orchestrator.services import run_record
     from orchestrator.services.manifest_resources import ManifestResourceService
     from orchestrator.services.manifests import ManifestService
     from tests._mounted_router import mount_router
@@ -179,12 +193,22 @@ def _application(db):
         require_approved_user=approved_user,
         resources=ManifestResourceService(db),
     )
+    # The real gates (job access, session owner, project member) are the
+    # dataclass's defaults.
+    run_records = run_record_routes.RunRecordDependencies(
+        store=db,
+        records=run_record.RunRecordReadDependencies(
+            store=db, audit_reader=_NoAuditStore()
+        ),
+    )
     return mount_router(
         manifest_routes.router,
         identity_routes.router,
         version_routes.router,
+        run_record_routes.router,
         factories={
             "manifest_dependencies_factory": lambda: manifests,
+            "run_record_dependencies_factory": lambda: run_records,
             "identity_dependencies_factory": lambda: (
                 identity_routes.IdentityDependencies(store=db)
             ),

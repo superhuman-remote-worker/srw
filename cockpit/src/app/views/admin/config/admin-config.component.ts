@@ -74,8 +74,8 @@ const FAMILIES = ['gemma', 'gemini-4-argon', 'gemini-3.8-flash', 'gpt-5', 'gpt-5
         <p class="section-desc">
           Where each prompt and instruction file below runs in an agent's loop.
           Workers (jobs) keep one system prompt and alternate strategic and
-          tactical phases, each opened by its phase skill; persistent sessions
-          use a single interactive prompt every turn.
+          tactical phases, each opened by its phase skill; sessions use a
+          single interactive prompt every turn.
         </p>
         <app-agent-loop-diagram />
       </section>

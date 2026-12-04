@@ -62,6 +62,8 @@ def test_unscheduled_public_shape_has_no_deadline_or_authority(state, reason):
         ("attention", "pull_deadline"),
         ("attention", "readiness_deadline"),
         ("attention", "ssh_deadline"),
+        ("attention", "network_policy_unenforced"),
+        ("attention", "network_gate_unreachable"),
     ],
 )
 def test_scheduled_public_hard_deadline_does_not_include_ssh(state, reason):
@@ -150,9 +152,19 @@ def test_container_exited_projects_only_its_integer_exit_code(code):
         {"startup_reason_code": "container_exited", "startup_exit_code": True},
         {"startup_reason_code": "container_exited", "startup_exit_code": "3"},
         {"startup_reason_code": "invalid_image", "startup_exit_code": 3},
+        {"startup_reason_code": "network_policy_unenforced", "startup_exit_code": 1},
+        {"startup_reason_code": "network_gate_unreachable", "startup_exit_code": 3},
         {"startup_reason_code": "container_stopped", "startup_exit_code": None},
     ],
-    ids=["no-code", "bool-code", "text-code", "code-on-invalid", "unknown-reason"],
+    ids=[
+        "no-code",
+        "bool-code",
+        "text-code",
+        "code-on-invalid",
+        "code-on-unenforced",
+        "code-on-unreachable",
+        "unknown-reason",
+    ],
 )
 def test_malformed_or_unknown_exit_shapes_are_not_projected(change):
     row = receipt(
@@ -165,3 +177,20 @@ def test_malformed_or_unknown_exit_shapes_are_not_projected(change):
         **change,
     )
     assert public_workspace_creation_view(row) is None
+
+
+@pytest.mark.parametrize(
+    "reason", ["network_policy_unenforced", "network_gate_unreachable"]
+)
+def test_a_failed_start_up_check_is_attention_only(reason):
+    for stage, state in (("scheduling", "observing"), ("readiness", "starting")):
+        row = receipt(
+            startup_stage=stage,
+            startup_state=state,
+            startup_reason_code=reason,
+            scheduled_at=SCHEDULED if stage == "readiness" else None,
+            ready_budget_seconds=180,
+            pull_budget_seconds=None,
+            ssh_budget_seconds=40,
+        )
+        assert public_workspace_creation_view(row) is None

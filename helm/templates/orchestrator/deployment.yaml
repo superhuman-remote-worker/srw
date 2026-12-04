@@ -68,6 +68,15 @@ spec:
         # The CA is read once at startup, by this process and by every pod
         # the provisioners build afterwards.
         checksum/trust-ca: {{ toJson (.Values.trust | default dict) | sha256sum | quote }}
+        # The network tiers are an admission fence: the orchestrator refuses a
+        # tier this installation does not render. Replace every replica when
+        # the rendered set or the default changes, even without Reloader.
+        checksum/workspace-network-tiers: {{ dict "tiers" (include "srw.workspaceNetworkTiersJson" .) "default" (include "srw.workspaceNetworkDefault" .) | toJson | sha256sum | quote }}
+        # The start-up gate is read once at startup. Switching it, or moving
+        # its probe, must reach every replica even without Reloader: a
+        # replica on the old value would start workspaces ungated, or keep
+        # failing them on a cluster the operator has exempted.
+        checksum/workspace-startup-gate: {{ include "srw.workspaceStartupGateJson" . | sha256sum | quote }}
         checksum/workspace-cleanup-reconciliation: {{ dict "enabled" $workspaceCleanupProtocol | toJson | sha256sum | quote }}
         # Activation and deactivation must replace every orchestrator even
         # without Reloader. This switch only admits new v1 startup receipts.
@@ -2360,6 +2369,28 @@ spec:
             - name: TRUST_CA_CONFIGMAP_KEY
               value: {{ include "srw.trustCaConfigMapKey" . | quote }}
             {{- end }}
+            # Appended at the end on purpose; see the note above. The network
+            # tiers this installation renders, and the installation default.
+            - name: WORKSPACE_NETWORK_TIERS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: WORKSPACE_NETWORK_TIERS
+                  optional: true
+            - name: WORKSPACE_NETWORK_DEFAULT
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: WORKSPACE_NETWORK_DEFAULT
+                  optional: true
+            # Appended at the end on purpose; see the note above. The
+            # workspace start-up gate (JSON), empty while it is off.
+            - name: WORKSPACE_STARTUP_GATE
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: WORKSPACE_STARTUP_GATE
+                  optional: true
           volumeMounts:
             - name: workspace
               mountPath: /workspace

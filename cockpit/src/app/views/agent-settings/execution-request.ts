@@ -67,6 +67,8 @@ export interface ManifestView {
   expert: string | InlineExpertSelection | {inline: Record<string, unknown>} | null;
   /** The request's `workspace` field: absent (undefined) = use defaults. */
   workspace?: unknown;
+  /** The request's `network_tier`: absent = the project's default. */
+  network?: string | null;
   /** `access`: the level chosen for a connector with access levels (a
    *  Session's cloud folder); omitted, its project link's default. */
   connectors: Array<{id: string; name: string; access?: string | null}>;
@@ -83,6 +85,7 @@ export function executionManifest(view: ManifestView): Record<string, unknown> {
   if (typeof view.expert === 'string') execution['expert'] = {ref: {name: view.expert}};
   else if (view.expert) execution['expert'] = view.expert;
   if (view.workspace !== undefined) execution['workspace'] = view.workspace;
+  if (view.network) execution['network'] = view.network;
   const connectors: Record<string, unknown> = {};
   for (const c of view.connectors) {
     const entry: Record<string, unknown> = {inline: {driver: 'srw.datasource/v1', config: {datasourceId: c.id}}};

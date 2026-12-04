@@ -53,6 +53,7 @@ from agent.core.redaction_write_guard import (
 )
 from agent.services.knowledge.bindings import KnowledgeBinding, split_note_handle
 from agent.tools.context import ToolContext
+from agent.tools.network_access import offline_network, runs_on
 from shared.runtime.knowledge.chunker import embedding_version_for_service
 from shared.runtime.knowledge.gardener import (
     Finding,
@@ -3926,7 +3927,20 @@ def create_kb_tools(
 
         # Opt-in dead-external-URL sweep: probe each unique http(s) link once,
         # flag only clear negatives, and report any capped remainder loudly.
-        if check_urls:
+        # The probes leave from the agent's pod, so work without public
+        # internet skips them and says so; every other check above is local.
+        offline = offline_network(context) if check_urls else None
+        if offline is not None:
+            report.findings.append(
+                Finding(
+                    "url-sweep-skipped",
+                    "warning",
+                    root,
+                    f"{len(external_url_map(notes))} external URL(s) not "
+                    f"checked: no internet access. {runs_on(context, offline)}.",
+                )
+            )
+        elif check_urls:
             url_map = external_url_map(notes)
             urls = sorted(url_map)
             checked, skipped = urls[:_URL_SWEEP_CAP], urls[_URL_SWEEP_CAP:]

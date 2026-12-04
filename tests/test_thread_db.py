@@ -341,6 +341,8 @@ class TestCreateThread:
         conn.fetchrow = AsyncMock(
             return_value={"id": UUID("aaaaaaaa-1111-2222-3333-444444444444")}
         )
+        # The project's network column: the installation's default.
+        conn.fetchval = AsyncMock(return_value=None)
         db = _make_db_with_conn(conn)
 
         await db.create_thread(
@@ -676,6 +678,39 @@ class TestListThreads:
         await db.list_threads()
         sql = " ".join(conn.fetch.call_args[0][0].split())
         assert "LIMIT 50" in sql
+
+    @pytest.mark.asyncio
+    async def test_other_users_are_a_second_capped_half(self):
+        """An admin's view: the caller's newest 50 and everyone else's newest
+        50, so a busy fleet never pushes the caller's own sessions out."""
+        conn = _mock_conn()
+        conn.fetch = AsyncMock(return_value=[])
+        db = _make_db_with_conn(conn)
+
+        await db.list_threads(
+            user_id="u1", project_id="p1", status="active", include_other_users=True
+        )
+        sql = " ".join(conn.fetch.call_args[0][0].split())
+        own, others = sql.split(" UNION ALL ")
+        assert "(user_id = $1 OR user_id IS NULL)" in own
+        assert "user_id <> $1" in others
+        for half in (own, others):
+            assert "kind = 'session'" in half
+            assert "project_id = $2" in half
+            assert "status = $3" in half
+            assert "LIMIT 50" in half
+        assert sql.endswith("ORDER BY created_at DESC")
+        assert conn.fetch.call_args[0][1:] == ("u1", "p1", "active")
+
+    @pytest.mark.asyncio
+    async def test_other_users_need_a_caller(self):
+        conn = _mock_conn()
+        conn.fetch = AsyncMock(return_value=[])
+        db = _make_db_with_conn(conn)
+
+        await db.list_threads(include_other_users=True)
+        sql = " ".join(conn.fetch.call_args[0][0].split())
+        assert "UNION" not in sql
 
 
 # =============================================================================

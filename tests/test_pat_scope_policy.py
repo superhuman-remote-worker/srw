@@ -290,6 +290,12 @@ class TestClassifyRoute:
             # report beside it is an ordinary job read.
             ("POST", "/api/jobs/{job_id}/complete", REFUSED),
             ("GET", "/api/jobs/{job_id}/completion-report", "jobs:read"),
+            # Run records: a job's and a project export's with the job reads,
+            # a session's with the session reads (an export of sessions also
+            # needs chat:read, which its route checks).
+            ("GET", "/api/jobs/{job_id}/run-record", "jobs:read"),
+            ("GET", "/api/persistent/threads/{thread_id}/run-record", "chat:read"),
+            ("GET", "/api/projects/{project_id}/run-records", "jobs:read"),
             ("GET", "/api/jobsearch", UNMAPPED),
             ("GET", "/api/workspace-cache", "jobs:read"),
             ("GET", "/api/workspace/status", "admin"),

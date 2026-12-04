@@ -28,6 +28,7 @@ from orchestrator.schemas.ssh_access import (
 from orchestrator.security.access import (
     require_internal,
     require_personal_scope,
+    require_signed_in_session,
     user_can_access_ide_entity,
 )
 from orchestrator.security.auth import require_approved_user
@@ -57,6 +58,9 @@ class SshAccessDependencies:
     require_approved_user: Callable[..., Awaitable[Any]] = require_approved_user
     require_internal: Callable[..., Awaitable[Any]] = require_internal
     require_personal_scope: Callable[..., Awaitable[None]] = require_personal_scope
+    require_signed_in_session: Callable[..., Awaitable[None]] = (
+        require_signed_in_session
+    )
     user_can_access_ide_entity: Callable[..., Awaitable[bool]] = (
         user_can_access_ide_entity
     )
@@ -106,16 +110,17 @@ async def create_ssh_key(
 ) -> dict[str, Any]:
     """Register an SSH public key after verifying possession.
 
-    Scope-gated: a ``project:<uuid>``-scoped MCP token is refused here even
-    though it authenticates a real, approved user. That token is already
-    denied every thread by ``user_can_access_job_or_thread`` — the IDE
-    included — but an SSH key authenticates by fingerprint, so resolution
-    never sees the token that registered it. Without this gate the token
-    could mint a credential opening a shell on every session its owner has,
-    and one that outlives the token: revoking the PAT does not revoke the key.
+    Only a signed-in session registers a key: every access token is refused
+    (``require_signed_in_session``). An SSH key authenticates by fingerprint,
+    so resolution never sees the credential that registered it, and the key
+    never expires. Registered with a token, it would open a shell on every
+    session the token's owner has (every session, for an admin), keep working
+    after the token is revoked, and ignore a ``project:`` restriction the
+    token carried. Tokens never create credentials; the attach token below
+    stays open to them, because it is short-lived and useless without a key.
     """
     user = await dependencies.require_approved_user(request, dependencies.store)
-    await dependencies.require_personal_scope(
+    await dependencies.require_signed_in_session(
         request, dependencies.store, user, resource_type="ssh_key"
     )
     return await ssh_access.register_key(
@@ -131,17 +136,11 @@ async def list_ssh_keys(
 ) -> list[dict[str, Any]]:
     """The current user's registered SSH public keys.
 
-    Scope-gated like its create/delete siblings. The delta a project-scoped
-    MCP token gains here is only read access — names, fingerprints and
-    last_used_at, with no id it can act on, since delete is gated too. It is
-    gated anyway because ``_scope_permits_personal`` says such a token
-    "shouldn't be able to read or mutate" a personal resource, and
-    ``user_can_access_job_or_thread`` enforces exactly that for reads. Leaving
-    one of the three open would make this helper's own call sites disagree
-    with the contract they cite.
+    Signed-in session only, like its create/delete siblings: keys are managed
+    in the Cockpit, never with a token.
     """
     user = await dependencies.require_approved_user(request, dependencies.store)
-    await dependencies.require_personal_scope(
+    await dependencies.require_signed_in_session(
         request, dependencies.store, user, resource_type="ssh_key", resource_id=None
     )
     return await ssh_access.list_keys(user=user, dependencies=dependencies.operations)
@@ -156,14 +155,14 @@ async def delete_ssh_key(
 ) -> dict[str, str]:
     """Remove one of the current user's keys.
 
-    Scope-gated for the same reason as ``create_ssh_key``: a project-scoped
-    MCP token has no business reaching a personal credential, in either
+    Signed-in session only, for the same reason as ``create_ssh_key``: a
+    token has no business reaching a personal credential, in either
     direction. Revocation is the only control a user has over a key (there is
-    no disable endpoint), so leaving delete open while gating create would let
-    a project-scoped token strip its owner's access.
+    no disable endpoint), so leaving delete open to tokens would let a token
+    strip its owner's access.
     """
     user = await dependencies.require_approved_user(request, dependencies.store)
-    await dependencies.require_personal_scope(
+    await dependencies.require_signed_in_session(
         request, dependencies.store, user, resource_type="ssh_key", resource_id=key_id
     )
     return await ssh_access.delete_key(

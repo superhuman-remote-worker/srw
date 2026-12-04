@@ -104,6 +104,54 @@ def test_both_creation_tools_take_phases():
         assert sentence in docstring
 
 
+NETWORK_SENTENCES = (
+    '"no-internet" reaches only the cluster\'s own services, "internet-only" '
+    'also the public internet, "home-allowed" also private and LAN addresses.',
+    "Omit it to use the default, the project's network or the installation's.",
+    "Anyone may choose a narrower network than the default; a wider one is "
+    "refused unless an administrator asks",
+    'Without a workspace pod (workspace "none" or a virtual one) it only '
+    "blocks the agent's web tools.",
+)
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def test_both_creation_tools_take_the_network():
+    """Either creation tool chooses the job's network in the same words: what
+    each network reaches, that omitting it means the default, and that a
+    wider one is refused, for an agent's job beyond the agent's own."""
+    descriptor = get_descriptor("create_job")
+    assert "network_tier" in descriptor.public_signature.parameters
+
+    tree = ast.parse(SERVER_PATH.read_text(encoding="utf-8"))
+    function = _async_function(tree, "create_project_job")
+    assert "network_tier" in {argument.arg for argument in function.args.args}
+
+    docstring = _flat(ast.get_docstring(function) or "")
+    for sentence in (
+        "network_tier: The network of the job's workspace:",
+        *NETWORK_SENTENCES,
+        "a job started by an agent never gets a wider network than the "
+        "agent's own or its project's.",
+    ):
+        assert sentence in _flat(descriptor.description)
+        assert sentence in docstring
+
+
+def test_session_creation_takes_the_network_in_the_same_words():
+    tree = ast.parse(SERVER_PATH.read_text(encoding="utf-8"))
+    function = _async_function(tree, "create_persistent_thread")
+    assert "network_tier" in {argument.arg for argument in function.args.args}
+
+    docstring = _flat(ast.get_docstring(function) or "")
+    assert "network_tier: The network of the session's workspace:" in docstring
+    for sentence in NETWORK_SENTENCES:
+        assert sentence in docstring
+
+
 def test_workspace_reader_promises_committed_gitea_state():
     tree = ast.parse(SERVER_PATH.read_text(encoding="utf-8"))
     function = _async_function(tree, "get_workspace_file")

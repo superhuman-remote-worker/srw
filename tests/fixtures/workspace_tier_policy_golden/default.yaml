@@ -1,0 +1,280 @@
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: srw-superhuman-remote-worker-workspace-policy-internet-only
+  namespace: srw
+  labels:
+    helm.sh/chart: superhuman-remote-worker-0.0.0-local
+    app.kubernetes.io/name: superhuman-remote-worker
+    app.kubernetes.io/instance: srw
+    app.kubernetes.io/version: "0.0.0-local"
+    app.kubernetes.io/managed-by: Helm
+    srw.io/network-tier: internet-only
+spec:
+  podSelector:
+    matchLabels:
+      srw.io/component: agent-workspace
+      srw.io/network-tier: internet-only
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: srw-agent
+        - podSelector:
+            matchLabels:
+              app: srw-persistent-agent
+        - podSelector:
+            matchLabels:
+              app: srw-agent-stateless
+      ports:
+        - protocol: TCP
+          port: 30022
+        - protocol: TCP
+          port: 9222
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: orchestrator
+      ports:
+        - protocol: TCP
+          port: 30022
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: orchestrator
+      ports:
+        - protocol: TCP
+          port: 38080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 38080
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 22
+      to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+    - ports:
+        - protocol: UDP
+          port: 41641
+        - protocol: UDP
+          port: 3478
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: gitea
+      ports:
+        - protocol: TCP
+          port: 3000
+        - protocol: TCP
+          port: 2222
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: opencloud
+      ports:
+        - protocol: TCP
+          port: 9200
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: pgvector
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: neo4j
+      ports:
+        - protocol: TCP
+          port: 7688
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: srw-superhuman-remote-worker-workspace-policy-home-allowed
+  namespace: srw
+  labels:
+    helm.sh/chart: superhuman-remote-worker-0.0.0-local
+    app.kubernetes.io/name: superhuman-remote-worker
+    app.kubernetes.io/instance: srw
+    app.kubernetes.io/version: "0.0.0-local"
+    app.kubernetes.io/managed-by: Helm
+    srw.io/network-tier: home-allowed
+spec:
+  podSelector:
+    matchLabels:
+      srw.io/component: agent-workspace
+      srw.io/network-tier: home-allowed
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: srw-agent
+        - podSelector:
+            matchLabels:
+              app: srw-persistent-agent
+        - podSelector:
+            matchLabels:
+              app: srw-agent-stateless
+      ports:
+        - protocol: TCP
+          port: 30022
+        - protocol: TCP
+          port: 9222
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: orchestrator
+      ports:
+        - protocol: TCP
+          port: 30022
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: orchestrator
+      ports:
+        - protocol: TCP
+          port: 38080
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: traefik
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 38080
+  egress:
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - ports:
+        - protocol: TCP
+          port: 80
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 22
+      to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.42.0.0/16
+              - 10.43.0.0/16
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+    - ports:
+        - protocol: UDP
+          port: 41641
+        - protocol: UDP
+          port: 3478
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: gitea
+      ports:
+        - protocol: TCP
+          port: 3000
+        - protocol: TCP
+          port: 2222
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: opencloud
+      ports:
+        - protocol: TCP
+          port: 9200
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: pgvector
+      ports:
+        - protocol: TCP
+          port: 5432
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: superhuman-remote-worker
+              app.kubernetes.io/instance: srw
+              app.kubernetes.io/component: neo4j
+      ports:
+        - protocol: TCP
+          port: 7688

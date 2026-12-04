@@ -579,6 +579,11 @@ async def test_internal_workspace_payload_exposes_private_binding_generation():
             AsyncMock(return_value=None),
         ),
         patch.object(
+            orch_main.app.state.resources.postgres_db,
+            "get_workspace_network_tier",
+            AsyncMock(return_value="internet-only"),
+        ),
+        patch.object(
             dispatch_credentials_module,
             "inject_thread_dispatch_credentials",
             AsyncMock(side_effect=lambda value, **_kwargs: value),
@@ -746,6 +751,11 @@ async def _internal_workspace_response_for_lite_thread(
             session_config_resolution_module,
             "resolve_session_config",
             AsyncMock(return_value=None),
+        ),
+        patch.object(
+            orch_main.app.state.resources.postgres_db,
+            "get_workspace_network_tier",
+            AsyncMock(return_value="internet-only"),
         ),
         patch.object(
             dispatch_credentials_module,

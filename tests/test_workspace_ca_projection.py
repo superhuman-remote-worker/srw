@@ -78,6 +78,7 @@ def test_provisioner_projects_the_ca_public_key():
         memory="1Gi",
         cpu_limit="2000m",
         memory_limit="4Gi",
+        network_tier="internet-only",
     )
 
     volumes = {v["name"]: v for v in manifest["spec"]["volumes"]}

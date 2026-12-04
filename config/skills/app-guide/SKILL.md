@@ -201,8 +201,8 @@ that does not depend on the missing fact.
 | Question is about... | Topic ID | Bundled reference |
 |---|---|---|
 | First orientation, "what is this / what can I do here?", how the pieces fit | `overview` | `references/overview.md` |
-| This chat: files, models, skills, changing live settings, interrupting, lifecycle | `sessions` | `references/sessions.md` |
-| Autonomous work: creating jobs, autonomy levels, statuses, approving/resuming, watching progress, results | `jobs` | `references/jobs.md` |
+| This chat: files, models, skills, its network, changing live settings, interrupting, lifecycle | `sessions` | `references/sessions.md` |
+| Autonomous work: creating jobs, choosing a workspace or network (No internet, Internet only, Home LAN allowed), autonomy levels, statuses, approving/resuming, watching progress, results | `jobs` | `references/jobs.md` |
 | Sending background work from a session, Fleet Management, parallel jobs, worker subagent delegation | `fleet-and-delegation` | `references/fleet-and-delegation.md` |
 | Scheduled jobs: creating, testing, pausing, catchup, safety limits, current trigger and connector limits | `automations` | `references/automations.md` |
 | Canvas files, editable previews, enabling direct browser tools, shared browser, taking/releasing control | `canvas-and-browser` | `references/canvas-and-browser.md` |

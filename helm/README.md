@@ -21,7 +21,7 @@ server, etc.) — see [Production install](#production-install-bring-your-own).
 | Component | Purpose | Toggle |
 |---|---|---|
 | `orchestrator` | FastAPI control plane (REST API, job dispatch, MCP) | always on |
-| `agent` | LangGraph job executor (worker + persistent session pools) | always on |
+| `agent` | LangGraph job executor (worker + session pools) | always on |
 | `cockpit` | Angular web UI | always on |
 | `mcp` | MCP server for Claude Code / AI platform integration | `mcp.enabled` |
 | `workspace` | Per-job isolated PVC + SSH workspace pods | always on |
@@ -1048,7 +1048,7 @@ Secret that agent pods load.
 - `MCP_INTERNAL_KEY` (when `mcp.enabled` or delegated Dynamic Canvas tools are
   enabled). External-Secret and pre-existing-Secret deployments must provide
   this independently generated shared secret. If it is absent, the
-  orchestrator remains available, but persistent agents withhold the Canvas
+  orchestrator remains available, but session agents withhold the Canvas
   tools and the `present-with-canvas` companion skill rather than advertising
   a broken capability; an enabled MCP pod also requires the key to start.
   Chart-created mode generates and preserves it automatically.
@@ -1126,6 +1126,7 @@ workspace:
     sessions: virtual
     container: ""       # empty = the built-in container-full
     vm: ""              # empty = the built-in vm-full
+    network: internet-only  # no-internet | internet-only | home-allowed
 ```
 
 | Key | Shipped value | Meaning |
@@ -1134,6 +1135,7 @@ workspace:
 | `workspace.defaults.sessions` | `virtual` | The tier of a Session, same choices |
 | `workspace.defaults.container` | `""` | The name of a `backend: sandbox` WorkspaceTemplate in Catalog `shared`; empty means `container-full` |
 | `workspace.defaults.vm` | `""` | The name of a `backend: vm` WorkspaceTemplate in Catalog `shared`; empty means `vm-full` |
+| `workspace.defaults.network` | `internet-only` | The network tier of a Job or Session when neither it nor its Project chooses one. It must name a tier in `workspace.networkPolicy.tiers`, or the render fails |
 
 - **The shipped values change nothing.** Jobs get a container with the
   installation image and sizes (through `container-full`); Sessions get
@@ -1150,8 +1152,10 @@ workspace:
   installation sizes, without a template.
 - **Delivery.** The chart renders the block as `WORKSPACE_DEFAULTS` (JSON) into
   the orchestrator's ConfigMap; `values.schema.json` checks the modes and the
-  name format. As with `workspace.builtinTemplates`, Reloader restarts the
-  orchestrator when the block changes; with Reloader off, restart it by hand.
+  name format. `network` travels separately, as `WORKSPACE_NETWORK_DEFAULT`,
+  next to `WORKSPACE_NETWORK_TIERS` (the tiers this installation renders). As
+  with `workspace.builtinTemplates`, Reloader restarts the orchestrator when
+  the block changes; with Reloader off, restart it by hand.
 - **Startup check.** After it reconciles the built-in templates, the orchestrator
   checks these values. It logs each problem as an error starting with
   `Workspace defaults:`, for example
@@ -1865,9 +1869,11 @@ The unified policy enforces:
 
 - **Ingress**: SSH/CDP only from the agent, IDE only from the orchestrator
   / Traefik.
-- **Egress**: DNS, TCP 22/80/443, Tailscale (UDP/41641 + UDP/3478), in-cluster
-  database services. No general internet beyond HTTP/S + SSH (SSH is needed
-  for git clone of SSH-auth repository datasources).
+- **Egress** on the `internet-only` and `home-allowed` tiers: DNS, TCP
+  22/80/443, Tailscale (UDP/41641 + UDP/3478), in-cluster services. No general
+  internet beyond HTTP/S + SSH (SSH is needed for git clone of SSH-auth
+  repository datasources). The `no-internet` tier keeps the in-cluster rules
+  and resolves names only through the cluster resolver.
 - **VM↔VM and container↔container lateral isolation**: the policy does not
   list the workspace label as an allowed source.
 
@@ -1886,7 +1892,65 @@ that implement the standard policy resource on virt-launcher pods:
 
 Operators on Flannel without a policy add-on see the resource applied with
 no effect — the YAML is accepted but does nothing. Verify your CNI before
-relying on the isolation guarantee.
+relying on the isolation guarantee. With the start-up check below (on by
+default), a container workspace on such a cluster does not start at all.
+
+### Workspace start-up check
+
+A new pod's NetworkPolicy takes effect a moment after its containers start
+(measured on k3s: 0.3 s on an idle node, about 2 s on a loaded one), and a
+connection opened in that moment stays open. So every container workspace
+(Job, Session and IDE pods) first runs an init container, `canary-wait`, and
+nothing of its own until that container has seen the pod's policy in force.
+
+```yaml
+workspace:
+  networkPolicy:
+    startupGate:
+      enabled: true        # effective only with workspace.networkPolicy.enabled
+      timeoutSeconds: 60   # 10 to 110
+      allowPort: 8090
+      denyPort: 8091
+```
+
+- **The probe.** The chart runs `<release>-workspace-gate`: a DaemonSet of
+  the shim image (`connectors.drivers.shim.image`, `probe-serve`) on every
+  node, a Service with `internalTrafficPolicy: Local`, and a NetworkPolicy
+  that admits both ports from anywhere and allows no egress. The probe
+  accepts a connection and closes it; it serves nothing.
+- **The check.** Every workspace tier allows `allowPort` to the probe pods;
+  no rule allows `denyPort`. `canary-wait` dials the probe on its own node
+  until the allow port answers and the deny port is refused three rounds in
+  a row. Only the workspace's own policy in force gives that pair: the probe
+  opens and closes both ports together, so a probe that restarts or is
+  missing never counts as a pass.
+- **When it fails.** After `timeoutSeconds` the init container exits and
+  the pod fails: exit 1 when the deny port stayed reachable (the cluster does
+  not enforce the workspace's policy), exit 3 when the probe did not answer
+  (check that the `workspace-gate` pods run on every node). Its last log line
+  is the pod's termination message. The workspace is not started.
+- **Switching it off.** `startupGate.enabled: false` starts workspaces
+  without the check, as before, for an operator who knowingly runs without
+  enforcement. The orchestrator learns the setting from
+  `WORKSPACE_STARTUP_GATE` in the shared ConfigMap (JSON, empty while the
+  check is off) and is replaced when it changes.
+- **Render guards.** The render fails when the two ports are equal, when
+  either is 22, 53, 80 or 443 (ports the tiers open to any address), or when
+  `timeoutSeconds` is outside 10 to 110 (the workspace's readiness budget is
+  120 s; the check must end first so its own reason is recorded).
+- **Not covered.** VM workspaces (KubeVirt builds the launcher pod; the guest
+  boots for far longer than the window) and manifest-hosted workspaces. The
+  check covers the start only: a policy dropped later, for example by a CNI
+  restart, is not noticed by running workspaces.
+- **Operator notes.** Every workspace pod also pulls the shim image (prewarm
+  pulls it on every node); an air-gapped install mirrors it, and an image
+  allow-list in the release namespace must admit it. A cluster-wide policy
+  engine or a node firewall that treats the two ports differently can defeat
+  the check; an `extraEgress` rule that opens `denyPort` makes every start
+  fail. Where the service proxy ignores `internalTrafficPolicy` (kube-proxy,
+  which k3s uses, honours it), a workspace may reach probes on other nodes,
+  and for a few seconds after one of them crashes the two answers of a round
+  can come from different probes.
 
 A note on Tailscale: VMs run their own `tailscaled` inside the guest, and
 KubeVirt's masquerade networking NATs the VM's NIC through virt-launcher's
@@ -2037,6 +2101,56 @@ start with an empty home instead of Nextcloud's sample files, and the
 first-run wizard is off, so the user menu has no **About & What's new** entry.
 Homes that already hold the sample files keep them. Details:
 [Bundled Nextcloud sign-in and new accounts](#bundled-nextcloud-sign-in-and-new-accounts).
+
+### Workspaces wait for their network policy, and a network without internet (0.5.0)
+
+Since 0.5.0 every container workspace waits in its `canary-wait` init
+container until its NetworkPolicy is in force
+([Workspace start-up check](#workspace-start-up-check)), and each Job and
+Session gets its own network when it is created, one of them `no-internet`
+([Network isolation](#network-isolation),
+[Workspace defaults](#workspace-defaults)).
+
+Before upgrading:
+
+- **Check that your cluster enforces NetworkPolicy** (the CNI table under
+  [Network isolation](#network-isolation)). Otherwise no container workspace
+  starts after the upgrade. If you knowingly run without enforcement, set
+  `workspace.networkPolicy.startupGate.enabled: false`; 0.4.0 ignores the
+  key, so it can go in with the upgrade.
+- **Mirror the shim image** (`connectors.drivers.shim.image`) if you mirror
+  images: every workspace pod and the `<release>-workspace-gate` DaemonSet
+  run it, also on an installation that never ran a connector driver.
+- **Back up the databases.** Migrations 0586 to 0590 run at orchestrator
+  start; an older orchestrator does not start on a database that has them.
+- **Upgrade with your existing values first**, and change values in a second
+  upgrade: 0.4.0's schema refuses `workspace.defaults.network`.
+
+After the upgrade:
+
+- **Values that set `workspace.networkPolicy.tiers` render no `no-internet`
+  policy**, because Helm replaces a list as a whole, and SRW refuses that
+  network ("This installation has no `no-internet` network policy").
+  Nothing else changes. To offer it, add the entry with your own `except`
+  list, then upgrade again:
+
+  ```yaml
+  workspace:
+    networkPolicy:
+      tiers:
+        - name: no-internet
+          publicEgress: false
+          clusterDnsOnly: true
+          allowCallerExtraBody: false
+        # ... your existing internet-only and home-allowed entries
+  ```
+
+- **Start work on `no-internet` only after every orchestrator and agent pod
+  runs the new images.** An older orchestrator labels a workspace from its
+  project, and an older agent does not refuse its web tools.
+- Each container workspace start takes a few seconds longer: 4 to 5 seconds
+  on a single-node K3s, 3 to 4 seconds for the check itself on each node of a
+  five-node K3s cluster.
 
 ### What an upgrade leaves alone in the bundled Keycloak realm
 

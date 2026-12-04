@@ -14,7 +14,7 @@ journey_ids:
 
 Three related surfaces have different jobs:
 
-- **Canvas** is the shared stage beside a persistent session. It presents a
+- **Canvas** is the shared stage beside a session. It presents a
   workspace file, a deployment-gated live application, or the shared browser.
   The real file or browser remains the source; Canvas is not another place
   where SRW stores a copy.
@@ -72,7 +72,7 @@ Canvas or the shared-browser deployment feature to be enabled.
 Ask the agent to present an existing artifact—for example, “Put
 `output/report.md` on Canvas.” The agent can do this only when `get_canvas`,
 `set_canvas`, and `clear_canvas` are actually in its current tool list. File
-Canvas is for authenticated persistent sessions with a compatible, readable
+Canvas is for authenticated sessions with a compatible, readable
 workspace; it is not a worker-job view.
 
 When a new source is presented, Canvas opens automatically on desktop, on the

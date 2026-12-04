@@ -48,6 +48,8 @@ host key before forwarding an authenticated client connection.
 ## 1. Register a key
 
 Go to **Settings → SSH Keys** (`/settings/ssh-keys`) and click **Add SSH key**.
+Keys are managed only there, in a signed-in session: the API refuses every access
+token (personal access token or MCP token) on the key routes.
 
 Registration is a two-step possession challenge, not a simple "paste your public
 key" form:

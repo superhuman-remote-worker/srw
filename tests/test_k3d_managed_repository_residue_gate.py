@@ -125,6 +125,25 @@ def test_workspace_image_rejects_url_or_credential_shaped_values(image) -> None:
         gate.validate_config(_args(workspace_image=image))
 
 
+def test_the_pod_is_labelled_with_the_network_its_owner_job_is_written_with() -> None:
+    # A job's own network decides its Pod's label: the disposable owner row
+    # carries the network the Pod is labelled with, so the pair agrees on any
+    # installation default.
+    config = gate.validate_config(_args())
+    manifest = gate.build_workspace_pod_manifest(
+        config,
+        "registry.local:5000/workspace:gate",
+        creation_reservation_id="11111111-2222-4333-8444-555555555555",
+    )
+    label = manifest["metadata"]["labels"]["srw.io/network-tier"]
+    assert label == gate.GATE_NETWORK_TIER == "internet-only"
+    program = gate.controller_program()
+    insert = program[program.index("INSERT INTO jobs") :]
+    insert = insert[: insert.index("owner_uuid")]
+    assert "network_tier" in insert
+    assert f"'{label}'" in insert
+
+
 def test_workspace_manifest_is_exact_secret_free_and_finalizer_backed() -> None:
     config = gate.validate_config(_args())
     reservation_id = "11111111-2222-4333-8444-555555555555"

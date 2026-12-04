@@ -702,7 +702,8 @@ async def test_job_ide_start_runtime_swap_refuses_active_url_after_transport(db)
         ide_sessions=object(),
         ide_proxy=SimpleNamespace(_vm_provisioner=object()),
         vm_ide_transport=transport,
-        require_job_access=AsyncMock(return_value=(user, job)),
+        require_job_access=(gate := AsyncMock(return_value=(user, job))),
+        require_job_control=gate,
     )
     task = asyncio.create_task(
         start_ide_session(SimpleNamespace(), str(owner), dependencies=deps)
@@ -924,7 +925,8 @@ async def test_job_ide_actual_entrypoints_do_not_renew_on_status_poll(db):
         ide_sessions=sessions,
         ide_proxy=SimpleNamespace(_vm_provisioner=object()),
         vm_ide_transport=transport,
-        require_job_access=AsyncMock(return_value=(user, job)),
+        require_job_access=(gate := AsyncMock(return_value=(user, job))),
+        require_job_control=gate,
     )
     response = await start_ide_session(SimpleNamespace(), str(owner), dependencies=deps)
     assert response["status"] == "active"

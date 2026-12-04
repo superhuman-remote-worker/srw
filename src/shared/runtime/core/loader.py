@@ -5328,6 +5328,19 @@ def _create_anthropic_llm(
     if headers:
         llm_kwargs["default_headers"] = headers
 
+    # Anthropic caches a prompt only when the request asks. The top-level field
+    # is the API's automatic form: one breakpoint on the last cacheable block,
+    # moved forward each call, so an append-only request reads the previous
+    # call's entry (OpenRouter gets the same field, _create_openrouter_llm).
+    # Without it every call paid the whole prefix at the full input price: on
+    # an Anthropic key, 340k input tokens over 8 calls, none cached. The
+    # subscription proxy places its own breakpoints, measured at 97 % cached,
+    # and is left alone; so is a non-Claude model on this shape.
+    prompt_cache = "proxy" if via_proxy else "none"
+    if not via_proxy and family_of(config.model).startswith("claude"):
+        llm_kwargs["model_kwargs"] = {"cache_control": {"type": "ephemeral"}}
+        prompt_cache = "requested"
+
     if tls_pin is not None:
         # langchain-anthropic takes no http_client and shares one per base URL
         # (lru_cache); the subclass builds its own client on the pin.
@@ -5343,7 +5356,8 @@ def _create_anthropic_llm(
         f"base_url={llm_kwargs.get('base_url', 'default')}, "
         f"timeout={llm_kwargs.get('timeout')}s, max_retries={config.max_retries}, "
         f"max_tokens={llm_kwargs['max_tokens']}, reasoning={reasoning_mode}, "
-        f"betas={betas}, headers={sorted(headers) if headers else 'none'}"
+        f"betas={betas}, headers={sorted(headers) if headers else 'none'}, "
+        f"prompt_cache={prompt_cache}"
         f"{_tls_pin_note(tls_pin)}"
     )
 

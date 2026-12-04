@@ -731,6 +731,15 @@ CASES: dict[str, ApiCase] = {
         MCP_REMOTE, mcp=False, authenticated=False
     ),
     "create/mcp/remote_bearer": _create(MCP_REMOTE),
+    # The name the agent sees (tool_name): not unique, a pattern the MCP slug
+    # keeps (connector_names_per_project).
+    "create/mcp/tool_name": _create(_with(MCP_REMOTE, tool_name="graph")),
+    "create/mcp/tool_name_pattern_refused": _create(
+        _with(MCP_REMOTE, tool_name="Graph DB")
+    ),
+    "create/mcp/tool_name_too_long_refused": _create(
+        _with(MCP_REMOTE, tool_name="a" * 17)
+    ),
     "create/mcp/remote_custom_headers": _create(
         _with(
             MCP_REMOTE,
@@ -850,6 +859,12 @@ CASES.update(
             _stored("generic"),
             {"description": "Edited"},
             fail={"update_datasource": "scope"},
+        ),
+        # A rename onto a name the account uses for this type: 409, as create.
+        "update/rename_onto_taken_name": _update(
+            _stored("generic"),
+            {"name": "Orders DB"},
+            fail={"update_datasource": "unique"},
         ),
         # ---- generic ---------------------------------------------------------
         "update/generic/env_replaced_not_merged": _update(
@@ -1111,6 +1126,9 @@ CASES.update(
         "update/kb/native_policy_change_refused": _update(
             _stored("kb_native"), {"auto_attach": True, "policy_revision": 1}
         ),
+        "update/kb/native_tool_name_refused": _update(
+            _stored("kb_native"), {"tool_name": "notes"}
+        ),
         "update/kb/native_config_keeps_marker": _update(
             _stored("kb_native"),
             {
@@ -1145,6 +1163,12 @@ CASES.update(
         # URL without a remote transport, or publishes it, is refused.
         "update/mcp/stdio_row_renamed": _update(
             _stored("mcp_stdio"), {"description": "Edited"}
+        ),
+        "update/mcp/tool_name_set": _update(
+            _stored("mcp_remote"), {"tool_name": "graph"}
+        ),
+        "update/mcp/tool_name_cleared": _update(
+            _stored("mcp_remote", tool_name="graph"), {"tool_name": None}
         ),
         "update/mcp/stdio_row_unpublished": _update(
             _stored("mcp_stdio", is_global=True, read_only=True),

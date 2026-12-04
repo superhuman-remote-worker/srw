@@ -2369,6 +2369,55 @@ class TestCollisions:
         assert delivered[0]["datasource_id"] == min(first, second)
 
 
+class TestRunRecordFacts:
+    async def test_a_delivered_binding_is_recorded_for_the_delivering_execution(
+        self, db, registry
+    ):
+        """The binding is the parent's (a child on its parent's workspace
+        delivers under its lease owner); the record of its image is the
+        child's, copied from the binding row the delivery read."""
+        user = await _user(db, "user")
+        registration = await _register(db, user, registry)
+        connector = await _connector(db, user, registration_id=registration.id)
+        _runtime(db, FakeOperations({"bind": _bound(ENV)}))
+        parent = await _job(db, connector=connector)
+        await prepare_lease_delivery(
+            db, [_entry(connector)], owner=LeaseOwner.job(parent)
+        )
+        binding = await _binding(db, connector_id=connector)
+        assert binding["status"] == "bound"
+        child = str(uuid4())
+        facts: dict[str, dict] = {}
+        async with db.acquire() as conn:
+            delivered = await bind_time.deliver_bind_time_entries(
+                conn,
+                [_entry(connector)],
+                owner=LeaseOwner("job", parent, borrowed_by=child),
+                facts=facts,
+            )
+        assert delivered == 1
+        record = facts[connector]
+        assert record["execution"] == {"kind": "job", "id": child}
+        assert record["lease_owner"] == {"kind": "job", "id": parent}
+        assert record["driver"] == binding["driver"]
+        assert record["images"] == [
+            {
+                "role": "bind_time_driver",
+                "driver": binding["driver"],
+                "registration_id": str(binding["registration_id"]),
+                "image_reference": binding["image_reference"],
+                "image_digest": binding["image_digest"],
+                "spec_hash": binding["spec_hash"],
+                "protocol_version": binding["protocol_version"],
+                "image_stale": binding["image_stale"],
+                "bound_at": binding["bound_at"].isoformat(),
+                "source": "pinned",
+            }
+        ]
+        assert binding["image_digest"].startswith("sha256:")
+        assert "minted-for-this-binding" not in json.dumps(facts)
+
+
 class TestTheDriversOwnText:
     async def test_an_error_line_the_driver_wrote_is_its_own_text_sanitized(self):
         outcome = bind_time._outcome_from_post(

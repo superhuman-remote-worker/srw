@@ -472,6 +472,48 @@ class TestClaimAndDelivery:
         delivery.resume.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_a_failing_run_record_never_frees_a_busy_agent(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        """Run record WP4: the row is written after the agent accepted, and a
+        writer that fails cannot turn that start into a failed dispatch. If it
+        could, this pass would hand the agent that is already running j1 the
+        next job too (only a successful delivery consumes the agent)."""
+        from orchestrator.services import run_record_capture
+        from orchestrator.services.job_control_delivery import dispatch_job_to_agent
+        from tests.test_b09_job_control_operations import (
+            _confirming_store,
+            _recording_dispatch,
+        )
+
+        monkeypatch.setattr(
+            run_record_capture,
+            "record_pinned_job_start",
+            AsyncMock(side_effect=RuntimeError("writer bug")),
+        )
+        j1, j2 = _job("j1"), _job("j2")
+        agent = {"id": "a1", "metadata": {}, "pod_ip": "10.0.0.1"}
+        store = FakeStore(pinned=[j1, j2], agents=[agent])
+        delivery_dependencies = _recording_dispatch(store=_confirming_store())
+        delivered = []
+
+        async def dispatch(job, agent):
+            accepted = await dispatch_job_to_agent(
+                job, agent, dependencies=delivery_dependencies
+            )
+            delivered.append((job["id"], accepted))
+            return accepted
+
+        delivery = FakeDelivery()
+        delivery.dispatch = AsyncMock(side_effect=dispatch)
+
+        await dispatch_pending_jobs(dependencies=_deps(store, delivery=delivery))
+
+        assert delivered == [("j1", True)]
+        assert store.called("claim_job_for_agent") == [(("j1", "a1"), GUARD_KWARGS)]
+        delivery_dependencies.store.heartbeat.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_paused_job_with_checkpoint_takes_the_resume_lane(
         self, no_dispatcher_error
     ):

@@ -195,6 +195,12 @@ async def get_job(
         if job.get("status") in {"completed", "failed", "cancelled"}
         else creations.get(UUID(job_id))
     )
+    # Kept after the run: when the job's latest container workspace saw its
+    # network policy in force before anything of it ran.
+    checks = await dependencies.store.container_workspace_network_checks(
+        "job", [job_id]
+    )
+    result["workspace_network_verified_at"] = checks.get(UUID(job_id))
     result["gitea_url"] = repo_web_url(result.get("repo_name"))
     return result
 

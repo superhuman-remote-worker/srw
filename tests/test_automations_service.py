@@ -381,3 +381,177 @@ class TestAutomationRouteTransportFence:
             await create_automation(MagicMock(), body, dependencies=self._deps(db))
         assert exc.value.status_code == 422
         db.create_automation.assert_not_called()
+
+
+class TestClassifyFireError:
+    """One sorting of a fire's errors for both callers (cron and Run now)."""
+
+    def test_a_selection_race_is_retried(self):
+        from orchestrator.services.automations import classify_fire_error
+        from orchestrator.services.manifest_workspace_selection import (
+            WorkspaceSelectionRace,
+        )
+
+        assert classify_fire_error(WorkspaceSelectionRace()) == ("retry", "")
+
+    def test_the_connector_policys_generic_sentence_becomes_the_causes(self):
+        from orchestrator.services.automations import (
+            OWNER_CONNECTORS_UNAVAILABLE,
+            classify_fire_error,
+        )
+        from orchestrator.services.datasource_policy import DatasourceUnavailableError
+
+        kind, reason = classify_fire_error(DatasourceUnavailableError())
+
+        assert kind == "refused"
+        assert reason == OWNER_CONNECTORS_UNAVAILABLE
+        assert "still an approved member of the project" in reason
+
+    def test_a_policy_that_changed_under_the_fire_is_retried_and_says_so(self):
+        from orchestrator.services.automations import classify_fire_error
+        from orchestrator.services.datasource_policy_errors import (
+            DatasourcePolicyConflictError,
+        )
+
+        error = DatasourcePolicyConflictError("Connector policy changed; try again")
+
+        assert classify_fire_error(error) == (
+            "retry",
+            "Connector policy changed; try again",
+        )
+
+    def test_a_database_hiccup_is_retried(self):
+        import asyncpg
+
+        from orchestrator.services.automations import classify_fire_error
+
+        for error in (
+            asyncpg.DeadlockDetectedError("deadlock detected"),
+            asyncpg.TooManyConnectionsError("too many clients"),
+            asyncpg.ConnectionDoesNotExistError("gone"),
+            TimeoutError("pool acquire"),
+        ):
+            assert classify_fire_error(error) == ("retry", ""), error
+
+    def test_an_owner_who_lost_access_under_the_fire_is_refused_in_the_same_words(
+        self,
+    ):
+        from orchestrator.services.automations import (
+            OWNER_CONNECTORS_UNAVAILABLE,
+            classify_fire_error,
+        )
+        from orchestrator.services.datasource_policy_errors import (
+            DatasourceMaterializationAuthorizationError,
+        )
+
+        error = DatasourceMaterializationAuthorizationError("Work owner gone")
+
+        assert classify_fire_error(error) == ("refused", OWNER_CONNECTORS_UNAVAILABLE)
+
+    def test_a_client_error_is_a_refusal_and_a_server_error_is_not(self):
+        from fastapi import HTTPException
+
+        from orchestrator.services.automations import classify_fire_error
+
+        assert classify_fire_error(HTTPException(409, "No VM here")) == (
+            "refused",
+            "No VM here",
+        )
+        assert classify_fire_error(HTTPException(503, "down"))[0] == "failed"
+
+    def test_anything_else_is_a_failure_that_names_only_its_type(self):
+        from orchestrator.services.automations import classify_fire_error
+
+        kind, reason = classify_fire_error(KeyError("password=hunter2"))
+
+        assert kind == "failed"
+        assert "KeyError" in reason
+        assert "hunter2" not in reason
+
+
+class TestRunNowSaysWhyAFireCannotRun:
+    """Run now on an automation whose owner left the project answered 500."""
+
+    def _deps(self, db):
+        from orchestrator.routers.automations import AutomationsDependencies
+
+        return AutomationsDependencies(
+            store=db,
+            gitea_client=MagicMock(),
+            main_cloud_router=MagicMock(),
+            trigger_dispatch=MagicMock(),
+        )
+
+    async def _run_now(self, monkeypatch, error):
+        from orchestrator.routers import automations as routes
+
+        db = MagicMock()
+        db.get_automation = AsyncMock(
+            return_value={**_make_automation_row(), "trigger_type": "cron"}
+        )
+        monkeypatch.setattr(
+            routes,
+            "require_approved_user",
+            AsyncMock(return_value={"id": "admin", "is_admin": True}),
+        )
+        monkeypatch.setattr(
+            routes, "create_job_from_automation", AsyncMock(side_effect=error)
+        )
+        deps = self._deps(db)
+        try:
+            await routes.run_now(MagicMock(), "a1", dependencies=deps)
+        finally:
+            deps.trigger_dispatch.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_is_a_409_with_the_reason(self, monkeypatch):
+        from fastapi import HTTPException
+
+        from orchestrator.services.automations import OWNER_CONNECTORS_UNAVAILABLE
+        from orchestrator.services.datasource_policy import DatasourceUnavailableError
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_now(monkeypatch, DatasourceUnavailableError())
+
+        assert excinfo.value.status_code == 409
+        assert excinfo.value.detail == OWNER_CONNECTORS_UNAVAILABLE
+
+    @pytest.mark.asyncio
+    async def test_a_workspace_refusal_answers_for_itself(self, monkeypatch):
+        from fastapi import HTTPException
+
+        from orchestrator.services.automations import AutomationWorkspaceRefused
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_now(monkeypatch, AutomationWorkspaceRefused(422, "No VM"))
+
+        assert (excinfo.value.status_code, excinfo.value.detail) == (422, "No VM")
+
+    @pytest.mark.asyncio
+    async def test_a_policy_changed_under_the_click_is_a_409_to_try_again(
+        self, monkeypatch
+    ):
+        from fastapi import HTTPException
+
+        from orchestrator.services.datasource_policy_errors import (
+            DatasourcePolicyConflictError,
+        )
+
+        with pytest.raises(HTTPException) as excinfo:
+            await self._run_now(
+                monkeypatch,
+                DatasourcePolicyConflictError("Connector policy changed; try again"),
+            )
+
+        assert excinfo.value.status_code == 409
+        assert excinfo.value.detail == "Connector policy changed; try again"
+
+    @pytest.mark.asyncio
+    async def test_a_database_hiccup_stays_a_server_error(self, monkeypatch):
+        with pytest.raises(TimeoutError):
+            await self._run_now(monkeypatch, TimeoutError("pool acquire"))
+
+    @pytest.mark.asyncio
+    async def test_an_unexpected_error_stays_a_server_error(self, monkeypatch):
+        with pytest.raises(RuntimeError):
+            await self._run_now(monkeypatch, RuntimeError("boom"))

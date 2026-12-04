@@ -1,20 +1,27 @@
 {{- if .Values.workspace.networkPolicy.enabled }}
+{{- $dnsNamespace := .Values.workspace.networkPolicy.dnsNamespace | default "kube-system" }}
+{{- $dnsPodSelector := .Values.workspace.networkPolicy.dnsPodSelector | default (dict "k8s-app" "kube-dns") }}
+{{- $startupGate := include "srw.workspaceStartupGateJson" . }}
 {{- range $tier := .Values.workspace.networkPolicy.tiers }}
+{{- /* Default-true and default-false switches: `default` would turn an
+explicit false into the default. A tier's own extraEgress, when the key is
+present, replaces the shared list for that tier. */}}
+{{- $public := hasKey $tier "publicEgress" | ternary $tier.publicEgress true }}
+{{- $clusterDnsOnly := hasKey $tier "clusterDnsOnly" | ternary $tier.clusterDnsOnly false }}
+{{- $extraEgress := hasKey $tier "extraEgress" | ternary $tier.extraEgress $.Values.workspace.networkPolicy.extraEgress }}
 ---
 # Unified workspace NetworkPolicy — covers BOTH container workspaces (pods)
 # and VM workspaces (KubeVirt virt-launcher pods). KubeVirt propagates labels
 # from VMI.spec.template.metadata.labels to the virt-launcher pod, so a
 # single podSelector matches both implementations.
 #
-# PR 3: one NetworkPolicy per tier. Each policy selects pods that carry
-# *both* `srw.io/component=agent-workspace` AND the matching
-# `srw.io/network-tier=<name>` label (orchestrator-set, derived from
-# `projects.network_tier`). Tier `internet-only` is the default for pods
-# lacking the tier label; the other tiers are opted into per project.
-#
-# See knowledge-base/knowledge/features/workspace_network_policy_unification.md for the full
-# unification rationale, and knowledge-base/knowledge/features/workspace_network_isolation.md §3
-# for the tier model.
+# One NetworkPolicy per tier. Each policy selects pods that carry *both*
+# `srw.io/component=agent-workspace` AND the matching
+# `srw.io/network-tier=<name>` label. The orchestrator sets the label from
+# the job's or session's tier, which is fixed when the work is admitted: its
+# own choice, else its project's default, else workspace.defaults.network.
+# A workspace pod whose label names no rendered tier matches only the
+# fallback deny below and reaches nothing.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -145,6 +152,35 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+      {{- if $clusterDnsOnly }}
+      # Only the cluster's resolver pods. Both selectors sit in ONE peer, so
+      # they must both match: as two peers, any pod labelled like the
+      # resolver in the workspace's own namespace would also be allowed.
+      to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $dnsNamespace | quote }}
+          podSelector:
+            matchLabels:
+              {{- toYaml $dnsPodSelector | nindent 14 }}
+        {{- with $.Values.workspace.networkPolicy.dnsExtraPeers }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    {{- if $startupGate }}
+    # The start-up gate's allow target: the node-local probe's allow port,
+    # which accepts, closes and serves nothing. No rule allows its deny
+    # port; the canary-wait init container proves this policy is in force by
+    # reaching the one and being refused the other.
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "srw.componentSelectorLabels" (dict "context" $ "component" "workspace-gate") | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ ($startupGate | fromJson).allow_port | int }}
+    {{- end }}
+    {{- if $public }}
     # HTTP/HTTPS for the public internet (browser automation via CDP,
     # Tailscale DERP-relay fallback when UDP is blocked) and SSH for git
     # clone of SSH-auth repository datasources (GitHub, GitLab, self-hosted
@@ -175,6 +211,7 @@ spec:
           port: 41641
         - protocol: UDP
           port: 3478
+    {{- end }}
     # Gitea (workspace git repos)
     - to:
         - podSelector:
@@ -207,7 +244,8 @@ spec:
         - protocol: TCP
           port: 9200
     {{- end }}
-    # PostgreSQL (App DB — for datasource shell tools like psql)
+    # PostgreSQL (App DB). Inert: the database's own ingress policy
+    # (templates/databases/network-policies.yaml) admits no workspace pod.
     - to:
         - podSelector:
             matchLabels:
@@ -215,7 +253,7 @@ spec:
       ports:
         - protocol: TCP
           port: 5432
-    # PostgreSQL (Vector DB)
+    # PostgreSQL (Vector DB). Inert, like the App DB rule above.
     - to:
         - podSelector:
             matchLabels:
@@ -224,7 +262,8 @@ spec:
         - protocol: TCP
           port: 5432
     {{- if and $.Values.databases.neo4j.enabled $.Values.databases.neo4j.internal }}
-    # Bundled Neo4j (for datasource shell tools)
+    # Bundled Neo4j. Inert: the Neo4j ingress policy
+    # (templates/databases/network-policies.yaml) admits no workspace pod.
     - to:
         - podSelector:
             matchLabels:
@@ -249,14 +288,20 @@ spec:
         - protocol: TCP
           port: srw-driver
     {{- end }}
-    {{- with $.Values.workspace.networkPolicy.extraEgress }}
+    {{- with $extraEgress }}
     # Deployment-specific extra egress from the values overlay — e.g. local
     # k3d's in-cluster Traefik hairpin for the OpenCloud tus data gateway.
     {{- toYaml . | nindent 4 }}
     {{- end }}
+    {{- if $public }}
     # No general internet beyond TCP 80/443 + Tailscale UDP. Workspaces
     # cannot reach each other (no podSelector matchLabels srw.io/component:
     # agent-workspace in any allowed source).
+    {{- else }}
+    # No public internet: no ipBlock rule, no Tailscale rule, and DNS only to
+    # the cluster's resolver. Public names still resolve, because the cluster
+    # resolver forwards them. Workspaces cannot reach each other.
+    {{- end }}
 {{- end }}
 ---
 # Fail-closed fallback for workspace pods. Targets every pod carrying

@@ -227,6 +227,33 @@ def format_jobs(
     return "\n".join(lines)
 
 
+#: The Cockpit's names for the three networks; to a person the setting is
+#: "Network".
+NETWORK_LABELS = {
+    "no-internet": "No internet",
+    "internet-only": "Internet only",
+    "home-allowed": "Home LAN allowed",
+}
+#: Where a job's or session's network came from (``network_tier_source``).
+NETWORK_SOURCE_LABELS = {
+    "job": "set on this job",
+    "session": "set on this session",
+    "lineage": "from the job or session that started it",
+    "project": "project default",
+    "installation": "installation default",
+}
+
+
+def network_line(tier: Any, source: Any) -> str | None:
+    """``Network: No internet (project default)``, or ``None`` when the server
+    names no network (work from before jobs and sessions had one)."""
+    if not isinstance(tier, str) or not tier:
+        return None
+    label = NETWORK_LABELS.get(tier, tier)
+    where = NETWORK_SOURCE_LABELS.get(source) if isinstance(source, str) else None
+    return f"Network: {label} ({where})" if where else f"Network: {label}"
+
+
 def format_job_detail(job: dict[str, Any]) -> str:
     """Format single job details.
 
@@ -251,6 +278,9 @@ def format_job_detail(job: dict[str, Any]) -> str:
     # the setting, or one on a custom harness, has no value and gets no line.
     if isinstance(job.get("phases"), bool):
         lines.append(f"Plans in phases: {'yes' if job['phases'] else 'no'}")
+    network = network_line(job.get("network_tier"), job.get("network_tier_source"))
+    if network:
+        lines.append(network)
     workspace = job.get("workspace_contract")
     if isinstance(workspace, dict):
         lines.append(
@@ -2068,7 +2098,8 @@ def format_datasources(
         else:
             scope = "all work contexts"
 
-        lines.append(f"  {ds_id}  {name} ({ds_type})")
+        agent_sees = f", agent sees: {ds['tool_name']}" if ds.get("tool_name") else ""
+        lines.append(f"  {ds_id}  {name} ({ds_type}{agent_sees})")
         lines.append(f"    Scope: {scope}  Read-only: {read_only}")
         lines.append(
             "    "
@@ -2166,6 +2197,11 @@ def format_datasource_detail(datasource: dict[str, Any]) -> str:
     lines = [
         f"Connector: {datasource.get('name', 'unknown')}",
         f"ID: {ds_id}",
+        *(
+            [f"Name the agent sees: {datasource['tool_name']}"]
+            if datasource.get("tool_name")
+            else []
+        ),
         f"Policy revision: {datasource.get('policy_revision', 'unknown')}",
         f"Type: {datasource.get('type', 'unknown')}",
         f"Scope: {scope}",
@@ -3052,12 +3088,42 @@ def format_projects(
     return "\n".join(lines)
 
 
-def format_project_detail(project: dict[str, Any]) -> str:
+def project_network_line(
+    project: dict[str, Any], workspace_defaults: dict[str, Any] | None = None
+) -> str:
+    """The network new jobs and sessions in the project get by default.
+
+    Resolved from the project's workspace-defaults view (its ``network``
+    block: ``effective.tier`` and ``effective.source``) when the caller has
+    it; otherwise from the project's own column, where null means the
+    installation's default, whose name only the view knows.
+    """
+    block = (
+        workspace_defaults.get("network")
+        if isinstance(workspace_defaults, dict)
+        else None
+    )
+    effective = block.get("effective") if isinstance(block, dict) else None
+    if isinstance(effective, dict):
+        line = network_line(effective.get("tier"), effective.get("source"))
+        if line:
+            return line
+    return network_line(project.get("network_tier"), "project") or (
+        "Network: installation default"
+    )
+
+
+def format_project_detail(
+    project: dict[str, Any], workspace_defaults: dict[str, Any] | None = None
+) -> str:
     """Format single project details.
 
     An archived project leads with a warning line rather than burying the
     state in a ``Status:`` field, because the reader of this output is
     usually deciding whether to act on the project.
+
+    ``workspace_defaults`` is the project's workspace-defaults view, when the
+    caller read it; it resolves the default network's name.
     """
     lines: list[str] = []
     if str(project.get("status") or "").lower() == "archived":
@@ -3071,6 +3137,8 @@ def format_project_detail(project: dict[str, Any]) -> str:
         f"Project: {project.get('name', 'Untitled')}",
         f"ID: {project.get('id', '?')}",
         f"Status: {project.get('status', 'active')}",
+        # The default for new jobs and sessions; each may choose its own.
+        project_network_line(project, workspace_defaults),
         f"Created: {str(project.get('created_at', 'N/A'))[:19]}",
         f"Updated: {str(project.get('updated_at', 'N/A'))[:19]}",
     ]
@@ -3220,6 +3288,11 @@ def format_created_datasource(result: dict[str, Any]) -> str:
         "Connector created successfully.",
         f"ID: {ds_id}",
         f"Name: {name}",
+        *(
+            [f"Name the agent sees: {result['tool_name']}"]
+            if result.get("tool_name")
+            else []
+        ),
         f"Type: {ds_type}",
         f"Scope: {scope}",
         f"Published: {bool(result.get('is_global'))}",
@@ -3296,11 +3369,11 @@ def format_thread_messages(messages: list[dict[str, Any]], thread_id: str) -> st
 
 
 def format_persistent_threads(threads: list[dict[str, Any]]) -> str:
-    """Format persistent thread list for display."""
+    """Format the session (persistent thread) list for display."""
     if not threads:
-        return "No persistent threads found."
+        return "No sessions found."
 
-    lines = [f"Found {len(threads)} persistent thread(s):\n"]
+    lines = [f"Found {len(threads)} session(s):\n"]
     for t in threads:
         tid = t.get("id", "?")
         title = t.get("title", "Untitled")
@@ -3338,6 +3411,11 @@ def format_persistent_thread_detail(thread: dict[str, Any]) -> str:
 
     if thread.get("project_id"):
         lines.append(f"Project: {thread['project_id']}")
+    network = network_line(
+        thread.get("network_tier"), thread.get("network_tier_source")
+    )
+    if network:
+        lines.append(network)
     if thread.get("agent_id"):
         lines.append(f"Agent: {thread['agent_id']}")
     if thread.get("ended_at"):

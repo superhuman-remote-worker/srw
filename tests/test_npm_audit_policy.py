@@ -32,6 +32,17 @@ PICOMATCH_LOCK = {
 }
 
 
+# Two of the tar advisories that only tar 8 fixes (2026-12-03), and the lockfile
+# as reviewed: tar 7 for the Angular CLI's package fetcher and for node-gyp.
+TAR_ADVISORIES = ("GHSA-mhqm-9wj8-w7r4", "GHSA-9hmx-4f52-v64x")
+TAR_LOCK = {
+    "": {"dependencies": {"@angular/pwa": "^21.0.0"}},
+    "node_modules/tar": {"version": "7.5.24"},
+    "node_modules/pacote": {"dependencies": {"tar": "^7.4.3"}},
+    "node_modules/node-gyp": {"dependencies": {"tar": "^7.5.4"}},
+}
+
+
 @pytest.fixture(params=["main", "develop"])
 def audit_gate(request, tmp_path):
     workflow = yaml.safe_load(
@@ -192,6 +203,94 @@ def test_package_is_judged_by_its_advisories_that_are_not_accepted(
     assert "glob: high" in result.stdout
     assert "@angular/cli: high" in result.stdout
     assert "2 unignored high/critical vulnerabilities" in result.stdout
+
+
+@pytest.fixture
+def tar_report():
+    """The shape npm reported on 2026-12-03: tar itself, and the CLI packages
+    that are vulnerable through it."""
+    return {
+        "vulnerabilities": {
+            "tar": {
+                "severity": "high",
+                "via": [
+                    {"url": f"https://github.com/advisories/{ghsa}", "severity": "high"}
+                    for ghsa in TAR_ADVISORIES
+                ],
+            },
+            "node-gyp": {"severity": "high", "via": ["tar"]},
+            "pacote": {"severity": "high", "via": ["tar"]},
+            "@angular/cli": {"severity": "high", "via": ["pacote"]},
+        }
+    }
+
+
+def test_tar_exception_covers_the_cli_packages_that_need_tar_7(audit_gate, tar_report):
+    result = audit_gate(tar_report, TAR_LOCK)
+    assert result.returncode == 0, result.stdout + result.stderr
+    for ghsa in TAR_ADVISORIES:
+        assert ghsa in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("dependent", "wanted"),
+    [
+        ("pacote", "^8.0.0"),
+        ("pacote", "^7.4.3 || ^8.0.0"),
+        ("node-gyp", ">=7.5.4"),
+        ("node-gyp", "^7"),
+    ],
+)
+def test_tar_exception_ends_when_a_dependent_asks_for_more_than_tar_7(
+    audit_gate, tar_report, dependent, wanted
+):
+    lock = copy.deepcopy(TAR_LOCK)
+    lock[f"node_modules/{dependent}"]["dependencies"]["tar"] = wanted
+    result = audit_gate(tar_report, lock)
+    assert result.returncode == 1
+    assert "4 unignored high/critical vulnerabilities" in result.stdout
+    assert f"check whether tar 8 can be used now: {dependent} {wanted}" in result.stdout
+
+
+def test_tar_exception_is_off_for_an_installed_tar_8(audit_gate, tar_report):
+    lock = copy.deepcopy(TAR_LOCK)
+    lock["node_modules/other/node_modules/tar"] = {"version": "8.1.0"}
+    result = audit_gate(tar_report, lock)
+    assert result.returncode == 1
+    assert "an installed tar is not a 7.x release: 7.5.24, 8.1.0" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("extra", "named"),
+    [
+        (
+            {"node_modules/some-runtime-lib": {"dependencies": {"tar": "^7.5.0"}}},
+            "some-runtime-lib",
+        ),
+        ({"": {"dependencies": {"tar": "^7.5.24"}}}, "the Cockpit itself"),
+        (
+            {"node_modules/vite": {"dev": True, "dependencies": {"tar": "^7.5.0"}}},
+            "vite",
+        ),
+    ],
+)
+def test_tar_exception_is_off_for_a_dependent_that_was_not_reviewed(
+    audit_gate, tar_report, extra, named
+):
+    result = audit_gate(tar_report, {**TAR_LOCK, **extra})
+    assert result.returncode == 1
+    assert "4 unignored high/critical vulnerabilities" in result.stdout
+    assert f"not reviewed, depends on tar: {named}" in result.stdout
+
+
+def test_new_advisory_on_tar_still_blocks(audit_gate, tar_report):
+    tar_report["vulnerabilities"]["tar"]["via"].append(
+        {"url": "https://github.com/advisories/GHSA-new-advisory", "severity": "high"}
+    )
+    result = audit_gate(tar_report, TAR_LOCK)
+    assert result.returncode == 1
+    assert "tar: high" in result.stdout
+    assert "4 unignored high/critical vulnerabilities" in result.stdout
 
 
 def test_packages_that_only_name_each_other_still_block(audit_gate):

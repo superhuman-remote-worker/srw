@@ -21,6 +21,8 @@ from langchain_core.tools import tool
 
 from agent.tools.context import ToolContext
 
+from shared.runtime.core.expert_skills import TEMPLATES_KEY
+
 from shared.tool_catalog.definitions import (
     SKILL_TOOLS_METADATA as SKILL_TOOLS_METADATA,
 )
@@ -102,6 +104,37 @@ def create_skill_tools(context: ToolContext) -> List[Any]:
             "skill such as scripts/, references/ or examples/ are relative to it."
         )
 
+    def _body_for_model(skill_name: str, body: str, scoped_skills: Any) -> str:
+        """Resolve a framework skill's template blocks against the bound tools.
+
+        A bundled skill may say ``{% if has_tool("generate_image") %}`` or
+        ``{% if has_shell %}``. Returned raw, the model reads the syntax and
+        the text of both branches, so instructions for tools it does not have
+        stand next to the ones for tools it has. The blocks are resolved here,
+        at the moment the skill is loaded, because a session's tools change
+        between turns (a connector attached, a workspace upgraded).
+
+        Only a body the frozen configuration names as a framework template is
+        rendered, and only while the workspace copy still equals the frozen
+        one: user-authored text never reaches the renderer (expert_skills.md
+        D5), and neither does a file somebody edited in the workspace.
+        """
+        if "{%" not in body or not isinstance(scoped_skills, dict):
+            return body
+        if skill_name not in (scoped_skills.get(TEMPLATES_KEY) or ()):
+            return body
+        files = scoped_skills.get("files")
+        frozen = (files.get(skill_name) or {}) if isinstance(files, dict) else {}
+        if not isinstance(frozen, dict) or frozen.get("SKILL.md") != body:
+            return body
+        from shared.runtime.core.loader import render_instruction_content
+
+        return render_instruction_content(
+            body,
+            list(getattr(context, "_resolved_tool_names", None) or ()),
+            origin=f"skill {skill_name!r}",
+        )
+
     @tool
     def use_skill(skill_name: str) -> str:
         """Load a skill: the procedure, templates and scripts for one kind of work.
@@ -175,7 +208,11 @@ def create_skill_tools(context: ToolContext) -> List[Any]:
                     )
                 body = workspace.read_file(skill_md)
                 context.record_file_read(skill_md, body)
-                return f"{_skill_header(skill_name)}\n\n{body}{_script_availability_note(skill_name, body)}"
+                # A bound skill is rendered when it is deployed, except in a
+                # subagent child: it has no instructions channel and gets the
+                # frozen file as it is, so its blocks are resolved here.
+                shown = _body_for_model(skill_name, body, scoped_skills)
+                return f"{_skill_header(skill_name)}\n\n{shown}{_script_availability_note(skill_name, body)}"
             except Exception as e:  # never raise to the model
                 logger.warning("use_skill(%s) failed: %s", skill_name, e)
                 return f"Error loading skill '{skill_name}': {e}"
@@ -200,8 +237,11 @@ def create_skill_tools(context: ToolContext) -> List[Any]:
                     f"exact name."
                 )
             body = workspace.read_file(skill_md)
+            # The read that is recorded is the file's own text; what the model
+            # gets has the template blocks resolved.
             context.record_file_read(skill_md, body)
-            return f"{_skill_header(skill_name)}\n\n{body}{_script_availability_note(skill_name, body)}"
+            shown = _body_for_model(skill_name, body, scoped_skills)
+            return f"{_skill_header(skill_name)}\n\n{shown}{_script_availability_note(skill_name, body)}"
         except Exception as e:  # never raise to the model
             logger.warning("use_skill(%s) failed: %s", skill_name, e)
             return f"Error loading skill '{skill_name}': {e}"

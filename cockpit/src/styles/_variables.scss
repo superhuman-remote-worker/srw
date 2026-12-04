@@ -48,6 +48,10 @@ $z-base: 0;
 $z-sticky: 100;
 $z-overlay: 1000;
 $z-modal: 1100;
+
+// A panel portalled to <body> (menu, multi-select) has to clear a dialog its
+// trigger sits in, so it rides above $z-modal.
+$z-popover: 1150;
 $z-toast: 1200;
 $z-tooltip: 1300;
 

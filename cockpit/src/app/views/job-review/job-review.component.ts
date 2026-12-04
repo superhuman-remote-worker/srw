@@ -3,7 +3,9 @@ import {Router} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {ApiService} from '../../core/services/api.service';
 import {DataService} from '../../core/services/data.service';
-import {Datasource, Job, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
+import {UserService} from '../../core/services/user.service';
+import {Datasource, Job, ProjectMemberRole, PullRequestStatus, RepositoryForge} from '../../core/models/api.model';
+import {mayChangeJob, projectRoles} from '../../core/util/job-control';
 import {environment} from '../../core/environment';
 import {AppButtonComponent} from '../../ui/button';
 import {AppBadgeComponent, type BadgeTone} from '../../ui/badge';
@@ -365,7 +367,8 @@ export function selectDeliveryRepository(
                     {{ 'jobReview.links.jobWorkspace' | transloco }}
                   </app-button>
                 }
-                @if (hasSnapshot()) {
+                @if (hasSnapshot() && canChange()) {
+                  <!-- The IDE edits the job's workspace: not for a viewer. -->
                   <app-button
                     variant="ghost"
                     size="sm"
@@ -425,27 +428,40 @@ export function selectDeliveryRepository(
                   {{ 'jobReview.links.openCloudFolder' | transloco }}
                 </app-button>
               }
-              <app-button
-                [variant]="job()!.exported_at ? 'secondary' : 'info'"
-                size="sm"
-                [loading]="isExportingToCloud()"
-                (clicked)="exportToCloud()"
-              >
-                @if (isExportingToCloud()) {
-                  {{ 'jobReview.actions.exportingToCloud' | transloco }}
-                } @else if (job()!.exported_at) {
-                  {{ 'jobReview.actions.resyncCloudFolder' | transloco }}
-                } @else {
-                  {{ 'jobReview.actions.exportToCloud' | transloco }}
-                }
-              </app-button>
-              <div class="cloud-folder-hint">
-                {{ 'jobReview.cloudFolderDisclaimer' | transloco }}
-              </div>
+              @if (canChange()) {
+                <!-- The re-sync writes into the owner's cloud folder: not for a viewer. -->
+                <app-button
+                  [variant]="job()!.exported_at ? 'secondary' : 'info'"
+                  size="sm"
+                  [loading]="isExportingToCloud()"
+                  (clicked)="exportToCloud()"
+                  data-testid="review-export"
+                >
+                  @if (isExportingToCloud()) {
+                    {{ 'jobReview.actions.exportingToCloud' | transloco }}
+                  } @else if (job()!.exported_at) {
+                    {{ 'jobReview.actions.resyncCloudFolder' | transloco }}
+                  } @else {
+                    {{ 'jobReview.actions.exportToCloud' | transloco }}
+                  }
+                </app-button>
+                <div class="cloud-folder-hint">
+                  {{ 'jobReview.cloudFolderDisclaimer' | transloco }}
+                </div>
+              }
             </div>
           }
 
           <!-- Actions -->
+          @if (!canChange()) {
+            <!-- A project viewer reads the review; approving, continuing and
+                 sending feedback need an editor (the server refuses them). -->
+            <div class="actions-section">
+              <div class="cloud-folder-hint" data-testid="review-viewer-hint">
+                {{ 'jobReview.actions.viewerHint' | transloco }}
+              </div>
+            </div>
+          } @else {
           <div class="actions-section">
             @if (frozenData()?.freeze_type === 'vm_upgrade_required') {
               <!-- VM Upgrade Required -->
@@ -546,6 +562,7 @@ export function selectDeliveryRepository(
               </app-button>
             </div>
           </div>
+          }
 
           <!-- Result Message -->
           @if (resultMessage()) {
@@ -842,12 +859,22 @@ export class JobReviewComponent {
   readonly jobName = jobDisplayName;
   private readonly api = inject(ApiService);
   private readonly data = inject(DataService);
+  private readonly users = inject(UserService);
   private readonly transloco = inject(TranslocoService);
   private readonly router = inject(Router);
   private readonly destroyRef = inject(DestroyRef);
 
   readonly currentJobId = this.data.currentJobId;
   readonly job = signal<Job | null>(null);
+  /** The caller's role in each of their projects, for `canChange`. */
+  private readonly projectRoles = signal<ReadonlyMap<string, ProjectMemberRole>>(new Map());
+  /** Whether this page offers the actions that change the job (a project
+   *  viewer reads; see `mayChangeJob`). */
+  readonly canChange = computed(() => {
+    const job = this.job();
+    if (!job) return true;
+    return mayChangeJob(job, this.users.currentUser(), (id) => this.projectRoles().get(id));
+  });
   readonly repositoryDatasources = signal<Datasource[]>([]);
   readonly pullRequestStatus = signal<PullRequestStatus | null>(null);
   readonly pullRequestStatusUnavailable = signal(false);
@@ -925,6 +952,7 @@ export class JobReviewComponent {
     this.destroyRef.onDestroy(() => {
       if (this.idePollingInterval) clearInterval(this.idePollingInterval);
     });
+    this.api.getProjects().subscribe((projects) => this.projectRoles.set(projectRoles(projects)));
     // React to job selection changes
     effect(() => {
       const jobId = this.currentJobId();

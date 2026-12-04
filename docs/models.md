@@ -242,6 +242,33 @@ AI subscription while embedding and rerank come from OpenRouter or a
 self-hosted server. Before you use any other provider's embedding model,
 confirm that it returns 4096 dimensions without a `dimensions` parameter.
 
+## Prompt caching
+
+Every model call in a Session or job sends the system prompt, the tools and the
+conversation so far, and each call repeats what the one before it sent.
+Providers can keep that repeated part in a cache and charge much less to read
+it back. SRW only ever adds to a conversation's history between calls, so the
+cache keeps matching, and it asks for the cache where a provider needs to be
+asked:
+
+| Route | Cache |
+| --- | --- |
+| Anthropic key | SRW asks for Anthropic's automatic cache on every Claude request (since v0.5.0). |
+| OpenRouter | SRW asks for it on Claude models and keeps a conversation on the provider that holds its cache. Other models are cached by their provider without being asked. |
+| OpenAI key | OpenAI caches on its own. SRW sends a key per conversation so its calls reach the same cache. |
+| AI subscriptions (the subscription proxy) | The proxy marks what Claude should cache. |
+| DeepSeek and other OpenAI-compatible servers | Whatever the server does on its own. DeepSeek caches without being asked. |
+
+The first call of a conversation writes the cache. After that, most of each
+call's input is read from it: on the routes above, typically 85 to 99 percent.
+Anthropic keeps a cache entry for five minutes after its last use, so a
+conversation that waits longer than that writes it again.
+
+Usage counts input read from the cache separately, at the provider's cached
+price. A cache write is counted as ordinary input. For Claude, a write costs
+1.25 times the input price, so the cost SRW shows for Claude is slightly lower
+than the provider's bill.
+
 ## Self-hosted embedding and rerank
 
 Any server that speaks the OpenAI embeddings API can serve the embedding role,

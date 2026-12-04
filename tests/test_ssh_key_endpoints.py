@@ -538,6 +538,118 @@ async def test_project_scoped_token_cannot_mint_an_attach_token(
 
 
 # =============================================================================
+# Only a signed-in session manages SSH keys (owner 2026-12-02)
+# =============================================================================
+#
+# A key authenticates by fingerprint and never expires. Registered with a
+# token it would open SSH into every session of the token's owner (every
+# session, for an admin) and outlive the token's revocation. The default token
+# of a Claude Desktop / claude.ai connection is a user-scope MCP token, so the
+# project-scope gate above did not stop it. The attach token stays open to
+# tokens: `scripts/srw-ssh-proxy` mints one per connection with a personal
+# access token, and it is useless without a registered key.
+
+TOKEN_CALLERS = {
+    "user-scope MCP token": {"auth_method": "mcp", "scopes": ["user"]},
+    "full-access MCP token": {"auth_method": "mcp", "scopes": ["all"]},
+    "MCP token without a scope": {"auth_method": "mcp", "scopes": []},
+    "personal access token": {"auth_method": "pat", "scopes": ["chat:write"]},
+}
+KEY_ID = "00000000-0000-0000-0000-0000000000aa"
+
+
+@pytest.fixture
+def audit_events(harness):
+    events = []
+
+    async def _record(**kwargs):
+        events.append(kwargs)
+
+    harness.store.set("record_security_event", _record)
+    return events
+
+
+def _as(harness, caller):
+    harness.user = {
+        "id": "00000000-0000-0000-0000-000000000001",
+        "is_approved": True,
+        **TOKEN_CALLERS[caller],
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", sorted(TOKEN_CALLERS))
+async def test_no_token_registers_a_key(harness, audit_events, monkeypatch, caller):
+    def _tripwire(*a, **k):
+        raise AssertionError("must refuse before parsing the key")
+
+    monkeypatch.setattr(ssh_access_operations, "parse_public_key", _tripwire)
+    _as(harness, caller)
+    body = _Body(
+        name="laptop", public_key="ssh-ed25519 AAAA", challenge="c", signature="x"
+    )
+
+    with pytest.raises(HTTPException) as excinfo:
+        await ssh_access_routes.create_ssh_key(
+            request=object(), body=body, dependencies=harness.dependencies
+        )
+
+    assert excinfo.value.status_code == 403
+    assert "Sign in to the Cockpit" in excinfo.value.detail
+    assert [e["resource_type"] for e in audit_events] == ["ssh_key"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", sorted(TOKEN_CALLERS))
+async def test_no_token_lists_or_deletes_keys(harness, audit_events, caller):
+    async def _tripwire(*a, **k):
+        raise AssertionError("must refuse before reaching the store")
+
+    harness.store.set("list_user_ssh_keys", _tripwire)
+    harness.store.set("delete_user_ssh_key", _tripwire)
+    _as(harness, caller)
+
+    with pytest.raises(HTTPException) as listed:
+        await ssh_access_routes.list_ssh_keys(
+            request=object(), dependencies=harness.dependencies
+        )
+    with pytest.raises(HTTPException) as deleted:
+        await ssh_access_routes.delete_ssh_key(
+            request=object(), key_id=KEY_ID, dependencies=harness.dependencies
+        )
+
+    assert (listed.value.status_code, deleted.value.status_code) == (403, 403)
+    assert [e["resource_id"] for e in audit_events] == [None, KEY_ID]
+
+
+@pytest.mark.asyncio
+async def test_a_signed_in_session_still_manages_its_keys(harness, approved_user):
+    """The Cockpit's cookie session carries no token mark."""
+
+    async def _delete(key_id, user_id):
+        return True
+
+    harness.store.set("delete_user_ssh_key", _delete)
+    result = await ssh_access_routes.delete_ssh_key(
+        request=object(), key_id=KEY_ID, dependencies=harness.dependencies
+    )
+    assert result == {"status": "deleted"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller", ["user-scope MCP token", "personal access token"])
+async def test_a_token_still_gets_an_attach_token(harness, caller):
+    """`scripts/srw-ssh-proxy` mints one per connection with a token."""
+    _as(harness, caller)
+
+    result = await ssh_access_routes.create_ssh_attach_token(
+        request=object(), dependencies=harness.dependencies
+    )
+
+    assert result["token"]
+
+
+# =============================================================================
 # Fix round 1 — wiring tests distinct from logic tests (review Minor 6)
 # =============================================================================
 

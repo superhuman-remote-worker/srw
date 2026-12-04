@@ -147,6 +147,7 @@ async def test_a_job_records_the_layers_that_supplied_its_workspace(database, ac
         "tier": "installation",
         "template": "builtin",
         "template_name": None,
+        "network": "installation",
     }
 
 
@@ -168,6 +169,7 @@ async def test_a_session_records_the_layers_that_supplied_its_workspace(
         "tier": "installation",
         "template": None,
         "template_name": None,
+        "network": "installation",
     }
 
 
@@ -288,14 +290,16 @@ async def test_a_caller_cannot_supply_the_workspace_sources(database, actor):
         context={"workspace_sources": forged, "keep": 1},
     )
     context = _json((await database.get_job(str(job["id"])))["context"])
-    assert "workspace_sources" not in context and context["keep"] == 1
+    # Only the server's own record: where the network came from.
+    assert context["workspace_sources"] == {"network": "installation"}
+    assert context["keep"] == 1
     thread_id = await database.create_thread(
         user_id=str(actor["id"]),
         datasource_ids=[],
         initial_metadata={"workspace_sources": forged},
     )
     metadata = _json((await database.get_thread(thread_id))["metadata"])
-    assert "workspace_sources" not in metadata
+    assert metadata["workspace_sources"] == {"network": "installation"}
 
 
 CHART_IMAGE = "ghcr.io/superhuman-remote-worker/srw-workspace:1.4.0"

@@ -52,6 +52,58 @@ def refuse_caller_transport_keys(config_override: Any) -> None:
         )
 
 
+#: The frozen config's record of the work's network (``{"tier",
+#: "public_internet"}``); the agent's web tools read it. Only the server
+#: writes it, from the job's or session's row.
+NETWORK_CONFIG_KEY = "network"
+
+
+def refuse_caller_network_key(config_override: Any) -> None:
+    """422 if a caller-authored job ``config_override`` sets ``network``.
+
+    A job's network is decided by the server when the job is created, from the
+    ``network_tier`` field and the project's and installation's defaults, and
+    written into its frozen config. A caller's ``network`` key would say
+    something else to the agent than the workspace's policy enforces, so it is
+    refused on every job-creation path rather than dropped.
+    """
+    if isinstance(config_override, dict) and NETWORK_CONFIG_KEY in config_override:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "config_override may not set `network`: the server decides a "
+                "job's network when the job is created. Choose one with the "
+                "`network_tier` field."
+            ),
+        )
+
+
+def caller_extra_body_message(tier: str) -> str:
+    return (
+        f"`llm.extra_body` is not allowed on the `{tier}` network tier of this "
+        "installation. An operator can allow it with "
+        "`workspace.networkPolicy.tiers[].allowCallerExtraBody`."
+    )
+
+
+def refuse_caller_extra_body(
+    tier: str, authored: list[str] | None, settings: Any
+) -> None:
+    """Refuse work on ``tier`` whose authored layers set ``llm.extra_body``.
+
+    Some model providers search the web themselves when a request asks them
+    to, through ``extra_body``. On a tier whose operator has not allowed it
+    (``settings.caller_extra_body(tier)``), work that carries such a value in
+    an authored layer (``authored``, from ``resolve_config``'s capture) is
+    refused with ``NetworkTierRefused`` (a 422). The model-family matrix and a
+    model's catalog row are the administrator's and never listed.
+    """
+    from shared.network_tiers import NetworkTierRefused
+
+    if authored and not settings.caller_extra_body(tier):
+        raise NetworkTierRefused(caller_extra_body_message(tier), reason="extra_body")
+
+
 EXECUTION_OWNED_WORKSPACE_KEYS = ("container", "sandbox")
 
 

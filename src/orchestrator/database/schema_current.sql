@@ -6468,6 +6468,20 @@ $$;
 
 
 --
+-- Name: enforce_run_record_start_immutable(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.enforce_run_record_start_immutable() RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$
+BEGIN
+    RAISE EXCEPTION 'a run record start is immutable'
+        USING ERRCODE = '55000';
+END;
+$$;
+
+
+--
 -- Name: enforce_thread_agent_k8s_authority_adoption(); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -14692,6 +14706,7 @@ CREATE TABLE public.threads (
     workspace_idle_episode jsonb,
     pinned_idle_terminal_intent_at timestamp with time zone,
     runtime_retirement_actuator_request jsonb,
+    network_tier text,
     CONSTRAINT threads_conversation_revision_nonnegative CHECK ((conversation_revision >= 0)),
     CONSTRAINT threads_kind_check CHECK ((kind = ANY (ARRAY['session'::text, 'subagent'::text]))),
     CONSTRAINT threads_parent_shape_check CHECK ((((kind = 'session'::text) AND (parent_job_id IS NULL) AND (parent_thread_id IS NULL)) OR ((kind = 'subagent'::text) AND (num_nonnulls(parent_job_id, parent_thread_id) = 1)))),
@@ -14906,6 +14921,13 @@ COMMENT ON COLUMN public.threads.conversation_revision IS 'Monotonic transcript-
 --
 
 COMMENT ON COLUMN public.threads.runtime_retirement_actuator_request IS 'Exact authenticated local VM drain handoff; permits existing actuator only, never process zero or End completion.';
+
+
+--
+-- Name: COLUMN threads.network_tier; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.threads.network_tier IS 'Network of the session''s workspace (no-internet, internet-only or home-allowed): the value admission resolved for the session, written once in the INSERT that creates it. NULL only for sessions admitted before this column existed; those follow the project''s network and then the installation''s default.';
 
 
 --
@@ -28948,9 +28970,11 @@ CREATE TABLE public.datasources (
     policy_revision bigint DEFAULT 1 NOT NULL,
     manifest_resource_id uuid,
     managed_key text,
+    tool_name text,
     CONSTRAINT datasources_managed_key_shape CHECK (((managed_key IS NULL) OR (managed_key ~ '^[a-z][a-z0-9-]{0,62}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'::text))),
     CONSTRAINT datasources_policy_revision_positive CHECK ((policy_revision > 0)),
-    CONSTRAINT datasources_scope_mode_check CHECK ((scope_mode = ANY (ARRAY['all'::text, 'projects'::text])))
+    CONSTRAINT datasources_scope_mode_check CHECK ((scope_mode = ANY (ARRAY['all'::text, 'projects'::text]))),
+    CONSTRAINT datasources_tool_name_check CHECK (((tool_name IS NULL) OR ((length(tool_name) <= 16) AND (tool_name ~ '^[a-z][a-z0-9]*([_-][a-z0-9]+)*$'::text))))
 );
 
 
@@ -29001,6 +29025,13 @@ COMMENT ON COLUMN public.datasources.manifest_resource_id IS 'The manifest Conne
 --
 
 COMMENT ON COLUMN public.datasources.managed_key IS 'Stable platform identity of a connector SRW provisions itself (project-kb:<project>, ...). Platform-owned rows refuse policy edits, deletes, links and unlinks through the API.';
+
+
+--
+-- Name: COLUMN datasources.tool_name; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.datasources.tool_name IS 'Name the agent sees (optional, not unique): delivered instead of name, so it names the MCP tools and the README line. NULL = name.';
 
 
 --
@@ -29651,6 +29682,7 @@ CREATE TABLE public.jobs (
     workspace_idle_episode jsonb,
     harness_image text,
     title text,
+    network_tier text,
     CONSTRAINT jobs_diff_status_check CHECK (((diff_status IS NULL) OR (diff_status = ANY (ARRAY['pending'::text, 'accepted'::text, 'rejected'::text])))),
     CONSTRAINT jobs_runner_kind_check CHECK ((runner_kind = ANY (ARRAY['user'::text, 'lifecycle'::text, 'service'::text]))),
     CONSTRAINT jobs_wake_delivery_claim_attempt_check CHECK (((wake_delivery_claim_attempt IS NULL) OR (wake_delivery_claim_attempt >= 0))),
@@ -29769,6 +29801,13 @@ COMMENT ON COLUMN public.jobs.wake_delivery_claim_attempt IS '0174 rolling-upgra
 --
 
 COMMENT ON COLUMN public.jobs.title IS 'Display name a person gave the job after creating it (PATCH /api/jobs/{id}, at most 200 characters, enforced by the API). NULL means the job was never named: readers show jobs.description instead. The agent never sees it; the task text stays in description.';
+
+
+--
+-- Name: COLUMN jobs.network_tier; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.jobs.network_tier IS 'Network of the job''s workspace (no-internet, internet-only or home-allowed): the value admission resolved for the job, written once in the INSERT that creates it. NULL only for jobs admitted before this column existed; those follow the project''s network and then the installation''s default.';
 
 
 --
@@ -30579,6 +30618,7 @@ CREATE TABLE public.managed_repository_workspace_creation_reservations (
     ssh_budget_seconds double precision,
     startup_attention_at timestamp with time zone,
     startup_exit_code integer,
+    startup_network_verified_at timestamp with time zone,
     CONSTRAINT managed_repository_workspace_creation_cancel_shape_check CHECK ((((cancel_requested_at IS NULL) AND (cancel_claim_projection_transaction_id IS NULL) AND (cancel_target_disposition IS NULL) AND (cancel_resource_policy IS NULL) AND (cancel_suspended_at IS NULL) AND (cancel_snapshot_restore_required IS NULL)) OR ((cancel_requested_at IS NOT NULL) AND (cancel_claim_projection_transaction_id IS NOT NULL) AND (cancel_target_disposition IS NOT NULL) AND (cancel_resource_policy = ANY (ARRAY['preserve'::text, 'terminal_reclaim'::text])) AND (cancel_snapshot_restore_required IS NOT NULL) AND ((cancel_target_disposition = 'suspended'::text) OR (cancel_suspended_at IS NULL))))),
     CONSTRAINT managed_repository_workspace_creation_cleanup_shape_check CHECK ((((cancel_cleanup_completed_at IS NULL) AND (cancel_projection_transaction_id IS NULL)) OR ((cancel_cleanup_completed_at IS NOT NULL) AND (cancel_projection_transaction_id IS NOT NULL) AND (cancel_requested_at IS NOT NULL) AND (settled_at IS NOT NULL) AND (result_kind = 'aborted'::text) AND (phase = 'aborted'::text)))),
     CONSTRAINT managed_repository_workspace_creation_effects_check CHECK ((jsonb_typeof(external_effects) = 'object'::text)),
@@ -30592,7 +30632,7 @@ CREATE TABLE public.managed_repository_workspace_creation_reservations (
     CONSTRAINT managed_repository_workspace_creation_scope_check CHECK ((scope = ANY (ARRAY['workspace_container'::text, 'ide'::text]))),
     CONSTRAINT managed_repository_workspace_creation_thread_generation_shape CHECK ((((owner_kind = 'job'::text) AND (thread_runtime_generation IS NULL)) OR ((owner_kind = 'thread'::text) AND (thread_runtime_generation IS NOT NULL)))),
     CONSTRAINT managed_repository_workspace_restore_work_shape_check CHECK (((restore_work_claim_token >= 0) AND (((restore_work_claimed_by IS NULL) AND (restore_work_claim_expires_at IS NULL)) OR ((restore_work_claimed_by IS NOT NULL) AND (restore_work_claim_expires_at IS NOT NULL) AND (restore_work_claim_token > 0))) AND (((restore_work_result_kind IS NULL) AND (restore_work_projection_transaction_id IS NULL)) OR ((operation_kind = 'restore'::text) AND (result_kind = 'settled'::text) AND (restore_work_completed_at IS NOT NULL) AND (restore_work_projection_transaction_id IS NOT NULL) AND (((scope = 'ide'::text) AND (restore_work_result_kind = ANY (ARRAY['active'::text, 'failed'::text]))) OR ((scope = 'workspace_container'::text) AND (restore_work_result_kind = ANY (ARRAY['ready'::text, 'failed'::text])))))) AND ((restore_work_completed_at IS NULL) OR (restore_work_result_kind IS NOT NULL)))),
-    CONSTRAINT managed_workspace_startup_stage_shape_check_v2 CHECK (COALESCE(((((startup_protocol_version IS NULL) AND (startup_stage IS NULL) AND (startup_state IS NULL) AND (startup_reason_code IS NULL) AND (scheduled_at IS NULL) AND (startup_first_ready_at IS NULL) AND (ready_budget_seconds IS NULL) AND (pull_budget_seconds IS NULL) AND (ssh_budget_seconds IS NULL) AND (startup_attention_at IS NULL)) OR ((startup_protocol_version = 1) AND (owner_kind = ANY (ARRAY['job'::text, 'thread'::text])) AND (scope = 'workspace_container'::text) AND (operation_kind = 'create'::text) AND (runtime_incarnation IS NOT NULL) AND (pod_uid = runtime_incarnation) AND (((startup_stage = 'scheduling'::text) AND (startup_state = ANY (ARRAY['observing'::text, 'waiting_capacity'::text])) AND (((startup_state = 'observing'::text) AND (startup_reason_code = ANY (ARRAY['observation_pending'::text, 'scheduling_other'::text]))) OR ((startup_state = 'waiting_capacity'::text) AND (startup_reason_code = ANY (ARRAY['scheduler_unschedulable'::text, 'insufficient_capacity'::text])))) AND (scheduled_at IS NULL) AND (startup_first_ready_at IS NULL) AND (ready_budget_seconds IS NULL) AND (pull_budget_seconds IS NULL) AND (ssh_budget_seconds IS NULL) AND (startup_attention_at IS NULL)) OR ((startup_stage = 'readiness'::text) AND (((startup_state = 'starting'::text) AND (startup_reason_code = 'scheduled'::text) AND (startup_attention_at IS NULL)) OR ((startup_state = 'attention'::text) AND (startup_reason_code = ANY (ARRAY['invalid_image'::text, 'invalid_configuration'::text, 'pull_deadline'::text, 'readiness_deadline'::text, 'ssh_deadline'::text, 'container_exited'::text])) AND (startup_attention_at IS NOT NULL))) AND (scheduled_at IS NOT NULL) AND (ready_budget_seconds >= (0.000001)::double precision) AND (ready_budget_seconds < (31536000)::double precision) AND ((pull_budget_seconds IS NULL) OR ((pull_budget_seconds >= (0.000001)::double precision) AND (pull_budget_seconds < (31536000)::double precision))) AND (ssh_budget_seconds >= (0.000001)::double precision) AND (ssh_budget_seconds < (31536000)::double precision) AND ((startup_first_ready_at IS NULL) OR ((startup_first_ready_at >= scheduled_at) AND (startup_first_ready_at <= (scheduled_at + make_interval(secs => GREATEST(ready_budget_seconds, COALESCE(pull_budget_seconds, (0)::double precision))))))))))) AND ((startup_exit_code IS NULL) OR (NOT (startup_reason_code IS DISTINCT FROM 'container_exited'::text))) AND ((startup_reason_code IS DISTINCT FROM 'container_exited'::text) OR ((startup_first_ready_at IS NULL) AND (startup_exit_code IS NOT NULL)))), false))
+    CONSTRAINT managed_workspace_startup_stage_shape_check_v3 CHECK (COALESCE(((((startup_protocol_version IS NULL) AND (startup_stage IS NULL) AND (startup_state IS NULL) AND (startup_reason_code IS NULL) AND (scheduled_at IS NULL) AND (startup_first_ready_at IS NULL) AND (ready_budget_seconds IS NULL) AND (pull_budget_seconds IS NULL) AND (ssh_budget_seconds IS NULL) AND (startup_attention_at IS NULL)) OR ((startup_protocol_version = 1) AND (owner_kind = ANY (ARRAY['job'::text, 'thread'::text])) AND (scope = 'workspace_container'::text) AND (operation_kind = 'create'::text) AND (runtime_incarnation IS NOT NULL) AND (pod_uid = runtime_incarnation) AND (((startup_stage = 'scheduling'::text) AND (startup_state = ANY (ARRAY['observing'::text, 'waiting_capacity'::text])) AND (((startup_state = 'observing'::text) AND (startup_reason_code = ANY (ARRAY['observation_pending'::text, 'scheduling_other'::text]))) OR ((startup_state = 'waiting_capacity'::text) AND (startup_reason_code = ANY (ARRAY['scheduler_unschedulable'::text, 'insufficient_capacity'::text])))) AND (scheduled_at IS NULL) AND (startup_first_ready_at IS NULL) AND (ready_budget_seconds IS NULL) AND (pull_budget_seconds IS NULL) AND (ssh_budget_seconds IS NULL) AND (startup_attention_at IS NULL)) OR ((startup_stage = 'readiness'::text) AND (((startup_state = 'starting'::text) AND (startup_reason_code = 'scheduled'::text) AND (startup_attention_at IS NULL)) OR ((startup_state = 'attention'::text) AND (startup_reason_code = ANY (ARRAY['invalid_image'::text, 'invalid_configuration'::text, 'pull_deadline'::text, 'readiness_deadline'::text, 'ssh_deadline'::text, 'container_exited'::text, 'network_policy_unenforced'::text, 'network_gate_unreachable'::text])) AND (startup_attention_at IS NOT NULL))) AND (scheduled_at IS NOT NULL) AND (ready_budget_seconds >= (0.000001)::double precision) AND (ready_budget_seconds < (31536000)::double precision) AND ((pull_budget_seconds IS NULL) OR ((pull_budget_seconds >= (0.000001)::double precision) AND (pull_budget_seconds < (31536000)::double precision))) AND (ssh_budget_seconds >= (0.000001)::double precision) AND (ssh_budget_seconds < (31536000)::double precision) AND ((startup_first_ready_at IS NULL) OR ((startup_first_ready_at >= scheduled_at) AND (startup_first_ready_at <= (scheduled_at + make_interval(secs => GREATEST(ready_budget_seconds, COALESCE(pull_budget_seconds, (0)::double precision))))))))))) AND ((startup_exit_code IS NULL) OR (NOT (startup_reason_code IS DISTINCT FROM 'container_exited'::text))) AND ((startup_reason_code IS DISTINCT FROM 'container_exited'::text) OR ((startup_first_ready_at IS NULL) AND (startup_exit_code IS NOT NULL))) AND ((startup_network_verified_at IS NULL) OR (startup_first_ready_at IS NOT NULL))), false))
 );
 
 
@@ -30601,6 +30641,13 @@ CREATE TABLE public.managed_repository_workspace_creation_reservations (
 --
 
 COMMENT ON TABLE public.managed_repository_workspace_creation_reservations IS 'Exact owner/scope reservation committed before the first Kubernetes workspace creation side effect.';
+
+
+--
+-- Name: COLUMN managed_repository_workspace_creation_reservations.startup_network_verified_at; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.managed_repository_workspace_creation_reservations.startup_network_verified_at IS 'When this Pod''s start-up check (canary-wait) saw its NetworkPolicy in force, written with the first Ready. NULL: a Pod without the check, or not Ready yet.';
 
 
 --
@@ -31535,13 +31582,13 @@ CREATE TABLE public.projects (
     cloud_storage_read_only boolean DEFAULT false NOT NULL,
     main_cloud_backend text,
     main_cloud_folder_handle text,
-    network_tier text DEFAULT 'internet-only'::text NOT NULL,
+    network_tier text,
     main_cloud_backend_instance_id uuid,
     manifest_resource_id uuid,
     main_cloud_folder_error text,
     deletion_requested_at timestamp with time zone,
     personal_memory_enabled boolean DEFAULT true NOT NULL,
-    CONSTRAINT projects_network_tier_check CHECK ((network_tier = ANY (ARRAY['internet-only'::text, 'home-allowed'::text]))),
+    CONSTRAINT projects_network_tier_check CHECK ((network_tier = ANY (ARRAY['no-internet'::text, 'internet-only'::text, 'home-allowed'::text]))),
     CONSTRAINT valid_project_status CHECK (((status)::text = ANY ((ARRAY['active'::character varying, 'archived'::character varying])::text[])))
 );
 
@@ -31557,7 +31604,7 @@ COMMENT ON COLUMN public.projects.status IS 'Project lifecycle: active|archived,
 -- Name: COLUMN projects.network_tier; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.projects.network_tier IS 'Workspace pod-network egress tier. Controls which CIDRs the project''s workspace pods can reach. The orchestrator emits this value as the srw.io/network-tier pod label; the matching helm NetworkPolicy (one per tier) enforces the allowlist. See docs/features/workspace_network_isolation.md §3.';
+COMMENT ON COLUMN public.projects.network_tier IS 'Default network for the project''s jobs and sessions (no-internet, internet-only or home-allowed); a job or session may choose otherwise, and its own resolved value is jobs.network_tier / threads.network_tier. NULL means the installation''s default. Set through the project''s settings.';
 
 
 --
@@ -32306,6 +32353,64 @@ ALTER TABLE public.run_queue ALTER COLUMN enqueue_ord ADD GENERATED ALWAYS AS ID
     NO MAXVALUE
     CACHE 1
 );
+
+
+--
+-- Name: run_record_starts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.run_record_starts (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    job_id uuid,
+    thread_id uuid,
+    lane text NOT NULL,
+    start_kind text NOT NULL,
+    start_key text NOT NULL,
+    started_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    execution_id uuid,
+    execution_generation bigint,
+    execution_revision text,
+    delivery_path text,
+    agent jsonb DEFAULT '{}'::jsonb NOT NULL,
+    images jsonb DEFAULT '[]'::jsonb NOT NULL,
+    orchestrator jsonb DEFAULT '{}'::jsonb NOT NULL,
+    workspace jsonb DEFAULT '{}'::jsonb NOT NULL,
+    network jsonb DEFAULT '{}'::jsonb NOT NULL,
+    delivered jsonb DEFAULT '{}'::jsonb NOT NULL,
+    model_routes jsonb DEFAULT '[]'::jsonb NOT NULL,
+    connectors jsonb DEFAULT '[]'::jsonb NOT NULL,
+    capture_errors jsonb DEFAULT '[]'::jsonb NOT NULL,
+    CONSTRAINT run_record_starts_array_parts_check CHECK (((jsonb_typeof(images) = 'array'::text) AND (jsonb_typeof(model_routes) = 'array'::text) AND (jsonb_typeof(connectors) = 'array'::text) AND (jsonb_typeof(capture_errors) = 'array'::text))),
+    CONSTRAINT run_record_starts_delivery_path_check CHECK (((delivery_path IS NULL) OR (delivery_path = ANY (ARRAY['snapshot'::text, 're_resolved'::text, 'flat'::text])))),
+    CONSTRAINT run_record_starts_execution_generation_check CHECK (((execution_generation IS NULL) OR (execution_generation > 0))),
+    CONSTRAINT run_record_starts_lane_check CHECK ((lane = ANY (ARRAY['pinned'::text, 'stateless'::text, 'session_pinned'::text, 'session_stateless'::text]))),
+    CONSTRAINT run_record_starts_lane_owner_check CHECK (((job_id IS NOT NULL) = (lane = ANY (ARRAY['pinned'::text, 'stateless'::text])))),
+    CONSTRAINT run_record_starts_object_parts_check CHECK (((jsonb_typeof(agent) = 'object'::text) AND (jsonb_typeof(orchestrator) = 'object'::text) AND (jsonb_typeof(workspace) = 'object'::text) AND (jsonb_typeof(network) = 'object'::text) AND (jsonb_typeof(delivered) = 'object'::text))),
+    CONSTRAINT run_record_starts_owner_check CHECK ((num_nonnulls(job_id, thread_id) = 1)),
+    CONSTRAINT run_record_starts_start_key_check CHECK ((start_key ~ '^[0-9a-f]{64}$'::text)),
+    CONSTRAINT run_record_starts_start_kind_check CHECK ((start_kind = ANY (ARRAY['start'::text, 'resume'::text, 'batch'::text, 'attach'::text, 'turn'::text, 'delivery'::text])))
+);
+
+
+--
+-- Name: TABLE run_record_starts; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON TABLE public.run_record_starts IS 'Starts of the job run record: one immutable row per start of a job or session, written after the start is confirmed. Deleted only with its job or thread.';
+
+
+--
+-- Name: COLUMN run_record_starts.start_key; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.run_record_starts.start_key IS 'SHA-256 (hex) of the claim''s identity; unique per job and per thread.';
+
+
+--
+-- Name: COLUMN run_record_starts.delivery_path; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.run_record_starts.delivery_path IS 'snapshot, re_resolved (a blob built at that dispatch) or flat (no blob); NULL when the writer could not tell.';
 
 
 --
@@ -36439,6 +36544,14 @@ ALTER TABLE public.jobs
 
 
 --
+-- Name: jobs jobs_network_tier_check; Type: CHECK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.jobs
+    ADD CONSTRAINT jobs_network_tier_check CHECK ((network_tier = ANY (ARRAY['no-internet'::text, 'internet-only'::text, 'home-allowed'::text]))) NOT VALID;
+
+
+--
 -- Name: jobs jobs_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -37374,6 +37487,14 @@ ALTER TABLE ONLY public.run_queue
 
 
 --
+-- Name: run_record_starts run_record_starts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run_record_starts
+    ADD CONSTRAINT run_record_starts_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: runtime_actor_access_tokens runtime_actor_access_tokens_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -38098,6 +38219,14 @@ ALTER TABLE public.threads
 --
 
 COMMENT ON CONSTRAINT threads_main_cloud_instance_pairing ON public.threads IS 'A thread that names a main-cloud provider must also record which installation of it holds the session folder. See the projects sibling.';
+
+
+--
+-- Name: threads threads_network_tier_check; Type: CHECK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.threads
+    ADD CONSTRAINT threads_network_tier_check CHECK ((network_tier = ANY (ARRAY['no-internet'::text, 'internet-only'::text, 'home-allowed'::text]))) NOT VALID;
 
 
 --
@@ -40167,6 +40296,27 @@ CREATE INDEX idx_run_queue_expiry ON public.run_queue USING btree (leased_until)
 
 
 --
+-- Name: idx_run_record_starts_job; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_run_record_starts_job ON public.run_record_starts USING btree (job_id, started_at, id) WHERE (job_id IS NOT NULL);
+
+
+--
+-- Name: idx_run_record_starts_started_at; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_run_record_starts_started_at ON public.run_record_starts USING btree (started_at);
+
+
+--
+-- Name: idx_run_record_starts_thread; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_run_record_starts_thread ON public.run_record_starts USING btree (thread_id, started_at, id) WHERE (thread_id IS NOT NULL);
+
+
+--
 -- Name: idx_runtime_actor_access_expiry; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -41448,6 +41598,20 @@ CREATE UNIQUE INDEX uq_project_knowledge_repo ON public.project_repositories USI
 
 
 --
+-- Name: uq_run_record_starts_job_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_run_record_starts_job_key ON public.run_record_starts USING btree (job_id, start_key) WHERE (job_id IS NOT NULL);
+
+
+--
+-- Name: uq_run_record_starts_thread_key; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX uq_run_record_starts_thread_key ON public.run_record_starts USING btree (thread_id, start_key) WHERE (thread_id IS NOT NULL);
+
+
+--
 -- Name: uq_runtime_actor_grants_live_officer_agent; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -42698,6 +42862,13 @@ CREATE CONSTRAINT TRIGGER resource_publication_plans_manifest_complete AFTER INS
 --
 
 CREATE TRIGGER retained_vm_network_profile BEFORE INSERT OR UPDATE OF backend_state ON public.srw_workspace_instances FOR EACH ROW EXECUTE FUNCTION public.guard_retained_vm_network_profile();
+
+
+--
+-- Name: run_record_starts run_record_starts_immutable; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER run_record_starts_immutable BEFORE UPDATE ON public.run_record_starts FOR EACH ROW EXECUTE FUNCTION public.enforce_run_record_start_immutable();
 
 
 --
@@ -45505,6 +45676,22 @@ ALTER TABLE ONLY public.run_queue_bg_tasks
 
 ALTER TABLE ONLY public.run_queue_bg_tasks
     ADD CONSTRAINT run_queue_bg_tasks_unit_id_fkey FOREIGN KEY (unit_id) REFERENCES public.run_queue(unit_id) ON DELETE CASCADE;
+
+
+--
+-- Name: run_record_starts run_record_starts_job_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run_record_starts
+    ADD CONSTRAINT run_record_starts_job_id_fkey FOREIGN KEY (job_id) REFERENCES public.jobs(id) ON DELETE CASCADE;
+
+
+--
+-- Name: run_record_starts run_record_starts_thread_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.run_record_starts
+    ADD CONSTRAINT run_record_starts_thread_id_fkey FOREIGN KEY (thread_id) REFERENCES public.threads(id) ON DELETE CASCADE;
 
 
 --

@@ -943,10 +943,14 @@ def bind_time_runtime() -> BindTimeRuntime | None:
     return _state["runtime"]
 
 
+#: The newest binding of an execution and a connector. Its driver, image and
+#: spec identity go into a delivery's run-record facts: the row itself is
+#: deleted 30 days after it ends.
 _LATEST = """
 SELECT id, status, attempt, read_only, image_reference, image_digest,
        delivery_ciphertext, error_class, error_message, error_source, retry_at,
-       created_at
+       created_at, driver, registration_id, spec_hash, protocol_version,
+       image_stale, bound_at
   FROM connector_bind_time_bindings
  WHERE owner_kind = $1 AND owner_id = $2 AND connector_id = $3
  ORDER BY created_at DESC
@@ -1972,7 +1976,11 @@ def _notice(decision: Decision, message: str) -> str:
 
 
 async def deliver_bind_time_entries(
-    conn: Any, entries: Sequence[Any] | None, *, owner: LeaseOwner
+    conn: Any,
+    entries: Sequence[Any] | None,
+    *,
+    owner: LeaseOwner,
+    facts: dict[str, dict[str, Any]] | None = None,
 ) -> int:
     """Fill every registered driver's entry with its bound delivery, in place.
 
@@ -1988,9 +1996,22 @@ async def deliver_bind_time_entries(
     skips it with a notice, a job's delivery is refused with the reason, so
     the agent never receives two values for one name. Returns how many
     entries were filled.
+
+    ``facts``, when given, is the run record's sink
+    (``connector_credential_leases.deliver_connector_leases``): a filled
+    entry's binding (its driver, image, spec and when it bound), and a
+    session's notice for an entry it skips.
     """
     filled = 0
     runtime = bind_time_runtime()
+
+    def skip(entry: dict[str, Any], connector_id: str, notice: str) -> None:
+        entry["cli_hint"] = notice
+        if facts is not None:
+            from orchestrator.services.connector_delivery_facts import record_notice
+
+            record_notice(facts, connector_id, owner, notice)
+
     wanted = [entry for entry in entries or () if registered_entry(entry)]
     wanted.sort(key=lambda entry: str(entry.get("datasource_id") or "").lower())
     taken: dict[str, str] = {}
@@ -2022,7 +2043,7 @@ async def deliver_bind_time_entries(
                         f"{taken[clash[0]]} sets too"
                     )
                     if owner.kind == "thread":
-                        entry["cli_hint"] = f"Not delivered: {message}"
+                        skip(entry, connector_id, f"Not delivered: {message}")
                         continue
                     raise BindTimeRefused(
                         f"Connector {_connector_label(entry)}: {message}"
@@ -2030,6 +2051,8 @@ async def deliver_bind_time_entries(
                 entry["credentials"] = delivery
                 for name in names:
                     taken[name] = _connector_label(entry)
+                if facts is not None:
+                    _record_bound(facts, connector_id, owner, row)
                 filled += 1
                 continue
             if runtime is not None:
@@ -2044,7 +2067,7 @@ async def deliver_bind_time_entries(
                 "connector cannot bind (connectors.servicePods.enabled)"
             )
             if owner.kind == "thread":
-                entry["cli_hint"] = f"Not delivered: {message}"
+                skip(entry, connector_id, f"Not delivered: {message}")
                 continue
             raise BindTimeRefused(message)
         if decision == "start":
@@ -2056,12 +2079,32 @@ async def deliver_bind_time_entries(
             else ""
         )
         if owner.kind == "thread":
-            entry["cli_hint"] = _notice(decision, shown)
+            skip(entry, connector_id, _notice(decision, shown))
             continue
         if decision == "failed":
             raise BindTimeRefused(shown)
         raise BindTimePending("The connector's driver is still binding; retry shortly")
     return filled
+
+
+def _record_bound(
+    facts: dict[str, dict[str, Any]],
+    connector_id: str,
+    owner: LeaseOwner,
+    row: Mapping[str, Any],
+) -> None:
+    """A delivered binding into the facts sink: its image, and its driver,
+    which names the connector's registered driver (the entry's type names
+    only the generic one)."""
+    from orchestrator.services.connector_delivery_facts import (
+        binding_image_fact,
+        delivery_record,
+    )
+
+    record = delivery_record(facts, connector_id, owner)
+    record["images"].append(binding_image_fact(row))
+    if row.get("driver"):
+        record["driver"] = str(row["driver"])
 
 
 def _connector_label(entry: Mapping[str, Any]) -> str:

@@ -124,14 +124,22 @@ FOREIGN_CONNECTOR_SECRET_DETAIL = (
     "A connector's credentials are used only by that connector; select the "
     "connector instead of referencing its secret."
 )
+#: Where a delivered row's credentials came from (its ``_credential_source``).
+SECRET_SOURCE = "resource_secret"
+ROW_SOURCE = "row"
+_SOURCE = "_credential_source"
 _SECRET_NAME = re.compile(r"connector-[0-9a-f]{32}\Z")
 _SECRET_SQL_NAME = "'connector-' || replace(r.id::text, '-', '')"
 
-#: A linked Connector's resource and its secret, for delivery.
+#: A linked Connector's resource and its secret, for delivery. The versions
+#: are for the run record's facts (:func:`read_connector_credentials`); the
+#: secret's digest of its row and its shape stay inside the ciphertext.
 _READ = f"""
 SELECT r.id, r.scope_kind, r.scope_name, r.linked_updated_at,
        r.document->'spec'->'credentials' AS refs,
-       s.ciphertext, s.keys
+       r.resource_version, r.revision,
+       s.ciphertext, s.keys, s.version AS secret_version,
+       s.updated_at AS secret_updated_at
 FROM srw_resources r
 LEFT JOIN srw_resource_secrets s
   ON s.scope_kind = r.scope_kind AND s.scope_name = r.scope_name
@@ -397,6 +405,15 @@ async def read_connector_credentials(
     or written before D3b, keeps the row's own credentials: the row keeps
     its encrypted copy in Release N.  ``dependencies.store`` is the
     database the rows were read from.
+
+    Each row it reads for says where its credentials came from, for the
+    run record's facts, as underscore keys no payload entry picks up
+    (``connector_drivers.base.payload_entry``): ``_credential_source``
+    (``resource_secret``, else ``row``); the resource's ``_resource_version``
+    and ``_resource_revision`` only when the resource was written from this
+    version of the row, and the secret's ``_secret_version`` and
+    ``_secret_updated_at`` only when the credentials are the secret's (its
+    version restarts when the secret moves scope, hence the time beside it).
     """
     allowed = {str(value) for value in authorized}
     wanted: dict[UUID, dict[str, Any]] = {}
@@ -407,10 +424,16 @@ async def read_connector_credentials(
             wanted[UUID(str(row["id"]))] = row
         except ValueError:
             continue
+        row[_SOURCE] = ROW_SOURCE
     if not wanted:
         return
     for record in await dependencies.store.fetch(_READ, list(wanted)):
         row = wanted[record["id"]]
+        if record["linked_updated_at"] == row.get("updated_at"):
+            # Written from the row being delivered: its version names what
+            # the row says. Out of step, it names another version of it.
+            row["_resource_version"] = record.get("resource_version")
+            row["_resource_revision"] = record.get("revision")
         values = _resource_values(record, row)
         if values is None:
             continue
@@ -424,6 +447,9 @@ async def read_connector_credentials(
             )
             continue
         row["credentials"], row["connection_url"] = credentials, url
+        row[_SOURCE] = SECRET_SOURCE
+        row["_secret_version"] = record.get("secret_version")
+        row["_secret_updated_at"] = record.get("secret_updated_at")
 
 
 # =============================================================================

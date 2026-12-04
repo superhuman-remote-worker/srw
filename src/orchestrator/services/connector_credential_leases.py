@@ -515,6 +515,7 @@ async def deliver_connector_leases(
     *,
     owner: LeaseOwner,
     ttl_seconds: int | None = None,
+    facts: dict[str, dict[str, Any]] | None = None,
 ) -> int:
     """Put a lease token into every lease-delivered entry, in place.
 
@@ -535,6 +536,14 @@ async def deliver_connector_leases(
     Entries are issued in connector-id order (the payload keeps its own
     order), so every transaction that takes several connectors' rows takes
     them in one order.
+
+    ``facts``, when given, is the run record's sink, keyed by connector id
+    (``connector_delivery_facts.delivery_record``): the image digest a
+    service driver's binding runs on with the reference it was resolved
+    from, a registered driver's bound binding, and the binding a git swap
+    candidate ended with. Each record names the execution delivering, which
+    for a child job on its parent's workspace is not the lease's owner.
+    Without it nothing more is read or written.
     """
     delivered = 0
     lease_entries = [
@@ -544,6 +553,8 @@ async def deliver_connector_leases(
     ]
     # Lowercase hex sorts as PostgreSQL sorts the uuid.
     lease_entries.sort(key=lambda entry: str(entry.get("datasource_id") or "").lower())
+    # What the swap decides changes the entry's driver and access level.
+    swap_candidates = [entry for entry in lease_entries if git_swap_entry(entry)]
     for entry in lease_entries:
         spec = lease_spec(entry)
         if spec is None:
@@ -662,12 +673,28 @@ async def deliver_connector_leases(
             # A new binding: its pod starts on the reconciler's next pass;
             # ask for that pass when this transaction commits (S1).
             await _ask_for_reconcile(conn)
+        if facts is not None and image_digest is not None:
+            await _record_service_image(
+                conn,
+                facts,
+                owner=owner,
+                connector_id=connector_id,
+                spec=spec,
+                digest=image_digest,
+            )
         delivered += 1
+    if facts is not None and swap_candidates:
+        from orchestrator.services.connector_delivery_facts import record_binding
+
+        for entry in swap_candidates:
+            record_binding(facts, entry, owner)
     # A registered image driver's connector receives what its bind-time pod
     # returned for this execution (D6), in the same transaction.
     from orchestrator.services.connector_bind_time import deliver_bind_time_entries
 
-    delivered += await deliver_bind_time_entries(conn, entries, owner=owner)
+    delivered += await deliver_bind_time_entries(
+        conn, entries, owner=owner, facts=facts
+    )
     # A connector whose credential SRW mints at a provider (C5) receives the
     # execution's live one: a kubeconfig with a TokenRequest token, or a
     # GitHub App token where the git swap driver did not take the entry
@@ -725,6 +752,54 @@ async def _ask_for_reconcile(conn: Any) -> None:
             await execute("SELECT pg_notify($1, '')", RECONCILE_CHANNEL)
     except Exception:
         logger.debug("Asking the reconciler for a pass failed", exc_info=True)
+
+
+async def _record_service_image(
+    conn: Any,
+    facts: dict[str, dict[str, Any]],
+    *,
+    owner: LeaseOwner,
+    connector_id: str,
+    spec: DriverSpec,
+    digest: str,
+) -> None:
+    """Put the image a service driver's binding runs on into the facts sink:
+    its digest, and the reference it was resolved from (a live lease's
+    digest may stem from an older reference than the chart names now).
+
+    The read runs in a savepoint, as :func:`record_lease_event`'s write
+    does: a failed read neither aborts the delivery's transaction nor fails
+    it; the digest is recorded without its reference then.
+    """
+    from orchestrator.services.connector_delivery_facts import (
+        delivery_record,
+        service_image_fact,
+    )
+    from orchestrator.services.connector_service_images import image_for_digest
+
+    image = None
+    try:
+        transaction = getattr(conn, "transaction", None)
+        if callable(transaction):
+            async with transaction():
+                image = await image_for_digest(conn, driver=spec.name, digest=digest)
+        else:
+            image = await image_for_digest(conn, driver=spec.name, digest=digest)
+    except Exception:
+        logger.warning(
+            "The image record of %s at %s could not be read for the run record",
+            spec.name,
+            digest,
+            exc_info=True,
+        )
+    delivery_record(facts, connector_id, owner)["images"].append(
+        service_image_fact(
+            driver=spec.name,
+            digest=digest,
+            image=image,
+            protocol_version=spec.protocol_version,
+        )
+    )
 
 
 def _git_swap_block(
@@ -935,17 +1010,20 @@ async def deliver_connector_leases_with(
     entries: Sequence[Any] | None,
     *,
     owner: LeaseOwner,
+    facts: dict[str, dict[str, Any]] | None = None,
 ) -> int:
     """:func:`deliver_connector_leases` on a connection from ``db``.
 
     A payload without lease entries never touches the database, so stores
     that are fakes in a test keep working. Inside ``transaction_scope`` the
-    acquired connection is the scope's.
+    acquired connection is the scope's. ``facts`` is its run-record sink.
     """
     if not needs_leases(entries):
         return 0
     async with db.acquire() as conn:
-        return await deliver_connector_leases(conn, entries, owner=owner)
+        if facts is None:
+            return await deliver_connector_leases(conn, entries, owner=owner)
+        return await deliver_connector_leases(conn, entries, owner=owner, facts=facts)
 
 
 # =============================================================================

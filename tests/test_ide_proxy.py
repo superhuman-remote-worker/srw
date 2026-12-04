@@ -1672,6 +1672,7 @@ class TestCreateIdePod:
             memory="512Mi",
             cpu_limit="1000m",
             memory_limit="2Gi",
+            network_tier="internet-only",
         )
 
         assert manifest["metadata"]["name"] == "ide-abc123456789"
@@ -1690,6 +1691,7 @@ class TestCreateIdePod:
             memory="512Mi",
             cpu_limit="1000m",
             memory_limit="2Gi",
+            network_tier="internet-only",
         )
 
         # Default label is 'workspace', create_ide_pod overrides to 'ide-session'

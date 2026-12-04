@@ -11,6 +11,14 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Literal, Optional
 
+from shared.network_tiers import (
+    NetworkSettings,
+    NetworkTierRefused,
+    decide_network_tier,
+    network_settings,
+    unrendered_message,
+)
+
 logger = logging.getLogger(__name__)
 
 OwnerKind = Literal["job", "session"]
@@ -20,12 +28,81 @@ class SessionWorkspaceObservationYielded(RuntimeError):
     """A Session creator yielded its locks without failing or becoming Ready."""
 
 
+class WorkspaceNetworkUnavailable(RuntimeError):
+    """The network a workspace must run on can't be settled now.
+
+    Raised instead of guessing one: no workspace Pod or VM is created, and an
+    attestation refuses. The caller's own retry (the dispatcher's next pass, a
+    later ensure, the creation continuation) reads the network again.
+    """
+
+
+def vm_network_refusal(tier: str, settings: NetworkSettings) -> str | None:
+    """Why a VM workspace can't run on ``tier`` here, in admission's words, or
+    ``None`` when it can. A VM is held to its network only while the network
+    reaches the internet."""
+    try:
+        decide_network_tier(
+            work="job",
+            settings=settings,
+            has_project=False,
+            project_tier=None,
+            requested=tier,
+            caller_is_admin=True,
+            workspace_backend="vm",
+        )
+    except NetworkTierRefused as exc:
+        return str(exc)
+    return None
+
+
+async def workspace_network_tier(
+    db: Any, work_id: str, kind: str, *, vm: bool = False
+) -> str:
+    """The network tier the workspace of a job (``kind`` ``job``) or session
+    (``thread``) is created and attested with: the row's effective network.
+
+    Raises :class:`WorkspaceNetworkUnavailable` when the row or the chart's
+    network values can't be read, when the row is gone, when this
+    installation renders no policy for the tier (a Pod with that label would
+    match no tier policy), and for a VM on a network without internet.
+    """
+    if db is None:
+        raise WorkspaceNetworkUnavailable(
+            f"No database to read the network of {kind} {work_id} from"
+        )
+    try:
+        settings = network_settings()
+        tier = await db.get_workspace_network_tier(work_id, kind)
+    except Exception as exc:
+        raise WorkspaceNetworkUnavailable(
+            f"The network of {kind} {work_id} can't be read: {exc}"
+        ) from exc
+    if not isinstance(tier, str) or not tier:
+        raise WorkspaceNetworkUnavailable(
+            f"The network of {kind} {work_id} can't be read: no such {kind}"
+        )
+    if not settings.renders(tier):
+        raise WorkspaceNetworkUnavailable(unrendered_message(tier))
+    if vm:
+        refusal = vm_network_refusal(tier, settings)
+        if refusal is not None:
+            raise WorkspaceNetworkUnavailable(refusal)
+    return tier
+
+
 async def run_session_workspace_creation(operation: Awaitable[object]) -> None:
-    """Consume a background creator's scheduling yield without claiming Ready."""
+    """Consume a background creator's scheduling yield without claiming Ready.
+
+    A network that can't be settled leaves no workspace behind; it is logged
+    here, and the session's next ensure (attach or wake) creates it.
+    """
     try:
         await operation
     except SessionWorkspaceObservationYielded:
         return
+    except WorkspaceNetworkUnavailable as exc:
+        logger.error("Session workspace not created: %s", exc)
 
 
 @dataclass(frozen=True)
@@ -58,7 +135,7 @@ class WorkspaceOwner:
 
     @property
     def network_tier_kind(self) -> str:
-        # Arg expected by ContainerProvisioner._resolve_network_tier / DB.
+        # Arg expected by workspace_network_tier / the DB resolver.
         return "job" if self.kind == "job" else "thread"
 
 

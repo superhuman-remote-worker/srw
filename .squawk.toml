@@ -274,6 +274,19 @@ excluded_rules = [
 #                test_vm_nonquota_retained_resume_real_postgres.py exercises
 #                non-quota authority, while quota/refusal suites remain intact.
 #                Both rules stay enabled for every other migration.
+#        - app/0587: one ban-drop-not-null finding on projects.network_tier,
+#                which is that migration's purpose: a project without its own
+#                network follows the installation's default, and NULL is how
+#                it says so. The rule protects clients that assume a value,
+#                and there are none: every reader of this column treats NULL
+#                as the installation's default, in this release and in the
+#                previous one (the tier resolver and the VM paths fall back to
+#                the default tier, the private-address check does not count
+#                NULL as private, the Cockpit shows the default). The file
+#                holds only the DROP DEFAULT, the DROP NOT NULL, the UPDATE
+#                that turns the old default into NULL and the column comment,
+#                so the exclusion covers nothing else; every other rule stays
+#                enabled for every other migration.
 excluded_paths = [
     "src/orchestrator/database/migrations/app/0001_initial.sql",
     "src/orchestrator/database/migrations/vector/0001_initial.sql",
@@ -309,5 +322,6 @@ excluded_paths = [
     "src/orchestrator/database/migrations/app/0278_vm_resource_thread_runtime.sql",
     "src/orchestrator/database/migrations/app/0280_vm_thread_cancel_carrier.sql",
     "src/orchestrator/database/migrations/app/0323_nonquota_retained_vm_resume.sql",
+    "src/orchestrator/database/migrations/app/0587_project_network_tier_follows_the_installation.sql",
     "src/orchestrator/database/migrations/vector/0008_kb_index_chunking.sql",
 ]

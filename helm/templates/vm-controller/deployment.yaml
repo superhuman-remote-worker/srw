@@ -63,6 +63,7 @@ spec:
               value: {{ .Values.vmController.vmDiskSize | quote }}
             - name: ORCHESTRATOR_URL
               value: {{ include "srw.orchestratorClusterUrl" . | quote }}
+            {{- include "srw.requireRenderedNetworkTier" (dict "context" . "tier" .Values.vmController.defaultNetworkTier "setting" "vmController.defaultNetworkTier") }}
             - name: VM_DEFAULT_NETWORK_TIER
               value: {{ .Values.vmController.defaultNetworkTier | quote }}
             - name: VM_MAX_CONCURRENT

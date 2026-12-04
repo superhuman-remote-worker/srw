@@ -51,7 +51,11 @@ from orchestrator.services.session_workspace_policy import preparation_wait_budg
 
 from orchestrator.security.access import externalize_gitea_url
 from orchestrator.security.access import require_internal as _require_internal
-from orchestrator.services import cloud_mount_status, connector_credential_leases
+from orchestrator.services import (
+    cloud_mount_status,
+    connector_credential_leases,
+    run_record_capture,
+)
 from orchestrator.services.implied_project_knowledge import (
     with_implied_project_knowledge,
 )
@@ -732,6 +736,19 @@ async def agent_get_thread_workspace_locked(
         presented_runtime_generation,
         presented_attach_token,
     )
+    # What a pinned session's process receives here, for the run record: a
+    # delivery row when its connector list moved since the last row
+    # (run_record_capture.record_session_delivery).
+    record_facts = (
+        run_record_capture.StartFacts()
+        if thread.get("execution_lane") == "pinned"
+        and presented_agent_id
+        and presented_attach_token
+        else None
+    )
+    record_sink = (
+        {} if record_facts is None else {"facts": record_facts.connector_sink()}
+    )
     raw_metadata = thread.get("metadata")
     metadata = raw_metadata if raw_metadata is not None else {}
     if isinstance(metadata, str):
@@ -1124,11 +1141,11 @@ async def agent_get_thread_workspace_locked(
             datasources_payload,
             resolved_ssh_identities,
         ) = await dependencies.resolve_thread_datasource_delivery(
-            thread, metadata, project_ids=project_ids
+            thread, metadata, project_ids=project_ids, **record_sink
         )
     else:
         datasources_payload = await _resolve_thread_datasources(
-            thread, metadata, project_ids=project_ids
+            thread, metadata, project_ids=project_ids, **record_sink
         )
     # Same entries as the attach payload: a session never offered its
     # project's knowledge-base connector keeps the knowledge base.
@@ -1138,6 +1155,8 @@ async def agent_get_thread_workspace_locked(
         project_ids=project_ids,
         created_at=thread.get("created_at"),
     )
+    if record_facts is not None:
+        record_facts.connector_payload = datasources_payload
     mount_rows = await postgres_db.list_thread_mounts(thread_id)
     cloud_mount_sidecar_cfg: dict[str, Any] | None = None
     # A Virtual Session's cloud folders as remote descriptors (the
@@ -1591,6 +1610,20 @@ async def agent_get_thread_workspace_locked(
         startup = await initial_vm_startup_view(thread, store=postgres_db)
         if startup is None:
             raise HTTPException(409, "Initial VM startup source changed")
+    # The session's network, read from its row now, for both the resolved
+    # blob and the flat fallback (a historical or experts-off session's).
+    from orchestrator.services.manifest_execution_snapshot import (
+        delivered_network,
+        with_delivered_network,
+    )
+
+    try:
+        network = await delivered_network(postgres_db, thread_id, "thread")
+    except Exception as exc:
+        logger.exception("Workspace: network of thread %s unreadable", thread_id)
+        raise HTTPException(
+            status_code=503, detail="The session's network could not be read."
+        ) from exc
     final_thread = await postgres_db.get_thread(thread_id)
     if not _thread_accepts_runtime(final_thread):
         raise HTTPException(
@@ -1717,13 +1750,15 @@ async def agent_get_thread_workspace_locked(
             postgres_db,
             datasources_payload,
             owner=connector_credential_leases.LeaseOwner.thread(thread_id),
+            **run_record_capture.lease_facts_kwargs(record_facts),
         )
     except connector_credential_leases.LeaseDeliveryError as exc:
         raise HTTPException(
             status_code=409, detail={"code": "connector_lease_unavailable"}
         ) from exc
 
-    return {
+    session_resolved, co = with_delivered_network(session_resolved, co, network)
+    response = {
         "status": ws.get("status", "none"),
         **({"vm_startup": startup} if startup is not None else {}),
         "pinned_status_identity_contract": 1,
@@ -1853,6 +1888,69 @@ async def agent_get_thread_workspace_locked(
         "protected_cloud_state": ("ready" if final_protected_marker == "on" else None),
         "protected_cloud_error_code": None,
     }
+    if record_facts is not None:
+        await _record_delivery(
+            postgres_db,
+            thread_id=thread_id,
+            attach_token=presented_attach_token,
+            agent_id=presented_agent_id,
+            response=response,
+            session_status=_sess_status,
+            network=network,
+            stored_override=metadata.get("config_override"),
+            workspace_backend=workspace_backend,
+            vm=vm if isinstance(vm, Mapping) else None,
+            facts=record_facts,
+        )
+    return response
+
+
+async def _record_delivery(
+    store: Any,
+    *,
+    thread_id: str,
+    attach_token: Any,
+    agent_id: Any,
+    response: Mapping[str, Any],
+    session_status: Mapping[str, Any],
+    network: Any,
+    stored_override: Any,
+    workspace_backend: Any,
+    vm: Mapping[str, Any] | None,
+    facts: run_record_capture.StartFacts,
+) -> None:
+    """Record a pinned session's delivery; never raises, never refuses it."""
+    try:
+        from orchestrator.services.manifest_execution_snapshot import (
+            RUN_RECORD_EXECUTION_STATUS_KEY,
+        )
+
+        resolved = response.get("resolved_config")
+        execution = session_status.get(RUN_RECORD_EXECUTION_STATUS_KEY)
+        if not isinstance(execution, Mapping) and isinstance(resolved, Mapping):
+            execution = resolved.get("execution_snapshot")
+        run_record_capture.note_execution(facts, execution)
+        run_record_capture.note_delivery(
+            facts,
+            resolved_config=resolved,
+            config_override=response.get("config_override"),
+            network=network,
+            stored_override=stored_override or None,
+        )
+        await run_record_capture.record_session_delivery(
+            store,
+            thread_id=thread_id,
+            attach_token=attach_token,
+            agent_id=agent_id,
+            payload=response,
+            workspace_backend=workspace_backend,
+            facts=facts,
+            vm=vm,
+        )
+    except Exception:
+        logger.warning(
+            "Run record: delivery to thread %s not recorded", thread_id, exc_info=True
+        )
 
 
 __all__ = [

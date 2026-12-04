@@ -136,6 +136,10 @@ GATE_NAMES = {
     "require_internal_service",
     "require_internal_or_job_access",
     "require_job_access",
+    # The two job gates for a route that changes a job: visibility first, then
+    # the job's owner, an admin, or a project editor (a viewer only reads).
+    "require_internal_or_job_control",
+    "require_job_control",
     "require_project_member",
     "require_project_owner",
     "require_thread_owner",
@@ -1112,6 +1116,8 @@ def _classify(
     priority = {
         "require_internal_or_job_access": 0,
         "require_job_access": 0,
+        "require_internal_or_job_control": 0,
+        "require_job_control": 0,
         "require_project_owner": 0,
         "require_project_member": 0,
         "require_thread_owner": 0,

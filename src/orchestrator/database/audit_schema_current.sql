@@ -155,14 +155,14 @@ ALTER TABLE ONLY public.agent_audit ALTER COLUMN metadata SET COMPRESSION lz4;
 -- Name: TABLE agent_audit; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TABLE public.agent_audit IS 'Append-only agent step trace (tool calls, LLM calls, checks, errors, phase transitions, memory ops). Two-phase calls = two rows (pre/post) correlated by pre_id; one LOGICAL step per pre row. Monthly partitions, 90-day retention. NEVER UPDATE rows here and NEVER add a GIN index on payload (see file header).';
+COMMENT ON TABLE public.agent_audit IS 'Append-only agent step trace (tool calls, LLM calls, checks, errors, phase transitions, memory ops, audit receipts). Two-phase calls = two rows (pre/post) correlated by pre_id; one LOGICAL step per pre row. Read by /api/jobs/{id}/audit and the other AuditStore readers, and by the run record (audit_receipt rows). Monthly partitions. Nothing deletes rows automatically: retention is manual and export-first. NEVER UPDATE rows here and NEVER add a GIN index on payload (see the header of migration 0001).';
 
 
 --
 -- Name: COLUMN agent_audit.step_type; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.agent_audit.step_type IS 'Open set; 13 values observed: initialize, llm, tool, check, warning, error, phase_transition, phase_complete, feedback_resume, memory_inject, memory_dedup, memory_store, memory_retrieve.';
+COMMENT ON COLUMN public.agent_audit.step_type IS 'Open set. Written today: initialize, llm, tool, check, warning, error, toolcall_recovered, phase_transition, phase_complete, feedback_resume, memory_inject, memory_dedup, memory_store, memory_retrieve, memory_verdict, memory_prefetch, memory_pipeline_degraded, memory_unavailable, knowledge_inject, kb_unavailable, claim_timing (a stateless lease''s claim, written when the lease ends, stamped with the claim time), audit_receipt (one per process piece of a job: what the writer wrote, replayed and dropped; sessions write none, and no receipt means unknown).';
 
 
 --
@@ -183,7 +183,7 @@ COMMENT ON COLUMN public.agent_audit.pre_id IS 'On post rows: agent_audit.id of 
 -- Name: COLUMN agent_audit.request_id; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.agent_audit.request_id IS 'Soft reference to llm_requests.id (set on llm post rows; surfaced to the wire inside payload.llm.request_id). DELIBERATELY NOT A FOREIGN KEY: partitioned-to-partitioned FKs make partition retention permanently unexecutable when windows differ (chat_history keeps 365d against llm_requests'' 90d, so referenced partitions would still be referenced at detach time and every DETACH errors), SHARE-lock the referencing tables during detach, and ride the same bug-ridden code path as pre_id above. Orphaned ids after the referenced row ages out are by design — treat as opaque correlation ids (GitLab loose-FK / TimescaleDB norm for log stores).';
+COMMENT ON COLUMN public.agent_audit.request_id IS 'Soft reference to llm_requests.id (set on llm post rows; surfaced to the wire inside payload.llm.request_id). DELIBERATELY NOT A FOREIGN KEY: partitioned-to-partitioned FKs would keep one table''s old partitions from being detached while another still references them (retention is manual and need not match across tables), SHARE-lock the referencing tables during detach, and ride the same bug-ridden code path as pre_id above. NULL when the writer dropped that row; an id whose row was removed by hand dangles by design — treat as opaque correlation ids (GitLab loose-FK / TimescaleDB norm for log stores).';
 
 
 --
@@ -327,7 +327,7 @@ ALTER TABLE ONLY public.chat_history ALTER COLUMN reasoning SET COMPRESSION lz4;
 -- Name: TABLE chat_history; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TABLE public.chat_history IS 'Conversational delta per main-loop LLM turn: inputs since the last AI message + the response, with previews. Monthly partitions, 365-day retention (longer than llm_requests — a reason request_id is a soft reference, not a FK).';
+COMMENT ON TABLE public.chat_history IS 'Conversational delta per main-loop LLM turn: inputs since the last AI message + the response, with previews. Monthly partitions. Nothing deletes rows automatically: retention is manual and export-first.';
 
 
 --
@@ -341,7 +341,7 @@ COMMENT ON COLUMN public.chat_history.iteration IS 'Nullable but always written 
 -- Name: COLUMN chat_history.request_id; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.chat_history.request_id IS 'Soft reference to llm_requests.id (no FK — see agent_audit.request_id). Dangles by design once the llm_requests row ages out of its 90-day window.';
+COMMENT ON COLUMN public.chat_history.request_id IS 'Soft reference to llm_requests.id (no FK — see agent_audit.request_id). NULL when the writer dropped that row; dangles only when that row was removed by hand.';
 
 
 --
@@ -483,21 +483,21 @@ ALTER TABLE ONLY public.llm_requests ALTER COLUMN metrics SET COMPRESSION lz4;
 -- Name: TABLE llm_requests; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON TABLE public.llm_requests IS 'Full LLM request/response archive, one row per call. Written by the agent''s LLMArchiver only; read by /api/requests/{id} and /api/jobs/{id}/llm-requests. Monthly partitions, 90-day retention.';
+COMMENT ON TABLE public.llm_requests IS 'Full LLM request/response archive, one row per model call, under the job id (a session''s calls under its thread id). Written by the agent''s LLMArchiver only. Read by /api/requests/{id} and /api/jobs/{id}/llm-requests (AuditStore), the usage ledger (services/audit_usage.py), the bench (services/bench.py) and the run record (AuditStore.read_model_inputs_strict). Monthly partitions. Nothing deletes rows automatically: retention is manual and export-first (services/audit_partitions.py::retire_partitions).';
 
 
 --
 -- Name: COLUMN llm_requests.agent_type; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.llm_requests.agent_type IS 'Naming crossover preserved from Mongo: carries config.agent_id values (e.g. "universal", "vision", "transcription"), not a pod identity. There is no agent_id column because the writer has no such field.';
+COMMENT ON COLUMN public.llm_requests.agent_type IS 'Who made the call, not a pod identity: the agent''s config.agent_id (e.g. "universal") for a job''s own, auxiliary and subagent calls; "persistent" for a session''s calls (job_id is then the thread id); "vision" and "transcription" for the media helpers. There is no agent_id column because the writer has no such field.';
 
 
 --
 -- Name: COLUMN llm_requests.call_type; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.llm_requests.call_type IS 'main | summarization | memory_extraction | memory_assembly | knowledge_curation | auxiliary | vision | transcription (open set).';
+COMMENT ON COLUMN public.llm_requests.call_type IS 'Open set. Written today: main (the job''s or session''s own model turns, every failed try and every reply a guard dropped included; see metadata), subagent (a delegate_agent child, under its parent''s job or thread id; auxiliary_metadata.subagent_id names the child), summarization, memory_extraction, knowledge_curation, knowledge_assembly, citation_verification, auxiliary (any other auxiliary task), vision, transcription, image_generation. memory_assembly appears on older rows only.';
 
 
 --
@@ -511,7 +511,14 @@ COMMENT ON COLUMN public.llm_requests."timestamp" IS 'Writer-supplied UTC insert
 -- Name: COLUMN llm_requests.request; Type: COMMENT; Schema: public; Owner: -
 --
 
-COMMENT ON COLUMN public.llm_requests.request IS 'Full untruncated message bodies: {messages:[...], message_count, tools?, tool_count?, model_kwargs?}. Dominates row size — LZ4 TOAST.';
+COMMENT ON COLUMN public.llm_requests.request IS 'Full untruncated request: {messages:[...], message_count, tools?, tool_count?, model_kwargs?, wire?}. messages[0] is the system message on main rows; tools are the provider-format schemas bound for the call; model_kwargs holds temperature, model_name and max_tokens; wire has one record per HTTP request sent (params as sent, body bytes and sha256, never a header), on OpenAI-compatible transports only. Dominates row size — LZ4 TOAST.';
+
+
+--
+-- Name: COLUMN llm_requests.metadata; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.llm_requests.metadata IS 'status = error (a try that raised; error {type, message}, response empty) or rejected (a reply a guard dropped; rejected.reason). No status: the reply was used. Also the caller''s own fields.';
 
 
 --

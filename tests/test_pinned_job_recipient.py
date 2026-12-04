@@ -241,6 +241,8 @@ async def test_k8s_replacement_is_refused_after_capability_probe():
         "pod-a",
         expected_pod_uid=POD_UID,
         expected_pod_ip="10.0.0.9",
+        # The run record's sink: the Pod read fills it when it attests.
+        observations=[],
     )
     assert (
         sleep.await_count

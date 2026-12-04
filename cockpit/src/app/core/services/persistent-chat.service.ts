@@ -15,7 +15,7 @@ import { pickOwnDefaultProject } from '../util/own-default-project';
 import { filter, firstValueFrom, map, Observable, Subscription, tap, timeout } from 'rxjs';
 import { environment } from '../environment';
 import { newRequestId } from '../util/request-id';
-import { Project, ThreadCloudDiffSummary, ThreadMount, ThreadProtectedSource, ThreadStatus, WorkspaceCreationView, WorkspaceLifecycleView, WorkspaceUpgradeView } from '../models/api.model';
+import { NetworkDefaults, NetworkTier, Project, ThreadCloudDiffSummary, ThreadMount, ThreadProtectedSource, ThreadStatus, WorkspaceCreationView, WorkspaceLifecycleView, WorkspaceUpgradeView } from '../models/api.model';
 // Type + pure derivation only — importing them from the review component
 // would pull it (and Monaco's loader) back into the eager bundle graph and
 // defeat the @defer that keeps the review surface lazy.
@@ -422,6 +422,10 @@ const RETRYABLE_UPGRADE_FAILURES: ReadonlySet<string> = new Set([
   'pull_deadline',
   'readiness_deadline',
   'ssh_deadline',
+  // The cluster's, not the session's: once an administrator has fixed the
+  // network check, the same upgrade starts.
+  'network_policy_unenforced',
+  'network_gate_unreachable',
 ]);
 
 /** Owner rejection codes with a specific explanation (the fallback is the
@@ -1915,6 +1919,12 @@ export class PersistentChatService {
   readonly draftProjectId = signal<string | null>(null);
   /** What the thread preview resolved, for the picker's Default label. */
   readonly draftWorkspacePreview = signal<WorkspacePreview | null>(null);
+  /** The recovery view's Network choice; null sends no `network_tier`, so the
+   *  project's default, then the installation's, decides. */
+  readonly draftNetworkTier = signal<NetworkTier | null>(null);
+  /** The thread preview's Network default and choices, for a draft whose
+   *  project defaults the picker cannot read. */
+  readonly draftNetworkPreview = signal<NetworkDefaults | null>(null);
   private draftDefaultsGeneration = 0;
   private creatingFromDraft = false;
 
@@ -2828,11 +2838,13 @@ export class PersistentChatService {
     this.creatingFromDraft = false;
     this.draftConnectorsEnabled.set(true);
     this.draftWorkspaceChoice.set({kind: 'default'});
+    this.draftNetworkTier.set(null);
     // The previous draft's Project and workspace preview must not show on the new landing.
     // (retryDraftDefaults must NOT reset draftProjectId: a Project template choice retries,
     // and the picker would drop the choice when the Project id went null.)
     this.draftProjectId.set(null);
     this.draftWorkspacePreview.set(null);
+    this.draftNetworkPreview.set(null);
     this.isDraftSession.set(true);
     // Resolve the default project and compatible connector defaults as one
     // fail-closed context. The composer remains usable for drafting, but
@@ -2885,6 +2897,7 @@ export class PersistentChatService {
           workspace_sources?: {tier: string | null; template: string | null} | null;
           workspace_template_name?: string | null;
           datasource_ids: string[];
+          network?: NetworkDefaults | null;
         }>(
           `${environment.apiUrl}/persistent/threads/preview`, body,
         ),
@@ -2900,6 +2913,7 @@ export class PersistentChatService {
         ...(preview.workspace_sources ? {sources: preview.workspace_sources} : {}),
         template_name: preview.workspace_template_name ?? null,
       });
+      this.draftNetworkPreview.set(preview.network ?? null);
       this.draftDatasourceIds.set(preview.datasource_ids);
     } catch (err) {
       if (generation !== this.draftDefaultsGeneration || !this.isDraftSession()) return;
@@ -2920,6 +2934,12 @@ export class PersistentChatService {
   setDraftWorkspaceChoice(choice: WorkspaceChoice): void {
     this.draftWorkspaceChoice.set(choice);
     void this.retryDraftDefaults();
+  }
+
+  /** The Network moves neither the workspace nor the connectors the preview
+   *  reviews, so it starts no preview; the create carries it. */
+  setDraftNetworkTier(tier: NetworkTier | null): void {
+    this.draftNetworkTier.set(tier);
   }
 
   private draftCreationContext(): Record<string, any> {
@@ -2956,6 +2976,8 @@ export class PersistentChatService {
     this.isDraftSession.set(false);
     const body: Record<string, any> = {...this.draftCreationContext(), title: draftTitleFrom(firstMessage)};
     body['datasource_ids'] = this.draftConnectorsEnabled() ? (this.draftDatasourceIds() ?? []) : [];
+    const network = this.draftNetworkTier();
+    if (network) body['network_tier'] = network;
     try {
       await this.createAndConnect(body, {vm: choiceBackend(this.draftWorkspaceChoice(), this.draftWorkspacePreview()) === 'vm'});
     } catch {

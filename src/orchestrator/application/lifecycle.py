@@ -47,6 +47,7 @@ from orchestrator.services import (
     notification_actions as notification_action_service,
     notification_service as notification_service_module,
     officer_paging as officer_paging_service,
+    orchestrator_identity,
     persistent_provisioner as persistent_provisioner_module,
     project_cloud_connectors,
     readiness as readiness_service,
@@ -767,8 +768,16 @@ async def start_application(
     resources: ApplicationResources, tasks: ApplicationTaskSet
 ) -> None:
     """Startup, in order: stores, service binding, background tasks
-    (R1.B11 split of ``lifespan``)."""
+    (R1.B11 split of ``lifespan``).
 
+    The process first reads its own pod's image once, before anything can
+    capture an execution snapshot that names it (``srw.io/rendered-by``); the
+    read never fails startup.
+    """
+
+    await orchestrator_identity.observe_orchestrator_identity(
+        local_registries=resources.settings.connector_driver_registry_private_hosts
+    )
     audit_ready, metering_capabilities = await open_stores(resources)
     await bind_services(resources)
     await background_tasks_composition.start_background_tasks(

@@ -1938,8 +1938,11 @@ export function clearDraft(threadId: string | null): void {
             [workspaceChoice]="chat.draftWorkspaceChoice()"
             [projectId]="chat.draftProjectId()"
             [workspacePreview]="chat.draftWorkspacePreview()"
+            [networkTier]="chat.draftNetworkTier()"
+            [networkPreview]="chat.draftNetworkPreview()"
             (connectorsToggled)="chat.setDraftConnectorsEnabled($event)"
             (workspaceChoiceChanged)="chat.setDraftWorkspaceChoice($event)"
+            (networkTierChanged)="chat.setDraftNetworkTier($event)"
             (retryRequested)="chat.retryDraftDefaults()"
             (sendRetried)="chat.retryDraftSession()"
           />

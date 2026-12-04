@@ -1015,7 +1015,7 @@ class PersistentSession:
 
         if not (effective_backend in ("sandbox", "vm", "remote") and remote_cfg):
             raise RuntimeError(
-                "No workspace configured. Persistent sessions require "
+                "No workspace configured. Sessions require "
                 "an isolated workspace (sandbox or vm) with SSH credentials."
             )
         normalized_provisioner = str(workspace_provisioner or "").strip().lower()

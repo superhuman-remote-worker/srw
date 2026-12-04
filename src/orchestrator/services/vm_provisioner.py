@@ -21,10 +21,13 @@ from orchestrator.services.managed_repository_process_retirement import (
 )
 
 from orchestrator.services.container_provisioner import (
-    DEFAULT_NETWORK_TIER,
     WorkspaceRuntimeAttestation,
     WorkspaceRuntimeAuthorityError,
     WorkspaceRuntimeRecoveryRequired,
+)
+from orchestrator.services.workspace_lifecycle import (
+    WorkspaceNetworkUnavailable,
+    workspace_network_tier,
 )
 from shared.workspace_recovery import WorkspaceRecoveryCode
 from orchestrator.services.nats_bridge import nats_bridge
@@ -1130,10 +1133,7 @@ class VMProvisioner:
             return False
         if protocol_enabled:
             fresh_context = self._fresh_provision_ctx()
-            network_tier = (
-                await self._db.get_workspace_network_tier(job_id, "job")
-                or DEFAULT_NETWORK_TIER
-            )
+            network_tier = await self._resolve_network_tier(job_id, "job")
             request = build_vm_creation_request(
                 job_id=job_id,
                 agent_config=agent_config,
@@ -3706,21 +3706,7 @@ class VMProvisioner:
                     generation=generation,
                 )
             if snapshot is None:
-                network_tier = DEFAULT_NETWORK_TIER
-                if self._db is not None:
-                    try:
-                        network_tier = (
-                            await self._db.get_workspace_network_tier(
-                                job_id, entity_type
-                            )
-                            or DEFAULT_NETWORK_TIER
-                        )
-                    except Exception:
-                        logger.exception(
-                            "Failed to resolve network_tier for %s=%s; using default",
-                            entity_type,
-                            job_id,
-                        )
+                network_tier = await self._resolve_network_tier(job_id, entity_type)
                 payload = build_vm_creation_request(
                     job_id=job_id,
                     agent_config=agent_config,
@@ -3751,6 +3737,10 @@ class VMProvisioner:
                 payload = snapshot["request"]
                 preparation = payload.get("preparation")
                 workspace_storage = payload.get("workspace_storage")
+        except WorkspaceNetworkUnavailable:
+            # Not a failed create: nothing was sent, and the caller's next
+            # attempt reads the network again.
+            raise
         except Exception:
             # Capture failure cannot degrade into an uncaptured create. Do not
             # log option values (initialization/description may contain secrets).
@@ -4318,6 +4308,13 @@ class VMProvisioner:
     # Helpers
     # =========================================================================
 
+    async def _resolve_network_tier(self, work_id: str, kind: str) -> str:
+        """The network tier a new VM is labelled with. Never a guess: raises
+        ``WorkspaceNetworkUnavailable`` when it can't be read, when the
+        installation renders no policy for it, or when it has no internet (a
+        VM can't be held to such a network yet)."""
+        return await workspace_network_tier(self._db, work_id, kind, vm=True)
+
     @staticmethod
     def _fresh_provision_ctx() -> dict:
         """Reap-counter/endpoint reset + provision timestamp for a new VM.
@@ -4706,10 +4703,7 @@ class VMProvisioner:
                     if network_profile is not None and network_profile != selected:
                         return False
                     network_profile = selected
-                network_tier = (
-                    await self._db.get_workspace_network_tier(thread_id, "thread")
-                    or DEFAULT_NETWORK_TIER
-                )
+                network_tier = await self._resolve_network_tier(thread_id, "thread")
                 request = build_vm_creation_request(
                     job_id=thread_id,
                     entity_type="thread",

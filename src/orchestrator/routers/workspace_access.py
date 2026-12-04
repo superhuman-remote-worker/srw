@@ -30,6 +30,7 @@ from orchestrator.schemas.workspace_access import JobWorkspaceUpgradeRequest
 from orchestrator.security.access import (
     require_internal,
     require_job_access,
+    require_job_control,
     require_project_member,
 )
 from orchestrator.security.auth import require_approved_user
@@ -51,6 +52,7 @@ class WorkspaceAccessDependencies:
     require_admin: Callable[..., Awaitable[Any]]
     require_approved_user: Callable[..., Awaitable[Any]] = require_approved_user
     require_job_access: Callable[..., Awaitable[Any]] = require_job_access
+    require_job_control: Callable[..., Awaitable[Any]] = require_job_control
     require_internal: Callable[..., Awaitable[Any]] = require_internal
     require_project_member: Callable[..., Awaitable[Any]] = require_project_member
 
@@ -147,7 +149,7 @@ async def delete_job_snapshot(
     ),
 ) -> dict[str, Any]:
     """Delete all snapshots for a job from S3."""
-    await dependencies.require_job_access(request, dependencies.store, job_id)
+    await dependencies.require_job_control(request, dependencies.store, job_id)
     try:
         success = await dependencies.snapshots.delete_snapshot(job_id)
         if not success:
@@ -172,7 +174,7 @@ async def toggle_snapshot_pin(
 
     Pinned snapshots are exempt from automatic garbage collection.
     """
-    await dependencies.require_job_access(request, dependencies.store, job_id)
+    await dependencies.require_job_control(request, dependencies.store, job_id)
     try:
         new_value = await dependencies.snapshots.toggle_pin(job_id)
         return {"job_id": job_id, "pinned": new_value}

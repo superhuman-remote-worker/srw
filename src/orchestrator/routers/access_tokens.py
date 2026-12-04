@@ -20,7 +20,11 @@ from orchestrator.schemas.tokens import (
     McpTokenCreateInternal,
     McpTokenVerifyRequest,
 )
-from orchestrator.security.access import require_internal, require_internal_service
+from orchestrator.security.access import (
+    require_internal,
+    require_internal_service,
+    require_signed_in_session,
+)
 from orchestrator.security.auth import require_approved_user
 from orchestrator.services import access_tokens
 
@@ -34,6 +38,9 @@ class AccessTokenDependencies:
     require_approved_user: Callable[..., Awaitable[Any]] = require_approved_user
     require_internal: Callable[..., Awaitable[Any]] = require_internal
     require_internal_service: Callable[..., Awaitable[Any]] = require_internal_service
+    require_signed_in_session: Callable[..., Awaitable[None]] = (
+        require_signed_in_session
+    )
 
 
 def get_access_token_dependencies(request: Request) -> AccessTokenDependencies:
@@ -54,6 +61,9 @@ async def create_mcp_token(
 ) -> dict[str, Any]:
     """Generate a new MCP API token. Returns the plaintext token once."""
     user = await dependencies.require_approved_user(request, dependencies.store)
+    await dependencies.require_signed_in_session(
+        request, dependencies.store, user, resource_type="mcp_token"
+    )
     return await access_tokens.create_mcp_token(
         user=user, body=body, dependencies=dependencies.tokens
     )
@@ -67,6 +77,9 @@ async def list_mcp_tokens(
 ) -> list[dict[str, Any]]:
     """List the current user's MCP tokens (no plaintext or hashes)."""
     user = await dependencies.require_approved_user(request, dependencies.store)
+    await dependencies.require_signed_in_session(
+        request, dependencies.store, user, resource_type="mcp_token"
+    )
     return await access_tokens.list_mcp_tokens(
         user=user, dependencies=dependencies.tokens
     )
@@ -81,6 +94,13 @@ async def revoke_mcp_token(
 ) -> dict[str, str]:
     """Revoke an MCP token (soft delete)."""
     user = await dependencies.require_approved_user(request, dependencies.store)
+    await dependencies.require_signed_in_session(
+        request,
+        dependencies.store,
+        user,
+        resource_type="mcp_token",
+        resource_id=token_id,
+    )
     return await access_tokens.revoke_mcp_token(
         user=user, token_id=token_id, dependencies=dependencies.tokens
     )
@@ -204,6 +224,9 @@ async def create_api_key(
 ) -> dict[str, Any]:
     """Generate a new Personal Access Token. Plaintext returned once."""
     user = await dependencies.require_approved_user(request, dependencies.store)
+    await dependencies.require_signed_in_session(
+        request, dependencies.store, user, resource_type="api_key"
+    )
     return await access_tokens.create_api_key(
         user=user, body=body, dependencies=dependencies.tokens
     )
@@ -217,6 +240,9 @@ async def list_api_keys(
 ) -> list[dict[str, Any]]:
     """List the current user's PATs (no hashes, no plaintext)."""
     user = await dependencies.require_approved_user(request, dependencies.store)
+    await dependencies.require_signed_in_session(
+        request, dependencies.store, user, resource_type="api_key"
+    )
     return await access_tokens.list_api_keys(
         user=user, dependencies=dependencies.tokens
     )
@@ -231,6 +257,9 @@ async def revoke_api_key(
 ) -> dict[str, str]:
     """Soft-revoke a PAT."""
     user = await dependencies.require_approved_user(request, dependencies.store)
+    await dependencies.require_signed_in_session(
+        request, dependencies.store, user, resource_type="api_key", resource_id=token_id
+    )
     return await access_tokens.revoke_api_key(
         user=user, token_id=token_id, dependencies=dependencies.tokens
     )
@@ -250,6 +279,9 @@ async def rotate_api_key(
     over without an outage.
     """
     user = await dependencies.require_approved_user(request, dependencies.store)
+    await dependencies.require_signed_in_session(
+        request, dependencies.store, user, resource_type="api_key", resource_id=token_id
+    )
     return await access_tokens.rotate_api_key(
         user=user, token_id=token_id, dependencies=dependencies.tokens
     )

@@ -482,6 +482,17 @@ codexProxy:
 # hostname externally and don't need this. Needed for any flow that uses
 # the public cloud URL instead of the internal service (e.g. VM-runtime
 # rclone mounts).
+#
+# networkPolicy.startupGate (on by default, as in production): every
+# workspace pod first waits until its NetworkPolicy is enforced. After a
+# `k3d cluster stop`/`start` or a Docker restart, the k3d node can come back
+# on another Docker IP; k3s's policy controller then starts with the old one,
+# installs no pod rules and enforces nothing, without an error. Every
+# workspace start then fails after 60 s: the pod's `canary-wait` init
+# container exits 1 with "... the default deny is not enforced". The fix is
+# `docker restart k3d-srw-server-0` (the node keeps its IP and the rules come
+# back). Keep the check on; `startupGate.enabled: false` is only for working
+# without enforcement on purpose.
 # -----------------------------------------------------------------------------
 workspace:
   accessMode: "ReadWriteOnce"

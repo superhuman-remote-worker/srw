@@ -63,12 +63,14 @@ from orchestrator.services.live.admission import (
     prepare_live_session,
     refuse_session_contradictions,
 )
+from orchestrator.services.workspace_defaults_resolution import network_http_error
 from shared.job_phases import (
     PHASES_KEY,
     is_phases_value,
     normalize_phases,
     plans_in_phases,
 )
+from shared.network_tiers import InvalidNetworkSettings, NetworkTierRefused
 
 
 logger = logging.getLogger(__name__)
@@ -417,6 +419,8 @@ async def admit_job(
                 officer_preparation=officer.preparation,
                 ticket_ready_at=officer.ticket_ready_at,
                 on_created=live.on_created if live is not None else None,
+                requested_network_tier=command.network_tier,
+                caller_is_admin=bool((scope.principal or {}).get("is_admin")),
             ),
             dependencies=dependencies.creation(),
         )
@@ -437,6 +441,8 @@ async def admit_job(
             status_code=409,
             detail="Connector policy changed while creating work; retry the request",
         ) from exc
+    except (NetworkTierRefused, InvalidNetworkSettings) as exc:
+        raise network_http_error(exc) from None
     except HTTPException:
         raise
     except Exception as e:

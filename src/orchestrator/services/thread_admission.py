@@ -74,7 +74,10 @@ from orchestrator.database.postgres import (
 )
 from orchestrator.schemas.inline_expert import InlineExpertSelection
 from orchestrator.schemas.thread_admission import ThreadCreateRequest
-from orchestrator.security.access import redact_config_override
+from orchestrator.security.access import (
+    mcp_scope_project_id,
+    redact_config_override,
+)
 from orchestrator.services.cloud_connector_mounts import (
     CLOUD_MOUNT_RULE_KEY,
     CLOUD_OUTBOX_KEY,
@@ -142,10 +145,12 @@ from orchestrator.services.thread_project_authorization import (
 from orchestrator.services.workspace_binding import (
     ensure_virtual_thread_workspace_binding,
 )
+from orchestrator.services.workspace_defaults_resolution import network_http_error
 from orchestrator.services.workspace_tier_policy import backend_from_override
 from shared.connectors.contract import AccessContext
 from shared.backend_kinds import LITE_BACKENDS
 from shared.expert_reference import ExpertReferenceConflict, resolve_expert_selection
+from shared.network_tiers import InvalidNetworkSettings, NetworkTierRefused
 from shared.runtime.core.loader import canonical_config_name
 
 logger = logging.getLogger(__name__)
@@ -1495,6 +1500,10 @@ async def resolve_thread_creation_plan(
     )
     if workspace_selection is not None:
         create_kwargs["workspace_selection"] = workspace_selection
+    if request_body.network_tier is not None:
+        # Decided in the INSERT's transaction (PostgresDB.create_thread).
+        create_kwargs["requested_network_tier"] = request_body.network_tier
+        create_kwargs["caller_is_admin"] = bool(user.get("is_admin"))
     if inline_expert is not None:
         create_kwargs["expert_row"] = selected_expert_row
     if protected_source is not None:
@@ -1683,6 +1692,7 @@ async def _provision_thread_workspace_container(
 ) -> None:
     from orchestrator.services.workspace_lifecycle import (
         SessionWorkspaceObservationYielded,
+        WorkspaceNetworkUnavailable,
     )
 
     try:
@@ -1691,6 +1701,11 @@ async def _provision_thread_workspace_container(
         )
     except SessionWorkspaceObservationYielded:
         logger.info("Thread %s: workspace observation yielded to End", tid)
+        return
+    except WorkspaceNetworkUnavailable as exc:
+        # Nothing was created; the session's next ensure (attach or wake)
+        # reads its network again.
+        logger.error("Thread %s: workspace container not created: %s", tid, exc)
         return
     if not ok:
         logger.error(
@@ -2214,6 +2229,8 @@ async def create_thread(
             status_code=409,
             detail="Connector policy changed while creating work; retry the request",
         ) from exc
+    except (NetworkTierRefused, InvalidNetworkSettings) as exc:
+        raise network_http_error(exc) from None
     except HTTPException:
         raise
     except Exception as e:
@@ -2228,7 +2245,14 @@ async def list_threads(
     dependencies: ThreadAdmissionDependencies,
     user: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """List persistent threads for the authenticated user."""
+    """List the caller's sessions; an admin's also every other user's.
+
+    The same rule as the jobs list: an admin sees the whole installation's
+    sessions, a regular user only their own. An admin who chose "Only my
+    data" arrives here with ``is_admin`` already off (the view-as header),
+    and a project-scoped MCP token never reaches another user's sessions:
+    a session belongs to no project it could be scoped to.
+    """
     try:
         if user is None:
             user = await dependencies.require_approved_user(request, dependencies.store)
@@ -2236,6 +2260,9 @@ async def list_threads(
             user_id=str(user["id"]),
             project_id=project_id,
             status=status,
+            include_other_users=(
+                user.get("is_admin") is True and mcp_scope_project_id(user) is None
+            ),
         )
         # The cloud button opens the session's outbox folder; no mount row
         # stands in for it (main cloud slices 3 and 4).

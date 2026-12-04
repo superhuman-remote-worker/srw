@@ -192,10 +192,36 @@ The manifest format is described in the
 | `srw logs JOB` | Prints what the agent did. `-f` follows a running job. |
 | `srw describe job JOB` | Status, why it stopped, to-dos and the completion report. |
 | `srw files JOB` and `srw cp JOB:PATH DEST` | Lists and copies the files the job pushed. |
+| `srw record job/JOB` | Saves the job's run record: how it ran, as the API serves it. |
 | `srw cancel`, `pause`, `resume`, `approve` | Control a job. `resume --feedback "…"` sends a job in review back to work. |
 
 `files` and `cp` read what the job pushed last, not its live workspace. A
 running job's newest files appear after its next push.
+
+`srw record` checks a run record's digest and writes its bytes unchanged, so
+the file can be cited by that digest. `srw record session/ID` saves a
+session's, `srw get jobs -o name | srw record - --dir DIR` one file per job,
+and `srw record --project PROJECT --dir DIR` exports a project's; running it
+again continues an interrupted export. [Reproducing a job](reproducing-a-job.md)
+says what a record holds.
+
+`srw run --network no-internet` runs a job whose workspace reaches only the
+cluster's own services. The other networks are `internet-only` (the public
+internet too) and `home-allowed` (private and LAN addresses too). Without the
+flag the job gets its project's default network, then the installation's.
+Anyone may choose a narrower network than the default; only an admin may
+choose a wider one, and the server's refusal names the networks you may
+choose. `srw describe job` shows the network a job runs on and where it came
+from.
+
+A project's default network has no command of its own. Set it through the API
+with a token that has the `admin` scope; a project owner without one sets it in
+the Cockpit's project settings:
+
+```bash
+echo '{"network_tier": "no-internet"}' | srw api -X PATCH /api/projects/PROJECT_ID --input -
+echo '{"network_tier": null}' | srw api -X PATCH /api/projects/PROJECT_ID --input -  # the installation's default again
+```
 
 ## Everything else
 
@@ -246,8 +272,9 @@ Errors go to standard error: one line for a person, or
 | Commands | Scopes the token needs |
 |---|---|
 | `whoami`, `version` | any |
-| `get`, `describe`, `logs`, `wait`, `files`, `cp`, `validate`, `preview`, `export`, `cache list` | `jobs:read` |
-| `get sessions` | `chat:read` |
+| `get`, `describe`, `logs`, `wait`, `files`, `cp`, `record`, `validate`, `preview`, `export`, `cache list` | `jobs:read` |
+| `get sessions`, `record session/ID` | `chat:read` |
+| `record --project … --kind session` | `jobs:read` and `chat:read` |
 | `run`, `cancel`, `pause`, `resume`, `approve`, `delete job` | `jobs:write`; also `jobs:read` for names, id prefixes and `delete job` |
 | `apply`, `delete` of a stored resource | `resources:write` |
 | `apply` with a Job document | also `jobs:write` |

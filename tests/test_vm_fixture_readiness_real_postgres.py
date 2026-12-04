@@ -622,8 +622,9 @@ async def test_a1_public_pause_hold_on_real_ready_fixture_blocks_enabled_admissi
     from orchestrator.routers import job_lifecycle
     from orchestrator.security.access import (
         require_internal,
-        require_internal_or_job_access,
+        require_internal_or_job_control,
         require_job_access,
+        require_job_control,
     )
     from shared.vm_network_profile import NETWORK_PROFILE
     from tests.test_operator_pause_hold_real_postgres import (
@@ -707,8 +708,9 @@ async def test_a1_public_pause_hold_on_real_ready_fixture_blocks_enabled_admissi
         job_lifecycle.JobControlRouteDependencies(
             operations=_operations(db, commands_enabled=True),
             store=db,
-            require_internal_or_job_access=require_internal_or_job_access,
+            require_internal_or_job_control=require_internal_or_job_control,
             require_job_access=require_job_access,
+            require_job_control=require_job_control,
             require_internal=require_internal,
         )
     )

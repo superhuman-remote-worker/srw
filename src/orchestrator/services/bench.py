@@ -24,6 +24,7 @@ from typing import Any
 from uuid import UUID
 
 from orchestrator.services.config_overrides import (
+    refuse_caller_network_key,
     refuse_caller_transport_keys,
     refuse_execution_owned_workspace_keys,
 )
@@ -279,6 +280,7 @@ def freeze_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         # the transport fence runs here at the run-creation write boundary.
         refuse_caller_transport_keys(task.get("config_override"))
         refuse_execution_owned_workspace_keys(task.get("config_override"))
+        refuse_caller_network_key(task.get("config_override"))
         frozen_task: dict[str, Any] = {
             "id": str(task["id"]),
             "description": str(task["description"]),
@@ -300,6 +302,7 @@ def freeze_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
         arm = dict(raw)
         refuse_caller_transport_keys(arm.get("config_override"))
         refuse_execution_owned_workspace_keys(arm.get("config_override"))
+        refuse_caller_network_key(arm.get("config_override"))
         frozen_arm: dict[str, Any] = {
             "name": str(arm["name"]),
             "config_override": copy.deepcopy(arm.get("config_override") or {}),

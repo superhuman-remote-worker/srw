@@ -16,6 +16,7 @@ import {
   jobModelLabel,
   jobModelNotices,
   jobModelSource,
+  jobNetworkFactKeys,
   jobPhasesFactKey,
   liveSubjobCount,
   JobDetailPanelComponent,
@@ -275,6 +276,13 @@ describe('typed workspace creation detail', () => {
       reason_code: 'container_exited', readiness_deadline_at: null, exit_code: 3}});
     expect((fixture.nativeElement as HTMLElement).textContent)
       .toContain('Workspace needs attention: its container exited with code 3 before it was ready.');
+  });
+
+  it('says the workspace could not reach its network check probe', () => {
+    const {fixture} = renderPanel({workspace_creation: {stage: 'readiness', state: 'attention',
+      reason_code: 'network_gate_unreachable', readiness_deadline_at: null, exit_code: null}});
+    expect((fixture.nativeElement as HTMLElement).textContent)
+      .toContain('The workspace was not started: its network check could not reach the start-up probe on its node.');
   });
 
   function loadedDetail(workspace_creation?: Job['workspace_creation']): JobDetailState {
@@ -977,6 +985,66 @@ describe('jobPhasesFactKey', () => {
         const {labels} = facts(phases);
         expect(labels).not.toContain(en.jobs.detail.phases);
         expect(labels).toContain(en.jobs.detail.expert);
+        TestBed.resetTestingModule();
+      }
+    });
+  });
+});
+
+describe('jobNetworkFactKeys', () => {
+  it('names the network and where it came from, from the loaded detail', () => {
+    expect(jobNetworkFactKeys({network_tier: 'no-internet', network_tier_source: 'project'}))
+      .toEqual({tier: 'network.tier.no-internet', source: 'network.source.project'});
+    expect(jobNetworkFactKeys({network_tier: 'home-allowed', network_tier_source: null}))
+      .toEqual({tier: 'network.tier.home-allowed', source: null});
+  });
+
+  it('has no row for a job without a network of its own', () => {
+    expect(jobNetworkFactKeys(null)).toBeNull();
+    expect(jobNetworkFactKeys({network_tier: null, network_tier_source: null})).toBeNull();
+    expect(jobNetworkFactKeys({network_tier: 'offline' as never})).toBeNull();
+  });
+
+  describe('rendered', () => {
+    beforeAll(async () => {
+      await ɵresolveComponentResources(() => Promise.resolve(''));
+    });
+    afterEach(() => TestBed.resetTestingModule());
+
+    function networkFact(detail: Partial<Job> | null): {labels: string[]; value: string | undefined} {
+      const root = mountPanel({config_name: 'developer'}, {detail: detail as Job | null});
+      return {
+        labels: [...root.querySelectorAll('.detail-grid .fact-label')].map((el) => el.textContent?.trim() ?? ''),
+        value: factText(root, 'job-network-fact'),
+      };
+    }
+
+    it('shows "Network: No internet (project default)" right after the Workspace fact', () => {
+      const {labels, value} = networkFact({network_tier: 'no-internet', network_tier_source: 'project'});
+      expect(value).toBe('No internet (project default)');
+      expect(labels.indexOf(en.network.label)).toBe(labels.indexOf(en.jobs.detail.workspace) + 1);
+    });
+
+    it('says where the network came from, for each source', () => {
+      const cases: Array<[Job['network_tier_source'], string]> = [
+        ['job', 'Internet only (set on this job)'],
+        ['session', 'Internet only (set on this session)'],
+        ['lineage', 'Internet only (from the job or session that started it)'],
+        ['project', 'Internet only (project default)'],
+        ['installation', 'Internet only (installation default)'],
+        [null, 'Internet only'],
+      ];
+      for (const [source, text] of cases) {
+        expect(networkFact({network_tier: 'internet-only', network_tier_source: source}).value).toBe(text);
+        TestBed.resetTestingModule();
+      }
+    });
+
+    it('shows no row when the job has no network of its own, or before the detail loads', () => {
+      for (const detail of [{network_tier: null, network_tier_source: null}, {}, null]) {
+        const {labels} = networkFact(detail as Partial<Job> | null);
+        expect(labels).not.toContain(en.network.label);
+        expect(labels).toContain(en.jobs.detail.workspace);
         TestBed.resetTestingModule();
       }
     });

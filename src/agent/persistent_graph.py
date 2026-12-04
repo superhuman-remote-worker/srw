@@ -30,6 +30,7 @@ from langchain_core.messages import (
     ToolMessage,
 )
 
+from agent.core.archiver import bound_request_fields
 from agent.core.context import (
     ContextManager,
     extract_summary_text,
@@ -2424,6 +2425,15 @@ async def _execute_turn(
     # delegate_agent calls of this turn within the per-turn maximum, across
     # all its batches (enforced only for a session allowed to fan out).
     delegate_calls_admitted = 0
+    # The tool schemas and model parameters every provider call of this turn
+    # is made with, for its llm_requests row. Read from this turn's binding:
+    # the loop picks the binding up once per input (``get_current_tools``),
+    # so it can differ from turn to turn (a connector attached, a workspace
+    # upgrade, a subagent's tool-less synthesis turn), and every call below
+    # goes through it, so a rebind during the turn shows from the next turn
+    # on, as it reaches the provider. The list is the one the binding sends,
+    # never copied or edited.
+    binding_archive_fields = bound_request_fields(llm_with_tools)
     # Append-only context injection (WP2 spec §F.5): charter, memory,
     # knowledge, citation feedback, the subagent status and the App Guide
     # turn boundary are appended to the history once, as typed context
@@ -3283,8 +3293,12 @@ async def _execute_turn(
                 # The unfolded request goes along (WP2 spec §F.6): the chat
                 # delta archives an entry as context, not as part of its
                 # carrier; llm_requests keeps the folded request the provider
-                # got.
-                extra: Dict[str, Any] = {"history_messages": history}
+                # got. ``tool_schemas`` / ``model_kwargs`` (when the binding
+                # has them) are what this call was made with.
+                extra: Dict[str, Any] = {
+                    "history_messages": history,
+                    **binding_archive_fields,
+                }
                 try:
                     callbacks.archive_llm_call(
                         provider_input,

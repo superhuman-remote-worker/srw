@@ -44,6 +44,7 @@ from orchestrator.services import datasource_config
 from orchestrator.services.connector_drivers import knowledge_note
 from orchestrator.services.connector_secrets import RESERVED_FIELDS
 from shared.connectors.binding import BindingDescriptor
+from shared.connectors.platform import connector_name_for_agent
 from shared.connectors.contract import (
     AccessContext,
     AccessResolution,
@@ -279,11 +280,12 @@ def payload_entry(
 
     Key order is part of the wire format: the common keys, then the driver's
     own ``fields``, then ``cli_hint`` and ``default_branch`` when set.
-    ``connection_url`` defaults to the row's.
+    ``connection_url`` defaults to the row's. ``name`` is the name the agent
+    sees (``tool_name``, else the connector's own).
     """
     entry: dict[str, Any] = {
         "type": row["type"],
-        "name": row["name"],
+        "name": connector_name_for_agent(row),
         "description": row.get("description"),
         "connection_url": (
             row.get("connection_url") if connection_url is _FROM_ROW else connection_url

@@ -1180,6 +1180,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                 <app-form-field [label]="'admin.catalog.access.users' | transloco">
                   <app-multi-select
                     data-testid="access-users"
+                    [fullWidth]="true"
                     [options]="accessUserOptions()"
                     [selected]="accessUsers()"
                     [label]="'admin.catalog.access.noUsers' | transloco"
@@ -1191,6 +1192,7 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                 <app-form-field [label]="'admin.catalog.access.projects' | transloco">
                   <app-multi-select
                     data-testid="access-projects"
+                    [fullWidth]="true"
                     [options]="accessProjectOptions()"
                     [selected]="accessProjects()"
                     [label]="'admin.catalog.access.noProjects' | transloco"

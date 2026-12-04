@@ -52,6 +52,7 @@ from orchestrator.schemas.workspace_access import IdeSessionRequest
 from orchestrator.security.access import (
     log_security_event,
     require_job_access,
+    require_job_control,
     user_can_access_ide_entity,
 )
 from orchestrator.security.auth import require_approved_user, resolve_ws_user
@@ -94,6 +95,7 @@ class IdeDependencies:
     vm_ide_transport: Any = None
     require_approved_user: Callable[..., Awaitable[Any]] = require_approved_user
     require_job_access: Callable[..., Awaitable[Any]] = require_job_access
+    require_job_control: Callable[..., Awaitable[Any]] = require_job_control
     resolve_ws_user: Callable[..., Awaitable[Any]] = resolve_ws_user
     user_can_access_ide_entity: Callable[..., Awaitable[Any]] = (
         user_can_access_ide_entity
@@ -198,10 +200,12 @@ async def start_ide_session(
 ) -> dict[str, Any]:
     """Start or get an IDE session for a job.
 
-    Idempotent: if a session is already active, returns it.
+    The caller must be allowed to change the job (``require_job_control``):
+    the IDE edits its workspace. Idempotent: if a session is already active,
+    returns it.
     If restoring, returns current progress status.
     """
-    user, job = await dependencies.require_job_access(
+    user, job = await dependencies.require_job_control(
         request, dependencies.store, job_id
     )
     if body is None:
@@ -421,7 +425,7 @@ async def stop_ide_session(
     Deletes the restored VM and marks the session as expired.
     The underlying S3 snapshot is preserved for future restores.
     """
-    user, job = await dependencies.require_job_access(
+    user, job = await dependencies.require_job_control(
         request, dependencies.store, job_id
     )
     if lease_id is not None or _vm_job(job):

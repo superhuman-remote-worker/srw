@@ -13036,6 +13036,8 @@ describe('PersistentChatService — control transport is declared, never inferre
     ['invalid_image', 'chat.workspaceUpgrade.failedStartup'],
     ['invalid_configuration', 'chat.workspaceUpgrade.failedStartup'],
     ['container_exited', 'chat.workspaceUpgrade.failedStartup'],
+    ['network_policy_unenforced', 'chat.workspaceUpgrade.failedStartupRetry'],
+    ['network_gate_unreachable', 'chat.workspaceUpgrade.failedStartupRetry'],
   ])('a container upgrade that failed on %s says how to go on', async (reason, key) => {
     const ctx = await socketlessSession(upgradeable);
     const stamps = vi.spyOn(ctx.service as any, '_systemMessage');

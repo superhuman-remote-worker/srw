@@ -102,6 +102,7 @@ async def authorize_thread_datasource_selection(
     """
     from orchestrator.services.datasource_policy import (
         DatasourceExecutionKindError,
+        DatasourceNameClashError,
         DatasourceUnavailableError,
         DatasourceWorkspaceTierError,
         authorize_datasource_selection,
@@ -128,7 +129,11 @@ async def authorize_thread_datasource_selection(
             status_code=403,
             detail="One or more selected connectors are unavailable",
         ) from exc
-    except (DatasourceWorkspaceTierError, DatasourceExecutionKindError) as exc:
+    except (
+        DatasourceWorkspaceTierError,
+        DatasourceExecutionKindError,
+        DatasourceNameClashError,
+    ) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

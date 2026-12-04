@@ -753,6 +753,8 @@ class TestBackendSelection:
             from orchestrator.services.vm_provisioner import VMProvisioner
 
             provisioner = VMProvisioner()
+            # No store here: the job's network is the one thing a create reads.
+            provisioner._resolve_network_tier = AsyncMock(return_value="internet-only")
             provisioner._http_client = MagicMock()
             provisioner._http_client.post = AsyncMock(return_value=response)
             assert await provisioner.create_vm("job-http")
@@ -1137,6 +1139,9 @@ class TestCreateVm:
             "max_concurrent_vms": 4,
         }
         provisioner_disabled._set_vm_context = AsyncMock()
+        provisioner_disabled._resolve_network_tier = AsyncMock(
+            return_value="internet-only"
+        )
         provisioner_disabled._http_client = MagicMock()
         provisioner_disabled._http_client.post = AsyncMock(return_value=response)
 

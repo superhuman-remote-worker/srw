@@ -65,6 +65,14 @@ If recurring work needs a mailbox, database, MCP server, cloud folder, or
 other connector, use another workflow until per-automation connector
 selection is implemented.
 
+Each fired job gets the project's default network, or the installation's
+(see **Choosing a network** in the jobs guide), unless the automation names
+one. The editor's **Schedule** form has no **Network** field; through the
+API, an automation can carry `network_tier` (`no-internet`, `internet-only`
+or `home-allowed`). SRW checks it when the automation is saved and again at
+each fire, as the automation's owner, so a fire is refused when the project
+has since been narrowed below it.
+
 An expert selected from the database-backed worker roster is pinned by its
 stable ID, so renaming it does not silently repoint the schedule; later edits
 to that same expert do affect future fires, and SRW blocks deleting it while

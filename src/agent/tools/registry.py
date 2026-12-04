@@ -39,6 +39,7 @@ from agent.tools.knowledge import create_knowledge_tools
 from agent.tools.loop import create_loop_tools
 from agent.tools.memory import create_memory_tools
 from agent.tools.mongodb import create_mongodb_tools
+from agent.tools.network_access import apply_offline_refusal
 from agent.tools.orchestrator import create_orchestrator_tools
 from agent.tools.orchestrator.catalog import create_catalog_tools
 from agent.tools.orchestrator.workflows import create_workflow_tools
@@ -970,6 +971,12 @@ def load_tools(tool_names: List[str], context: ToolContext) -> List[Any]:
             len(unloaded),
             ", ".join(unloaded),
         )
+
+    # Every runtime (worker, session rebuilds, subagent children, the worktree
+    # reader) loads here, so this one wrap refuses the agent pod's own web
+    # fetches on work without public internet. Applied before the callers'
+    # description overrides, whose copies share .func / .coroutine.
+    all_tools = apply_offline_refusal(all_tools, context)
 
     logger.info(f"Loaded {len(all_tools)} tools: {[t.name for t in all_tools]}")
     return all_tools

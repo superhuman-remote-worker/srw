@@ -24,6 +24,7 @@ from orchestrator.services.job_projection import (
     job_expert_display_name,
     job_model,
 )
+from orchestrator.services.workspace_defaults_resolution import network_source
 
 logger = logging.getLogger(__name__)
 
@@ -132,11 +133,17 @@ async def read_job(
         # Likewise what the job runs as: its Expert's name and its model.
         expert_name = await read_job_expert_name(job, dependencies)
         model, model_source = job_model(job)
+        # The network the job was admitted with, and where it came from (the
+        # server-owned workspace_sources record). Both are null for a job
+        # admitted before jobs had a network of their own.
+        network_tier_source = network_source(job.get("context"))
         result = dependencies.with_cloud_review_mode(dependencies.redact_job(job))
         result["phases"] = phases
         result["expert_display_name"] = expert_name
         result["model"] = model
         result["model_source"] = model_source
+        result["network_tier"] = job.get("network_tier")
+        result["network_tier_source"] = network_tier_source
         return result
     except HTTPException:
         raise

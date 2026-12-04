@@ -93,7 +93,8 @@ def reads(monkeypatch, generator_install):
         job_reads_routes, "read_vm_idle_states", AsyncMock(return_value={})
     )
     store = SimpleNamespace(
-        container_workspace_creation_views=AsyncMock(return_value={})
+        container_workspace_creation_views=AsyncMock(return_value={}),
+        container_workspace_network_checks=AsyncMock(return_value={}),
     )
     app = FastAPI()
     app.state.job_reads_dependencies_factory = lambda: JobReadsDependencies(

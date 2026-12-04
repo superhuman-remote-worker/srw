@@ -292,7 +292,7 @@
       ],
       "properties": {
         "agent_catalog": {
-          "description": "Agent catalog tools: manage experts and skills. Primarily for persistent agents (src/agent/tools/orchestrator/catalog.py). Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
+          "description": "Agent catalog tools: manage experts and skills. Primarily for sessions (src/agent/tools/orchestrator/catalog.py). Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
           "examples": [
             [
               "list_experts",
@@ -458,7 +458,7 @@
           ]
         },
         "canvas": {
-          "description": "Dynamic Canvas presentation tools for persistent sessions (src/agent/tools/canvas/). Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
+          "description": "Dynamic Canvas presentation tools for sessions (src/agent/tools/canvas/). Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
           "examples": [
             [
               "get_canvas",
@@ -1789,7 +1789,7 @@
           ]
         },
         "workflows": {
-          "description": "Workflow tools: inspect automations and project loops, and draft disabled automations. Primarily for persistent agents (src/agent/tools/orchestrator/workflows.py). Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
+          "description": "Workflow tools: inspect automations and project loops, and draft disabled automations. Primarily for sessions (src/agent/tools/orchestrator/workflows.py). Policy, not membership: true / false / {only: [...]} / {except: [...]}, or a bare list.",
           "examples": [
             [
               "list_automations",
@@ -2318,7 +2318,7 @@
     },
     "interactive": {
       "type": "object",
-      "description": "Settings for persistent interactive mode (--mode persistent). Controls permission defaults and idle behavior.",
+      "description": "Session settings (agent `--mode persistent`). Controls permission defaults and idle behavior.",
       "properties": {
         "permission_mode": {
           "type": "string",

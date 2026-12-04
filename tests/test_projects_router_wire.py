@@ -163,6 +163,7 @@ def _wire(
         require_project_member=project_member or _member,
         require_project_owner=project_owner or _owner,
         require_job_access=job_access or _job,
+        require_job_control=job_access or _job,
     )
     app = mount_router(
         router, factories={"projects_dependencies_factory": lambda: deps}
@@ -393,20 +394,16 @@ class TestArchivedProject:
         assert response.json()["detail"] == "No fields to update"
         store.update_project.assert_not_awaited()
 
-    def test_network_tier_escalates_to_admin_after_the_archived_check(self):
-        """Order matters: an archived project answers 409, not the admin 403.
+    def test_network_tier_is_checked_after_the_archived_check(self):
+        """Order matters: an archived project answers 409, not the network 422.
 
-        The admin gate is reached only once the body has survived every
+        The network rule is reached only once the body has survived every
         body-level rule. Hoisting it would turn this request's answer from
-        "unarchive it first" into "you are not an admin", which is the less
-        actionable of the two.
+        "unarchive it first" into "you may not choose that network", which is
+        the less actionable of the two.
         """
         store = _store()
-        wired = _wire(
-            store=store,
-            project_owner=self._archived_owner(),
-            admin=_deny(403, "Admin access required"),
-        )
+        wired = _wire(store=store, project_owner=self._archived_owner())
 
         response = wired.client.patch(
             f"/api/projects/{PROJECT_ID}",
@@ -416,7 +413,77 @@ class TestArchivedProject:
         assert response.status_code == 409
         store.update_project.assert_not_awaited()
 
-    def test_network_tier_alone_is_admin_gated(self):
+    def test_clearing_the_network_is_refused_on_an_archived_project(self):
+        store = _store()
+        wired = _wire(store=store, project_owner=self._archived_owner())
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"network_tier": None}
+        )
+
+        assert response.status_code == 409
+        store.update_project.assert_not_awaited()
+
+
+THREE_TIERS = json.dumps(
+    {
+        "internet-only": {"public": True},
+        "home-allowed": {"public": True},
+        "no-internet": {"public": False},
+    }
+)
+
+
+class TestProjectNetwork:
+    """The project's default network: an owner narrows, an admin may widen."""
+
+    @pytest.fixture(autouse=True)
+    def three_tiers(self, monkeypatch):
+        monkeypatch.setenv("WORKSPACE_NETWORK_TIERS", THREE_TIERS)
+        monkeypatch.delenv("WORKSPACE_NETWORK_DEFAULT", raising=False)
+
+    def _as(self, user):
+        async def gate(_request, _store, _project_id, **_kwargs):
+            return user, dict(PROJECT)
+
+        return gate
+
+    def test_an_owner_may_narrow(self):
+        store = _store()
+        wired = _wire(store=store)
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"network_tier": "no-internet"}
+        )
+
+        assert response.status_code == 200
+        store.update_project.assert_awaited_once_with(
+            PROJECT_ID, network_tier="no-internet"
+        )
+
+    def test_an_explicit_null_clears_it_to_the_installation_default(self):
+        store = _store()
+        wired = _wire(store=store)
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"network_tier": None}
+        )
+
+        assert response.status_code == 200
+        store.update_project.assert_awaited_once_with(PROJECT_ID, network_tier=None)
+
+    def test_an_absent_field_leaves_it(self):
+        store = _store()
+        wired = _wire(store=store)
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"name": "renamed"}
+        )
+
+        assert response.status_code == 200
+        store.update_project.assert_awaited_once_with(PROJECT_ID, name="renamed")
+
+    def test_an_owner_may_not_widen_past_the_installation_default(self):
         store = _store()
         wired = _wire(store=store, admin=_deny(403, "Admin access required"))
 
@@ -424,7 +491,64 @@ class TestArchivedProject:
             f"/api/projects/{PROJECT_ID}", json={"network_tier": "home-allowed"}
         )
 
-        assert response.status_code == 403
+        assert response.status_code == 422
+        assert response.json()["detail"] == (
+            "This project's default may be `no-internet` or `internet-only`: the "
+            "installation's default is `internet-only`, and only an administrator "
+            "can choose a wider network."
+        )
+        store.update_project.assert_not_awaited()
+
+    def test_an_admin_may_choose_any_rendered_network(self):
+        store = _store()
+        wired = _wire(store=store, project_owner=self._as({**OWNER, "is_admin": True}))
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"network_tier": "home-allowed"}
+        )
+
+        assert response.status_code == 200
+        store.update_project.assert_awaited_once_with(
+            PROJECT_ID, network_tier="home-allowed"
+        )
+
+    def test_an_admin_viewing_as_a_user_counts_as_a_user(self):
+        store = _store()
+        shadowed = {**OWNER, "is_admin": False, "real_is_admin": True}
+        wired = _wire(store=store, project_owner=self._as(shadowed))
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"network_tier": "home-allowed"}
+        )
+
+        assert response.status_code == 422
+        store.update_project.assert_not_awaited()
+
+    def test_a_network_the_installation_does_not_render_is_refused(self, monkeypatch):
+        monkeypatch.delenv("WORKSPACE_NETWORK_TIERS")
+        store = _store()
+        wired = _wire(store=store, project_owner=self._as({**OWNER, "is_admin": True}))
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"network_tier": "no-internet"}
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"] == (
+            "This installation has no `no-internet` network policy."
+        )
+        store.update_project.assert_not_awaited()
+
+    def test_an_unknown_name_is_a_422_naming_the_field(self):
+        store = _store()
+        wired = _wire(store=store)
+
+        response = wired.client.patch(
+            f"/api/projects/{PROJECT_ID}", json={"network_tier": "offline"}
+        )
+
+        assert response.status_code == 422
+        assert response.json()["detail"][0]["loc"] == ["body", "network_tier"]
         store.update_project.assert_not_awaited()
 
 

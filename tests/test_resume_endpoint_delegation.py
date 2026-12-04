@@ -274,6 +274,11 @@ def resume_collaborators(monkeypatch, fake_conn, injector):
         orchestrator.main.app.state.resources.postgres_db, "heartbeat", AsyncMock()
     )
     monkeypatch.setattr(
+        orchestrator.main.app.state.resources.postgres_db,
+        "get_workspace_network_tier",
+        AsyncMock(return_value="internet-only"),
+    )
+    monkeypatch.setattr(
         container_provisioner_module.container_provisioner,
         "attest_workspace_runtime",
         AsyncMock(
@@ -745,6 +750,74 @@ class TestResumeJobOnAgentInjection:
         )
 
 
+class TestResumeRunRecord:
+    """A resume is a start of its own: one more run record row, written after
+    the confirm, with what the resume delivered (job_run_record.md § 2)."""
+
+    @pytest.fixture
+    def recorded(self, monkeypatch):
+        from orchestrator.services import run_record_capture
+
+        record = AsyncMock(return_value=True)
+        monkeypatch.setattr(run_record_capture, "record_pinned_job_start", record)
+        return record
+
+    @pytest.mark.asyncio
+    async def test_an_accepted_resume_writes_a_resume_row(
+        self, resume_collaborators, recorded
+    ):
+        assert await control_seams.resume_job_on_agent(
+            _job(project_id=PROJECT_ID), _agent()
+        )
+
+        recorded.assert_awaited_once()
+        kwargs = recorded.await_args.kwargs
+        assert kwargs["start_kind"] == "resume"
+        assert kwargs["ownership_confirmed"] is True
+        facts = kwargs["facts"]
+        # This fixture resumes on the flat fallback: the stored override is
+        # the stored side, the injected override (credentials and all) the
+        # delivered side, and only their scrubbed difference is recorded.
+        assert facts.delivery_path == "flat"
+        assert facts.delivered_config["llm"]["api_key"] == "sk-llm"
+        assert facts.network == {"tier": "internet-only", "public_internet": True}
+        assert facts.connector_rows == []
+        assert kwargs["workspace_backend"] == "sandbox"
+        orchestrator.main.app.state.resources.postgres_db.heartbeat.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_resume_whose_confirm_lost_is_recorded_unconfirmed(
+        self, resume_collaborators, recorded
+    ):
+        db = orchestrator.main.app.state.resources.postgres_db
+        db.update_job_status.return_value = False
+
+        assert not await control_seams.resume_job_on_agent(_job(), _agent())
+
+        assert recorded.await_args.kwargs["ownership_confirmed"] is False
+
+    @pytest.mark.asyncio
+    async def test_a_rejected_resume_writes_no_row(
+        self, resume_collaborators, recorded
+    ):
+        _FakeAsyncClient.next_status = 409
+
+        assert not await control_seams.resume_job_on_agent(_job(), _agent())
+
+        recorded.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_writer_never_requeues_an_accepted_resume(
+        self, resume_collaborators, recorded
+    ):
+        """The direct-resume caller re-queues on False while the agent runs the
+        job (the vault's direct_resume_error_after_accept issue); the writer
+        must never be the cause."""
+        recorded.side_effect = RuntimeError("writer bug")
+
+        assert await control_seams.resume_job_on_agent(_job(), _agent()) is True
+
+
 class TestResumeJobOnAgentRejection:
     @pytest.mark.asyncio
     async def test_rejection_log_does_not_echo_secret_response(
@@ -810,7 +883,7 @@ def endpoint_collaborators(monkeypatch, fake_conn):
 
     monkeypatch.setattr(
         access_module,
-        "require_internal_or_job_access",
+        "require_internal_or_job_control",
         AsyncMock(return_value=(None, job)),
     )
     monkeypatch.setattr(
@@ -934,7 +1007,7 @@ class TestResumeEndpointDelegation:
     async def test_stateless_resume_reenqueues_without_registered_agent(
         self, endpoint_collaborators, monkeypatch
     ):
-        access_module.require_internal_or_job_access.return_value = (
+        access_module.require_internal_or_job_control.return_value = (
             {"id": "00000000-0000-0000-0000-0000000000cc"},
             endpoint_collaborators.job,
         )
@@ -1102,7 +1175,7 @@ class TestRedispatchCircuitAcknowledgement:
         self, endpoint_collaborators
     ):
         self._trip(endpoint_collaborators.job)
-        access_module.require_internal_or_job_access.return_value = (
+        access_module.require_internal_or_job_control.return_value = (
             {"id": "00000000-0000-0000-0000-0000000000cc"},
             endpoint_collaborators.job,
         )
@@ -1199,7 +1272,7 @@ class TestRedispatchCircuitAcknowledgement:
         self, endpoint_collaborators
     ):
         self._trip(endpoint_collaborators.job)
-        access_module.require_internal_or_job_access.return_value = (
+        access_module.require_internal_or_job_control.return_value = (
             {"id": "00000000-0000-0000-0000-0000000000cc"},
             endpoint_collaborators.job,
         )
@@ -1307,7 +1380,7 @@ class TestResumeEndpointWorkspacelessJob:
     async def test_stateless_reprovision_resume_stamps_intent_without_enqueue(
         self, workspaceless
     ):
-        access_module.require_internal_or_job_access.return_value = (
+        access_module.require_internal_or_job_control.return_value = (
             {"id": "00000000-0000-0000-0000-0000000000cc"},
             workspaceless.job,
         )
@@ -1350,7 +1423,7 @@ class TestResumeEndpointWorkspacelessJob:
     ):
         actor_id = "00000000-0000-0000-0000-0000000000cc"
         workspaceless.job.update(execution_lane="stateless", status="cancelled")
-        access_module.require_internal_or_job_access.return_value = (
+        access_module.require_internal_or_job_control.return_value = (
             {"id": actor_id},
             workspaceless.job,
         )

@@ -150,6 +150,7 @@ async def prepare_stateless_container_upgrade(
         project_id=_thread_project_id(dict(thread)),
         current_backend=current,
         requested_backend="sandbox",
+        work_id=str(thread["id"]),
         template_name=template_name,
     )
     if mode != "container":
@@ -245,6 +246,7 @@ async def check_stateless_vm_upgrade(
         project_id=_thread_project_id(dict(thread)),
         current_backend=backend,
         requested_backend="vm",
+        work_id=str(thread["id"]),
         template_name=template_name,
     )
     if mode != "vm":

@@ -95,8 +95,8 @@ helm lint helm/ -f helm/ci/customer-external-values.yaml
 ```
 
 The Python runner defaults to at most eight workers and keeps each file's tests
-on one worker. CI runs two shards with this bounded runner and uploads selection,
-JUnit and timing reports; both shards gate publication. Fast disposable Postgres
+on one worker. CI runs six shards with this bounded runner and uploads selection,
+JUnit and timing reports; every shard gates publication. Fast disposable Postgres
 settings apply automatically
 to both parallel and serial pytest runs; no extra plugin or flag is needed.
 See the [Python testing guide](docs/development.md#python) for interpreter and

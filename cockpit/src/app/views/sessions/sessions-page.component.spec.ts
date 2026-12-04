@@ -322,6 +322,49 @@ describe('SessionsPageComponent', () => {
 
     // The rail's session menu ends, renames and deletes sessions through the
     // shared list alone; the cards must follow without a re-read here.
+    describe('ownerOf() — an admin viewing all users\' data', () => {
+        // The mock is this test's own (createMocks builds one per page).
+        const withViewer = (run: () => void) => {
+            const users = injector.get(UserService) as any;
+            users.currentUserId = () => 'me';
+            users.users = () => [
+                {id: 'me', display_name: 'Me', avatar_color: '#111111'},
+                {id: 'alice', display_name: 'Alice Example', avatar_color: '#22aa55'},
+                {id: 'bob', display_name: '', email: 'bob@example.test', avatar_color: ''},
+            ];
+            run();
+        };
+
+        it('marks nothing on the viewer\'s own session or one with no owner', () => {
+            withViewer(() => {
+                expect(component.ownerOf(makeThread({id: 'a', user_id: 'me'}))).toBeNull();
+                expect(component.ownerOf(makeThread({id: 'b', user_id: null}))).toBeNull();
+            });
+        });
+
+        it('names another user\'s session with their name and colour', () => {
+            withViewer(() => {
+                expect(component.ownerOf(makeThread({id: 'a', user_id: 'alice'}))).toEqual({
+                    name: 'Alice Example',
+                    color: '#22aa55',
+                });
+                expect(component.ownerOf(makeThread({id: 'b', user_id: 'bob'}))).toEqual({
+                    name: 'bob@example.test',
+                    color: null,
+                });
+            });
+        });
+
+        it('says "unknown user" for an owner the user list does not carry', () => {
+            withViewer(() => {
+                expect(component.ownerOf(makeThread({id: 'a', user_id: 'gone'}))).toEqual({
+                    name: 'sessions.ownerUnknown',
+                    color: null,
+                });
+            });
+        });
+    });
+
     describe('changes made from the rail', () => {
         it('drops a card the rail deleted', async () => {
             mockHttp.get.mockReturnValue(of({threads: [makeThread({id: 'a'}), makeThread({id: 'b'})]}));

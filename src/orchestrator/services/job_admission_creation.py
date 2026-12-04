@@ -145,6 +145,10 @@ class JobAdmissionCreationInputs:
     # Runs in the INSERT's transaction with the new job's id: a live job's
     # session is bound with its job or neither is (live_session_jobs §4.2).
     on_created: Callable[[Any, str], Awaitable[None]] | None = None
+    # The caller's own choice of network and its shadow-aware is_admin; the
+    # INSERT's transaction decides the network (PostgresDB.create_job).
+    requested_network_tier: str | None = None
+    caller_is_admin: bool = False
 
 
 async def create_admitted_job(
@@ -221,6 +225,9 @@ async def create_admitted_job(
     }
     if inputs.workspace_selection is not None:
         create_kwargs["workspace_selection"] = inputs.workspace_selection
+    if inputs.requested_network_tier is not None:
+        create_kwargs["requested_network_tier"] = inputs.requested_network_tier
+        create_kwargs["caller_is_admin"] = inputs.caller_is_admin
     if inputs.expert_row is not None:
         create_kwargs["expert_row"] = inputs.expert_row
     if inputs.harness_image is not None:

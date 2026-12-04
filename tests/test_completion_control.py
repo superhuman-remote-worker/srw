@@ -247,8 +247,8 @@ async def test_flag_off_guard_never_builds_completion_service():
 @pytest.mark.parametrize(
     ("endpoint", "auth_name"),
     [
-        (_resume_endpoint, "require_internal_or_job_access"),
-        (_approve_endpoint, "require_internal_or_job_access"),
+        (_resume_endpoint, "require_internal_or_job_control"),
+        (_approve_endpoint, "require_internal_or_job_control"),
         (job_diff_routes.accept_job_diff, "require_job_access"),
         (job_diff_routes.reject_job_diff, "require_job_access"),
     ],
@@ -356,7 +356,7 @@ async def test_flag_on_pinned_resume_queues_without_agent_selection_or_post(
         ),
         patch.object(
             access_module,
-            "require_internal_or_job_access",
+            "require_internal_or_job_control",
             AsyncMock(return_value=({}, job)),
         ),
         patch.object(

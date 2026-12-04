@@ -93,6 +93,7 @@ from orchestrator.routers import (
     projects as projects_routes,
     provider_catalog as provider_catalog_routes,
     run_queue_admin as run_queue_admin_routes,
+    run_records as run_record_routes,
     shared_browser_router,
     ssh_access as ssh_access_routes,
     subscription_management as subscription_management_routes,
@@ -182,6 +183,9 @@ def bind_router_dependencies(app: FastAPI, resources: ApplicationResources) -> N
     )
     app.state.job_artifacts_dependencies_factory = (
         lambda: jobs_composition.job_artifacts_dependencies(resources)
+    )
+    app.state.run_record_dependencies_factory = (
+        lambda: jobs_composition.run_record_dependencies(resources)
     )
     app.state.diagnostics_dependencies_factory = (
         lambda: administration_composition.diagnostics_dependencies(resources)
@@ -482,6 +486,7 @@ def include_routers(app: FastAPI) -> None:
     app.include_router(job_inspection_routes.router)
     app.include_router(job_audit_routes.router)
     app.include_router(job_artifacts_routes.router)
+    app.include_router(run_record_routes.router)
     app.include_router(diagnostics_routes.router)
     app.include_router(identity_routes.router)
     app.include_router(version_routes.router)

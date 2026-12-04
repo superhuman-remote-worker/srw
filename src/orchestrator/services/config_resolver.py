@@ -63,6 +63,133 @@ def _names_model(layer: object) -> bool:
     return isinstance(llm, dict) and bool(llm.get("model"))
 
 
+#: ``capture`` key under which :func:`resolve_config` names the authored
+#: layers that set ``extra_body`` in a model slot (see
+#: :func:`authored_extra_body`).
+CALLER_EXTRA_BODY_CAPTURE = "caller_extra_body"
+
+
+def _sets_extra_body(value: object) -> bool:
+    # None clears a value and an empty object adds nothing to a request.
+    return value is not None and value != {}
+
+
+def _llm_extra_body_paths(llm: object, prefix: str) -> list[str]:
+    """``extra_body`` in one ``llm`` block and in its nested model slots
+    (``summarization`` and the legacy ``strategic`` / ``tactical`` /
+    ``subagent`` tiers, read as authored, before they are lifted)."""
+    if not isinstance(llm, dict):
+        return []
+    paths = []
+    if _sets_extra_body(llm.get("extra_body")):
+        paths.append(f"{prefix}.extra_body")
+    for key, slot in llm.items():
+        if isinstance(slot, dict) and _sets_extra_body(slot.get("extra_body")):
+            paths.append(f"{prefix}.{key}.extra_body")
+    return paths
+
+
+def extra_body_paths(layer: object) -> list[str]:
+    """Every model slot of one authored config layer that sets ``extra_body``.
+
+    ``extra_body`` is merged into every request to the model's provider, and
+    some providers switch on a web search of their own with it. The slots are
+    the single ``llm`` with its nested ones, the roster-wide
+    ``subagents.llm`` and each roster entry's ``llm``.
+    """
+    if isinstance(layer, str):
+        import json
+
+        try:
+            layer = json.loads(layer)
+        except ValueError:
+            return []
+    if not isinstance(layer, dict):
+        return []
+    paths = _llm_extra_body_paths(layer.get("llm"), "llm")
+    subagents = layer.get("subagents")
+    if isinstance(subagents, dict):
+        paths += _llm_extra_body_paths(subagents.get("llm"), "subagents.llm")
+        roster = subagents.get("roster")
+        if isinstance(roster, dict):
+            for name, entry in roster.items():
+                if isinstance(entry, dict):
+                    paths += _llm_extra_body_paths(
+                        entry.get("llm"), f"subagents.roster.{name}.llm"
+                    )
+    return paths
+
+
+def authored_extra_body(
+    *,
+    bundled_leaf: Optional[dict] = None,
+    expert_row: Optional[dict] = None,
+    project_overrides: Optional[dict] = None,
+    db_overrides: Optional[dict] = None,
+    user_settings: Optional[dict] = None,
+    request_override: Optional[dict] = None,
+    db_refs: Optional[dict] = None,
+) -> list[str]:
+    """``<layer>: <path>`` for each authored layer that sets ``extra_body``.
+
+    The authored layers are the Expert (a bundled Expert's own file, a stored
+    Expert's fragment and its private layers), the project's override, the
+    stored override, the user's settings and the request, and a stored
+    Expert that a roster entry of any of them names by id. The model-family
+    matrix and a model's catalog row are the administrator's and never
+    counted: they are not among these inputs.
+    """
+    found: list[str] = []
+
+    def scan(name: str, layer: object) -> None:
+        found.extend(f"{name}: {path}" for path in extra_body_paths(layer))
+
+    scan("expert", bundled_leaf)
+    if expert_row is not None:
+        scan("expert", expert_row.get("config"))
+        for private_layer in expert_row.get("harness_config_layers") or []:
+            scan("expert", private_layer)
+    layers = (
+        ("project", project_overrides),
+        ("db", db_overrides),
+        ("user", user_settings),
+        ("request", request_override),
+    )
+    for name, layer in layers:
+        scan(name, layer)
+    if db_refs:
+        from shared.runtime.core.subagent_roster import is_db_ref
+
+        referenced: dict[str, str] = {}
+        for layer in (
+            bundled_leaf,
+            (expert_row or {}).get("config"),
+            *((expert_row or {}).get("harness_config_layers") or []),
+            *(layer for _, layer in layers),
+        ):
+            if isinstance(layer, str):
+                import json
+
+                try:
+                    layer = json.loads(layer)
+                except ValueError:
+                    continue
+            subagents = layer.get("subagents") if isinstance(layer, dict) else None
+            roster = subagents.get("roster") if isinstance(subagents, dict) else None
+            for entry_name, entry in (roster or {}).items():
+                ref = entry.get("$ref") if isinstance(entry, dict) else None
+                if is_db_ref(ref):
+                    referenced[str(ref).strip().lower()] = str(entry_name)
+        for ref_id, row in db_refs.items():
+            entry_name = referenced.get(str(ref_id).strip().lower())
+            if entry_name is None or not isinstance(row, dict):
+                continue
+            scan(f"subagents.roster.{entry_name}", row.get("config"))
+            for private_layer in row.get("harness_config_layers") or []:
+                scan(f"subagents.roster.{entry_name}", private_layer)
+    return found
+
+
 def _raw_leaf_llm_keys(config_path: str) -> set:
     """llm keys explicitly set in the base config's own leaf file.
 
@@ -142,6 +269,10 @@ def resolve_config(
     ``defaults`` (``base_defaults``) or ``base`` (the base config's
     placeholder). Layers merge most-specific last, so it is the last one that
     states a model.
+
+    ``capture["caller_extra_body"]`` lists the authored layers that set
+    ``extra_body`` in a model slot (:func:`authored_extra_body`). Whether that
+    is allowed depends on the work's network, which the caller knows.
 
     ``skills`` is the runner's default skill list (``gather_in_scope_skills``)
     and ``skill_refs`` the DB skills a ``skills:`` declaration names by id
@@ -468,6 +599,17 @@ def resolve_config(
         # default is reconciled by grandfathering existing users (migration 0030).
         capture["merged_fragment"] = copy.deepcopy(data)
         capture["model_layer"] = model_layer
+        # Read from the layers as authored: the merged config no longer says
+        # whether an extra_body came from one of them or from the matrix.
+        capture[CALLER_EXTRA_BODY_CAPTURE] = authored_extra_body(
+            bundled_leaf=bundled_leaf,
+            expert_row=expert_row,
+            project_overrides=project_overrides,
+            db_overrides=db_overrides,
+            user_settings=user_settings,
+            request_override=request_override,
+            db_refs=db_refs,
+        )
 
     config = load_agent_config_from_dict(data, deployment_dir=deployment_dir)
     blob = serialize_resolved_config(config, model=config.llm.model)
@@ -498,6 +640,9 @@ def _attach_resolved_skills(
     * ``blob["skills"]`` = ``{menu, files}``, plus ``unrendered`` naming the
       bound skills whose body is user-authored (DB or inline): the agent
       writes those verbatim and never through the Jinja renderer.
+    * ``templates`` names the listed (not bound) skills whose ``SKILL.md`` is
+      framework text with template blocks: ``use_skill`` renders those when
+      it loads them, and nothing else.
     * A bound DB / inline / ``file:`` skill's ``SKILL.md`` is frozen into
       ``blob["instructions"]`` (``serialize_resolved_config`` only reads the
       bundled folder, and would read the bundled skill of the same name).
@@ -506,7 +651,11 @@ def _attach_resolved_skills(
       them. ``filter_bound_skills`` later drops the bound ``SKILL.md`` copies
       from ``files`` and the bound names from ``menu``.
     """
-    from shared.runtime.core.expert_skills import bound_skill_disk_files
+    from shared.runtime.core.expert_skills import (
+        TEMPLATES_KEY,
+        bound_skill_disk_files,
+        templated_skill_names,
+    )
 
     bound = [entry.skill for entry in config.instruction_files if entry.skill]
     instructions = blob.setdefault("instructions", {})
@@ -523,6 +672,11 @@ def _attach_resolved_skills(
     unrendered = [name for name in resolved.unrendered if name in bound]
     if unrendered:
         payload["unrendered"] = unrendered
+    # The listed skills use_skill may render at load: framework text with
+    # template blocks. Bound ones are rendered when they are deployed.
+    templates = [name for name in templated_skill_names(resolved) if name not in bound]
+    if templates:
+        payload[TEMPLATES_KEY] = templates
     if payload["menu"] or payload["files"]:
         blob["skills"] = payload
     return blob

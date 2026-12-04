@@ -23,6 +23,7 @@ from orchestrator.services.connector_drivers.matrix import capability_matrix
 from orchestrator.services.manifest_connectors import (
     DESCRIPTION,
     DISPLAY_NAME,
+    TOOL_NAME,
     connector_document,
     connector_endpoint,
     connector_resource_name,
@@ -428,6 +429,15 @@ class TestTheMapping:
         assert annotations[DISPLAY_NAME] == "Prod DB (EU) ü"
         assert annotations[DESCRIPTION] == "Orders"
         assert document["metadata"]["name"] == "prod-db-eu-000000000000"
+
+    def test_the_name_the_agent_sees_is_an_annotation_while_set(self):
+        row = _row("mcp", name="graph-c03", tool_name="graph")
+        document = _document(row)
+        assert document["metadata"]["annotations"][TOOL_NAME] == "graph"
+        # Cleared on the row: gone from the document; never set: never there.
+        cleared = _document({**row, "tool_name": None}, existing=document)
+        assert TOOL_NAME not in cleared["metadata"]["annotations"]
+        assert TOOL_NAME not in _document(_row("mcp"))["metadata"]["annotations"]
 
     def test_the_native_marker_is_not_driver_config(self):
         row = _row(

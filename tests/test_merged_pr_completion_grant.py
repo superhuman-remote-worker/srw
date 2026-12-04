@@ -412,7 +412,7 @@ class TestApproveJobGate:
     def _patch(self, stack, job, db):
         stack.enter_context(
             patch(
-                "orchestrator.security.access.require_internal_or_job_access",
+                "orchestrator.security.access.require_internal_or_job_control",
                 AsyncMock(return_value=({"id": OWNER_ID, "is_admin": False}, job)),
             )
         )

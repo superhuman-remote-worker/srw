@@ -476,6 +476,10 @@ export interface DatasourceReindexResult {
 export interface Datasource {
   id: string;
   name: string;
+  /** Name the agent sees (not unique; several connectors may share it):
+   *  delivered instead of `name`, so it names the MCP tools and the README
+   *  line. null = the connector's own name. */
+  tool_name?: string | null;
   description: string | null;
   /** The catalog's: the name of the project a connector SRW keeps belongs
    *  to; null for any other connector. */
@@ -624,6 +628,8 @@ export interface DatasourceCatalogFilters {
  */
 export interface DatasourceCreateRequest {
   name: string;
+  /** Name the agent sees; left out = the connector's name. */
+  tool_name?: string;
   type: DatasourceType;
   connection_url?: string;
   description?: string;
@@ -646,6 +652,8 @@ export interface DatasourceCreateRequest {
  */
 export interface DatasourceUpdateRequest {
   name?: string;
+  /** Name the agent sees; null clears it, left out = unchanged. */
+  tool_name?: string | null;
   description?: string;
   connection_url?: string;
   credentials?: Record<string, unknown>;
@@ -1540,7 +1548,8 @@ export interface Project {
   /** Why the project has no cloud folder: the error kind of its last failed
    *  create (`already_exists`, `permission_denied`, …), or null. */
   main_cloud_folder_error?: string | null;
-  network_tier?: ProjectNetworkTier;
+  /** The project's default network; null follows the installation's. */
+  network_tier?: NetworkTier | null;
   /** Whether sessions here keep their user's personal memory note (on by
    *  default; a project owner turns it off). */
   personal_memory_enabled?: boolean;
@@ -1972,11 +1981,44 @@ export interface OfficerDecommissionResult {
 }
 
 /**
- * Workspace egress tier for a project. The set must stay in sync with
- * the CHECK constraint in 0016_project_network_tier.sql and the
- * `workspace.networkPolicy.tiers` list in helm values.
+ * The network a job's or session's workspace reaches, in reach order:
+ * `no-internet` (the cluster's own services) < `internet-only` (and the public
+ * internet) < `home-allowed` (and private and LAN addresses). The set is the
+ * server's `shared.network_tiers.NetworkTier`. Shown as "Network", never
+ * "tier": in the workspace defaults "tier" is the workspace mode.
  */
-export type ProjectNetworkTier = 'internet-only' | 'home-allowed';
+export type NetworkTier = 'no-internet' | 'internet-only' | 'home-allowed';
+
+/**
+ * Where a job's or session's network came from: its own choice (`job`,
+ * `session`), the job or session that started it (`lineage`), or the default
+ * chain (`project`, `installation`).
+ */
+export type NetworkTierSource = 'job' | 'session' | 'lineage' | 'project' | 'installation';
+
+/** One network a caller may (`allowed`) or may not choose; a network the
+ *  installation does not offer is not listed. */
+export interface NetworkChoice {
+  tier: NetworkTier;
+  allowed: boolean;
+}
+
+/**
+ * The `network` block of the workspace-defaults view, and of the two create
+ * previews for forms without a project yet (which carry neither `stored` nor
+ * `project_choices`). Absent from an older server: no Network control then.
+ */
+export interface NetworkDefaults {
+  /** The project's own default; null follows the installation's. */
+  stored?: NetworkTier | null;
+  /** What a job or session gets without a choice, and from where. */
+  effective: {tier: NetworkTier; source: 'project' | 'installation'};
+  installation: NetworkTier;
+  /** What this caller may choose for a job or session. */
+  choices: NetworkChoice[];
+  /** What this caller may store as the project's default. */
+  project_choices?: NetworkChoice[];
+}
 
 /**
  * Request body for creating a new project.
@@ -2017,7 +2059,8 @@ export interface ProjectUpdateRequest {
   status?: ProjectStatus;
   default_config_name?: string;
   default_config_override?: Record<string, unknown>;
-  network_tier?: ProjectNetworkTier;
+  /** An explicit null clears the project's default to the installation's. */
+  network_tier?: NetworkTier | null;
 }
 
 /** What Jobs or Sessions get when nothing more specific picks a workspace. */
@@ -2058,6 +2101,9 @@ export interface ProjectWorkspaceDefaults {
   template_problems: Partial<Record<'container' | 'vm', string>>;
   installation_problems: string[];
   vm_available: boolean;
+  /** The project's default network (set through `PATCH /api/projects/{id}`,
+   *  not the PUT below). */
+  network?: NetworkDefaults;
 }
 
 /** Request body for `PUT /api/projects/{id}/workspace-defaults`. */
@@ -2616,7 +2662,8 @@ export interface WorkspaceCreationView {
     | 'observation_pending' | 'scheduler_unschedulable' | 'scheduling_other'
     | 'scheduled' | 'invalid_image' | 'invalid_configuration'
     | 'pull_deadline' | 'readiness_deadline' | 'ssh_deadline'
-    | 'legacy_receipt_held' | 'insufficient_capacity' | 'container_exited';
+    | 'legacy_receipt_held' | 'insufficient_capacity' | 'container_exited'
+    | 'network_policy_unenforced' | 'network_gate_unreachable';
   /** Frozen boot/pull hard boundary. SSH authentication has a separate grace. */
   readiness_deadline_at: string | null;
   /** The workspace container's exit code; set only for readiness/attention/container_exited. */
@@ -2748,6 +2795,11 @@ export interface Job {
    *  custom harness image. Decided at creation from the job's own override,
    *  the project default or its Expert's `phases` key. */
   phases: boolean | null;
+  /** The network the job was admitted with; null for a job from before jobs
+   *  had one. Absent from older responses and from the list read. */
+  network_tier?: NetworkTier | null;
+  /** Where `network_tier` came from; null when unknown. */
+  network_tier_source?: NetworkTierSource | null;
 }
 
 /**
@@ -2828,6 +2880,8 @@ export interface JobCreateRequest {
   /** Overrides the Expert's `phases` setting for this job. API callers only:
    *  the Cockpit's form never sends it. */
   phases?: boolean;
+  /** The job's network; omitted means the project's default, then the installation's. */
+  network_tier?: NetworkTier;
 }
 
 /**

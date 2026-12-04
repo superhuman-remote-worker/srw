@@ -178,6 +178,7 @@ from shared.deliverable_contract import (
     pr_repositories,
 )
 from shared.workspace_contract import (
+    REMOTE_WORKSPACE_BACKENDS,
     WorkspaceContractError,
     WORKSPACE_CONTRACT_CONTEXT_KEY,
     WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
@@ -298,6 +299,8 @@ if PINNED_K8S_CREATE_FENCE_HORIZON_SECONDS < 600:
     raise RuntimeError("PINNED_K8S_CREATE_FENCE_HORIZON_SECONDS must be at least 600")
 
 _WORKSPACE_REQUEST_UNSET = object()
+#: ``tool_name`` left out of a connector update: unchanged (``None`` clears it).
+TOOL_NAME_UNCHANGED: Any = object()
 
 # Connector types whose driver spec refuses a live detach, and a delete
 # while attached to unfinished work (the credentials connector), and the
@@ -4695,7 +4698,7 @@ class PostgresDB:
                        j.exported_folder_handle, j.exported_at,
                        j.creation_order, j.worktree_path, j.delegation_context,
                        j.error_message, j.error_details, j.runner_kind,
-                       j.execution_lane,
+                       j.execution_lane, j.network_tier,
                        j.created_by_thread_id, j.wake_on_complete,
                        j.created_at, j.updated_at, j.description, j.title,
                        j.context,
@@ -4796,6 +4799,8 @@ class PostgresDB:
         expert_row: Mapping[str, Any] | None = None,
         conn: Any = None,
         harness_image: str | None = None,
+        requested_network_tier: str | None = None,
+        caller_is_admin: bool = False,
     ) -> Dict[str, Any]:
         """Create a new job.
 
@@ -4874,10 +4879,26 @@ class PostgresDB:
                 slot or double-claim a ticket. Passing a conn makes the caller
                 responsible for the transaction — this method opens none of
                 its own and does not retry.
+            requested_network_tier: The caller's own choice of network, or
+                None for the default. Every job's network is decided here,
+                in the INSERT's transaction (``shared.network_tiers``): a
+                job started by a job or session gets no more than the
+                narrower of its creator's and its project's network, a
+                lifecycle sub-job gets exactly its parent's, and anything
+                else the project's default, then the installation's.
+                Raises ``NetworkTierRefused`` (a 422 for the caller) and
+                ``InvalidNetworkSettings`` (the chart's values are broken).
+            caller_is_admin: The caller's shadow-aware ``is_admin``: an
+                administrator may choose a network wider than the project's
+                default, except for work that other work starts.
 
         Returns:
             Created job dict with id
         """
+        from shared.network_tiers import network_settings
+
+        # Read before any lock: broken chart values refuse every job alike.
+        network = network_settings()
         user_uuid = UUID(user_id) if user_id else None
         project_uuid = UUID(project_id) if project_id else None
         parent_uuid = UUID(parent_job_id) if parent_job_id else None
@@ -5066,9 +5087,36 @@ class PostgresDB:
                 materialized_user_uuid=user_uuid,
                 target_project_uuids=authority_project_uuids,
             )
+            from orchestrator.database.network_tiers import admit_network_tier
+
+            # Written in the INSERT: a later UPDATE of a running job can be
+            # refused (the open pinned idle guard).
+            network_choice = await admit_network_tier(
+                active_conn,
+                work="job",
+                settings=network,
+                project_id=project_uuid,
+                parent_job_id=parent_uuid,
+                created_by_thread_id=thread_uuid,
+                # Scholar and critic sub-jobs may run on their parent's pod.
+                same_workspace_as_creator=parent_uuid is not None
+                and runner_kind == "lifecycle",
+                requested=requested_network_tier,
+                caller_is_admin=caller_is_admin,
+                workspace_backend=_workspace_contract.assigned_backend,
+                # A generic-image Job's workspace runs under the manifest
+                # lane's own, public, network policy.
+                manifest_hosted=(execution_manifest or {}).get("harness_adapter")
+                == "generic"
+                and _workspace_contract.assigned_backend in REMOTE_WORKSPACE_BACKENDS,
+            )
+            context["workspace_sources"] = {
+                **(context.get("workspace_sources") or {}),
+                "network": network_choice.source,
+            }
             written = await active_conn.fetchrow(
                 """
-                INSERT INTO jobs (description, document_path, config_name, config_override, context, status, user_id, project_id, branch_name, parent_job_id, priority, repo_name, creation_order, worktree_path, delegation_context, expert_id, runner_kind, freeze_data, created_by_thread_id, wake_on_complete, origin, execution_lane, id, harness_image)
+                INSERT INTO jobs (description, document_path, config_name, config_override, context, status, user_id, project_id, branch_name, parent_job_id, priority, repo_name, creation_order, worktree_path, delegation_context, expert_id, runner_kind, freeze_data, created_by_thread_id, wake_on_complete, origin, execution_lane, id, harness_image, network_tier)
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21,
                         COALESCE(
                             $22::text,
@@ -5078,8 +5126,8 @@ class PostgresDB:
                               FOR SHARE),
                             'pinned'
                         ),
-                        $23, NULLIF($24, ''))
-                RETURNING id, status, config_name, assigned_agent_id, user_id, project_id, parent_job_id, priority, branch_name, repo_name, created_at, updated_at, description, creation_order, worktree_path, expert_id, runner_kind, created_by_thread_id, wake_on_complete, origin, execution_lane
+                        $23, NULLIF($24, ''), $25)
+                RETURNING id, status, config_name, assigned_agent_id, user_id, project_id, parent_job_id, priority, branch_name, repo_name, created_at, updated_at, description, creation_order, worktree_path, expert_id, runner_kind, created_by_thread_id, wake_on_complete, origin, execution_lane, network_tier
                 """,
                 description,
                 document_path or document_dir,
@@ -5105,6 +5153,7 @@ class PostgresDB:
                 execution_lane,
                 job_uuid,
                 harness_image,
+                network_choice.tier,
             )
             if datasource_uuids:
                 await active_conn.executemany(
@@ -5170,6 +5219,7 @@ class PostgresDB:
                 # The snapshot re-derives the Expert's image and refuses a
                 # custom-image Expert that job admission did not select.
                 harness_image=harness_image,
+                network_tier=network_choice.tier,
             )
             return written
 
@@ -19573,6 +19623,41 @@ class PostgresDB:
                 views[row["owner_id"]] = view
         return views
 
+    async def container_workspace_network_checks(
+        self, owner_kind: str, owner_ids: Sequence[str | UUID]
+    ) -> dict[UUID, datetime]:
+        """When each owner's latest container workspace passed its start-up
+        check, the moment its ``canary-wait`` saw the NetworkPolicy in force.
+
+        The latest creation that bound a Pod decides, settled or not, so the
+        record outlives the creation and the owner's run. Owners whose latest
+        workspace has no such record (created without the check, by a path
+        the start-up stage does not observe, or not Ready yet) are absent.
+        Callers first apply their normal owner visibility gate.
+        """
+
+        if owner_kind not in {"job", "thread"} or not owner_ids:
+            return {}
+        try:
+            ids = list(dict.fromkeys(UUID(str(value)) for value in owner_ids))
+        except (TypeError, ValueError):
+            return {}
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT DISTINCT ON (owner_id) owner_id, startup_network_verified_at "
+                "FROM managed_repository_workspace_creation_reservations "
+                "WHERE owner_kind=$2 AND owner_id=ANY($1::uuid[]) "
+                "AND scope='workspace_container' AND runtime_incarnation IS NOT NULL "
+                "ORDER BY owner_id, created_at DESC, id DESC",
+                ids,
+                owner_kind,
+            )
+        return {
+            row["owner_id"]: row["startup_network_verified_at"]
+            for row in rows
+            if row["startup_network_verified_at"] is not None
+        }
+
     async def get_managed_repository_workspace_creation_result(
         self,
         owner_id: str,
@@ -25197,7 +25282,15 @@ class PostgresDB:
             if budgets is not None and not isinstance(budgets, StageBudgets):
                 return False
         elif isinstance(observation, ReadyObservedAt):
-            if budgets is not None:
+            verified = observation.network_verified_at
+            if budgets is not None or (
+                verified is not None
+                and (
+                    not isinstance(verified, datetime)
+                    or verified.tzinfo is None
+                    or verified.utcoffset() is None
+                )
+            ):
                 return False
         elif isinstance(observation, StartupAttention):
             if (
@@ -25209,6 +25302,10 @@ class PostgresDB:
                     "readiness_deadline",
                     "ssh_deadline",
                     "container_exited",
+                    # The Pod's start-up check stopped it, for job and
+                    # session owners alike and with no exit code.
+                    "network_policy_unenforced",
+                    "network_gate_unreachable",
                 }
                 or budgets is not None
             ):
@@ -25351,6 +25448,7 @@ class PostgresDB:
                 ssh_seconds = receipt["ssh_budget_seconds"]
                 attention_at = None
                 exit_code = None
+                network_verified_at = None
 
                 if isinstance(observation, Unscheduled):
                     if scheduled_at is not None:
@@ -25407,6 +25505,12 @@ class PostgresDB:
                         return False
                     if first_ready_at is not None:
                         return first_ready_at == proposed
+                    verified = observation.network_verified_at
+                    if verified is not None:
+                        verified = verified.astimezone(timezone.utc)
+                        # The check finishes before the workspace starts.
+                        if verified > proposed:
+                            return False
                     if proposed > hard_bound:
                         stage, state, reason = (
                             "readiness",
@@ -25416,6 +25520,7 @@ class PostgresDB:
                         attention_at = now
                     else:
                         first_ready_at = proposed
+                        network_verified_at = verified
                         if now >= min(
                             proposed + timedelta(seconds=ssh_seconds),
                             hard_bound + timedelta(seconds=ssh_seconds),
@@ -25451,7 +25556,16 @@ class PostgresDB:
                         exit_code = observation.exit_code
                     stage, state, attention_at = "readiness", "attention", now
 
-                exit_code_args = () if exit_code is None else (exit_code,)
+                # Each named only when present, so the writer still works on a
+                # schema that predates its column.
+                optional = [
+                    (column, value)
+                    for column, value in (
+                        ("startup_exit_code", exit_code),
+                        ("startup_network_verified_at", network_verified_at),
+                    )
+                    if value is not None
+                ]
                 result = await conn.execute(
                     "UPDATE managed_repository_workspace_creation_reservations "
                     "SET startup_protocol_version=1, startup_stage=$2, "
@@ -25459,9 +25573,10 @@ class PostgresDB:
                     "startup_first_ready_at=$6, ready_budget_seconds=$7, "
                     "pull_budget_seconds=$8, ssh_budget_seconds=$9, "
                     "startup_attention_at=$10"
-                    # Named only when present, so the writer still works on a
-                    # schema that predates the column.
-                    + (", startup_exit_code=$12" if exit_code_args else "")
+                    + "".join(
+                        f", {column}=${index}"
+                        for index, (column, _) in enumerate(optional, start=12)
+                    )
                     + " WHERE id=$1 "
                     "AND claim_token=$11 AND phase='runtime_bound' "
                     "AND settled_at IS NULL AND cancel_requested_at IS NULL "
@@ -25477,7 +25592,7 @@ class PostgresDB:
                     ssh_seconds,
                     attention_at,
                     claim_token,
-                    *exit_code_args,
+                    *(value for _, value in optional),
                 )
                 return result == "UPDATE 1"
 
@@ -38953,6 +39068,8 @@ class PostgresDB:
         workspace_selection: Mapping[str, Any] | None = None,
         expert_row: Mapping[str, Any] | None = None,
         protected_source: Mapping[str, Any] | None = None,
+        requested_network_tier: str | None = None,
+        caller_is_admin: bool = False,
     ) -> str:
         """Create a thread with its complete connector selection in one row.
 
@@ -38977,7 +39094,17 @@ class PostgresDB:
         ``source_ref``, ``target_path``, ``backend_id``,
         ``backend_instance_id``, ``cloud_handle``), inserted in the same
         transaction, so a protected thread never exists without it.
+
+        The session's network is decided in the same transaction and written
+        in the INSERT (``shared.network_tiers``): ``requested_network_tier``
+        (the caller's own choice; None for the project's default, then the
+        installation's) may be wider than the project's default only when
+        ``caller_is_admin`` (the shadow-aware ``is_admin``). Raises
+        ``NetworkTierRefused`` and ``InvalidNetworkSettings``.
         """
+        from shared.network_tiers import network_settings
+
+        network = network_settings()
         if execution_lane not in ("pinned", "stateless"):
             raise ValueError(f"Unsupported thread execution lane: {execution_lane!r}")
         selected_uuids = _uuid_list(datasource_ids)
@@ -39128,14 +39255,35 @@ class PostgresDB:
                     materialized_user_uuid=materialized_user_uuid,
                     target_project_uuids=authority_project_uuids,
                 )
+                from orchestrator.database.network_tiers import admit_network_tier
+
+                try:
+                    session_backend = configured_workspace_backend(
+                        metadata.get("config_override")
+                    )
+                except WorkspaceContractError:
+                    session_backend = None
+                network_choice = await admit_network_tier(
+                    conn,
+                    work="session",
+                    settings=network,
+                    project_id=primary_project_uuid,
+                    requested=requested_network_tier,
+                    caller_is_admin=caller_is_admin,
+                    workspace_backend=session_backend,
+                )
+                metadata["workspace_sources"] = {
+                    **(metadata.get("workspace_sources") or {}),
+                    "network": network_choice.source,
+                }
                 row = await conn.fetchrow(
                     """
                     INSERT INTO threads (
                         user_id, project_id, config_name, permission_mode,
                         narration_mode, title, metadata, execution_lane,
-                        runtime_generation, ssh_handle
+                        runtime_generation, ssh_handle, network_tier
                     )
-                    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11)
                     RETURNING id
                     """,
                     user_id,
@@ -39148,6 +39296,7 @@ class PostgresDB:
                     execution_lane,
                     created_runtime_generation,
                     mint_ssh_handle(),
+                    network_choice.tier,
                 )
                 if initial_event is not None:
                     await conn.execute(
@@ -39216,6 +39365,7 @@ class PostgresDB:
                     policy_revisions={
                         str(key): value for key, value in policy_snapshot.items()
                     },
+                    network_tier=network_choice.tier,
                 )
         return str(row["id"])
 
@@ -39635,6 +39785,8 @@ class PostgresDB:
         user_id: str | None = None,
         project_id: str | None = None,
         status: str | None = None,
+        *,
+        include_other_users: bool = False,
     ) -> List[Dict[str, Any]]:
         """List SESSION threads with optional filters.
 
@@ -39644,13 +39796,22 @@ class PostgresDB:
         owner's sessions page (the single caller, ``GET
         /api/persistent/threads``). Child rows are listed per job through
         :meth:`list_subagent_threads` instead.
+
+        ``include_other_users`` (an admin's "All data" view) adds every other
+        user's sessions to ``user_id``'s own: the newest 50 of each, newest
+        first overall. Two capped halves rather than one cap over the whole
+        table, so a busy installation never pushes the admin's own sessions
+        (the rail's Recents) out of the answer.
         """
         conditions = ["kind = 'session'"]
         params = []
         idx = 1
 
+        own_clause = others_clause = None
         if user_id:
-            conditions.append(f"(user_id = ${idx} OR user_id IS NULL)")
+            own_clause = f"(user_id = ${idx} OR user_id IS NULL)"
+            others_clause = f"user_id <> ${idx}"
+            conditions.append(own_clause)
             params.append(user_id)
             idx += 1
         if project_id:
@@ -39663,12 +39824,18 @@ class PostgresDB:
             idx += 1
 
         where = f"WHERE {' AND '.join(conditions)}"
+        sql = f"SELECT * FROM threads {where} ORDER BY created_at DESC LIMIT 50"
+        if include_other_users and others_clause is not None:
+            others = [others_clause if c == own_clause else c for c in conditions]
+            sql = (
+                f"({sql}) UNION ALL "
+                f"(SELECT * FROM threads WHERE {' AND '.join(others)} "
+                "ORDER BY created_at DESC LIMIT 50) "
+                "ORDER BY created_at DESC"
+            )
 
         async with self.acquire() as conn:
-            rows = await conn.fetch(
-                f"SELECT * FROM threads {where} ORDER BY created_at DESC LIMIT 50",
-                *params,
-            )
+            rows = await conn.fetch(sql, *params)
         return [dict(row) for row in rows]
 
     # The columns every subagent read returns — the roster endpoint and the
@@ -53887,7 +54054,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT id, name, description, type, connection_url, credentials,
+                SELECT id, name, tool_name, description, type, connection_url, credentials,
                        config, cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
                        managed_key, created_at, updated_at
@@ -54005,6 +54172,7 @@ class PostgresDB:
         if q and q.strip():
             add_condition(
                 "(d.name ILIKE '%' || {param} || '%' "
+                "OR COALESCE(d.tool_name, '') ILIKE '%' || {param} || '%' "
                 "OR COALESCE(d.description, '') ILIKE '%' || {param} || '%')",
                 q.strip(),
             )
@@ -54064,7 +54232,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT d.id, d.name, d.description, d.type, d.connection_url,
+                SELECT d.id, d.name, d.tool_name, d.description, d.type, d.connection_url,
                        d.config, d.cli_hint, d.default_branch, d.job_id,
                        d.created_by, d.is_global, d.read_only, d.scope_mode,
                        d.auto_attach, d.policy_revision, d.managed_key,
@@ -54194,7 +54362,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT d.id, d.name, d.description, d.type, d.connection_url,
+                SELECT d.id, d.name, d.tool_name, d.description, d.type, d.connection_url,
                        d.config, d.cli_hint, d.default_branch, d.job_id,
                        d.created_by, d.is_global, d.read_only, d.scope_mode,
                        d.auto_attach, d.policy_revision, d.created_at,
@@ -54373,7 +54541,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT id, name, description, type, connection_url, credentials,
+                SELECT id, name, tool_name, description, type, connection_url, credentials,
                        config, cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
                        managed_key, created_at, updated_at
@@ -54393,7 +54561,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             row = await conn.fetchrow(
                 """
-                SELECT id, name, description, type, connection_url, config,
+                SELECT id, name, tool_name, description, type, connection_url, config,
                        cli_hint, default_branch, job_id, created_by, is_global,
                        read_only, scope_mode, auto_attach, policy_revision,
                        managed_key, created_at, updated_at
@@ -54552,6 +54720,7 @@ class PostgresDB:
         authority_is_admin: bool = False,
         driver_registration_id: str | None = None,
         managed_key: str | None = None,
+        tool_name: str | None = None,
     ) -> Dict[str, Any] | None:
         """Create a new datasource.
 
@@ -54584,6 +54753,8 @@ class PostgresDB:
             managed_key: The platform identity of a connector SRW provisions
                 itself (``shared.connectors.platform``). The row is created
                 only if no row holds the key yet; the API never sets it
+            tool_name: The name the agent sees (``None`` = ``name``); not
+                unique, checked by the column's CHECK
 
         Returns:
             Created datasource dict, or ``None`` when ``managed_key`` is set
@@ -54627,11 +54798,11 @@ class PostgresDB:
                                              credentials, config, job_id, cli_hint,
                                              default_branch, created_by, is_global,
                                              read_only, scope_mode, auto_attach,
-                                             managed_key)
+                                             managed_key, tool_name)
                     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10,
-                            $11, $12, $13, $14, $15)
+                            $11, $12, $13, $14, $15, $16)
                     {on_conflict}
-                    RETURNING id, name, description, type, connection_url, credentials,
+                    RETURNING id, name, tool_name, description, type, connection_url, credentials,
                               config, job_id, cli_hint, default_branch, created_by,
                               is_global, read_only, scope_mode, auto_attach,
                               policy_revision, managed_key, created_at, updated_at
@@ -54651,6 +54822,7 @@ class PostgresDB:
                     scope_mode,
                     auto_attach,
                     managed_key,
+                    tool_name,
                 )
                 if row is None:
                     return None
@@ -54695,7 +54867,7 @@ class PostgresDB:
                     # committed policy token rather than the INSERT snapshot.
                     row = await conn.fetchrow(
                         """
-                        SELECT id, name, description, type, connection_url,
+                        SELECT id, name, tool_name, description, type, connection_url,
                                credentials, config, job_id, cli_hint,
                                default_branch, created_by, is_global, read_only,
                                scope_mode, auto_attach, policy_revision,
@@ -54722,6 +54894,7 @@ class PostgresDB:
         is_global: bool | None = None,
         read_only: bool | None = None,
         authority_project_scope_id: str | None = None,
+        tool_name: Any = TOOL_NAME_UNCHANGED,
     ) -> bool:
         """Update a datasource.
 
@@ -54736,6 +54909,8 @@ class PostgresDB:
             config: New non-secret type-specific configuration
             is_global: Publish (True) / unpublish (False); None = unchanged
             read_only: The creator's read-only tag; None = unchanged
+            tool_name: The name the agent sees; ``None`` clears it, left out
+                (``TOOL_NAME_UNCHANGED``) = unchanged
 
         Returns:
             True if updated, False if not found
@@ -54810,6 +54985,12 @@ class PostgresDB:
             updates.append(f"read_only = ${param_count}")
             values.append(read_only)
 
+        tool_name_changed = tool_name is not TOOL_NAME_UNCHANGED
+        if tool_name_changed:
+            param_count += 1
+            updates.append(f"tool_name = ${param_count}")
+            values.append(tool_name)
+
         if not updates:
             return False
 
@@ -54822,18 +55003,23 @@ class PostgresDB:
         # asks the connector's driver (``DatasourceDriver.knowledge_note``).
         # Credential *values* never enter the note, but generic connectors
         # expose their environment variable names.
-        note_content_changed = connection_url is not None or any(
-            value is not None
-            for value in (
-                name,
-                description,
-                credentials,
-                cli_hint,
-                default_branch,
-                config,
-                # The bound access the note states (bound_read_only).
-                is_global,
-                read_only,
+        note_content_changed = (
+            connection_url is not None
+            # The note names the connector the way the agent sees it.
+            or tool_name_changed
+            or any(
+                value is not None
+                for value in (
+                    name,
+                    description,
+                    credentials,
+                    cli_hint,
+                    default_branch,
+                    config,
+                    # The bound access the note states (bound_read_only).
+                    is_global,
+                    read_only,
+                )
             )
         )
 
@@ -54956,6 +55142,7 @@ class PostgresDB:
         authority_user_id: str | None = None,
         authority_is_admin: bool = False,
         authority_project_scope_id: str | None = None,
+        tool_name: Any = TOOL_NAME_UNCHANGED,
     ) -> Dict[str, Any] | None:
         """Atomically update connector content, policy, and project links.
 
@@ -54995,7 +55182,7 @@ class PostgresDB:
             async with conn.transaction():
                 current = await conn.fetchrow(
                     """
-                    SELECT id, name, description, type, connection_url,
+                    SELECT id, name, tool_name, description, type, connection_url,
                            credentials, config, job_id, cli_hint,
                            default_branch, created_by, is_global, read_only,
                            scope_mode, auto_attach, policy_revision,
@@ -55112,6 +55299,8 @@ class PostgresDB:
                     add_update("is_global", is_global)
                 if read_only is not None:
                     add_update("read_only", read_only)
+                if tool_name is not TOOL_NAME_UNCHANGED:
+                    add_update("tool_name", tool_name)
                 if row_policy_changed:
                     add_update("scope_mode", resulting_scope)
                     add_update("auto_attach", resulting_auto_attach)
@@ -55170,18 +55359,23 @@ class PostgresDB:
                 # driver (``DatasourceDriver.knowledge_note``). Credential
                 # values stay secret; generic note content only exposes ENV
                 # names.
-                note_content_changed = connection_url is not None or any(
-                    value is not None
-                    for value in (
-                        name,
-                        description,
-                        credentials,
-                        cli_hint,
-                        default_branch,
-                        config,
-                        # The bound access the note states (bound_read_only).
-                        is_global,
-                        read_only,
+                note_content_changed = (
+                    connection_url is not None
+                    # The note names the connector the way the agent sees it.
+                    or tool_name is not TOOL_NAME_UNCHANGED
+                    or any(
+                        value is not None
+                        for value in (
+                            name,
+                            description,
+                            credentials,
+                            cli_hint,
+                            default_branch,
+                            config,
+                            # The bound access the note states (bound_read_only).
+                            is_global,
+                            read_only,
+                        )
                     )
                 )
                 if note_content_changed:
@@ -55214,7 +55408,7 @@ class PostgresDB:
 
                 updated = await conn.fetchrow(
                     """
-                    SELECT id, name, description, type, connection_url,
+                    SELECT id, name, tool_name, description, type, connection_url,
                            credentials, config, job_id, cli_hint,
                            default_branch, created_by, is_global, read_only,
                            scope_mode, auto_attach, policy_revision,
@@ -55497,23 +55691,26 @@ class PostgresDB:
         # What the agent is told about each connector (its README line): the
         # project's note on the link, else the connector's own description,
         # except for a connector SRW keeps, whose description is SRW's own
-        # wording of what its README entry already says.
+        # wording of what its README entry already says. The note also comes
+        # alone, so a run record can say which of the two the agent saw
+        # (``connector_delivery_facts``; it never reaches the wire).
         description = connector_description_for_agent_sql("d", "pd.description")
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT DISTINCT d.id, d.name, {description} AS description, d.type,
+                SELECT DISTINCT d.id, d.name, d.tool_name, {description} AS description, d.type,
                     d.connection_url, d.credentials, d.config,
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
                     d.policy_revision, d.created_at, d.updated_at,
-                    pd.read_only AS project_read_only
+                    pd.read_only AS project_read_only,
+                    pd.description AS _project_note
                 FROM job_datasources jd
                 JOIN datasources d ON d.id = jd.datasource_id
                 LEFT JOIN project_datasources pd
                     ON pd.datasource_id = d.id AND pd.project_id = $2::uuid
                 WHERE jd.job_id = $1
-                ORDER BY d.type, d.name
+                ORDER BY d.type, d.name, d.id
                 """,
                 job_uuid,
                 project_uuid,
@@ -55574,17 +55771,19 @@ class PostgresDB:
 
         native_project = native_project_sql("d")
         # The note the thread's projects agree on (one project, or several
-        # with the same note), as for the job path's README line.
+        # with the same note), as for the job path's README line; alone too,
+        # as there.
         description = connector_description_for_agent_sql("d", "project_policy.note")
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT d.id, d.name, {description} AS description, d.type,
+                SELECT d.id, d.name, d.tool_name, {description} AS description, d.type,
                     d.connection_url, d.credentials, d.config,
                     d.cli_hint, d.default_branch, d.read_only,
                     d.created_by, d.is_global, d.scope_mode, d.auto_attach,
                     d.policy_revision, d.created_at, d.updated_at,
                     project_policy.read_only AS project_read_only,
+                    project_policy.note AS _project_note,
                     CASE WHEN {native_project} IS NOT NULL THEN (
                         SELECT own_pd.access
                         FROM project_datasources own_pd
@@ -55715,7 +55914,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 f"""
-                SELECT d.id, d.name, d.description, d.type,
+                SELECT d.id, d.name, d.tool_name, d.description, d.type,
                        d.connection_url, d.credentials, d.config, d.cli_hint,
                        d.default_branch, d.created_by, d.is_global, d.read_only,
                        d.scope_mode, d.auto_attach, d.policy_revision,
@@ -55911,7 +56110,7 @@ class PostgresDB:
                 """
                 SELECT d.id, d.type, d.created_by, d.is_global, d.config, d.job_id,
                        d.scope_mode, d.auto_attach, d.policy_revision,
-                       d.managed_key,
+                       d.managed_key, d.name, d.tool_name,
                        COALESCE(
                            array_agg(pd.project_id ORDER BY pd.project_id)
                                FILTER (WHERE pd.project_id IS NOT NULL),
@@ -55981,7 +56180,7 @@ class PostgresDB:
                 )
                 SELECT d.id, d.type, d.created_by, d.is_global, d.config,
                        d.scope_mode, d.auto_attach, d.policy_revision,
-                       d.managed_key,
+                       d.managed_key, d.name, d.tool_name,
                        COALESCE(
                            array_agg(pd.project_id ORDER BY pd.project_id)
                                FILTER (WHERE pd.project_id IS NOT NULL),
@@ -56244,7 +56443,7 @@ class PostgresDB:
         async with self.acquire() as conn:
             rows = await conn.fetch(
                 """
-                SELECT d.id, d.name,
+                SELECT d.id, d.name, d.tool_name,
                        COALESCE(pd.description, d.description) AS description,
                        d.type, d.connection_url, d.credentials, d.config,
                        d.cli_hint, d.default_branch,
@@ -56788,7 +56987,7 @@ class PostgresDB:
                     config = EXCLUDED.config,
                     is_global = TRUE,
                     read_only = TRUE
-                RETURNING id, name, description, type, connection_url, credentials,
+                RETURNING id, name, tool_name, description, type, connection_url, credentials,
                           config, created_by, is_global, read_only, scope_mode,
                           auto_attach, policy_revision, created_at, updated_at
                 """,
@@ -61752,41 +61951,31 @@ class PostgresDB:
     async def get_workspace_network_tier(
         self, work_id: str, kind: str
     ) -> Optional[str]:
-        """Resolve the network_tier of the project that owns a job/thread.
+        """The network a job's or thread's workspace runs on.
 
-        Returns the bare tier string (e.g. ``'internet-only'``,
-        ``'home-allowed'``) or ``None`` if no project mapping exists.
-        The caller is responsible for applying its own default when the
-        result is ``None`` — keeping the DB layer free of policy.
+        The row's own ``network_tier`` (resolved when it was admitted), else
+        its project's default, else the installation's default
+        (``WORKSPACE_NETWORK_DEFAULT``): rows admitted before jobs and
+        threads had the column follow that chain. ``None`` for an unknown
+        kind, a malformed id or no such row. Broken chart values raise
+        ``InvalidNetworkSettings`` rather than guess a network.
 
         Args:
             work_id: Job or thread UUID as string.
             kind: ``'job'`` or ``'thread'``.
         """
+        from orchestrator.database.network_tiers import effective_network_tier
+        from shared.network_tiers import network_settings
+
         try:
             uuid_val = UUID(work_id)
         except ValueError:
             return None
-
-        if kind == "job":
-            query = (
-                "SELECT p.network_tier "
-                "FROM projects p JOIN jobs j ON j.project_id = p.id "
-                "WHERE j.id = $1"
-            )
-        elif kind == "thread":
-            query = (
-                "SELECT p.network_tier "
-                "FROM projects p JOIN threads t ON t.project_id = p.id "
-                "WHERE t.id = $1"
-            )
-        else:
+        if kind not in ("job", "thread"):
             return None
-
+        default = network_settings().default
         async with self.acquire() as conn:
-            row = await conn.fetchrow(query, uuid_val)
-
-        return row["network_tier"] if row else None
+            return await effective_network_tier(conn, uuid_val, kind, default=default)
 
     async def get_projects_for_user(
         self, user_id: str, limit: int = 100, statuses: List[str] | None = None
@@ -61917,7 +62106,10 @@ class PostgresDB:
             project_id: Project UUID
             **kwargs: Fields to update (name, description, goal, status,
                       default_config_name, default_config_override,
-                      nextcloud_folder_id)
+                      nextcloud_folder_id, network_tier). ``None`` leaves a
+                      field as it is, except ``network_tier=None``: that
+                      clears the project's default network to the
+                      installation's.
 
         Returns:
             True if updated, False if not found
@@ -61938,8 +62130,8 @@ class PostgresDB:
             "main_cloud_backend",
             "main_cloud_backend_instance_id",
             "main_cloud_folder_handle",
-            # Admin-only at the API layer (orchestrator/main.py update_project);
-            # listed here so the DB UPDATE path accepts it once authorized.
+            # Checked by the API layer (services/projects.py update_project);
+            # listed here so the DB UPDATE path accepts it once allowed.
             "network_tier",
         }
 
@@ -61948,7 +62140,9 @@ class PostgresDB:
         param_count = 0
 
         for key, value in kwargs.items():
-            if key not in allowed_fields or value is None:
+            if key not in allowed_fields:
+                continue
+            if value is None and key != "network_tier":
                 continue
             param_count += 1
             updates.append(f"{key} = ${param_count}")
@@ -70162,11 +70356,12 @@ class PostgresDB:
         next_run_at: datetime,
         reason: str,
     ) -> None:
-        """Advance ``next_run_at`` for a fire the workspace defaults refused.
+        """Advance ``next_run_at`` for a fire that could not create its job.
 
-        Like ``skip_automation_fire``, but the refusal is the owner's to fix,
-        so it becomes the automation's ``last_status``. The next successful
-        fire clears it.
+        Like ``skip_automation_fire``, but the reason becomes the automation's
+        ``last_status``: a refusal the owner can fix (workspace defaults,
+        connectors, expert), or an error (``services.automations
+        .classify_fire_error``). The next successful fire clears it.
         """
         await conn.execute(
             """

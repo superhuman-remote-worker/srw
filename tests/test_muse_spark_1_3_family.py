@@ -136,7 +136,7 @@ def test_loaded_defaults_and_prompts(tmp_path, model, role):
     assert config.llm.temperature == 1.0
     assert config.llm.top_p == 1.0
     assert config.llm.multimodal is True
-    assert config.llm.parallel_tool_calls is False
+    assert config.llm.parallel_tool_calls is True
     settings = loader.resolve_model_settings(config.llm.model)
     assert settings["structured_output_method"] == "json_schema"
     assert config.extra["shell"]["mode"] == "persistent"
@@ -288,7 +288,7 @@ async def test_serialized_request(
         assert body["temperature"] == 1.0
         assert body["top_p"] == 1.0
         assert body["tools"][0]["function"]["name"] == "read_note"
-        assert body["parallel_tool_calls"] is False
+        assert body["parallel_tool_calls"] is True
         assert body.get("max_tokens", body.get("max_completion_tokens")) == 131072
         # A stale 'none' setting omits control; it never sends a disable request.
         # Contributor tier caps at xhigh: legacy max clamps to xhigh (Meta docs;

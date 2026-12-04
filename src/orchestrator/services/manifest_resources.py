@@ -30,6 +30,7 @@ from orchestrator.services.manifest_store import (
 )
 from shared.manifests import API_VERSION, parse_documents
 from shared.manifests.resolution import content_revision
+from shared.network_tiers import InvalidNetworkSettings, NetworkTierRefused
 
 #: What a personal access token needs, beside the route's ``resources:write``,
 #: for a document of this kind. A Job starts work; a Project creates or
@@ -437,6 +438,12 @@ class ManifestResourceService:
                         raise HTTPException(
                             422, "Invalid connector policy selection."
                         ) from None
+                    except (NetworkTierRefused, InvalidNetworkSettings) as exc:
+                        from orchestrator.services.workspace_defaults_resolution import (
+                            network_http_error,
+                        )
+
+                        raise network_http_error(exc) from None
                     executions[key] = str(admitted)
                 else:
                     raise HTTPException(

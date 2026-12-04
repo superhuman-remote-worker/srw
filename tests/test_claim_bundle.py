@@ -12,6 +12,7 @@ wrong lane / assembly refused.
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 import asyncio
 from copy import deepcopy
+from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock
 from uuid import UUID
 
@@ -3624,3 +3625,283 @@ async def test_vm_runtime_refusals_during_assembly_commit_hold(monkeypatch, stag
     assert response.status_code == 409
     assert response.json()["recovery"]["action"] == "hold_committed"
     assert not store.authorized
+
+
+# =============================================================================
+# Run record: a batch is recorded once its authorization commits, a turn once
+# its claim is stamped, a refused claim never; the executor's build identity
+# rides the claim request and never refuses it (job_run_record.md § 2).
+# =============================================================================
+
+
+def _identity_param(**identity):
+    from shared.run_record_executor_identity import encode_executor_identity
+
+    return encode_executor_identity(identity)
+
+
+@pytest.fixture
+def recorders(monkeypatch):
+    from orchestrator.services import run_record_capture
+
+    batch = AsyncMock(return_value=True)
+    turn = AsyncMock(return_value=True)
+    monkeypatch.setattr(run_record_capture, "record_stateless_batch_start", batch)
+    monkeypatch.setattr(run_record_capture, "record_stateless_session_turn", turn)
+    return SimpleNamespace(batch=batch, turn=turn)
+
+
+def _authorized_worker(monkeypatch, orch_main):
+    row = dict(LEASED_ROW, unit_kind="worker_batch")
+    job = {
+        "id": UNIT_ID,
+        "execution_lane": "stateless",
+        "config_override": {"workspace": {"backend": "sandbox"}},
+        "context": _worker_job_context(
+            {"status": "ready", "provisioner": "k8s", "pod_ip": "10.0.0.8"}
+        ),
+    }
+    db = FakeDB(run_queue_row=row, thread=None, job=job)
+    monkeypatch.setattr(access_module, "require_internal", AsyncMock())
+    monkeypatch.setattr(orch_main.app.state.resources, "postgres_db", db)
+    builder = AsyncMock(
+        return_value=job_runtime_module.JobStartRequest(
+            job_id=UNIT_ID, description="work"
+        )
+    )
+    monkeypatch.setattr(job_start_bundle, "build_job_start_request", builder)
+    monkeypatch.setattr(
+        job_workspace_authority,
+        "resolve_subjob_inherited_workspace",
+        AsyncMock(return_value=("proceed", None)),
+    )
+    attest = _patch_worker_attestation(monkeypatch, orch_main)
+    return db, builder, attest
+
+
+@pytest.mark.asyncio
+async def test_an_authorized_batch_is_recorded_with_its_executor(
+    monkeypatch, recorders
+):
+    from orchestrator import main as orch_main
+    from orchestrator.services import run_record_capture
+    from shared.image_identity import image_observation
+
+    _db, builder, _attest = _authorized_worker(monkeypatch, orch_main)
+    first = (
+        image_observation(
+            role="stateless_executor",
+            container="agent",
+            requested_image=None,
+            image_id="",
+            node_name=None,
+        ),
+    )
+    final = (
+        image_observation(
+            role="stateless_executor",
+            container="agent",
+            requested_image="r/agent:1",
+            image_id="r/agent@sha256:" + "e" * 64,
+            node_name="node-a",
+        ),
+    )
+    _patch_worker_claimant(
+        monkeypatch, orch_main, AsyncMock(side_effect=[first, final])
+    )
+    identity = run_record_capture.parse_executor_identity(
+        _identity_param(build_sha="abc1234", image="r/agent:sha-abc1234")
+    )
+
+    await unit_claim_bundle.claim_bundle_for_unit(
+        UNIT_ID,
+        lease_token=7,
+        pod_name=POD_NAME,
+        pod_uid=POD_UID,
+        executor_identity=identity,
+        dependencies=sessions_composition.unit_claim_bundle_dependencies(
+            orch_main.app.state.resources
+        ),
+    )
+
+    recorders.batch.assert_awaited_once()
+    kwargs = recorders.batch.await_args.kwargs
+    assert kwargs["lease_token"] == 7
+    assert (kwargs["pod_name"], kwargs["pod_uid"]) == (POD_NAME, POD_UID)
+    assert kwargs["identity"] is identity
+    # The observation of the claimant read made right before authorization.
+    assert kwargs["executor_images"] == final
+    assert kwargs["workspace_backend"] == "sandbox"
+    assert kwargs["workspace_attestation"].runtime_incarnation == WORKSPACE_RUNTIME
+    assert kwargs["facts"] is builder.await_args.kwargs["run_record"]
+    recorders.turn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_lease_mismatch_records_no_start(monkeypatch, recorders):
+    from orchestrator import main as orch_main
+
+    _authorized_worker(monkeypatch, orch_main)
+    with pytest.raises(HTTPException) as worker:
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=6,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            dependencies=sessions_composition.unit_claim_bundle_dependencies(
+                orch_main.app.state.resources
+            ),
+        )
+    assert worker.value.status_code == 403
+
+    db = FakeDB(run_queue_row=dict(LEASED_ROW), thread=_thread())
+    _patch(monkeypatch, orch_main, db)
+    with pytest.raises(HTTPException) as session:
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=6,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            dependencies=sessions_composition.unit_claim_bundle_dependencies(
+                orch_main.app.state.resources
+            ),
+        )
+    assert session.value.status_code == 403
+    recorders.batch.assert_not_awaited()
+    recorders.turn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_batch_whose_authorization_lost_the_lease_records_nothing(
+    monkeypatch, recorders
+):
+    from orchestrator import main as orch_main
+
+    _authorized_worker(monkeypatch, orch_main)
+    dependencies = sessions_composition.unit_claim_bundle_dependencies(
+        orch_main.app.state.resources
+    )
+    # The authorization transaction finds the lease taken: it rolls back.
+    dependencies.recovery_store.record_bundle_authorized = AsyncMock(return_value=False)
+
+    with pytest.raises(HTTPException) as exc:
+        await unit_claim_bundle.claim_bundle_for_unit(
+            UNIT_ID,
+            lease_token=7,
+            pod_name=POD_NAME,
+            pod_uid=POD_UID,
+            dependencies=dependencies,
+        )
+    assert exc.value.status_code == 403
+    recorders.batch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_stamped_turn_is_recorded_after_its_claim(monkeypatch, recorders):
+    from orchestrator import main as orch_main
+    from orchestrator.services import run_record_capture
+
+    db = FakeDB(run_queue_row=dict(LEASED_ROW), thread=_thread())
+    _inject, assembly = _patch(monkeypatch, orch_main, db)
+    identity = run_record_capture.parse_executor_identity(None)
+
+    out = await unit_claim_bundle.claim_bundle_for_unit(
+        UNIT_ID,
+        lease_token=7,
+        pod_name=POD_NAME,
+        pod_uid=POD_UID,
+        executor_identity=identity,
+        dependencies=sessions_composition.unit_claim_bundle_dependencies(
+            orch_main.app.state.resources
+        ),
+    )
+
+    recorders.turn.assert_awaited_once()
+    kwargs = recorders.turn.await_args.kwargs
+    assert kwargs["thread_id"] == UNIT_ID
+    assert kwargs["lease_token"] == 7
+    assert (kwargs["pod_name"], kwargs["pod_uid"]) == (POD_NAME, POD_UID)
+    assert kwargs["identity"] is identity
+    assert kwargs["facts"] is assembly.await_args.kwargs["run_record"]
+    assert callable(kwargs["observe_executor"])
+    # Nothing of the record reaches the bundle the executor splats.
+    assert "run_record" not in out["attach"]
+    recorders.batch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_turn_recorder_never_fails_the_claim(monkeypatch, recorders):
+    from orchestrator import main as orch_main
+
+    db = FakeDB(run_queue_row=dict(LEASED_ROW), thread=_thread())
+    _patch(monkeypatch, orch_main, db)
+    recorders.turn.side_effect = RuntimeError("writer bug")
+
+    out = await unit_claim_bundle.claim_bundle_for_unit(
+        UNIT_ID,
+        lease_token=7,
+        pod_name=POD_NAME,
+        pod_uid=POD_UID,
+        dependencies=sessions_composition.unit_claim_bundle_dependencies(
+            orch_main.app.state.resources
+        ),
+    )
+    assert out["unit_kind"] == "session_turn"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (None, (None, "the executor sent no build identity")),
+        ("%%%", (None, "invalid")),
+        (
+            "VALID",
+            ({"build_sha": "abc1234", "image": "r/agent:sha-abc1234"}, None),
+        ),
+    ],
+    ids=["absent", "invalid", "valid"],
+)
+async def test_the_route_reads_the_identity_and_never_refuses_for_it(
+    monkeypatch, raw, expected
+):
+    import httpx
+    from fastapi import FastAPI
+
+    from orchestrator.routers.unit_claim import router
+    from shared.run_record_executor_identity import PARAMETER
+
+    seen = {}
+
+    async def bundle(unit_id, **kwargs):
+        seen.update(kwargs)
+        return {"unit_id": unit_id}
+
+    monkeypatch.setattr(unit_claim_bundle, "claim_bundle_for_unit", bundle)
+    app = FastAPI()
+    app.include_router(router)
+    app.state.unit_claim_bundle_dependencies_factory = lambda: SimpleNamespace(
+        require_internal=AsyncMock()
+    )
+    params = {"lease_token": 7, "pod_name": POD_NAME, "pod_uid": POD_UID}
+    if raw == "VALID":
+        params[PARAMETER] = _identity_param(
+            build_sha="abc1234", image="r/agent:sha-abc1234"
+        )
+    elif raw is not None:
+        params[PARAMETER] = raw
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            f"/internal/units/{UNIT_ID}/claim-bundle", params=params
+        )
+
+    assert response.status_code == 200
+    identity, error = expected
+    parsed = seen["executor_identity"]
+    assert parsed.identity == identity
+    if error == "invalid":
+        assert parsed.error.startswith("invalid build identity")
+    else:
+        assert parsed.error == error

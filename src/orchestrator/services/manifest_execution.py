@@ -39,6 +39,12 @@ from shared.manifests.resolution import content_revision
 logger = logging.getLogger(__name__)
 
 
+def job_network(prepared) -> str | None:
+    """A Job manifest's own choice of network (``spec.execution.network``),
+    or ``None`` for the default. The schema allows only the three names."""
+    return prepared["resolved"]["spec"]["execution"].get("network")
+
+
 class ManifestExecutionService:
     def __init__(
         self,
@@ -102,7 +108,11 @@ class ManifestExecutionService:
             )
         return entry
 
-    async def admit(self, prepared, resource, user, *, request=None):
+    async def admit(self, prepared, resource, user, *, request=None, network_tier=None):
+        """Admit a Job manifest as a job. ``network_tier`` is the Job's own
+        choice of network (``None``: the project's default, then the
+        installation's), checked as the executing account in the INSERT's
+        transaction."""
         resolved = prepared["resolved"]
         spec = resolved["spec"]
         scope = resolved["metadata"]["scope"]
@@ -409,6 +419,8 @@ class ManifestExecutionService:
             # With execution_manifest given, create_job reads the receipt only
             # to record which layers supplied the workspace.
             workspace_selection=workspace_receipt,
+            requested_network_tier=network_tier,
+            caller_is_admin=bool(user.get("is_admin")),
         )
         if live is None:
             job = await create()

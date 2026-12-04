@@ -53,6 +53,23 @@ process: pods and VMs are separate from the control plane, and the agent
 reaches them through a narrow interface. [Build your own workspace
 image](workspace-images.md) shows how to add your tools.
 
+Each job and session also has a **Network**, fixed when it is created:
+
+| Network | What the workspace reaches |
+|---|---|
+| **No internet** | The cluster's own services only, such as SRW's Git server and cloud. |
+| **Internet only** | Those and the public internet. The shipped default. |
+| **Home LAN allowed** | Those and private and LAN addresses. |
+
+A job or session gets its project's default network, or the installation's
+when the project has none, unless it chooses one. Anyone may choose a
+narrower network; only an administrator may choose a wider one, and a job
+that a job or session starts never gets more than the one that started it.
+On **No internet** the agent's own web tools refuse as well, while the model
+provider and the attached connectors stay reachable. Without a workspace pod
+(None and Virtual) the setting only stops those web tools. [Workspace
+networks](security-model.md#workspace-networks) has the rules and the limits.
+
 ### Connector
 
 A connector is *what the agent may reach*: a Git repository, a PostgreSQL,
@@ -64,6 +81,13 @@ its credential there and adds the matching tools; an agent reaches a
 connector's system only while that connector is attached. When SRW has no
 connector type for a credential, you can [build a connector
 driver](connector-drivers.md).
+
+The agent knows a connector by its name: it names an MCP server's tools
+(`mcp__<name>__<tool>`) and the connector's line in the README of the agent's
+working folder. A connector can carry a separate **Name the agent sees**
+(`tool_name`), which the agent is told instead. It need not be unique, so the
+connectors of several projects can look the same to their agents: `graph-c01`
+and `graph-c02`, each in its own project, are both `graph` to the job.
 
 An MCP server's tools become the agent's tools. The agent can also read a
 resource the server offers, such as a generated file one of its tools links
@@ -206,12 +230,20 @@ it completes, where the other levels show them to the owner as a diff first.
 
 A project is the durable scope that several sessions and jobs share. It holds
 the goal, the members (owners, editors and viewers), connectors and
-repositories, the experts and workspace defaults its work uses, and a
+repositories, the experts, workspace defaults and default network its work
+uses (an owner may set a network no wider than the installation's), and a
 knowledge base that later work can search, so a new job does not start from an
 empty history. With a main cloud installed, a project also gets a cloud folder.
 A project can have a standing officer — a session that looks after it — and
 can run [project loops](project-loops.md): bounded sequences of autonomous
 jobs against one goal.
+
+A viewer reads. Everyone in a project sees its jobs, but only a job's owner, a
+project editor or owner, or an administrator can rename, pause, resume, cancel
+or approve a job, reply to its agent, open its IDE, copy its deliverables to the
+cloud again, or change its workspace. Creating a job in a project needs the same
+role. A viewer may do what changes nothing shared, such as opening a review
+session of their own on a job's delivered work.
 
 ## Subagents and delegation
 

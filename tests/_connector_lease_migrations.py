@@ -31,6 +31,13 @@ HARNESS_IMAGE_COLUMN_MIGRATIONS = ("0559_",)
 # adds one nullable column to ``jobs`` (present since cutover) and nothing else.
 JOB_TITLE_COLUMN_MIGRATIONS = ("0566_",)
 
+# Today's provisioners label and attest a workspace with its job's or
+# session's own network (``jobs.network_tier``, ``threads.network_tier``,
+# 0586) and refuse when it can't be read. 0586 adds one nullable column each
+# to ``jobs`` and ``threads`` with an unvalidated check, and re-adds the check
+# of ``projects.network_tier`` (present since 0016) unvalidated.
+NETWORK_COLUMN_MIGRATIONS = ("0586_",)
+
 
 def is_lease_table_migration(name: str) -> bool:
     return name.startswith(
@@ -38,4 +45,5 @@ def is_lease_table_migration(name: str) -> bool:
         + CATALOG_COLUMN_MIGRATIONS
         + HARNESS_IMAGE_COLUMN_MIGRATIONS
         + JOB_TITLE_COLUMN_MIGRATIONS
+        + NETWORK_COLUMN_MIGRATIONS
     )

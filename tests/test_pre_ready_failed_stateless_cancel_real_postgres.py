@@ -184,7 +184,7 @@ async def _pre_ready_exit17(db, monkeypatch, *, active_claim: bool):
         return None, await db.get_job(job_id)
 
     route = SimpleNamespace(
-        require_internal_or_job_access=authorized,
+        require_internal_or_job_control=authorized,
         store=db,
         operations=operations,
     )
