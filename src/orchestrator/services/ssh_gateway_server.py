@@ -167,8 +167,11 @@ VM_RENEW_INTERVAL_SECONDS = 30.0
 # The target-read states after which an authenticated connection asks the
 # container access admit: a pending idle release reads as "ending" and an
 # asleep workspace as "suspended"; the admit tells them apart from an End and
-# from a workspace that is merely suspended, and wakes an asleep Session.
-CONTAINER_ADMIT_AFTER_STATES = frozenset({"suspended", "ending"})
+# from a workspace that is merely suspended, and wakes an asleep Session. A
+# Session's workspace on its way back reads as "restoring": the admit has its
+# restore asked for again, so a restore that failed once is not waited on
+# forever.
+CONTAINER_ADMIT_AFTER_STATES = frozenset({"suspended", "ending", "restoring"})
 
 
 @dataclass(frozen=True)
@@ -792,10 +795,12 @@ class GatewaySSHServer(asyncssh.SSHServer):
         """The VM admit after ``vm_unsupported``, as before; the container
         access admit after ``suspended`` or ``ending``, which may wake an
         asleep Session (``waking``) or cancel an idle release before its mark
-        (``ready``: the target is read again and served with the lease).
-        ``live`` cannot sensibly follow such a refusal (the workspace changed
-        between the two reads): the person is told the refusal the gateway
-        had, as before the stage."""
+        (``ready``: the target is read again and served with the lease); and
+        after ``restoring``, where the admit has the workspace's restore asked
+        for again and answers ``restoring``, or ``ready`` when the restore
+        finished between the two reads. ``live`` cannot sensibly follow such
+        a refusal (the workspace changed between the two reads): the person
+        is told the refusal the gateway had, as before the stage."""
         if (
             refusal.state == "vm_unsupported"
             and self._authenticated

@@ -17,7 +17,9 @@ gives the lease back.
 An SSH connection to a Session whose workspace an idle release put to sleep
 wakes it (:func:`admit_session_ssh_access`): no message, no input and no
 agent turn; the scheduled ensure restores its files into a new Pod and the
-person is told to reconnect. The IDE never wakes a Session.
+person is told to reconnect. A connection to an awake Session whose restore is
+on its way schedules that ensure again, so a restore that failed once is tried
+again. The IDE never wakes a Session.
 
 Every decision about a pending release goes by its marker
 (``shared.session_retirement.classify_pending_retirement``), never by the
@@ -40,6 +42,7 @@ from orchestrator.services.ssh_gateway_targets import (
     STATE_STALE_BINDING,
     STATE_WAKING,
     resolve_workspace_state,
+    workspace_restore_on_its_way,
 )
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.workspace_access_leases import (
@@ -211,6 +214,8 @@ async def admit_session_ssh_access(
     off between its settle and its finish, and an asleep Session (which this
     wakes); ``ending`` for End's pending marker; and the target read's own
     state for anything else, including a thread that is not such a Session.
+    An awake Session whose restore is on its way has its ensure scheduled
+    again (single-flight) and is answered ``restoring`` as before.
     """
     from orchestrator.services.thread_retirement import stateless_workspace_asleep_for
 
@@ -274,6 +279,14 @@ async def admit_session_ssh_access(
             "lease_id": lease_id,
             "binding": container_access_binding(runtime_incarnation),
         }
+    if (
+        (thread.get("status") or "") in _AWAKE_STATUSES
+        and workspace_restore_on_its_way(workspace)
+        and schedule_stateless_workspace_ensure is not None
+    ):
+        # The ensure that should bring the files back may have failed, and
+        # nothing runs it again until something asks; this connection does.
+        schedule_stateless_workspace_ensure(thread_id)
     return {"state": resolve_workspace_state(dict(thread), metadata)}
 
 

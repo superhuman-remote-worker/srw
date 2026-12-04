@@ -1395,6 +1395,82 @@ async def test_an_end_is_not_told_waking():
 
 
 @pytest.mark.asyncio
+async def test_a_restoring_target_asks_the_container_admit():
+    """A restore that failed once leaves the target read answering
+    ``restoring`` with nothing running: the admit is asked (it has the
+    restore asked for again) and the person is told what the read said."""
+    resolve = _resolving(TargetUnavailable("restoring"))
+    access = ContainerAccess({"state": "restoring"})
+    server = await _signed_in(access.context(resolve=resolve))
+    process = FakeProcess()
+
+    await server._session_factory(process)
+
+    message, code = REFUSAL_MESSAGES["restoring"]
+    assert (message, code) == (
+        "workspace is still starting - reconnect in a moment",
+        75,
+    )
+    assert process.stderr_text == f"srw: {message}\n"
+    assert process.exit_code == code
+    assert access.kinds() == ["admit"]
+    assert len(resolve.calls) == 1
+    assert server._target is None
+
+
+@pytest.mark.asyncio
+async def test_a_restore_that_finished_between_the_reads_is_served():
+    resolve = _resolving(TargetUnavailable("restoring"), _target())
+    access = ContainerAccess(_ready())
+    server = await _signed_in(access.context(resolve=resolve))
+
+    target = await server._attached_target()
+
+    assert len(resolve.calls) == 2
+    assert (target.thread_id, target.lease_id, target.binding) == ("t1", LEASE, BINDING)
+    assert access.kinds() == ["admit"]
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert access.kinds() == ["admit", "close"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [TargetUnavailable("unreachable"), TargetDenied()],
+    ids=["unreachable", "denied-404"],
+)
+async def test_a_failing_admit_after_restoring_refuses_as_the_target_read_said(failure):
+    access = ContainerAccess(failure)
+    server = await _signed_in(
+        access.context(resolve=_resolving(TargetUnavailable("restoring")))
+    )
+
+    with pytest.raises(TargetUnavailable) as refused:
+        await server._attached_target()
+
+    assert refused.value.state == "restoring"
+    assert access.kinds() == ["admit"]
+
+
+@pytest.mark.asyncio
+async def test_an_unauthenticated_connection_does_not_ask_after_restoring():
+    access = ContainerAccess({"state": "restoring"})
+    server = _authenticated(
+        GatewaySSHServer(
+            access.context(resolve=_resolving(TargetUnavailable("restoring"))),
+            CLIENT_IP,
+        )
+    )
+
+    with pytest.raises(TargetUnavailable) as refused:
+        await server._attached_target()
+
+    assert refused.value.state == "restoring"
+    assert access.calls == []
+
+
+@pytest.mark.asyncio
 async def test_a_live_target_the_admit_refuses_is_refused():
     """A release passed its mark between the target read and the admit."""
     access = ContainerAccess({"state": "waking"})

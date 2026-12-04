@@ -393,6 +393,82 @@ async def test_admit_on_a_session_being_restored_answers_its_state_and_takes_no_
     store.wake_suspended_stateless_thread_for_access.assert_not_awaited()
 
 
+def awake_with_workspace(**workspace):
+    """An awake Session whose workspace record is ``workspace`` (no Pod
+    serving)."""
+    thread = session(status="awaiting_user")
+    thread["metadata"]["workspace_container"].update(workspace)
+    return thread
+
+
+RESTORE_ARMED_ON_THE_DELETED_RECORD = {
+    "status": "deleted",
+    "_snapshot_restore_required": True,
+    "_runtime_creation": {"mode": "restore"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "workspace",
+    [
+        RESTORE_ARMED_ON_THE_DELETED_RECORD,
+        {**RESTORE_ARMED_ON_THE_DELETED_RECORD, "status": "created"},
+        {"status": "restoring"},
+    ],
+    ids=["deleted-with-restore-armed", "restore-pod-created", "restoring"],
+)
+async def test_an_awake_session_whose_restore_is_on_its_way_has_it_asked_for_again(
+    gateway, leases, workspace
+):
+    """The one ensure that should bring the files back failed, and nothing
+    runs any more while the record still reads as a restore on its way: the
+    connection schedules it again (single-flight) and is told ``restoring``."""
+    store = Store(leases, awake_with_workspace(**workspace))
+    scheduled = []
+
+    answer = await call(gateway, route(gateway, store, scheduled=scheduled))
+
+    assert answer == {"state": "restoring"}
+    assert scheduled == [THREAD]
+    assert leases.calls == []
+    store.wake_suspended_stateless_thread_for_access.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_first_creation_is_not_scheduled_by_ssh(gateway, leases):
+    store = Store(leases, awake_with_workspace(status="creating"))
+    scheduled = []
+
+    answer = await call(gateway, route(gateway, store, scheduled=scheduled))
+
+    assert answer == {"state": "restoring"}
+    assert scheduled == []
+    assert leases.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_deleted_workspace_without_a_restore_is_not_scheduled(gateway, leases):
+    store = Store(leases, awake_with_workspace(status="deleted"))
+    scheduled = []
+
+    answer = await call(gateway, route(gateway, store, scheduled=scheduled))
+
+    assert answer == {"state": "deleted"}
+    assert scheduled == []
+    assert leases.calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_schedule_callable_is_tolerated(gateway, leases):
+    store = Store(leases, awake_with_workspace(**RESTORE_ARMED_ON_THE_DELETED_RECORD))
+
+    answer = await call(gateway, route(gateway, store, scheduled=None))
+
+    assert answer == {"state": "restoring"}
+    assert leases.calls == []
+
+
 @pytest.mark.asyncio
 async def test_admit_on_a_pinned_session_answers_its_state_not_404(gateway, leases):
     suspended = session(lane="pinned", status="active")
