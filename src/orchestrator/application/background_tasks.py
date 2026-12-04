@@ -1133,8 +1133,9 @@ async def start_background_tasks(
     # a volume, one at a time: the workspace manager's tick queues the jobs,
     # the attention sleeper the Sessions, this service's worker runs them.
     # All read CONTAINER_IDLE_RELEASE_ENABLED each time, so the worker starts
-    # whatever the switch says; while it is off nothing is queued and the
-    # worker only waits.
+    # whatever the switch says. The switch means "begin no new release":
+    # while it is off no job is queued, and only Sessions with a release in
+    # flight are, which the worker finishes (past its mark) or gives back.
     container_idle_release = ContainerIdleReleaseService(
         db=resources.postgres_db,
         provisioner=container_provisioner_module.container_provisioner,

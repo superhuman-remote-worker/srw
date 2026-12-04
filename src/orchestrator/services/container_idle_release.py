@@ -739,6 +739,10 @@ class ContainerIdleReleaseService:
             return await self._finish_session(
                 thread_id, pending["terminal_token"], durations
             )
+        if pending is None and not container_idle_release_enabled():
+            # The read before the lock saw a release that is gone now: with
+            # the switch off no new release is begun.
+            return self._session_outcome(thread_id, "skipped", "switch_off", durations)
         if pending is None and await self._fresh_release_pod_not_live(
             thread_id, thread
         ):

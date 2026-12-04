@@ -1685,3 +1685,65 @@ def test_a_pod_is_live_only_when_its_attestation_matches_the_release(
     assert not release_module._attested_live_pod(
         identity, runtime_incarnation="", host_key_fingerprint=HOST_KEY
     )
+
+
+def _session_row(marker: dict | None) -> dict:
+    metadata: dict = {"workspace_container": {"status": "retiring_process_zero"}}
+    if marker is not None:
+        metadata["_stateless_workspace_retirement_pending"] = True
+        metadata["_stateless_claim_retirement"] = marker
+    return {
+        "id": THREAD_ID,
+        "status": "suspended",
+        "execution_lane": "stateless",
+        "metadata": metadata,
+    }
+
+
+def test_the_switch_is_read_again_under_the_lock(world, monkeypatch):
+    """With the switch off, the read before the lock saw a release past its
+    mark; under the lock no pending release is left (it was finished or taken
+    over meanwhile). No new release is begun: the protocol is not called."""
+    protocol = []
+
+    async def reconcile(*args, **kwargs):  # pragma: no cover - never reached
+        protocol.append((args, kwargs))
+        raise AssertionError("no release is begun with the switch off")
+
+    monkeypatch.setattr(
+        release_module, "reconcile_stateless_thread_retirement", reconcile
+    )
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    past_its_mark = _session_row(
+        {
+            "terminal_token": 3,
+            "disposition": "suspended",
+            "process_stage_started": True,
+            "claimant_quiesced": True,
+            "shell_retirement_required": True,
+            "resident_cleanup_required": True,
+            # Past its mark, its stages not acknowledged yet.
+            "residents_retired": False,
+            "remote_retired": False,
+            "permanent": False,
+            "runtime_incarnation": POD_UID,
+            "host_key_fingerprint": HOST_KEY,
+        }
+    )
+    reads = [past_its_mark, _session_row(None)]
+    db = SessionLockDB(world)
+
+    async def get_thread(thread_id):
+        return copy.deepcopy(reads.pop(0) if len(reads) > 1 else reads[0])
+
+    db.get_thread = get_thread
+    service = session_service_for(world, db=db)
+
+    assert run(service.release_session(THREAD_ID)) == ReleaseOutcome(
+        "skipped", "switch_off"
+    )
+
+    assert protocol == []
+    assert reads == [_session_row(None)]
+    assert db.lock_calls == [(THREAD_ID, False)]
+    assert world.calls == []

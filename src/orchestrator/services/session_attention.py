@@ -534,11 +534,13 @@ async def thread_permission_notify_sweeper(
 # conference Sessions, volume-backed workspaces and Sessions set to "Never
 # auto-suspend" are never listed. With the feature switched off ($5 false)
 # only the pending releases are listed: the switch means "begin no new
-# release". Candidates not offered before ($4) come first (a pending release
-# before a new one, then the oldest wait); after them the ones offered
-# before, the least recently offered first.
+# release". Pending releases come first on every pass (a release that has
+# begun is retried every time, and new releases are begun only in the slots
+# they leave); within each group, candidates not offered before ($4) come
+# first (then the oldest wait), and after them the ones offered before, the
+# least recently offered first.
 _DUE_IDLE_RELEASE_SESSIONS_SQL = """
-SELECT t.id::text
+SELECT t.id::text, (t.status = 'suspended') AS pending
   FROM threads t
   LEFT JOIN users u ON u.id = t.user_id
  WHERE t.execution_lane = 'stateless'
@@ -562,8 +564,8 @@ SELECT t.id::text
           AND t.metadata->'_stateless_workspace_retirement_pending' = 'true'::jsonb
           AND t.metadata->'_stateless_claim_retirement'->>'disposition' = 'suspended')
        )
- ORDER BY array_position($4::text[], t.id::text) NULLS FIRST,
-          (t.status = 'suspended') DESC,
+ ORDER BY (t.status = 'suspended') DESC,
+          array_position($4::text[], t.id::text) NULLS FIRST,
           t.awaiting_user_since ASC NULLS LAST,
           t.id
  LIMIT $2
@@ -577,7 +579,8 @@ class IdleReleaseOffers:
     """The Sessions this sweeper offered to the idle release, least recently
     offered first.
 
-    The due list puts them after every candidate not offered before, so a
+    The due list puts them after every candidate of their group (pending
+    releases, then candidates for a new one) not offered before, so a
     Session the release keeps refusing (a held connection, a pending
     permission request) cannot hold a slot on every pass: the Sessions take
     turns. In memory only, for the life of the process (a restart resets the
@@ -605,7 +608,7 @@ class IdleReleaseOffers:
         return len(self._ids)
 
 
-async def due_idle_release_session_ids(
+async def due_idle_release_sessions(
     conn,
     *,
     wait_seconds: int,
@@ -613,8 +616,9 @@ async def due_idle_release_session_ids(
     limit: int,
     offered: Sequence[str] = (),
     begin_new: bool = True,
-) -> list[str]:
-    """The ids of the stateless Sessions due for an idle release.
+) -> list[tuple[str, bool]]:
+    """The stateless Sessions due for an idle release, each with whether it
+    is a pending release (one that has begun).
 
     ``offered`` lists the ids offered before, least recently offered first
     (:meth:`IdleReleaseOffers.ordered`). ``begin_new`` False (the feature
@@ -629,7 +633,52 @@ async def due_idle_release_session_ids(
         [str(thread_id) for thread_id in offered],
         bool(begin_new),
     )
-    return [str(row[0]) for row in rows]
+    return [(str(row[0]), bool(row[1])) for row in rows]
+
+
+async def due_idle_release_session_ids(
+    conn,
+    *,
+    wait_seconds: int,
+    default_attention_minutes: int,
+    limit: int,
+    offered: Sequence[str] = (),
+    begin_new: bool = True,
+) -> list[str]:
+    """The ids of :func:`due_idle_release_sessions`, in its order."""
+    due = await due_idle_release_sessions(
+        conn,
+        wait_seconds=wait_seconds,
+        default_attention_minutes=default_attention_minutes,
+        limit=limit,
+        offered=offered,
+        begin_new=begin_new,
+    )
+    return [thread_id for thread_id, _pending in due]
+
+
+class _ReleasesInFlightWatch:
+    """Says once when the releases in flight take every slot of a pass (no
+    new release is begun until one finishes), and once when that ends."""
+
+    def __init__(self) -> None:
+        self._full = False
+
+    def observe(self, pending: list[str], limit: int) -> None:
+        full = limit > 0 and len(pending) >= limit
+        if full and not self._full:
+            logger.warning(
+                "idle release: %d idle releases in flight are not finishing; no "
+                "new release is begun until one does: %s",
+                len(pending),
+                ", ".join(pending),
+            )
+        elif self._full and not full:
+            logger.info(
+                "idle release: the idle releases in flight no longer fill the "
+                "limit; new releases are begun again"
+            )
+        self._full = full
 
 
 async def _submit_idle_stateless_sessions(
@@ -637,6 +686,7 @@ async def _submit_idle_stateless_sessions(
     *,
     default_attention_minutes: int,
     offers: IdleReleaseOffers,
+    in_flight: _ReleasesInFlightWatch,
 ) -> None:
     """Queue the idle stateless Sessions for the container idle release.
 
@@ -652,16 +702,18 @@ async def _submit_idle_stateless_sessions(
         service = provider() if provider is not None else None
         if service is None:
             return
+        limit = container_idle_release_max_per_tick()
         async with dependencies.store.acquire() as conn:
-            due = await due_idle_release_session_ids(
+            due = await due_idle_release_sessions(
                 conn,
                 wait_seconds=container_idle_wait_seconds(),
                 default_attention_minutes=default_attention_minutes,
-                limit=container_idle_release_max_per_tick(),
+                limit=limit,
                 offered=offers.ordered(),
                 begin_new=begin_new,
             )
-        for thread_id in due:
+        in_flight.observe([thread_id for thread_id, pending in due if pending], limit)
+        for thread_id, _pending in due:
             offers.offered(thread_id)
             service.submit_session(thread_id)
     except asyncio.CancelledError:
@@ -694,6 +746,7 @@ async def attention_sleep_sweeper(
     )
     store = dependencies.store
     idle_release_offers = IdleReleaseOffers()
+    idle_releases_in_flight = _ReleasesInFlightWatch()
 
     while not shutdown_event.is_set():
         try:
@@ -803,6 +856,7 @@ async def attention_sleep_sweeper(
             dependencies,
             default_attention_minutes=int(ttl_minutes),
             offers=idle_release_offers,
+            in_flight=idle_releases_in_flight,
         )
 
         try:
@@ -822,6 +876,7 @@ __all__ = [
     "SessionAttentionDependencies",
     "attention_sleep_sweeper",
     "due_idle_release_session_ids",
+    "due_idle_release_sessions",
     "thread_permission_notify_sweeper",
     "wake_after_permission_decision",
     "wake_stateless_after_permission_decision",

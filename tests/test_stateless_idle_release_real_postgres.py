@@ -314,10 +314,24 @@ async def test_release_then_message_restores_the_session(database, actor, monkey
 async def test_failed_capture_keeps_the_pod_and_retries(database, actor, monkeypatch):
     case = await idle_case(database, actor, monkeypatch)
     case.release_snapshots.capture_answers = [False]
+    attested = []
+    pod_attests = case.service._pod_attests
+
+    def counting_pod_attests(thread_id):
+        attests = pod_attests(thread_id)
+
+        async def counted():
+            attested.append(thread_id)
+            return await attests()
+
+        return counted
+
+    monkeypatch.setattr(case.service, "_pod_attests", counting_pod_attests)
 
     assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
         "abandoned", "capture_failed"
     )
+    assert attested == [case.thread_id]
 
     assert case.pod_deletes == []
     assert case.cluster.objects["pod"].metadata.uid == case.pod_uid
@@ -335,6 +349,9 @@ async def test_failed_capture_keeps_the_pod_and_retries(database, actor, monkeyp
     )
     # The retry did not stop the processes again: the acknowledgement skips it.
     assert len(case.process_stage) == 1
+    # Past its mark, the release asks neither the store nor the Pod check again.
+    assert attested == [case.thread_id]
+    case.release_snapshots.get_manifest.assert_awaited_once()
     assert case.release_snapshots.capture_vm_snapshot.await_count == 2
     assert case.pod_deletes == [case.pod_uid]
     assert (
@@ -627,9 +644,11 @@ async def test_due_list_order_by_lets_every_session_take_a_turn(
 
 
 @pytest.mark.asyncio
-async def test_due_list_keeps_a_pending_release_first_among_those_not_offered(
+async def test_due_list_offers_a_pending_release_on_every_pass(
     database, actor, monkeypatch
 ):
+    """A release that has begun is retried on every pass: it comes before
+    every candidate for a new release, even one never offered."""
     monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
     older = await waited(database, await plain_session(database, actor, monkeypatch), 3)
     newer = await waited(database, await plain_session(database, actor, monkeypatch), 2)
@@ -639,19 +658,57 @@ async def test_due_list_keeps_a_pending_release_first_among_those_not_offered(
 
     # Nothing offered yet: the pending release first, then the oldest wait.
     assert await due(database, limit=10) == ids
-    # Every candidate not offered before comes before one that was, the
-    # pending release included; those offered before follow, least recently
-    # offered first.
-    assert await due(database, limit=10, offered=[retry.thread_id]) == [
-        older.thread_id,
-        newer.thread_id,
-        retry.thread_id,
-    ]
+    # Offered before, the pending release still comes first; the candidates
+    # for a new release take turns behind it.
+    assert await due(database, limit=10, offered=[retry.thread_id]) == ids
     assert await due(
         database, limit=10, offered=[older.thread_id, retry.thread_id]
-    ) == [newer.thread_id, older.thread_id, retry.thread_id]
+    ) == [retry.thread_id, newer.thread_id, older.thread_id]
+    assert await due(database, limit=1, offered=[retry.thread_id]) == [retry.thread_id]
     # An offered id that is no longer due changes nothing.
     assert await due(database, limit=10, offered=[str(uuid4())]) == ids
+    # The rows say which are pending releases.
+    from orchestrator.services.session_attention import due_idle_release_sessions
+
+    async with database.acquire() as conn:
+        assert await due_idle_release_sessions(
+            conn, wait_seconds=900, default_attention_minutes=60, limit=10
+        ) == [
+            (retry.thread_id, True),
+            (older.thread_id, False),
+            (newer.thread_id, False),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_due_list_begins_no_new_release_while_pending_ones_fill_the_limit(
+    database, actor, monkeypatch
+):
+    """The mark cannot be undone, so releases in flight stay bounded: while
+    they fill the limit, no candidate for a new release is offered."""
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
+    waiting = [
+        await waited(database, await plain_session(database, actor, monkeypatch), hours)
+        for hours in (5, 4, 3)
+    ]
+    pending = []
+    for _ in range(2):
+        case = await plain_session(database, actor, monkeypatch)
+        assert (await idle_protocol.begin_idle(database, case))["state"] == "closed"
+        pending.append(case.thread_id)
+    offers = IdleReleaseOffers()
+    passes = []
+    for _ in range(3):
+        ids = await due(database, limit=2, offered=offers.ordered())
+        for thread_id in ids:
+            offers.offered(thread_id)
+        passes.append(ids)
+
+    assert all(sorted(ids) == sorted(pending) for ids in passes)
+    # With a slot left, a new release is begun again.
+    assert (await due(database, limit=3, offered=offers.ordered()))[2] == (
+        waiting[0].thread_id
+    )
 
 
 @pytest.mark.asyncio

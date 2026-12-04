@@ -9,6 +9,7 @@ each new code path.
 """
 
 import asyncio
+import logging
 from unittest.mock import AsyncMock, MagicMock
 from unittest.mock import call as mock_call
 
@@ -482,8 +483,9 @@ class TestAttentionSleepSweeper:
 
     @pytest.fixture
     def due_sessions(self, monkeypatch):
-        due = AsyncMock(return_value=["thread-1", "thread-2"])
-        monkeypatch.setattr(session_attention, "due_idle_release_session_ids", due)
+        # (id, whether it is a pending release): two candidates for a new one.
+        due = AsyncMock(return_value=[("thread-1", False), ("thread-2", False)])
+        monkeypatch.setattr(session_attention, "due_idle_release_sessions", due)
         monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
         monkeypatch.delenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", raising=False)
         return due
@@ -683,9 +685,9 @@ class TestAttentionSleepSweeper:
             passes.append(ranked[:limit])
             if len(passes) == 3:
                 shutdown.set()
-            return ranked[:limit]
+            return [(thread_id, False) for thread_id in ranked[:limit]]
 
-        monkeypatch.setattr(session_attention, "due_idle_release_session_ids", due)
+        monkeypatch.setattr(session_attention, "due_idle_release_sessions", due)
         release = MagicMock()
         # Accepted or not, an id handed to the release has had its turn.
         release.submit_session = MagicMock(
@@ -710,6 +712,80 @@ class TestAttentionSleepSweeper:
         assert given == [[], ["s1", "s2"], ["s1", "s2", "s3", "s4"]]
         offered = [entry.args[0] for entry in release.submit_session.call_args_list]
         assert sorted(offered[:5]) == oldest_first
+
+    @pytest.mark.asyncio
+    async def test_the_sweeper_warns_once_when_releases_in_flight_fill_the_limit(
+        self, monkeypatch, caplog
+    ):
+        """Releases in flight that fill every slot block every new release:
+        one WARNING when that begins, one INFO when it ends, nothing on the
+        passes between."""
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", "2")
+        monkeypatch.setattr(session_attention, "ATTENTION_SLEEP_INTERVAL_S", 0)
+        shutdown = asyncio.Event()
+        answers = [
+            [("p1", True), ("p2", True)],
+            [("p2", True), ("p1", True)],
+            [("p1", True), ("p2", True)],
+            [("p1", True), ("n1", False)],
+            [("n2", False)],
+        ]
+        passes = []
+
+        async def due(conn, **_kwargs):
+            passes.append(answers[len(passes)])
+            if len(passes) == len(answers):
+                shutdown.set()
+            return passes[-1]
+
+        monkeypatch.setattr(session_attention, "due_idle_release_sessions", due)
+        release = MagicMock()
+        svc = MagicMock()
+        svc.is_enabled = False
+
+        with caplog.at_level(logging.INFO, logger=session_attention.logger.name):
+            await asyncio.wait_for(
+                session_attention.attention_sleep_sweeper(
+                    shutdown,
+                    dependencies=_attention_dependencies(
+                        store=_make_db(fetch=[]),
+                        workspace_suspension=svc,
+                        idle_release_service=lambda: release,
+                    ),
+                ),
+                timeout=5,
+            )
+
+        lines = [
+            (record.levelname, record.getMessage())
+            for record in caplog.records
+            if "in flight" in record.getMessage()
+        ]
+        assert lines == [
+            (
+                "WARNING",
+                "idle release: 2 idle releases in flight are not finishing; no new "
+                "release is begun until one does: p1, p2",
+            ),
+            (
+                "INFO",
+                "idle release: the idle releases in flight no longer fill the limit; "
+                "new releases are begun again",
+            ),
+        ]
+        # Every id is still handed to the release.
+        assert [entry.args[0] for entry in release.submit_session.call_args_list] == [
+            "p1",
+            "p2",
+            "p2",
+            "p1",
+            "p1",
+            "p2",
+            "p1",
+            "n1",
+            "n2",
+        ]
 
     def test_due_list_rotation_is_bounded(self):
         offers = session_attention.IdleReleaseOffers()
