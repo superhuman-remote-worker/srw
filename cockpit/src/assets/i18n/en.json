@@ -814,6 +814,8 @@
     "emptyFilterEnded": "No ended sessions.",
     "endedTag": "ended",
     "untitledSession": "Untitled Session",
+    "ownerTooltip": "{{ name }}'s session",
+    "ownerUnknown": "Unknown user",
     "confirmDelete": "Delete this session permanently?",
     "confirmForceDelete": "The agent is still working on a turn in this session. Delete anyway? The in-flight turn will be lost.",
     "confirmEndMidTurn": "The agent is still working on a turn. End the session anyway? The in-flight turn and any queued input will be lost.",

@@ -2927,9 +2927,10 @@ async def list_persistent_threads(
     project_id: str | None = None,
     status: Literal["created", "active", "ended"] | None = None,
 ) -> str:
-    """List the authenticated user's sessions.
+    """List the authenticated user's sessions; an admin sees every user's.
 
-    Returns every session with its status, config, and activity info.
+    Returns every session with its status, config, and activity info: the
+    caller's 50 newest and, for an admin, other users' 50 newest too.
     Use filters to narrow results.
 
     Args:

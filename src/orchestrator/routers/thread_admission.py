@@ -96,7 +96,7 @@ async def list_threads(
     project_id: str | None = None,
     status: str | None = None,
 ) -> dict[str, Any]:
-    """List persistent threads for the authenticated user."""
+    """List the caller's sessions; an admin sees every user's sessions."""
     dependencies = get_thread_admission_dependencies(request)
     user = await dependencies.require_approved_user(request, dependencies.store)
     result = await thread_admission.list_threads(

@@ -3,6 +3,7 @@ import {HttpClient} from '@angular/common/http';
 import {firstValueFrom} from 'rxjs';
 import {environment} from '../environment';
 import type {Thread} from '../models/api.model';
+import {UserService} from './user.service';
 
 export type RecencyLabel = 'today' | 'yesterday' | 'earlier';
 export interface ThreadGroup {
@@ -17,6 +18,7 @@ export interface ThreadGroup {
 @Injectable({providedIn: 'root'})
 export class SessionListService {
   private readonly http = inject(HttpClient);
+  private readonly userService = inject(UserService);
 
   private readonly _threads = signal<Thread[]>([]);
   private readonly _loading = signal(false);
@@ -30,11 +32,17 @@ export class SessionListService {
    * its runtime (a pinned one takes about a minute) is already gone from
    * here: the owner deleted it. /sessions reads `threads` and keeps the card
    * for its retry.
+   *
+   * Only the user's own sessions: an admin viewing all users' data gets
+   * everyone's sessions in `threads` (the /sessions page shows them), but
+   * the rail stays their own recent chats.
    */
   readonly grouped = computed<ThreadGroup[]>(() => {
     const buckets: Record<RecencyLabel, Thread[]> = {today: [], yesterday: [], earlier: []};
+    const me = this.userService.currentUserId();
     for (const t of this._threads()) {
       if (t.retirement_permanent === true) continue;
+      if (me && t.user_id && t.user_id !== me) continue;
       buckets[recency(t.last_activity)].push(t);
     }
     return (['today', 'yesterday', 'earlier'] as const)

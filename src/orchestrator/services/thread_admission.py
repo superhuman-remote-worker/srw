@@ -74,7 +74,10 @@ from orchestrator.database.postgres import (
 )
 from orchestrator.schemas.inline_expert import InlineExpertSelection
 from orchestrator.schemas.thread_admission import ThreadCreateRequest
-from orchestrator.security.access import redact_config_override
+from orchestrator.security.access import (
+    mcp_scope_project_id,
+    redact_config_override,
+)
 from orchestrator.services.cloud_connector_mounts import (
     CLOUD_MOUNT_RULE_KEY,
     CLOUD_OUTBOX_KEY,
@@ -2242,7 +2245,14 @@ async def list_threads(
     dependencies: ThreadAdmissionDependencies,
     user: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """List persistent threads for the authenticated user."""
+    """List the caller's sessions; an admin's also every other user's.
+
+    The same rule as the jobs list: an admin sees the whole installation's
+    sessions, a regular user only their own. An admin who chose "Only my
+    data" arrives here with ``is_admin`` already off (the view-as header),
+    and a project-scoped MCP token never reaches another user's sessions:
+    a session belongs to no project it could be scoped to.
+    """
     try:
         if user is None:
             user = await dependencies.require_approved_user(request, dependencies.store)
@@ -2250,6 +2260,9 @@ async def list_threads(
             user_id=str(user["id"]),
             project_id=project_id,
             status=status,
+            include_other_users=(
+                user.get("is_admin") is True and mcp_scope_project_id(user) is None
+            ),
         )
         # The cloud button opens the session's outbox folder; no mount row
         # stands in for it (main cloud slices 3 and 4).

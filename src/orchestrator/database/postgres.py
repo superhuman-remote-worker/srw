@@ -39288,6 +39288,8 @@ class PostgresDB:
         user_id: str | None = None,
         project_id: str | None = None,
         status: str | None = None,
+        *,
+        include_other_users: bool = False,
     ) -> List[Dict[str, Any]]:
         """List SESSION threads with optional filters.
 
@@ -39297,13 +39299,22 @@ class PostgresDB:
         owner's sessions page (the single caller, ``GET
         /api/persistent/threads``). Child rows are listed per job through
         :meth:`list_subagent_threads` instead.
+
+        ``include_other_users`` (an admin's "All data" view) adds every other
+        user's sessions to ``user_id``'s own: the newest 50 of each, newest
+        first overall. Two capped halves rather than one cap over the whole
+        table, so a busy installation never pushes the admin's own sessions
+        (the rail's Recents) out of the answer.
         """
         conditions = ["kind = 'session'"]
         params = []
         idx = 1
 
+        own_clause = others_clause = None
         if user_id:
-            conditions.append(f"(user_id = ${idx} OR user_id IS NULL)")
+            own_clause = f"(user_id = ${idx} OR user_id IS NULL)"
+            others_clause = f"user_id <> ${idx}"
+            conditions.append(own_clause)
             params.append(user_id)
             idx += 1
         if project_id:
@@ -39316,12 +39327,18 @@ class PostgresDB:
             idx += 1
 
         where = f"WHERE {' AND '.join(conditions)}"
+        sql = f"SELECT * FROM threads {where} ORDER BY created_at DESC LIMIT 50"
+        if include_other_users and others_clause is not None:
+            others = [others_clause if c == own_clause else c for c in conditions]
+            sql = (
+                f"({sql}) UNION ALL "
+                f"(SELECT * FROM threads WHERE {' AND '.join(others)} "
+                "ORDER BY created_at DESC LIMIT 50) "
+                "ORDER BY created_at DESC"
+            )
 
         async with self.acquire() as conn:
-            rows = await conn.fetch(
-                f"SELECT * FROM threads {where} ORDER BY created_at DESC LIMIT 50",
-                *params,
-            )
+            rows = await conn.fetch(sql, *params)
         return [dict(row) for row in rows]
 
     # The columns every subagent read returns — the roster endpoint and the

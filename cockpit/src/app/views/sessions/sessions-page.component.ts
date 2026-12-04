@@ -208,6 +208,13 @@ const ENDING_POLL_MAX_MS = 15_000;
                     {{ 'sessions.endedTag' | transloco }}
                   </app-badge>
                 }
+                @if (ownerOf(thread); as owner) {
+                  <span class="session-owner" data-testid="session-owner"
+                        [title]="'sessions.ownerTooltip' | transloco:{ name: owner.name }">
+                    <span class="owner-dot" [style.background]="owner.color"></span>
+                    <span class="owner-name">{{ owner.name }}</span>
+                  </span>
+                }
                 <span class="session-id" title="Session ID">{{ thread.id.slice(0, 8) }}</span>
                 <span class="session-config">{{ thread.config_name | titlecase }}</span>
                 @if (officerBadge(thread); as ob) {
@@ -504,6 +511,31 @@ const ENDING_POLL_MAX_MS = 15_000;
       /* Shrink + ellipsis so a long config (e.g. a project UUID) truncates
          instead of pushing the title to 0 width or overlapping the actions. */
       flex-shrink: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Another user's session, in an admin's "All data" view. The name
+       truncates so a long one never pushes the card's actions aside. */
+    .session-owner {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      max-width: 100%;
+      min-width: 0;
+      font-size: 11px;
+      color: var(--text-secondary, var(--text-muted));
+    }
+    .owner-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--text-muted);
+    }
+    .owner-name {
       min-width: 0;
       overflow: hidden;
       text-overflow: ellipsis;
@@ -884,6 +916,21 @@ export class SessionsPageComponent implements OnInit {
             return 'conference';
         }
         return null;
+    }
+
+    /**
+     * Whose session this is, when it is not the viewer's own: an admin who
+     * views all users' data gets everyone's sessions here. Null for the
+     * viewer's own sessions and for one with no owner on record.
+     */
+    ownerOf(thread: Thread): {name: string; color: string | null} | null {
+        const ownerId = thread.user_id;
+        if (!ownerId || ownerId === this.userService.currentUserId()) return null;
+        const user = this.userService.users().find(u => u.id === ownerId);
+        return {
+            name: user?.display_name || user?.email || this.transloco.translate('sessions.ownerUnknown'),
+            color: user?.avatar_color || null,
+        };
     }
 
     openSession(thread: Thread): void {
