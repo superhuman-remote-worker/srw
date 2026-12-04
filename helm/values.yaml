@@ -651,7 +651,7 @@ orchestrator:
   # restored nor ended nor deleted. Leave the switch off where a quota or
   # an admission policy can refuse workspace Pods.
   # Do not change workspace.pvcEnabled while workspaces are asleep (see the
-  # comment there): a workspace saved without a volume is not restored while
+  # comment there): a Session saved without a volume is not restored while
   # that value is true.
   # Do not turn it on together with completionCommandsEnabled: a completion
   # command does not yet wait for, or wake, a workspace that is being
@@ -3691,8 +3691,9 @@ workspace:
   #     cluster, unmounted), and a job held after its Pod died with a volume
   #     fails on Resume. Set the value back to true before they are resumed.
   # The orchestrator logs an ERROR that names the workspace and this value
-  # each time it refuses to create a workspace for this reason. A job's
-  # Resume that is refused with 409 is not logged.
+  # each time it refuses to restore a Session or to recover a held job's
+  # workspace for this reason. A job's Resume that is refused with 409 is
+  # not logged.
   pvcEnabled: false
   # -- Size of each workspace PVC (only used when pvcEnabled). Applies to every
   # claim: job workspace, session workspace, and session agent.
