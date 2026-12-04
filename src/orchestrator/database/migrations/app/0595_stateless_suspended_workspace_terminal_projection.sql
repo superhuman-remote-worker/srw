@@ -1,4 +1,4 @@
--- migration:     0587_stateless_suspended_workspace_terminal_projection.sql
+-- migration:     0595_stateless_suspended_workspace_terminal_projection.sql
 -- description:   A stateless Session whose workspace an idle release put to
 --                sleep can reach its terminal status (End and Delete). Its
 --                projection is `suspended` with the restore marker, a
@@ -9,7 +9,7 @@
 --                settled retired runtime
 --                (managed_repository_retired_workspace_runtime_reactivation),
 --                so End and Delete of an asleep Session failed. The thread
---                counterpart of 0584:
+--                counterpart of 0592:
 --                * cancel_workspace_creation_on_terminal_owner_transition:
 --                  for exactly that projection of a stateless thread becoming
 --                  `ended`, write `deleted` with the same UID and drop
@@ -22,8 +22,8 @@
 --                  rest of the envelope equal, the marker set, a thread
 --                  becoming `ended`, a settled `suspended` cleanup with a
 --                  receipt, an unsettled `deleted` intent for the UID). Jobs
---                  keep 0584's exception unchanged.
--- depends-on:    0586_workspace_access_leases.sql
+--                  keep 0592's exception unchanged.
+-- depends-on:    0594_workspace_access_leases.sql
 -- expected:      < 5s. Function replacement only; no row backfill.
 -- locks:         Function-catalog lock only; installed row triggers remain.
 -- transactional: yes
@@ -312,7 +312,7 @@ BEGIN
         RETURNING id INTO inserted_cleanup;
         END IF;
 
-        -- A Job workspace an idle release put to sleep (0584) already
+        -- A Job workspace an idle release put to sleep (0592) already
         -- reached process zero: its Pod is gone and its workspace is in S3.
         -- Admit its terminal storage intent above and project it `deleted`
         -- with the same UID; it never comes back, so the restore marker and
@@ -338,7 +338,7 @@ BEGIN
         END IF;
 
         -- A stateless Session's workspace an idle release put to sleep
-        -- (0587) reached process zero the same way. Admit its terminal
+        -- (0595) reached process zero the same way. Admit its terminal
         -- storage intent above and project it `deleted` with the same UID.
         -- A Session can be resumed, so the restore marker stays: it says the
         -- files are in the snapshot. Only the release time goes.
@@ -644,7 +644,7 @@ BEGIN
             AND new_status = 'retiring_process_zero'
             AND (old_envelope - 'status') = (new_envelope - 'status');
         -- A terminal Job retires the workspace an idle release put to sleep
-        -- (0584): its settled `suspended` projection becomes `deleted` with
+        -- (0592): its settled `suspended` projection becomes `deleted` with
         -- the same UID while the terminal storage intent for that UID is
         -- pending. Only the status and the dropped restore marker change.
         suspended_terminal_projection_authorized := COALESCE((
@@ -678,7 +678,7 @@ BEGIN
             )
         ), FALSE);
         -- A stateless Session becoming `ended` retires the workspace an idle
-        -- release put to sleep the same way (0587). The restore marker stays
+        -- release put to sleep the same way (0595). The restore marker stays
         -- (the Session can be resumed from that snapshot), so only the
         -- status changes in the envelope.
         suspended_terminal_projection_authorized :=
@@ -863,7 +863,7 @@ BEGIN
                    AND new_runtime = old_runtime
                    AND new_status = 'retiring_process_zero'
                )
-               -- 0584: the pending terminal storage intent for this UID is
+               -- 0592: the pending terminal storage intent for this UID is
                -- the one this `deleted` projection moves toward.
                AND NOT suspended_terminal_projection_authorized
                AND NOT new_settled THEN

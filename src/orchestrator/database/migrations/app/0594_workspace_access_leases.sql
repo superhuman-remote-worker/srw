@@ -1,4 +1,4 @@
--- migration:     0586_workspace_access_leases.sql
+-- migration:     0594_workspace_access_leases.sql
 -- description:   Access leases: a record that a person holds an IDE or SSH
 --                (or SFTP) connection to a workspace. An idle release of the
 --                workspace's Pod must not start while a lease is live
@@ -8,7 +8,7 @@
 --                leases under the owner's row lock. There is no foreign key
 --                because the owner is a job or a thread; the store prunes
 --                old rows (workspace_access_leases.prune_access_leases).
--- depends-on:    0585_jobs_idle_episode_holders_index.notx.sql
+-- depends-on:    0593_jobs_idle_episode_holders_index.notx.sql
 -- expected:      < 1s. New empty table.
 -- locks:         none on existing tables
 -- transactional: yes

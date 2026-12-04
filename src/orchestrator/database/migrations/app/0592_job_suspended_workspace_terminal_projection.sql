@@ -1,4 +1,4 @@
--- migration:     0584_job_suspended_workspace_terminal_projection.sql
+-- migration:     0592_job_suspended_workspace_terminal_projection.sql
 -- description:   A job whose workspace an idle release put to sleep can be
 --                approved, cancelled and deleted. Its projection is
 --                `suspended` with a settled `suspended` cleanup and a
@@ -20,7 +20,7 @@
 --                  `suspended` cleanup with a receipt, an unsettled
 --                  `deleted` intent for the UID). It is exempt from the
 --                  cleanup-in-progress, reactivation and envelope checks.
--- depends-on:    0583_model_selection_helper_backfill.sql
+-- depends-on:    0591_run_record_starts.sql
 -- expected:      < 5s. Function replacement only; no row backfill.
 -- locks:         Function-catalog lock only; installed row triggers remain.
 -- transactional: yes
@@ -309,7 +309,7 @@ BEGIN
         RETURNING id INTO inserted_cleanup;
         END IF;
 
-        -- A Job workspace an idle release put to sleep (0584) already
+        -- A Job workspace an idle release put to sleep (0592) already
         -- reached process zero: its Pod is gone and its workspace is in S3.
         -- Admit its terminal storage intent above and project it `deleted`
         -- with the same UID; it never comes back, so the restore marker and
@@ -613,7 +613,7 @@ BEGIN
             AND new_status = 'retiring_process_zero'
             AND (old_envelope - 'status') = (new_envelope - 'status');
         -- A terminal Job retires the workspace an idle release put to sleep
-        -- (0584): its settled `suspended` projection becomes `deleted` with
+        -- (0592): its settled `suspended` projection becomes `deleted` with
         -- the same UID while the terminal storage intent for that UID is
         -- pending. Only the status and the dropped restore marker change.
         suspended_terminal_projection_authorized := COALESCE((
@@ -793,7 +793,7 @@ BEGIN
                    AND new_runtime = old_runtime
                    AND new_status = 'retiring_process_zero'
                )
-               -- 0584: the pending terminal storage intent for this UID is
+               -- 0592: the pending terminal storage intent for this UID is
                -- the one this `deleted` projection moves toward.
                AND NOT suspended_terminal_projection_authorized
                AND NOT new_settled THEN

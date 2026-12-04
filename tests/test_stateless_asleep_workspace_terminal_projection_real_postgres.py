@@ -1,4 +1,4 @@
-"""0587: a stateless Session whose workspace an idle release put to sleep can
+"""0595: a stateless Session whose workspace an idle release put to sleep can
 reach its terminal status.
 
 The Session's projection is ``suspended`` with the restore marker, a settled

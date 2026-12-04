@@ -491,8 +491,8 @@ async def test_a_released_job_keeps_its_workspace_asleep_until_it_ends(db, monke
 
 @pytest.mark.asyncio
 async def test_a_released_job_forgets_its_restore_marker_as_it_ends(db, monkeypatch):
-    """0587 keeps the marker only for a Session, which can come back; a job
-    that ends never does, so its projection drops the marker as 0584 made it."""
+    """0595 keeps the marker only for a Session, which can come back; a job
+    that ends never does, so its projection drops the marker as 0592 made it."""
     released, owner, runtime, _, _ = await released_job(db, monkeypatch, volume=False)
     asleep = released["context"]["workspace_container"]
     assert asleep["status"] == "suspended"
