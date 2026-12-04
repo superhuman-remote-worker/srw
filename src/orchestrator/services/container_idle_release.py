@@ -636,10 +636,11 @@ class ContainerIdleReleaseService:
     async def release_session(self, thread_id: str) -> ReleaseOutcome:
         """Save an idle Session's home folder, verify it, and retire its Pod.
 
-        The switch is read here, once: off, no release is begun and one
-        before its mark is given back; one past its mark goes on. Everything
-        runs under the Session's ensure lock, taken without waiting: End,
-        Resume and the workspace ensure take the same lock. Returns an
+        The switch is read when the pass starts and, for a fresh release,
+        again under the lock: off, no release is begun and one before its
+        mark is given back; one past its mark goes on. Everything runs under
+        the Session's ensure lock, taken without waiting: End, Resume and the
+        workspace ensure take the same lock. Returns an
         outcome for anything but a cancellation; an unexpected error is
         ``skipped`` / ``error_<type>`` and writes nothing (the state it left
         is not known; the next sweeper pass finds the release again).

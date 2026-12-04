@@ -784,3 +784,45 @@ async def test_a_session_create_never_forwards_the_exit_opt_in():
         stateless_creation_generation=CREATION_GENERATION,
         allow_stateless_create=True,
     )
+
+
+@pytest.mark.asyncio
+async def test_a_restore_after_an_idle_release_that_cannot_be_armed_is_logged(caplog):
+    """The Session stays asleep and the next pass tries again, with one
+    WARNING naming the exception's type."""
+    import logging
+
+    owner = _WO.session("t1")
+    runtime_uid = "11111111-1111-4111-8111-111111111111"
+    prov = AsyncMock()
+    prov.workspace_pod_authority = AsyncMock(return_value="exact_absent")
+    prov.prepare_stateless_workspace_restore_after_release = AsyncMock(
+        side_effect=RuntimeError("ledger changed")
+    )
+    susp = AsyncMock()
+
+    with caplog.at_level(
+        logging.WARNING, logger="orchestrator.services.workspace_lifecycle"
+    ):
+        res = await ensure_workspace(
+            owner,
+            provisioner=prov,
+            suspension=susp,
+            current_status="suspended",
+            expected_runtime_incarnation=runtime_uid,
+            require_runtime_incarnation=True,
+            snapshot_restore_required=True,
+        )
+
+    assert (res.outcome, res.status) == (EnsureOutcome.PENDING, "suspended")
+    susp.restore.assert_not_awaited()
+    (warning,) = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and "could not be armed" in record.getMessage()
+    ]
+    assert warning.getMessage() == (
+        "Restore of session t1 after its idle release could not be armed: "
+        "RuntimeError: ledger changed"
+    )

@@ -717,9 +717,9 @@ class TestAttentionSleepSweeper:
     async def test_the_sweeper_warns_once_when_releases_in_flight_fill_the_limit(
         self, monkeypatch, caplog
     ):
-        """Releases in flight that fill every slot block every new release:
-        one WARNING when that begins, one INFO when it ends, nothing on the
-        passes between."""
+        """The same releases in flight that fill every slot of two passes in
+        a row block every new release: one WARNING at the second pass, one
+        INFO when it ends, nothing on the passes between."""
         monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
         monkeypatch.setenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", "2")
         monkeypatch.setattr(session_attention, "ATTENTION_SLEEP_INTERVAL_S", 0)
@@ -765,8 +765,9 @@ class TestAttentionSleepSweeper:
         assert lines == [
             (
                 "WARNING",
-                "idle release: 2 idle releases in flight are not finishing; no new "
-                "release is begun until one does: p1, p2",
+                "idle release: the same 2 idle releases in flight have filled the "
+                "limit for two passes and are not finishing; no new release is "
+                "begun until one does: p2, p1",
             ),
             (
                 "INFO",
@@ -785,6 +786,40 @@ class TestAttentionSleepSweeper:
             "p1",
             "n1",
             "n2",
+        ]
+
+    def test_a_release_still_running_at_the_next_pass_is_not_reported(self, caplog):
+        """With a limit of 1 a release in flight fills the pass; a different
+        release at each pass is not one that is not finishing."""
+        watch = session_attention._ReleasesInFlightWatch()
+
+        with caplog.at_level(logging.INFO, logger=session_attention.logger.name):
+            for pending in (["a"], ["b"], ["c"], []):
+                watch.observe(pending, 1, begin_new=True)
+
+        assert [r for r in caplog.records if "in flight" in r.getMessage()] == []
+
+    def test_with_the_switch_off_no_line_says_new_releases_are_begun(self, caplog):
+        watch = session_attention._ReleasesInFlightWatch()
+
+        with caplog.at_level(logging.INFO, logger=session_attention.logger.name):
+            for pending in (["a"], ["a"], ["a"], []):
+                watch.observe(pending, 1, begin_new=False)
+
+        assert [
+            (record.levelname, record.getMessage())
+            for record in caplog.records
+            if "in flight" in record.getMessage()
+        ] == [
+            (
+                "WARNING",
+                "idle release: the same 1 idle releases in flight have filled the "
+                "limit for two passes and are not finishing: a",
+            ),
+            (
+                "INFO",
+                "idle release: the idle releases in flight no longer fill the limit",
+            ),
         ]
 
     def test_due_list_rotation_is_bounded(self):

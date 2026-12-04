@@ -660,27 +660,40 @@ async def due_idle_release_session_ids(
 
 
 class _ReleasesInFlightWatch:
-    """Says once when the releases in flight take every slot of a pass (no
-    new release is begun until one finishes), and once when that ends."""
+    """Says once when the same releases in flight take every slot of two
+    passes in a row (they are not finishing, and no new release is begun
+    until one does), and once when that ends.
+
+    One full pass is not reported: a release that is simply still running at
+    the next pass fills a limit of 1. The end does not say that new releases
+    are begun again while the switch is off (none is begun then).
+    """
 
     def __init__(self) -> None:
-        self._full = False
+        self._previous: frozenset[str] | None = None
+        self._reported = False
 
-    def observe(self, pending: list[str], limit: int) -> None:
+    def observe(self, pending: list[str], limit: int, *, begin_new: bool) -> None:
         full = limit > 0 and len(pending) >= limit
-        if full and not self._full:
+        current = frozenset(pending) if full else None
+        if self._reported:
+            if not full:
+                logger.info(
+                    "idle release: the idle releases in flight no longer fill "
+                    "the limit%s",
+                    "; new releases are begun again" if begin_new else "",
+                )
+                self._reported = False
+        elif current is not None and current == self._previous:
             logger.warning(
-                "idle release: %d idle releases in flight are not finishing; no "
-                "new release is begun until one does: %s",
+                "idle release: the same %d idle releases in flight have filled "
+                "the limit for two passes and are not finishing%s: %s",
                 len(pending),
+                "; no new release is begun until one does" if begin_new else "",
                 ", ".join(pending),
             )
-        elif self._full and not full:
-            logger.info(
-                "idle release: the idle releases in flight no longer fill the "
-                "limit; new releases are begun again"
-            )
-        self._full = full
+            self._reported = True
+        self._previous = current
 
 
 async def _submit_idle_stateless_sessions(
@@ -714,7 +727,11 @@ async def _submit_idle_stateless_sessions(
                 offered=offers.ordered(),
                 begin_new=begin_new,
             )
-        in_flight.observe([thread_id for thread_id, pending in due if pending], limit)
+        in_flight.observe(
+            [thread_id for thread_id, pending in due if pending],
+            limit,
+            begin_new=begin_new,
+        )
         for thread_id, _pending in due:
             offers.offered(thread_id)
             service.submit_session(thread_id)

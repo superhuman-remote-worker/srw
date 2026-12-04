@@ -1426,13 +1426,17 @@ def test_run_releases_one_at_a_time_and_survives_a_failure(world, monkeypatch):
         for job_id in (first, failing, last):
             assert service.submit(job_id)
         worker = asyncio.create_task(service.run(shutdown))
-        while len(seen) < 3:
-            await asyncio.sleep(0.01)
+
+        async def seen_at_least(count):
+            while len(seen) < count:
+                await asyncio.sleep(0.01)
+
+        # A broken dispatch fails here instead of hanging.
+        await asyncio.wait_for(seen_at_least(3), timeout=2)
         await asyncio.sleep(0.01)
         # Every id left the queued set, also the failing one.
         assert service.submit(failing) is True
-        while len(seen) < 4:
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(seen_at_least(4), timeout=2)
         shutdown.set()
         await asyncio.wait_for(worker, timeout=1)
 

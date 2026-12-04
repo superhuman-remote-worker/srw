@@ -1801,6 +1801,8 @@ async def test_delete_of_a_session_left_ready_with_the_restore_marker_settles(
     assert case.pod_deletes == [case.pod_uid, case.restored_pod]
     assert "pod" not in case.cluster.objects
     assert await database.get_thread(case.thread_id) is None
+    # The Delete gave the snapshot up, and deleted it.
+    case.dependencies.snapshot_service.delete_snapshot.assert_awaited_once()
     (terminal,) = [
         cleanup
         for cleanup in await end_resume.cleanup_intents(database, case.thread_id)

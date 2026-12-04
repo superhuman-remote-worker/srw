@@ -19,8 +19,10 @@ wakes it (:func:`admit_session_ssh_access`): no message, no input and no
 agent turn; the scheduled ensure restores its files into a new Pod and the
 person is told to reconnect. The IDE never wakes a Session.
 
-Every decision about a pending release goes by its marker, never by the
-workspace's status.
+Every decision about a pending release goes by its marker
+(``shared.session_retirement.classify_pending_retirement``), never by the
+workspace's status; once a protocol acknowledgement is recorded, that
+parser's drift check also reads the workspace record.
 """
 
 from __future__ import annotations

@@ -351,8 +351,9 @@ async def _restore_snapshot_runtime(
                 # broken arm must not do so without a trace.
                 logger.warning(
                     "Restore of session %s after its idle release could not be "
-                    "armed: %s",
+                    "armed: %s: %s",
                     owner.id,
+                    type(exc).__name__,
                     exc,
                     exc_info=True,
                 )

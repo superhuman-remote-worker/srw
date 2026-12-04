@@ -528,11 +528,11 @@ def classify_pending_retirement(metadata: Any) -> tuple[str, dict[str, Any] | No
     ``(PENDING_RETIREMENT_OTHER, None)``: any other pending marker: End's or
     Delete's, one the parser refuses, or a metadata root that is not an object.
 
-    Never decided from the workspace's status. The parser does read more than
+    The workspace's status never decides it, but the parser reads more than
     the marker: the acknowledgement records, the claim-loss ledger and, once
-    a protocol acknowledgement is recorded, the workspace's binding and
-    record (it refuses drift from the attested Pod), so such a refusal makes
-    the marker "other".
+    a protocol acknowledgement is recorded (past the release's mark), the
+    workspace's binding and record, refusing drift from the attested Pod;
+    such a refusal makes the marker "other".
 
     The database's reader (:func:`pending_idle_release_marker`, under the
     thread's row lock) checks the shape only, not the parser, so

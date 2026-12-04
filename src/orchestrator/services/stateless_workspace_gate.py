@@ -187,12 +187,23 @@ def _idle_release_pending(metadata: dict[str, Any]) -> bool:
     starts work on such a workspace. The claim, input, control, interrupt,
     upload, Canvas, browser, IDE, background-push, Resume, End and upgrade
     paths also meet the pending marker (a stop marker) or the Session's
-    ``suspended`` status in their own checks. Three do not, and start
-    nothing: the Session settings PATCH only changes settings; the workspace
-    ensure reads the Pod and is then refused any creation by the creation
-    context (a ``suspended`` Session or a pending marker arms none); the
-    creation continuation acts only on an armed creation, of which this shape
-    has none.
+    ``suspended`` status in their own checks. These callers have no such
+    check of their own, and start nothing on it:
+
+    - the Session settings PATCH only changes settings;
+    - the workspace ensure reads the Pod and is then refused any creation by
+      the creation context (a ``suspended`` Session or a pending marker arms
+      none);
+    - the creation continuation acts only on an armed creation, of which this
+      shape has none;
+    - the magic-link permission wake (``session_attention``) goes on only for
+      a session queue ``queued`` or ``leased`` with unconsumed input, read
+      under the thread's row lock, and a pending release's queue is fenced
+      ``done`` with nothing reviving it while the marker stands;
+    - ``PostgresDB.create_thread`` checks a new row, which has no marker;
+    - ``PostgresDB.rebase_stateless_thread_workspace_retirement`` reads the
+      gate only for a replacement Pod that is ``ready``, under End's own
+      pending marker.
     """
     if metadata.get("_stateless_workspace_retirement_pending") is not True:
         return False

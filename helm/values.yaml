@@ -635,20 +635,23 @@ orchestrator:
   snapshotTmp:
     sizeLimit: ""
   # -- Idle release for container workspaces. When a job has waited for a
-  # person (a review, a reply or a Pause) longer than waitMinutes, its home
-  # folder is saved to the snapshot store and checked, and its Pod is released;
-  # the workspace is restored when the job continues. A workspace with a volume
-  # is never released this way. Off: nothing new is released; workspaces
-  # already released still come back.
-  # Not complete in this version: an open SSH connection does not keep a
-  # workspace from being released. Leave the switch off where people use SSH.
+  # person (a review, a reply or a Pause) longer than waitMinutes, or a chat
+  # Session on the stateless lane has waited for its person that long, its
+  # home folder is saved to the snapshot store and checked, and its Pod is
+  # released. The workspace is restored when the job continues, or when the
+  # Session gets a message or an SSH connection. An open IDE or SSH
+  # connection keeps a workspace from being released. A workspace with a
+  # volume and a pinned Session are never released this way. Off: no new
+  # release is begun; a release that has already begun is finished, and
+  # workspaces already released still come back.
   # Do not turn it on together with completionCommandsEnabled: a completion
   # command does not yet wait for, or wake, a workspace that is being
   # released.
   containerIdleRelease:
     enabled: false
-    # -- Minutes a waiting job's workspace stays warm after the wait starts,
-    # or after the last IDE connection ends, whichever is later.
+    # -- Minutes a waiting job's or Session's workspace stays warm after the
+    # wait starts, or after the last IDE or SSH connection ends, whichever
+    # is later.
     waitMinutes: 15
   # -- Admit exact never-Ready cancelled Job VM retention. New admissions only:
   # persisted retention guards, retries and typed permanent Delete stay active

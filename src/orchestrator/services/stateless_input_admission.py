@@ -119,9 +119,12 @@ async def refuse_unavailable_session_models(
 def _pending_idle_release(thread: dict) -> dict[str, Any] | None:
     """The pending idle release of a ``suspended`` Session, or None.
 
-    Decided by the pending marker alone, never by the workspace record. A
-    ``suspended`` Session whose pending marker is malformed or is not an idle
-    release's is not admitted: its queue stays fenced.
+    Decided by the pending marker as :func:`classify_pending_retirement`
+    reads it, never by the workspace's status; once a protocol
+    acknowledgement is recorded, that parser's drift check also reads the
+    workspace record. A ``suspended`` Session whose pending marker is
+    malformed or is not an idle release's is not admitted: its queue stays
+    fenced.
     """
     kind, marker = classify_pending_retirement(thread_metadata_object(thread))
     if kind == PENDING_RETIREMENT_NONE:
