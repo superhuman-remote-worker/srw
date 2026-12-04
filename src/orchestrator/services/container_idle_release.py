@@ -43,9 +43,10 @@ lock, records it, fences the Session's queue and stops the Pod's processes
 after its process-stage mark; this service then captures, verifies and
 settles the Pod and finishes the release, which leaves the Session asleep
 (``suspended``, its workspace asleep with the restore marker). Before the
-mark a message, a connection or a store that does not answer cancels it;
-after the mark a failed step is retried by the next sweeper pass, and End or
-Delete can take the release over.
+mark a release can be cancelled (here: by a snapshot store that does not
+answer), which leaves the Session as it was; after the mark a failed step is
+retried by the next sweeper pass, and End or Delete can take the release
+over.
 """
 
 from __future__ import annotations

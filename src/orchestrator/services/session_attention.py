@@ -26,7 +26,8 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import Awaitable, Callable
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -529,9 +530,11 @@ async def thread_permission_notify_sweeper(
 
 # The stateless Sessions whose Pod the container idle release may save and
 # retire: waiting longer than the wait period, with a ready emptyDir Pod and
-# no pending release, or with a pending idle release to retry (first). Officer
-# and conference Sessions, volume-backed workspaces and Sessions set to "Never
-# auto-suspend" are never listed.
+# no pending release, or with a pending idle release to retry. Officer and
+# conference Sessions, volume-backed workspaces and Sessions set to "Never
+# auto-suspend" are never listed. Candidates not offered before ($4) come
+# first (a pending release before a new one, then the oldest wait); after
+# them the ones offered before, the least recently offered first.
 _DUE_IDLE_RELEASE_SESSIONS_SQL = """
 SELECT t.id::text
   FROM threads t
@@ -556,34 +559,85 @@ SELECT t.id::text
           AND t.metadata->'_stateless_workspace_retirement_pending' = 'true'::jsonb
           AND t.metadata->'_stateless_claim_retirement'->>'disposition' = 'suspended')
        )
- ORDER BY (t.status = 'suspended') DESC, t.awaiting_user_since ASC NULLS LAST
+ ORDER BY array_position($4::text[], t.id::text) NULLS FIRST,
+          (t.status = 'suspended') DESC,
+          t.awaiting_user_since ASC NULLS LAST,
+          t.id
  LIMIT $2
 """
 
+#: The most Sessions the sweeper remembers having offered to the release.
+IDLE_RELEASE_OFFERS_CAPACITY = 1024
+
+
+class IdleReleaseOffers:
+    """The Sessions this sweeper offered to the idle release, least recently
+    offered first.
+
+    The due list puts them after every candidate not offered before, so a
+    Session the release keeps refusing (a held connection, a pending
+    permission request) cannot hold a slot on every pass: the Sessions take
+    turns. In memory only, for the life of the process (a restart resets the
+    order and nothing else); nothing else reads it. At most
+    :data:`IDLE_RELEASE_OFFERS_CAPACITY` ids, the least recently offered
+    dropped first.
+    """
+
+    def __init__(self, capacity: int = IDLE_RELEASE_OFFERS_CAPACITY) -> None:
+        self._capacity = capacity
+        self._ids: OrderedDict[str, None] = OrderedDict()
+
+    def offered(self, thread_id: str) -> None:
+        """``thread_id`` was handed to the release: it goes last."""
+        thread_id = str(thread_id)
+        self._ids.pop(thread_id, None)
+        self._ids[thread_id] = None
+        while len(self._ids) > self._capacity:
+            self._ids.popitem(last=False)
+
+    def ordered(self) -> list[str]:
+        return list(self._ids)
+
+    def __len__(self) -> int:
+        return len(self._ids)
+
 
 async def due_idle_release_session_ids(
-    conn, *, wait_seconds: int, default_attention_minutes: int, limit: int
+    conn,
+    *,
+    wait_seconds: int,
+    default_attention_minutes: int,
+    limit: int,
+    offered: Sequence[str] = (),
 ) -> list[str]:
-    """The ids of the stateless Sessions due for an idle release, retries first.
+    """The ids of the stateless Sessions due for an idle release.
 
-    A candidate only: the release's Begin decides under the row lock.
+    ``offered`` lists the ids offered before, least recently offered first
+    (:meth:`IdleReleaseOffers.ordered`). A candidate only: the release's
+    Begin decides under the row lock.
     """
     rows = await conn.fetch(
         _DUE_IDLE_RELEASE_SESSIONS_SQL,
         int(wait_seconds),
         int(limit),
         int(default_attention_minutes),
+        [str(thread_id) for thread_id in offered],
     )
     return [str(row[0]) for row in rows]
 
 
 async def _submit_idle_stateless_sessions(
-    dependencies: SessionAttentionDependencies, *, default_attention_minutes: int
+    dependencies: SessionAttentionDependencies,
+    *,
+    default_attention_minutes: int,
+    offers: IdleReleaseOffers,
 ) -> None:
     """Queue the idle stateless Sessions for the container idle release.
 
     Off unless the idle release is switched on and its service is built.
-    Never raises: a failure is logged once for the pass.
+    Every id handed to the release goes last in ``offers``, whether or not it
+    was queued and whatever the release answers. Never raises: a failure is
+    logged once for the pass.
     """
     try:
         if not container_idle_release_enabled():
@@ -598,8 +652,10 @@ async def _submit_idle_stateless_sessions(
                 wait_seconds=container_idle_wait_seconds(),
                 default_attention_minutes=default_attention_minutes,
                 limit=container_idle_release_max_per_tick(),
+                offered=offers.ordered(),
             )
         for thread_id in due:
+            offers.offered(thread_id)
             service.submit_session(thread_id)
     except asyncio.CancelledError:
         raise
@@ -630,6 +686,7 @@ async def attention_sleep_sweeper(
         ttl_minutes,
     )
     store = dependencies.store
+    idle_release_offers = IdleReleaseOffers()
 
     while not shutdown_event.is_set():
         try:
@@ -735,7 +792,9 @@ async def attention_sleep_sweeper(
         # Idle stateless Sessions: their Pods are saved and released by the
         # container idle release (its own switch, not workspace suspension's).
         await _submit_idle_stateless_sessions(
-            dependencies, default_attention_minutes=int(ttl_minutes)
+            dependencies,
+            default_attention_minutes=int(ttl_minutes),
+            offers=idle_release_offers,
         )
 
         try:
@@ -750,6 +809,8 @@ async def attention_sleep_sweeper(
 __all__ = [
     "ATTENTION_SLEEP_INTERVAL_S",
     "ATTENTION_SLEEP_MINUTES",
+    "IDLE_RELEASE_OFFERS_CAPACITY",
+    "IdleReleaseOffers",
     "SessionAttentionDependencies",
     "attention_sleep_sweeper",
     "due_idle_release_session_ids",

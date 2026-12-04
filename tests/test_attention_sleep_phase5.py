@@ -513,6 +513,7 @@ class TestAttentionSleepSweeper:
             wait_seconds=900,
             default_attention_minutes=session_attention.ATTENTION_SLEEP_MINUTES,
             limit=3,
+            offered=[],
         )
         assert release.submit_session.call_args_list == [
             mock_call("thread-1"),
@@ -634,6 +635,79 @@ class TestAttentionSleepSweeper:
         built = object()
         monkeypatch.setattr(resources, "container_idle_release", built)
         assert attention.idle_release_service() is built
+
+    @pytest.mark.asyncio
+    async def test_due_list_offers_sessions_not_offered_before_first(self, monkeypatch):
+        """Five Sessions stay due (the release refuses them all), two are
+        offered per pass: every one is offered once before any is offered
+        twice. The real ORDER BY is tested against PostgreSQL in
+        ``tests/test_stateless_idle_release_real_postgres.py``; here a stand-in
+        of it (offered-before last, least recently offered first, then the
+        oldest wait) shows that the sweeper hands it what it offered."""
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", "2")
+        monkeypatch.setattr(session_attention, "ATTENTION_SLEEP_INTERVAL_S", 0)
+        oldest_first = ["s1", "s2", "s3", "s4", "s5"]
+        shutdown = asyncio.Event()
+        given: list[list[str]] = []
+        passes: list[list[str]] = []
+
+        async def due(conn, *, wait_seconds, default_attention_minutes, limit, offered):
+            given.append(list(offered))
+            ranked = sorted(
+                oldest_first,
+                key=lambda thread_id: (
+                    thread_id in offered,
+                    offered.index(thread_id) if thread_id in offered else 0,
+                    oldest_first.index(thread_id),
+                ),
+            )
+            passes.append(ranked[:limit])
+            if len(passes) == 3:
+                shutdown.set()
+            return ranked[:limit]
+
+        monkeypatch.setattr(session_attention, "due_idle_release_session_ids", due)
+        release = MagicMock()
+        # Accepted or not, an id handed to the release has had its turn.
+        release.submit_session = MagicMock(
+            side_effect=[True, False, True, True, False, True]
+        )
+        svc = MagicMock()
+        svc.is_enabled = False
+
+        await asyncio.wait_for(
+            session_attention.attention_sleep_sweeper(
+                shutdown,
+                dependencies=_attention_dependencies(
+                    store=_make_db(fetch=[]),
+                    workspace_suspension=svc,
+                    idle_release_service=lambda: release,
+                ),
+            ),
+            timeout=5,
+        )
+
+        assert passes == [["s1", "s2"], ["s3", "s4"], ["s5", "s1"]]
+        assert given == [[], ["s1", "s2"], ["s1", "s2", "s3", "s4"]]
+        offered = [entry.args[0] for entry in release.submit_session.call_args_list]
+        assert sorted(offered[:5]) == oldest_first
+
+    def test_due_list_rotation_is_bounded(self):
+        offers = session_attention.IdleReleaseOffers()
+        assert session_attention.IDLE_RELEASE_OFFERS_CAPACITY == 1024
+        for index in range(1100):
+            offers.offered(f"thread-{index}")
+            assert len(offers) <= 1024
+        ordered = offers.ordered()
+        assert len(ordered) == 1024
+        # The least recently offered were dropped first.
+        assert ordered[0] == "thread-76" and ordered[-1] == "thread-1099"
+        # Offering one again moves it to the end without growing the list.
+        offers.offered("thread-76")
+        assert len(offers) == 1024
+        assert offers.ordered()[0] == "thread-77"
+        assert offers.ordered()[-1] == "thread-76"
 
 
 # ===========================================================================

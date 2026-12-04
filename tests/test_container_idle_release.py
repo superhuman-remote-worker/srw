@@ -1567,8 +1567,13 @@ def test_jobs_and_sessions_share_one_worker(world, monkeypatch):
         assert service.submit_session(JOB_ID)
         assert not service.submit_session(THREAD_ID)
         worker = asyncio.create_task(service.run(shutdown))
-        while len(spans) < 3:
-            await asyncio.sleep(0.01)
+
+        async def three_spans():
+            while len(spans) < 3:
+                await asyncio.sleep(0.01)
+
+        # A broken dispatch fails here instead of hanging.
+        await asyncio.wait_for(three_spans(), timeout=2)
         shutdown.set()
         await asyncio.wait_for(worker, timeout=1)
 

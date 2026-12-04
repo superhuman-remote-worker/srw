@@ -331,7 +331,8 @@ def idle_release_stop_reason(thread: Mapping[str, Any] | None) -> str:
 
     ``taken_over`` once End or Delete owns the Session: the thread is gone or
     ``ended``, or its pending marker says ``ended``. Otherwise
-    ``person_acted``: a message or a connection cancelled the release.
+    ``person_acted``: the release was cancelled before its mark and the
+    Session is as it was.
     """
 
     from shared.session_retirement import stateless_retirement_authority

@@ -6,9 +6,12 @@ See knowledge-history/done/unified_workspace_provisioning.md.
 from __future__ import annotations
 
 import asyncio
+import logging
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Awaitable, Literal, Optional
+
+logger = logging.getLogger(__name__)
 
 OwnerKind = Literal["job", "session"]
 
@@ -331,8 +334,8 @@ async def _restore_snapshot_runtime(
         and stateless_creation_generation is None
         and owner.kind == "session"
     ):
-        # A Pod an idle release retired, after a message or a connection woke
-        # its Session: arm a restore that replaces exactly that UID, then
+        # A Pod an idle release retired, after its Session was woken: arm a
+        # restore that replaces exactly that UID, then
         # clear the old runtime and restore, as below.
         arm = getattr(
             provisioner, "prepare_stateless_workspace_restore_after_release", None
@@ -343,7 +346,16 @@ async def _restore_snapshot_runtime(
                     owner,
                     expected_runtime_incarnation=expected_runtime_incarnation,
                 )
-            except Exception:
+            except Exception as exc:
+                # The Session stays asleep and the next pass tries again; a
+                # broken arm must not do so without a trace.
+                logger.warning(
+                    "Restore of session %s after its idle release could not be "
+                    "armed: %s",
+                    owner.id,
+                    exc,
+                    exc_info=True,
+                )
                 armed = None
             if isinstance(armed, str):
                 stateless_creation_generation = armed

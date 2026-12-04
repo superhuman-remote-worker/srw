@@ -230,6 +230,71 @@ async def test_begin_suspended_fences_the_queue_and_keeps_the_session_resumable(
 
 
 @pytest.mark.asyncio
+async def test_begin_suspended_refuses_a_session_that_has_not_waited_long_enough(
+    database, actor, monkeypatch
+):
+    """The wait is checked when the release decides, under the row lock and
+    by the database's clock, not only when the due list selected it: a turn
+    that finished in between restarts the wait."""
+    case = await idle_session(database, actor, monkeypatch)
+    before = await rows(database, case)
+
+    # Waited an hour; the wait is two hours.
+    assert await begin_idle(database, case, wait=7200) == {
+        "state": "busy",
+        "reason": "warm",
+    }
+    assert await rows(database, case) == before
+
+    # A turn just finished: the wait starts again.
+    await database.execute(
+        "UPDATE threads SET awaiting_user_since = clock_timestamp() WHERE id=$1::uuid",
+        case.thread_id,
+    )
+    before = await rows(database, case)
+    assert await begin_idle(database, case, wait=60) == {
+        "state": "busy",
+        "reason": "warm",
+    }
+    assert await rows(database, case) == before
+
+    # No recorded start of the wait: nothing proves the Session waited.
+    await database.execute(
+        "UPDATE threads SET awaiting_user_since = NULL WHERE id=$1::uuid",
+        case.thread_id,
+    )
+    before = await rows(database, case)
+    assert await begin_idle(database, case, wait=60) == {
+        "state": "busy",
+        "reason": "warm",
+    }
+    assert await rows(database, case) == before
+    thread, queue = before
+    assert thread["status"] == "awaiting_user"
+    assert queue["state"] == "done"
+    assert (await current(database, case))["workspace_container"]["status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_a_retry_of_a_pending_release_is_not_refused_as_warm(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    first = await begin_idle(database, case, wait=60)
+    assert first["state"] == "closed" and first["retry"] is False
+
+    # The retry pass runs with a longer wait than the Session has waited: the
+    # release it re-enters already decided.
+    before = await rows(database, case)
+    again = await begin_idle(database, case, wait=7200)
+
+    assert again["state"] == "closed"
+    assert again["retry"] is True
+    assert again["terminal_token"] == first["terminal_token"]
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
 async def test_begin_refuses_with_live_subagents(database, actor, monkeypatch):
     case = await idle_session(database, actor, monkeypatch)
     child = uuid4()

@@ -49997,6 +49997,18 @@ class PostgresDB:
 
         if status != "awaiting_user":
             return "not_waiting"
+        # The wait is decided here, by the database's clock, as the due list
+        # compares it: a turn that finished after the Session was selected
+        # restarts it. Only a fresh Begin comes here; the re-entry of a
+        # pending release does not.
+        if not await conn.fetchval(
+            "SELECT COALESCE(awaiting_user_since < clock_timestamp() "
+            "- make_interval(secs => $2::double precision), FALSE) "
+            "FROM threads WHERE id = $1::uuid",
+            thread_id,
+            float(idle_wait_seconds),
+        ):
+            return "warm"
         workspace = metadata.get("workspace_container")
         binding = metadata.get("_workspace_binding")
         if (

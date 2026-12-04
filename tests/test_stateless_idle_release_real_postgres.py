@@ -29,7 +29,10 @@ from orchestrator.services.container_idle_release import (
     ContainerIdleReleaseService,
     ReleaseOutcome,
 )
-from orchestrator.services.session_attention import due_idle_release_session_ids
+from orchestrator.services.session_attention import (
+    IdleReleaseOffers,
+    due_idle_release_session_ids,
+)
 from orchestrator.services.snapshot_service import SnapshotStoreUnreachable
 from orchestrator.services.ssh_helpers import EXTRACT_HOME_REMOTE_CMD
 from orchestrator.services.stateless_input_admission import (
@@ -567,6 +570,84 @@ async def test_pinned_officer_volume_and_never_auto_suspend_sessions_are_never_s
         ) == [retry.thread_id]
 
 
+async def waited(database, case, hours):
+    await database.execute(
+        "UPDATE threads SET awaiting_user_since = now() - make_interval(hours => $2) "
+        "WHERE id=$1::uuid",
+        case.thread_id,
+        hours,
+    )
+    return case
+
+
+async def due(database, *, limit, offered=()):
+    async with database.acquire() as conn:
+        return await due_idle_release_session_ids(
+            conn,
+            wait_seconds=900,
+            default_attention_minutes=60,
+            limit=limit,
+            offered=offered,
+        )
+
+
+@pytest.mark.asyncio
+async def test_due_list_order_by_lets_every_session_take_a_turn(
+    database, actor, monkeypatch
+):
+    """Five due Sessions that are never released, two per pass: the ORDER BY
+    offers each once before any twice, whatever their age."""
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
+    sessions = [
+        await waited(database, await plain_session(database, actor, monkeypatch), hours)
+        for hours in (5, 4, 3, 2, 1)
+    ]
+    oldest_first = [case.thread_id for case in sessions]
+    offers = IdleReleaseOffers()
+    passes = []
+    for _ in range(3):
+        ids = await due(database, limit=2, offered=offers.ordered())
+        for thread_id in ids:
+            offers.offered(thread_id)
+        passes.append(ids)
+
+    assert passes == [
+        oldest_first[0:2],
+        oldest_first[2:4],
+        [oldest_first[4], oldest_first[0]],
+    ]
+    # Without the rotation the two oldest would be offered on every pass.
+    assert await due(database, limit=2) == oldest_first[0:2]
+
+
+@pytest.mark.asyncio
+async def test_due_list_keeps_a_pending_release_first_among_those_not_offered(
+    database, actor, monkeypatch
+):
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
+    older = await waited(database, await plain_session(database, actor, monkeypatch), 3)
+    newer = await waited(database, await plain_session(database, actor, monkeypatch), 2)
+    retry = await plain_session(database, actor, monkeypatch)
+    assert (await idle_protocol.begin_idle(database, retry))["state"] == "closed"
+    ids = [retry.thread_id, older.thread_id, newer.thread_id]
+
+    # Nothing offered yet: the pending release first, then the oldest wait.
+    assert await due(database, limit=10) == ids
+    # Every candidate not offered before comes before one that was, the
+    # pending release included; those offered before follow, least recently
+    # offered first.
+    assert await due(database, limit=10, offered=[retry.thread_id]) == [
+        older.thread_id,
+        newer.thread_id,
+        retry.thread_id,
+    ]
+    assert await due(
+        database, limit=10, offered=[older.thread_id, retry.thread_id]
+    ) == [newer.thread_id, older.thread_id, retry.thread_id]
+    # An offered id that is no longer due changes nothing.
+    assert await due(database, limit=10, offered=[str(uuid4())]) == ids
+
+
 @pytest.mark.asyncio
 async def test_exact_absent_with_a_settled_suspension_arms_the_restore(
     database, actor, monkeypatch
@@ -701,6 +782,8 @@ async def test_the_process_stage_never_runs_without_the_mark(
         assert state["last_idle_release"]["reason"] == "protocol_stage"
         assert case.pod_deletes == []
         outcome = await case.service.release_session(case.thread_id)
+        # The retry neither asked the store again nor marked again.
+        case.release_snapshots.get_manifest.assert_awaited_once()
     assert outcome == ReleaseOutcome("released", "ok")
     expected_calls = 2 if path == "retry_after_a_failed_process_stage" else 1
     assert len(case.process_stage) == expected_calls

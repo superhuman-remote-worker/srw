@@ -5784,32 +5784,10 @@ class ContainerProvisioner:
             != "exact_terminal"
         ):
             return None
-        prepare_impl = getattr(
-            type(self._db), "prepare_stateless_thread_workspace_creation", None
+        generation = await self._arm_stateless_creation(
+            owner, expected_runtime_incarnation, mode
         )
-        if not callable(prepare_impl):
-            return None
-        generation = str(uuid4())
-        plan = await prepare_impl(
-            self._db,
-            owner.id,
-            proposed_generation=generation,
-            mode=mode,
-            expected_runtime_incarnation=expected_runtime_incarnation,
-        )
-        if (
-            not isinstance(plan, dict)
-            or plan.get("state") != "prepared"
-            or not isinstance(plan.get("creation"), dict)
-            or plan["creation"].get("attempted") is not False
-        ):
-            return None
-        try:
-            generation = _canonical_runtime_uuid(
-                plan["creation"].get("generation"),
-                label="stateless thread runtime generation",
-            )
-        except ValueError:
+        if generation is None:
             return None
         deleted = await self._delete_prepared_terminal_workspace_runtime(
             owner,
@@ -5827,7 +5805,7 @@ class ContainerProvisioner:
         """Arm the restore of a Session whose Pod an idle release retired.
 
         The release's settle deleted the Pod and kept its UID with the restore
-        marker. Once a message or a connection woke the Session, this arms a
+        marker. Once the Session was woken, this arms a
         ``restore`` creation that replaces exactly that UID, only when the Pod
         is proven absent and the cleanup protocol settled that Pod's
         suspension. The caller then clears the old runtime with
@@ -5860,6 +5838,20 @@ class ContainerProvisioner:
             dict,
         ):
             return None
+        return await self._arm_stateless_creation(
+            owner, expected_runtime_incarnation, "restore"
+        )
+
+    async def _arm_stateless_creation(
+        self, owner: WorkspaceOwner, expected_uid: str, mode: str
+    ) -> str | None:
+        """Arm one unattempted creation that replaces exactly ``expected_uid``.
+
+        The caller has proven what the old runtime is (terminal, or absent
+        with a settled suspension). Returns the creation's canonical
+        generation, or None when the database did not arm exactly that.
+        """
+
         prepare_impl = getattr(
             type(self._db), "prepare_stateless_thread_workspace_creation", None
         )
@@ -5869,8 +5861,8 @@ class ContainerProvisioner:
             self._db,
             owner.id,
             proposed_generation=str(uuid4()),
-            mode="restore",
-            expected_runtime_incarnation=expected_runtime_incarnation,
+            mode=mode,
+            expected_runtime_incarnation=expected_uid,
         )
         if (
             not isinstance(plan, dict)
