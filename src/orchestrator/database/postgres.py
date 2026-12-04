@@ -50003,6 +50003,18 @@ class PostgresDB:
             or not str(binding.get("backing_id") or "").startswith("k8s-pod:")
         ):
             return "not_releasable"
+        # Officer and conference Sessions are never released, whoever asks:
+        # the same expressions as the sweeper's due list
+        # (``session_attention.due_idle_release_sessions``), on the locked row.
+        if await conn.fetchval(
+            "SELECT COALESCE(metadata->'config_override'->'officer'->>'enabled', "
+            "'false') = 'true' "
+            "OR COALESCE(metadata->'config_override'->'officer'->>'conference', "
+            "'false') = 'true' "
+            "FROM threads WHERE id = $1::uuid",
+            thread_id,
+        ):
+            return "not_releasable"
         if await conn.fetchval(
             "SELECT EXISTS ("
             "  SELECT 1 FROM threads"

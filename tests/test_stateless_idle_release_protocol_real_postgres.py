@@ -1417,3 +1417,69 @@ def test_the_pending_keys_are_the_protocols():
         RESIDENT_RETIREMENT_ACK_KEY,
         SHELL_RETIREMENT_ACK_KEY,
     )
+
+
+# Begin refuses the Session classes the due list never offers for a new
+# release, whoever asks (ruling V65), by the columns the due list reads.
+
+
+async def set_officer_flag(database, case, flag):
+    await database.execute(
+        "UPDATE threads SET metadata = jsonb_set(metadata, "
+        "ARRAY['config_override', 'officer'], jsonb_build_object($2::text, true), "
+        "true) WHERE id=$1::uuid",
+        case.thread_id,
+        flag,
+    )
+    assert metadata(await database.get_thread(case.thread_id))["config_override"][
+        "officer"
+    ] == {flag: True}
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_refuses_an_officer_session(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    await set_officer_flag(database, case, "enabled")
+    before = await rows(database, case)
+
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "not_releasable",
+    }
+
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_refuses_a_conference_session(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    await set_officer_flag(database, case, "conference")
+    before = await rows(database, case)
+
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "not_releasable",
+    }
+
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_a_release_in_flight_is_not_refused_for_the_class_the_session_has_now(
+    database, actor, monkeypatch
+):
+    """Ruling V48: a release that has begun is finished or given back
+    whatever the Session's settings say now."""
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    await set_officer_flag(database, case, "enabled")
+
+    again = await begin_idle(database, case)
+
+    assert (again["state"], again["terminal_token"], again["retry"]) == (
+        "closed",
+        token,
+        True,
+    )
