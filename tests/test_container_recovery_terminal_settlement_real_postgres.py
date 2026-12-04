@@ -490,6 +490,32 @@ async def test_a_released_job_keeps_its_workspace_asleep_until_it_ends(db, monke
 
 
 @pytest.mark.asyncio
+async def test_a_released_job_forgets_its_restore_marker_as_it_ends(db, monkeypatch):
+    """0587 keeps the marker only for a Session, which can come back; a job
+    that ends never does, so its projection drops the marker as 0584 made it."""
+    released, owner, runtime, _, _ = await released_job(db, monkeypatch, volume=False)
+    asleep = released["context"]["workspace_container"]
+    assert asleep["status"] == "suspended"
+    assert asleep["_snapshot_restore_required"] is True
+    assert asleep["suspended_at"]
+
+    assert await db.cancel_job(owner.id)
+
+    ended = (await recovery.current_job(db, released["id"]))["context"][
+        "workspace_container"
+    ]
+    assert ended == {
+        **{
+            key: value
+            for key, value in asleep.items()
+            if key not in {"_snapshot_restore_required", "suspended_at"}
+        },
+        "status": "deleted",
+    }
+    assert ended["_runtime_incarnation"] == runtime
+
+
+@pytest.mark.asyncio
 async def test_a_workspace_record_without_a_status_is_not_exempt(db, monkeypatch):
     """Without ``status`` the exemption is false, not unknown, so it refuses."""
 

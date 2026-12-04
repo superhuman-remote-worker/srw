@@ -934,6 +934,34 @@ BEGIN
             CONTINUE;
         END IF;
 
+        -- A stateless Session's workspace an idle release put to sleep
+        -- (0587) reached process zero the same way. Admit its terminal
+        -- storage intent above and project it `deleted` with the same UID.
+        -- A Session can be resumed, so the restore marker stays: it says the
+        -- files are in the snapshot. Only the release time goes.
+        IF source_kind = 'thread'
+           AND scope_name = 'workspace_container'
+           AND to_jsonb(NEW) ->> 'execution_lane' = 'stateless'
+           AND NEW.status::TEXT = 'ended'
+           AND runtime_state ->> 'status' = 'suspended'
+           AND runtime_state -> '_snapshot_restore_required' = 'true'::JSONB
+           AND public.managed_repository_workspace_has_process_zero_receipt(
+               source_kind, NEW.id, scope_name, runtime_uid
+           )
+           AND public.managed_repository_workspace_cleanup_projection_is_settled(
+               source_kind, NEW.id, scope_name, runtime_uid,
+               runtime_uid, 'suspended'
+           ) THEN
+            runtime_state := jsonb_set(
+                runtime_state - 'suspended_at',
+                ARRAY['status'], to_jsonb('deleted'::TEXT), TRUE
+            );
+            source_state := jsonb_set(
+                source_state, ARRAY[state_key], runtime_state, TRUE
+            );
+            CONTINUE;
+        END IF;
+
         IF EXISTS (
             SELECT 1
               FROM public.managed_repository_workspace_cleanup_intents AS intent
@@ -16585,6 +16613,45 @@ BEGIN
                    AND intent.settled_at IS NULL
             )
         ), FALSE);
+        -- A stateless Session becoming `ended` retires the workspace an idle
+        -- release put to sleep the same way (0587). The restore marker stays
+        -- (the Session can be resumed from that snapshot), so only the
+        -- status changes in the envelope.
+        suspended_terminal_projection_authorized :=
+            suspended_terminal_projection_authorized OR COALESCE((
+                source_kind = 'thread'
+                AND TG_OP = 'UPDATE'
+                AND to_jsonb(NEW) ->> 'execution_lane' = 'stateless'
+                AND to_jsonb(OLD) ->> 'status' IS DISTINCT FROM 'ended'
+                AND to_jsonb(NEW) ->> 'status' = 'ended'
+                AND scope_name = 'workspace_container'
+                AND old_status = 'suspended'
+                AND new_status = 'deleted'
+                AND old_runtime IS NOT NULL
+                AND new_runtime = old_runtime
+                AND old_state #> ARRAY[state_key, '_snapshot_restore_required']
+                    = 'true'::JSONB
+                AND new_envelope = old_envelope || jsonb_build_object(
+                    'status', 'deleted'
+                )
+                AND public.managed_repository_workspace_has_process_zero_receipt(
+                    source_kind, source_id, scope_name, old_runtime
+                )
+                AND public.managed_repository_workspace_cleanup_projection_is_settled(
+                    source_kind, source_id, scope_name, old_runtime,
+                    old_runtime, 'suspended'
+                )
+                AND EXISTS (
+                    SELECT 1
+                      FROM public.managed_repository_workspace_cleanup_intents AS intent
+                     WHERE intent.owner_kind = source_kind
+                       AND intent.owner_id = source_id
+                       AND intent.scope = scope_name
+                       AND intent.runtime_incarnation::TEXT = old_runtime
+                       AND intent.target_disposition = 'deleted'
+                       AND intent.settled_at IS NULL
+                )
+            ), FALSE);
         terminal_snapshot_projection_authorized := FALSE;
         IF source_kind = 'thread' AND scope_name = 'workspace_container'
            AND TG_OP = 'UPDATE'
