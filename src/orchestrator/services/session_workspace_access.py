@@ -46,9 +46,10 @@ from orchestrator.services.workspace_access_leases import (
     renew_access_lease,
 )
 from shared.session_retirement import (
-    CLAIM_RETIREMENT_KEY,
-    WORKSPACE_RETIREMENT_PENDING_KEY,
-    stateless_retirement_authority,
+    PENDING_IDLE_RELEASE,
+    PENDING_RETIREMENT_NONE,
+    PENDING_RETIREMENT_OTHER,
+    classify_pending_retirement,
 )
 
 STATE_READY = "ready"
@@ -68,28 +69,6 @@ def container_access_binding(runtime_incarnation: str) -> str:
     return hashlib.sha256(runtime_incarnation.encode()).hexdigest()
 
 
-def _pending_retirement(metadata: Mapping[str, Any]) -> tuple[str, dict | None]:
-    """``("none", None)``, ``("idle", marker)`` for a well-formed pending idle
-    release, or ``("other", None)`` for End's marker or a malformed one."""
-    if (
-        WORKSPACE_RETIREMENT_PENDING_KEY not in metadata
-        and CLAIM_RETIREMENT_KEY not in metadata
-    ):
-        return "none", None
-    try:
-        marker = stateless_retirement_authority(metadata)
-    except RuntimeError:
-        return "other", None
-    if (
-        marker is None
-        or marker.get("disposition") != "suspended"
-        or marker["terminal_token"] <= 0
-        or type(marker.get("process_stage_started")) is not bool
-    ):
-        return "other", None
-    return "idle", marker
-
-
 def _is_ended(thread: Mapping[str, Any] | None) -> bool:
     return thread is None or (thread.get("status") or "") == "ended"
 
@@ -100,10 +79,10 @@ def _session_refusal_state(
     """What a connection to a Session that does not serve it is told."""
     if _is_ended(thread):
         return STATE_ENDED
-    kind, _marker = _pending_retirement(metadata)
-    if kind == "idle":
+    kind, _marker = classify_pending_retirement(metadata)
+    if kind == PENDING_IDLE_RELEASE:
         return STATE_WAKING
-    if kind == "other":
+    if kind == PENDING_RETIREMENT_OTHER:
         return STATE_ENDING
     state = resolve_workspace_state(dict(thread), dict(metadata))
     # Ready, but no longer the Pod the connection was given.
@@ -117,7 +96,10 @@ def _serves(
 ) -> bool:
     """The Session still serves the same live Pod: not ended, no pending
     retirement, the workspace ``ready`` with that Pod's UID."""
-    if _is_ended(thread) or _pending_retirement(metadata)[0] != "none":
+    if (
+        _is_ended(thread)
+        or classify_pending_retirement(metadata)[0] != PENDING_RETIREMENT_NONE
+    ):
         return False
     workspace = metadata.get("workspace_container")
     return (
@@ -150,8 +132,12 @@ async def confirm_session_access_lease(
     if thread is not None and thread.get("execution_lane") != "stateless":
         return STATE_READY
     metadata = thread_metadata_object(thread)
-    kind, marker = _pending_retirement(metadata)
-    if not _is_ended(thread) and kind == "idle" and not marker["process_stage_started"]:
+    kind, marker = classify_pending_retirement(metadata)
+    if (
+        not _is_ended(thread)
+        and kind == PENDING_IDLE_RELEASE
+        and not marker["process_stage_started"]
+    ):
         await store.cancel_stateless_thread_idle_release(
             thread_id,
             terminal_token=marker["terminal_token"],
@@ -191,17 +177,18 @@ async def _wake(
     store: Any,
     thread_id: str,
     schedule_stateless_workspace_ensure: Callable[[str], Any] | None,
-) -> None:
-    """Wake an asleep Session for a connection, and have its workspace
-    brought back; schedule the ensure also when it was awake already."""
-    woken = await store.wake_suspended_stateless_thread_for_access(thread_id)
-    if not woken:
+) -> str:
+    """Wake an asleep Session for a connection and have its workspace brought
+    back; schedule the ensure also when it was awake already. Answers
+    ``waking`` then; when the wake lost (End took the Session meanwhile),
+    nothing is scheduled and the answer comes from the thread read again."""
+    if not await store.wake_suspended_stateless_thread_for_access(thread_id):
         current = await store.get_thread(thread_id)
-        woken = current is not None and (current.get("status") or "") in (
-            _AWAKE_STATUSES
-        )
-    if woken and schedule_stateless_workspace_ensure is not None:
+        if current is None or (current.get("status") or "") not in _AWAKE_STATUSES:
+            return _session_refusal_state(current, thread_metadata_object(current))
+    if schedule_stateless_workspace_ensure is not None:
         schedule_stateless_workspace_ensure(thread_id)
+    return STATE_WAKING
 
 
 async def admit_session_ssh_access(
@@ -233,10 +220,10 @@ async def admit_session_ssh_access(
     while True:
         if _is_ended(thread):
             return {"state": STATE_ENDED}
-        kind, marker = _pending_retirement(metadata)
-        if kind == "other":
+        kind, marker = classify_pending_retirement(metadata)
+        if kind == PENDING_RETIREMENT_OTHER:
             return {"state": STATE_ENDING}
-        if kind == "none":
+        if kind == PENDING_RETIREMENT_NONE:
             break
         if marker["process_stage_started"] or not may_cancel:
             return {"state": STATE_WAKING}
@@ -259,8 +246,9 @@ async def admit_session_ssh_access(
         runtime_incarnation,
         container_provisioner=container_provisioner,
     ):
-        await _wake(store, thread_id, schedule_stateless_workspace_ensure)
-        return {"state": STATE_WAKING}
+        return {
+            "state": await _wake(store, thread_id, schedule_stateless_workspace_ensure)
+        }
     if (
         workspace.get("status") == "ready"
         and isinstance(runtime_incarnation, str)

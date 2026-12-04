@@ -23,9 +23,9 @@ from orchestrator.services.model_availability import (
 from orchestrator.services.session_class_policy import require_stateless_workspace
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from shared.session_retirement import (
-    CLAIM_RETIREMENT_KEY,
-    WORKSPACE_RETIREMENT_PENDING_KEY,
-    stateless_retirement_authority,
+    PENDING_IDLE_RELEASE,
+    PENDING_RETIREMENT_NONE,
+    classify_pending_retirement,
 )
 
 logger = logging.getLogger(__name__)
@@ -132,22 +132,10 @@ def _pending_idle_release(thread: dict) -> dict[str, Any] | None:
     ``suspended`` Session whose pending marker is malformed or is not an idle
     release's is not admitted: its queue stays fenced.
     """
-    metadata = thread_metadata_object(thread)
-    if (
-        WORKSPACE_RETIREMENT_PENDING_KEY not in metadata
-        and CLAIM_RETIREMENT_KEY not in metadata
-    ):
+    kind, marker = classify_pending_retirement(thread_metadata_object(thread))
+    if kind == PENDING_RETIREMENT_NONE:
         return None
-    try:
-        marker = stateless_retirement_authority(metadata)
-    except RuntimeError:
-        marker = None
-    if (
-        marker is None
-        or marker.get("disposition") != "suspended"
-        or marker["terminal_token"] <= 0
-        or type(marker.get("process_stage_started")) is not bool
-    ):
+    if kind != PENDING_IDLE_RELEASE:
         raise HTTPException(
             status_code=409,
             detail=(

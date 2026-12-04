@@ -2642,6 +2642,10 @@ async def test_a_connection_wakes_an_asleep_session_and_its_files_come_back(
 ):
     case = await asleep_session(database, actor, monkeypatch)
     connect, scheduled = ssh_gateway(database, case, actor, monkeypatch)
+    # The Session's magic-link extensions were used before it went to sleep.
+    await database.execute(
+        "UPDATE threads SET extend_count = 2 WHERE id=$1::uuid", case.thread_id
+    )
     _thread, queue_before = await idle_protocol.rows(database, case)
     messages_before = await human_messages(database, case)
 
@@ -2655,6 +2659,8 @@ async def test_a_connection_wakes_an_asleep_session_and_its_files_come_back(
     assert thread["awaiting_user_since"] > case.awaiting_user_since
     assert thread["agent_id"] is None
     assert thread["control_admission_agent_id"] is None
+    # A person who connects is back, as one who writes is: the count restarts.
+    assert thread["extend_count"] == 0
     assert queue == queue_before
     assert await human_messages(database, case) == messages_before
     assert await session_leases(database, case) == []

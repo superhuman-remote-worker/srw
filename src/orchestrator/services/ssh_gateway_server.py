@@ -428,6 +428,9 @@ class GatewaySSHServer(asyncssh.SSHServer):
         self._vm_renew_task: asyncio.Task | None = None
         self._vm_access_closed = False
         self._container_lease: _ContainerLease | None = None
+        # Served without a lease because its admit failed: ask again.
+        self._container_lease_missing = False
+        self._container_give_back: asyncio.Task | None = None
         self._container_renew_task: asyncio.Task | None = None
         self._container_access_closed = False
 
@@ -642,7 +645,7 @@ class GatewaySSHServer(asyncssh.SSHServer):
         self._close_vm_access()
         if self._container_renew_task is not None:
             self._container_renew_task.cancel()
-        self._close_container_access()
+        self._give_back_container_lease()
 
     def _close_vm_access(self) -> None:
         target = self._target
@@ -685,12 +688,32 @@ class GatewaySSHServer(asyncssh.SSHServer):
 
     # --- a Session's container access lease ---------------------------------
 
+    async def _ask_container_admit(self, admit) -> dict:
+        """One admit for this connection.
+
+        The connection's holder re-opens the same lease row on every admit,
+        so a give-back still running finishes first: landing after this
+        admit, it would close the lease the admit just took.
+        """
+        pending = self._container_give_back
+        if pending is not None and not pending.done():
+            await asyncio.wait({pending})
+        return await admit(
+            connection_id=self._connection_id,
+            handle=self.handle,
+            fingerprint=self.presented_fingerprint,
+        )
+
+    def _adopt_container_lease(self, answer: dict) -> None:
+        self._container_lease = _ContainerLease(answer["lease_id"], answer["binding"])
+        self._container_lease_missing = False
+
     async def _admit_container_target(self, target: SshTarget) -> SshTarget:
         """Take the access lease of a live Session's Pod for this connection.
 
         ``ready`` keeps the target with the lease; any other answer is the
         refusal the person reads. An admit that fails serves the target
-        without a lease, as before the lease existed.
+        without a lease (one WARNING), and the renew loop asks again.
         """
         admit = getattr(self._context, "container_admit", None)
         if (
@@ -701,21 +724,19 @@ class GatewaySSHServer(asyncssh.SSHServer):
         ):
             return target
         try:
-            answer = await admit(
-                connection_id=self._connection_id,
-                handle=self.handle,
-                fingerprint=self.presented_fingerprint,
-            )
+            answer = await self._ask_container_admit(admit)
         except Exception:
             logger.warning(
-                "ssh gateway: no access lease for workspace %s; serving it without one",
+                "ssh gateway: no access lease for workspace %s; serving it "
+                "without one and asking again",
                 target.thread_id,
                 exc_info=True,
             )
+            self._container_lease_missing = True
             return target
         if answer["state"] != "ready":
             raise TargetUnavailable(answer["state"])
-        self._container_lease = _ContainerLease(answer["lease_id"], answer["binding"])
+        self._adopt_container_lease(answer)
         return replace(target, lease_id=answer["lease_id"], binding=answer["binding"])
 
     async def _admit_after_refusal(self, refusal: TargetUnavailable) -> SshTarget:
@@ -741,11 +762,7 @@ class GatewaySSHServer(asyncssh.SSHServer):
         ):
             raise refusal
         try:
-            answer = await admit(
-                connection_id=self._connection_id,
-                handle=self.handle,
-                fingerprint=self.presented_fingerprint,
-            )
+            answer = await self._ask_container_admit(admit)
         except Exception:
             logger.warning(
                 "ssh gateway: the workspace access admit failed; refusing as "
@@ -755,7 +772,7 @@ class GatewaySSHServer(asyncssh.SSHServer):
             raise refusal from None
         if answer["state"] != "ready":
             raise TargetUnavailable(answer["state"])
-        self._container_lease = _ContainerLease(answer["lease_id"], answer["binding"])
+        self._adopt_container_lease(answer)
         try:
             target = await self._context.resolve(
                 self.handle, self.presented_fingerprint
@@ -767,19 +784,21 @@ class GatewaySSHServer(asyncssh.SSHServer):
 
     def _give_back_container_lease(self) -> None:
         """Close the lease this connection holds, if any; the connection may
-        try again on its next channel."""
+        ask again on its next channel (after this close has run)."""
         lease, self._container_lease = self._container_lease, None
         close = getattr(self._context, "container_close", None)
         if lease is None or close is None:
             return
-        self._schedule(self._close_container_lease(close, lease))
+        self._container_give_back = self._schedule(
+            self._close_container_lease(close, lease)
+        )
 
     def _close_container_access(self) -> None:
-        """This connection keeps no lease any more: the peer is gone, or its
-        lease was refused. Later channels are refused like the VM's."""
-        if self._container_access_closed:
-            return
+        """The workspace no longer serves this connection: its lease is given
+        back, it asks for none again, and later channels are refused like the
+        VM's."""
         self._container_access_closed = True
+        self._container_lease_missing = False
         self._give_back_container_lease()
 
     async def _close_container_lease(self, close, lease: _ContainerLease) -> None:
@@ -798,55 +817,105 @@ class GatewaySSHServer(asyncssh.SSHServer):
             )
 
     def _start_container_renewal(self) -> None:
-        renew = getattr(self._context, "container_renew", None)
+        """Keep the connection's lease (or ask for the one it misses) from
+        now on. Idempotent: every return of an attached target calls it."""
         if (
-            self._container_lease is None
-            or renew is None
-            or self._container_renew_task is not None
+            self._container_renew_task is not None
+            or self._target is None
             or self._connection_closed
             or self._container_access_closed
         ):
             return
-        self._container_renew_task = asyncio.create_task(
-            self._renew_container_access(renew, self._container_lease)
-        )
+        if self._container_lease is not None:
+            if getattr(self._context, "container_renew", None) is None:
+                return
+        elif not self._container_lease_missing:
+            return
+        self._container_renew_task = asyncio.create_task(self._keep_container_access())
 
-    async def _renew_container_access(self, renew, lease: _ContainerLease) -> None:
-        """Renew the lease while the connection is open.
+    async def _keep_container_access(self) -> None:
+        """Every interval, renew the lease, or ask again for the one a failed
+        admit did not give, while the connection is open."""
+        while True:
+            await asyncio.sleep(VM_RENEW_INTERVAL_SECONDS)
+            if self._connection_closed or self._container_access_closed:
+                return
+            lease = self._container_lease
+            if lease is not None:
+                if not await self._renew_container_lease(lease):
+                    return
+            elif self._container_lease_missing:
+                if not await self._ask_again_for_a_container_lease():
+                    return
+            else:
+                return
+
+    async def _renew_container_lease(self, lease: _ContainerLease) -> bool:
+        """Renew once; False when there is nothing more to keep.
 
         A refusal (the lease closed or expired, the Pod replaced, not this
         connection's) ends the connection's upstream and its lease, as the VM
         path does; an orchestrator that cannot be reached is asked again at
         the next interval (the lease outlives three missed renewals).
         """
-        while True:
-            await asyncio.sleep(VM_RENEW_INTERVAL_SECONDS)
-            if (
-                self._connection_closed
-                or self._container_access_closed
-                or self._container_lease is not lease
-            ):
-                return
-            try:
-                renewed = await renew(
-                    connection_id=self._connection_id,
-                    handle=self.handle,
-                    fingerprint=self.presented_fingerprint,
-                    target=lease,
-                )
-            except TargetDenied:
-                renewed = False
-            except Exception:
-                logger.debug(
-                    "ssh gateway: renewing a workspace access lease failed; "
-                    "trying again",
-                    exc_info=True,
-                )
-                continue
-            if renewed is not True:
-                self._close_upstream()
-                self._close_container_access()
-                return
+        renew = getattr(self._context, "container_renew", None)
+        if renew is None:
+            return False
+        try:
+            renewed = await renew(
+                connection_id=self._connection_id,
+                handle=self.handle,
+                fingerprint=self.presented_fingerprint,
+                target=lease,
+            )
+        except TargetDenied:
+            renewed = False
+        except Exception:
+            logger.debug(
+                "ssh gateway: renewing a workspace access lease failed; trying again",
+                exc_info=True,
+            )
+            return True
+        if self._container_lease is not lease:
+            return False
+        if renewed is not True:
+            self._close_upstream()
+            self._close_container_access()
+            return False
+        return True
+
+    async def _ask_again_for_a_container_lease(self) -> bool:
+        """Ask once more for the lease a failed admit did not give.
+
+        ``ready``: the connection adopts it and renews it from then on. Any
+        other state, or a refusal of the person (as a renew's): the workspace
+        is no longer the one this connection was given, so its upstream is
+        closed as for a refused renew. A failure to ask: again at the next
+        interval (logged at DEBUG; the first failure had its WARNING).
+        """
+        admit = getattr(self._context, "container_admit", None)
+        if admit is None:
+            return False
+        try:
+            answer = await self._ask_container_admit(admit)
+        except TargetDenied:
+            answer = {"state": "denied"}
+        except Exception:
+            logger.debug(
+                "ssh gateway: asking again for a workspace access lease "
+                "failed; trying again",
+                exc_info=True,
+            )
+            return True
+        if answer["state"] == "ready":
+            self._adopt_container_lease(answer)
+            if self._connection_closed:
+                self._give_back_container_lease()
+                return False
+            return True
+        self._close_upstream()
+        self._close_container_access()
+        return False
 
     def _close_upstream(self) -> None:
         """Drop this connection's SSH connection to the workspace.
@@ -1037,6 +1106,9 @@ class GatewaySSHServer(asyncssh.SSHServer):
         cap is what bounds how much re-resolution that can cost.
         """
         if self._target is not None:
+            # A first pass cancelled after it kept the target never reached
+            # its own start below.
+            self._start_container_renewal()
             return self._target
 
         missing = self._context.missing_required()
@@ -1054,6 +1126,7 @@ class GatewaySSHServer(asyncssh.SSHServer):
 
         async with self._resolve_lock:
             if self._target is not None:
+                self._start_container_renewal()
                 return self._target
 
             try:
@@ -1092,7 +1165,9 @@ class GatewaySSHServer(asyncssh.SSHServer):
             if self._connection_closed:
                 self._release_attachment()
                 self._close_vm_access()
-                self._close_container_access()
+                # Directly: a peer lost while the admit was in flight found
+                # no lease to give back then.
+                self._give_back_container_lease()
         self._start_container_renewal()
         return self._target
 

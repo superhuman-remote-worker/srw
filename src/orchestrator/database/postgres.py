@@ -155,7 +155,10 @@ from shared.pinned_workspace_evidence import (
     never_published_workspace_create,
     soft_fenced_workspace,
 )
-from shared.session_retirement import stateless_settled_retirement_authority
+from shared.session_retirement import (
+    is_idle_release_marker,
+    stateless_settled_retirement_authority,
+)
 from shared.subagent_parent_authority import (
     ParentExecutionAuthority,
     ParentExecutionAuthorityRefused,
@@ -1072,8 +1075,13 @@ def _pending_idle_release_marker(
     """The pending idle-release marker of a locked thread row at that token.
 
     None unless the row is a stateless thread in ``suspended`` whose pending
-    retirement marker has the ``suspended`` disposition and that exact token.
-    Decides from the marker only, never from the release's record for people.
+    retirement marker is an idle release's (``is_idle_release_marker``, the
+    one shape check every reader shares) at that exact token. Decides from the
+    marker only, never from the release's record for people. It does not run
+    the protocol parser that ``classify_pending_retirement`` runs: the
+    parser's acknowledgement, claim-loss and workspace-drift checks would add
+    refusals to the mark, the cancel, the wake flag and the finish that they
+    do not have.
     """
     if row is None or type(terminal_token) is not int or terminal_token <= 0:
         return None
@@ -1089,11 +1097,8 @@ def _pending_idle_release_marker(
     marker = metadata.get("_stateless_claim_retirement")
     if (
         metadata.get("_stateless_workspace_retirement_pending") is not True
-        or not isinstance(marker, dict)
-        or marker.get("disposition") != "suspended"
-        or type(marker.get("terminal_token")) is not int
+        or not is_idle_release_marker(marker)
         or marker["terminal_token"] != terminal_token
-        or type(marker.get("process_stage_started")) is not bool
     ):
         return None
     return dict(marker)
@@ -50285,7 +50290,8 @@ class PostgresDB:
         """Wake an asleep Session for a person's connection (SSH), in one statement.
 
         The Session waits for its person again (``awaiting_user`` from now, so
-        a full wait passes before it can be released again), without an agent;
+        a full wait passes before it can be released again, and its magic-link
+        extension count restarts as every wake restarts it), without an agent;
         no message, no input and no queue change. The caller schedules the
         ensure, which restores the workspace's files into a new Pod. True only
         for the asleep shape of a stateless ``k8s-pod`` Session with no pending
@@ -50296,6 +50302,7 @@ class PostgresDB:
                 """
                 UPDATE threads
                    SET status = 'awaiting_user', awaiting_user_since = now(),
+                       extend_count = 0,
                        agent_id = NULL, control_admission_agent_id = NULL
                  WHERE id = $1::uuid
                    AND execution_lane = 'stateless'

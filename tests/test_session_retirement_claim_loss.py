@@ -638,3 +638,141 @@ async def test_claim_loss_write_refuses_malformed_ledger_token(operation):
             pod_uid="uid-a",
         )
     conn.fetchval.assert_not_awaited()
+
+
+# =============================================================================
+# The one reader of "is this pending marker an idle release's?"
+# =============================================================================
+
+
+_ABSENT = object()
+
+
+def _pending_idle_release(**changes):
+    """A Session's metadata with a pending idle release's marker."""
+    marker = {
+        "terminal_token": 3,
+        "disposition": "suspended",
+        "process_stage_started": False,
+        "claimant_quiesced": True,
+        "shell_retirement_required": True,
+        "resident_cleanup_required": True,
+        "residents_retired": False,
+        "remote_retired": False,
+        "permanent": False,
+        "runtime_incarnation": "0b7f8c1e-2d3a-4c5b-9e6f-7a8b9c0d1e2f",
+    }
+    for key, value in changes.items():
+        if value is _ABSENT:
+            marker.pop(key, None)
+        else:
+            marker[key] = value
+    return {
+        "_stateless_workspace_retirement_pending": True,
+        "_stateless_claim_retirement": marker,
+    }
+
+
+def test_no_pending_marker_is_none():
+    from shared.session_retirement import (
+        PENDING_RETIREMENT_NONE,
+        classify_pending_retirement,
+    )
+
+    assert classify_pending_retirement({}) == (PENDING_RETIREMENT_NONE, None)
+    assert classify_pending_retirement("{}") == (PENDING_RETIREMENT_NONE, None)
+    assert classify_pending_retirement(
+        {"_stateless_workspace_retirement_settled": {"terminal_token": 2}}
+    ) == (PENDING_RETIREMENT_NONE, None)
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_a_pending_idle_release_comes_with_its_parsed_marker(marked):
+    from shared.session_retirement import (
+        PENDING_IDLE_RELEASE,
+        classify_pending_retirement,
+    )
+
+    metadata = _pending_idle_release(process_stage_started=marked)
+    kind, marker = classify_pending_retirement(metadata)
+
+    assert kind == PENDING_IDLE_RELEASE
+    assert marker == stateless_retirement_authority(metadata)
+    assert marker["terminal_token"] == 3
+    assert marker["process_stage_started"] is marked
+    # A JSON string root is read the same way.
+    assert classify_pending_retirement(json.dumps(metadata))[0] == PENDING_IDLE_RELEASE
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        # End's or Delete's marker (an old marker has no disposition at all).
+        _pending_idle_release(disposition="ended"),
+        _pending_idle_release(disposition=_ABSENT),
+        # A token of 0 could never be cancelled, marked or finished.
+        _pending_idle_release(terminal_token=0),
+        # process_stage_started missing or not an exact bool.
+        _pending_idle_release(process_stage_started=_ABSENT),
+        _pending_idle_release(process_stage_started="false"),
+        _pending_idle_release(process_stage_started=0),
+        # Malformed markers the protocol's parser refuses.
+        _pending_idle_release(terminal_token="3"),
+        _pending_idle_release(claimant_quiesced="yes"),
+        {"_stateless_workspace_retirement_pending": True},
+        {
+            "_stateless_workspace_retirement_pending": "true",
+            "_stateless_claim_retirement": _pending_idle_release()[
+                "_stateless_claim_retirement"
+            ],
+        },
+        {
+            "_stateless_claim_retirement": _pending_idle_release()[
+                "_stateless_claim_retirement"
+            ]
+        },
+        # A metadata root that is not an object.
+        "not json",
+        ["_stateless_workspace_retirement_pending"],
+    ],
+    ids=[
+        "end-marker",
+        "no-disposition",
+        "token-0",
+        "no-process-stage-flag",
+        "process-stage-flag-string",
+        "process-stage-flag-int",
+        "token-string",
+        "malformed-bool",
+        "pending-without-record",
+        "pending-flag-not-true",
+        "record-without-pending-flag",
+        "root-not-json",
+        "root-not-object",
+    ],
+)
+def test_any_other_pending_marker_is_other(metadata):
+    from shared.session_retirement import (
+        PENDING_RETIREMENT_OTHER,
+        classify_pending_retirement,
+    )
+
+    assert classify_pending_retirement(metadata) == (PENDING_RETIREMENT_OTHER, None)
+
+
+def test_the_marker_shape_check_reads_a_raw_marker():
+    from shared.session_retirement import is_idle_release_marker
+
+    raw = _pending_idle_release()["_stateless_claim_retirement"]
+    assert is_idle_release_marker(raw) is True
+    assert is_idle_release_marker({**raw, "process_stage_started": True}) is True
+    for changed in (
+        {"disposition": "ended"},
+        {"terminal_token": 0},
+        {"terminal_token": True},
+        {"terminal_token": 3.0},
+        {"process_stage_started": None},
+    ):
+        assert is_idle_release_marker({**raw, **changed}) is False
+    assert is_idle_release_marker(None) is False
+    assert is_idle_release_marker([raw]) is False

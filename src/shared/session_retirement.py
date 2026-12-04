@@ -494,6 +494,57 @@ def stateless_retirement_authority(
     return marker
 
 
+PENDING_RETIREMENT_NONE = "none"
+PENDING_IDLE_RELEASE = "idle_release"
+PENDING_RETIREMENT_OTHER = "other"
+
+
+def is_idle_release_marker(marker: Any) -> bool:
+    """The pending retirement record is an idle release's.
+
+    Its disposition is ``suspended``, its terminal token an exact integer
+    above zero (a release at token 0 could never be cancelled, marked or
+    finished), and ``process_stage_started`` an exact boolean. Reads the
+    record as stored or as parsed; every reader of an idle release's marker
+    decides with this.
+    """
+    return bool(
+        isinstance(marker, dict)
+        and marker.get("disposition") == "suspended"
+        and type(marker.get("terminal_token")) is int
+        and marker["terminal_token"] > 0
+        and type(marker.get("process_stage_started")) is bool
+    )
+
+
+def classify_pending_retirement(metadata: Any) -> tuple[str, dict[str, Any] | None]:
+    """Whether a Session's pending retirement marker is an idle release's.
+
+    ``(PENDING_RETIREMENT_NONE, None)``: no pending marker.
+    ``(PENDING_IDLE_RELEASE, marker)``: a pending idle release, with the marker
+    as :func:`stateless_retirement_authority` parses it.
+    ``(PENDING_RETIREMENT_OTHER, None)``: any other pending marker: End's or
+    Delete's, one the parser refuses, or a metadata root that is not an object.
+    Decided from the marker alone, never from the workspace's record.
+    """
+    try:
+        root = _json_object(metadata)
+    except RuntimeError:
+        return PENDING_RETIREMENT_OTHER, None
+    if (
+        WORKSPACE_RETIREMENT_PENDING_KEY not in root
+        and CLAIM_RETIREMENT_KEY not in root
+    ):
+        return PENDING_RETIREMENT_NONE, None
+    try:
+        marker = stateless_retirement_authority(root)
+    except RuntimeError:
+        return PENDING_RETIREMENT_OTHER, None
+    if marker is None or not is_idle_release_marker(marker):
+        return PENDING_RETIREMENT_OTHER, None
+    return PENDING_IDLE_RELEASE, marker
+
+
 def stateless_retirement_release_authorized(metadata: Any) -> dict[str, Any]:
     """Return exact terminal authority only when external cleanup may begin."""
 
@@ -1106,6 +1157,9 @@ __all__ = [
     "CLAIM_LOSS_RECEIPTS_KEY",
     "CLAIM_LOSS_RECEIPT_LIMIT",
     "CLAIM_RETIREMENT_KEY",
+    "PENDING_IDLE_RELEASE",
+    "PENDING_RETIREMENT_NONE",
+    "PENDING_RETIREMENT_OTHER",
     "RESIDENT_RETIREMENT_ACK_KEY",
     "SHELL_RETIREMENT_ACK_KEY",
     "STATELESS_STOP_KEYS",
@@ -1115,6 +1169,8 @@ __all__ = [
     "active_claim_authority",
     "acknowledge_session_claim_quiesced",
     "claim_loss_hold",
+    "classify_pending_retirement",
+    "is_idle_release_marker",
     "mark_stateless_claim_active",
     "mark_session_claim_eviction_requested",
     "stateless_stop_markers",

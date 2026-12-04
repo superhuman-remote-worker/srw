@@ -334,7 +334,6 @@ async def test_admit_before_the_process_stage_cancels_the_release(gateway, lease
 @pytest.mark.asyncio
 async def test_admit_after_the_process_stage_answers_waking(gateway, leases):
     marked = releasing(marked=True)
-    before = repr(marked)
     store = Store(leases, marked)
     scheduled = []
 
@@ -345,7 +344,8 @@ async def test_admit_after_the_process_stage_answers_waking(gateway, leases):
     store.wake_suspended_stateless_thread_for_access.assert_not_awaited()
     assert scheduled == []
     assert leases.calls == []
-    assert repr(marked) == before
+    # Read once: nothing was cancelled, woken or leased.
+    assert store.reads == 1
 
 
 @pytest.mark.asyncio
@@ -478,3 +478,87 @@ async def test_an_unsigned_request_is_refused(gateway, leases):
 
     store.wake_suspended_stateless_thread_for_access.assert_not_awaited()
     assert leases.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_wake_that_loses_to_an_end_answers_from_the_thread_read_again(
+    gateway, leases
+):
+    """End took the asleep Session between the read and the wake: nothing is
+    woken or scheduled, and the person is told what is there then."""
+    ended = asleep("ended")
+    store = Store(leases, asleep("suspended"), ended)
+    store.wake_suspended_stateless_thread_for_access.return_value = False
+    scheduled = []
+
+    answer = await call(gateway, route(gateway, store, scheduled=scheduled))
+
+    assert answer == {"state": "ended"}
+    assert scheduled == []
+    assert leases.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_internal_key_is_checked_first_and_the_access_check_gets_the_proofs_owner(
+    gateway, leases
+):
+    order = []
+    user = {"id": OWNER}
+    store = Store(leases, session())
+
+    async def thread_of(handle):
+        order.append(("handle", handle))
+        return THREAD
+
+    async def owner_of(fingerprint):
+        order.append(("fingerprint", fingerprint))
+        return user
+
+    store.get_thread_id_by_ssh_handle = AsyncMock(side_effect=thread_of)
+    store.resolve_user_by_ssh_fingerprint = AsyncMock(side_effect=owner_of)
+
+    def host_keys(_paths):
+        order.append("host_keys")
+        return [{"public_key": gateway.export_public_key().decode()}]
+
+    async def internal(request):
+        order.append(("internal", request))
+
+    dependencies = SshAccessDependencies(
+        store=store,
+        operations=SimpleNamespace(
+            host_keys=SimpleNamespace(load=host_keys),
+            thread_is_vm_tier=_thread_is_vm_tier,
+        ),
+        require_internal=AsyncMock(side_effect=internal),
+        user_can_access_ide_entity=AsyncMock(return_value=True),
+        container_provisioner=Provisioner(),
+    )
+    request = object()
+
+    answer = await internal_container_ssh_access(
+        "admit", request, signed(gateway), dependencies=dependencies
+    )
+
+    assert answer["state"] == "ready"
+    assert order == [
+        ("internal", request),
+        "host_keys",
+        ("handle", HANDLE),
+        ("fingerprint", "SHA256:person"),
+    ]
+    dependencies.require_internal.assert_awaited_once_with(request)
+    dependencies.user_can_access_ide_entity.assert_awaited_once_with(
+        user, store, THREAD
+    )
+
+    # Without the internal key nothing is read at all.
+    order.clear()
+    dependencies.require_internal.side_effect = HTTPException(status_code=401)
+    with pytest.raises(HTTPException) as refused:
+        await internal_container_ssh_access(
+            "admit", request, signed(gateway), dependencies=dependencies
+        )
+    assert refused.value.status_code == 401
+    assert order == []
+    assert len(leases.named("acquire")) == 1
