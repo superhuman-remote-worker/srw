@@ -461,7 +461,8 @@ async def test_vm_lifecycle_state_wins(monkeypatch, vm_state):
     monkeypatch.setattr(job_queries, "list_jobs", list_jobs)
     user = {"id": "user", "is_admin": False}
     store = SimpleNamespace(
-        container_workspace_creation_views=AsyncMock(return_value={})
+        container_workspace_creation_views=AsyncMock(return_value={}),
+        container_workspace_network_checks=AsyncMock(return_value={}),
     )
     dependencies = SimpleNamespace(
         store=store,

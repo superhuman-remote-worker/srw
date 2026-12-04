@@ -31,7 +31,6 @@ from orchestrator.services.container_idle_release import (
     ReleaseOutcome,
 )
 from orchestrator.services.container_idle_release_store import record_idle_release
-from orchestrator.services.container_provisioner import DEFAULT_NETWORK_TIER
 from orchestrator.services.ide_access_lease import IdeAccessLease
 from orchestrator.services.ide_session import ide_workspace_wake_state
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
@@ -186,7 +185,7 @@ def live_pod_cluster(db, owner, runtime):
                 owner.label_key: owner.id,
                 "srw/component": owner.component_label,
                 "srw.io/component": "agent-workspace",
-                "srw.io/network-tier": DEFAULT_NETWORK_TIER,
+                "srw.io/network-tier": "internet-only",
             },
         ),
         spec=client.V1PodSpec(
