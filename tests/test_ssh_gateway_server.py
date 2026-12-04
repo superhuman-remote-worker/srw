@@ -1408,22 +1408,32 @@ async def test_a_live_target_the_admit_refuses_is_refused():
     assert server._target is None
 
 
+async def _until_calls(access, predicate):
+    async with asyncio.timeout(5):
+        while not predicate(access.kinds()):
+            await asyncio.sleep(0.01)
+
+
 @pytest.mark.asyncio
-async def test_a_renew_refused_closes_the_connection_and_its_lease(monkeypatch):
+@pytest.mark.parametrize("refusal", ["ended", "ending", "waking", "stale_binding"])
+async def test_a_renew_refused_and_then_a_refusal_closes_the_connection(
+    monkeypatch, refusal
+):
+    """Ruling V62: a refused renew alone does not cut the connection; the
+    admit asked again does, when it answers a refusal state."""
     monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
-    access = ContainerAccess(_ready(), renewals=[False])
+    access = ContainerAccess(_ready(), {"state": refusal}, renewals=[False])
     server = await _signed_in(access.context(resolve=_resolving(_target())))
     upstream = FakeUpstream()
     await server._attached_target()
     server._upstream_conn = upstream
 
-    for _ in range(100):
-        if "close" in access.kinds():
-            break
-        await asyncio.sleep(0.01)
+    await _until_calls(access, lambda kinds: kinds.count("admit") == 2)
     await _drain_background_tasks()
+    await asyncio.sleep(0.05)
 
-    assert access.kinds() == ["admit", "renew", "close"]
+    # The lease that ran out is not live: nothing is given back for it.
+    assert access.kinds() == ["admit", "renew", "admit"]
     assert upstream.closed is True
     assert server._upstream_conn is None
     with pytest.raises(TargetUnavailable) as refused:
@@ -1431,7 +1441,80 @@ async def test_a_renew_refused_closes_the_connection_and_its_lease(monkeypatch):
     assert refused.value.state == "stale_binding"
     server.connection_lost(None)
     await _drain_background_tasks()
-    assert access.kinds().count("close") == 1
+    assert "close" not in access.kinds()
+
+
+@pytest.mark.asyncio
+async def test_a_renew_refused_and_then_live_keeps_the_connection_and_stops_asking(
+    monkeypatch,
+):
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(_ready(), {"state": "live"}, renewals=[False])
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+    await server._attached_target()
+    server._upstream_conn = upstream
+
+    await _until_calls(access, lambda kinds: kinds.count("admit") == 2)
+    await asyncio.sleep(0.05)
+
+    assert access.kinds() == ["admit", "renew", "admit"]
+    assert upstream.closed is False
+    assert server._container_lease is None
+    assert server._container_lease_missing is False
+    assert server._container_access_closed is False
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert "close" not in access.kinds()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [TargetUnavailable("unreachable"), TargetDenied(), {"state": "unreachable"}],
+    ids=["transport_or_5xx", "404", "unreadable_answer"],
+)
+async def test_a_renew_refused_keeps_asking_while_the_admit_fails(monkeypatch, failure):
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(_ready(), failure, failure, _ready(), renewals=[False])
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+    await server._attached_target()
+    server._upstream_conn = upstream
+
+    await _until_calls(access, lambda kinds: kinds.count("renew") >= 2)
+
+    assert access.kinds()[:6] == ["admit", "renew", "admit", "admit", "admit", "renew"]
+    assert upstream.closed is False
+    assert server._container_lease == mod._ContainerLease(LEASE, BINDING)
+    server.connection_lost(None)
+    await _drain_background_tasks()
+
+
+@pytest.mark.asyncio
+async def test_live_on_a_later_channel_clears_an_earlier_failed_admit(monkeypatch):
+    """The first channel's admit failed and its attach was refused by the
+    cap; the next channel's admit answers ``live``: nothing is asked again."""
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    limiter = _limiter(max_attachments_per_workspace=1)
+    assert limiter.try_attach("t1")
+    access = ContainerAccess(TargetUnavailable("unreachable"), {"state": "live"})
+    server = await _signed_in(
+        access.context(limiter=limiter, resolve=_resolving(_target(), _target()))
+    )
+
+    with pytest.raises(mod.AttachmentLimitReached):
+        await server._attached_target()
+    assert server._container_lease_missing is True
+    limiter.detach("t1")
+    await server._attached_target()
+    await asyncio.sleep(0.05)
+
+    assert access.kinds() == ["admit", "admit"]
+    assert server._container_lease_missing is False
+    assert server._container_renew_task is None
+    server.connection_lost(None)
+    await _drain_background_tasks()
 
 
 @pytest.mark.asyncio

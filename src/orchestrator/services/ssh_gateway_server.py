@@ -429,8 +429,12 @@ class GatewaySSHServer(asyncssh.SSHServer):
         self._vm_renew_task: asyncio.Task | None = None
         self._vm_access_closed = False
         self._container_lease: _ContainerLease | None = None
-        # Served without a lease because its admit failed: ask again.
+        # Served without a valid lease (its admit failed, or a renew answered
+        # that the lease no longer stands): ask the admit again.
         self._container_lease_missing = False
+        # The binding of the lease this connection held before a renew
+        # refused it: a lease asked for again must name the same workspace.
+        self._container_lost_binding: str | None = None
         self._container_give_back: asyncio.Task | None = None
         self._container_renew_task: asyncio.Task | None = None
         self._container_access_closed = False
@@ -739,6 +743,14 @@ class GatewaySSHServer(asyncssh.SSHServer):
     def _adopt_container_lease(self, answer: dict) -> None:
         self._container_lease = _ContainerLease(answer["lease_id"], answer["binding"])
         self._container_lease_missing = False
+        self._container_lost_binding = None
+
+    def _served_without_a_lease(self) -> None:
+        """``live``: the workspace is served as before, with no lease to hold
+        or ask for (also after an earlier failed attempt on this
+        connection)."""
+        self._container_lease_missing = False
+        self._container_lost_binding = None
 
     async def _admit_container_target(self, target: SshTarget) -> SshTarget:
         """Take the access lease of a live Session's Pod for this connection.
@@ -769,6 +781,7 @@ class GatewaySSHServer(asyncssh.SSHServer):
             self._container_lease_missing = True
             return target
         if answer["state"] == CONTAINER_ADMIT_LIVE:
+            self._served_without_a_lease()
             return target
         if answer["state"] != "ready":
             raise TargetUnavailable(answer["state"])
@@ -810,6 +823,7 @@ class GatewaySSHServer(asyncssh.SSHServer):
             )
             raise refusal from None
         if answer["state"] == CONTAINER_ADMIT_LIVE:
+            self._served_without_a_lease()
             raise refusal
         if answer["state"] != "ready":
             raise TargetUnavailable(answer["state"])
@@ -840,6 +854,7 @@ class GatewaySSHServer(asyncssh.SSHServer):
         VM's."""
         self._container_access_closed = True
         self._container_lease_missing = False
+        self._container_lost_binding = None
         self._give_back_container_lease()
 
     async def _close_container_lease(self, close, lease: _ContainerLease) -> None:
@@ -875,8 +890,9 @@ class GatewaySSHServer(asyncssh.SSHServer):
         self._container_renew_task = asyncio.create_task(self._keep_container_access())
 
     async def _keep_container_access(self) -> None:
-        """Every interval, renew the lease, or ask again for the one a failed
-        admit did not give, while the connection is open."""
+        """Every interval, renew the lease, or ask again for one while the
+        connection holds no valid lease (a failed admit, a refused renew),
+        while the connection is open."""
         while True:
             await asyncio.sleep(VM_RENEW_INTERVAL_SECONDS)
             if self._connection_closed or self._container_access_closed:
@@ -894,10 +910,15 @@ class GatewaySSHServer(asyncssh.SSHServer):
     async def _renew_container_lease(self, lease: _ContainerLease) -> bool:
         """Renew once; False when there is nothing more to keep.
 
-        A refusal (the lease closed or expired, the Pod replaced, not this
-        connection's) ends the connection's upstream and its lease, as the VM
-        path does; an orchestrator that cannot be reached is asked again at
-        the next interval (the lease outlives three missed renewals).
+        A renew that answers that the lease no longer stands (it ran out
+        while the orchestrator or its database was away longer than its
+        TTL, it was closed, or the Pod was replaced) does not cut the
+        connection by itself: the connection now holds no valid lease, keeps
+        its upstream and asks the admit again at the next interval
+        (:meth:`_ask_again_for_a_container_lease`), which cuts it only when
+        the workspace is no longer the one it was given. An orchestrator
+        that cannot be reached is asked again at the next interval (the
+        lease outlives three missed renewals).
         """
         renew = getattr(self._context, "container_renew", None)
         if renew is None:
@@ -920,22 +941,33 @@ class GatewaySSHServer(asyncssh.SSHServer):
         if self._container_lease is not lease:
             return False
         if renewed is not True:
-            self._close_upstream()
-            self._close_container_access()
-            return False
+            # The lease row is not live any more; the admit re-opens the
+            # same row (one holder per connection), so nothing is closed.
+            self._container_lease = None
+            self._container_lost_binding = lease.binding
+            self._container_lease_missing = True
+            logger.info(
+                "ssh gateway: the access lease of workspace %s no longer "
+                "stands; asking for it again",
+                self._target.thread_id if self._target is not None else "?",
+            )
         return True
 
     async def _ask_again_for_a_container_lease(self) -> bool:
-        """Ask once more for the lease a failed admit did not give.
+        """Ask once more for a lease, the connection holding no valid one.
 
-        ``ready``: the connection adopts it and renews it from then on.
-        ``live``: the workspace is served without a lease (a Session the idle
-        release never takes); asking ends and the connection stays. Any other
-        state: the workspace is no longer the one this connection was given,
-        so its upstream is closed as for a refused renew. A failure to ask,
-        a 404 included (as for the first admit; an orchestrator older than
-        the gateway has no such route): again at the next interval, logged
-        at DEBUG (the first failure had its WARNING).
+        ``ready`` with the binding of the lease the connection held before
+        (any binding when it never held one, its first admit having failed):
+        the connection adopts it and renews it from then on. ``live``: the
+        workspace is served without a lease (a Session the idle release
+        never takes); asking ends and the connection stays. ``ready`` with
+        another binding, or a refusal state: the workspace is no longer the
+        one this connection was given, so its upstream is closed and any
+        lease just granted is given back. A failure to ask, a 404 or a 5xx
+        included (an orchestrator older than the gateway has no such route),
+        and an answer the client could not read (``unreachable``): again at
+        the next interval, logged at DEBUG (the first failure had its
+        WARNING).
         """
         admit = getattr(self._context, "container_admit", None)
         if admit is None:
@@ -949,14 +981,27 @@ class GatewaySSHServer(asyncssh.SSHServer):
                 exc_info=True,
             )
             return True
+        if answer["state"] == "unreachable":
+            logger.debug(
+                "ssh gateway: the workspace access admit answered nothing "
+                "readable; trying again"
+            )
+            return True
         if answer["state"] == "ready":
+            lost = self._container_lost_binding
             self._adopt_container_lease(answer)
             if self._connection_closed:
                 self._give_back_container_lease()
                 return False
-            return True
-        if answer["state"] == CONTAINER_ADMIT_LIVE:
-            self._container_lease_missing = False
+            if lost is None or answer["binding"] == lost:
+                return True
+            logger.info(
+                "ssh gateway: workspace %s was replaced while its access "
+                "lease ran out; closing the connection to it",
+                self._target.thread_id if self._target is not None else "?",
+            )
+        elif answer["state"] == CONTAINER_ADMIT_LIVE:
+            self._served_without_a_lease()
             return False
         self._close_upstream()
         self._close_container_access()
