@@ -645,6 +645,11 @@ orchestrator:
   # are never released this way. Off: no new release is begun; a release
   # that has already begun is finished, and workspaces already released
   # still come back.
+  # Not complete in this version: when the cluster refuses the Pod of a
+  # Session's workspace that is being restored (for example because a
+  # ResourceQuota is used up), that Session can afterwards be neither
+  # restored nor ended nor deleted. Leave the switch off where a quota or
+  # an admission policy can refuse workspace Pods.
   # Do not turn it on together with completionCommandsEnabled: a completion
   # command does not yet wait for, or wake, a workspace that is being
   # released.
