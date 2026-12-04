@@ -643,8 +643,8 @@ orchestrator:
   # connection keeps a workspace from being released. A workspace with a
   # volume, a pinned Session and a workspace larger than s3.snapshotMaxSizeGb
   # are never released this way. Off: no new release is begun; a release
-  # that has already begun is finished, and workspaces already released
-  # still come back.
+  # that has already begun is finished, or cancelled if it had not stopped
+  # anything yet, and workspaces already released still come back.
   # Not complete in this version: when the cluster refuses the Pod of a
   # Session's workspace that is being restored (for example because a
   # ResourceQuota is used up), that Session can afterwards be neither
