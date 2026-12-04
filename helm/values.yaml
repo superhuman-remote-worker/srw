@@ -3691,7 +3691,8 @@ workspace:
   #     cluster, unmounted), and a job held after its Pod died with a volume
   #     fails on Resume. Set the value back to true before they are resumed.
   # The orchestrator logs an ERROR that names the workspace and this value
-  # each time it refuses for this reason.
+  # each time it refuses to create a workspace for this reason. A job's
+  # Resume that is refused with 409 is not logged.
   pvcEnabled: false
   # -- Size of each workspace PVC (only used when pvcEnabled). Applies to every
   # claim: job workspace, session workspace, and session agent.
