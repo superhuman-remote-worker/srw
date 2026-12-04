@@ -231,3 +231,60 @@ async def test_an_asleep_session_that_does_not_end_keeps_its_workspace_asleep(
         )
         == "managed_repository_retired_workspace_runtime_reactivation"
     )
+
+
+@pytest.mark.asyncio
+async def test_an_asleep_session_whose_status_changes_otherwise_keeps_its_workspace_asleep(
+    database, actor, monkeypatch
+):
+    """A status change that is not `ended` (a message wakes the Session:
+    `suspended` -> `created`, by the production wake) does not get the
+    projection: the workspace stays asleep for its Pod and no terminal intent
+    is admitted."""
+    case = await asleep_session(database, actor, monkeypatch)
+    asleep = await workspace(database, case)
+    before = await cleanups(database, case, case.pod_uid)
+
+    await release.admit(database, case)
+
+    assert (await database.get_thread(case.thread_id))["status"] == "created"
+    assert await workspace(database, case) == asleep
+    assert await cleanups(database, case, case.pod_uid) == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("change", "constraint"),
+    [
+        # The restore marker dropped in the same write: the projection is not
+        # the asleep shape any more, and is retired as before.
+        (
+            "#- '{workspace_container,_snapshot_restore_required}'",
+            "managed_repository_retired_workspace_runtime_reactivation",
+        ),
+        # Another field of the authority envelope changed in the same write:
+        # the move is not exactly `status: deleted`, so the guard's other
+        # checks refuse it while End's terminal intent is open.
+        (
+            "|| jsonb_build_object('workspace_container', "
+            "(metadata->'workspace_container') || "
+            '\'{"_creation_claim_token": "999"}\')',
+            "managed_repository_workspace_cleanup_in_progress",
+        ),
+    ],
+    ids=["drops_the_restore_marker", "changes_the_claim_token"],
+)
+async def test_the_terminal_move_of_an_asleep_workspace_changes_nothing_else(
+    database, actor, monkeypatch, change, constraint
+):
+    case = await asleep_session(database, actor, monkeypatch)
+
+    assert (
+        await refusal(
+            database,
+            case,
+            f"UPDATE threads SET status='ended', metadata = metadata {change} "
+            "WHERE id=$1::uuid",
+        )
+        == constraint
+    )

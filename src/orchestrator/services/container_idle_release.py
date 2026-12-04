@@ -89,6 +89,7 @@ from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
 from orchestrator.services.thread_retirement import (
     idle_release_stop_reason,
     reconcile_stateless_thread_retirement,
+    stateless_workspace_asleep_for,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.session_retirement import stateless_retirement_authority
@@ -186,17 +187,6 @@ def _attested_live_pod(
         and identity.pod_uid == runtime_incarnation
         and identity.ssh_host_key_fingerprint == host_key_fingerprint
         and identity.pod_ip
-    )
-
-
-def _asleep_for(thread: dict, runtime_incarnation: str) -> bool:
-    """The workspace is asleep for exactly ``runtime_incarnation``."""
-    workspace = _decoded_metadata(thread).get("workspace_container")
-    return bool(
-        isinstance(workspace, dict)
-        and workspace.get("status") == "suspended"
-        and workspace.get("_snapshot_restore_required") is True
-        and workspace.get("_runtime_incarnation") == runtime_incarnation
     )
 
 
@@ -992,15 +982,14 @@ class ContainerIdleReleaseService:
     async def _session_settled(self, thread: dict | None, runtime: Any) -> bool:
         """The release's settle is done: the workspace is asleep for the Pod
         and the cleanup protocol settled that Pod's suspension."""
-        if thread is None or not isinstance(runtime, str) or not runtime:
+        if thread is None:
             return False
-        if not _asleep_for(thread, runtime):
-            return False
-        settled = await self._provisioner.get_settled_workspace_suspension(
-            WorkspaceOwner.session(str(thread["id"])),
-            expected_runtime_incarnation=runtime,
+        return await stateless_workspace_asleep_for(
+            str(thread["id"]),
+            _decoded_metadata(thread).get("workspace_container"),
+            runtime,
+            container_provisioner=self._provisioner,
         )
-        return isinstance(settled, dict)
 
     @staticmethod
     def _session_release_is_current(thread: dict | None, token: int) -> bool:

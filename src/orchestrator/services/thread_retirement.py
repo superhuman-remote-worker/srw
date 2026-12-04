@@ -348,10 +348,104 @@ def idle_release_stop_reason(thread: Mapping[str, Any] | None) -> str:
     return "person_acted"
 
 
+def session_workspace_lifecycle_busy() -> HTTPException:
+    """End's retryable refusal while other work owns the Session's workspace.
+
+    End answers it when the workspace lifecycle lock stays held past End's
+    wait, and while an idle release is settling its Pod. Nothing was
+    written; the same End can be sent again.
+    """
+    return HTTPException(
+        503,
+        detail={
+            "code": "session_workspace_lifecycle_busy",
+            "message": "Workspace work is still owned; End was not accepted. Retry End.",
+        },
+        headers={"Retry-After": "1"},
+    )
+
+
+async def stateless_workspace_asleep_for(
+    thread_id: str,
+    workspace: Any,
+    runtime_incarnation: Any,
+    *,
+    container_provisioner: Any,
+) -> bool:
+    """The Session's workspace is asleep for exactly ``runtime_incarnation``.
+
+    An idle release's settle left it so: the record is ``suspended`` for that
+    Pod with the restore marker, and the cleanup protocol settled that Pod's
+    suspension. A provisioner that cannot read a settled suspension proves
+    nothing asleep.
+    """
+
+    if not isinstance(runtime_incarnation, str) or not runtime_incarnation:
+        return False
+    if not (
+        isinstance(workspace, Mapping)
+        and workspace.get("status") == "suspended"
+        and workspace.get("_snapshot_restore_required") is True
+        and workspace.get("_runtime_incarnation") == runtime_incarnation
+    ):
+        return False
+    read_settled = getattr(
+        type(container_provisioner), "get_settled_workspace_suspension", None
+    )
+    if not callable(read_settled):
+        return False
+    settled = await read_settled(
+        container_provisioner,
+        WorkspaceOwner.session(thread_id),
+        expected_runtime_incarnation=runtime_incarnation,
+    )
+    return isinstance(settled, dict)
+
+
+async def _idle_release_is_settling(
+    postgres_db: Any, thread_id: str, metadata: Mapping[str, Any]
+) -> bool:
+    """An idle release is settling its Pod: the pending marker is the
+    release's, and the latest cleanup intent for the marker's Pod is its
+    ``suspended`` intent, admitted but not settled (the Pod's delete is still
+    running, or the settle stopped before it). Read under the workspace
+    lifecycle lock, under which the release admits that intent."""
+
+    from shared.session_retirement import stateless_retirement_authority
+
+    try:
+        marker = stateless_retirement_authority(metadata)
+    except RuntimeError:
+        return False
+    if marker is None or marker.get("disposition") != "suspended":
+        return False
+    runtime = marker.get("runtime_incarnation")
+    if not isinstance(runtime, str) or not runtime:
+        return False
+    read_intent = getattr(
+        type(postgres_db), "get_managed_repository_workspace_cleanup_intent", None
+    )
+    if not callable(read_intent):
+        return False
+    intent = await read_intent(
+        postgres_db,
+        thread_id,
+        owner_kind="thread",
+        scope="workspace_container",
+        runtime_incarnation=runtime,
+    )
+    return bool(
+        isinstance(intent, Mapping)
+        and intent.get("target_disposition") == "suspended"
+        and intent.get("settled_at") is None
+    )
+
+
 async def _restore_need_not_finish_before_end(
     thread_id: str,
     *,
     workspace: Mapping[str, Any],
+    binding: Any,
     pending_authority: Any,
     permanent: bool,
     container_provisioner: Any,
@@ -361,14 +455,15 @@ async def _restore_need_not_finish_before_end(
     Two shapes, both with the restore marker, no creation armed, and any
     pending retirement marker naming the same Pod:
 
-    - asleep: an idle release retired the Pod (``suspended``), and the
-      cleanup protocol settled that exact Pod's suspension. End and Delete
-      retire it as an absent Pod; its snapshot is the release's.
-    - a permanent Delete of a Session whose restore into a new Pod has not
-      finished (``restoring``: the Pod is published, its files are not
-      extracted): the Delete gives the snapshot up and retires that Pod as
-      any other live Pod. The caller holds the lifecycle lock, so no restore
-      is running beside it.
+    - asleep (:func:`stateless_workspace_asleep_for`): End and Delete retire
+      the Pod as an absent Pod; its snapshot is the release's.
+    - a permanent Delete of a Session without a volume (``k8s-pod:``
+      backing) whose restore into a new Pod has not finished: ``restoring``
+      (the Pod is published, its files are not extracted), or ``ready`` with
+      the marker, which a restore published before 2026-09-26 could leave and
+      nothing now completes. The Delete gives the snapshot up and retires
+      that Pod as any other live Pod. The caller holds the lifecycle lock, so
+      no restore is running beside it.
 
     Every other shape with the marker is restored first, as before.
     """
@@ -380,14 +475,12 @@ async def _restore_need_not_finish_before_end(
         pending_authority.get("runtime_incarnation") != runtime
     ):
         return False
-    if permanent and workspace.get("status") == "restoring":
-        return True
-    if workspace.get("status") != "suspended":
-        return False
-    settled = await container_provisioner.get_settled_workspace_suspension(
-        WorkspaceOwner.session(thread_id), expected_runtime_incarnation=runtime
+    if permanent and workspace.get("status") in {"restoring", "ready"}:
+        backing = binding.get("backing_id") if isinstance(binding, Mapping) else None
+        return isinstance(backing, str) and backing.startswith("k8s-pod:")
+    return await stateless_workspace_asleep_for(
+        thread_id, workspace, runtime, container_provisioner=container_provisioner
     )
-    return isinstance(settled, dict)
 
 
 async def reconcile_stateless_thread_retirement(
@@ -489,6 +582,17 @@ async def reconcile_stateless_thread_retirement(
     if preflight_thread is None:
         return {"state": "missing"}
     preflight_metadata = thread_metadata_object(preflight_thread)
+    if (
+        not idle_release
+        and not permanent
+        and await _idle_release_is_settling(postgres_db, thread_id, preflight_metadata)
+    ):
+        # The release captured the Pod's files and began retiring it, but the
+        # Pod is not yet proven asleep. Taking it over now would leave End
+        # without the snapshot proof only the release's settle writes. Once
+        # settled, the Session is asleep and End ends it from the snapshot.
+        # A permanent Delete gives the snapshot up and goes on.
+        raise session_workspace_lifecycle_busy()
     preflight_workspace = preflight_metadata.get("workspace_container") or {}
     preflight_binding = preflight_metadata.get("_workspace_binding") or {}
     if isinstance(preflight_workspace, dict) and isinstance(preflight_binding, dict):
@@ -527,6 +631,7 @@ async def reconcile_stateless_thread_retirement(
             and await _restore_need_not_finish_before_end(
                 thread_id,
                 workspace=preflight_workspace,
+                binding=preflight_binding,
                 pending_authority=pending_authority,
                 permanent=permanent,
                 container_provisioner=container_provisioner,
@@ -621,9 +726,10 @@ async def reconcile_stateless_thread_retirement(
             # UID but no Ready binding/fingerprint. Terminal retirement cannot
             # infer those fields or mutate the thread to ended first: doing so
             # would make exact continuation reject the lifecycle forever.
-            # A restore retry has a second edge: exact UID continuation can
-            # publish Ready while deliberately leaving the snapshot debt for a
-            # later extraction pass. Under the already-held distributed
+            # A restore retry has a second edge: exact UID continuation
+            # publishes the restored Pod as ``restoring`` and leaves the
+            # snapshot debt to a later extraction pass, which publishes Ready
+            # and clears the debt together. Under the already-held distributed
             # lifecycle lock, drive one exact reconciliation pass and then
             # require *both* creation and restore authority to be clear before
             # Begin. If another pass is needed, leave thread and queue lifecycle
@@ -1857,14 +1963,7 @@ async def end_thread_flow(
         if admission_started:
             # A cleanup timeout after durable Begin is not a rejected End.
             raise
-        raise HTTPException(
-            503,
-            detail={
-                "code": "session_workspace_lifecycle_busy",
-                "message": "Workspace work is still owned; End was not accepted. Retry End.",
-            },
-            headers={"Retry-After": "1"},
-        ) from exc
+        raise session_workspace_lifecycle_busy() from exc
 
 
 async def _end_thread_flow_owned(
