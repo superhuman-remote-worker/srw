@@ -86,8 +86,11 @@ src/orchestrator/services/session_attach_binding.py  send_session_attach_locked 
 src/orchestrator/services/session_lifecycle.py  probe_ready  http  client.get  95d911b5ceac  #1  read-only-probe
 src/orchestrator/services/snapshot_service.py  SnapshotService._collect_environment_info  remote-effect  create_owned_subprocess_exec  e9d9dd29f04e  #1  pinned-host-key
 src/orchestrator/services/snapshot_service.py  SnapshotService.capture_vm_snapshot  remote-effect  create_owned_subprocess_exec  48e3950913b3  #1  vm-authority
-src/orchestrator/services/snapshot_service.py  SnapshotService.capture_vm_snapshot  remote-effect  create_owned_subprocess_exec  a2b4f48f9bae  #1  vm-authority
 src/orchestrator/services/snapshot_service.py  SnapshotService.capture_vm_snapshot  remote-effect  self.upload_snapshot  8d7e90952645  #1  vm-authority
+src/orchestrator/services/snapshot_service.py  SnapshotService.capture_vm_snapshot  ssh  _workspace_ssh_command  bade8e5089cc  #1  vm-authority
+src/orchestrator/services/snapshot_service.py  SnapshotService.measure_strict_home_bytes  remote-effect  create_owned_subprocess_exec  b44d2ab4d5ef  #1  pinned-host-key
+src/orchestrator/services/snapshot_service.py  SnapshotService.measure_strict_home_bytes  ssh  _workspace_ssh_command  bad798a3d89a  #1  pinned-host-key
+src/orchestrator/services/snapshot_service.py  _pinned_known_hosts  remote-effect  create_owned_subprocess_exec  a2b4f48f9bae  #1  pinned-host-key
 src/orchestrator/services/ssh_access.py  parse_ssh_gateway_host_keys  ssh  asyncssh.import_public_key  4fe182bafd50  #1  local-only
 src/orchestrator/services/ssh_gateway_client.py  resolve_target  ssh  SshTarget  da2900af6d8b  #1  pinned-host-key
 src/orchestrator/services/ssh_gateway_client.py  vm_access  ssh  SshTarget  0b633dbd89f4  #1  pinned-host-key

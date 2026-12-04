@@ -641,9 +641,10 @@ orchestrator:
   # released. The workspace is restored when the job continues, or when the
   # Session gets a message or an SSH connection. An open IDE or SSH
   # connection keeps a workspace from being released. A workspace with a
-  # volume and a pinned Session are never released this way. Off: no new
-  # release is begun; a release that has already begun is finished, and
-  # workspaces already released still come back.
+  # volume, a pinned Session and a workspace larger than s3.snapshotMaxSizeGb
+  # are never released this way. Off: no new release is begun; a release
+  # that has already begun is finished, and workspaces already released
+  # still come back.
   # Do not turn it on together with completionCommandsEnabled: a completion
   # command does not yet wait for, or wake, a workspace that is being
   # released.

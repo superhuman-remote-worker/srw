@@ -199,13 +199,20 @@ def _tool_error_lines(stderr_tail: bytes, *, limit: int = 2048) -> str:
     return joined.decode(errors="replace").replace("\x00", "")
 
 
-def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) -> str:
-    """Build the remote archive pipeline used by workspace snapshots.
+# What the strict capture of a stateless Pod archives: its home folder only.
+# Workspace images provide /usr/local as immutable root-owned image content,
+# and the stateless restore principal cannot overwrite it. The only mutable
+# authority required for shell, files, tasks, Git/undo, and caches is
+# agent-host's home.
+STRICT_POD_CAPTURE_DIRS = ("/home/agent-host/",)
 
-    Terminal stateless snapshots are the only copy of an emptyDir workspace.
-    They therefore retain Git object databases/repositories and run the whole
-    tar-to-zstd pipeline under ``pipefail`` so a truncated producer can never
-    be mistaken for a valid archive merely because zstd emitted some bytes.
+
+def _snapshot_exclude_patterns(*, strict_terminal: bool) -> list[str]:
+    """The paths a snapshot's ``tar`` leaves out, as its ``--exclude`` options.
+
+    One list for the archive pipeline and for the measurement of what a
+    strict capture would archive (:func:`snapshot_home_size_command`). A
+    strict capture keeps Git object databases and repositories.
     """
 
     exclude_patterns = [
@@ -225,6 +232,133 @@ def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) ->
                 "--exclude=*/repos/*",
             ]
         )
+    return exclude_patterns
+
+
+def snapshot_home_size_command() -> str:
+    """A read-only command that prints the uncompressed size of exactly what
+    a strict capture of a stateless Pod archives, in bytes.
+
+    ``du -sb`` over the capture's include directory with the capture's own
+    exclude patterns (GNU ``du`` matches ``--exclude`` as GNU ``tar`` does:
+    unanchored, ``*`` also matching ``/``). Each pattern is quoted so no
+    shell expands it. The archive is compressed, so a size above the
+    archive limit is a conservative refusal.
+    """
+
+    excludes = _snapshot_exclude_patterns(strict_terminal=True)
+    return "du -sb " + " ".join(
+        shlex.quote(part) for part in (*excludes, *STRICT_POD_CAPTURE_DIRS)
+    )
+
+
+def parse_home_size(output: bytes) -> int | None:
+    """The byte count ``du -sb`` printed last, or None when there is none.
+
+    ``du`` prints its total even when it could not read some entry (its
+    status is then 1); such a total is a lower bound, which is enough for a
+    refusal above a limit.
+    """
+
+    for line in reversed(output.decode(errors="replace").splitlines()):
+        first = line.split("\t", 1)[0].strip()
+        if first.isdigit():
+            return int(first)
+        if line.strip():
+            return None
+    return None
+
+
+async def _pinned_known_hosts(
+    ssh_host: str, ssh_port: int, expected_host_key_fingerprint: str
+) -> str:
+    """A known_hosts file holding only the scanned host keys that match the
+    expected fingerprint; the caller removes it. Raises ``RuntimeError`` when
+    no scanned key matches (the host's identity changed)."""
+
+    import tempfile
+
+    scan_process = await create_owned_subprocess_exec(
+        "ssh-keyscan",
+        "-T",
+        "10",
+        "-p",
+        str(ssh_port),
+        ssh_host,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        scanned, _ = await communicate_bounded(
+            scan_process,
+            timeout=15,
+            stdout_limit=1024 * 1024,
+            stderr_limit=64 * 1024,
+        )
+    except SubprocessOutputLimit as exc:
+        raise RuntimeError("workspace SSH host-key scan exceeded output limit") from exc
+    finally:
+        if scan_process.returncode is None:
+            await joined_async_call(stop_and_reap(scan_process))
+    matching_lines: list[bytes] = []
+    for line in scanned.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or line.lstrip().startswith(b"#"):
+            continue
+        try:
+            key_bytes = base64.b64decode(fields[2], validate=True)
+        except (ValueError, TypeError):
+            continue
+        observed = "SHA256:" + base64.b64encode(
+            hashlib.sha256(key_bytes).digest()
+        ).decode("ascii").rstrip("=")
+        if observed == expected_host_key_fingerprint:
+            matching_lines.append(line)
+    if not matching_lines:
+        raise RuntimeError("workspace SSH host identity changed before snapshot")
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        delete=False,
+        prefix="snapshot_known_hosts_",
+        dir=snapshot_tmp_dir(),
+    ) as known_hosts:
+        known_hosts.write(b"\n".join(matching_lines) + b"\n")
+        return known_hosts.name
+
+
+def _workspace_ssh_command(
+    *,
+    key_path: str | None,
+    host_key_options: list[str],
+    ssh_host: str,
+    ssh_port: int,
+    remote_command: str,
+) -> list[str]:
+    """The capture's SSH command to the workspace's ``agent-host`` user."""
+
+    return [
+        "ssh",
+        *(["-i", key_path] if key_path else []),
+        *host_key_options,
+        "-o",
+        "ConnectTimeout=10",
+        "-p",
+        str(ssh_port),
+        f"agent-host@{ssh_host}",
+        remote_command,
+    ]
+
+
+def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) -> str:
+    """Build the remote archive pipeline used by workspace snapshots.
+
+    Terminal stateless snapshots are the only copy of an emptyDir workspace.
+    They therefore retain Git object databases/repositories and run the whole
+    tar-to-zstd pipeline under ``pipefail`` so a truncated producer can never
+    be mistaken for a valid archive merely because zstd emitted some bytes.
+    """
+
+    exclude_patterns = _snapshot_exclude_patterns(strict_terminal=strict_terminal)
     stable_order = "--sort=name " if strict_terminal else ""
     # Strict capture keeps tar's own error text: the capture stores its tail.
     stderr_sink = "" if strict_terminal else "2>/dev/null "
@@ -1063,7 +1197,6 @@ class SnapshotService:
         tar_path = None
         known_hosts_path = None
         process: asyncio.subprocess.Process | None = None
-        scan_process: asyncio.subprocess.Process | None = None
         verify_process: asyncio.subprocess.Process | None = None
         stderr_task: asyncio.Task[bytes] | None = None
         verify_stderr_task: asyncio.Task[bytes] | None = None
@@ -1083,11 +1216,7 @@ class SnapshotService:
                 "/usr/local/",
             ]
             if strict_terminal and source_type == "pod":
-                # Workspace images provide /usr/local as immutable root-owned
-                # image content, and the stateless restore principal cannot
-                # overwrite it. The only mutable authority required for shell,
-                # files, tasks, Git/undo, and caches is agent-host's home.
-                include_dirs = ["/home/agent-host/"]
+                include_dirs = list(STRICT_POD_CAPTURE_DIRS)
             exclude_patterns = [
                 # System/build caches
                 "--exclude=/var/cache/*",
@@ -1176,70 +1305,22 @@ class SnapshotService:
                 "UserKnownHostsFile=/dev/null",
             ]
             if expected_host_key_fingerprint is not None:
-                scan_process = await create_owned_subprocess_exec(
-                    "ssh-keyscan",
-                    "-T",
-                    "10",
-                    "-p",
-                    str(ssh_port),
-                    ssh_host,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                known_hosts_path = await _pinned_known_hosts(
+                    ssh_host, ssh_port, expected_host_key_fingerprint
                 )
-                try:
-                    scanned, _ = await communicate_bounded(
-                        scan_process,
-                        timeout=15,
-                        stdout_limit=1024 * 1024,
-                        stderr_limit=64 * 1024,
-                    )
-                except SubprocessOutputLimit as exc:
-                    raise RuntimeError(
-                        "workspace SSH host-key scan exceeded output limit"
-                    ) from exc
-                matching_lines: list[bytes] = []
-                for line in scanned.splitlines():
-                    fields = line.split()
-                    if len(fields) < 3 or line.lstrip().startswith(b"#"):
-                        continue
-                    try:
-                        key_bytes = base64.b64decode(fields[2], validate=True)
-                    except (ValueError, TypeError):
-                        continue
-                    observed = "SHA256:" + base64.b64encode(
-                        hashlib.sha256(key_bytes).digest()
-                    ).decode("ascii").rstrip("=")
-                    if observed == expected_host_key_fingerprint:
-                        matching_lines.append(line)
-                if not matching_lines:
-                    raise RuntimeError(
-                        "workspace SSH host identity changed before snapshot"
-                    )
-                with tempfile.NamedTemporaryFile(
-                    mode="wb",
-                    delete=False,
-                    prefix="snapshot_known_hosts_",
-                    dir=snapshot_tmp_dir(),
-                ) as known_hosts:
-                    known_hosts.write(b"\n".join(matching_lines) + b"\n")
-                    known_hosts_path = known_hosts.name
                 host_key_options = [
                     "-o",
                     "StrictHostKeyChecking=yes",
                     "-o",
                     f"UserKnownHostsFile={known_hosts_path}",
                 ]
-            ssh_cmd = [
-                "ssh",
-                *(["-i", key_path] if key_path else []),
-                *host_key_options,
-                "-o",
-                "ConnectTimeout=10",
-                "-p",
-                str(ssh_port),
-                f"agent-host@{ssh_host}",
-                tar_cmd,
-            ]
+            ssh_cmd = _workspace_ssh_command(
+                key_path=key_path,
+                host_key_options=host_key_options,
+                ssh_host=ssh_host,
+                ssh_port=ssh_port,
+                remote_command=tar_cmd,
+            )
 
             # Run SSH tar → local file
             max_size = _snapshot_archive_max_bytes()
@@ -1465,7 +1546,7 @@ class SnapshotService:
                 # Readers stay active until their producers are terminal so a
                 # full pipe cannot deadlock cleanup. Reap every started child
                 # before the lifecycle owner can release its authority lock.
-                for child in (scan_process, process, verify_process):
+                for child in (process, verify_process):
                     if child is not None and child.returncode is None:
                         await stop_and_reap(child)
                 tasks = tuple(
@@ -1490,6 +1571,83 @@ class SnapshotService:
                     os.unlink(known_hosts_path)
                 except OSError:
                     pass
+
+    async def measure_strict_home_bytes(
+        self,
+        ssh_host: str,
+        ssh_port: int,
+        *,
+        expected_host_key_fingerprint: Optional[str],
+        timeout_s: float = 30.0,
+    ) -> int | None:
+        """The uncompressed size of what a strict capture of this Pod would
+        archive, or None when it could not be measured.
+
+        Read-only: ``du`` (:func:`snapshot_home_size_command`) over the
+        strict capture's own channel, with its key, its connection options
+        and its pinned host key (a measurement without an exact expected
+        fingerprint is not made). Bounded by ``timeout_s`` in all. Any
+        failure, a timeout included, answers None: a caller must not read it
+        as "too large".
+        """
+        if not _valid_ssh_sha256_fingerprint(expected_host_key_fingerprint):
+            return None
+        from orchestrator.services.ssh_helpers import orchestrator_can_reach
+
+        if not orchestrator_can_reach(ssh_host):
+            return None
+        known_hosts_path: str | None = None
+        process: asyncio.subprocess.Process | None = None
+        try:
+            async with asyncio.timeout(timeout_s):
+                known_hosts_path = await _pinned_known_hosts(
+                    ssh_host, ssh_port, str(expected_host_key_fingerprint)
+                )
+                process = await create_owned_subprocess_exec(
+                    *_workspace_ssh_command(
+                        key_path=resolve_ssh_key_path(),
+                        host_key_options=[
+                            "-o",
+                            "StrictHostKeyChecking=yes",
+                            "-o",
+                            f"UserKnownHostsFile={known_hosts_path}",
+                        ],
+                        ssh_host=ssh_host,
+                        ssh_port=ssh_port,
+                        remote_command=snapshot_home_size_command(),
+                    ),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, _ = await communicate_bounded(
+                    process,
+                    timeout=timeout_s,
+                    stdout_limit=64 * 1024,
+                    stderr_limit=64 * 1024,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info(
+                "Workspace at %s:%d could not be measured: %s",
+                ssh_host,
+                ssh_port,
+                type(exc).__name__,
+            )
+            return None
+        finally:
+            if process is not None and process.returncode is None:
+                await joined_async_call(stop_and_reap(process))
+            if known_hosts_path:
+                try:
+                    os.unlink(known_hosts_path)
+                except OSError:
+                    pass
+        # du's own statuses are 0 and 1 (some entry unreadable: its total is
+        # then a lower bound); anything else is ssh's or a shell's failure.
+        if process.returncode not in (0, 1):
+            return None
+        return parse_home_size(stdout)
 
     async def _collect_environment_info(
         self,

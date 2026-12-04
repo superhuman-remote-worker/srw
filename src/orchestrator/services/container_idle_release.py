@@ -46,9 +46,12 @@ settles the Pod and finishes the release, which leaves the Session asleep
 mark a release can be cancelled (by a snapshot store that does not answer,
 a Pod that is not the exact live one its marker names, or the feature
 switched off), which leaves the Session as it was; a Session whose Pod is not
-live is not begun at all. After the mark a failed step is retried by the next
+live is not begun at all, and neither is one whose home folder is larger than
+the snapshot store accepts (measured before anything is written; such a
+Session stays warm). After the mark a failed step is retried by the next
 sweeper pass, also with the feature switched off (the switch means "begin no
-new release"), and End or Delete can take the release over.
+new release"), and End or Delete can take the release over; a release past
+its mark that keeps not finishing is reported to the operator.
 """
 
 from __future__ import annotations
@@ -57,6 +60,7 @@ import asyncio
 import json
 import logging
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
@@ -86,6 +90,7 @@ from orchestrator.services.container_provisioner import (
     WorkspaceTeardownIdentity,
 )
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
+from orchestrator.services.snapshot_service import _snapshot_archive_max_bytes
 from orchestrator.services.thread_retirement import (
     idle_release_stop_reason,
     reconcile_stateless_thread_retirement,
@@ -106,6 +111,98 @@ _THREAD = "thread"
 class ReleaseOutcome:
     state: str  # "released" | "skipped" | "abandoned"
     reason: str
+
+
+# A fresh release of a Session whose home folder does not fit the snapshot
+# store is not begun (the outcome's reason).
+TOO_LARGE = "too_large"
+#: The most Sessions each of the in-memory records below remembers, as the
+#: sweeper's offer list (``session_attention.IDLE_RELEASE_OFFERS_CAPACITY``).
+IDLE_RELEASE_MEMORY_CAPACITY = 1024
+# How often a release past its mark that keeps not finishing is reported again.
+PAST_MARK_REPORT_SECONDS = 3600.0
+
+
+class TooLargeMemo:
+    """The Sessions found too large to be released, each with the wait it was
+    measured in (``awaiting_user_since``).
+
+    A Session is measured once per idle period: until its wait starts again
+    (a turn, a message) it is skipped without being measured again. In
+    memory only: after a restart it is measured once more. Nothing else
+    reads it. At most ``capacity`` Sessions, the least recently found
+    dropped first.
+    """
+
+    def __init__(self, capacity: int = IDLE_RELEASE_MEMORY_CAPACITY) -> None:
+        self._capacity = capacity
+        self._since: OrderedDict[str, Any] = OrderedDict()
+
+    def remember(self, thread_id: str, since: Any) -> None:
+        thread_id = str(thread_id)
+        self._since.pop(thread_id, None)
+        self._since[thread_id] = since
+        while len(self._since) > self._capacity:
+            self._since.popitem(last=False)
+
+    def still_too_large(self, thread_id: str, since: Any) -> bool:
+        """It was found too large in this same idle period."""
+        thread_id = str(thread_id)
+        return (
+            since is not None
+            and thread_id in self._since
+            and self._since[thread_id] == since
+        )
+
+    def forget(self, thread_id: str) -> None:
+        self._since.pop(str(thread_id), None)
+
+    def __len__(self) -> int:
+        return len(self._since)
+
+
+class PastMarkWatch:
+    """When this process first saw each Session's release past its mark end a
+    pass unfinished, and when it last reported it.
+
+    :meth:`unfinished` answers how long the release has been seen unfinished
+    when it is to be reported now: once it has been longer than the wait,
+    and then at most once every :data:`PAST_MARK_REPORT_SECONDS`. A new
+    release (another terminal token) starts its own watch. In memory only
+    (the mark records no time, and the release's record for people decides
+    nothing); at most ``capacity`` Sessions.
+    """
+
+    def __init__(self, capacity: int = IDLE_RELEASE_MEMORY_CAPACITY) -> None:
+        self._capacity = capacity
+        # thread_id -> [terminal token, first seen, last reported or None]
+        self._seen: OrderedDict[str, list[Any]] = OrderedDict()
+
+    def unfinished(
+        self, thread_id: str, token: int, *, now: float, wait_seconds: float
+    ) -> float | None:
+        thread_id = str(thread_id)
+        entry = self._seen.get(thread_id)
+        if entry is None or entry[0] != token:
+            entry = [token, now, None]
+        self._seen.pop(thread_id, None)
+        self._seen[thread_id] = entry
+        while len(self._seen) > self._capacity:
+            self._seen.popitem(last=False)
+        _token, first_seen, reported = entry
+        elapsed = now - first_seen
+        if elapsed <= wait_seconds:
+            return None
+        if reported is not None and now - reported < PAST_MARK_REPORT_SECONDS:
+            return None
+        entry[2] = now
+        return elapsed
+
+    def forget(self, thread_id: str) -> None:
+        self._seen.pop(str(thread_id), None)
+
+    def __len__(self) -> int:
+        return len(self._seen)
 
 
 def _elapsed_ms(started: float) -> int:
@@ -213,6 +310,9 @@ class ContainerIdleReleaseService:
             maxsize=container_idle_release_max_per_tick()
         )
         self._queued: set[tuple[str, str]] = set()
+        self._too_large = TooLargeMemo()
+        self._past_mark = PastMarkWatch()
+        self._clock: Callable[[], float] = time.monotonic
 
     # --- the queue ---------------------------------------------------------
 
@@ -648,16 +748,62 @@ class ContainerIdleReleaseService:
         thread_id = str(thread_id)
         durations: dict[str, int] = {}
         try:
-            return await self._release_session(thread_id, durations)
+            outcome = await self._release_session(thread_id, durations)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.exception(
                 "Idle release of Session %s stopped on an error", thread_id
             )
-            return self._session_outcome(
+            outcome = self._session_outcome(
                 thread_id, "skipped", "error_" + type(exc).__name__, durations
             )
+        await self._watch_past_mark(thread_id, outcome)
+        return outcome
+
+    async def _watch_past_mark(self, thread_id: str, outcome: ReleaseOutcome) -> None:
+        """Report a release past its mark that has not finished for longer
+        than the wait: one WARNING, then at most one an hour while it lasts.
+
+        Its Pod's processes are stopped and the person's messages wait for
+        it, and every surface the person sees calls the Session asleep; this
+        line is what tells the operator. Never raises.
+        """
+        try:
+            if outcome.state == "released":
+                self._past_mark.forget(thread_id)
+                return
+            pending = _own_session_release(await self._db.get_thread(thread_id))
+            if pending is None or pending.get("process_stage_started") is not True:
+                self._past_mark.forget(thread_id)
+                return
+            elapsed = self._past_mark.unfinished(
+                thread_id,
+                pending["terminal_token"],
+                now=self._clock(),
+                wait_seconds=float(container_idle_wait_seconds()),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug(
+                "Idle release of Session %s: its state could not be read for "
+                "the report",
+                thread_id,
+                exc_info=True,
+            )
+            return
+        if elapsed is None:
+            return
+        logger.warning(
+            "Idle release of Session %s has been past its point of no return "
+            "for %d minutes without finishing (last reason: %s); its messages "
+            "wait until the release finishes; a permanent Delete with force "
+            "ends it",
+            thread_id,
+            int(elapsed // 60),
+            outcome.reason,
+        )
 
     async def _release_session(
         self, thread_id: str, durations: dict[str, int]
@@ -734,6 +880,12 @@ class ContainerIdleReleaseService:
             # The read before the lock saw a release that is gone now: with
             # the switch off no new release is begun.
             return self._session_outcome(thread_id, "skipped", "switch_off", durations)
+        if pending is None and self._too_large.still_too_large(
+            thread_id, (thread or {}).get("awaiting_user_since")
+        ):
+            # Found too large in this same idle period: not measured again
+            # until its wait starts again.
+            return self._session_outcome(thread_id, "skipped", TOO_LARGE, durations)
         if pending is None and await self._fresh_release_pod_not_live(
             thread_id, thread
         ):
@@ -743,6 +895,11 @@ class ContainerIdleReleaseService:
             return self._session_outcome(
                 thread_id, "skipped", "pod_not_live", durations
             )
+        if pending is None and await self._fresh_release_too_large(thread_id, thread):
+            # Its home folder would not fit the snapshot store: the capture
+            # would fail only after the point of no return. Nothing is
+            # written; the Session stays warm.
+            return self._session_outcome(thread_id, "skipped", TOO_LARGE, durations)
 
         started = time.monotonic()
         try:
@@ -945,6 +1102,85 @@ class ContainerIdleReleaseService:
             )
             return True
         return authority != "exact_live"
+
+    async def _fresh_release_too_large(
+        self, thread_id: str, thread: dict | None
+    ) -> bool:
+        """The home folder a capture would archive is larger than the
+        snapshot store accepts (``SNAPSHOT_MAX_SIZE_GB``).
+
+        Measured before anything is written, over the capture's own channel
+        to the Pod the workspace record names, attested as the capture
+        attests it (address, port and host key from a fresh attestation;
+        the Pod's UID and host key those of the workspace record). A
+        measurement that cannot be made, fails or times out is not a
+        refusal: the release goes on as before (logged at INFO). Too large:
+        one WARNING, and the Session is remembered for this idle period.
+        """
+        measure = getattr(self._snapshot_service, "measure_strict_home_bytes", None)
+        if measure is None or thread is None:
+            return False
+        metadata = _decoded_metadata(thread)
+        workspace = metadata.get("workspace_container")
+        binding = metadata.get("_workspace_binding")
+        try:
+            identity = await self._session_pod_identity(
+                WorkspaceOwner.session(thread_id)
+            )
+            if not _attested_live_pod(
+                identity,
+                runtime_incarnation=(
+                    workspace.get("_runtime_incarnation")
+                    if isinstance(workspace, dict)
+                    else None
+                ),
+                host_key_fingerprint=(
+                    binding.get("ssh_host_key_fingerprint")
+                    if isinstance(binding, dict)
+                    else None
+                ),
+            ):
+                logger.info(
+                    "Workspace of Session %s was not measured: its Pod is not "
+                    "the attested live one; the release goes on",
+                    thread_id,
+                )
+                return False
+            size = await measure(
+                identity.pod_ip,
+                identity.ssh_port,
+                expected_host_key_fingerprint=identity.ssh_host_key_fingerprint,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info(
+                "Workspace of Session %s could not be measured (%s); the "
+                "release goes on",
+                thread_id,
+                type(exc).__name__,
+            )
+            return False
+        if type(size) is not int:
+            logger.info(
+                "Workspace of Session %s could not be measured; the release goes on",
+                thread_id,
+            )
+            return False
+        limit = _snapshot_archive_max_bytes()
+        if size <= limit:
+            self._too_large.forget(thread_id)
+            return False
+        self._too_large.remember(thread_id, thread.get("awaiting_user_since"))
+        logger.warning(
+            "Idle release of Session %s is not begun: its home folder measures "
+            "%d bytes, above the snapshot limit of %d bytes; the workspace "
+            "stays warm until it is smaller or s3.snapshotMaxSizeGb is raised",
+            thread_id,
+            size,
+            limit,
+        )
+        return True
 
     def _pod_attests(self, thread_id: str) -> Callable[[], Awaitable[bool]]:
         """Whether the Pod is the exact live one the pending release names, by
