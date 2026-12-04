@@ -33,6 +33,11 @@ from typing import Any
 from fastapi import HTTPException
 
 from orchestrator.services import headless_notifications
+from orchestrator.services.container_idle_settings import (
+    container_idle_release_enabled,
+    container_idle_release_max_per_tick,
+    container_idle_wait_seconds,
+)
 from orchestrator.services.persistent_recycler import read_recycle_record
 from orchestrator.services.session_class_policy import require_stateless_workspace
 from orchestrator.services.session_provisioner import ensure_session_workspace
@@ -65,7 +70,8 @@ class SessionAttentionDependencies:
     ``persistent_thread_recycler`` and ``thread_retirement_operations`` are
     providers: startup binds the recycler after the provisioners, and the
     retirement operations are recomposed per call from current application
-    state.
+    state. ``idle_release_service`` is a provider too (read with ``getattr``,
+    so dependencies built without it still work).
     """
 
     store: Any
@@ -77,6 +83,9 @@ class SessionAttentionDependencies:
     thread_retirement_operations: Callable[[], Any]
     notification_service: Any
     cockpit_url: Callable[[], str]
+    # A provider of the container idle release service, or None before it is
+    # built: the attention sleeper starts first.
+    idle_release_service: Callable[[], Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -518,6 +527,86 @@ async def thread_permission_notify_sweeper(
     logger.info("Headless permission-notify sweeper stopped")
 
 
+# The stateless Sessions whose Pod the container idle release may save and
+# retire: waiting longer than the wait period, with a ready emptyDir Pod and
+# no pending release, or with a pending idle release to retry (first). Officer
+# and conference Sessions, volume-backed workspaces and Sessions set to "Never
+# auto-suspend" are never listed.
+_DUE_IDLE_RELEASE_SESSIONS_SQL = """
+SELECT t.id::text
+  FROM threads t
+  LEFT JOIN users u ON u.id = t.user_id
+ WHERE t.execution_lane = 'stateless'
+   AND COALESCE(t.metadata->'config_override'->'officer'->>'enabled', 'false') <> 'true'
+   AND COALESCE(t.metadata->'config_override'->'officer'->>'conference', 'false') <> 'true'
+   AND t.metadata->'workspace_container'->>'provisioner' = 'k8s'
+   AND t.metadata->'_workspace_binding'->>'backing_id' LIKE 'k8s-pod:%'
+   AND COALESCE(
+         NULLIF(t.metadata->'config_override'->'headless'->>'attention_sleep_minutes', '')::int,
+         NULLIF(u.settings->'persistent_agent'->>'headless_attention_sleep_minutes', '')::int,
+         $3::int) > 0
+   AND (
+         (t.status = 'awaiting_user'
+          AND t.awaiting_user_since IS NOT NULL
+          AND t.awaiting_user_since < now() - make_interval(secs => $1::int)
+          AND t.metadata->'workspace_container'->>'status' = 'ready'
+          AND COALESCE(t.metadata->'workspace_container'->'_snapshot_restore_required', 'false'::jsonb) <> 'true'::jsonb
+          AND NOT (t.metadata ? '_stateless_workspace_retirement_pending'))
+      OR (t.status = 'suspended'
+          AND t.metadata->'_stateless_workspace_retirement_pending' = 'true'::jsonb
+          AND t.metadata->'_stateless_claim_retirement'->>'disposition' = 'suspended')
+       )
+ ORDER BY (t.status = 'suspended') DESC, t.awaiting_user_since ASC NULLS LAST
+ LIMIT $2
+"""
+
+
+async def due_idle_release_session_ids(
+    conn, *, wait_seconds: int, default_attention_minutes: int, limit: int
+) -> list[str]:
+    """The ids of the stateless Sessions due for an idle release, retries first.
+
+    A candidate only: the release's Begin decides under the row lock.
+    """
+    rows = await conn.fetch(
+        _DUE_IDLE_RELEASE_SESSIONS_SQL,
+        int(wait_seconds),
+        int(limit),
+        int(default_attention_minutes),
+    )
+    return [str(row[0]) for row in rows]
+
+
+async def _submit_idle_stateless_sessions(
+    dependencies: SessionAttentionDependencies, *, default_attention_minutes: int
+) -> None:
+    """Queue the idle stateless Sessions for the container idle release.
+
+    Off unless the idle release is switched on and its service is built.
+    Never raises: a failure is logged once for the pass.
+    """
+    try:
+        if not container_idle_release_enabled():
+            return
+        provider = getattr(dependencies, "idle_release_service", None)
+        service = provider() if provider is not None else None
+        if service is None:
+            return
+        async with dependencies.store.acquire() as conn:
+            due = await due_idle_release_session_ids(
+                conn,
+                wait_seconds=container_idle_wait_seconds(),
+                default_attention_minutes=default_attention_minutes,
+                limit=container_idle_release_max_per_tick(),
+            )
+        for thread_id in due:
+            service.submit_session(thread_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("idle release: the waiting Sessions could not be read: %s", exc)
+
+
 async def attention_sleep_sweeper(
     shutdown_event: asyncio.Event,
     *,
@@ -643,6 +732,12 @@ async def attention_sleep_sweeper(
         except Exception as e:
             logger.warning("attention-sleep sweep error: %s", e)
 
+        # Idle stateless Sessions: their Pods are saved and released by the
+        # container idle release (its own switch, not workspace suspension's).
+        await _submit_idle_stateless_sessions(
+            dependencies, default_attention_minutes=int(ttl_minutes)
+        )
+
         try:
             await asyncio.wait_for(shutdown_event.wait(), timeout=float(interval_s))
             break
@@ -657,6 +752,7 @@ __all__ = [
     "ATTENTION_SLEEP_MINUTES",
     "SessionAttentionDependencies",
     "attention_sleep_sweeper",
+    "due_idle_release_session_ids",
     "thread_permission_notify_sweeper",
     "wake_after_permission_decision",
     "wake_stateless_after_permission_decision",

@@ -10,6 +10,7 @@ each new code path.
 
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import call as mock_call
 
 import pytest
 
@@ -476,6 +477,163 @@ class TestAttentionSleepSweeper:
 
         self.promote.assert_awaited_once_with(db, limit=50)
         end_thread_flow.assert_not_awaited()
+
+    # -- idle stateless Sessions (the container idle release) ------------------
+
+    @pytest.fixture
+    def due_sessions(self, monkeypatch):
+        due = AsyncMock(return_value=["thread-1", "thread-2"])
+        monkeypatch.setattr(session_attention, "due_idle_release_session_ids", due)
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", raising=False)
+        return due
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("suspension_enabled", [True, False])
+    async def test_sweeper_submits_idle_stateless_sessions_when_the_switch_is_on(
+        self, monkeypatch, due_sessions, suspension_enabled
+    ):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        db = _make_db(fetch=[])
+        svc = MagicMock()
+        svc.is_enabled = suspension_enabled
+        release = MagicMock()
+        release.submit_session = MagicMock(return_value=True)
+
+        await _run_one_sweep(
+            _attention_dependencies(
+                store=db,
+                workspace_suspension=svc,
+                idle_release_service=lambda: release,
+            )
+        )
+
+        due_sessions.assert_awaited_once_with(
+            db._fake_conn,
+            wait_seconds=900,
+            default_attention_minutes=session_attention.ATTENTION_SLEEP_MINUTES,
+            limit=3,
+        )
+        assert release.submit_session.call_args_list == [
+            mock_call("thread-1"),
+            mock_call("thread-2"),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_sweeper_submits_nothing_when_the_switch_is_off(
+        self, monkeypatch, due_sessions
+    ):
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        release = MagicMock()
+        svc = MagicMock()
+        svc.is_enabled = True
+
+        await _run_one_sweep(
+            _attention_dependencies(
+                store=_make_db(fetch=[]),
+                workspace_suspension=svc,
+                idle_release_service=lambda: release,
+            )
+        )
+
+        due_sessions.assert_not_awaited()
+        release.submit_session.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_sweeper_keeps_its_pinned_branch(self, monkeypatch, due_sessions):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        row = _stale_pinned_runtime_row()
+        db = _make_db(fetch=[row])
+        svc = MagicMock()
+        svc.is_enabled = True
+        end_thread_flow = AsyncMock(return_value={"status": "suspended"})
+        release = MagicMock()
+
+        await _run_one_sweep(
+            _attention_dependencies(
+                store=db,
+                workspace_suspension=svc,
+                thread_retirement_operations=lambda: MagicMock(
+                    end_thread_flow=end_thread_flow
+                ),
+                idle_release_service=lambda: release,
+            )
+        )
+
+        # The pinned query and the pinned retirement are as before.
+        (query, ttl), _ = db._fake_conn.fetch.await_args
+        assert "t.execution_lane <> 'stateless'" in query
+        assert ttl == session_attention.ATTENTION_SLEEP_MINUTES
+        end_thread_flow.assert_awaited_once_with(
+            str(row["id"]),
+            row,
+            permanent=False,
+            force=False,
+            expected_runtime_generation=str(row["runtime_generation"]),
+            expected_agent_id=str(row["agent_id"]),
+            expected_attach_token=str(row["runtime_attach_token"]),
+            settle_status="suspended",
+        )
+        # The Session branch ran on the same pass.
+        due_sessions.assert_awaited_once()
+        assert release.submit_session.call_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("provider", ["absent", "returns_none"])
+    async def test_sweeper_without_a_release_service_does_nothing_for_sessions(
+        self, monkeypatch, due_sessions, provider
+    ):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        svc = MagicMock()
+        svc.is_enabled = False
+        overrides = {"store": _make_db(fetch=[]), "workspace_suspension": svc}
+        if provider == "returns_none":
+            overrides["idle_release_service"] = lambda: None
+        # "absent": dependencies built without the new field.
+
+        await _run_one_sweep(_attention_dependencies(**overrides))
+
+        due_sessions.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_due_query_does_not_stop_the_sweeper(
+        self, monkeypatch, due_sessions, caplog
+    ):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        due_sessions.side_effect = RuntimeError("database unavailable")
+        release = MagicMock()
+        svc = MagicMock()
+        svc.is_enabled = False
+
+        await _run_one_sweep(
+            _attention_dependencies(
+                store=_make_db(fetch=[]),
+                workspace_suspension=svc,
+                idle_release_service=lambda: release,
+            )
+        )
+
+        release.submit_session.assert_not_called()
+        assert [
+            record.message
+            for record in caplog.records
+            if "idle release" in record.message
+        ] == [
+            "idle release: the waiting Sessions could not be read: database unavailable"
+        ]
+
+    def test_the_attention_provider_reads_the_built_release_service(self, monkeypatch):
+        """The attention sleeper starts before the release service is built:
+        its provider reads the application's service on every call."""
+        import orchestrator.main as om
+
+        resources = om.app.state.resources
+        attention = transport_composition.session_attention_dependencies(resources)
+        monkeypatch.setattr(resources, "container_idle_release", None)
+        assert attention.idle_release_service() is None
+        built = object()
+        monkeypatch.setattr(resources, "container_idle_release", built)
+        assert attention.idle_release_service() is built
 
 
 # ===========================================================================

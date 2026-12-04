@@ -11,10 +11,12 @@ real quiesce, its program or its remote command.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
 import logging
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -1504,3 +1506,116 @@ def test_a_cancelled_worker_never_keeps_a_taken_id(world, monkeypatch, steps):
     taken = run(scenario())
     if not taken:
         assert started == []
+
+
+# --- Sessions share the worker -------------------------------------------------
+
+THREAD_ID = str(uuid4())
+
+
+class SessionLockDB(FakeDB):
+    """The job store plus the Session's ensure lock, free or held elsewhere."""
+
+    def __init__(self, world, *, lock_free=True):
+        super().__init__(world)
+        self.lock_free = lock_free
+        self.lock_calls: list[tuple[str, bool]] = []
+
+    @contextlib.asynccontextmanager
+    async def stateless_session_workspace_ensure_lock(self, thread_id, *, wait=False):
+        self.lock_calls.append((thread_id, wait))
+        yield self.lock_free
+
+    async def get_thread(self, thread_id):  # pragma: no cover - never reached
+        raise AssertionError("a skipped Session release reads no thread")
+
+
+def session_service_for(world, *, db=None, session_retirement="operations"):
+    return ContainerIdleReleaseService(
+        db=db if db is not None else SessionLockDB(world),
+        provisioner=FakeProvisioner(world),
+        snapshot_service=FakeSnapshots(world),
+        suspension=FakeSuspension(world),
+        session_retirement=(
+            None
+            if session_retirement is None
+            else (lambda: SimpleNamespace(dependencies=object()))
+        ),
+    )
+
+
+def test_jobs_and_sessions_share_one_worker(world, monkeypatch):
+    service = session_service_for(world)
+    spans: list[tuple[str, str, float, float]] = []
+
+    async def recorded(kind, owner_id):
+        started = asyncio.get_running_loop().time()
+        await asyncio.sleep(0.02)
+        spans.append((kind, owner_id, started, asyncio.get_running_loop().time()))
+        return ReleaseOutcome("released", "ok")
+
+    monkeypatch.setattr(service, "release_job", lambda job_id: recorded("job", job_id))
+    monkeypatch.setattr(
+        service, "release_session", lambda thread_id: recorded("thread", thread_id)
+    )
+
+    async def scenario():
+        shutdown = asyncio.Event()
+        assert service.submit(JOB_ID)
+        assert service.submit_session(THREAD_ID)
+        # The same id in the other queue kind is another item.
+        assert service.submit_session(JOB_ID)
+        assert not service.submit_session(THREAD_ID)
+        worker = asyncio.create_task(service.run(shutdown))
+        while len(spans) < 3:
+            await asyncio.sleep(0.01)
+        shutdown.set()
+        await asyncio.wait_for(worker, timeout=1)
+
+    run(scenario())
+    assert [(kind, owner) for kind, owner, _, _ in spans] == [
+        ("job", JOB_ID),
+        ("thread", THREAD_ID),
+        ("thread", JOB_ID),
+    ]
+    # One release at a time: each starts after the one before it ended.
+    for (_, _, _, ended), (_, _, started, _) in zip(spans, spans[1:]):
+        assert started >= ended
+    # Every item left the queued set.
+    assert service.submit_session(THREAD_ID) is True
+
+
+@pytest.mark.parametrize(
+    "reason", ["switch_off", "store_unavailable", "not_configured", "busy"]
+)
+def test_release_session_skips(world, monkeypatch, reason):
+    protocol = []
+
+    async def reconcile(*args, **kwargs):  # pragma: no cover - never reached
+        protocol.append((args, kwargs))
+        raise AssertionError("a skipped Session release runs no protocol")
+
+    monkeypatch.setattr(
+        release_module, "reconcile_stateless_thread_retirement", reconcile
+    )
+    db = SessionLockDB(world, lock_free=reason != "busy")
+    service = session_service_for(
+        world,
+        db=db,
+        session_retirement=None if reason == "not_configured" else "operations",
+    )
+    if reason == "switch_off":
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    elif reason == "store_unavailable":
+        service._snapshot_service.available = False
+
+    outcome = run(service.release_session(THREAD_ID))
+
+    assert outcome == ReleaseOutcome("skipped", reason)
+    assert protocol == []
+    assert world.calls == []
+    # Only a release that got this far asked for the ensure lock, without waiting.
+    assert db.lock_calls == ([(THREAD_ID, False)] if reason == "busy" else [])
+    # A Session's release is never queued when the switch is off.
+    if reason == "switch_off":
+        assert service.submit_session(THREAD_ID) is False

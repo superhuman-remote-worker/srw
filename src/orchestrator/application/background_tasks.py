@@ -1129,17 +1129,23 @@ async def start_background_tasks(
             automatic_enabled=resources.settings.persistent_agent_reconciliation_enabled,
         )
     )
-    # Releases the workspaces of waiting jobs without a volume, one at a
-    # time: the workspace manager's tick queues them, this service's worker
-    # runs them. Both read CONTAINER_IDLE_RELEASE_ENABLED each time, so the
-    # worker starts whatever the switch says; while it is off nothing is
-    # queued and the worker only waits.
+    # Releases the workspaces of waiting jobs and stateless Sessions without
+    # a volume, one at a time: the workspace manager's tick queues the jobs,
+    # the attention sleeper the Sessions, this service's worker runs them.
+    # All read CONTAINER_IDLE_RELEASE_ENABLED each time, so the worker starts
+    # whatever the switch says; while it is off nothing is queued and the
+    # worker only waits.
     container_idle_release = ContainerIdleReleaseService(
         db=resources.postgres_db,
         provisioner=container_provisioner_module.container_provisioner,
         snapshot_service=snapshot_service_module.snapshot_service,
         suspension=workspace_suspension.workspace_suspension_service,
+        session_retirement=functools.partial(
+            controls_composition.thread_retirement_operations, resources
+        ),
     )
+    # The attention sleeper (started above) reads it through its provider.
+    resources.container_idle_release = container_idle_release
     lifecycle_reconciler.register(
         WorkspaceInstanceManager(
             container_provisioner=container_provisioner_module.container_provisioner,

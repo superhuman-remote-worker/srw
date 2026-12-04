@@ -5818,6 +5818,75 @@ class ContainerProvisioner:
         )
         return generation if deleted is True else None
 
+    async def prepare_stateless_workspace_restore_after_release(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        expected_runtime_incarnation: str,
+    ) -> str | None:
+        """Arm the restore of a Session whose Pod an idle release retired.
+
+        The release's settle deleted the Pod and kept its UID with the restore
+        marker. Once a message or a connection woke the Session, this arms a
+        ``restore`` creation that replaces exactly that UID, only when the Pod
+        is proven absent and the cleanup protocol settled that Pod's
+        suspension. The caller then clears the old runtime with
+        :meth:`finalize_stateless_workspace_recreation_deletion` and restores.
+        None otherwise, without any effect: an asleep (``suspended``) Session
+        is refused by the creation context and stays asleep.
+        """
+
+        if owner.kind != "session" or not self._k8s_available or self._db is None:
+            return None
+        try:
+            expected_runtime_incarnation = _canonical_runtime_uuid(
+                expected_runtime_incarnation,
+                label="stateless workspace runtime incarnation",
+            )
+        except ValueError:
+            return None
+        if (
+            await self.workspace_pod_authority(
+                owner,
+                expected_runtime_incarnation=expected_runtime_incarnation,
+            )
+            != "exact_absent"
+        ):
+            return None
+        if not isinstance(
+            await self.get_settled_workspace_suspension(
+                owner, expected_runtime_incarnation=expected_runtime_incarnation
+            ),
+            dict,
+        ):
+            return None
+        prepare_impl = getattr(
+            type(self._db), "prepare_stateless_thread_workspace_creation", None
+        )
+        if not callable(prepare_impl):
+            return None
+        plan = await prepare_impl(
+            self._db,
+            owner.id,
+            proposed_generation=str(uuid4()),
+            mode="restore",
+            expected_runtime_incarnation=expected_runtime_incarnation,
+        )
+        if (
+            not isinstance(plan, dict)
+            or plan.get("state") != "prepared"
+            or not isinstance(plan.get("creation"), dict)
+            or plan["creation"].get("attempted") is not False
+        ):
+            return None
+        try:
+            return _canonical_runtime_uuid(
+                plan["creation"].get("generation"),
+                label="stateless thread runtime generation",
+            )
+        except ValueError:
+            return None
+
     async def finalize_stateless_workspace_recreation_deletion(
         self,
         owner: WorkspaceOwner,

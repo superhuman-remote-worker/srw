@@ -340,6 +340,101 @@ def test_terminal_retirement_gate_refuses_a_live_pinned_thread():
     )
 
 
+def _retiring_session(status: str, disposition: str | None) -> dict[str, Any]:
+    """A stateless Session whose exact Pod is in its process stage at token 8.
+
+    ``disposition`` is the pending marker's (None: a marker without the key,
+    as End writes it).
+    """
+    runtime = "33333333-3333-4333-8333-333333333333"
+    fingerprint = "SHA256:" + ("A" * 43)
+    marker = {
+        "terminal_token": 8,
+        "claimant_quiesced": True,
+        "shell_retirement_required": True,
+        "resident_cleanup_required": True,
+        "residents_retired": False,
+        "remote_retired": False,
+        "permanent": False,
+        "workspace_absence_proven": False,
+        "workspace_generation": GENERATION,
+        "endpoint_generation": GENERATION,
+        "runtime_incarnation": runtime,
+        "host_key_fingerprint": fingerprint,
+    }
+    if disposition is not None:
+        marker["disposition"] = disposition
+    if disposition == "suspended":
+        marker["process_stage_started"] = True
+    metadata = {
+        "workspace_container": {
+            "status": "retiring_process_zero",
+            "provisioner": "k8s",
+            "pod_ip": "10.42.0.10",
+            "port": 30022,
+            "_canvas_workspace_generation": GENERATION,
+            "_runtime_incarnation": runtime,
+        },
+        "_workspace_binding": {
+            "generation": GENERATION,
+            "kind": "remote",
+            "backing_id": f"k8s-pod:agent-workspaces:{runtime}",
+            "ssh_host_key_fingerprint": fingerprint,
+        },
+        "_stateless_workspace_retirement_pending": True,
+        "_stateless_claim_retirement": marker,
+    }
+    return {
+        "id": THREAD_ID,
+        "status": status,
+        "execution_lane": "stateless",
+        "runtime_generation": GENERATION,
+        "metadata": metadata,
+    }
+
+
+def test_terminal_retirement_gate_admits_an_idle_release_of_a_suspended_session():
+    """An idle release stops the Pod's processes on a ``suspended`` Session:
+    its resident stage needs the same cloud-folder input End gets, or the
+    sidecars' flush is skipped before the Pod is captured and deleted."""
+    thread = _retiring_session("suspended", "suspended")
+    assert mounts._runtime_supports_terminal_rclone_retirement(
+        thread, thread["metadata"], terminal_token=8, dependencies=_deps()
+    )
+
+
+@pytest.mark.parametrize("disposition", [None, "ended"])
+def test_terminal_retirement_gate_refuses_a_suspended_session_whose_marker_says_ended(
+    disposition,
+):
+    thread = _retiring_session("suspended", disposition)
+    assert not mounts._runtime_supports_terminal_rclone_retirement(
+        thread, thread["metadata"], terminal_token=8, dependencies=_deps()
+    )
+
+
+@pytest.mark.parametrize("disposition", [None, "ended"])
+def test_terminal_retirement_gate_for_an_ended_session_is_unchanged(disposition):
+    thread = _retiring_session("ended", disposition)
+    dependencies = _deps()
+    assert mounts._runtime_supports_terminal_rclone_retirement(
+        thread, thread["metadata"], terminal_token=8, dependencies=dependencies
+    )
+    # Every other condition still refuses as before.
+    assert not mounts._runtime_supports_terminal_rclone_retirement(
+        thread, thread["metadata"], terminal_token=9, dependencies=dependencies
+    )
+    assert not mounts._runtime_supports_terminal_rclone_retirement(
+        {**thread, "execution_lane": "pinned"},
+        thread["metadata"],
+        terminal_token=8,
+        dependencies=dependencies,
+    )
+    assert not mounts._runtime_supports_terminal_rclone_retirement(
+        thread, thread["metadata"], terminal_token=8, dependencies=_deps(driver="sync")
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Mount naming + row builders
 # --------------------------------------------------------------------------- #

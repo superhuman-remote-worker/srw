@@ -28,6 +28,7 @@ from orchestrator.services.cloud_stage_authority import (
     _capture_cloud_stage_authority,
     _retirement_stage_event_from_receipt as retirement_stage_event_from_receipt,
 )
+from orchestrator.services.container_idle_settings import container_idle_wait_seconds
 from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
     WorkspaceCleanupOutcome,
@@ -325,12 +326,35 @@ def stateless_retirement_marker(thread: dict[str, Any]) -> dict[str, Any]:
     return marker
 
 
+def idle_release_stop_reason(thread: Mapping[str, Any] | None) -> str:
+    """Why a pending idle release of ``thread`` is no longer its own to go on.
+
+    ``taken_over`` once End or Delete owns the Session: the thread is gone or
+    ``ended``, or its pending marker says ``ended``. Otherwise
+    ``person_acted``: a message or a connection cancelled the release.
+    """
+
+    from shared.session_retirement import stateless_retirement_authority
+
+    if thread is None or thread.get("status") == "ended":
+        return "taken_over"
+    try:
+        marker = stateless_retirement_authority(thread_metadata_object(dict(thread)))
+    except RuntimeError:
+        marker = None
+    if marker is not None and (marker.get("disposition") or "ended") != "suspended":
+        return "taken_over"
+    return "person_acted"
+
+
 async def reconcile_stateless_thread_retirement(
     thread_id: str,
     *,
     force: bool,
     permanent: bool,
     dependencies: ThreadRetirementDependencies,
+    disposition: Literal["ended", "suspended"] = "ended",
+    store_answers: Callable[[], Awaitable[bool]] | None = None,
 ) -> dict[str, Any]:
     """Converge one already-serialized stateless terminal lifecycle.
 
@@ -339,7 +363,29 @@ async def reconcile_stateless_thread_retirement(
     The retained-attention variant leaves marker clearance to the full End
     funnel after its business stand-down. Every ambiguous boundary keeps the
     ended thread + closed queue marker for the same-token retry.
+
+    ``disposition="suspended"`` runs an idle release of a waiting Session's
+    Pod (never forced, never permanent) up to the point where its processes
+    are stopped: Begin answers ``busy`` with a reason instead of raising; the
+    preflight drives no creation or restore; before the resident stage the
+    release asks ``store_answers`` whether the snapshot store answers, and
+    goes on only through
+    :meth:`~orchestrator.database.postgres.PostgresDB.mark_stateless_thread_idle_release_process_stage`
+    (a store that does not answer cancels the release while the Pod still
+    serves). After the shell stage it returns ``quiesced`` with the marker's
+    token, Pod UID and host key; the caller captures, verifies, settles and
+    finishes. The release block and End's finish never run for it.
     """
+
+    if disposition not in ("ended", "suspended"):
+        raise ValueError("stateless retirement disposition is unknown")
+    idle_release = disposition == "suspended"
+    if idle_release and (force or permanent or store_answers is None):
+        raise ValueError(
+            "an idle release is neither forced nor permanent, and asks the "
+            "snapshot store first"
+        )
+    idle_wait_seconds = container_idle_wait_seconds() if idle_release else None
 
     postgres_db = dependencies.store
     agent_provisioner = dependencies.agent_provisioner
@@ -423,6 +469,10 @@ async def reconcile_stateless_thread_retirement(
         restore_pending = (
             preflight_thread.get("status") != "ended" and restore_required is True
         )
+        if idle_release and (creation_pending or restore_pending):
+            # An idle release never drives a creation or a restore: a Session
+            # whose workspace is not exactly Ready is left as it is.
+            return {"state": "busy", "reason": "not_releasable"}
         # The durable creation marker is the only authority that may bridge a
         # committed Kubernetes create and its exact UID publication. Markerless
         # historical rows remain fail-closed.
@@ -570,6 +620,14 @@ async def reconcile_stateless_thread_retirement(
 
     async def _begin_retirement(*, requested_force: bool) -> dict[str, Any]:
         try:
+            if idle_release:
+                # An idle release re-enters its own pending marker; it is
+                # never forced.
+                return await postgres_db.begin_stateless_thread_workspace_retirement(
+                    thread_id,
+                    disposition="suspended",
+                    idle_wait_seconds=idle_wait_seconds,
+                )
             return await postgres_db.begin_stateless_thread_workspace_retirement(
                 thread_id,
                 force=requested_force,
@@ -601,6 +659,8 @@ async def reconcile_stateless_thread_retirement(
     state = str(closure.get("state") or "")
     if state == "missing":
         return {"state": "missing"}
+    if state == "busy" and idle_release:
+        return {"state": "busy", "reason": str(closure.get("reason") or "busy")}
     if state == "busy":
         raise HTTPException(
             status_code=409,
@@ -909,6 +969,52 @@ async def reconcile_stateless_thread_retirement(
             )
         await asyncio.sleep(0.25)
 
+    if idle_release:
+        # The release's point of no return. Every path to the process stages
+        # passes the mark, which also revokes the Session's execution leases;
+        # its acknowledgements require it. Until it is set, a store that does
+        # not answer cancels the release and the Pod serves on.
+        from shared.session_retirement import stateless_retirement_authority
+
+        current = await postgres_db.get_thread(thread_id)
+        try:
+            pending = (
+                stateless_retirement_authority(thread_metadata_object(current))
+                if current is not None
+                else None
+            )
+        except RuntimeError:
+            pending = None
+        if not (
+            current is not None
+            and current.get("status") == "suspended"
+            and pending is not None
+            and pending.get("disposition") == "suspended"
+            and pending.get("terminal_token") == terminal_token
+        ):
+            return {"state": "cancelled", "reason": idle_release_stop_reason(current)}
+        if pending.get("process_stage_started") is not True:
+            if not await store_answers() and (
+                await postgres_db.cancel_stateless_thread_idle_release(
+                    thread_id,
+                    terminal_token=terminal_token,
+                    reason="store_unreachable",
+                )
+            ):
+                return {"state": "cancelled", "reason": "store_unreachable"}
+            # A refused cancel means the workspace no longer serves (its
+            # processes were stopped by another path): the release goes on,
+            # but only through its mark.
+            if not await postgres_db.mark_stateless_thread_idle_release_process_stage(
+                thread_id, terminal_token=terminal_token
+            ):
+                return {
+                    "state": "cancelled",
+                    "reason": idle_release_stop_reason(
+                        await postgres_db.get_thread(thread_id)
+                    ),
+                }
+
     terminal_cloud_mount_cfg: dict[str, Any] | None = None
     if closure.get("resident_cleanup_required") and not closure.get(
         "resident_acknowledged"
@@ -1161,6 +1267,15 @@ async def reconcile_stateless_thread_retirement(
             status_code=503,
             detail="Stateless retirement token changed before workspace release",
         )
+    if idle_release:
+        # The processes are stopped and acknowledged. The release service
+        # captures, verifies and settles the Pod itself, then finishes.
+        return {
+            "state": "quiesced",
+            "terminal_token": terminal_token,
+            "runtime_incarnation": release_authority.get("runtime_incarnation"),
+            "host_key_fingerprint": release_authority.get("host_key_fingerprint"),
+        }
     workspace = metadata.get("workspace_container") or {}
     marker = _stateless_retirement_marker(current)
     binding = metadata.get("_workspace_binding") or {}
@@ -3777,6 +3892,7 @@ __all__ = [
     "archive_and_cleanup_workspace",
     "detach_agent_session",
     "end_thread_flow",
+    "idle_release_stop_reason",
     "release_thread_resources",
     "reconcile_stateless_thread_retirement",
     "stateless_retirement_marker",

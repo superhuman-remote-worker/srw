@@ -326,6 +326,28 @@ async def _restore_snapshot_runtime(
             status="restoring" if restored else "failed",
         )
 
+    if (
+        authority == "exact_absent"
+        and stateless_creation_generation is None
+        and owner.kind == "session"
+    ):
+        # A Pod an idle release retired, after a message or a connection woke
+        # its Session: arm a restore that replaces exactly that UID, then
+        # clear the old runtime and restore, as below.
+        arm = getattr(
+            provisioner, "prepare_stateless_workspace_restore_after_release", None
+        )
+        if callable(arm):
+            try:
+                armed = await arm(
+                    owner,
+                    expected_runtime_incarnation=expected_runtime_incarnation,
+                )
+            except Exception:
+                armed = None
+            if isinstance(armed, str):
+                stateless_creation_generation = armed
+
     if authority == "exact_absent" and stateless_creation_generation is not None:
         finalize = getattr(
             provisioner, "finalize_stateless_workspace_recreation_deletion", None

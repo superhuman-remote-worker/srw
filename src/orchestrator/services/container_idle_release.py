@@ -34,6 +34,18 @@ time from a small queue (:meth:`ContainerIdleReleaseService.submit`). The
 release never calls ``WorkspaceInstanceManager.snapshot``,
 ``suspend_workspace`` or ``release_workspace``, and never reads or turns on
 the cleanup flag.
+
+A stateless Session's release (:meth:`ContainerIdleReleaseService.release_session`,
+queued by :meth:`~ContainerIdleReleaseService.submit_session` on the same
+worker) keeps its record on the thread instead: the stateless retirement
+protocol, run with ``disposition="suspended"`` under the Session's ensure
+lock, records it, fences the Session's queue and stops the Pod's processes
+after its process-stage mark; this service then captures, verifies and
+settles the Pod and finishes the release, which leaves the Session asleep
+(``suspended``, its workspace asleep with the restore marker). Before the
+mark a message, a connection or a store that does not answer cancels it;
+after the mark a failed step is retried by the next sweeper pass, and End or
+Delete can take the release over.
 """
 
 from __future__ import annotations
@@ -45,6 +57,8 @@ import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
+
+from fastapi import HTTPException
 
 from orchestrator.services.container_idle_release_store import (
     IDLE_RELEASE_STALE_SECONDS,
@@ -69,13 +83,19 @@ from orchestrator.services.container_provisioner import (
     WorkspaceTeardownIdentity,
 )
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
+from orchestrator.services.thread_retirement import (
+    idle_release_stop_reason,
+    reconcile_stateless_thread_retirement,
+)
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+from shared.session_retirement import stateless_retirement_authority
 
 logger = logging.getLogger(__name__)
 
 _TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
-# The queue carries the kind of owner, so Sessions can share it later.
+# The queue carries the kind of owner: jobs and Sessions share one worker.
 _JOB = "job"
+_THREAD = "thread"
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,14 +138,62 @@ def _release_settle_generation(intent: Any) -> int | None:
     return generation
 
 
-class ContainerIdleReleaseService:
-    """Releases the workspaces of waiting jobs, one at a time."""
+def _decoded_metadata(thread: dict) -> dict:
+    metadata = _decoded(thread.get("metadata"))
+    return metadata if isinstance(metadata, dict) else {}
 
-    def __init__(self, *, db, provisioner, snapshot_service, suspension) -> None:
+
+def _own_session_release(thread: dict | None) -> dict | None:
+    """The pending idle release of a ``suspended`` stateless Session, or None.
+
+    None also when End or Delete took the release over (its marker says
+    ``ended``) or the marker is malformed.
+    """
+    if (
+        thread is None
+        or thread.get("execution_lane") != "stateless"
+        or thread.get("status") != "suspended"
+    ):
+        return None
+    try:
+        marker = stateless_retirement_authority(_decoded_metadata(thread))
+    except RuntimeError:
+        return None
+    if marker is None or marker.get("disposition") != "suspended":
+        return None
+    return marker
+
+
+def _asleep_for(thread: dict, runtime_incarnation: str) -> bool:
+    """The workspace is asleep for exactly ``runtime_incarnation``."""
+    workspace = _decoded_metadata(thread).get("workspace_container")
+    return bool(
+        isinstance(workspace, dict)
+        and workspace.get("status") == "suspended"
+        and workspace.get("_snapshot_restore_required") is True
+        and workspace.get("_runtime_incarnation") == runtime_incarnation
+    )
+
+
+class ContainerIdleReleaseService:
+    """Releases the workspaces of waiting jobs and Sessions, one at a time."""
+
+    def __init__(
+        self,
+        *,
+        db,
+        provisioner,
+        snapshot_service,
+        suspension,
+        session_retirement: Callable[[], Any] | None = None,
+    ) -> None:
         self._db = db
         self._provisioner = provisioner
         self._snapshot_service = snapshot_service
         self._suspension = suspension
+        # A provider of the bound retirement operations
+        # (``ThreadRetirementOperations``), composed per call.
+        self._session_retirement = session_retirement
         self._queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue(
             maxsize=container_idle_release_max_per_tick()
         )
@@ -139,17 +207,26 @@ class ContainerIdleReleaseService:
         False when the switch is off, the job is already queued, or the
         queue is full.
         """
+        return self._submit(_JOB, job_id)
+
+    def submit_session(self, thread_id: str) -> bool:
+        """Queue a stateless Session for the worker, as :meth:`submit` a job."""
+        return self._submit(_THREAD, thread_id)
+
+    def _submit(self, kind: str, owner_id: str) -> bool:
         try:
             if not container_idle_release_enabled():
                 return False
-            item = (_JOB, str(job_id))
+            item = (kind, str(owner_id))
             if item in self._queued:
                 return False
             self._queue.put_nowait(item)
         except asyncio.QueueFull:
             return False
         except Exception:
-            logger.exception("Idle release of job %s could not be queued", job_id)
+            logger.exception(
+                "Idle release of %s %s could not be queued", kind, owner_id
+            )
             return False
         self._queued.add(item)
         return True
@@ -169,6 +246,8 @@ class ContainerIdleReleaseService:
             try:
                 if kind == _JOB:
                     await self.release_job(owner_id)
+                elif kind == _THREAD:
+                    await self.release_session(owner_id)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -531,6 +610,344 @@ class ContainerIdleReleaseService:
             runtime_incarnation=record.runtime_incarnation,
         )
         return _release_settle_generation(intent)
+
+    # --- a Session's release -------------------------------------------------
+
+    async def release_session(self, thread_id: str) -> ReleaseOutcome:
+        """Save an idle Session's home folder, verify it, and retire its Pod.
+
+        The switch is read here, once. Everything runs under the Session's
+        ensure lock, taken without waiting: End, Resume and the workspace
+        ensure take the same lock. Returns an outcome for anything but a
+        cancellation; an unexpected error is ``skipped`` /
+        ``error_<type>`` and writes nothing (the state it left is not known;
+        the next sweeper pass finds the release again).
+        """
+        thread_id = str(thread_id)
+        durations: dict[str, int] = {}
+        try:
+            return await self._release_session(thread_id, durations)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception(
+                "Idle release of Session %s stopped on an error", thread_id
+            )
+            return self._session_outcome(
+                thread_id, "skipped", "error_" + type(exc).__name__, durations
+            )
+
+    async def _release_session(
+        self, thread_id: str, durations: dict[str, int]
+    ) -> ReleaseOutcome:
+        if not container_idle_release_enabled():
+            return self._session_outcome(thread_id, "skipped", "switch_off", durations)
+        if not self._snapshot_service.is_available:
+            return self._session_outcome(
+                thread_id, "skipped", "store_unavailable", durations
+            )
+        operations = (
+            self._session_retirement() if self._session_retirement is not None else None
+        )
+        if operations is None:
+            return self._session_outcome(
+                thread_id, "skipped", "not_configured", durations
+            )
+        async with self._db.stateless_session_workspace_ensure_lock(
+            thread_id, wait=False
+        ) as owned:
+            if not owned:
+                return self._session_outcome(thread_id, "skipped", "busy", durations)
+            return await self._release_session_locked(thread_id, operations, durations)
+
+    async def _release_session_locked(
+        self, thread_id: str, operations: Any, durations: dict[str, int]
+    ) -> ReleaseOutcome:
+        thread = await self._db.get_thread(thread_id)
+        pending = _own_session_release(thread)
+        if (
+            pending is not None
+            and pending.get("process_stage_started") is True
+            and await self._session_settled(thread, pending.get("runtime_incarnation"))
+        ):
+            # Cut off after its settle (a restart): the Pod is gone and the
+            # workspace asleep; only the finish is owed. The protocol is not
+            # run, so nothing reads a Pod and nothing restores.
+            return await self._finish_session(
+                thread_id, pending["terminal_token"], durations
+            )
+
+        started = time.monotonic()
+        try:
+            result = await reconcile_stateless_thread_retirement(
+                thread_id,
+                force=False,
+                permanent=False,
+                dependencies=operations.dependencies,
+                disposition="suspended",
+                store_answers=self._store_answers(thread_id),
+            )
+        except HTTPException as exc:
+            durations["quiesce"] = _elapsed_ms(started)
+            logger.warning(
+                "Idle release of Session %s stopped in the protocol: %s %s",
+                thread_id,
+                exc.status_code,
+                exc.detail,
+            )
+            return await self._abandon_session(thread_id, "protocol_stage", durations)
+        durations["quiesce"] = _elapsed_ms(started)
+        state = result.get("state")
+        if state == "quiesced":
+            return await self._capture_and_settle_session(thread_id, result, durations)
+        if state in {"busy", "cancelled", "missing"}:
+            return self._session_outcome(
+                thread_id, "skipped", str(result.get("reason") or state), durations
+            )
+        return await self._abandon_session(
+            thread_id, str(result.get("reason") or "protocol_stage"), durations
+        )
+
+    async def _capture_and_settle_session(
+        self, thread_id: str, quiesced: dict, durations: dict[str, int]
+    ) -> ReleaseOutcome:
+        """Steps after the protocol stopped the Pod's processes; a failed one
+        keeps the Pod and the pending release for the next pass."""
+        owner = WorkspaceOwner.session(thread_id)
+        token = quiesced["terminal_token"]
+        runtime = str(quiesced.get("runtime_incarnation") or "")
+
+        # Host and port come only from a fresh attestation of the marker's Pod.
+        identity = await self._session_pod_identity(owner)
+        if (
+            identity is None
+            or not runtime
+            or identity.pod_uid != runtime
+            or identity.ssh_host_key_fingerprint != quiesced.get("host_key_fingerprint")
+            or not identity.pod_ip
+        ):
+            return await self._abandon_session(thread_id, "identity_changed", durations)
+
+        started = time.monotonic()
+        captured = await self._snapshot_service.capture_vm_snapshot(
+            job_id=thread_id,
+            ssh_host=identity.pod_ip,
+            ssh_port=identity.ssh_port,
+            source_type="pod",
+            entity_type="threads",
+            expected_host_key_fingerprint=identity.ssh_host_key_fingerprint,
+            strict_terminal=True,
+            capture_authority=self._session_capture_authority(thread_id, token),
+        )
+        durations["capture"] = _elapsed_ms(started)
+        if captured is not True:
+            return await self._abandon_session(thread_id, "capture_failed", durations)
+
+        written = await self._thread_snapshot_record(thread_id)
+        checksum = written.get("checksum_sha256")
+        if (
+            written.get("status") != "available"
+            or not isinstance(checksum, str)
+            or not checksum
+        ):
+            return await self._abandon_session(thread_id, "capture_failed", durations)
+        started = time.monotonic()
+        verified, why = await self._snapshot_service.verify_snapshot(
+            thread_id,
+            entity_type="threads",
+            deep=True,
+            expected_checksum_sha256=checksum,
+        )
+        durations["verify"] = _elapsed_ms(started)
+        if verified is not True:
+            logger.warning("Snapshot of Session %s did not verify: %s", thread_id, why)
+            return await self._abandon_session(thread_id, "verify_failed", durations)
+        current = await self._thread_snapshot_record(thread_id)
+        if (
+            current.get("status") != "available"
+            or current.get("checksum_sha256") != checksum
+        ):
+            return await self._abandon_session(thread_id, "snapshot_changed", durations)
+
+        # The settle cannot be undone: it runs only while the release is
+        # still this pass's. After a takeover the acknowledgements belong to
+        # End, which settles the Pod itself.
+        thread = await self._db.get_thread(thread_id)
+        if not self._session_release_is_current(thread, token):
+            return self._session_outcome(
+                thread_id, "skipped", idle_release_stop_reason(thread), durations
+            )
+        started = time.monotonic()
+        settled = await self._suspension.settle_container_suspension(
+            owner,
+            runtime_incarnation=runtime,
+            suspended_at=datetime.now(timezone.utc).isoformat(),
+            snapshot_restore_required=True,
+        )
+        durations["settle"] = _elapsed_ms(started)
+        if settled is not True and not await self._session_settled(
+            await self._db.get_thread(thread_id), runtime
+        ):
+            return await self._abandon_session(thread_id, "settle_failed", durations)
+        return await self._finish_session(thread_id, token, durations)
+
+    async def _finish_session(
+        self, thread_id: str, token: int, durations: dict[str, int]
+    ) -> ReleaseOutcome:
+        if await self._db.finish_stateless_thread_idle_release(
+            thread_id, terminal_token=token, durations_ms=durations
+        ):
+            return self._session_outcome(thread_id, "released", "ok", durations)
+        return await self._abandon_session(thread_id, "finish_failed", durations)
+
+    async def _abandon_session(
+        self, thread_id: str, reason: str, durations: dict[str, int]
+    ) -> ReleaseOutcome:
+        """Record that this pass gave up; the release stays pending.
+
+        Before the process stage nothing of the Pod was touched; after it
+        the next sweeper pass retries. A release that End or Delete took over
+        is not this service's any more: nothing is written
+        (``skipped`` / ``taken_over``). A release that never began (the
+        protocol stopped before its Begin) has nothing to record on.
+        """
+        thread = await self._db.get_thread(thread_id)
+        pending = _own_session_release(thread)
+        if (
+            pending is not None
+            and await self._db.record_stateless_thread_idle_release_outcome(
+                thread_id,
+                terminal_token=pending["terminal_token"],
+                outcome="abandoned",
+                reason=reason,
+                durations_ms=durations,
+            )
+        ):
+            return self._session_outcome(thread_id, "abandoned", reason, durations)
+        if pending is not None:
+            thread = await self._db.get_thread(thread_id)
+        if _own_session_release(thread) is None and (
+            idle_release_stop_reason(thread) == "taken_over"
+        ):
+            return self._session_outcome(
+                thread_id, "skipped", "taken_over", durations, not_dropped=reason
+            )
+        return self._session_outcome(thread_id, "abandoned", reason, durations)
+
+    async def _session_pod_identity(
+        self, owner: WorkspaceOwner
+    ) -> WorkspaceTeardownIdentity | None:
+        """The Pod's exact identity, address and host key; None when the Pod
+        is not the exact live one (replaced, gone, terminal or not ready)."""
+        try:
+            identity = await self._provisioner.capture_terminal_workspace_identity(
+                owner
+            )
+        except WorkspaceRuntimeAuthorityError as exc:
+            logger.info("Pod of Session %s cannot be attested: %s", owner.id, exc)
+            return None
+        return identity if isinstance(identity, WorkspaceTeardownIdentity) else None
+
+    async def _session_settled(self, thread: dict | None, runtime: Any) -> bool:
+        """The release's settle is done: the workspace is asleep for the Pod
+        and the cleanup protocol settled that Pod's suspension."""
+        if thread is None or not isinstance(runtime, str) or not runtime:
+            return False
+        if not _asleep_for(thread, runtime):
+            return False
+        settled = await self._provisioner.get_settled_workspace_suspension(
+            WorkspaceOwner.session(str(thread["id"])),
+            expected_runtime_incarnation=runtime,
+        )
+        return isinstance(settled, dict)
+
+    @staticmethod
+    def _session_release_is_current(thread: dict | None, token: int) -> bool:
+        """The pending release at ``token`` is still this service's and past
+        its process stage."""
+        pending = _own_session_release(thread)
+        return bool(
+            pending is not None
+            and pending.get("terminal_token") == token
+            and pending.get("process_stage_started") is True
+        )
+
+    def _session_capture_authority(
+        self, thread_id: str, token: int
+    ) -> Callable[[], Awaitable[bool]]:
+        """The authority for the capture: False when it cannot be read."""
+        logged = False
+
+        async def authority() -> bool:
+            nonlocal logged
+            try:
+                return self._session_release_is_current(
+                    await self._db.get_thread(thread_id), token
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if not logged:
+                    logged = True
+                    logger.warning(
+                        "Idle release of Session %s could not be read; "
+                        "the capture stops",
+                        thread_id,
+                        exc_info=True,
+                    )
+                return False
+
+        return authority
+
+    def _store_answers(self, thread_id: str) -> Callable[[], Awaitable[bool]]:
+        """Whether the snapshot store answers (Stage 3's reachability read).
+
+        A manifest or none is an answer; a store that cannot be reached, or
+        any other error of the read, is not. ``is_available`` is a startup
+        flag and does not notice a later outage.
+        """
+
+        async def answers() -> bool:
+            try:
+                await self._snapshot_service.get_manifest(
+                    thread_id, entity_type="threads", raise_unreachable=True
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Snapshot store did not answer for Session %s: %s",
+                    thread_id,
+                    type(exc).__name__,
+                )
+                return False
+            return True
+
+        return answers
+
+    async def _thread_snapshot_record(self, thread_id: str) -> dict:
+        thread = await self._db.get_thread(thread_id)
+        snapshot = _decoded_metadata(thread).get("snapshot") if thread else None
+        return snapshot if isinstance(snapshot, dict) else {}
+
+    @staticmethod
+    def _session_outcome(
+        thread_id: str,
+        state: str,
+        reason: str,
+        durations: dict[str, int],
+        *,
+        not_dropped: str | None = None,
+    ) -> ReleaseOutcome:
+        logger.info(
+            "Idle release of Session %s: %s (%s)%s, durations_ms=%s",
+            thread_id,
+            state,
+            reason,
+            f", not recorded as {not_dropped}" if not_dropped else "",
+            dict(durations),
+        )
+        return ReleaseOutcome(state, reason)
 
     # --- helpers ---------------------------------------------------------------
 

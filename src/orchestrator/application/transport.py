@@ -231,6 +231,8 @@ def session_attention_dependencies(
         ),
         notification_service=notification_service_module.notification_service,
         cockpit_url=magic_link_cockpit_url,
+        # Built by the background tasks after the attention sleeper starts.
+        idle_release_service=lambda: resources.container_idle_release,
     )
 
 
