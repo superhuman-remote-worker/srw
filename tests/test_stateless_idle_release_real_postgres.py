@@ -13,6 +13,7 @@ wake and the restore run their production code against the real schema.
 Nothing here runs a quiesce or sends a command to a Pod.
 """
 
+import asyncio
 import json
 from dataclasses import replace
 from datetime import datetime, timezone
@@ -26,11 +27,13 @@ import pytest
 from fastapi import HTTPException
 from kubernetes.client.exceptions import ApiException
 
+from agent.api import turn_executor as executor_module
 from orchestrator.services import agent_cloud_mounts
 from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services import stateless_input_admission
 from orchestrator.services import stateless_session_retirement as protocol
 from orchestrator.services import thread_retirement
+from orchestrator.services import thread_workspace_delivery as delivery
 from orchestrator.services.container_idle_release import (
     ContainerIdleReleaseService,
     ReleaseOutcome,
@@ -39,11 +42,18 @@ from orchestrator.services.session_attention import (
     IdleReleaseOffers,
     due_idle_release_session_ids,
 )
+from orchestrator.services.session_provisioner import ensure_session_workspace
+from orchestrator.services.session_runtime_identity import thread_accepts_runtime
 from orchestrator.services.snapshot_service import SnapshotStoreUnreachable
 from orchestrator.services.ssh_helpers import EXTRACT_HOME_REMOTE_CMD
 from orchestrator.services.stateless_input_admission import (
     StatelessInputDependencies,
     admit_stateless_input,
+)
+from orchestrator.services.stateless_workspace_scheduler import (
+    StatelessWorkspaceEnsureRegistry,
+    StatelessWorkspaceScheduleDependencies,
+    schedule_stateless_workspace_ensure,
 )
 from orchestrator.services.thread_retirement import (
     ThreadRetirementOperations,
@@ -54,6 +64,11 @@ from orchestrator.services.workspace_access_leases import (
     close_access_lease,
 )
 from orchestrator.services.workspace_lifecycle import EnsureOutcome
+from orchestrator.services.workspace_tier_policy import (
+    backend_from_override,
+    thread_workspace_backend,
+)
+from shared.run_queue import UNIT_KIND_SESSION_TURN, claim_unit
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
 from tests import test_stateless_failed_start_end_real_postgres as initial
 from tests import test_stateless_idle_release_protocol_real_postgres as idle_protocol
@@ -1572,3 +1587,576 @@ async def test_end_during_a_release_that_holds_the_lock_answers_a_refusal_that_c
     # The same End, once the release let the lock go.
     assert await end_resume.end(case, database) == {"status": "ended"}
     await assert_ended_from_the_released_pod(database, case)
+
+
+# A message during an idle release (Task 5). Before the release's mark (its
+# point of no return) the message gives the release back and is admitted as
+# for any waiting Session; after it the message is kept behind the release and
+# wakes the Session when the release has finished.
+
+CLAIMANT_POD = "srw-agent-stateless-c1"
+CLAIMANT_POD_UID = "11111111-2222-4333-8444-555555555555"
+
+
+async def send(database, case, content):
+    """A person's message through the production admission. Returns its
+    answer and the Sessions whose workspace ensure it scheduled."""
+    scheduled = []
+    answer = await admit_stateless_input(
+        await database.get_thread(case.thread_id),
+        content,
+        dependencies=StatelessInputDependencies(
+            store=database, schedule_stateless_workspace_ensure=scheduled.append
+        ),
+    )
+    return answer, scheduled
+
+
+async def human_messages(database, case):
+    return [
+        (row["seq"], row["content"])
+        for row in await database.fetch(
+            "SELECT seq, content FROM thread_messages "
+            "WHERE thread_id=$1::uuid AND role='human' ORDER BY seq",
+            case.thread_id,
+        )
+    ]
+
+
+async def assert_kept_behind_the_release(database, case, answer, scheduled, token):
+    """The message is accepted and stored; only the queue's input counter
+    moved: the Session still sleeps, its queue is still fenced at the
+    release's token, nothing was scheduled, and the release will wake it."""
+    *_, (seq, _content) = await human_messages(database, case)
+    assert answer["accepted"] is True
+    assert answer["queue"]["state"] == "done"
+    assert answer["queue"]["input_seq"] == seq
+    assert answer["queue"]["queue_depth"] == 1
+    assert answer["queue"]["pending_input"] is True
+    assert scheduled == []
+    thread, queue = await idle_protocol.rows(database, case)
+    assert thread["status"] == "suspended"
+    assert (queue["state"], queue["lease_token"], queue["input_seq"]) == (
+        "done",
+        token,
+        seq,
+    )
+    authority = metadata(thread)["_stateless_claim_retirement"]
+    assert authority["disposition"] == "suspended"
+    assert authority["process_stage_started"] is True
+    assert authority["wake_after_release"] is True
+    return seq
+
+
+def claimant_workspace_poll(database, case):
+    """The claimant's workspace poll (``GET /api/agents/threads/{id}/workspace``)
+    with the production single-flight scheduler and the production ensure:
+    the path by which a woken queue gets its workspace back. Each poll waits
+    for the ensure it scheduled."""
+    registry = StatelessWorkspaceEnsureRegistry()
+    schedule = partial(
+        schedule_stateless_workspace_ensure,
+        dependencies=StatelessWorkspaceScheduleDependencies(
+            store=database,
+            provisioner=case.provisioner,
+            suspension=case.suspension,
+            registry=registry,
+            ensure_session_workspace=ensure_session_workspace,
+        ),
+    )
+    dependencies = delivery.ThreadWorkspaceDeliveryDependencies(
+        store=database,
+        cloud_router=SimpleNamespace(active=SimpleNamespace(is_initialized=False)),
+        gitea_client=SimpleNamespace(),
+        container_provisioner=case.provisioner,
+        GrantDenied=RuntimeError,
+        LiteWorkspaceConfigError=ValueError,
+        backend_from_override=backend_from_override,
+        build_agent_cloud_mount=AsyncMock(return_value=None),
+        build_agent_cloud_sync=lambda *args, **kwargs: None,
+        build_protected_cloud_mount=lambda *args, **kwargs: None,
+        cloud_workspace_driver=lambda: "sync",
+        grant_violations_detail=lambda values: values,
+        inject_lite_workspace_config=lambda value, **kwargs: value,
+        inject_thread_dispatch_credentials=AsyncMock(
+            side_effect=lambda value, **kwargs: value
+        ),
+        protected_cloud_delivery_state=AsyncMock(return_value=("ready", None)),
+        protected_workspace_wait_payload=lambda **kwargs: kwargs,
+        require_pinned_status_identity=lambda: True,
+        resolve_session_config=AsyncMock(return_value=None),
+        resolve_thread_datasources=AsyncMock(return_value=[]),
+        resolve_thread_repositories=AsyncMock(return_value=[]),
+        revalidate_thread_project_ids=AsyncMock(return_value=[]),
+        ro_mount_matches_protected_selection=lambda *args, **kwargs: True,
+        schedule_stateless_workspace_ensure=schedule,
+        thread_accepts_runtime=thread_accepts_runtime,
+        thread_project_ids=AsyncMock(return_value=[]),
+        thread_workspace_backend=thread_workspace_backend,
+        virtual_workspace_rclone_spec=lambda: None,
+        vm_workspaces_on_pod_network=lambda: True,
+    )
+
+    async def poll():
+        payload = await delivery.agent_get_thread_workspace_locked(
+            case.thread_id, dependencies=dependencies
+        )
+        ensure = registry.get(case.thread_id)
+        if ensure is not None:
+            await ensure
+        return payload
+
+    return poll
+
+
+async def claim_the_woken_session(database, case, monkeypatch):
+    """The real claim of the Session's unit, then the claimant's workspace
+    poll until it hands over a ready Pod. Returns the claim, the poll's
+    answers and the input the executor answers for this claim, in order."""
+    async with database.acquire() as conn:
+        claim = await claim_unit(
+            conn,
+            unit_kind=UNIT_KIND_SESSION_TURN,
+            pod_name=CLAIMANT_POD,
+            affinity_grace_seconds=0.0,
+        )
+    assert claim is not None and str(claim.unit_id) == case.thread_id
+    poll = claimant_workspace_poll(database, case)
+    answers = []
+    for _ in range(10):
+        answers.append(await poll())
+        if answers[-1].get("status") == "ready" and answers[-1].get("pod_ip"):
+            break
+    executor = executor_module.StatelessTurnExecutor(
+        pod_name=CLAIMANT_POD, pod_uid=CLAIMANT_POD_UID
+    )
+    monkeypatch.setattr(
+        executor_module.StatelessTurnExecutor, "_db", property(lambda _: database)
+    )
+    delivered = await executor._fetch_pending_rows(case.thread_id, claim.consumed_seq)
+    return claim, answers, delivered
+
+
+async def assert_restored_from_the_snapshot(database, case, answers):
+    """The claim's ensure restored the Session's files into a new Pod, and
+    the claimant was handed that Pod only once it was restored."""
+    *waits, ready = answers
+    assert waits and all(answer["status"] != "ready" for answer in waits)
+    assert all(answer.get("pod_ip") is None for answer in waits)
+    new_pod = case.cluster.objects["pod"].metadata.uid
+    assert new_pod != case.pod_uid
+    assert ready["status"] == "ready"
+    assert ready["workspace_runtime_incarnation"] == new_pod
+    assert ready["pod_ip"] == case.cluster.objects["pod"].status.pod_ip
+    workspace = metadata(await database.get_thread(case.thread_id))[
+        "workspace_container"
+    ]
+    assert workspace["status"] == "ready"
+    assert workspace.get("_snapshot_restore_required") is not True
+    assert workspace["_runtime_incarnation"] == new_pod
+    case.suspension._extract_snapshot.assert_awaited_once()
+    extract = case.suspension._extract_snapshot.await_args
+    assert extract.args[0] == case.thread_id
+    assert extract.kwargs["entity_type"] == "threads"
+    assert extract.kwargs["remote_cmd"] == EXTRACT_HOME_REMOTE_CMD
+
+
+def with_ends_snapshot_service(case):
+    """End captures a live Pod through End's own snapshot fake (the one End's
+    tests use); the release's fake has only what the release calls."""
+    case.provisioner._snapshot_service = case.snapshots
+
+
+def wait_at(event_reached, go_on):
+    async def waits(*_args, **_kwargs):
+        event_reached.set()
+        await go_on.wait()
+        return None
+
+    return waits
+
+
+@pytest.mark.asyncio
+async def test_message_before_the_process_stage_cancels_the_release(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    marks = counting(
+        monkeypatch, database, "mark_stateless_thread_idle_release_process_stage"
+    )
+    at_store_check, go_on = asyncio.Event(), asyncio.Event()
+    case.release_snapshots.get_manifest.side_effect = wait_at(at_store_check, go_on)
+    release = asyncio.create_task(case.service.release_session(case.thread_id))
+    await asyncio.wait_for(at_store_check.wait(), timeout=30)
+    begun = metadata(await database.get_thread(case.thread_id))
+    assert begun["_stateless_claim_retirement"]["process_stage_started"] is False
+    release_id = begun["idle_release"]["release_id"]
+
+    answer, scheduled = await send(database, case, "are you still there?")
+
+    # Admitted as for any waiting Session: the status a message leaves on a
+    # waiting Session, the queue revived, the ensure scheduled.
+    assert answer["accepted"] is True
+    assert answer["queue"]["state"] == "queued"
+    assert scheduled == [case.thread_id]
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] == "awaiting_user"
+    state = metadata(thread)
+    assert_no_pending_release(state)
+    assert state["last_idle_release"] == {
+        "release_id": release_id,
+        "outcome": "cancelled",
+        "reason": "person_message",
+        "finished_at": state["last_idle_release"]["finished_at"],
+        "durations_ms": {},
+    }
+    assert state["workspace_container"]["status"] == "ready"
+    assert await queue_state(database, case) == "queued"
+
+    go_on.set()
+    assert await asyncio.wait_for(release, timeout=60) == ReleaseOutcome(
+        "skipped", "person_acted"
+    )
+
+    # The release never reached its mark: nothing was stopped or deleted.
+    assert marks == []
+    assert case.process_stage == []
+    assert case.pod_deletes == []
+    case.release_snapshots.capture_vm_snapshot.assert_not_awaited()
+    state = metadata(await database.get_thread(case.thread_id))
+    assert_no_pending_release(state)
+    assert state["last_idle_release"]["reason"] == "person_message"
+    assert case.cluster.objects["pod"].metadata.uid == case.pod_uid
+    # No pending key is left behind: a later End works.
+    with_ends_snapshot_service(case)
+    assert await end_or_delete(database, case, permanent=False, force=True) == {
+        "status": "ended"
+    }
+    ended = metadata(await database.get_thread(case.thread_id))
+    assert ended["_stateless_workspace_retirement_settled"]["runtime_incarnation"] == (
+        case.pod_uid
+    )
+
+
+@pytest.mark.asyncio
+async def test_message_after_the_process_stage_is_kept_and_wakes(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    at_capture, go_on = asyncio.Event(), asyncio.Event()
+    case.release_snapshots.during_capture = wait_at(at_capture, go_on)
+    release = asyncio.create_task(case.service.release_session(case.thread_id))
+    await asyncio.wait_for(at_capture.wait(), timeout=30)
+    during = metadata(await database.get_thread(case.thread_id))
+    token = during["_stateless_claim_retirement"]["terminal_token"]
+    assert during["_stateless_claim_retirement"]["process_stage_started"] is True
+    assert during["workspace_container"]["status"] == "retiring_process_zero"
+
+    answer, scheduled = await send(database, case, "one more thing")
+
+    seq = await assert_kept_behind_the_release(database, case, answer, scheduled, token)
+    assert (
+        metadata(await database.get_thread(case.thread_id))["workspace_container"][
+            "status"
+        ]
+        == "retiring_process_zero"
+    )
+    assert case.pod_deletes == []
+
+    go_on.set()
+    assert await asyncio.wait_for(release, timeout=60) == ReleaseOutcome(
+        "released", "ok"
+    )
+
+    thread, queue = await idle_protocol.rows(database, case)
+    assert thread["status"] == "created"
+    assert queue["state"] == "queued"
+    state = metadata(thread)
+    assert_no_pending_release(state)
+    assert state["last_idle_release"]["outcome"] == "released"
+    # The finish leaves the asleep workspace for the claim's ensure.
+    assert state["workspace_container"]["status"] == "suspended"
+    assert state["workspace_container"]["_snapshot_restore_required"] is True
+    assert case.pod_deletes == [case.pod_uid]
+    case.suspension._extract_snapshot.assert_not_awaited()
+
+    claim, answers, delivered = await claim_the_woken_session(
+        database, case, monkeypatch
+    )
+
+    await assert_restored_from_the_snapshot(database, case, answers)
+    assert claim.input_seq == seq
+    assert [(row["seq"], row["content"]) for row in delivered] == [
+        (seq, "one more thing")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_message_after_the_mark_is_kept_when_the_record_still_says_ready(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    token = (await idle_protocol.begin_idle(database, case))["terminal_token"]
+    assert await database.mark_stateless_thread_idle_release_process_stage(
+        case.thread_id, terminal_token=token
+    )
+    # The Pod terminated by itself: no process stage recorded process zero,
+    # so the workspace record still says ready. The marker decides.
+    pod_died(case, "terminal")
+    assert (
+        metadata(await database.get_thread(case.thread_id))["workspace_container"][
+            "status"
+        ]
+        == "ready"
+    )
+    workspace_before = metadata(await database.get_thread(case.thread_id))[
+        "workspace_container"
+    ]
+
+    answer, scheduled = await send(database, case, "hello?")
+
+    await assert_kept_behind_the_release(database, case, answer, scheduled, token)
+    assert (
+        metadata(await database.get_thread(case.thread_id))["workspace_container"]
+        == workspace_before
+    )
+    assert case.pod_deletes == []
+
+
+@pytest.mark.asyncio
+async def test_message_after_a_failed_capture_is_kept_and_wakes_after_the_retry(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    case.release_snapshots.capture_answers = [False]
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "abandoned", "capture_failed"
+    )
+    token = metadata(await database.get_thread(case.thread_id))[
+        "_stateless_claim_retirement"
+    ]["terminal_token"]
+
+    answer, scheduled = await send(database, case, "did that work?")
+
+    seq = await assert_kept_behind_the_release(database, case, answer, scheduled, token)
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+    thread, queue = await idle_protocol.rows(database, case)
+    assert (thread["status"], queue["state"]) == ("created", "queued")
+
+    claim, answers, delivered = await claim_the_woken_session(
+        database, case, monkeypatch
+    )
+
+    await assert_restored_from_the_snapshot(database, case, answers)
+    assert claim.input_seq == seq
+    # Delivered once: one stored message, answered once by this claim.
+    assert await human_messages(database, case) == [(seq, "did that work?")]
+    assert [(row["seq"], row["content"]) for row in delivered] == [
+        (seq, "did that work?")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_message_wakes_a_session_whose_release_is_pending_after_a_failure(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    case.release_snapshots.capture_answers = [False]
+    deletes_seen_by_captures = []
+
+    async def capture_sees_the_deletes():
+        deletes_seen_by_captures.append(list(case.pod_deletes))
+
+    case.release_snapshots.during_capture = capture_sees_the_deletes
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "abandoned", "capture_failed"
+    )
+    await send(database, case, "ping")
+    # The message kept the Pod as the failed capture left it.
+    assert case.pod_deletes == []
+    assert case.cluster.objects["pod"].metadata.uid == case.pod_uid
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+
+    # The Pod was deleted once, after the capture that succeeded.
+    assert deletes_seen_by_captures == [[], []]
+    assert case.release_snapshots.capture_vm_snapshot.await_count == 2
+    assert case.pod_deletes == [case.pod_uid]
+    # The Session is usable: its claim gets the restored workspace.
+    claim, answers, delivered = await claim_the_woken_session(
+        database, case, monkeypatch
+    )
+    await assert_restored_from_the_snapshot(database, case, answers)
+    assert [row["content"] for row in delivered] == ["ping"]
+
+
+@pytest.mark.asyncio
+async def test_two_messages_during_a_release_keep_their_order(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    case.release_snapshots.capture_answers = [False]
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "abandoned", "capture_failed"
+    )
+    token = metadata(await database.get_thread(case.thread_id))[
+        "_stateless_claim_retirement"
+    ]["terminal_token"]
+
+    first, first_scheduled = await send(database, case, "first")
+    first_seq = await assert_kept_behind_the_release(
+        database, case, first, first_scheduled, token
+    )
+    second, second_scheduled = await send(database, case, "second")
+    second_seq = await assert_kept_behind_the_release(
+        database, case, second, second_scheduled, token
+    )
+    assert first_seq < second_seq
+    assert second["turn_id"] == first["turn_id"] + 1
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+    claim, answers, delivered = await claim_the_woken_session(
+        database, case, monkeypatch
+    )
+
+    await assert_restored_from_the_snapshot(database, case, answers)
+    assert claim.input_seq == second_seq
+    assert [(row["seq"], row["content"]) for row in delivered] == [
+        (first_seq, "first"),
+        (second_seq, "second"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_message_to_a_release_cut_off_between_settle_and_finish_wakes(
+    database, actor, monkeypatch
+):
+    case = await settled_before_its_finish(database, actor, monkeypatch)
+    token = metadata(await database.get_thread(case.thread_id))[
+        "_stateless_claim_retirement"
+    ]["terminal_token"]
+    # The settle comes only after the capture wrote and verified the
+    # Session's snapshot record.
+    await database.merge_thread_snapshot_context(
+        case.thread_id, {"status": "available", "checksum_sha256": CHECKSUM}
+    )
+
+    answer, scheduled = await send(database, case, "back again")
+
+    seq = await assert_kept_behind_the_release(database, case, answer, scheduled, token)
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+    thread, queue = await idle_protocol.rows(database, case)
+    assert (thread["status"], queue["state"]) == ("created", "queued")
+    assert_no_pending_release(metadata(thread))
+
+    claim, answers, delivered = await claim_the_woken_session(
+        database, case, monkeypatch
+    )
+
+    await assert_restored_from_the_snapshot(database, case, answers)
+    assert claim.input_seq == seq
+    assert await human_messages(database, case) == [(seq, "back again")]
+    assert [(row["seq"], row["content"]) for row in delivered] == [(seq, "back again")]
+
+
+async def message_kept_behind_a_failed_capture(database, actor, monkeypatch):
+    case = await idle_case(database, actor, monkeypatch)
+    case.release_snapshots.capture_answers = [False]
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "abandoned", "capture_failed"
+    )
+    case.token = metadata(await database.get_thread(case.thread_id))[
+        "_stateless_claim_retirement"
+    ]["terminal_token"]
+    answer, scheduled = await send(database, case, "wait for me")
+    case.kept_seq = await assert_kept_behind_the_release(
+        database, case, answer, scheduled, case.token
+    )
+    return case
+
+
+@pytest.mark.asyncio
+async def test_end_without_force_is_refused_while_a_message_waits_behind_a_release(
+    database, actor, monkeypatch
+):
+    case = await message_kept_behind_a_failed_capture(database, actor, monkeypatch)
+    before = await idle_protocol.rows(database, case)
+
+    with pytest.raises(HTTPException) as busy:
+        await end_resume.end(case, database)
+
+    assert busy.value.status_code == 409
+    assert busy.value.detail["code"] == "stateless_end_busy"
+    # The release is still pending and the message still kept.
+    assert await idle_protocol.rows(database, case) == before
+    assert await human_messages(database, case) == [(case.kept_seq, "wait for me")]
+    assert case.pod_deletes == []
+
+
+@pytest.mark.asyncio
+async def test_forced_end_takes_over_a_release_with_a_kept_message(
+    database, actor, monkeypatch
+):
+    case = await message_kept_behind_a_failed_capture(database, actor, monkeypatch)
+    with_ends_snapshot_service(case)
+
+    assert await end_or_delete(database, case, permanent=False, force=True) == {
+        "status": "ended"
+    }
+
+    thread, queue = await idle_protocol.rows(database, case)
+    assert thread["status"] == "ended"
+    state = metadata(thread)
+    assert_no_pending_release(state)
+    assert state["_stateless_workspace_retirement_settled"]["terminal_token"] == (
+        case.token
+    )
+    record = state["last_idle_release"]
+    assert (record["outcome"], record["reason"]) == ("ended", "end")
+    assert case.pod_deletes == [case.pod_uid]
+    # End leaves pending input where it is, as for any Session it ends: the
+    # kept message stays stored and unanswered on the fenced queue...
+    assert await human_messages(database, case) == [(case.kept_seq, "wait for me")]
+    assert (queue["state"], queue["lease_token"], queue["input_seq"]) == (
+        "done",
+        case.token,
+        case.kept_seq,
+    )
+    assert queue["consumed_seq"] is None or queue["consumed_seq"] < case.kept_seq
+    # ...and Resume revives the queue for it.
+    assert await initial.resume_case(database, case, actor) == {
+        "status": "created",
+        "thread_id": case.thread_id,
+    }
+    assert await queue_state(database, case) == "queued"
+
+
+@pytest.mark.asyncio
+async def test_message_during_an_end_is_still_refused(database, actor, monkeypatch):
+    case = await idle_case(database, actor, monkeypatch)
+
+    async def unavailable(*_args, **_kwargs):
+        raise protocol.ShellRetirementUnavailable("the Pod does not answer")
+
+    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", unavailable)
+    with pytest.raises(HTTPException) as soft:
+        await end_resume.end(case, database)
+    assert soft.value.status_code == 503
+    before = await idle_protocol.rows(database, case)
+    assert before[0]["status"] == "ended"
+    assert "disposition" not in metadata(before[0])["_stateless_claim_retirement"]
+
+    with pytest.raises(HTTPException) as refused:
+        await send(database, case, "hello?")
+
+    assert refused.value.status_code == 409
+    assert await idle_protocol.rows(database, case) == before
+    assert await human_messages(database, case) == []

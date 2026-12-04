@@ -21,8 +21,30 @@ from orchestrator.services.model_availability import (
     unavailable_slots,
 )
 from orchestrator.services.session_class_policy import require_stateless_workspace
+from orchestrator.services.stateless_workspace_gate import thread_metadata_object
+from shared.session_retirement import (
+    CLAIM_RETIREMENT_KEY,
+    WORKSPACE_RETIREMENT_PENDING_KEY,
+    stateless_retirement_authority,
+)
 
 logger = logging.getLogger(__name__)
+
+_LOCKED_THREAD_SQL = (
+    "SELECT id, user_id, execution_lane, agent_id, status, "
+    "       total_turns, metadata, conversation_revision "
+    "FROM threads WHERE id = $1 FOR UPDATE"
+)
+
+# A message kept behind an idle release past its process stage advances only
+# the input counter of the release's fenced queue; the release's finish
+# revives the queue for it.
+_KEEP_INPUT_BEHIND_RELEASE_SQL = """
+UPDATE run_queue
+   SET input_seq = GREATEST(COALESCE(input_seq, 0), $2::bigint)
+ WHERE unit_id = $1::uuid AND unit_kind = 'session_turn' AND state = 'done'
+RETURNING state
+"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +125,39 @@ async def refuse_unavailable_session_models(
     )
 
 
+def _pending_idle_release(thread: dict) -> dict[str, Any] | None:
+    """The pending idle release of a ``suspended`` Session, or None.
+
+    Decided by the pending marker alone, never by the workspace record. A
+    ``suspended`` Session whose pending marker is malformed or is not an idle
+    release's is not admitted: its queue stays fenced.
+    """
+    metadata = thread_metadata_object(thread)
+    if (
+        WORKSPACE_RETIREMENT_PENDING_KEY not in metadata
+        and CLAIM_RETIREMENT_KEY not in metadata
+    ):
+        return None
+    try:
+        marker = stateless_retirement_authority(metadata)
+    except RuntimeError:
+        marker = None
+    if (
+        marker is None
+        or marker.get("disposition") != "suspended"
+        or marker["terminal_token"] <= 0
+        or type(marker.get("process_stage_started")) is not bool
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Thread is not currently accepting stateless input "
+                f"(status={thread.get('status') or 'unknown'})"
+            ),
+        )
+    return marker
+
+
 async def admit_stateless_input(
     thread: dict,
     content: str,
@@ -129,6 +184,14 @@ async def admit_stateless_input(
     input on ``'parked'`` without reviving it (explicit unpark only). No
     separate ``enqueue_unit`` call is needed: every branch leaves the unit
     queued, leased-with-watermark, or deliberately parked.
+
+    A ``suspended`` Session with a pending idle release is decided by the
+    release's marker. Before the release's process stage the message cancels
+    the release in this transaction and is admitted as for a waiting Session.
+    After it the Pod can only be captured and deleted: the message is kept
+    behind the release (stored, the fenced queue's input counter advanced,
+    the release asked to wake the Session when it finishes) and nothing is
+    woken or scheduled now.
     """
     from shared.row_identity import _coerce_row_id
     from orchestrator.services.stateless_queue_state import (
@@ -158,12 +221,7 @@ async def admit_stateless_input(
 
     async with dependencies.store.acquire() as conn:
         async with conn.transaction():
-            locked_thread = await conn.fetchrow(
-                "SELECT id, user_id, execution_lane, agent_id, status, "
-                "       total_turns, metadata, conversation_revision "
-                "FROM threads WHERE id = $1 FOR UPDATE",
-                thread_id,
-            )
+            locked_thread = await conn.fetchrow(_LOCKED_THREAD_SQL, thread_id)
             if (
                 locked_thread is None
                 or str(locked_thread["execution_lane"] or "") != LANE_STATELESS
@@ -205,8 +263,38 @@ async def admit_stateless_input(
                         f"(status={locked_status or 'unknown'})"
                     ),
                 )
-            needs_workspace_ensure = locked_backend == "sandbox"
-            if locked_status == "suspended":
+            release = (
+                _pending_idle_release(locked_thread_dict)
+                if locked_status == "suspended"
+                else None
+            )
+            keep_behind_release = False
+            if release is not None and release["process_stage_started"] is False:
+                # Before its point of no return the release has touched
+                # nothing: give it back, then admit as for a waiting Session.
+                if not await dependencies.store.cancel_stateless_thread_idle_release(
+                    thread_id,
+                    terminal_token=release["terminal_token"],
+                    reason="person_message",
+                    conn=conn,
+                ):
+                    raise RuntimeError(
+                        "stateless idle release cancel lost thread authority"
+                    )
+                locked_thread = await conn.fetchrow(_LOCKED_THREAD_SQL, thread_id)
+                if locked_thread is None:
+                    raise RuntimeError("stateless idle release cancel lost its row")
+                locked_status = str(locked_thread["status"] or "")
+                if locked_status != "awaiting_user":
+                    raise RuntimeError(
+                        "stateless idle release cancel left an unexpected status"
+                    )
+            elif release is not None:
+                keep_behind_release = True
+            needs_workspace_ensure = (
+                locked_backend == "sandbox" and not keep_behind_release
+            )
+            if locked_status == "suspended" and not keep_behind_release:
                 # Wake and enqueue are one lifecycle transaction. Workspace
                 # restore remains a post-commit side effect, but no claimant
                 # can observe a runnable queue paired with a still-suspended
@@ -252,13 +340,28 @@ async def admit_stateless_input(
                 thread_id,
                 turn_number,
             )
-            state = await record_input_seq(
-                conn,
-                unit_id=thread_id,
-                unit_kind=UNIT_KIND_SESSION_TURN,
-                input_seq=int(seq),
-                fair_key=fair_key,
-            )
+            if keep_behind_release:
+                if not await dependencies.store.set_stateless_thread_idle_release_wake(
+                    conn, thread_id, terminal_token=release["terminal_token"]
+                ):
+                    raise RuntimeError(
+                        "stateless idle release wake lost thread authority"
+                    )
+                state = await conn.fetchval(
+                    _KEEP_INPUT_BEHIND_RELEASE_SQL, thread_id, int(seq)
+                )
+                if state is None:
+                    raise RuntimeError(
+                        "stateless idle release lost its fenced session queue"
+                    )
+            else:
+                state = await record_input_seq(
+                    conn,
+                    unit_id=thread_id,
+                    unit_kind=UNIT_KIND_SESSION_TURN,
+                    input_seq=int(seq),
+                    fair_key=fair_key,
+                )
 
         if needs_workspace_ensure:
             # Queue admission commits before this side effect. The claimant may
