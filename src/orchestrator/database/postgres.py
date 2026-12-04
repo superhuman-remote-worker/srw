@@ -50219,11 +50219,13 @@ class PostgresDB:
     ) -> bool:
         """Give a release up before its process stage; the Session waits again.
 
-        The queue row stays ``done`` at the release's token, so input admission
-        revives it as for any idle Session. False once the process stage has
-        started, once the workspace has left ``ready`` or its residents were
-        retired (whoever did it: that is the point of no return), or when no
-        such release is pending.
+        Before its mark the release has touched nothing of the workspace, so
+        the cancel gives back exactly the state the Session would have without
+        a release, whatever the workspace record says by then: it reads only
+        the marker. The queue row stays ``done`` at the release's token, so
+        input admission revives it as for any idle Session. False once the
+        process stage has started (the point of no return), or when no such
+        release is pending (End or Delete took it over).
         """
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("an idle release cancel names its reason")
@@ -50237,15 +50239,6 @@ class PostgresDB:
                 )
                 marker = _pending_idle_release_marker(row, terminal_token)
                 if marker is None or marker["process_stage_started"] is not False:
-                    return False
-                workspace = _strict_json_object(
-                    row["metadata"], label="thread metadata"
-                ).get("workspace_container")
-                if (
-                    not isinstance(workspace, dict)
-                    or workspace.get("status") != "ready"
-                    or marker.get("residents_retired") is True
-                ):
                     return False
                 updated = await connection.fetchval(
                     """

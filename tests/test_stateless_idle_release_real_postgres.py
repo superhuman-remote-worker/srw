@@ -15,12 +15,14 @@ Nothing here runs a quiesce or sends a command to a Pod.
 
 import json
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from kubernetes.client.exceptions import ApiException
 
 from orchestrator.services import agent_cloud_mounts
 from orchestrator.services import stateless_input_admission
@@ -48,7 +50,10 @@ from orchestrator.services.workspace_lifecycle import EnsureOutcome
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
 from tests import test_stateless_idle_release_protocol_real_postgres as idle_protocol
 from tests import test_stateless_workspace_continuation_real_postgres as continuation
-from tests.test_workspace_pull_failure_real_postgres import _precondition
+from tests.test_workspace_pull_failure_real_postgres import (
+    NeverPullingCluster,
+    _precondition,
+)
 
 actor = continuation.actor
 database = continuation.database
@@ -580,7 +585,7 @@ async def waited(database, case, hours):
     return case
 
 
-async def due(database, *, limit, offered=()):
+async def due(database, *, limit, offered=(), begin_new=True):
     async with database.acquire() as conn:
         return await due_idle_release_session_ids(
             conn,
@@ -588,6 +593,7 @@ async def due(database, *, limit, offered=()):
             default_attention_minutes=60,
             limit=limit,
             offered=offered,
+            begin_new=begin_new,
         )
 
 
@@ -749,9 +755,7 @@ async def test_a_release_taken_over_before_its_settle_stops(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "path", ["first_pass", "cancel_refused", "retry_after_a_failed_process_stage"]
-)
+@pytest.mark.parametrize("path", ["first_pass", "retry_after_a_failed_process_stage"])
 async def test_the_process_stage_never_runs_without_the_mark(
     database, actor, monkeypatch, path
 ):
@@ -761,17 +765,6 @@ async def test_the_process_stage_never_runs_without_the_mark(
         monkeypatch,
         fail_first=path == "retry_after_a_failed_process_stage",
     )
-    if path == "cancel_refused":
-        # The finalizer path records process zero on its own, then the store
-        # does not answer: the cancel is refused (the workspace no longer
-        # serves), so the release goes on only through its mark.
-        async def store_down_after_process_zero(*_args, **_kwargs):
-            assert await database.record_stateless_thread_workspace_process_zero(
-                case.thread_id, runtime_incarnation=case.pod_uid
-            )
-            raise SnapshotStoreUnreachable("down")
-
-        case.release_snapshots.get_manifest.side_effect = store_down_after_process_zero
 
     outcome = await case.service.release_session(case.thread_id)
 
@@ -788,11 +781,314 @@ async def test_the_process_stage_never_runs_without_the_mark(
     expected_calls = 2 if path == "retry_after_a_failed_process_stage" else 1
     assert len(case.process_stage) == expected_calls
     assert all(call.marked is True for call in case.process_stage)
-    if path == "cancel_refused":
-        case.release_snapshots.get_manifest.assert_awaited_once()
-        assert (
-            metadata(await database.get_thread(case.thread_id))["last_idle_release"][
-                "outcome"
-            ]
-            == "released"
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_does_not_answer_never_reaches_the_mark(
+    database, actor, monkeypatch
+):
+    """End takes the release over between the store check and the cancel: the
+    cancel is refused, and the pass ends there; it never marks."""
+    case = await idle_case(database, actor, monkeypatch)
+    marks = counting(
+        monkeypatch, database, "mark_stateless_thread_idle_release_process_stage"
+    )
+
+    async def end_takes_over_then_the_store_is_down(*_args, **_kwargs):
+        closure = await database.begin_stateless_thread_workspace_retirement(
+            case.thread_id, force=False, permanent=False
         )
+        assert closure["state"] == "closed"
+        raise SnapshotStoreUnreachable("down")
+
+    case.release_snapshots.get_manifest.side_effect = (
+        end_takes_over_then_the_store_is_down
+    )
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "taken_over"
+    )
+
+    assert marks == []
+    assert case.process_stage == []
+    case.release_snapshots.capture_vm_snapshot.assert_not_awaited()
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] == "ended"
+    state = metadata(thread)
+    assert state["_stateless_claim_retirement"]["disposition"] == "ended"
+    assert state["last_idle_release"]["outcome"] == "ended"
+    assert case.pod_deletes == []
+
+
+# --- Rule (i): before the mark, the Pod is the exact live one ----------------
+
+
+def _pod(case):
+    return case.cluster.objects["pod"]
+
+
+def _terminated():
+    return SimpleNamespace(
+        waiting=None,
+        running=None,
+        terminated=SimpleNamespace(exit_code=137, reason="Evicted", started_at=None),
+    )
+
+
+def pod_died(case, how):
+    """The Session's Pod while the Session waited, as Kubernetes shows it."""
+    if how == "terminal":
+        # Evicted: Failed, every container terminated; the finalizer keeps
+        # the object. Its containers as the Kubernetes client gives them
+        # (objects, as the fake cluster's own delete converts them).
+        pod = _pod(case)
+        pod.spec.containers = [
+            SimpleNamespace(**container) if isinstance(container, dict) else container
+            for container in pod.spec.containers
+        ]
+        pod.status.phase = "Failed"
+        for status in pod.status.container_statuses:
+            status.ready = False
+            status.state = _terminated()
+    elif how == "absent":
+        # The object is gone without a receipt.
+        del case.cluster.objects["pod"]
+    elif how == "other_uid":
+        _pod(case).metadata.uid = str(uuid4())
+    elif how == "terminating":
+        # Deleted by someone, its containers still running.
+        _pod(case).metadata.deletion_timestamp = datetime.now(timezone.utc)
+    elif how == "not_ready":
+        # Running, but the workspace container is not ready (sshd died).
+        for status in _pod(case).status.container_statuses:
+            status.ready = False
+    else:  # pragma: no cover
+        raise AssertionError(how)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "how", ["terminal", "absent", "other_uid", "terminating", "not_ready"]
+)
+async def test_a_pod_that_died_while_idle_is_not_released(
+    database, actor, monkeypatch, how
+):
+    case = await idle_case(database, actor, monkeypatch)
+    lease_id = await idle_protocol.issue_connector_lease(database, case)
+    marks = counting(
+        monkeypatch, database, "mark_stateless_thread_idle_release_process_stage"
+    )
+    pod_died(case, how)
+    thread_before, queue_before = await idle_protocol.rows(database, case)
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "pod_not_live"
+    )
+
+    assert case.process_stage == [] and marks == []
+    assert await idle_protocol.lease_state(database, lease_id) == (True, None)
+    case.release_snapshots.capture_vm_snapshot.assert_not_awaited()
+    assert case.pod_deletes == []
+    thread, queue = await idle_protocol.rows(database, case)
+    state = metadata(thread)
+    assert thread["status"] == "awaiting_user"
+    assert thread["awaiting_user_since"] == case.awaiting_user_since
+    assert_no_pending_release(state)
+    assert (
+        state["workspace_container"] == metadata(thread_before)["workspace_container"]
+    )
+    if how == "not_ready":
+        # Kubernetes calls such a Pod live, so the release begins and gives
+        # itself back before the mark when the attestation fails.
+        assert state["last_idle_release"]["outcome"] == "cancelled"
+        assert state["last_idle_release"]["reason"] == "pod_not_live"
+    else:
+        # A fresh release whose Pod is not live is not begun: nothing written.
+        assert (thread, queue) == (thread_before, queue_before)
+        case.release_snapshots.get_manifest.assert_not_awaited()
+
+    if how == "terminal":
+        # The Session is on the path it has without the release: the next
+        # message gets a new (empty) Pod. The evicted Pod's containers are
+        # objects already; the continuation fake's delete would convert them
+        # a second time, so its base delete is used here.
+        def delete(*, name, body=None, **kwargs):
+            case.pod_deletes.append(_precondition(body))
+            NeverPullingCluster.delete_namespaced_pod(
+                case.cluster, name=name, body=body, **kwargs
+            )
+
+        monkeypatch.setattr(case.cluster, "delete_namespaced_pod", delete)
+        await admit(database, case)
+        passes = await end_resume.ensure_passes(case, database)
+        assert passes[-1].outcome == EnsureOutcome.READY
+        new_pod = _pod(case).metadata.uid
+        assert new_pod != case.pod_uid
+        assert (
+            metadata(await database.get_thread(case.thread_id))["workspace_container"][
+                "_runtime_incarnation"
+            ]
+            == new_pod
+        )
+        case.suspension._extract_snapshot.assert_not_awaited()
+        assert case.pod_deletes == [case.pod_uid]
+
+
+@pytest.mark.asyncio
+async def test_an_unreachable_kubernetes_api_cancels_before_the_mark(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    read_pod = case.cluster.read_namespaced_pod
+
+    def unreachable(*_args, **_kwargs):
+        raise ApiException(status=503, reason="Service Unavailable")
+
+    # Down from the start: a fresh release is not begun.
+    monkeypatch.setattr(case.cluster, "read_namespaced_pod", unreachable)
+    before = await idle_protocol.rows(database, case)
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "pod_not_live"
+    )
+    assert await idle_protocol.rows(database, case) == before
+
+    # Down after the release began: it gives itself back before the mark.
+    monkeypatch.setattr(case.cluster, "read_namespaced_pod", read_pod)
+
+    async def api_goes_down(*_args, **_kwargs):
+        monkeypatch.setattr(case.cluster, "read_namespaced_pod", unreachable)
+        return None
+
+    case.release_snapshots.get_manifest.side_effect = api_goes_down
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "pod_not_live"
+    )
+    assert case.process_stage == []
+    state = metadata(await database.get_thread(case.thread_id))
+    assert_no_pending_release(state)
+    assert state["last_idle_release"]["reason"] == "pod_not_live"
+    assert state["workspace_container"]["status"] == "ready"
+
+    # The API is back: the next pass releases.
+    monkeypatch.setattr(case.cluster, "read_namespaced_pod", read_pod)
+    case.release_snapshots.get_manifest.side_effect = None
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+    assert len(case.process_stage) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_pod_lost_between_begin_and_the_mark_cancels(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+
+    async def the_pod_is_lost(*_args, **_kwargs):
+        del case.cluster.objects["pod"]
+        return None
+
+    case.release_snapshots.get_manifest.side_effect = the_pod_is_lost
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "pod_not_live"
+    )
+
+    assert case.process_stage == []
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] == "awaiting_user"
+    state = metadata(thread)
+    assert_no_pending_release(state)
+    assert (
+        state["last_idle_release"]["outcome"],
+        state["last_idle_release"]["reason"],
+    ) == (
+        "cancelled",
+        "pod_not_live",
+    )
+    assert state["workspace_container"]["status"] == "ready"
+    case.release_snapshots.capture_vm_snapshot.assert_not_awaited()
+
+
+# --- The switch: begin no new release ----------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_a_release_past_its_mark_is_finished_with_the_switch_off(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    case.release_snapshots.capture_answers = [False]
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "abandoned", "capture_failed"
+    )
+
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    assert case.service.submit_session(case.thread_id) is True
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "released", "ok"
+    )
+
+    assert case.release_snapshots.capture_vm_snapshot.await_count == 2
+    assert case.pod_deletes == [case.pod_uid]
+    assert (await database.get_thread(case.thread_id))["status"] == "suspended"
+    assert (
+        metadata(await database.get_thread(case.thread_id))["last_idle_release"][
+            "outcome"
+        ]
+        == "released"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_release_before_its_mark_is_given_back_with_the_switch_off(
+    database, actor, monkeypatch
+):
+    case = await idle_case(database, actor, monkeypatch)
+    # A release that began and was cut off before its mark.
+    assert (await idle_protocol.begin_idle(database, case))["state"] == "closed"
+
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "switch_off"
+    )
+
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] == "awaiting_user"
+    assert thread["awaiting_user_since"] == case.awaiting_user_since
+    state = metadata(thread)
+    assert_no_pending_release(state)
+    record = state["last_idle_release"]
+    assert (record["outcome"], record["reason"]) == ("cancelled", "switch_off")
+    assert state["workspace_container"]["status"] == "ready"
+    assert case.process_stage == []
+    case.release_snapshots.get_manifest.assert_not_awaited()
+    case.release_snapshots.capture_vm_snapshot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_no_release_is_begun_with_the_switch_off(database, actor, monkeypatch):
+    case = await idle_case(database, actor, monkeypatch)
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+    before = await idle_protocol.rows(database, case)
+
+    assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+        "skipped", "switch_off"
+    )
+
+    assert await idle_protocol.rows(database, case) == before
+    assert case.process_stage == []
+    case.release_snapshots.get_manifest.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_due_list_lists_only_pending_releases_with_the_switch_off(
+    database, actor, monkeypatch
+):
+    monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
+    plain = await plain_session(database, actor, monkeypatch)
+    retry = await plain_session(database, actor, monkeypatch)
+    assert (await idle_protocol.begin_idle(database, retry))["state"] == "closed"
+
+    assert await due(database, limit=10) == [retry.thread_id, plain.thread_id]
+    assert await due(database, limit=10, begin_new=False) == [retry.thread_id]

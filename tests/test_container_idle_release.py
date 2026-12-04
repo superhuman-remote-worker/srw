@@ -1526,8 +1526,13 @@ class SessionLockDB(FakeDB):
         self.lock_calls.append((thread_id, wait))
         yield self.lock_free
 
-    async def get_thread(self, thread_id):  # pragma: no cover - never reached
-        raise AssertionError("a skipped Session release reads no thread")
+    #: The thread a switched-off release reads; None: it must read none.
+    thread: dict | None = None
+
+    async def get_thread(self, thread_id):
+        if self.thread is None:  # pragma: no cover - never reached
+            raise AssertionError("a skipped Session release reads no thread")
+        return copy.deepcopy(self.thread)
 
 
 def session_service_for(world, *, db=None, session_retirement="operations"):
@@ -1611,6 +1616,13 @@ def test_release_session_skips(world, monkeypatch, reason):
     )
     if reason == "switch_off":
         monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+        # A waiting Session without a pending release.
+        db.thread = {
+            "id": THREAD_ID,
+            "status": "awaiting_user",
+            "execution_lane": "stateless",
+            "metadata": {"workspace_container": {"status": "ready"}},
+        }
     elif reason == "store_unavailable":
         service._snapshot_service.available = False
 
@@ -1621,6 +1633,55 @@ def test_release_session_skips(world, monkeypatch, reason):
     assert world.calls == []
     # Only a release that got this far asked for the ensure lock, without waiting.
     assert db.lock_calls == ([(THREAD_ID, False)] if reason == "busy" else [])
-    # A Session's release is never queued when the switch is off.
     if reason == "switch_off":
-        assert service.submit_session(THREAD_ID) is False
+        # The switch means "begin no new release": the Session's item is still
+        # accepted (a pending release is finished or given back), a job's is not.
+        assert service.submit_session(THREAD_ID) is True
+        assert service.submit(JOB_ID) is False
+
+
+POD_UID = "33333333-3333-4333-8333-333333333333"
+HOST_KEY = "SHA256:" + ("A" * 43)
+
+
+def _identity(**changes):
+    fields = dict(
+        pod_uid=POD_UID,
+        pvc_uid=None,
+        service_uid=None,
+        pod_ip="10.42.0.10",
+        ssh_host_key_fingerprint=HOST_KEY,
+    )
+    fields.update(changes)
+    return WorkspaceTeardownIdentity(**fields)
+
+
+@pytest.mark.parametrize(
+    "identity, expected",
+    [
+        (_identity(), True),
+        (_identity(pod_uid=str(uuid4())), False),
+        (_identity(ssh_host_key_fingerprint="SHA256:" + ("B" * 43)), False),
+        (_identity(pod_ip=None), False),
+        # What an exact_terminal Pod attests: its UID only.
+        (_identity(pod_ip=None, ssh_host_key_fingerprint=None), False),
+        (None, False),
+    ],
+    ids=["live", "other_uid", "host_key", "no_address", "terminal", "none"],
+)
+def test_a_pod_is_live_only_when_its_attestation_matches_the_release(
+    identity, expected
+):
+    assert (
+        release_module._attested_live_pod(
+            identity, runtime_incarnation=POD_UID, host_key_fingerprint=HOST_KEY
+        )
+        is expected
+    )
+    # A release that names no host key or no Pod matches nothing.
+    assert not release_module._attested_live_pod(
+        identity, runtime_incarnation=POD_UID, host_key_fingerprint=None
+    )
+    assert not release_module._attested_live_pod(
+        identity, runtime_incarnation="", host_key_fingerprint=HOST_KEY
+    )

@@ -1221,9 +1221,12 @@ async def test_an_idle_release_revokes_execution_leases_only_at_its_process_stag
 
 
 @pytest.mark.asyncio
-async def test_cancel_is_refused_once_the_workspace_is_no_longer_ready(
+async def test_a_cancel_before_the_mark_does_not_read_the_workspace_record(
     database, actor, monkeypatch
 ):
+    """Before the mark the release has touched nothing of the workspace, so a
+    cancel gives back the state the Session would have without a release,
+    whatever the workspace record says by then."""
     case = await idle_session(database, actor, monkeypatch)
     token = (await begin_idle(database, case))["terminal_token"]
     # The provisioner's finalizer path records process zero on its own,
@@ -1234,14 +1237,24 @@ async def test_cancel_is_refused_once_the_workspace_is_no_longer_ready(
     assert (await current(database, case))["workspace_container"]["status"] == (
         "retiring_process_zero"
     )
-    before = await rows(database, case)
 
-    assert not await database.cancel_stateless_thread_idle_release(
-        case.thread_id, terminal_token=token, reason="person_message"
+    assert await database.cancel_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token, reason="pod_not_live"
     )
 
-    assert await rows(database, case) == before
-    assert (await marker(database, case))["process_stage_started"] is False
+    thread, queue = await rows(database, case)
+    assert thread["status"] == "awaiting_user"
+    assert thread["awaiting_user_since"] == case.awaiting_user_since
+    assert queue["state"] == "done"
+    state = await current(database, case)
+    for key in PENDING_KEYS + ("idle_release",):
+        assert key not in state
+    assert state["last_idle_release"]["outcome"] == "cancelled"
+    assert state["last_idle_release"]["reason"] == "pod_not_live"
+    # The record is left as the finalizer path wrote it (the state the
+    # Session has without a release).
+    assert state["workspace_container"]["status"] == "retiring_process_zero"
+    assert state["workspace_container"]["_runtime_incarnation"] == case.pod_uid
 
 
 class _TakenOverBetween:

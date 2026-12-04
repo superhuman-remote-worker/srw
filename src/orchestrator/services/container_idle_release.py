@@ -43,10 +43,12 @@ lock, records it, fences the Session's queue and stops the Pod's processes
 after its process-stage mark; this service then captures, verifies and
 settles the Pod and finishes the release, which leaves the Session asleep
 (``suspended``, its workspace asleep with the restore marker). Before the
-mark a release can be cancelled (here: by a snapshot store that does not
-answer), which leaves the Session as it was; after the mark a failed step is
-retried by the next sweeper pass, and End or Delete can take the release
-over.
+mark a release can be cancelled (by a snapshot store that does not answer,
+a Pod that is not the exact live one its marker names, or the feature
+switched off), which leaves the Session as it was; a Session whose Pod is not
+live is not begun at all. After the mark a failed step is retried by the next
+sweeper pass, also with the feature switched off (the switch means "begin no
+new release"), and End or Delete can take the release over.
 """
 
 from __future__ import annotations
@@ -165,6 +167,28 @@ def _own_session_release(thread: dict | None) -> dict | None:
     return marker
 
 
+def _attested_live_pod(
+    identity: Any, *, runtime_incarnation: Any, host_key_fingerprint: Any
+) -> bool:
+    """The attested identity is the exact live Pod a release names.
+
+    ``identity`` comes from ``capture_terminal_workspace_identity``: it has an
+    address and a host key only for a Pod that is Running with every
+    container ready and answers SSH. The release names the Pod's UID and host
+    key; a release that names neither matches nothing.
+    """
+    return bool(
+        isinstance(identity, WorkspaceTeardownIdentity)
+        and isinstance(runtime_incarnation, str)
+        and runtime_incarnation
+        and isinstance(host_key_fingerprint, str)
+        and host_key_fingerprint
+        and identity.pod_uid == runtime_incarnation
+        and identity.ssh_host_key_fingerprint == host_key_fingerprint
+        and identity.pod_ip
+    )
+
+
 def _asleep_for(thread: dict, runtime_incarnation: str) -> bool:
     """The workspace is asleep for exactly ``runtime_incarnation``."""
     workspace = _decoded_metadata(thread).get("workspace_container")
@@ -211,12 +235,17 @@ class ContainerIdleReleaseService:
         return self._submit(_JOB, job_id)
 
     def submit_session(self, thread_id: str) -> bool:
-        """Queue a stateless Session for the worker, as :meth:`submit` a job."""
-        return self._submit(_THREAD, thread_id)
+        """Queue a stateless Session for the worker, as :meth:`submit` a job.
 
-    def _submit(self, kind: str, owner_id: str) -> bool:
+        Accepted with the switch off too: the switch means "begin no new
+        release", and a Session's pending release is then finished or given
+        back (:meth:`release_session`).
+        """
+        return self._submit(_THREAD, thread_id, require_switch=False)
+
+    def _submit(self, kind: str, owner_id: str, *, require_switch: bool = True) -> bool:
         try:
-            if not container_idle_release_enabled():
+            if require_switch and not container_idle_release_enabled():
                 return False
             item = (kind, str(owner_id))
             if item in self._queued:
@@ -617,12 +646,13 @@ class ContainerIdleReleaseService:
     async def release_session(self, thread_id: str) -> ReleaseOutcome:
         """Save an idle Session's home folder, verify it, and retire its Pod.
 
-        The switch is read here, once. Everything runs under the Session's
-        ensure lock, taken without waiting: End, Resume and the workspace
-        ensure take the same lock. Returns an outcome for anything but a
-        cancellation; an unexpected error is ``skipped`` /
-        ``error_<type>`` and writes nothing (the state it left is not known;
-        the next sweeper pass finds the release again).
+        The switch is read here, once: off, no release is begun and one
+        before its mark is given back; one past its mark goes on. Everything
+        runs under the Session's ensure lock, taken without waiting: End,
+        Resume and the workspace ensure take the same lock. Returns an
+        outcome for anything but a cancellation; an unexpected error is
+        ``skipped`` / ``error_<type>`` and writes nothing (the state it left
+        is not known; the next sweeper pass finds the release again).
         """
         thread_id = str(thread_id)
         durations: dict[str, int] = {}
@@ -642,7 +672,10 @@ class ContainerIdleReleaseService:
         self, thread_id: str, durations: dict[str, int]
     ) -> ReleaseOutcome:
         if not container_idle_release_enabled():
-            return self._session_outcome(thread_id, "skipped", "switch_off", durations)
+            given_back = await self._release_session_switched_off(thread_id, durations)
+            if given_back is not None:
+                return given_back
+            # Past its mark: finished exactly as with the switch on.
         if not self._snapshot_service.is_available:
             return self._session_outcome(
                 thread_id, "skipped", "store_unavailable", durations
@@ -661,6 +694,35 @@ class ContainerIdleReleaseService:
                 return self._session_outcome(thread_id, "skipped", "busy", durations)
             return await self._release_session_locked(thread_id, operations, durations)
 
+    async def _release_session_switched_off(
+        self, thread_id: str, durations: dict[str, int]
+    ) -> ReleaseOutcome | None:
+        """With the switch off no release is begun, and one before its mark is
+        given back (the Session as it was). None for a release past its mark,
+        which goes on as with the switch on."""
+        pending = _own_session_release(await self._db.get_thread(thread_id))
+        if pending is None:
+            return self._session_outcome(thread_id, "skipped", "switch_off", durations)
+        if pending.get("process_stage_started") is True:
+            return None
+        async with self._db.stateless_session_workspace_ensure_lock(
+            thread_id, wait=False
+        ) as owned:
+            if not owned:
+                return self._session_outcome(thread_id, "skipped", "busy", durations)
+            if await self._db.cancel_stateless_thread_idle_release(
+                thread_id, terminal_token=pending["terminal_token"], reason="switch_off"
+            ):
+                return self._session_outcome(
+                    thread_id, "skipped", "switch_off", durations
+                )
+            return self._session_outcome(
+                thread_id,
+                "skipped",
+                idle_release_stop_reason(await self._db.get_thread(thread_id)),
+                durations,
+            )
+
     async def _release_session_locked(
         self, thread_id: str, operations: Any, durations: dict[str, int]
     ) -> ReleaseOutcome:
@@ -677,6 +739,15 @@ class ContainerIdleReleaseService:
             return await self._finish_session(
                 thread_id, pending["terminal_token"], durations
             )
+        if pending is None and await self._fresh_release_pod_not_live(
+            thread_id, thread
+        ):
+            # A Session whose Pod died while it waited is left on the path it
+            # has without a release; nothing is written, so the rotation does
+            # not close and reopen it on every turn.
+            return self._session_outcome(
+                thread_id, "skipped", "pod_not_live", durations
+            )
 
         started = time.monotonic()
         try:
@@ -687,6 +758,7 @@ class ContainerIdleReleaseService:
                 dependencies=operations.dependencies,
                 disposition="suspended",
                 store_answers=self._store_answers(thread_id),
+                pod_attests=self._pod_attests(thread_id),
             )
         except HTTPException as exc:
             durations["quiesce"] = _elapsed_ms(started)
@@ -720,12 +792,10 @@ class ContainerIdleReleaseService:
 
         # Host and port come only from a fresh attestation of the marker's Pod.
         identity = await self._session_pod_identity(owner)
-        if (
-            identity is None
-            or not runtime
-            or identity.pod_uid != runtime
-            or identity.ssh_host_key_fingerprint != quiesced.get("host_key_fingerprint")
-            or not identity.pod_ip
+        if not _attested_live_pod(
+            identity,
+            runtime_incarnation=runtime,
+            host_key_fingerprint=quiesced.get("host_key_fingerprint"),
         ):
             return await self._abandon_session(thread_id, "identity_changed", durations)
 
@@ -848,6 +918,72 @@ class ContainerIdleReleaseService:
             logger.info("Pod of Session %s cannot be attested: %s", owner.id, exc)
             return None
         return identity if isinstance(identity, WorkspaceTeardownIdentity) else None
+
+    async def _fresh_release_pod_not_live(
+        self, thread_id: str, thread: dict | None
+    ) -> bool:
+        """Kubernetes does not call the workspace record's Pod exactly live.
+
+        One Pod read, before anything is written. A record without a runtime
+        is left to Begin, which refuses it. An API that does not answer is
+        "not live".
+        """
+        workspace = (
+            _decoded_metadata(thread).get("workspace_container") if thread else None
+        )
+        runtime = (
+            workspace.get("_runtime_incarnation")
+            if isinstance(workspace, dict)
+            else None
+        )
+        if not isinstance(runtime, str) or not runtime:
+            return False
+        try:
+            authority = await self._provisioner.workspace_pod_authority(
+                WorkspaceOwner.session(thread_id), expected_runtime_incarnation=runtime
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info(
+                "Pod of Session %s could not be read: %s", thread_id, type(exc).__name__
+            )
+            return True
+        return authority != "exact_live"
+
+    def _pod_attests(self, thread_id: str) -> Callable[[], Awaitable[bool]]:
+        """Whether the Pod is the exact live one the pending release names, by
+        the comparisons the capture makes. Any error is "not live"."""
+
+        async def attests() -> bool:
+            try:
+                pending = _own_session_release(await self._db.get_thread(thread_id))
+                if pending is None:
+                    return False
+                identity = await self._session_pod_identity(
+                    WorkspaceOwner.session(thread_id)
+                )
+                live = _attested_live_pod(
+                    identity,
+                    runtime_incarnation=pending.get("runtime_incarnation"),
+                    host_key_fingerprint=pending.get("host_key_fingerprint"),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "Pod of Session %s could not be attested: %s",
+                    thread_id,
+                    type(exc).__name__,
+                )
+                return False
+            if not live:
+                logger.info(
+                    "Pod of Session %s is not the release's live Pod", thread_id
+                )
+            return live
+
+        return attests
 
     async def _session_settled(self, thread: dict | None, runtime: Any) -> bool:
         """The release's settle is done: the workspace is asleep for the Pod

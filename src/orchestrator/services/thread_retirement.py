@@ -356,6 +356,7 @@ async def reconcile_stateless_thread_retirement(
     dependencies: ThreadRetirementDependencies,
     disposition: Literal["ended", "suspended"] = "ended",
     store_answers: Callable[[], Awaitable[bool]] | None = None,
+    pod_attests: Callable[[], Awaitable[bool]] | None = None,
 ) -> dict[str, Any]:
     """Converge one already-serialized stateless terminal lifecycle.
 
@@ -369,11 +370,13 @@ async def reconcile_stateless_thread_retirement(
     Pod (never forced, never permanent) up to the point where its processes
     are stopped: Begin answers ``busy`` with a reason instead of raising; the
     preflight drives no creation or restore; before the resident stage the
-    release asks ``store_answers`` whether the snapshot store answers, and
-    goes on only through
+    release asks ``store_answers`` whether the snapshot store answers and
+    ``pod_attests`` whether the Pod is the exact live one the marker names,
+    and goes on only through
     :meth:`~orchestrator.database.postgres.PostgresDB.mark_stateless_thread_idle_release_process_stage`
-    (a store that does not answer cancels the release while the Pod still
-    serves). After the shell stage it returns ``quiesced`` with the marker's
+    (a no from either cancels the release, which leaves the Session as it
+    was; a refused cancel ends the pass without the mark). A retry past the
+    mark asks neither. After the shell stage it returns ``quiesced`` with the marker's
     token, Pod UID and host key; the caller captures, verifies, settles and
     finishes. The release block and End's finish never run for it.
     """
@@ -381,10 +384,12 @@ async def reconcile_stateless_thread_retirement(
     if disposition not in ("ended", "suspended"):
         raise ValueError("stateless retirement disposition is unknown")
     idle_release = disposition == "suspended"
-    if idle_release and (force or permanent or store_answers is None):
+    if idle_release and (
+        force or permanent or store_answers is None or pod_attests is None
+    ):
         raise ValueError(
             "an idle release is neither forced nor permanent, and asks the "
-            "snapshot store first"
+            "snapshot store and the Pod first"
         )
     idle_wait_seconds = container_idle_wait_seconds() if idle_release else None
 
@@ -995,17 +1000,26 @@ async def reconcile_stateless_thread_retirement(
         ):
             return {"state": "cancelled", "reason": idle_release_stop_reason(current)}
         if pending.get("process_stage_started") is not True:
-            if not await store_answers() and (
-                await postgres_db.cancel_stateless_thread_idle_release(
-                    thread_id,
-                    terminal_token=terminal_token,
-                    reason="store_unreachable",
-                )
-            ):
-                return {"state": "cancelled", "reason": "store_unreachable"}
-            # A refused cancel means the workspace no longer serves (its
-            # processes were stopped by another path): the release goes on,
-            # but only through its mark.
+            # Before the mark: the snapshot store must answer, and the Pod
+            # must be the exact live one the marker names. Otherwise the
+            # release gives itself back; a refused cancel (End or Delete took
+            # the release over) ends the pass too. Neither reaches the mark.
+            give_back = None
+            if not await store_answers():
+                give_back = "store_unreachable"
+            elif not await pod_attests():
+                give_back = "pod_not_live"
+            if give_back is not None:
+                if await postgres_db.cancel_stateless_thread_idle_release(
+                    thread_id, terminal_token=terminal_token, reason=give_back
+                ):
+                    return {"state": "cancelled", "reason": give_back}
+                return {
+                    "state": "cancelled",
+                    "reason": idle_release_stop_reason(
+                        await postgres_db.get_thread(thread_id)
+                    ),
+                }
             if not await postgres_db.mark_stateless_thread_idle_release_process_stage(
                 thread_id, terminal_token=terminal_token
             ):

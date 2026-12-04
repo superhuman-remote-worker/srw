@@ -514,6 +514,7 @@ class TestAttentionSleepSweeper:
             default_attention_minutes=session_attention.ATTENTION_SLEEP_MINUTES,
             limit=3,
             offered=[],
+            begin_new=True,
         )
         assert release.submit_session.call_args_list == [
             mock_call("thread-1"),
@@ -521,24 +522,38 @@ class TestAttentionSleepSweeper:
         ]
 
     @pytest.mark.asyncio
-    async def test_sweeper_submits_nothing_when_the_switch_is_off(
+    async def test_the_sweeper_offers_only_pending_releases_with_the_switch_off(
         self, monkeypatch, due_sessions
     ):
+        """The switch means "begin no new release": the due list then lists
+        only the Sessions with a pending idle release, and the sweeper still
+        hands them to the release, which finishes or gives each back."""
         monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        db = _make_db(fetch=[])
         release = MagicMock()
         svc = MagicMock()
         svc.is_enabled = True
 
         await _run_one_sweep(
             _attention_dependencies(
-                store=_make_db(fetch=[]),
+                store=db,
                 workspace_suspension=svc,
                 idle_release_service=lambda: release,
             )
         )
 
-        due_sessions.assert_not_awaited()
-        release.submit_session.assert_not_called()
+        due_sessions.assert_awaited_once_with(
+            db._fake_conn,
+            wait_seconds=900,
+            default_attention_minutes=session_attention.ATTENTION_SLEEP_MINUTES,
+            limit=3,
+            offered=[],
+            begin_new=False,
+        )
+        assert release.submit_session.call_args_list == [
+            mock_call("thread-1"),
+            mock_call("thread-2"),
+        ]
 
     @pytest.mark.asyncio
     async def test_sweeper_keeps_its_pinned_branch(self, monkeypatch, due_sessions):
@@ -652,7 +667,10 @@ class TestAttentionSleepSweeper:
         given: list[list[str]] = []
         passes: list[list[str]] = []
 
-        async def due(conn, *, wait_seconds, default_attention_minutes, limit, offered):
+        async def due(
+            conn, *, wait_seconds, default_attention_minutes, limit, offered, begin_new
+        ):
+            assert begin_new is True
             given.append(list(offered))
             ranked = sorted(
                 oldest_first,

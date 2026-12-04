@@ -532,9 +532,11 @@ async def thread_permission_notify_sweeper(
 # retire: waiting longer than the wait period, with a ready emptyDir Pod and
 # no pending release, or with a pending idle release to retry. Officer and
 # conference Sessions, volume-backed workspaces and Sessions set to "Never
-# auto-suspend" are never listed. Candidates not offered before ($4) come
-# first (a pending release before a new one, then the oldest wait); after
-# them the ones offered before, the least recently offered first.
+# auto-suspend" are never listed. With the feature switched off ($5 false)
+# only the pending releases are listed: the switch means "begin no new
+# release". Candidates not offered before ($4) come first (a pending release
+# before a new one, then the oldest wait); after them the ones offered
+# before, the least recently offered first.
 _DUE_IDLE_RELEASE_SESSIONS_SQL = """
 SELECT t.id::text
   FROM threads t
@@ -549,7 +551,8 @@ SELECT t.id::text
          NULLIF(u.settings->'persistent_agent'->>'headless_attention_sleep_minutes', '')::int,
          $3::int) > 0
    AND (
-         (t.status = 'awaiting_user'
+         ($5::boolean
+          AND t.status = 'awaiting_user'
           AND t.awaiting_user_since IS NOT NULL
           AND t.awaiting_user_since < now() - make_interval(secs => $1::int)
           AND t.metadata->'workspace_container'->>'status' = 'ready'
@@ -609,12 +612,14 @@ async def due_idle_release_session_ids(
     default_attention_minutes: int,
     limit: int,
     offered: Sequence[str] = (),
+    begin_new: bool = True,
 ) -> list[str]:
     """The ids of the stateless Sessions due for an idle release.
 
     ``offered`` lists the ids offered before, least recently offered first
-    (:meth:`IdleReleaseOffers.ordered`). A candidate only: the release's
-    Begin decides under the row lock.
+    (:meth:`IdleReleaseOffers.ordered`). ``begin_new`` False (the feature
+    switched off) lists only the Sessions with a pending idle release. A
+    candidate only: the release's Begin decides under the row lock.
     """
     rows = await conn.fetch(
         _DUE_IDLE_RELEASE_SESSIONS_SQL,
@@ -622,6 +627,7 @@ async def due_idle_release_session_ids(
         int(limit),
         int(default_attention_minutes),
         [str(thread_id) for thread_id in offered],
+        bool(begin_new),
     )
     return [str(row[0]) for row in rows]
 
@@ -634,14 +640,14 @@ async def _submit_idle_stateless_sessions(
 ) -> None:
     """Queue the idle stateless Sessions for the container idle release.
 
-    Off unless the idle release is switched on and its service is built.
-    Every id handed to the release goes last in ``offers``, whether or not it
-    was queued and whatever the release answers. Never raises: a failure is
-    logged once for the pass.
+    Runs once the release service is built. With the feature switched off it
+    hands over only the Sessions with a pending idle release, which the
+    release finishes or gives back. Every id handed to the release goes last
+    in ``offers``, whether or not it was queued and whatever the release
+    answers. Never raises: a failure is logged once for the pass.
     """
     try:
-        if not container_idle_release_enabled():
-            return
+        begin_new = container_idle_release_enabled()
         provider = getattr(dependencies, "idle_release_service", None)
         service = provider() if provider is not None else None
         if service is None:
@@ -653,6 +659,7 @@ async def _submit_idle_stateless_sessions(
                 default_attention_minutes=default_attention_minutes,
                 limit=container_idle_release_max_per_tick(),
                 offered=offers.ordered(),
+                begin_new=begin_new,
             )
         for thread_id in due:
             offers.offered(thread_id)
@@ -790,7 +797,8 @@ async def attention_sleep_sweeper(
             logger.warning("attention-sleep sweep error: %s", e)
 
         # Idle stateless Sessions: their Pods are saved and released by the
-        # container idle release (its own switch, not workspace suspension's).
+        # container idle release (its own switch, not workspace suspension's;
+        # off, pending releases are still finished or given back).
         await _submit_idle_stateless_sessions(
             dependencies,
             default_attention_minutes=int(ttl_minutes),
