@@ -613,7 +613,7 @@ class CitationEngine:
 
         pypdf (BSD-3-Clause) replaced PyMuPDF here: PyMuPDF is AGPL-3.0-or-
         Artifex-commercial, which `scripts/check_licenses.py` denies for the
-        bundled set — it may not ship inside an FSL-1.1-ALv2 product.
+        bundled set — it may not ship inside an Apache-2.0 product.
 
         pypdf was chosen over `pdfplumber` (the other permissive extractor
         already pinned) on measured extraction quality: across this repo's PDF

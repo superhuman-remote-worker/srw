@@ -1,4 +1,4 @@
-{{/* Render-time validation for the explicit VM topology. Included once by license-gate.yaml. */}}
+{{/* Render-time validation for the explicit VM topology. Runs once per render, from the include at the end of this file. */}}
 {{- define "srw.vmValidate" -}}
 {{- include "srw.vmResourceInventoryValidate" . -}}
 {{- $reasons := list -}}
@@ -51,3 +51,4 @@
 {{- fail (printf "VM configuration validation failed:\n- %s" (join "\n- " $reasons)) -}}
 {{- end -}}
 {{- end -}}
+{{- include "srw.vmValidate" . -}}

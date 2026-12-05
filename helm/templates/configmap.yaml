@@ -912,6 +912,3 @@ data:
   # JSON structured logs for the aggregation pipeline (Alloy -> Loki); "text"
   # for human-readable output. See knowledge-base/knowledge/features/centralized_logging.md.
   LOG_FORMAT: {{ .Values.logFormat | default "text" | quote }}
-
-  # License acceptance (enforced at runtime by orchestrator)
-  LICENSE_TERMS_ACCEPTED: {{ .Values.license.acceptTerms | quote }}

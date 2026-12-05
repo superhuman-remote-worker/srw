@@ -21,21 +21,6 @@ namespace:
   # or `kubectl apply -f namespace.yaml` before `helm install`).
   create: false
 
-# =============================================================================
-# License Acceptance
-# =============================================================================
-# The Superhuman Remote Worker source is publicly available under the terms in
-# the LICENSE file of the source repository. You must explicitly accept those
-# terms to install and run the application.
-#
-#   See: https://github.com/superhuman-remote-worker/srw/blob/main/LICENSE
-#
-# The chart refuses to render when license.acceptTerms is false, and the
-# orchestrator refuses to start (enforced at runtime via LICENSE_TERMS_ACCEPTED).
-license:
-  # -- REQUIRED: set to true to accept the license terms.
-  acceptTerms: false
-
 global:
   # -- REQUIRED: Base domain (e.g. "example.com"). All subdomains are derived automatically.
   domain: ""

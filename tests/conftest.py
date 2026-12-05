@@ -33,11 +33,6 @@ def pytest_configure(config):
     config.add_cleanup(patch.undo)
 
 
-# orchestrator/main.py SystemExits at import time unless the license gate is
-# accepted. Tests only exercise its utility functions — auto-accept here so
-# CI and local runs don't need extra setup.
-os.environ.setdefault("LICENSE_TERMS_ACCEPTED", "true")
-
 # The MCP server's OAuth state store writes through aiofile, whose caio picks
 # io_uring when the kernel has it. Every test's event loop then opens a ring,
 # and the locked memory runs out within a run (ENOMEM). The server process

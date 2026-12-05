@@ -386,6 +386,7 @@ bash-completion v2 and a newer Bash than the system's.
 
 ## Licence
 
-`srw` is source-available under the same licence as the platform,
-FSL-1.1-ALv2. Using it in your own pipelines and keeping a copy on an
-internal mirror is internal use, which the licence permits.
+`srw` is open source under the same licence as the platform, the Apache
+License 2.0. You may use it in your own pipelines, mirror it and redistribute
+it; a redistribution keeps the `LICENSE` and `NOTICE` files that come in each
+archive.

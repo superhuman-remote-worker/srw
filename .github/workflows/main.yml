@@ -2655,7 +2655,7 @@ jobs:
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ needs.resolve-version.outputs.version }}
             org.opencontainers.image.documentation=${{ env.SRW_DOCUMENTATION_URL }}/cli/
-            org.opencontainers.image.licenses=FSL-1.1-ALv2
+            org.opencontainers.image.licenses=Apache-2.0
             io.srw.component=cli
           provenance: false
           build-args: |

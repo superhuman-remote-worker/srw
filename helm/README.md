@@ -12,7 +12,7 @@ server, etc.) — see [Production install](#production-install-bring-your-own).
 
 - **Chart:** `oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote-worker`
 - **Source:** <https://github.com/superhuman-remote-worker/srw>
-- **License:** see [LICENSE](https://github.com/superhuman-remote-worker/srw/blob/main/LICENSE) — you must accept the terms to install (`license.acceptTerms: true`).
+- **License:** [Apache-2.0](https://github.com/superhuman-remote-worker/srw/blob/main/LICENSE). Nothing to accept at install: `license.acceptTerms` from chart 0.5.0 and earlier is no longer read, and a values file that still sets it keeps working.
 
 ---
 
@@ -320,7 +320,6 @@ Keycloak, Gitea, OpenCloud all bundled):
 helm install srw oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote-worker \
   --version <chart-version> \
   --namespace srw --create-namespace \
-  --set license.acceptTerms=true \
   --set global.domain=srw.example.com \
   --set ingress.tls.issuerName=letsencrypt-prod \
   --set secrets.create=true
@@ -477,7 +476,6 @@ $EDITOR my-values.yaml
 ```
 
 Edit at minimum:
-- `license.acceptTerms` → `true`
 - `global.domain` → your base hostname
 - `secrets.existingSecret` → name of a Secret you create yourself (see below)
 - `databases.{postgres,vector}.externalHost` / `externalDb` → your managed

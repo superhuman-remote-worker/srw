@@ -18,3 +18,4 @@ with `!` (for example `fix(helm)!:`) and put the instruction in a
 - [ ] Tests cover the changed behavior.
 - [ ] User-visible Cockpit text is in both `en.json` and `de-DE.json`.
 - [ ] No keys, tokens, private hostnames or customer data in the diff.
+- [ ] Every commit is signed off (`git commit -s`, see CONTRIBUTING.md).

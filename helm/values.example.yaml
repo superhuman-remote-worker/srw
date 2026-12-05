@@ -12,10 +12,6 @@
 # "Quick start" section instead — most of this file does not apply.
 # =============================================================================
 
-# REQUIRED: accept the license terms (see LICENSE in the source repository).
-license:
-  acceptTerms: false
-
 global:
   # REQUIRED: base domain. All subdomains (api, auth, git, cloud, mcp) are
   # derived from this. DNS records must point at your ingress controller.

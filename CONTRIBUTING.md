@@ -121,6 +121,32 @@ A useful pull request:
 Reviewers should be able to understand and verify the change using only public
 repository context.
 
+## Licence and sign-off
+
+SRW is open source under the [Apache License 2.0](LICENSE). A contribution is
+accepted under that same licence, as its section 5 says. There is no
+contributor licence agreement to sign.
+
+Each commit carries a sign-off line instead:
+
+```text
+Signed-off-by: Your Name <you@example.com>
+```
+
+With that line you certify the [Developer Certificate of Origin](DCO): you
+wrote the change, or you otherwise have the right to submit it under the
+project's licence. `git commit -s` adds the line from your git `user.name` and
+`user.email`. For commits that already exist, run
+`git rebase --signoff <base-branch>` and push the branch again with
+`--force-with-lease`.
+
+A check on pull requests from forks fails while one of their commits lacks the
+line. You can run it yourself:
+
+```bash
+python3 scripts/check_dco.py origin/develop HEAD
+```
+
 ## Documentation
 
 The root README is the product landing page. Stable user, operator, security,

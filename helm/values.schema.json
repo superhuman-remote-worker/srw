@@ -1,10 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft-07/schema#",
   "title": "Superhuman Remote Worker Helm values",
-  "description": "Phase 1 structural validation: types and enums for high-signal fields. Intentionally permissive (additionalProperties allowed) so forward-compatible keys and existing values overlays are not rejected. Cross-field semantics (internal/external requirements, license acceptance, nats mutual-exclusion, neo4j enterprise license) stay in template `required`/`fail` guards.",
+  "description": "Phase 1 structural validation: types and enums for high-signal fields. Intentionally permissive (additionalProperties allowed) so forward-compatible keys and existing values overlays are not rejected. Cross-field semantics (internal/external requirements, nats mutual-exclusion, neo4j enterprise license) stay in template `required`/`fail` guards.",
   "type": "object",
   "required": [
-    "license",
     "global"
   ],
   "definitions": {
@@ -221,6 +220,7 @@
     },
     "license": {
       "type": "object",
+      "description": "No longer read. SRW is Apache-2.0 and installs without an acceptance step; the key stays in the schema so that values files written for chart 0.5.0 and earlier still validate.",
       "properties": {
         "acceptTerms": {
           "type": "boolean"

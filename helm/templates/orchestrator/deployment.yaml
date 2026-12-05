@@ -175,12 +175,6 @@ spec:
                   key: PINNED_LEGACY_AGENT_NAMESPACES
             - name: PORT
               value: "8085"
-            # License acceptance — orchestrator refuses to start if not "true"
-            - name: LICENSE_TERMS_ACCEPTED
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ include "srw.configMapName" . }}
-                  key: LICENSE_TERMS_ACCEPTED
             # Encryption key for API keys stored at rest (system_api_keys,
             # llm_endpoints.api_key). Must be present
             # before the orchestrator starts — see NOTES.txt for the
