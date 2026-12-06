@@ -769,6 +769,39 @@ def test_an_experts_own_level_beats_the_family():
         assert llm["top_p"] == 0.95  # matrix-owned, applied
 
 
+@pytest.mark.parametrize(
+    "role,base", [("session", "session_base"), ("worker", "worker_base")]
+)
+def test_a_saved_experts_temperature_beats_the_family(role, base):
+    """A saved Expert that sets ``llm.temperature`` keeps it on a model whose
+    family says otherwise, in a session and in a job. What it leaves out is
+    still the family's, and a request value wins over the Expert's."""
+    model = "openrouter/qwen/qwen3.8-27b"  # family: temperature 1.0, xhigh
+    row = {
+        "expert_type": role,
+        "name": "temp-expert",
+        "config": {"llm": {"temperature": 0.4}},
+        "prompts": {},
+    }
+    llm = resolve_config(
+        base_config_name=base,
+        expert_row=row,
+        request_override={"llm": {"model": model}},
+        expert_type=role,
+    )["agent"]["llm"]
+    assert llm["temperature"] == 0.4
+    assert llm["reasoning_level"] == "xhigh"
+    assert llm["top_k"] == 20
+
+    llm = resolve_config(
+        base_config_name=base,
+        expert_row=row,
+        request_override={"llm": {"model": model, "temperature": 0.9}},
+        expert_type=role,
+    )["agent"]["llm"]
+    assert llm["temperature"] == 0.9
+
+
 def test_a_request_value_beats_the_family_and_the_base():
     llm = _resolved_llm(
         "session_base",
