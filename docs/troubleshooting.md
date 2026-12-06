@@ -519,6 +519,29 @@ engine, open the cluster's primary Pod instead
 not say what went wrong, open an issue with the log before you delete the
 record.
 
+## The log says an index "could not be built now"
+
+**Symptom.** The orchestrator starts, and its log has the warning
+`Index <name> could not be built now (...)`.
+
+**Cause.** SRW builds some indexes without blocking writes. Such a build
+waits for every transaction that was already open, and SRW gives it 20
+seconds while it starts. The index only makes a query faster: SRW works
+without it and tries again at its next start.
+
+**Fix.** Usually none. If the warning comes back at every start, a
+transaction stays open for a long time. Find it in the database the
+orchestrator uses:
+
+```sql
+SELECT pid, state, xact_start, left(query, 80)
+  FROM pg_stat_activity
+ WHERE xact_start < now() - interval '1 minute';
+```
+
+End what holds it open, then restart the orchestrator:
+`kubectl -n srw rollout restart deploy/srw-orchestrator`.
+
 ## Still stuck
 
 The [Helm chart guide](../helm/README.md) covers each value and the failure

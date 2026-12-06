@@ -19,9 +19,11 @@ bytes, the row is retained unchanged and nothing replays on its behalf.
 
 Non-transactional DDL can commit its physical side effect before the migration
 ledger is updated, or leave an unusable catalog object behind when it fails.
-Most such failures still need operator judgement.  The small registry below is
-only for migrations whose cleanup, replay prerequisite, and final catalog shape
-have all been reviewed as safe to retry automatically.
+Most such failures still need operator judgement.  The small registry below
+lists the concurrent index builds that are retried automatically: a unique
+index whose cleanup, replay prerequisite and final catalog shape have all been
+reviewed, and a non-unique index that only makes a query faster, whose failure
+is recorded and skipped so the next run builds it again.
 
 Keeping these contracts outside the immutable SQL files lets an already-applied
 migration gain a recovery path without changing its checksum.  It also avoids
@@ -31,6 +33,11 @@ trying to infer safety by parsing arbitrary SQL.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import re
+
+# A registry entry's index name is the only text a generated clean-up
+# statement is built from, so it must be a plain lowercase identifier.
+_PLAIN_INDEX_NAME_RE = re.compile(r"[a-z_][a-z0-9_]*")
 
 
 @dataclass(frozen=True)
@@ -146,23 +153,54 @@ SUPERSEDED_APPLIED_MIGRATIONS: dict[str, SupersededAppliedMigration] = {
 
 @dataclass(frozen=True)
 class ConcurrentIndexRecovery:
-    """Reviewed recovery recipe for one ``CREATE INDEX CONCURRENTLY`` file."""
+    """Reviewed recovery recipe for one ``CREATE INDEX CONCURRENTLY`` file.
 
-    cleanup_filename: str
-    replay_filename: str
+    ``required=False`` marks an index that only makes a query faster: when its
+    build fails, the runner records the failure, logs a warning and goes on;
+    the next run drops what is left of it and builds it again. A unique index
+    enforces a rule, so it is always required and names its reviewed clean-up
+    and replay files.
+    """
+
     index_name: str
     table_name: str
     access_method: str
     key_definitions: tuple[str, ...]
-    predicate: str
+    predicate: str | None
+    cleanup_filename: str | None = None
+    replay_filename: str | None = None
+    unique: bool = True
+    required: bool = True
+
+    def __post_init__(self) -> None:
+        if _PLAIN_INDEX_NAME_RE.fullmatch(self.index_name) is None:
+            raise ValueError(
+                f"index name {self.index_name!r} is not a plain lowercase identifier"
+            )
+        if self.unique and (
+            self.cleanup_filename is None or self.replay_filename is None
+        ):
+            raise ValueError(
+                f"unique index {self.index_name} needs its reviewed clean-up "
+                "and replay files"
+            )
+        if not self.required and self.unique:
+            raise ValueError(
+                f"unique index {self.index_name} enforces a rule and must be required"
+            )
 
 
+# A unique index is registered with its reviewed clean-up and replay files.
 # 0130 is deliberately replay-safe: it deterministically retires duplicate
 # losers and asserts that none remain.  0131 is deliberately replay-safe: its
 # exact DROP INDEX CONCURRENTLY removes either an INVALID shell or an unexpected
-# same-name shape.  Those reviewed properties are what make 0132 recoverable;
-# do not add an entry here merely because a migration happens to create an
-# index concurrently.
+# same-name shape.  Those reviewed properties are what make 0132 recoverable.
+#
+# A non-unique index that only makes a query faster is registered as not
+# required: a failed build is recorded and skipped, and the next run drops an
+# unusable same-name index with a generated DROP INDEX CONCURRENTLY and builds
+# it from the migration file again.  Every new migration that builds an index
+# concurrently must be registered here; a test enforces it.
 NOTX_RECOVERIES: dict[str, ConcurrentIndexRecovery] = {
     "0132_jobs_verification_uniq.notx.sql": ConcurrentIndexRecovery(
         cleanup_filename="0131_drop_jobs_verification_uniq.notx.sql",
@@ -178,5 +216,14 @@ NOTX_RECOVERIES: dict[str, ConcurrentIndexRecovery] = {
             "(((context ->> 'verification_target'::text) IS NOT NULL) "
             "AND jsonb_exists(context, 'verification_round'::text))"
         ),
-    )
+    ),
+    "0593_jobs_idle_episode_holders_index.notx.sql": ConcurrentIndexRecovery(
+        index_name="jobs_workspace_idle_episode_holders_idx",
+        table_name="jobs",
+        access_method="btree",
+        key_definitions=("id",),
+        predicate="(workspace_idle_episode IS NOT NULL)",
+        unique=False,
+        required=False,
+    ),
 }

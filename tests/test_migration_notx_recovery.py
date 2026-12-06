@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
+import re
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 import asyncpg
 import pytest
 import pytest_asyncio
 
+from orchestrator.database import migrate as migrate_module
 from orchestrator.database.migrate import (
     DDL,
     MAINTENANCE_GATES_ENV,
@@ -23,7 +27,10 @@ from orchestrator.database.migrate import (
     discover,
     run_migrations,
 )
-from orchestrator.database.migration_recovery import NOTX_RECOVERIES
+from orchestrator.database.migration_recovery import (
+    NOTX_RECOVERIES,
+    ConcurrentIndexRecovery,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +41,10 @@ DEDUPE = APP_MIGRATIONS / "0130_jobs_verification_dedupe.sql"
 DROP_INDEX = APP_MIGRATIONS / "0131_drop_jobs_verification_uniq.notx.sql"
 CREATE_INDEX = APP_MIGRATIONS / "0132_jobs_verification_uniq.notx.sql"
 RECOVERY_FILES = (DEDUPE, DROP_INDEX, CREATE_INDEX)
+IDLE_EPISODE_INDEX = APP_MIGRATIONS / "0593_jobs_idle_episode_holders_index.notx.sql"
+IDLE_EPISODE_INDEX_NAME = "jobs_workspace_idle_episode_holders_idx"
+IDLE_EPISODE_COLUMN = "0592_idle_episode_column.sql"
+AFTER_OPTIONAL_INDEX = "0594_after_probe.notx.sql"
 
 PARENT_ID = UUID("10000000-0000-4000-8000-000000000001")
 
@@ -945,3 +956,393 @@ async def test_nontransactional_maintenance_gate_is_refused(
     )
     with pytest.raises(RuntimeError, match="must be transactional"):
         await run_migrations(recovery_db, migrations_dir)
+
+
+# A not-required index migration: 0593 builds an index that only makes a query
+# faster. Its failure is recorded and skipped, and the next run builds it.
+
+
+def _recovery(**overrides: Any) -> ConcurrentIndexRecovery:
+    fields: dict[str, Any] = {
+        "index_name": "probe_idx",
+        "table_name": "jobs",
+        "access_method": "btree",
+        "key_definitions": ("id",),
+        "predicate": None,
+        "cleanup_filename": "0002_drop_probe_idx.notx.sql",
+        "replay_filename": "0001_probe_replay.sql",
+    }
+    fields.update(overrides)
+    return ConcurrentIndexRecovery(**fields)
+
+
+def test_0593_is_registered_as_a_not_required_non_unique_index() -> None:
+    recovery = NOTX_RECOVERIES[IDLE_EPISODE_INDEX.name]
+    assert recovery.index_name == IDLE_EPISODE_INDEX_NAME
+    assert recovery.table_name == "jobs"
+    assert recovery.unique is False
+    assert recovery.required is False
+    assert recovery.cleanup_filename is None
+    assert recovery.replay_filename is None
+
+    verification = NOTX_RECOVERIES[CREATE_INDEX.name]
+    assert verification.unique is True
+    assert verification.required is True
+    assert verification.cleanup_filename == DROP_INDEX.name
+    assert verification.replay_filename == DEDUPE.name
+
+
+def test_a_not_required_recovery_must_not_be_unique() -> None:
+    with pytest.raises(ValueError):
+        _recovery(unique=True, required=False)
+
+    not_required = _recovery(
+        unique=False,
+        required=False,
+        cleanup_filename=None,
+        replay_filename=None,
+    )
+    assert not_required.required is False
+
+
+def test_a_unique_recovery_needs_its_two_files() -> None:
+    for missing in ("cleanup_filename", "replay_filename"):
+        with pytest.raises(ValueError):
+            _recovery(**{missing: None})
+
+
+def test_a_recovery_refuses_an_index_name_that_is_not_a_plain_identifier() -> None:
+    for name in (
+        "",
+        "Probe_idx",
+        "1probe_idx",
+        "probe-idx",
+        "probe idx",
+        "public.probe_idx",
+        '"probe_idx"',
+        "probe_idx; DROP TABLE jobs",
+        "probe_idx\n",
+    ):
+        with pytest.raises(ValueError):
+            _recovery(index_name=name)
+
+
+_CONCURRENT_INDEX_RE = re.compile(
+    r"CREATE\s+(UNIQUE\s+)?INDEX\s+CONCURRENTLY",
+    re.IGNORECASE,
+)
+
+
+def test_every_new_concurrent_index_migration_has_a_recovery() -> None:
+    # Older files predate the registry rule; every later one must be listed.
+    first_registered_number = (
+        (APP_MIGRATIONS, 593),
+        (VECTOR_MIGRATIONS, 25),
+        (AUDIT_MIGRATIONS, 0),
+    )
+    concurrent = []
+    for migrations_dir, first_number in first_registered_number:
+        for path in sorted(migrations_dir.glob("*.notx.sql")):
+            if int(path.name[:4]) < first_number:
+                continue
+            if _CONCURRENT_INDEX_RE.search(path.read_text()):
+                concurrent.append(path.name)
+
+    assert IDLE_EPISODE_INDEX.name in concurrent
+    assert [name for name in concurrent if name not in NOTX_RECOVERIES] == []
+
+
+def test_a_failure_without_text_records_the_exception_type() -> None:
+    assert migrate_module._failure_text(asyncio.TimeoutError()) == "TimeoutError"
+    assert migrate_module._failure_text(RuntimeError("x")) == "x"
+
+
+@pytest_asyncio.fixture
+async def idle_episode_db(recovery_db: asyncpg.Pool):
+    async with recovery_db.acquire() as conn:
+        await conn.execute("DROP TABLE IF EXISTS after_optional_index_probe")
+    return recovery_db
+
+
+def _stage_idle_episode_chain(
+    tmp_path: Path,
+    *,
+    with_index: bool,
+    with_follower: bool = False,
+) -> Path:
+    """Stage the column, then the real 0593 and a later notx file when asked."""
+    migrations_dir = tmp_path / "idle-episode"
+    migrations_dir.mkdir(exist_ok=True)
+    (migrations_dir / IDLE_EPISODE_COLUMN).write_text(
+        "ALTER TABLE jobs ADD COLUMN workspace_idle_episode jsonb;\n"
+    )
+    if with_index:
+        (migrations_dir / IDLE_EPISODE_INDEX.name).write_bytes(
+            IDLE_EPISODE_INDEX.read_bytes()
+        )
+    if with_follower:
+        (migrations_dir / AFTER_OPTIONAL_INDEX).write_text(
+            "CREATE TABLE after_optional_index_probe (id integer PRIMARY KEY);\n"
+        )
+    return migrations_dir
+
+
+def _shorten_optional_index_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(migrate_module, "OPTIONAL_INDEX_STATEMENT_TIMEOUT_S", 1.0)
+
+
+async def _open_snapshot_blocker(dsn: str) -> asyncpg.Connection:
+    """Hold an open snapshot: a concurrent index build waits for it to end."""
+    blocker = await asyncpg.connect(dsn)
+    await blocker.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    await blocker.fetchval("SELECT count(*) FROM jobs")
+    return blocker
+
+
+async def _idle_episode_index(conn: asyncpg.Connection) -> asyncpg.Record | None:
+    return await conn.fetchrow(
+        """
+        SELECT i.indexrelid AS index_oid,
+               i.indisunique, i.indisvalid, i.indisready, i.indislive,
+               i.indnatts,
+               pg_get_indexdef(i.indexrelid, 1, TRUE) AS first_key,
+               pg_get_expr(i.indpred, i.indrelid) AS predicate
+        FROM pg_index AS i
+        WHERE i.indexrelid = to_regclass($1)
+        """,
+        IDLE_EPISODE_INDEX_NAME,
+    )
+
+
+async def _idle_episode_ledger(conn: asyncpg.Connection) -> asyncpg.Record | None:
+    return await conn.fetchrow(
+        "SELECT checksum, success, error FROM schema_migrations WHERE filename = $1",
+        IDLE_EPISODE_INDEX.name,
+    )
+
+
+def _assert_built_idle_episode_index(health: asyncpg.Record | None) -> None:
+    assert health is not None
+    assert health["indisunique"] is False
+    assert health["indisvalid"] is True
+    assert health["indisready"] is True
+    assert health["indislive"] is True
+    assert health["indnatts"] == 1
+    assert health["first_key"] == "id"
+    assert health["predicate"] == "(workspace_idle_episode IS NOT NULL)"
+
+
+def _assert_applied_idle_episode_ledger(ledger: asyncpg.Record | None) -> None:
+    assert ledger is not None
+    assert ledger["success"] is True
+    assert ledger["error"] is None
+    assert (
+        ledger["checksum"]
+        == hashlib.sha256(IDLE_EPISODE_INDEX.read_bytes()).hexdigest()
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_optional_index_build_does_not_stop_the_run(
+    idle_episode_db: asyncpg.Pool,
+    recovery_pg_dsn: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _shorten_optional_index_timeout(monkeypatch)
+    await run_migrations(
+        idle_episode_db, _stage_idle_episode_chain(tmp_path, with_index=False)
+    )
+    chain = _stage_idle_episode_chain(tmp_path, with_index=True, with_follower=True)
+
+    # The orchestrator's pool gives every statement 60 seconds; this pool gives
+    # it 2, so that a build the runner does not limit still ends quickly.
+    short_pool = await asyncpg.create_pool(
+        recovery_pg_dsn, min_size=1, max_size=4, command_timeout=2
+    )
+    blocker = await _open_snapshot_blocker(recovery_pg_dsn)
+    try:
+        caplog.set_level(logging.WARNING, logger=migrate_module.__name__)
+        await run_migrations(short_pool, chain)
+
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+            and IDLE_EPISODE_INDEX_NAME in record.getMessage()
+        ] == [
+            f"Index {IDLE_EPISODE_INDEX_NAME} could not be built now "
+            "(TimeoutError). The orchestrator starts without it and tries "
+            "again at its next start."
+        ]
+        async with idle_episode_db.acquire() as conn:
+            ledger = await _idle_episode_ledger(conn)
+            assert ledger is not None
+            assert ledger["success"] is False
+            assert "TimeoutError" in ledger["error"]
+            assert await conn.fetchval(
+                "SELECT success FROM schema_migrations WHERE filename = $1",
+                AFTER_OPTIONAL_INDEX,
+            )
+            assert await conn.fetchval(
+                "SELECT to_regclass('after_optional_index_probe') IS NOT NULL"
+            )
+
+        # The next start, with the snapshot still open, on a pool without a
+        # client timeout: only the runner's own limit can end the clean-up.
+        await asyncio.wait_for(run_migrations(idle_episode_db, chain), timeout=15)
+        async with idle_episode_db.acquire() as conn:
+            ledger = await _idle_episode_ledger(conn)
+            assert ledger is not None
+            assert ledger["success"] is False
+            assert "TimeoutError" in ledger["error"]
+    finally:
+        await blocker.close()
+        await short_pool.close()
+
+
+@pytest.mark.asyncio
+async def test_the_next_run_drops_the_invalid_index_and_builds_it(
+    idle_episode_db: asyncpg.Pool,
+    recovery_pg_dsn: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _shorten_optional_index_timeout(monkeypatch)
+    await run_migrations(
+        idle_episode_db, _stage_idle_episode_chain(tmp_path, with_index=False)
+    )
+    chain = _stage_idle_episode_chain(tmp_path, with_index=True)
+
+    blocker = await _open_snapshot_blocker(recovery_pg_dsn)
+    try:
+        # The pool has no client timeout: only the runner's own limit ends the
+        # blocked build.
+        await asyncio.wait_for(run_migrations(idle_episode_db, chain), timeout=15)
+        async with idle_episode_db.acquire() as conn:
+            health = await _idle_episode_index(conn)
+            assert health is not None
+            assert health["indisvalid"] is False
+            ledger = await _idle_episode_ledger(conn)
+            assert ledger is not None
+            assert ledger["success"] is False
+    finally:
+        await blocker.close()
+
+    await run_migrations(idle_episode_db, chain)
+
+    async with idle_episode_db.acquire() as conn:
+        _assert_built_idle_episode_index(await _idle_episode_index(conn))
+        _assert_applied_idle_episode_ledger(await _idle_episode_ledger(conn))
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_index_without_a_ledger_row_is_rebuilt(
+    idle_episode_db: asyncpg.Pool,
+    recovery_pg_dsn: str,
+    tmp_path: Path,
+) -> None:
+    await run_migrations(
+        idle_episode_db, _stage_idle_episode_chain(tmp_path, with_index=False)
+    )
+
+    blocker = await _open_snapshot_blocker(recovery_pg_dsn)
+    try:
+        builder = await asyncpg.connect(recovery_pg_dsn)
+        try:
+            await builder.execute("SET statement_timeout = '500ms'")
+            with pytest.raises(asyncpg.QueryCanceledError):
+                await builder.execute(IDLE_EPISODE_INDEX.read_text())
+        finally:
+            await builder.close()
+    finally:
+        await blocker.close()
+
+    async with idle_episode_db.acquire() as conn:
+        health = await _idle_episode_index(conn)
+        assert health is not None
+        assert health["indisvalid"] is False
+        assert await _idle_episode_ledger(conn) is None
+
+    await run_migrations(
+        idle_episode_db, _stage_idle_episode_chain(tmp_path, with_index=True)
+    )
+
+    async with idle_episode_db.acquire() as conn:
+        _assert_built_idle_episode_index(await _idle_episode_index(conn))
+        _assert_applied_idle_episode_ledger(await _idle_episode_ledger(conn))
+
+
+@pytest.mark.asyncio
+async def test_a_valid_index_of_another_shape_under_the_name_is_rebuilt(
+    idle_episode_db: asyncpg.Pool,
+    tmp_path: Path,
+) -> None:
+    await run_migrations(
+        idle_episode_db, _stage_idle_episode_chain(tmp_path, with_index=False)
+    )
+    async with idle_episode_db.acquire() as conn:
+        await conn.execute(f"CREATE INDEX {IDLE_EPISODE_INDEX_NAME} ON jobs (id)")
+        wrong = await _idle_episode_index(conn)
+        assert wrong is not None
+        assert wrong["indisvalid"] is True
+        assert wrong["predicate"] is None
+
+    await run_migrations(
+        idle_episode_db, _stage_idle_episode_chain(tmp_path, with_index=True)
+    )
+
+    async with idle_episode_db.acquire() as conn:
+        _assert_built_idle_episode_index(await _idle_episode_index(conn))
+        _assert_applied_idle_episode_ledger(await _idle_episode_ledger(conn))
+
+
+@pytest.mark.asyncio
+async def test_a_healthy_optional_index_without_a_ledger_row_is_recorded(
+    idle_episode_db: asyncpg.Pool,
+    tmp_path: Path,
+) -> None:
+    await run_migrations(
+        idle_episode_db, _stage_idle_episode_chain(tmp_path, with_index=False)
+    )
+    async with idle_episode_db.acquire() as conn:
+        # As if the build committed and the process died before its ledger row.
+        await conn.execute(IDLE_EPISODE_INDEX.read_text())
+        before = await _idle_episode_index(conn)
+        _assert_built_idle_episode_index(before)
+        assert await _idle_episode_ledger(conn) is None
+
+    await run_migrations(
+        idle_episode_db, _stage_idle_episode_chain(tmp_path, with_index=True)
+    )
+
+    async with idle_episode_db.acquire() as conn:
+        after = await _idle_episode_index(conn)
+        _assert_built_idle_episode_index(after)
+        assert after["index_oid"] == before["index_oid"]
+        _assert_applied_idle_episode_ledger(await _idle_episode_ledger(conn))
+
+
+@pytest.mark.asyncio
+async def test_two_runners_build_the_optional_index_once(
+    idle_episode_db: asyncpg.Pool,
+    tmp_path: Path,
+) -> None:
+    chain = _stage_idle_episode_chain(tmp_path, with_index=True)
+
+    await asyncio.gather(
+        run_migrations(idle_episode_db, chain),
+        run_migrations(idle_episode_db, chain),
+    )
+
+    async with idle_episode_db.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM schema_migrations WHERE filename = $1",
+                IDLE_EPISODE_INDEX.name,
+            )
+            == 1
+        )
+        _assert_applied_idle_episode_ledger(await _idle_episode_ledger(conn))
+        _assert_built_idle_episode_index(await _idle_episode_index(conn))
