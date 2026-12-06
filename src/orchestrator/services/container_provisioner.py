@@ -1025,27 +1025,31 @@ def _pvc_name_for(owner: WorkspaceOwner) -> str:
     return f"{prefix}-{owner.id[:12]}"
 
 
-def _log_session_restore_refused_for_volume_setting(
+def _log_session_restore_refused_for_volume_kind(
     session_id: str, *, volumes_on: bool
 ) -> None:
-    """Say why a Session's restore is refused: the installation's volume
-    setting is not the one its workspace was saved under.
+    """Say why a Session's restore is refused: its saved workspace's kind of
+    storage is not the one the creation was planned with.
 
+    The plan takes the saved workspace's kind, so this happens only when the
+    saved workspace changed while the creation was being planned.
     ``volumes_on`` is the creation plan's ``pvc.enabled``; the saved
-    workspace has the other shape.
+    workspace has the other kind.
     """
     if volumes_on:
         logger.error(
             "Restore of Session %s refused before anything was created: its "
-            "workspace was saved without a volume and workspace.pvcEnabled is "
-            "now true. Set workspace.pvcEnabled back to false to restore it.",
+            "saved workspace has no volume, but this creation was planned "
+            "with one. The saved workspace changed while the creation was "
+            "being planned.",
             session_id,
         )
     else:
         logger.error(
             "Restore of Session %s refused before anything was created: its "
-            "workspace was saved with a volume and workspace.pvcEnabled is now "
-            "false. Set workspace.pvcEnabled back to true to restore it.",
+            "saved workspace has a volume, but this creation was planned "
+            "without one. The saved workspace changed while the creation was "
+            "being planned.",
             session_id,
         )
 
@@ -1714,9 +1718,18 @@ class ContainerProvisioner:
         profile: SandboxPodProfile,
         stateless_creation_generation: str | None,
         cloud_plan: CloudMountPlan | None = None,
+        pvc_enabled: bool | None = None,
     ) -> dict[str, Any]:
-        """Resolve every physical input before reserving a generation."""
+        """Resolve every physical input before reserving a generation.
 
+        ``pvc_enabled`` is the kind of storage of a workspace that is brought
+        back (:meth:`_recreated_workspace_volume`); ``None`` lets
+        workspace.pvcEnabled decide, for a new workspace. A plan with a
+        volume is the same under either setting, so a creation continued
+        after the setting changed keeps its reservation's digest.
+        """
+
+        volume = self._pvc_enabled if pvc_enabled is None else pvc_enabled
         strict_stateless = stateless_creation_generation is not None
         seed_files = await self._resolve_ide_seed_files(owner)
         seed_exts = await self._resolve_ide_extensions(owner)
@@ -1738,11 +1751,9 @@ class ContainerProvisioner:
                 owner.id, kind=owner.network_tier_kind
             ),
             "pvc": {
-                "enabled": self._pvc_enabled,
-                "size": (profile.storage or self._pvc_size)
-                if self._pvc_enabled
-                else None,
-                "storage_class": self._storage_class if self._pvc_enabled else None,
+                "enabled": volume,
+                "size": (profile.storage or self._pvc_size) if volume else None,
+                "storage_class": self._storage_class if volume else None,
             },
             "seed_files": seed_files,
             "seed_extensions": seed_exts,
@@ -1765,6 +1776,77 @@ class ContainerProvisioner:
             plan["cloud_mounts"] = cloud_mounts
         plan["digest"] = _canonical_manifest_digest(plan)
         return plan
+
+    async def _recreated_workspace_volume(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        operation_kind: str,
+        stateless_creation_generation: str | None,
+        operation_id: str | None,
+    ) -> bool | None:
+        """Did the workspace this creation brings back have a volume claim?
+
+        True: it had one. False: it had none (its home is in the snapshot
+        store, or died with its Pod). None: there is no saved workspace whose
+        storage is known, so this is a new workspace and workspace.pvcEnabled
+        decides. Read only from durable records that stay the same while the
+        creation is open, so a re-entry computes the same plan digest.
+
+        A Session's restore reads its predecessor; a Session's create reads
+        its binding, or without one its retained initial creation. Every
+        other creation answers None (jobs follow the setting). A read that
+        raises is not caught: nothing is reserved yet.
+        """
+        del operation_id  # A Session's generation names what it brings back.
+        if owner.kind != "session" or stateless_creation_generation is None:
+            return None
+        if operation_kind == "restore":
+            read_predecessor = getattr(
+                self._db, "get_stateless_thread_workspace_restore_predecessor", None
+            )
+            if not callable(read_predecessor):
+                return None
+            predecessor = await read_predecessor(
+                owner.id, generation=stateless_creation_generation
+            )
+            if predecessor is None:
+                return None
+            return predecessor["pvc_uid"] is not None
+        if operation_kind != "create":
+            return None
+        read_thread = getattr(self._db, "get_thread", None)
+        if not callable(read_thread):
+            return None
+        metadata = thread_metadata_object(await read_thread(owner.id))
+        binding = metadata.get("_workspace_binding")
+        if binding:
+            backing_id = (
+                str(binding.get("backing_id") or "")
+                if isinstance(binding, Mapping)
+                else ""
+            )
+            if backing_id.startswith("k8s-pvc:"):
+                return True
+            if backing_id.startswith("k8s-pod:"):
+                return False
+            return None
+        workspace = metadata.get("workspace_container")
+        if (
+            not isinstance(workspace, Mapping)
+            or workspace.get("status") != "deleted"
+            or not workspace.get("_creation_reservation_id")
+        ):
+            return None
+        read_retained = getattr(
+            self._db, "get_retained_initial_workspace_storage", None
+        )
+        if not callable(read_retained):
+            return None
+        retained = await read_retained(owner.id)
+        if retained is None:
+            return None
+        return retained["pvc_uid"] is not None
 
     async def _ide_creation_plan(
         self,
@@ -2229,6 +2311,14 @@ class ContainerProvisioner:
                 owner.id,
             )
             return False
+        # A workspace that is brought back gets the kind of storage it was
+        # saved with; workspace.pvcEnabled decides only for a new one.
+        recreated_volume = await self._recreated_workspace_volume(
+            owner,
+            operation_kind=operation_kind,
+            stateless_creation_generation=stateless_creation_generation,
+            operation_id=operation_id,
+        )
 
         async def creation_digest(
             plan: CloudMountPlan | None, plan_profile: SandboxPodProfile
@@ -2238,6 +2328,7 @@ class ContainerProvisioner:
                 profile=plan_profile,
                 stateless_creation_generation=stateless_creation_generation,
                 cloud_plan=plan,
+                pvc_enabled=recreated_volume,
             )
             return str(built["digest"]), built
 
@@ -2274,6 +2365,7 @@ class ContainerProvisioner:
                 _creation_reservation=reservation,
                 _creation_plan=creation_plan,
                 _creation_profile=profile,
+                _recreated_volume=recreated_volume,
                 fail_on_exited_container=fail_on_exited_container,
             )
         else:
@@ -2301,6 +2393,7 @@ class ContainerProvisioner:
                     _creation_plan=creation_plan,
                     _creation_profile=profile,
                     _creation_cloud_plan=cloud_plan,
+                    _recreated_volume=recreated_volume,
                 )
                 if (
                     created
@@ -3645,6 +3738,7 @@ class ContainerProvisioner:
         _creation_plan: dict[str, Any] | None = None,
         _creation_profile: SandboxPodProfile | None = None,
         _creation_cloud_plan: CloudMountPlan | None = None,
+        _recreated_volume: bool | None = None,
     ) -> _PreparedWorkspaceCreation | bool:
         """Create a workspace container for a job or persistent thread.
 
@@ -3657,6 +3751,8 @@ class ContainerProvisioner:
             image: Workspace image override (defaults to WORKSPACE_IMAGE env).
             fresh: Reserved for a future exact fresh-recovery authority.  It is
                 rejected by the public entry point.
+            _recreated_volume: :meth:`_recreated_workspace_volume`'s answer,
+                which the plan was built with.
 
         Returns:
             True if pod creation succeeded, False otherwise.
@@ -3717,14 +3813,19 @@ class ContainerProvisioner:
                 or predecessor["resource_location"].get("namespace") != self._namespace
             ):
                 return False
+            # The plan took its predecessor's kind of storage
+            # (_recreated_workspace_volume), so this comparison is a race
+            # check: it fails only when the predecessor changed between the
+            # plan and this guarded re-read.
             volumes_on = bool((_creation_plan.get("pvc") or {}).get("enabled"))
             if volumes_on != (predecessor["pvc_uid"] is not None):
-                _log_session_restore_refused_for_volume_setting(
+                _log_session_restore_refused_for_volume_kind(
                     owner.id, volumes_on=volumes_on
                 )
                 return False
-            # The existing retained-PVC path performs GET-only validation
-            # before any CREATE; missing/replaced storage never becomes fresh.
+            # A restore with a volume takes back its predecessor's exact claim:
+            # the retained-PVC path performs GET-only validation before any
+            # CREATE; missing/replaced storage never becomes fresh.
             expected_retained_pvc_uid = (
                 str(predecessor["pvc_uid"]) if predecessor["pvc_uid"] else None
             )
@@ -3843,8 +3944,10 @@ class ContainerProvisioner:
         network_tier = str(_creation_plan["network_tier"])
 
         # Workspace storage (Branch a): PVC-backed for BOTH owner kinds when
-        # WORKSPACE_PVC_ENABLED — the volume is named by the owner UUID, survives
-        # pod crashes, and reattaches by that deterministic name on recreate
+        # the plan says so (WORKSPACE_PVC_ENABLED for a new workspace; a
+        # Session brought back keeps the kind it was saved with) — the volume
+        # is named by the owner UUID, survives pod crashes, and reattaches by
+        # that deterministic name on recreate
         # (drift recovery, suspend/restore, give_up all funnel back through
         # create_workspace, so 409-reuse here IS the resume path). Sessions need
         # this at least as much as jobs: their pod is reaped on idle while the
@@ -3879,6 +3982,16 @@ class ContainerProvisioner:
                 )
                 if not pvc_status:
                     return False
+                if pvc_status == "created" and _recreated_volume is True:
+                    logger.warning(
+                        "The volume claim %s of %s %s was gone when its "
+                        "workspace was brought back; a new, empty claim was "
+                        "made. Files that were only on the old claim are not "
+                        "in the workspace.",
+                        pvc_name,
+                        owner.kind,
+                        owner.id,
+                    )
                 try:
                     reservation_claim = await self._bounded_kubernetes_call(
                         self._core_api.read_namespaced_persistent_volume_claim,

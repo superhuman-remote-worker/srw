@@ -557,10 +557,12 @@ def _volume_survived_teardown(
         # S3 snapshot is the only copy and must be unrolled. On the pinned
         # lane this is also the mixed-fleet upgrade case: a session suspended
         # before PVCs were enabled restores onto a brand-new empty volume. A
-        # stateless Session never gets here in that case: its restore is
-        # refused earlier, when the installation's volume setting differs
-        # from the saved workspace's
-        # (`ContainerProvisioner._prepare_workspace_reserved`).
+        # stateless Session's restore takes its predecessor's kind of storage
+        # whatever the installation's volume setting says now
+        # (`ContainerProvisioner._recreated_workspace_volume`), so it comes
+        # back without a volume and is unrolled here; the comparison in
+        # `ContainerProvisioner._prepare_workspace_reserved` is only a race
+        # check.
         return False, ""
     if not current_backing_id:
         # The post-create rebind is best-effort (create_workspace logs and

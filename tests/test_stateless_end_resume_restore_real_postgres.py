@@ -11,6 +11,7 @@ protocol, Resume, the restore lookup and the cluster objects' lifecycle run
 their production code against the real schema.
 """
 
+import logging
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -27,6 +28,11 @@ from orchestrator.services.workspace_lifecycle import EnsureOutcome
 from orchestrator.services.workspace_suspension import WorkspaceSuspensionService
 from tests import test_stateless_failed_start_end_real_postgres as initial
 from tests import test_stateless_workspace_continuation_real_postgres as continuation
+from tests.test_workspace_pull_failure_real_postgres import _precondition
+from tests.test_workspace_report_after_automatic_cleanup_real_postgres import (
+    _field,
+    _workspace_data_volumes,
+)
 
 actor = continuation.actor
 database = continuation.database
@@ -36,8 +42,14 @@ metadata = continuation.metadata
 
 async def ready_session_without_volume(database, actor, monkeypatch):
     """A ready emptyDir Session whose last turn finished, wired for End."""
+    return await ready_session(database, actor, monkeypatch, pvc_enabled=False)
+
+
+async def ready_session(database, actor, monkeypatch, *, pvc_enabled: bool):
+    """A ready Session whose last turn finished, wired for End: its home on a
+    volume claim (``pvc_enabled``) or in an emptyDir."""
     case = await continuation.workspace_attempt(
-        database, actor, monkeypatch, first_wait="ready", pvc_enabled=False
+        database, actor, monkeypatch, first_wait="ready", pvc_enabled=pvc_enabled
     )
     await database.execute(
         "INSERT INTO run_queue(unit_id,unit_kind,state,lease_token) "
@@ -100,6 +112,24 @@ async def end(case, database):
         await database.get_thread(case.thread_id),
         permanent=False,
         force=False,
+        dependencies=case.dependencies,
+    )
+
+
+async def delete(case, database, *, force=False):
+    """Permanent Delete, with a snapshot store that deletes the Session's
+    snapshot (as the idle-release protocol tests' ``with_deletable_snapshots``)."""
+    case.dependencies = replace(
+        case.dependencies,
+        snapshot_service=SimpleNamespace(
+            is_available=True, delete_snapshot=AsyncMock(return_value=True)
+        ),
+    )
+    return await end_thread_flow(
+        case.thread_id,
+        await database.get_thread(case.thread_id),
+        permanent=True,
+        force=force,
         dependencies=case.dependencies,
     )
 
@@ -422,3 +452,128 @@ async def test_restore_lookup_refuses_an_end_deletion_that_does_not_prove_the_po
     assert all(entry.pods_created == 1 for entry in passes)
     assert all(entry.extracts == 0 for entry in passes)
     assert await database.get_thread(case.thread_id) == before
+
+
+# A Session that comes back gets the kind of storage it was saved with;
+# workspace.pvcEnabled decides only for a new workspace.
+PROVISIONER_LOGGER = "orchestrator.services.container_provisioner"
+
+
+def claim_name_of_the_home(pod):
+    """The claim the new Pod's ``workspace-data`` mounts, or None."""
+    (volume,) = _workspace_data_volumes(pod)
+    claim = _field(volume, "persistent_volume_claim", "persistentVolumeClaim")
+    return None if claim is None else _field(claim, "claim_name", "claimName")
+
+
+def new_claim_warnings(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == PROVISIONER_LOGGER
+        and record.levelno == logging.WARNING
+        and "a new, empty claim was made" in record.getMessage()
+    ]
+
+
+async def ended_with_a_volume_then_volumes_off(database, actor, monkeypatch):
+    """A Session whose home is on a claim was ended; then the installation
+    turned volumes off."""
+    case = await ready_session(database, actor, monkeypatch, pvc_enabled=True)
+    assert await end(case, database) == {"status": "ended"}
+    tombstone = metadata(await database.get_thread(case.thread_id))[
+        "_stateless_workspace_retirement_settled"
+    ]
+    assert tombstone["backing_id"] == f"k8s-pvc:agent-workspaces:{case.pvc_uid}"
+    assert tombstone["snapshot_restore_required"] is False
+    case.provisioner._pvc_enabled = False
+    return case
+
+
+async def resume_until_ready(case, database, actor):
+    assert await initial.resume_case(database, case, actor)
+    passes = await ensure_passes(case, database)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    return passes
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_without_a_volume_resumes_without_one_when_volumes_are_on(
+    database, actor, monkeypatch
+):
+    case = await ready_session_without_volume(database, actor, monkeypatch)
+    assert await end(case, database) == {"status": "ended"}
+    case.provisioner._pvc_enabled = True
+
+    await resume_until_ready(case, database, actor)
+
+    case.suspension._extract_snapshot.assert_awaited_once()
+    assert "pvc" not in case.cluster.objects
+    binding = metadata(await database.get_thread(case.thread_id))["_workspace_binding"]
+    assert binding["backing_id"].startswith("k8s-pod:")
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_with_a_volume_resumes_on_that_volume_when_volumes_are_off(
+    database, actor, monkeypatch, caplog
+):
+    case = await ended_with_a_volume_then_volumes_off(database, actor, monkeypatch)
+    caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    await resume_until_ready(case, database, actor)
+
+    assert claim_name_of_the_home(case.cluster.objects["pod"]) == (
+        f"pvc-ws-thread-{str(case.thread_id)[:12]}"
+    )
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    binding = metadata(await database.get_thread(case.thread_id))["_workspace_binding"]
+    assert binding["backing_id"] == f"k8s-pvc:agent-workspaces:{case.pvc_uid}"
+    case.suspension._extract_snapshot.assert_not_awaited()
+    assert new_claim_warnings(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_a_volume_session_resumed_after_volumes_were_turned_off_is_deleted_permanently(
+    database, actor, monkeypatch
+):
+    case = await ended_with_a_volume_then_volumes_off(database, actor, monkeypatch)
+    await resume_until_ready(case, database, actor)
+    claim_deletes = []
+    delete_claim = case.cluster.delete_namespaced_persistent_volume_claim
+
+    def recording(*, name, body=None, **kwargs):
+        claim_deletes.append(_precondition(body))
+        return delete_claim(name=name, body=body, **kwargs)
+
+    monkeypatch.setattr(
+        case.cluster, "delete_namespaced_persistent_volume_claim", recording
+    )
+
+    assert await delete(case, database) == {"status": "deleted"}
+
+    assert await database.get_thread(case.thread_id) is None
+    assert "pvc" not in case.cluster.objects
+    assert claim_deletes == [case.pvc_uid]
+
+
+@pytest.mark.asyncio
+async def test_a_volume_session_whose_claim_is_gone_resumes_on_a_new_empty_one(
+    database, actor, monkeypatch, caplog
+):
+    case = await ended_with_a_volume_then_volumes_off(database, actor, monkeypatch)
+    del case.cluster.objects["pvc"]
+    caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    await resume_until_ready(case, database, actor)
+
+    pvc_name = f"pvc-ws-thread-{str(case.thread_id)[:12]}"
+    assert claim_name_of_the_home(case.cluster.objects["pod"]) == pvc_name
+    new_claim = case.cluster.objects["pvc"].metadata.uid
+    assert new_claim != case.pvc_uid
+    binding = metadata(await database.get_thread(case.thread_id))["_workspace_binding"]
+    assert binding["backing_id"] == f"k8s-pvc:agent-workspaces:{new_claim}"
+    (warning,) = new_claim_warnings(caplog)
+    assert pvc_name in warning
+    assert str(case.thread_id) in warning

@@ -587,10 +587,9 @@ async def test_not_ready_continuation_keeps_reservation_open_until_ready(
     assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
 
 
-@pytest.mark.asyncio
-async def test_restore_continuation_keeps_suspension_operation_and_volume(
-    database, actor, monkeypatch
-):
+async def restore_armed(database, actor, monkeypatch):
+    """A Session with a volume was suspended and its restore armed: the old
+    Pod is gone and cleared, and the restore's creation has not begun."""
     case = await workspace_attempt(database, actor, monkeypatch)
     case.cluster.become_ready()
     await ensure_session_workspace(
@@ -643,13 +642,28 @@ async def test_restore_continuation_keeps_suspension_operation_and_volume(
         generation=generation,
         expected_runtime_incarnation=case.pod_uid,
     )
-    assert not await case.provisioner.create_workspace(
+    case.generation = generation
+    case.suspension_id = str(suspension["id"])
+    case.receipts = receipts
+    return case
+
+
+async def create_restore(case):
+    """The restore's creation, as the Session's restore calls it."""
+    return await case.provisioner.create_workspace(
         case.owner,
-        stateless_creation_generation=generation,
+        stateless_creation_generation=case.generation,
         allow_stateless_create=True,
         operation_kind="restore",
-        operation_id=str(suspension["id"]),
+        operation_id=case.suspension_id,
     )
+
+
+async def restore_cut_off(database, actor, monkeypatch):
+    """A Session with a volume was suspended; its restore created the new Pod
+    and stopped before that Pod was ready, its reservation left open."""
+    case = await restore_armed(database, actor, monkeypatch)
+    assert not await create_restore(case)
     restore = await database.get_current_managed_repository_workspace_creation_result(
         case.thread_id,
         owner_kind="thread",
@@ -657,8 +671,44 @@ async def test_restore_continuation_keeps_suspension_operation_and_volume(
         operation_kind="restore",
     )
     assert restore is not None
-    assert restore["claimed_by"] == f"container-restore:{suspension['id']}"
+    assert restore["claimed_by"] == f"container-restore:{case.suspension_id}"
     assert restore["settled_at"] is None
+    return case, restore
+
+
+async def restore_reservation(database, thread_id):
+    """The Session's one restore reservation, open or settled."""
+    (row,) = await database.fetch(
+        "SELECT * FROM managed_repository_workspace_creation_reservations "
+        "WHERE owner_kind='thread' AND owner_id=$1::uuid "
+        "AND scope='workspace_container' AND operation_kind='restore'",
+        thread_id,
+    )
+    return dict(row)
+
+
+def record_reservations(database, monkeypatch):
+    """Record the digest each reservation asks for, and what it got."""
+    reserve = type(database).reserve_managed_repository_workspace_creation
+    reserved = []
+
+    async def recording(store, owner_id, **kwargs):
+        result = await reserve(store, owner_id, **kwargs)
+        reserved.append((kwargs["desired_manifest_digest"], result))
+        return result
+
+    monkeypatch.setattr(
+        type(database), "reserve_managed_repository_workspace_creation", recording
+    )
+    return reserved
+
+
+@pytest.mark.asyncio
+async def test_restore_continuation_keeps_suspension_operation_and_volume(
+    database, actor, monkeypatch
+):
+    case, restore = await restore_cut_off(database, actor, monkeypatch)
+    generation, receipts = case.generation, case.receipts
     runtime = case.cluster.objects["pod"].metadata.uid
     assert runtime != case.pod_uid
     assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
@@ -702,6 +752,90 @@ async def test_restore_continuation_keeps_suspension_operation_and_volume(
         )
         == receipts
     )
+
+
+class RestoreCutOff(BaseException):
+    """The process stops before the restore claims its one Pod create."""
+
+
+@pytest.mark.asyncio
+async def test_a_restore_creation_cut_off_keeps_its_plan_after_the_setting_changed(
+    database, actor, monkeypatch
+):
+    # A restart cut the restore off after its reservation and its volume
+    # step, before it claimed its one Pod create: the shape a Session's
+    # restore re-enters create_workspace from.
+    case = await restore_armed(database, actor, monkeypatch)
+
+    async def cut_off(*_args, **_kwargs):
+        raise RestoreCutOff
+
+    with monkeypatch.context() as interruption:
+        interruption.setattr(
+            type(database), "claim_stateless_thread_workspace_creation_attempt", cut_off
+        )
+        with pytest.raises(RestoreCutOff):
+            await create_restore(case)
+    restore = await restore_reservation(database, case.thread_id)
+    assert restore["claimed_by"] == f"container-restore:{case.suspension_id}"
+    assert restore["settled_at"] is None
+    workspace = metadata(await database.get_thread(case.thread_id))[
+        "workspace_container"
+    ]
+    assert workspace["status"] == "deleted"
+    assert workspace["_runtime_incarnation"] is None
+    assert workspace["_runtime_creation"]["mode"] == "restore"
+    assert workspace["_runtime_creation"]["attempted"] is False
+    assert "pod" not in case.cluster.objects
+
+    case.provisioner._pvc_enabled = False
+    reserved = record_reservations(database, monkeypatch)
+    # The restart's re-entry of the same restore.
+    await create_restore(case)
+
+    ((digest, reentered),) = reserved
+    assert digest == restore["desired_manifest_digest"]
+    assert isinstance(reentered, dict)
+    case.cluster.become_ready()
+    await ensure_session_workspace(
+        case.thread_id,
+        db=database,
+        provisioner=case.provisioner,
+        suspension=case.suspension,
+    )
+    settled = await restore_reservation(database, case.thread_id)
+    assert settled["id"] == restore["id"]
+    assert settled["desired_manifest_digest"] == restore["desired_manifest_digest"]
+    assert settled["settled_at"] is not None
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+
+
+@pytest.mark.asyncio
+async def test_a_restore_creation_cut_off_after_its_pod_exists_is_continued_on_its_volume_after_the_setting_changed(
+    database, actor, monkeypatch
+):
+    # Cut off after its Pod was created and published, the restore is never
+    # created again: the continuation follows the Pod's own storage.
+    case, restore = await restore_cut_off(database, actor, monkeypatch)
+    case.provisioner._pvc_enabled = False
+    case.cluster.become_ready()
+
+    await ensure_session_workspace(
+        case.thread_id,
+        db=database,
+        provisioner=case.provisioner,
+        suspension=case.suspension,
+    )
+
+    settled = await restore_reservation(database, case.thread_id)
+    assert settled["id"] == restore["id"]
+    assert settled["desired_manifest_digest"] == restore["desired_manifest_digest"]
+    assert settled["settled_at"] is not None
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    assert metadata(await database.get_thread(case.thread_id))["_workspace_binding"][
+        "backing_id"
+    ] == (f"k8s-pvc:agent-workspaces:{case.pvc_uid}")
+    assert case.cluster.pod_create_calls == 2  # One predecessor, one restore.
 
 
 @pytest.mark.asyncio

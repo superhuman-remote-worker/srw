@@ -3364,6 +3364,257 @@ class TestCreateWorkspace:
         )
 
 
+_SAVED_THREAD = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+_SAVED_GENERATION = "11111111-2222-4333-8444-555555555555"
+_SAVED_RESERVATION = "33333333-3333-4333-8333-333333333333"
+
+
+class _SavedWorkspaceDB:
+    """The three records a Session's saved workspace is read from."""
+
+    def __init__(self, *, predecessor=None, metadata=None, retained=None):
+        self.predecessor = predecessor
+        self.thread = {"metadata": metadata or {}}
+        self.retained = retained
+        self.reads = []
+
+    async def get_stateless_thread_workspace_restore_predecessor(
+        self, thread_id, *, generation
+    ):
+        self.reads.append(("predecessor", thread_id, generation))
+        return self.predecessor
+
+    async def get_thread(self, thread_id):
+        self.reads.append(("thread", thread_id))
+        return self.thread
+
+    async def get_retained_initial_workspace_storage(self, thread_id):
+        self.reads.append(("retained", thread_id))
+        return self.retained
+
+
+class TestRecreatedWorkspaceVolume:
+    """A workspace that is brought back gets the kind of storage it was saved
+    with; workspace.pvcEnabled decides only for a new workspace."""
+
+    @staticmethod
+    def _provisioner(monkeypatch, *, pvc_enabled, db=None):
+        from orchestrator.services.container_provisioner import ContainerProvisioner
+        from tests.test_sandbox_workspace_provisioner import stub_plan_inputs
+
+        provisioner = ContainerProvisioner()
+        provisioner._pvc_enabled = pvc_enabled
+        provisioner._storage_class = "test-storage"
+        provisioner._pvc_size = "10Gi"
+        provisioner._db = db
+        stub_plan_inputs(monkeypatch, provisioner)
+        return provisioner
+
+    @staticmethod
+    def _profile():
+        from orchestrator.services.sandbox_workspace_settings import (
+            SandboxPodProfile,
+        )
+
+        return SandboxPodProfile(
+            image="registry.example/team/workspace:1",
+            cpu="500m",
+            memory="1Gi",
+            cpu_limit="2000m",
+            memory_limit="4Gi",
+            pull_policy=None,
+            storage=None,
+            fuse_enabled=False,
+            fuse_privileged=False,
+            templated=False,
+        )
+
+    @pytest.mark.asyncio
+    async def test_creation_plan_takes_the_given_volume_over_the_setting(
+        self, monkeypatch
+    ):
+        owner = WorkspaceOwner.session(_SAVED_THREAD)
+
+        async def plan(*, setting, pvc_enabled):
+            provisioner = self._provisioner(monkeypatch, pvc_enabled=setting)
+            return await provisioner._workspace_creation_plan(
+                owner,
+                profile=self._profile(),
+                stateless_creation_generation=_SAVED_GENERATION,
+                pvc_enabled=pvc_enabled,
+            )
+
+        volume_with_setting_off = await plan(setting=False, pvc_enabled=True)
+        no_volume_with_setting_on = await plan(setting=True, pvc_enabled=False)
+        assert volume_with_setting_off["pvc"] == {
+            "enabled": True,
+            "size": "10Gi",
+            "storage_class": "test-storage",
+        }
+        assert no_volume_with_setting_on["pvc"] == {
+            "enabled": False,
+            "size": None,
+            "storage_class": None,
+        }
+        # A workspace's plan is the same under either setting, so a creation
+        # continued after the setting changed keeps its reservation's digest.
+        assert (
+            volume_with_setting_off["digest"]
+            == (await plan(setting=True, pvc_enabled=None))["digest"]
+        )
+        assert (
+            no_volume_with_setting_on["digest"]
+            == (await plan(setting=False, pvc_enabled=None))["digest"]
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("owner_kind", "operation_kind", "generation", "db", "expected"),
+        [
+            pytest.param(
+                "session",
+                "restore",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(predecessor={"pvc_uid": _TEST_RESOURCE_UID}),
+                True,
+                id="restore-predecessor-with-a-volume",
+            ),
+            pytest.param(
+                "session",
+                "restore",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(predecessor={"pvc_uid": None}),
+                False,
+                id="restore-predecessor-without-a-volume",
+            ),
+            pytest.param(
+                "session",
+                "restore",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(predecessor=None),
+                None,
+                id="restore-without-a-predecessor",
+            ),
+            pytest.param(
+                "session",
+                "create",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(
+                    metadata={
+                        "_workspace_binding": {
+                            "backing_id": (
+                                f"k8s-pvc:agent-workspaces:{_TEST_RESOURCE_UID}"
+                            )
+                        }
+                    }
+                ),
+                True,
+                id="create-bound-to-a-claim",
+            ),
+            pytest.param(
+                "session",
+                "create",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(
+                    metadata={
+                        "_workspace_binding": {
+                            "backing_id": (f"k8s-pod:agent-workspaces:{_TEST_POD_UID}")
+                        }
+                    }
+                ),
+                False,
+                id="create-bound-to-a-pod",
+            ),
+            pytest.param(
+                "session",
+                "create",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(
+                    metadata={
+                        "workspace_container": {
+                            "status": "deleted",
+                            "_creation_reservation_id": _SAVED_RESERVATION,
+                        }
+                    },
+                    retained={"pvc_uid": _TEST_RESOURCE_UID},
+                ),
+                True,
+                id="create-retained-initial-with-a-volume",
+            ),
+            pytest.param(
+                "session",
+                "create",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(
+                    metadata={
+                        "workspace_container": {
+                            "status": "deleted",
+                            "_creation_reservation_id": _SAVED_RESERVATION,
+                        }
+                    },
+                    retained={"pvc_uid": None},
+                ),
+                False,
+                id="create-retained-initial-without-a-volume",
+            ),
+            pytest.param(
+                "session",
+                "create",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(
+                    metadata={"workspace_container": {"status": "pending"}},
+                    retained={"pvc_uid": _TEST_RESOURCE_UID},
+                ),
+                None,
+                id="create-new-session",
+            ),
+            pytest.param(
+                "session",
+                "restore",
+                None,
+                lambda: _SavedWorkspaceDB(predecessor={"pvc_uid": _TEST_RESOURCE_UID}),
+                None,
+                id="no-generation",
+            ),
+            pytest.param(
+                "session",
+                "restore",
+                _SAVED_GENERATION,
+                SimpleNamespace,
+                None,
+                id="a-store-without-these-reads",
+            ),
+            pytest.param(
+                "job",
+                "restore",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(predecessor={"pvc_uid": _TEST_RESOURCE_UID}),
+                None,
+                id="a-job",
+            ),
+        ],
+    )
+    async def test_a_session_re_creation_follows_its_saved_workspace(
+        self, monkeypatch, owner_kind, operation_kind, generation, db, expected
+    ):
+        store = db()
+        provisioner = self._provisioner(monkeypatch, pvc_enabled=False, db=store)
+        owner = (
+            WorkspaceOwner.session(_SAVED_THREAD)
+            if owner_kind == "session"
+            else WorkspaceOwner.job(_SAVED_THREAD)
+        )
+        answer = await provisioner._recreated_workspace_volume(
+            owner,
+            operation_kind=operation_kind,
+            stateless_creation_generation=generation,
+            operation_id=generation,
+        )
+        assert answer is expected
+        if expected is not None and operation_kind == "restore":
+            assert store.reads == [("predecessor", _SAVED_THREAD, _SAVED_GENERATION)]
+
+
 class _StrictCreationDB(_CreationReservationDBDouble):
     def __init__(self, events=None):
         self._init_creation_reservation()
