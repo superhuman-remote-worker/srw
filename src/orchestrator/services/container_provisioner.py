@@ -121,6 +121,7 @@ from orchestrator.services.managed_repository_process_retirement import (
     retire_managed_repository_processes,
 )
 from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
+from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
 from orchestrator.services.sandbox_workspace_settings import (
     SandboxImagePolicy,
     SandboxPodProfile,
@@ -11980,6 +11981,7 @@ class ContainerProvisioner:
         on_snapshot_captured: Callable[[], Awaitable[bool]] | None = None,
         capture_snapshot: bool = True,
         strict_terminal_snapshot: bool = False,
+        non_strict_retry: bool = False,
         terminal_snapshot_generation: str | None = None,
         terminal_snapshot_created_at: str | None = None,
         strict: bool = False,
@@ -12001,6 +12003,14 @@ class ContainerProvisioner:
                 RESUMABLE, so unconditionally deleting its volume is data
                 destruction on live state a user can legitimately reopen. Pass
                 True (the default) only when the owning work is truly terminal.
+            strict_terminal_snapshot: Take the strict capture, which keeps
+                ``.git/objects`` and ``repos/``. For a job's own end (a captured
+                identity, no ``terminal_snapshot_generation``) the job's
+                processes are stopped first, and the capture is strict only
+                when that finished; otherwise it is taken once non-strict.
+            non_strict_retry: With a captured identity, after a finished stop
+                of a job's processes, take one non-strict capture when the
+                strict one fails and no snapshot is required.
             exact_absence_timeout_seconds: Maximum time to prove the exact Pod
                 UID absent after Kubernetes accepts a strict delete. Existing
                 callers retain the historical 30-second bound; captured S36
@@ -12050,6 +12060,7 @@ class ContainerProvisioner:
                     terminal_snapshot_created_at=terminal_snapshot_created_at,
                     strict=strict,
                     exact_absence_timeout_seconds=exact_absence_timeout_seconds,
+                    non_strict_retry=non_strict_retry,
                     job_end_hold=job_end_hold,
                 )
             finally:
@@ -12371,6 +12382,7 @@ class ContainerProvisioner:
         terminal_snapshot_created_at: str | None,
         strict: bool,
         exact_absence_timeout_seconds: float,
+        non_strict_retry: bool = False,
         job_end_hold: JobEndSnapshotHold | None = None,
     ) -> bool:
         """Release only the Kubernetes objects captured in an S36 intent."""
@@ -12475,28 +12487,71 @@ class ContainerProvisioner:
                                 "expected_runtime_incarnation": identity.pod_uid,
                             }
                         )
+                    # A job's own end (not S36) stops the job's processes
+                    # first: that strips the tokens SRW's clones wrote into
+                    # the remotes under repos/, which a strict archive keeps,
+                    # and leaves nothing writing while it is read. Strict only
+                    # after a stop that finished (ruling X5).
+                    job_end_capture = (
+                        owner.kind == "job"
+                        and strict_terminal_snapshot
+                        and terminal_snapshot_generation is None
+                    )
+                    quiesced = False
+                    if (
+                        job_end_capture
+                        and identity.pod_ip
+                        and isinstance(identity.ssh_host_key_fingerprint, str)
+                        and identity.ssh_host_key_fingerprint.startswith("SHA256:")
+                    ):
+                        # The stop talks to the Pod: hold the clean-up off first.
+                        if job_end_hold is not None:
+                            await job_end_hold.start()
+                        quiesce = await quiesce_job_workspace(
+                            host=identity.pod_ip,
+                            port=identity.ssh_port,
+                            host_key_fingerprint=identity.ssh_host_key_fingerprint,
+                        )
+                        quiesced = quiesce.ok
+                        if not quiesced:
+                            logger.warning(
+                                "Job-end quiesce of job %s did not finish (%s); "
+                                "the snapshot is taken without the repositories",
+                                owner.id,
+                                quiesce.reason,
+                            )
+                    if job_end_capture and not quiesced:
+                        capture_kwargs.pop("strict_terminal", None)
+                    # Ruling W1: one non-strict second try after a failed
+                    # strict capture, without a second stop.
+                    second_try = quiesced and non_strict_retry and not require_snapshot
                     if job_end_hold is not None:
                         await job_end_hold.start()
-                    try:
-                        captured = bool(
-                            await self._snapshot_service.capture_vm_snapshot(
-                                **capture_kwargs
+                    while True:
+                        try:
+                            captured = bool(
+                                await self._snapshot_service.capture_vm_snapshot(
+                                    **capture_kwargs
+                                )
                             )
-                        )
-                    except Exception:
-                        if require_snapshot:
+                        except Exception:
+                            if require_snapshot:
+                                logger.exception(
+                                    "Required captured workspace snapshot failed for %s %s",
+                                    owner.kind,
+                                    owner.id,
+                                )
+                                return False
                             logger.exception(
-                                "Required captured workspace snapshot failed for %s %s",
+                                "Captured workspace snapshot failed for %s %s",
                                 owner.kind,
                                 owner.id,
                             )
-                            return False
-                        logger.exception(
-                            "Captured workspace snapshot failed for %s %s",
-                            owner.kind,
-                            owner.id,
-                        )
-                        captured = False
+                            captured = False
+                        if captured or not second_try:
+                            break
+                        second_try = False
+                        capture_kwargs.pop("strict_terminal", None)
                     if not captured and require_snapshot:
                         return False
                     snapshot_captured = snapshot_captured or captured

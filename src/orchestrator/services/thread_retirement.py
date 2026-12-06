@@ -3696,11 +3696,17 @@ async def archive_and_cleanup_workspace(
                         owner,
                         teardown_identity=teardown_identity,
                         strict=True,
-                        # The idle snapshot is the last whole copy; this Pod is only partly restored.
+                        # The idle snapshot is the last whole copy; this Pod is
+                        # only partly restored. Otherwise the job's processes
+                        # are stopped and the snapshot is strict, with one
+                        # non-strict second try.
                         **(
                             {"capture_snapshot": False, "require_snapshot": False}
                             if restore_pending
-                            else {}
+                            else {
+                                "strict_terminal_snapshot": True,
+                                "non_strict_retry": True,
+                            }
                         ),
                     )
                 if not released:

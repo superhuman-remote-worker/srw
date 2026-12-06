@@ -73,7 +73,9 @@ HOST_KEY = "SHA256:" + "R" * 43
 
 @pytest.fixture(autouse=True)
 def quiesce(monkeypatch):
-    """The quiesce recorder; the real one never runs here."""
+    """The quiesce recorder; the real one never runs here. It stands in for
+    the release's quiesce and for the one a job's own end runs in its
+    teardown (``container_provisioner``)."""
     calls: list[dict] = []
 
     async def quiesce_job_workspace(
@@ -85,6 +87,10 @@ def quiesce(monkeypatch):
         return QuiesceResult(True, "ok", 0)
 
     monkeypatch.setattr(release_module, "quiesce_job_workspace", quiesce_job_workspace)
+    monkeypatch.setattr(
+        "orchestrator.services.container_provisioner.quiesce_job_workspace",
+        quiesce_job_workspace,
+    )
     return calls
 
 

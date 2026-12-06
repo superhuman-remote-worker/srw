@@ -16,11 +16,40 @@ import pytest
 from kubernetes.client.exceptions import ApiException
 from urllib3.exceptions import ProtocolError
 
+from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
 
 _TEST_POD_UID = "11111111-1111-4111-8111-111111111111"
 _TEST_RESOURCE_UID = "22222222-2222-4222-8222-222222222222"
+
+
+class _QuiesceRecorder:
+    """The job-end quiesce as the teardown sees it; no SSH."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+        self.result = QuiesceResult(True, "ok", 0)
+        # Shared with other recorders when a test pins an order.
+        self.events: list[str] = []
+
+    async def __call__(self, *, host, port, host_key_fingerprint, **_kwargs):
+        self.calls.append(
+            {"host": host, "port": port, "host_key_fingerprint": host_key_fingerprint}
+        )
+        self.events.append("quiesce")
+        return self.result
+
+
+@pytest.fixture(autouse=True)
+def job_end_quiesce(monkeypatch):
+    """No test here runs the real quiesce, its program or its remote command."""
+    recorder = _QuiesceRecorder()
+    monkeypatch.setattr(
+        "orchestrator.services.container_provisioner.quiesce_job_workspace",
+        recorder,
+    )
+    yield recorder
 
 
 @pytest.mark.asyncio
@@ -7941,6 +7970,301 @@ class TestWorkspaceNamedResourceAuthority:
             terminal_created_at=created_at,
             expected_runtime_incarnation=self.POD_UID,
         )
+
+    JOB_OWNER = WorkspaceOwner.job("bbbbbbbb-cccc-4ddd-8eee-ffffffffffff")
+    FINGERPRINT = "SHA256:" + ("A" * 43)
+
+    def _live_release(self, *, capture=None, events=None):
+        """A provisioner over one live, ready Pod whose teardown succeeds."""
+        from orchestrator.services.container_provisioner import (
+            WorkspaceCleanupOutcome,
+            WorkspaceTeardownIdentity,
+        )
+
+        p = self._provisioner()
+        p._snapshot_service = MagicMock(is_available=True)
+        p._snapshot_service.reconcile_terminal_snapshot_generation = AsyncMock(
+            return_value=(False, "missing")
+        )
+        if capture is None:
+
+            async def capture(**_kwargs):
+                if events is not None:
+                    events.append("capture")
+                return True
+
+        p._snapshot_service.capture_vm_snapshot = AsyncMock(side_effect=capture)
+        p.workspace_pod_authority = AsyncMock(
+            side_effect=["exact_live", "exact_terminal", "exact_terminal"]
+        )
+        p.get_workspace_status = AsyncMock(
+            return_value={
+                "runtime_incarnation": self.POD_UID,
+                "pod_ip": "10.0.0.8",
+                "ready": True,
+            }
+        )
+        p.reconcile_workspace_cleanup_intent = AsyncMock(
+            return_value=WorkspaceCleanupOutcome("settled", 1)
+        )
+        p.delete_workspace_pvc = AsyncMock(return_value=True)
+        p._delete_service = AsyncMock(return_value=True)
+        identity = WorkspaceTeardownIdentity(
+            pod_uid=self.POD_UID,
+            pvc_uid=self.RESOURCE_UID,
+            service_uid=self.RESOURCE_UID,
+            pod_ip="10.0.0.8",
+            ssh_host_key_fingerprint=self.FINGERPRINT,
+        )
+        return p, identity
+
+    def _job_end_capture_kwargs(self, **extra):
+        return {
+            "job_id": self.JOB_OWNER.id,
+            "ssh_host": "10.0.0.8",
+            "ssh_port": 30022,
+            "source_type": "pod",
+            "entity_type": "jobs",
+            "expected_host_key_fingerprint": self.FINGERPRINT,
+            **extra,
+        }
+
+    @pytest.mark.asyncio
+    async def test_job_capture_is_quiesced_before_a_strict_snapshot(
+        self, job_end_quiesce
+    ):
+        p, identity = self._live_release(events=job_end_quiesce.events)
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+        )
+
+        assert job_end_quiesce.events == ["quiesce", "capture"]
+        assert job_end_quiesce.calls == [
+            {
+                "host": "10.0.0.8",
+                "port": 30022,
+                "host_key_fingerprint": self.FINGERPRINT,
+            }
+        ]
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(
+            **self._job_end_capture_kwargs(strict_terminal=True)
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_job_end_hold_is_taken_before_the_quiesce(self, job_end_quiesce):
+        """The quiesce talks to the Pod: the background clean-up must already
+        be held off when it starts, and the one hold covers the capture."""
+        from datetime import datetime, timedelta, timezone
+
+        from orchestrator.database.job_end_snapshot_hold import (
+            JobEndCleanupHoldWrite,
+        )
+        from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
+
+        events = job_end_quiesce.events
+
+        class _LeaseDB:
+            async def hold_job_end_workspace_cleanup(self, job_id, **_kwargs):
+                events.append("hold")
+                return JobEndCleanupHoldWrite(
+                    held_until=datetime.now(timezone.utc) + timedelta(seconds=60),
+                    was_held=True,
+                )
+
+            async def release_job_end_workspace_cleanup_hold(self, job_id, **_kw):
+                events.append("put_back")
+
+        p, identity = self._live_release(events=events)
+        p._job_end_snapshot_hold = MagicMock(
+            side_effect=lambda owner, captured: JobEndSnapshotHold(
+                _LeaseDB(), job_id=owner.id, runtime_incarnation=captured.pod_uid
+            )
+        )
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+        )
+
+        assert events == ["hold", "quiesce", "capture", "put_back"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["ssh_failed", "credentials"])
+    async def test_a_failed_quiesce_does_not_block_job_end(
+        self, job_end_quiesce, caplog, reason
+    ):
+        import logging
+
+        job_end_quiesce.result = QuiesceResult(False, reason, 0)
+        p, identity = self._live_release(capture=AsyncMock(return_value=False))
+
+        with caplog.at_level(
+            logging.WARNING, logger="orchestrator.services.container_provisioner"
+        ):
+            released = await p.release_workspace(
+                self.JOB_OWNER,
+                teardown_identity=identity,
+                strict=True,
+                strict_terminal_snapshot=True,
+                non_strict_retry=True,
+            )
+
+        assert released is True
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "orchestrator.services.container_provisioner"
+            and record.levelno == logging.WARNING
+            and "quiesce" in record.getMessage()
+        ]
+        assert warnings == [
+            f"Job-end quiesce of job {self.JOB_OWNER.id} did not finish "
+            f"({reason}); the snapshot is taken without the repositories"
+        ]
+        # Ruling X5: without a finished quiesce the capture is taken once in
+        # the non-strict mode, with no second try.
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(
+            **self._job_end_capture_kwargs()
+        )
+        assert len(job_end_quiesce.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_session_capture_is_not_quiesced_here(self, job_end_quiesce):
+        p, identity = self._live_release()
+
+        assert await p.release_workspace(
+            self.OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+        )
+
+        assert job_end_quiesce.calls == []
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once()
+        assert (
+            p._snapshot_service.capture_vm_snapshot.await_args.kwargs["entity_type"]
+            == "threads"
+        )
+
+    @pytest.mark.asyncio
+    async def test_s36_capture_is_not_quiesced_here(self, job_end_quiesce):
+        generation = "12345678-1234-4678-9abc-123456789abc"
+        created_at = "2026-08-13T01:02:03+00:00"
+        p, identity = self._live_release()
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            require_snapshot=True,
+            expected_runtime_incarnation=self.POD_UID,
+            expected_host_key_fingerprint=self.FINGERPRINT,
+            strict_terminal_snapshot=True,
+            terminal_snapshot_generation=generation,
+            terminal_snapshot_created_at=created_at,
+            strict=True,
+        )
+
+        assert job_end_quiesce.calls == []
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(
+            **self._job_end_capture_kwargs(
+                strict_terminal=True,
+                terminal_generation=generation,
+                terminal_created_at=created_at,
+                expected_runtime_incarnation=self.POD_UID,
+            )
+        )
+
+    async def _second_try(self, job_end_quiesce, first):
+        p, identity = self._live_release(capture=AsyncMock(side_effect=[first, True]))
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+        )
+
+        capture = p._snapshot_service.capture_vm_snapshot
+        assert [call.kwargs for call in capture.await_args_list] == [
+            self._job_end_capture_kwargs(strict_terminal=True),
+            self._job_end_capture_kwargs(),
+        ]
+        assert len(job_end_quiesce.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_strict_job_end_capture_is_tried_once_non_strict(
+        self, job_end_quiesce
+    ):
+        await self._second_try(job_end_quiesce, False)
+
+    @pytest.mark.asyncio
+    async def test_a_raising_strict_capture_is_tried_once_non_strict(
+        self, job_end_quiesce
+    ):
+        await self._second_try(job_end_quiesce, RuntimeError("x"))
+
+    @pytest.mark.asyncio
+    async def test_a_non_strict_second_try_that_fails_still_releases(
+        self, job_end_quiesce
+    ):
+        """Two tries at most; the Pod is then deleted as it is today."""
+        p, identity = self._live_release(capture=AsyncMock(side_effect=[False, False]))
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+        )
+
+        assert p._snapshot_service.capture_vm_snapshot.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_required_strict_capture_is_not_retried(self, job_end_quiesce):
+        p, identity = self._live_release(capture=AsyncMock(return_value=False))
+
+        assert not await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            require_snapshot=True,
+            expected_runtime_incarnation=self.POD_UID,
+            expected_host_key_fingerprint=self.FINGERPRINT,
+            strict_terminal_snapshot=True,
+            terminal_snapshot_generation="12345678-1234-4678-9abc-123456789abc",
+            terminal_snapshot_created_at="2026-08-13T01:02:03+00:00",
+            non_strict_retry=True,
+            strict=True,
+        )
+
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once()
+        assert job_end_quiesce.calls == []
+
+    @pytest.mark.asyncio
+    async def test_no_retry_without_the_flag(self, job_end_quiesce):
+        p, identity = self._live_release(capture=AsyncMock(side_effect=[False, True]))
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+        )
+
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(
+            **self._job_end_capture_kwargs(strict_terminal=True)
+        )
+        assert len(job_end_quiesce.calls) == 1
 
     @pytest.mark.asyncio
     async def test_s36_replay_uses_proven_snapshot_after_pod_disappears(self):

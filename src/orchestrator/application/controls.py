@@ -304,6 +304,9 @@ def job_control_operations(
                 resources.postgres_db
             ),
             job_mint_gate=connector_minted_credentials.job_mint_gate,
+            archive_and_cleanup_workspace=(
+                thread_retirement_operations(resources).archive_and_cleanup_workspace
+            ),
         )
     )
 

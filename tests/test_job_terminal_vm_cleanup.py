@@ -16,10 +16,29 @@ from orchestrator.services.job_mutation_controls import (
     _terminal_vm_needs_release,
 )
 from orchestrator.services import thread_retirement
+from orchestrator.services.job_workspace_quiesce import QuiesceResult
 
 
 JOB_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 VM = {"status": "ready", "provision_generation": "11111111-2222-4333-8444-555555555555"}
+
+
+@pytest.fixture(autouse=True)
+def job_end_quiesce(monkeypatch):
+    """No test here runs the real quiesce, its program or its remote command."""
+    calls: list[dict] = []
+
+    async def quiesce_job_workspace(*, host, port, host_key_fingerprint, **_kwargs):
+        calls.append(
+            {"host": host, "port": port, "host_key_fingerprint": host_key_fingerprint}
+        )
+        return QuiesceResult(True, "ok", 0)
+
+    monkeypatch.setattr(
+        "orchestrator.services.container_provisioner.quiesce_job_workspace",
+        quiesce_job_workspace,
+    )
+    yield calls
 
 
 def controls(*, store, archive=None):
@@ -870,8 +889,35 @@ async def test_job_end_does_not_capture_a_pod_that_is_not_restored(restore_requi
     expected = {"teardown_identity": identity, "strict": True}
     if restore_required:
         expected |= {"capture_snapshot": False, "require_snapshot": False}
+    else:
+        expected |= {"strict_terminal_snapshot": True, "non_strict_retry": True}
     container.release_workspace.assert_awaited_once_with(
         WorkspaceOwner.job(JOB_ID), **expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+async def test_job_end_capture_is_strict(status):
+    """Every end of a job takes the strict, quiesced capture, with one
+    non-strict second try (the provisioner runs both)."""
+    from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+
+    job = {
+        "id": JOB_ID,
+        "status": status,
+        "execution_lane": "pinned",
+        "context": {"workspace_container": _k8s_workspace(False)},
+    }
+    container, identity, teardown = _container_teardown(job)
+
+    assert await teardown == ["k8s workspace released"]
+    container.release_workspace.assert_awaited_once_with(
+        WorkspaceOwner.job(JOB_ID),
+        teardown_identity=identity,
+        strict=True,
+        strict_terminal_snapshot=True,
+        non_strict_retry=True,
     )
 
 

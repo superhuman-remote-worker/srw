@@ -148,7 +148,15 @@ def _forge(initialized=True):
     return SimpleNamespace(is_initialized=initialized, name="forge")
 
 
-def _ops(*, store=None, control=None, cloud_router=None, forge=None, advance=None):
+def _ops(
+    *,
+    store=None,
+    control=None,
+    cloud_router=None,
+    forge=None,
+    advance=None,
+    archive_and_cleanup_workspace=None,
+):
     control = control or _Control()
     return job_diff_review.JobDiffReviewDependencies(
         store=store if store is not None else _Store(_project()),
@@ -161,6 +169,7 @@ def _ops(*, store=None, control=None, cloud_router=None, forge=None, advance=Non
         claim_completion_control=control.claim,
         abort_completion_control_claim=control.abort,
         advance_project_loop=advance or AsyncMock(),
+        archive_and_cleanup_workspace=archive_and_cleanup_workspace,
     ), control
 
 
@@ -952,6 +961,58 @@ class TestRejectJobDiff:
             await reject_job_diff(_request(), JOB_ID, dependencies=deps)
 
         assert control.statements[0][1][2] == "pinned"
+
+
+# =============================================================================
+# The job-end teardown after accept and reject
+# =============================================================================
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["accept", "reject"])
+async def test_diff_accept_and_reject_take_a_final_snapshot(operation):
+    """Each ends a pinned job with a live Kubernetes workspace and starts its
+    job-end teardown once, after the status write."""
+    import asyncio
+
+    store = _Store(_project())
+    started: list[tuple[str, list[str]]] = []
+    finished = asyncio.Event()
+
+    async def run():
+        finished.set()
+        return ["k8s workspace released"]
+
+    def teardown(job_id):
+        # What the store had written when the teardown was started.
+        started.append((job_id, list(store.names)))
+        return run()
+
+    job = _job(
+        context={"workspace_container": {"provisioner": "k8s", "status": "ready"}}
+    )
+    deps, _ = _deps(
+        job=job,
+        control=_Control(claim=None),
+        store=store,
+        archive_and_cleanup_workspace=teardown,
+    )
+
+    if operation == "accept":
+        async with _baseline_patches():
+            result = await accept_job_diff(_request(), JOB_ID, dependencies=deps)
+    else:
+        async with _reject_patches():
+            result = await reject_job_diff(_request(), JOB_ID, dependencies=deps)
+
+    assert result["status"] == "completed"
+    await asyncio.wait_for(finished.wait(), 1)
+    [(job_id, written)] = started
+    assert job_id == JOB_ID
+    assert "update_job_status" in written
+    assert store.calls[store.names.index("update_job_status")][2] == {
+        "status": "completed"
+    }
 
 
 # =============================================================================

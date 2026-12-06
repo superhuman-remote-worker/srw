@@ -31,6 +31,7 @@ from orchestrator.schemas.job_controls import (
 from orchestrator.schemas.workspaces import VMCreateRequest
 from orchestrator.services import connector_credential_leases
 from orchestrator.services.grant_enforcement import GrantDenied
+from orchestrator.services.job_end_teardown import start_job_end_teardown
 from orchestrator.services.job_projection import (
     public_live_vm_status,
     public_vm_status,
@@ -218,6 +219,9 @@ class JobControlDependencies:
     #: A job's provider-minted credentials before its claim (connector
     #: drivers C5, ``connector_minted_credentials.job_mint_gate``).
     job_mint_gate: Callable[[Any], Awaitable[tuple[str, str | None]]] = _no_mint_gate
+    #: The job-end teardown (snapshot, then delete the Pod) that Approve starts
+    #: in the background (``thread_retirement.archive_and_cleanup_workspace``).
+    archive_and_cleanup_workspace: Callable[[str], Awaitable[list[str]]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2809,6 +2813,14 @@ class JobControlOperations:
 
             self.dependencies.logger.info(
                 f"Job {job_id} approved (gitea={wrote_to_gitea})"
+            )
+            # The job's last snapshot, taken from its live Kubernetes
+            # workspace after the status write; the answer does not wait.
+            start_job_end_teardown(
+                job_id,
+                job,
+                getattr(self.dependencies, "archive_and_cleanup_workspace", None),
+                source="approve",
             )
 
             # 5b. Terminal-transition side effects (§6.6) — the SAME call the

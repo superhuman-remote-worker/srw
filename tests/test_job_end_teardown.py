@@ -1,0 +1,146 @@
+"""The background teardown that Approve and the diff review start.
+
+No database and no provisioner: the predicate reads a job row, and the start
+is driven with teardowns that wait, return or raise.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+
+import pytest
+
+from orchestrator.services.job_end_teardown import (
+    job_end_teardown_due,
+    start_job_end_teardown,
+)
+
+JOB_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+TEARDOWN_LOGGER = "orchestrator.services.job_end_teardown"
+
+
+def _job(*, lane="pinned", workspace=None, context=None, **extra):
+    if context is None:
+        context = {
+            "workspace_container": (
+                {"provisioner": "k8s", "status": "ready"}
+                if workspace is None
+                else workspace
+            )
+        }
+    return {"id": JOB_ID, "execution_lane": lane, "context": context, **extra}
+
+
+@pytest.mark.parametrize(
+    ("job", "due"),
+    [
+        pytest.param(_job(), True, id="pinned-ready-k8s"),
+        pytest.param(
+            _job(
+                context=json.dumps(
+                    {"workspace_container": {"provisioner": "k8s", "status": "ready"}}
+                )
+            ),
+            True,
+            id="context-as-json-string",
+        ),
+        pytest.param(_job(lane="stateless"), False, id="stateless-lane"),
+        pytest.param(
+            _job(config_override={"workspace": {"backend": "vm"}}),
+            False,
+            id="vm-job",
+        ),
+        *(
+            pytest.param(
+                _job(workspace={"provisioner": "k8s", "status": status}),
+                False,
+                id=f"status-{status}",
+            )
+            for status in ("suspended", "deleted", "deleting", "released")
+        ),
+        pytest.param(
+            _job(workspace={"provisioner": "k8s"}), False, id="status-missing"
+        ),
+        pytest.param(
+            _job(workspace={"provisioner": "docker", "status": "ready"}),
+            False,
+            id="docker-provisioner",
+        ),
+        pytest.param(_job(context={}), False, id="no-workspace-container"),
+    ],
+)
+def test_job_end_teardown_is_due_only_for_a_live_kubernetes_job_off_the_stateless_lane(
+    job, due
+):
+    assert job_end_teardown_due(job) is due
+
+
+@pytest.mark.asyncio
+async def test_the_teardown_is_started_once_and_not_awaited():
+    calls: list[str] = []
+    release = asyncio.Event()
+
+    async def teardown(job_id):
+        calls.append(job_id)
+        await release.wait()
+        return ["k8s workspace released"]
+
+    task = start_job_end_teardown(JOB_ID, _job(), teardown, source="approve")
+
+    assert isinstance(task, asyncio.Task)
+    assert not task.done()
+    await asyncio.sleep(0)
+    assert calls == [JOB_ID]
+    assert not task.done()
+
+    release.set()
+    assert await asyncio.wait_for(task, 1) == ["k8s workspace released"]
+    assert calls == [JOB_ID]
+
+
+@pytest.mark.asyncio
+async def test_a_failing_teardown_is_logged(caplog):
+    async def teardown(_job_id):
+        raise RuntimeError("Kubernetes workspace exact teardown is incomplete")
+
+    with caplog.at_level(logging.WARNING, logger=TEARDOWN_LOGGER):
+        task = start_job_end_teardown(JOB_ID, _job(), teardown, source="diff_reject")
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(task, 1)
+        # The done callback runs on the loop's next turn.
+        await asyncio.sleep(0)
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == TEARDOWN_LOGGER and record.levelno == logging.WARNING
+    ]
+    assert [record.getMessage() for record in warnings] == [
+        f"Job-end teardown of job {JOB_ID} after diff_reject failed: "
+        "Kubernetes workspace exact teardown is incomplete"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_no_teardown_dependency_starts_nothing():
+    assert start_job_end_teardown(JOB_ID, _job(), None, source="approve") is None
+
+
+@pytest.mark.asyncio
+async def test_a_job_that_is_not_due_starts_nothing():
+    calls: list[str] = []
+
+    async def teardown(job_id):
+        calls.append(job_id)
+        return []
+
+    assert (
+        start_job_end_teardown(
+            JOB_ID, _job(lane="stateless"), teardown, source="diff_accept"
+        )
+        is None
+    )
+    await asyncio.sleep(0)
+    assert calls == []

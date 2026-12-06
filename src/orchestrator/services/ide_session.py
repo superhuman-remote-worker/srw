@@ -224,21 +224,25 @@ def git_objects_repair_fragment(workspace_dir: str, branch: str) -> str:
     """Shell text that gives ``<workspace_dir>/.git`` back its ``objects/``,
     drops what named the objects it lost and puts ``HEAD`` on ``branch``.
 
-    A job-end snapshot leaves ``.git/objects`` out (``snapshot_service``'s
-    exclude list) but keeps the rest of ``.git``, and Git does not take a
-    ``.git`` folder without ``objects/`` for a repository: every Git command
-    in it fails until the folder exists again. The refs, the packed refs and
-    the reflogs all name objects of the store the snapshot left out, and the
-    next ``git fetch`` of the job's branch brings only that branch's objects:
-    a ref outside it (the agent's frozen-phase tag, another local branch,
-    the stash) would still name a missing object and fail the fetch's
-    connectivity check, and a reflog would fail ``git gc``. So the repair
-    also removes ``refs/``, ``packed-refs`` and ``logs/``, leaves empty
-    ``refs/heads`` and ``refs/tags``, and points ``HEAD`` at the job's
-    branch, also where it was detached or on another branch (a Cancel in the
-    middle of a rebase or of a checkout of a tag): a detached ``HEAD`` would
-    name a lost commit too. ``git_fetch_and_repoint_fragment`` then fills
-    the store and creates the branch at the fetched tip.
+    A strict job-end snapshot keeps ``.git/objects``. A non-strict one leaves
+    it out (``snapshot_service``'s exclude list) but keeps the rest of
+    ``.git``: every job-end snapshot taken before the job-end capture became
+    strict, the one taken after a stop of the job's processes that did not
+    finish, and the non-strict second try after a failed strict capture. Git
+    does not take a ``.git`` folder without ``objects/`` for a repository:
+    every Git command in it fails until the folder exists again. The refs,
+    the packed refs and the reflogs all name objects of the store the
+    snapshot left out, and the next ``git fetch`` of the job's branch brings
+    only that branch's objects: a ref outside it (the agent's frozen-phase
+    tag, another local branch, the stash) would still name a missing object
+    and fail the fetch's connectivity check, and a reflog would fail
+    ``git gc``. So the repair also removes ``refs/``, ``packed-refs`` and
+    ``logs/``, leaves empty ``refs/heads`` and ``refs/tags``, and points
+    ``HEAD`` at the job's branch, also where it was detached or on another
+    branch (a Cancel in the middle of a rebase or of a checkout of a tag): a
+    detached ``HEAD`` would name a lost commit too.
+    ``git_fetch_and_repoint_fragment`` then fills the store and creates the
+    branch at the fetched tip.
 
     What the person loses: local tags, other local branches and the stash.
     Their objects were not in the archive, so they were unusable anyway;

@@ -4,6 +4,8 @@ import asyncio
 import base64
 import hashlib
 import io
+import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -484,6 +486,116 @@ def test_strict_archive_round_trip_preserves_git_objects_and_repo_state(
         restored_repo = next(restored.rglob("repos/project/state.txt"))
         assert restored_git.read_bytes() == b"durable-git-object"
         assert restored_repo.read_text(encoding="utf-8") == "undo-authority"
+
+
+def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    """Real Git, untouched by this machine's own Git configuration."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(cwd),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "LC_ALL": "C",
+    }
+    return subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=SRW test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "init.defaultBranch=main",
+            *args,
+        ],
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+
+
+@pytest.mark.skipif(
+    not all(shutil.which(tool) for tool in ("tar", "zstd", "git")),
+    reason="needs tar, zstd and git",
+)
+def test_strict_round_trip_keeps_uncommitted_and_ignored_files(tmp_path: Path) -> None:
+    """A strict job-end archive gives back the working tree as the job left
+    it: uncommitted changes, ignored files and the checkouts under ``repos/``,
+    with a repository Git can read."""
+    # The pipeline excludes /tmp/*, so the fixture lives under the home folder.
+    with tempfile.TemporaryDirectory(
+        prefix="snapshot-worktree-", dir=Path.home()
+    ) as root:
+        home = Path(root) / "agent-host"
+        workspace = home / "workspace"
+        workspace.mkdir(parents=True)
+        files = {
+            "committed.txt": b"committed and unchanged\n",
+            "notes.txt": b"changed after the last commit\n",
+            "build/output.log": b"ignored build output\n",
+            "repos/x/state.txt": b"a checkout's own file\n",
+        }
+        assert _git("init", "-q", cwd=workspace).returncode == 0
+        (workspace / ".gitignore").write_text("build/\nrepos/\n", encoding="utf-8")
+        (workspace / "committed.txt").write_bytes(files["committed.txt"])
+        (workspace / "notes.txt").write_bytes(b"as committed\n")
+        assert _git("add", ".", cwd=workspace).returncode == 0
+        assert _git("commit", "-q", "-m", "base", cwd=workspace).returncode == 0
+        (workspace / "notes.txt").write_bytes(files["notes.txt"])
+        (workspace / "build").mkdir()
+        (workspace / "build" / "output.log").write_bytes(files["build/output.log"])
+        checkout = workspace / "repos" / "x"
+        checkout.mkdir(parents=True)
+        assert _git("init", "-q", cwd=checkout).returncode == 0
+        (checkout / "state.txt").write_bytes(files["repos/x/state.txt"])
+        assert _git("add", "state.txt", cwd=checkout).returncode == 0
+        assert _git("commit", "-q", "-m", "checkout", cwd=checkout).returncode == 0
+        archive = tmp_path / "workspace.tar.zst"
+
+        command = _snapshot_tar_pipeline([str(home)], strict_terminal=True)
+        with archive.open("wb") as output:
+            completed = subprocess.run(
+                ["bash", "-c", command],
+                stdout=output,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        assert completed.returncode == 0, completed.stderr.decode(errors="replace")
+
+        restored = tmp_path / "restored"
+        restored.mkdir()
+        extracted = subprocess.run(
+            [
+                "bash",
+                "-o",
+                "pipefail",
+                "-c",
+                f"zstd -dc -- {archive} | tar -xf - -C {restored}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        assert extracted.returncode == 0, extracted.stderr.decode(errors="replace")
+
+    restored_workspace = next(
+        path.parent
+        for path in restored.rglob("workspace/.git")
+        if path.parent.name == "workspace"
+    )
+    for name, content in files.items():
+        assert (restored_workspace / name).read_bytes() == content, name
+    assert (restored_workspace / "repos" / "x" / ".git").is_dir()
+
+    status = _git("status", "--porcelain", cwd=restored_workspace)
+    assert status.returncode == 0, status.stderr.decode(errors="replace")
+    assert status.stdout.decode().splitlines() == [" M notes.txt"]
+    fsck = _git("fsck", cwd=restored_workspace)
+    assert fsck.returncode == 0, fsck.stderr.decode(errors="replace")
+    checkout_fsck = _git("fsck", cwd=restored_workspace / "repos" / "x")
+    assert checkout_fsck.returncode == 0, checkout_fsck.stderr.decode(errors="replace")
 
 
 def test_strict_archive_omits_connector_credentials_and_keeps_user_ssh(
