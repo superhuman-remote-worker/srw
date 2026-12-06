@@ -736,6 +736,7 @@ def _resolved_llm(base: str, role: str, model: str, **override) -> dict:
         ("openrouter/qwen/qwen3.8-27b", 1.0, "xhigh"),
         ("MiniMax-M4", 1.0, "max"),
         ("openrouter/z-ai/glm-5.3-flash", 1.0, "max"),
+        ("z-ai/glm-5.4", 1.0, "max"),
         ("gemini-4-carbon", 1.0, "medium"),
         ("gemini-4-neon", 1.0, "high"),
         ("gpt-6.2-sol", 1.0, "medium"),

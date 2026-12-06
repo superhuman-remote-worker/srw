@@ -1378,6 +1378,9 @@ class TestFamilyCenteredReasoning:
             # Not a level of these families: nothing is sent.
             ("openrouter/qwen/qwen3.8-27b", "none"),
             ("openrouter/minimax/minimax-m4", "none"),
+            # OpenRouter answers HTTP 400 "Reasoning is mandatory" to
+            # `effort: none` (measured 2026-12-06).
+            ("openrouter/z-ai/glm-5.4", "none"),
             ("openrouter/anthropic/claude-opus-5.5", "none"),
             # An unset level stays unset, also where `none` is a level.
             ("openrouter/deepseek/deepseek-v4.1-flash", None),

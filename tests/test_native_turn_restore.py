@@ -542,6 +542,7 @@ class TestChatCompletionsReasoning:
                 base_url="http://zai-fixture.invalid/v1",
                 reasoning_level="max",
             ),
+            _config("z-ai/glm-5.4", "openrouter", reasoning_level="max"),
             _config("gemma-4-moe", "openai", base_url="http://vllm-fixture.invalid/v1"),
             _config("qwen/qwen3.8-27b", "openrouter", reasoning_level="xhigh"),
             _config(
@@ -563,6 +564,7 @@ class TestChatCompletionsReasoning:
             "deepseek-direct",
             "glm-5.3-flash-openrouter",
             "glm-5.3-direct",
+            "glm-5.4-openrouter",
             "gemma-vllm",
             "qwen3.8-27b-openrouter",
             "qwen3.8-27b-vllm",

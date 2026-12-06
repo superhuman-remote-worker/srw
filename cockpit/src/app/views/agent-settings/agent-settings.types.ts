@@ -249,6 +249,8 @@ export function detectModelFamily(model: string): string {
   // V4.1 Flash takes images; V4 Pro and older V4 Flash ids stay text-only — mirrors family_of().
   if (/(?:^|\/)deepseek-(?:flash|v4\.1-flash|v4-flash-vision-exp)(?![\w.])/.test(name)) return 'deepseek-v4.1-flash';
   if (name.includes('deepseek')) return 'deepseek';
+  // GLM-5.4 takes images and keeps 5.3's ladder; not glm-5.40 — mirrors family_of().
+  if (/glm-5\.4(?!\d)/.test(name)) return 'glm-5.4';
   if (name.includes('glm-5.3-flash')) return 'glm-5.3-flash';
   if (name.includes('glm-5.3')) return 'glm-5.3';
   if (name.includes('glm')) return 'glm';

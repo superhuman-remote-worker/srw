@@ -376,6 +376,10 @@ def family_of(model_id: str, default: str = "default") -> str:
         return "deepseek-v4.1-flash"
     if "deepseek" in name:
         return "deepseek"
+    # GLM-5.4 takes images itself and keeps 5.3's ladder. The guard keeps a
+    # later glm-5.40 off it.
+    if re.search(r"glm-5\.4(?!\d)", name):
+        return "glm-5.4"
     # Flash has vision; the flagship is text-only. Both have a narrower
     # reasoning ladder than older GLM models, so match before generic glm.
     if "glm-5.3-flash" in name:

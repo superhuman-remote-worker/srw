@@ -1051,6 +1051,53 @@ GLM-5.4 unless asked not to. Measured through OpenRouter on 2026-12-06 (served b
 Z.AI, Wafer and Decart): the reasoning sent back reaches the prompt, in a tool loop
 and after a new user message alike. Z.ai's direct API was not measured.
 
+## Z.ai GLM-5.4
+
+The `glm-5.4` family covers Z.ai's GLM-5.4 (launched 2026-11-23; its API and
+OpenRouter's `z-ai/glm-5.4` opened on 2026-12-02). Z.ai says its "text
+parameters are consistent with GLM-5.3", so the family reuses the GLM-5.3
+prompts and settings: temperature `1.0`, top-p `0.95`, reasoning `max` (options:
+`low`, `high`, `max`), a 1M-token context, and a 131,072-token output budget
+that includes reasoning. Unlike the GLM-5.3 flagship, GLM-5.4 takes images
+(and video, which SRW does not send), so image input is on.
+
+In **Settings → Models → Catalog**, add `z-ai/glm-5.4` using your OpenRouter
+provider; `openrouter/z-ai/glm-5.4` is also recognized. For Z.ai's own
+OpenAI-compatible endpoint use the bare ID `glm-5.4`. Detection leaves a later
+`glm-5.40` alone, and keeps the `glm-5.4[1m]` spelling that Claude Code uses.
+
+Things to know, from [Z.ai's model page](https://docs.z.ai/guides/llm/glm-5.4),
+its [thinking guide](https://docs.z.ai/guides/capabilities/thinking) and
+probes through OpenRouter on 2026-12-06:
+
+- **Thinking is always on.** `thinking.type` accepts `enabled` only.
+  OpenRouter answers HTTP 400 "Reasoning is mandatory for this endpoint and
+  cannot be disabled" to `reasoning.effort: none` and to `reasoning.enabled:
+  false`. SRW sends nothing for `none` on this family, so the model thinks at
+  its default `max`.
+- **Three effort levels.** Z.ai accepts `low`, `high` and `max` and rejects any
+  other value (error code 1210). SRW moves a level the family lacks down the
+  ladder (`medium` → `low`, `xhigh` → `high`).
+- **Output cap.** Z.ai rejects `max_tokens` above 131,072 (code 1210), which is
+  the family's value. Some OpenRouter providers list more; the cap stays.
+- **Earlier reasoning.** From GLM-5.4 on, Z.ai keeps earlier reasoning by
+  default (`clear_thinking` defaults to `false`). The family still sends
+  `thinking.clear_thinking: false` and replays each assistant turn's reasoning
+  (`replay_reasoning_content: true`, as for GLM-5.3). Measured through
+  OpenRouter (Z.AI serving): with the reasoning sent back, the next request
+  counted 551 prompt tokens instead of 306, so it reaches the model.
+- **Image tokens.** One token per 28×28 px tile plus 2, with no downscale up to
+  2,048 px, and at most 89×89 tiles for larger images. Measured on Z.AI, Crusoe
+  and Friendli alike: 363, 786, 1,371, 5,478 and 7,923 tokens for 512, 768,
+  1,024, 2,048 and 4,096 px squares, and 2,693 for 1920×1080.
+- **Parallel tool calls.** No OpenRouter provider lists `parallel_tool_calls`,
+  as for GLM-5.3. The model wrote two files in one reply when asked.
+- **Long thinking.** Z.ai notes the model can get caught in over-long thinking
+  loops. A job that stalls on it can pick `high` or `low`.
+- **Streaming tool calls on Z.ai's own API.** Z.ai recommends `tool_stream:
+  true` next to `stream: true`. SRW does not send it, and OpenRouter does not
+  list it.
+
 ## Meta Muse Spark 1.3
 
 The `muse-spark-1.3` family supplies worker/chat/persona prompts, image input,
@@ -1343,8 +1390,9 @@ removed between the function calls" of one turn. So the family also sets
 `replay_reasoning_scope: current_turn`: only the assistant turns after the last
 user message get their reasoning back, and only those are counted, because the
 template renders nothing else. vLLM reads `reasoning_content` and `reasoning`
-alike (measured on vLLM serving gemma-4-26B-A4B-it). `qwen3.8-27b` and
-`minimax-m4` have the setting since 2026-12-06 as well (see their sections).
+alike (measured on vLLM serving gemma-4-26B-A4B-it). `qwen3.8-27b`,
+`minimax-m4` and `glm-5.4` have the setting since 2026-12-06 as well (see their
+sections).
 Other families whose providers ask for the same (Kimi K3, Qwen3.8 Max, older
 GLM models, MiniMax M3 and M2.7) do not have the setting yet; each needs one
 live check first.

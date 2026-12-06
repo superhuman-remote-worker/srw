@@ -1,6 +1,11 @@
-"""GLM-5.3 config resolution and real SDK serialization (offline HTTP)."""
+"""GLM-5.3 and GLM-5.4 config resolution and real SDK serialization (offline HTTP).
 
+GLM-5.4 shares 5.3's ladder, prompts and settings and takes images, like
+5.3 Flash; only its image-token formula differs."""
+
+import base64
 import json
+import struct
 
 import httpx
 import pytest
@@ -9,6 +14,7 @@ from langchain_core.messages import HumanMessage
 
 from orchestrator.services.family_matcher import detect_family
 from shared.runtime.core import loader
+from shared.runtime.core.image_tokens import estimate_image_block_tokens
 from shared.runtime.core.model_registry import family_of
 from shared.runtime.llm import reasoning_chat
 
@@ -17,6 +23,11 @@ from shared.runtime.llm import reasoning_chat
 @pytest.mark.parametrize(
     "model,family",
     [
+        ("glm-5.4", "glm-5.4"),
+        ("GLM-5.4", "glm-5.4"),
+        ("glm-5.4:exacto", "glm-5.4"),
+        ("glm-5.4[1m]", "glm-5.4"),
+        ("glm-5.40", "glm"),
         ("glm-5.3", "glm-5.3"),
         ("GLM-5.3-Flash", "glm-5.3-flash"),
         ("glm-5.3-flash:exacto", "glm-5.3-flash"),
@@ -45,14 +56,14 @@ def _load(tmp_path, model, *, role="worker_base", **overrides):
     return loader.load_agent_config(str(path))
 
 
-@pytest.mark.parametrize("model", ["glm-5.3", "glm-5.3-flash"])
+@pytest.mark.parametrize("model", ["glm-5.3", "glm-5.3-flash", "glm-5.4"])
 @pytest.mark.parametrize("role", ["worker_base", "session_base"])
 def test_loaded_defaults_and_prompts(tmp_path, model, role):
     config = _load(tmp_path, "openrouter/z-ai/" + model, role=role)
     assert config.llm.reasoning_level == "max"
     assert config.llm.temperature == 1.0
     assert config.llm.top_p == 0.95
-    assert config.llm.multimodal is model.endswith("flash")
+    assert config.llm.multimodal is (model != "glm-5.3")
     assert config.llm.parallel_tool_calls is True
     assert config.extra["shell"]["mode"] == "persistent"
     assert config.llm.max_output_tokens == 131072
@@ -96,7 +107,7 @@ def test_explicit_settings_override_family_defaults(tmp_path):
     assert config.limits.context_threshold_tokens == int(262144 * 0.8)
 
 
-@pytest.mark.parametrize("model", ["glm-5.3", "glm-5.3-flash"])
+@pytest.mark.parametrize("model", ["glm-5.3", "glm-5.3-flash", "glm-5.4"])
 @pytest.mark.parametrize("provider", ["openrouter", "openai"])
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.asyncio
@@ -176,7 +187,7 @@ async def test_serialized_request(
     llm = loader.create_llm(config.llm, limits=config.limits)
     try:
         content = [{"type": "text", "text": "Check the supplied input."}]
-        if model.endswith("flash"):
+        if model != "glm-5.3":
             content.append(
                 {
                     "type": "image_url",
@@ -219,8 +230,38 @@ async def test_serialized_request(
         # Thinking stays on (it cannot be turned off) and Z.ai keeps earlier
         # reasoning, which SRW sends back (replay_reasoning_content).
         assert body["thinking"] == {"type": "enabled", "clear_thinking": False}
-        if model.endswith("flash"):
+        if model != "glm-5.3":
             assert body["messages"][0]["content"][1]["type"] == "image_url"
     finally:
         llm.http_client.close()
         await llm.http_async_client.aclose()
+
+
+@pytest.mark.parametrize(
+    "width,height,tokens",
+    [
+        # Measured through OpenRouter 2026-12-06 (Z.AI, Crusoe, Friendli):
+        # one token per 28x28 tile plus 2, at most 89x89 tiles.
+        (512, 512, 363),
+        (768, 768, 786),
+        (1024, 1024, 1371),
+        (2048, 2048, 5478),
+        (1920, 1080, 2693),
+        (4096, 4096, 7923),
+    ],
+)
+def test_glm_5_4_image_estimate_tracks_the_measured_count(width, height, tokens):
+    image_config = loader.resolve_model_settings("openrouter/z-ai/glm-5.4")[
+        "image_tokens"
+    ]
+    block = {"type": "image_url", "image_url": {"url": _png_data_url(width, height)}}
+    estimate = estimate_image_block_tokens(block, image_config)
+    # The estimate leaves out the two framing tokens.
+    assert tokens - 2 <= estimate <= tokens
+
+
+def _png_data_url(width: int, height: int) -> str:
+    """A PNG header is enough: the estimator reads the size from IHDR."""
+    header = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR"
+    header += struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return "data:image/png;base64," + base64.b64encode(header).decode()

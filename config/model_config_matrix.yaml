@@ -446,6 +446,43 @@ glm-5.3-flash:
     multimodal: true
     image_tokens: { mode: flat, flat: 1600 }  # no verified per-image formula
 
+# Z.ai GLM-5.4 (launched 2026-11-23; API and OpenRouter `z-ai/glm-5.4` since
+# 2026-12-02): the first Loop Transformer, GLM-5's base with its 28 layers run
+# twice. "Text parameters are consistent with GLM-5.3", so it shares 5.3's
+# ladder, prompts and settings: thinking cannot be turned off (`thinking.type`
+# takes `enabled` only; OpenRouter answers HTTP 400 "Reasoning is mandatory"
+# to `effort: none` and to `enabled: false`), `reasoning_effort` takes low,
+# high and max (default and recommended max; Z.ai rejects other values with
+# code 1210, OpenRouter accepted `medium`), temperature 1.0, top_p 0.95, a
+# 1M window and 128K output including reasoning (Z.ai rejects max_tokens above
+# 131,072 with code 1210). Unlike the 5.3 flagship it takes images and video
+# itself; SRW sends images.
+#
+# From 5.4 on Z.ai keeps earlier reasoning by default (`clear_thinking`
+# defaults to false). SRW still says so and sends each turn's reasoning back
+# (the 5.3 settings below). Measured 2026-12-06 through OpenRouter (Z.AI
+# serving): with the reasoning sent back the tool-result request counted 551
+# prompt tokens, without it 306, so it reaches the prompt.
+#
+# Images cost one token per 28x28 px tile plus 2, with no downscale up to
+# 2,048 px; large images stop at 89x89 tiles (measured on Z.AI, Crusoe and
+# Friendli: 363 / 786 / 1,371 / 5,478 / 7,923 tokens for 512 / 768 / 1,024 /
+# 2,048 / 4,096 px squares, 2,693 for 1920x1080). No OpenRouter provider lists
+# `parallel_tool_calls` (as for 5.3); the model wrote two files in one reply.
+# Z.ai notes the model can get caught in over-long thinking loops.
+# https://docs.z.ai/guides/llm/glm-5.4
+# https://docs.z.ai/guides/capabilities/thinking
+# https://openrouter.ai/api/v1/models/z-ai/glm-5.4/endpoints
+glm-5.4:
+  reasoning: *glm53_reasoning
+  prompts: *glm53_prompts
+  guardrails:
+    file: default.yaml
+  settings:
+    <<: *glm53_settings
+    multimodal: true
+    image_tokens: { mode: openai_patches, patch_px: 28, budget: 7921, flat: 7923 }
+
 # Meta Muse Spark 1.3, including the separately selected Contributor tier.
 # OpenRouter catalog verified 2026-09-15: required reasoning, medium default,
 # 1,048,576 context. https://openrouter.ai/api/v1/models

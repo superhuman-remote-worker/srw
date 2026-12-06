@@ -87,6 +87,8 @@ _MULTIMODAL_PATTERNS = (
     "qwen3.8-27b",
     # M4 takes image and video; older MiniMax rows are set by hand.
     "minimax-m4",
+    # GLM-5.4 takes image and video; the GLM-5.3 flagship is text-only.
+    "glm-5.4",
     # Mistral 3 multimodal generalists (Large 3 / Medium 3.5 / Small 4) + Pixtral.
     # Codestral / Ministral stay text-only, so no entry for them.
     "mistral-large",

@@ -175,6 +175,15 @@ describe('detectModelFamily — GLM', () => {
     },
   );
 
+  it.each(['', 'z-ai/', 'openrouter/z-ai/'])(
+    'gives GLM-5.4 its own family with prefix %s', (prefix) => {
+      expect(detectModelFamily(`${prefix}GLM-5.4`)).toBe('glm-5.4');
+      expect(detectModelFamily(`${prefix}glm-5.4:exacto`)).toBe('glm-5.4');
+      expect(detectModelFamily(`${prefix}glm-5.4[1m]`)).toBe('glm-5.4');
+      expect(detectModelFamily(`${prefix}glm-5.40`)).toBe('glm');
+    },
+  );
+
   it('maps GLM-5.2 IDs to the glm family across transports', () => {
     expect(detectModelFamily('openrouter/z-ai/glm-5.2')).toBe('glm');
     expect(detectModelFamily('z-ai/glm-5.2')).toBe('glm');

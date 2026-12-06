@@ -66,6 +66,7 @@ _FAMILY_MODELS = {
     "glm": "glm-5.1",
     "glm-5.3": "glm-5.3",
     "glm-5.3-flash": "glm-5.3-flash",
+    "glm-5.4": "z-ai/glm-5.4",  # -> the shared GLM-5.3 template
     "muse-spark-1.3": "meta/muse-spark-1.3",
     "kimi-k3": "moonshotai/kimi-k3",
     "qwen3.8-27b": "Qwen/Qwen3.8-27B",  # -> the base systemprompt.txt

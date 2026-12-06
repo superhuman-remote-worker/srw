@@ -7,7 +7,7 @@ API will return a 400 error." langchain-openai builds an assistant message
 from content and tool calls only, so ``ReasoningChatOpenAI`` puts the captured
 reasoning back (``attach_reasoning_content``) for a family whose settings ask
 for it (model_config_matrix.yaml: ``deepseek``, ``glm-5.3``, ``glm-5.3-flash``,
-``gemma``, ``qwen3.8-27b``, ``minimax-m4``).
+``glm-5.4``, ``gemma``, ``qwen3.8-27b``, ``minimax-m4``).
 
 These tests pin:
 
@@ -347,6 +347,13 @@ async def test_two_step_tool_loop_sends_each_response_back(tmp_path, monkeypatch
             "https://openrouter-fixture.invalid/v1",
             {"thinking": {"type": "enabled", "clear_thinking": False}},
         ),
+        # GLM-5.4 keeps earlier reasoning by default; SRW still says so.
+        (
+            "openrouter/z-ai/glm-5.4",
+            "openrouter",
+            "https://openrouter-fixture.invalid/v1",
+            {"thinking": {"type": "enabled", "clear_thinking": False}},
+        ),
     ],
 )
 def test_glm_requests_carry_earlier_reasoning(
@@ -530,6 +537,8 @@ class TestFamilySetting:
             ("glm-5.3", "glm-5.3"),
             ("z-ai/glm-5.3-flash", "glm-5.3-flash"),
             ("openrouter/z-ai/glm-5.3-flash", "glm-5.3-flash"),
+            ("glm-5.4", "glm-5.4"),
+            ("openrouter/z-ai/glm-5.4", "glm-5.4"),
             ("gemma-4-moe", "gemma"),
             ("RedHatAI/gemma-4-31B-it-FP8-Dynamic", "gemma"),
             # The template renders it back (`preserve_thinking`, on by default).
