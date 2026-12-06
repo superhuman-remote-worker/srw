@@ -58,14 +58,22 @@ async def _may_record_failure(
     A capture that lost its authority (a cancel's teardown took over, for
     example) must not write its failure over the record of the one that took
     over. Without an authority the answer is True. An authority that answers
-    False or raises answers False; a cancellation propagates.
+    False answers False (one INFO line); one that raises answers False too
+    (one WARNING with the exception); a cancellation propagates.
     """
     if authority is None:
         return True
     try:
         still_authority = bool(await authority())
     except Exception:
-        still_authority = False
+        logger.warning(
+            "Snapshot failure for %s %s not recorded: its capture's authority "
+            "could not be asked",
+            entity_type.rstrip("s"),
+            entity_id,
+            exc_info=True,
+        )
+        return False
     if not still_authority:
         logger.info(
             "Snapshot failure of %s %s not recorded: the capture is no longer "
@@ -1298,7 +1306,9 @@ class SnapshotService:
             return False
 
         # Remembered before "capturing" overwrites it: a failed re-capture must
-        # hand an existing snapshot back rather than bury it under an error.
+        # hand an existing snapshot back rather than bury it under an error,
+        # unless the capture lost its authority; then nothing is written and
+        # the record stays "capturing" (see _may_record_failure).
         had_available_snapshot = await self._snapshot_is_available(job_id, entity_type)
         if capture_authority is not None and not await capture_authority():
             return False
@@ -2758,6 +2768,11 @@ class SnapshotService:
         ``previously_available`` is the state observed before this capture
         wrote ``capturing`` over it; the manifest fields survive the merge, so
         restoring ``available`` hands the earlier snapshot back intact.
+
+        A capture that lost its authority does not call this: nothing is
+        written and the record stays ``capturing``. Writing ``available`` over
+        the record of whoever took over could claim an archive that a delete
+        removed.
         """
         if previously_available:
             logger.warning(

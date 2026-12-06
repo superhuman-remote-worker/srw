@@ -79,15 +79,16 @@ async def test_capture_revalidates_authority_before_context_and_ssh() -> None:
 
 
 async def _capture_ending_with_status_2(
-    capture_authority,
+    capture_authority, *, previously_available: bool = False
 ) -> tuple[bool, SnapshotService]:
     """A non-strict capture whose SSH child sends a partial archive and ends
-    with status 2; ``_record_capture_failure`` is a mock."""
+    with status 2; ``_record_capture_failure`` is the real method under a
+    mock that records its awaits."""
     service = SnapshotService()
     service._available = True
-    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._snapshot_is_available = AsyncMock(return_value=previously_available)
     service._set_snapshot_context = AsyncMock()
-    service._record_capture_failure = AsyncMock()
+    service._record_capture_failure = AsyncMock(wraps=service._record_capture_failure)
     service.upload_snapshot = AsyncMock(return_value=True)
     failed = _capture_process(stdout=[b"partial"], returncode=2)
     with patch(
@@ -161,6 +162,91 @@ async def test_a_capture_without_an_authority_records_its_failure_as_before() ->
         entity_type="jobs",
         previously_available=False,
     )
+
+
+@pytest.mark.asyncio
+async def test_a_capture_that_lost_its_authority_deliberately_does_not_hand_an_earlier_snapshot_back() -> (
+    None
+):
+    # Deliberate: writing `available` over the record of whoever took over
+    # could claim an archive that a delete removed.
+    authority = AsyncMock(side_effect=[True, True, True, False])
+
+    captured, service = await _capture_ending_with_status_2(
+        authority, previously_available=True
+    )
+
+    assert captured is False
+    service._record_capture_failure.assert_not_awaited()
+    service._set_snapshot_context.assert_awaited_once_with(
+        "job-status-2", {"status": "capturing"}, entity_type="jobs"
+    )
+    assert authority.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_a_capture_whose_authority_cannot_be_asked_warns_and_records_no_failure(
+    caplog,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    broke = RuntimeError("authority read broke")
+    authority = AsyncMock(side_effect=[True, True, True, broke])
+
+    with caplog.at_level("INFO", logger=snapshot_service.logger.name):
+        captured, service = await _capture_ending_with_status_2(authority)
+
+    assert captured is False
+    service._record_capture_failure.assert_not_awaited()
+    service._set_snapshot_context.assert_awaited_once_with(
+        "job-status-2", {"status": "capturing"}, entity_type="jobs"
+    )
+    not_asked = [r for r in caplog.records if "could not be asked" in r.getMessage()]
+    assert [(r.levelname, r.getMessage()) for r in not_asked] == [
+        (
+            "WARNING",
+            "Snapshot failure for job job-status-2 not recorded: its capture's "
+            "authority could not be asked",
+        )
+    ]
+    assert not_asked[0].exc_info is not None
+    assert not_asked[0].exc_info[1] is broke
+    assert not [
+        r for r in caplog.records if "no longer the authority" in r.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_strict_refusal_that_lost_its_authority_records_no_failure() -> None:
+    service = SnapshotService()
+    service._available = True
+    service._set_snapshot_context = AsyncMock()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    create = AsyncMock(side_effect=AssertionError("strict pin precedes SSH"))
+    # True at the start; False when the refusal's failure write asks.
+    authority = AsyncMock(side_effect=[True, False])
+
+    with patch(
+        "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+        new=create,
+    ):
+        captured = await service.capture_vm_snapshot(
+            job_id="terminal-thread",
+            ssh_host="10.0.0.5",
+            ssh_port=30022,
+            source_type="pod",
+            entity_type="threads",
+            expected_host_key_fingerprint=None,
+            strict_terminal=True,
+            capture_authority=authority,
+        )
+
+    assert captured is False
+    service._set_snapshot_context.assert_not_awaited()
+    assert authority.await_count == 2
+    # The refusal comes before any file or process: nothing to clean up.
+    create.assert_not_awaited()
+    service.upload_snapshot.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1337,6 +1423,49 @@ async def test_a_capture_over_the_size_limit_closes_its_archive_off_the_loop(
     path, archive = opened[0]
     assert archive.closed_by and loop_thread not in archive.closed_by
     assert not Path(path).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_capture_over_the_size_limit_that_lost_its_authority_records_no_failure(
+    monkeypatch,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    opened: list = []
+    service = _capture_service()
+    monkeypatch.setattr(snapshot_service, "_snapshot_archive_max_bytes", lambda: 4)
+    # Three asks before the spawn; the fourth is the size limit's failure write.
+    authority = AsyncMock(side_effect=[True, True, True, False])
+    with (
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(
+                return_value=_capture_process(stdout=[b"four", b"more"], returncode=0)
+            ),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(lambda: None, opened),
+            create=True,
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "job-too-large",
+            "10.0.0.5",
+            22,
+            source_type="pod",
+            capture_authority=authority,
+        )
+
+    assert captured is False
+    service._set_snapshot_context.assert_awaited_once_with(
+        "job-too-large", {"status": "capturing"}, entity_type="jobs"
+    )
+    assert authority.await_count == 4
+    path, archive = opened[0]
+    assert archive.closed_by
+    assert not Path(path).exists()
+    service.upload_snapshot.assert_not_awaited()
 
 
 @pytest.mark.asyncio

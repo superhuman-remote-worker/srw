@@ -289,6 +289,36 @@ async def test_an_upload_that_lost_its_authority_records_no_failure(
     assert "jobs/job-lost-authority/env.tar.zst" not in fake_s3.store
 
 
+@pytest.mark.asyncio
+async def test_an_upload_size_mismatch_that_lost_its_authority_records_no_failure(
+    fake_svc, fake_s3, tmp_path, caplog
+):
+    archive = _write_tar(tmp_path, "mismatch.tar.zst", b"captured-bytes")
+    # True at the start; False when the mismatch's failure write asks.
+    authority = AsyncMock(side_effect=[True, False])
+
+    with caplog.at_level(logging.INFO, logger="orchestrator.services.snapshot_service"):
+        uploaded = await fake_svc.upload_snapshot(
+            job_id="job-mismatch",
+            tar_path=archive,
+            manifest={"version": 1, "size_compressed_bytes": 999},
+            publication_authority=authority,
+        )
+
+    assert uploaded is False
+    assert any(
+        "Snapshot upload size mismatch for job job-mismatch" in r.getMessage()
+        for r in caplog.records
+    )
+    fake_svc._set_snapshot_context.assert_not_awaited()
+    assert authority.await_count == 2
+    # The staging object was written and is deleted again; canonical and
+    # history are untouched.
+    assert not _staging_keys(fake_s3, "jobs/job-mismatch")
+    assert "jobs/job-mismatch/env.tar.zst" not in fake_s3.store
+    assert not _history_generations(fake_s3, "jobs/job-mismatch")
+
+
 # =============================================================================
 # _streaming_sha256_from_s3
 # =============================================================================

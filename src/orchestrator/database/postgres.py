@@ -23022,7 +23022,10 @@ class PostgresDB:
                     # The verified snapshot is still the job's current one.
                     # SnapshotService merges every capture outcome into
                     # context.snapshot and keeps the last checksum when a
-                    # later capture fails, hence the status as well.
+                    # later capture fails, hence the status as well, unless
+                    # that capture lost its authority: then nothing is
+                    # written, the status stays "capturing" and this settle
+                    # is refused.
                     verified_checksum = idle_release_snapshot(state).get(
                         "checksum_sha256"
                     )
