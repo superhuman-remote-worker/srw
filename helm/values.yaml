@@ -619,6 +619,25 @@ orchestrator:
   # s3.snapshotMaxSizeGb. A value set here is used as given.
   snapshotTmp:
     sizeLimit: ""
+  # -- Health probes of the orchestrator. Each probe calls GET /api/health.
+  # The liveness probe restarts the orchestrator after failureThreshold
+  # failures in a row, which stops every running job, so it waits about a
+  # minute by default. The readiness probe only takes the orchestrator out
+  # of its Service while it does not answer. A value that is not a whole
+  # number above zero is replaced by the default.
+  probes:
+    startup:
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 30
+    liveness:
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+    readiness:
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 2
   # -- Idle release for container workspaces. When a job has waited for a
   # person (a review, a reply or a Pause) longer than waitMinutes, or a chat
   # Session on the stateless lane has waited for its person that long, its

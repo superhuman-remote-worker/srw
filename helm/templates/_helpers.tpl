@@ -2081,6 +2081,45 @@ generates once and keeps (templates/connector-driver-ca.yaml).
 {{- end }}
 
 {{/*
+One number of an orchestrator probe. Call with a dict: "given" is the
+operator's value, "default" the chart's. A whole number above zero is used
+(an integer, a number without a fraction, or a string of digits); anything
+else (unset, null, zero, a negative number, a fraction, a word) renders the
+default, so a typo in a values file cannot produce a Pod the API server
+refuses.
+*/}}
+{{- define "srw.orchestratorProbeNumber" -}}
+{{- $given := .given -}}
+{{- $number := 0 -}}
+{{- if or (kindIs "int64" $given) (kindIs "int" $given) -}}
+{{- $number = int64 $given -}}
+{{- else if and (kindIs "float64" $given) (eq (floor $given) (float64 $given)) -}}
+{{- $number = int64 $given -}}
+{{- else if and (kindIs "string" $given) (regexMatch "^[0-9]+$" $given) -}}
+{{- $number = int64 (float64 $given) -}}
+{{- end -}}
+{{- if gt (int64 $number) 0 -}}
+{{- printf "%d" (int64 $number) -}}
+{{- else -}}
+{{- printf "%d" (int64 .default) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The three numbers of one orchestrator probe. Call with a dict: "values" is
+the operator's block for this probe (orchestrator.probes.startup, .liveness
+or .readiness; may be missing or not a map), and "period", "timeout" and
+"failures" are the chart's defaults.
+*/}}
+{{- define "srw.orchestratorProbeNumbers" -}}
+{{- $values := .values -}}
+{{- if not (kindIs "map" $values) -}}{{- $values = dict -}}{{- end -}}
+periodSeconds: {{ include "srw.orchestratorProbeNumber" (dict "given" (get $values "periodSeconds") "default" .period) }}
+timeoutSeconds: {{ include "srw.orchestratorProbeNumber" (dict "given" (get $values "timeoutSeconds") "default" .timeout) }}
+failureThreshold: {{ include "srw.orchestratorProbeNumber" (dict "given" (get $values "failureThreshold") "default" .failures) }}
+{{- end }}
+
+{{/*
 s3.snapshotMaxSizeGb as the whole number of GiB that the orchestrator reads
 from SNAPSHOT_MAX_SIZE_GB with int(). Empty or unset, it is the orchestrator's
 own default of 10. An integer (--set), a number without a fraction (a values

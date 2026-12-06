@@ -2413,27 +2413,23 @@ spec:
             preStop:
               exec:
                 command: ["sh", "-c", "sleep {{ .Values.orchestrator.preStopDrainSeconds }}"]
+          {{- $probes := .Values.orchestrator.probes }}
+          {{- if not (kindIs "map" $probes) }}{{ $probes = dict }}{{ end }}
           startupProbe:
             httpGet:
               path: /api/health
               port: 8085
-            periodSeconds: 5
-            failureThreshold: 30
-            timeoutSeconds: 3
+            {{- include "srw.orchestratorProbeNumbers" (dict "values" (get $probes "startup") "period" 5 "timeout" 3 "failures" 30) | nindent 12 }}
           livenessProbe:
             httpGet:
               path: /api/health
               port: 8085
-            periodSeconds: 10
-            timeoutSeconds: 3
-            failureThreshold: 3
+            {{- include "srw.orchestratorProbeNumbers" (dict "values" (get $probes "liveness") "period" 10 "timeout" 5 "failures" 6) | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /api/health
               port: 8085
-            periodSeconds: 5
-            timeoutSeconds: 3
-            failureThreshold: 2
+            {{- include "srw.orchestratorProbeNumbers" (dict "values" (get $probes "readiness") "period" 5 "timeout" 3 "failures" 2) | nindent 12 }}
           resources:
             {{- toYaml .Values.orchestrator.resources | nindent 12 }}
       volumes:
