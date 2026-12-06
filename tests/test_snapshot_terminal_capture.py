@@ -1100,18 +1100,27 @@ async def test_a_docker_capture_still_archives_usr_local() -> None:
 
 
 class _WatchedArchive:
-    """The capture's archive file with an observable ``write``."""
+    """The capture's archive file with an observable ``write``; it also
+    records the thread that opened it and the thread that closed it."""
 
     def __init__(self, real, on_write) -> None:
         self._real = real
         self._on_write = on_write
         self.errors: list[BaseException] = []
+        self.mode = ""
+        self.opened_by = threading.get_ident()
+        self.closed_by: list[int] = []
+
+    def close(self):
+        self.closed_by.append(threading.get_ident())
+        return self._real.close()
 
     def __enter__(self):
         self._real.__enter__()
         return self
 
     def __exit__(self, *exc):
+        self.closed_by.append(threading.get_ident())
         return self._real.__exit__(*exc)
 
     def write(self, data):
@@ -1131,10 +1140,12 @@ def _watched_open(on_write, opened: list):
     for writing and appends ``(path, file)`` to ``opened``."""
 
     def opener(path, mode="r", *args, **kwargs):
-        handle = open(path, mode, *args, **kwargs)
-        if "w" not in mode:
-            return handle
-        watched = _WatchedArchive(handle, on_write)
+        if "w" not in mode and "+" not in mode and "a" not in mode:
+            return open(path, mode, *args, **kwargs)
+        size_before = Path(path).stat().st_size if Path(path).exists() else None
+        watched = _WatchedArchive(open(path, mode, *args, **kwargs), on_write)
+        watched.mode = mode
+        watched.size_before = size_before
         opened.append((str(path), watched))
         return watched
 
@@ -1154,6 +1165,7 @@ def _capture_service() -> SnapshotService:
 async def test_the_archive_is_not_written_on_the_event_loop_thread() -> None:
     loop_thread = threading.get_ident()
     writers: list[int] = []
+    opened: list = []
     stored: list[bytes] = []
     service = _capture_service()
 
@@ -1173,7 +1185,7 @@ async def test_the_archive_is_not_written_on_the_event_loop_thread() -> None:
         ),
         patch(
             "orchestrator.services.snapshot_service.open",
-            new=_watched_open(lambda: writers.append(threading.get_ident()), []),
+            new=_watched_open(lambda: writers.append(threading.get_ident()), opened),
             create=True,
         ),
     ):
@@ -1185,6 +1197,122 @@ async def test_the_archive_is_not_written_on_the_event_loop_thread() -> None:
     assert len(writers) == len(chunks)
     assert loop_thread not in writers
     assert stored == [b"first-second-third"]
+    # The open and the close are file work too. On ext4 the close of a file
+    # that was truncated on open starts its writeback in the closing thread,
+    # so the archive is opened without truncating and closed off the loop.
+    assert len(opened) == 1
+    _, archive = opened[0]
+    assert archive.opened_by != loop_thread
+    assert archive.closed_by and loop_thread not in archive.closed_by
+    assert "w" not in archive.mode
+
+
+@pytest.mark.asyncio
+async def test_a_capture_over_the_size_limit_closes_its_archive_off_the_loop(
+    monkeypatch,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    loop_thread = threading.get_ident()
+    opened: list = []
+    service = _capture_service()
+    monkeypatch.setattr(snapshot_service, "_snapshot_archive_max_bytes", lambda: 4)
+    with (
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(
+                return_value=_capture_process(stdout=[b"four", b"more"], returncode=0)
+            ),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(lambda: None, opened),
+            create=True,
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "job-too-large", "10.0.0.5", 22, source_type="pod"
+        )
+
+    assert captured is False
+    path, archive = opened[0]
+    assert archive.closed_by and loop_thread not in archive.closed_by
+    assert not Path(path).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_second_cancellation_during_the_cleanup_still_removes_the_archive() -> (
+    None
+):
+    reaping = asyncio.Event()
+    reaped = asyncio.Event()
+    opened: list = []
+
+    async def blocked_read(_size):
+        await asyncio.sleep(3600)
+
+    async def slow_wait():
+        reaping.set()
+        await reaped.wait()
+        return 0
+
+    process = MagicMock()
+    process.returncode = None
+    process.stdout.read = AsyncMock(side_effect=blocked_read)
+    process.stderr.read = AsyncMock(side_effect=[b""])
+    process.wait = AsyncMock(side_effect=slow_wait)
+    process.kill = MagicMock()
+    process.terminate = MagicMock()
+    service = _capture_service()
+
+    with (
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(lambda: None, opened),
+            create=True,
+        ),
+    ):
+        task = asyncio.create_task(
+            service.capture_vm_snapshot("job-twice", "10.0.0.5", 22, source_type="pod")
+        )
+        try:
+            while not opened:
+                await asyncio.sleep(0.01)
+            path, _ = opened[0]
+            task.cancel()
+            await asyncio.wait_for(reaping.wait(), timeout=5)
+            # The capture is reaping its child. Cancel it once more.
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            assert Path(path).exists()
+        finally:
+            reaped.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert not Path(path).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_capture_file_whose_creation_fails_is_removed(tmp_path: Path) -> None:
+    from orchestrator.services import snapshot_service
+
+    path = tmp_path / "created-then-failed"
+
+    def creator(created: list[str]) -> str:
+        path.write_bytes(b"")
+        created.append(str(path))
+        raise OSError(28, "No space left on device")
+
+    with pytest.raises(OSError):
+        await snapshot_service._new_capture_file(creator)
+
+    assert not path.exists()
 
 
 @pytest.mark.asyncio

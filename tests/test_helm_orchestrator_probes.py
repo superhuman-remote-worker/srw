@@ -75,6 +75,8 @@ def test_probe_values_reach_the_pod():
         "orchestrator.probes.liveness.timeoutSeconds=null",
         "orchestrator.probes.liveness.timeoutSeconds=soon",
         "orchestrator.probes.liveness.timeoutSeconds=2.5",
+        # Above what the API server accepts for a probe number (int32).
+        "orchestrator.probes.liveness.timeoutSeconds=3000000000",
     ],
 )
 def test_an_unusable_probe_value_renders_the_default(setting):

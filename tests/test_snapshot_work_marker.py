@@ -14,6 +14,7 @@ async def test_marker_written_to_thread_context_on_success():
     svc = SnapshotService()
     svc._available = True
     svc._db = AsyncMock()
+    svc._db.get_thread = AsyncMock(return_value=None)
     svc._db.merge_thread_workspace_context = AsyncMock(return_value=True)
     svc.upload_snapshot = AsyncMock(return_value=True)
 
@@ -56,6 +57,7 @@ async def test_no_marker_write_when_work_marker_none():
     svc = SnapshotService()
     svc._available = True
     svc._db = AsyncMock()
+    svc._db.get_job = AsyncMock(return_value=None)
     svc._db.merge_workspace_container_context = AsyncMock(return_value=True)
     svc.upload_snapshot = AsyncMock(return_value=True)
 

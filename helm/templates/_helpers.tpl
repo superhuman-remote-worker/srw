@@ -2082,11 +2082,12 @@ generates once and keeps (templates/connector-driver-ca.yaml).
 
 {{/*
 One number of an orchestrator probe. Call with a dict: "given" is the
-operator's value, "default" the chart's. A whole number above zero is used
-(an integer, a number without a fraction, or a string of digits); anything
-else (unset, null, zero, a negative number, a fraction, a word) renders the
-default, so a typo in a values file cannot produce a Pod the API server
-refuses.
+operator's value, "default" the chart's. A whole number from 1 to
+2147483647 (the largest the API server accepts) is used, given as an
+integer, a number without a fraction, or a string of digits; anything else
+(unset, null, zero, a negative number, a fraction, a word, a larger number)
+renders the default, so a typo in a values file cannot produce a Pod the
+API server refuses.
 */}}
 {{- define "srw.orchestratorProbeNumber" -}}
 {{- $given := .given -}}
@@ -2098,7 +2099,7 @@ refuses.
 {{- else if and (kindIs "string" $given) (regexMatch "^[0-9]+$" $given) -}}
 {{- $number = int64 (float64 $given) -}}
 {{- end -}}
-{{- if gt (int64 $number) 0 -}}
+{{- if and (gt (int64 $number) 0) (le (int64 $number) 2147483647) -}}
 {{- printf "%d" (int64 $number) -}}
 {{- else -}}
 {{- printf "%d" (int64 .default) -}}

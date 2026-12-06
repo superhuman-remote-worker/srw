@@ -318,13 +318,14 @@ def _remove_files(paths: tuple[str | None, ...]) -> None:
 
 async def _new_capture_file(creator: Callable[..., str], *args: Any) -> str:
     """Create one of the capture's files in a worker thread and return its
-    path. A cancellation that arrives meanwhile removes the file again: the
-    caller never learns its path, so nobody else could."""
+    path. A cancellation that arrives meanwhile, or a creation that fails
+    after it made the file, removes the file again: the caller never learns
+    its path, so nobody else could."""
 
     created: list[str] = []
     try:
         return await _joined_blocking_call(creator, created, *args)
-    except asyncio.CancelledError:
+    except BaseException:
         await _joined_blocking_call(_remove_files, tuple(created))
         raise
 
@@ -1390,7 +1391,12 @@ class SnapshotService:
             capture_deadline = asyncio.get_running_loop().time() + capture_timeout_s
 
             total_bytes = 0
-            with open(tar_path, "wb") as f:
+            # The archive file is opened, written, flushed and closed in
+            # worker threads. It is opened without truncating: on ext4 the
+            # close of a file that was truncated on open starts the writeback
+            # of its pages in the closing thread.
+            f = await _joined_blocking_call(open, tar_path, "r+b")
+            try:
                 while True:
                     read = process.stdout.read(1024 * 1024)  # 1 MB chunks
                     remaining = capture_deadline - asyncio.get_running_loop().time()
@@ -1422,8 +1428,9 @@ class SnapshotService:
                     # let through only once the write has returned, so the
                     # file is never closed or removed under it.
                     await _joined_blocking_call(f.write, chunk)
-                # Nothing is left for the close below to write.
                 await _joined_blocking_call(f.flush)
+            finally:
+                await _joined_blocking_call(f.close)
 
             remaining = capture_deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
@@ -1609,10 +1616,13 @@ class SnapshotService:
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
 
-            await joined_async_call(_cleanup_processes())
-            # Clean up the temp files, in one worker call so that a second
-            # cancellation cannot leave one of them behind.
-            await _joined_blocking_call(_remove_files, (tar_path, known_hosts_path))
+            try:
+                await joined_async_call(_cleanup_processes())
+            finally:
+                # Remove the temp files after the children are reaped, also
+                # when a second cancellation ended the reaping, and in one
+                # worker call so that neither file is left behind.
+                await _joined_blocking_call(_remove_files, (tar_path, known_hosts_path))
 
     async def measure_strict_home_bytes(
         self,

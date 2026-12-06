@@ -2368,7 +2368,8 @@ class WorkspaceSuspensionService:
 
         Mirrors ide_session.py:_extract_snapshot_to_vm (lines 782-836).
 
-        ``scoped_home`` selects the extract command. A snapshot carries both
+        ``scoped_home`` selects the extract command. A VM's snapshot, and a
+        Pod's snapshot taken before Pod snapshots became home-only, carries both
         ``/home/agent-host`` and ``/usr/local``; for a **container/pod** target
         the extract runs as the unprivileged ``agent-host`` user, which cannot
         overwrite the image-provided, root-owned ``/usr/local`` files — the full
