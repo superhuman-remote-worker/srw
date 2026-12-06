@@ -937,17 +937,18 @@ claude-opus-5:
     image_tokens: { mode: anthropic_patches, patch_px: 28, max_edge: 2576, max_tokens: 4784, flat: 4784 }
 
 # Claude Opus 5.5 (released 2026-09-22). Same ladder, window, output cap and
-# vision as Opus 5, but split off because the calibrated default moved:
-# Anthropic's API default effort is `medium` on 5.5 (`high` on every other
-# effort model), and 5.5 thinks more per turn than Opus 5 at the same level —
-# carrying `high` over would silently buy a deeper, costlier default than the
-# provider tuned for. `high`/`xhigh`/`max` stay one dropdown pick away.
+# vision as Opus 5. It was split off for its default level: Anthropic's API
+# default effort is `medium` on 5.5 (`high` on every other effort model), and
+# 5.5 thinks more per turn than Opus 5 at the same level.
 #
-# Not in effect (2026-12-06): this family has no `settings.reasoning_level`, so
-# a run with no level set gets expert_base's fallback `high`, and only the
-# Cockpit marks `medium` as the default. Which of the two it should be is the
-# owner's open decision
-# (knowledge-base/knowledge/features/srw_claude_efficiency_round_2026_11.md §6.3).
+# Owner's decision 2026-12-06: Opus 5.5 runs at `high` when nobody picks a
+# level, and the Cockpit marks `high` as the default. SRW always sends a level,
+# so Anthropic's own default never applies. Until that day the mark said
+# `medium` while every run got expert_base's `high`. `medium` stays one
+# dropdown pick away. To make it the default, set `default` and a
+# `settings.reasoning_level` to it: the mark alone does not change what runs.
+# The block now equals Opus 5's. The family stays, because catalog rows and
+# admin overrides name it.
 #
 # 5.5 also rejects two things Opus 5 accepted, both upstream 400s — which on
 # the subscription proxy bench the whole Claude credential for ~60s:
@@ -959,7 +960,7 @@ claude-opus-5:
 # OpenRouter lists it as `anthropic/claude-opus-5.5` (dot), Anthropic and
 # CLIProxyAPI as `claude-opus-5-5` (hyphen); all three resolvers take both.
 claude-opus-5-5:
-  reasoning: { method: effort_enum, delivery: native, default: medium, options: [low, medium, high, xhigh, max] }
+  reasoning: { method: effort_enum, delivery: native, default: high, options: [low, medium, high, xhigh, max] }
   settings:
     compaction: { strategy: native, recipe: claude }  # the model summarizes itself with Anthropic's client-side instruction (compaction WP6)
     shell_mode: persistent  # capable family -> stateful multi-tab shell (shell_execute); human/session override wins

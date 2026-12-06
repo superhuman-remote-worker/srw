@@ -713,15 +713,16 @@ class TestClaudeOpus5Reasoning:
 
 
 class TestClaudeOpus55Reasoning:
-    """claude-opus-5-5 splits off claude-opus-5 for its default: Anthropic
-    calibrated 5.5 to `medium` (every other effort model defaults to `high`),
-    and it thinks more per turn at a given level. Ladder and settings are
-    otherwise Opus 5's."""
+    """claude-opus-5-5 was split off claude-opus-5 for its default: Anthropic's
+    API default is `medium` on 5.5. SRW always sends a level, and the owner
+    decided on 2026-12-06 that 5.5 is marked and run at `high` like Opus 5
+    (the mark said `medium` until then, while every run got `high`). Ladder
+    and settings are Opus 5's."""
 
-    def test_capability_defaults_to_medium_on_the_full_ladder(self):
+    def test_capability_defaults_to_high_on_the_full_ladder(self):
         cap = reasoning_capability("claude-opus-5-5")
         assert cap["method"] == "effort_enum"
-        assert cap["default"] == "medium"
+        assert cap["default"] == "high"
         assert cap["options"] == ["low", "medium", "high", "xhigh", "max"]
 
     def test_openrouter_dotted_id_resolves_the_same_capability(self):
@@ -730,7 +731,6 @@ class TestClaudeOpus55Reasoning:
         )
 
     def test_opus_5_keeps_its_high_default(self):
-        # Regression guard: the split must not leak medium back onto Opus 5.
         assert reasoning_capability("claude-opus-5")["default"] == "high"
 
     def test_settings_match_opus_5(self):

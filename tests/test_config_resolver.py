@@ -782,6 +782,21 @@ def test_a_request_value_beats_the_family_and_the_base():
     assert llm["top_k"] == 20  # the rest of the family still applies
 
 
+@pytest.mark.parametrize(
+    "model", ["claude-opus-5-5", "openrouter/anthropic/claude-opus-5.5"]
+)
+def test_opus_5_5_runs_at_the_level_the_cockpit_marks(model):
+    """The mark (`reasoning.default`) is what the Cockpit labels "(default)";
+    the run takes its level from the family's settings or the base. Owner's
+    decision 2026-12-06: both are `high` on Opus 5.5."""
+    from shared.runtime.core.loader import reasoning_capability
+
+    mark = reasoning_capability(model)["default"]
+    assert mark == "high"
+    for base, role in (("session_base", "session"), ("worker_base", "worker")):
+        assert _resolved_llm(base, role, model)["reasoning_level"] == mark
+
+
 def test_a_role_overlays_own_llm_key_still_counts_as_authored():
     """The worker overlay sets ``max_retries: 0``; the base says 3."""
     assert _resolved_llm("worker_base", "worker", "MiniMax-M4")["max_retries"] == 0
