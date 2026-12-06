@@ -996,15 +996,23 @@ class JobControlOperations:
         feedback_reason: str | None,
         lift_operator_pause_hold: str,
     ) -> dict[str, str] | None:
-        """A Resume of a paused Job whose replacement Pod is still starting.
+        """A Resume of a paused or created Job whose Pod is still starting.
 
         Owner decision D-A (2026-11-08): keep the creation and append the new
         feedback. D-B: a creation whose startup window ran out is retired
         (exact Pod, PVC kept) so the dispatcher starts a new one.
         ``None`` means no creation is in flight; take the ordinary path.
+
+        A created Job is joined the same way (owner, 2026-12-06), except that
+        it takes no feedback: it has not started, and only the resume lane
+        delivers ``queued_feedback``, so the fresh start would drop it. The
+        ordinary path would only try to shed the starting workspace, which the
+        shed refuses (a 409).
+        knowledge-base/knowledge/issues/created_job_offers_resume_while_its_workspace_starts.md
         """
 
-        if str(job.get("status") or "") != "paused":
+        status = str(job.get("status") or "")
+        if status not in ("paused", "created"):
             return None
         workspace = self.dependencies.get_container_context(job)
         if (
@@ -1035,6 +1043,18 @@ class JobControlOperations:
         outcome = joined.get("outcome")
         if outcome == "conflict":
             raise HTTPException(status_code=409, detail=dict(JOB_STATE_CONFLICT_DETAIL))
+        if outcome == "not_started":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "job_not_started",
+                    "message": (
+                        "This job has not started yet, so it cannot take "
+                        "feedback. Resume it without feedback, or send the "
+                        "feedback to the job as a message once it runs."
+                    ),
+                },
+            )
         if outcome == "start_failed":
             raise HTTPException(
                 status_code=409,
@@ -1054,7 +1074,16 @@ class JobControlOperations:
             )
             message = (
                 "The workspace did not start in time; it is being replaced and "
-                "the Job will continue on the same storage"
+                + (
+                    "the Job will start on the same storage"
+                    if status == "created"
+                    else "the Job will continue on the same storage"
+                )
+            )
+        elif status == "created":
+            message = (
+                "The Job has not started yet: its workspace is still starting, "
+                "and the Job runs once it is ready"
             )
         else:
             message = "The workspace for an earlier resume is still starting; " + (

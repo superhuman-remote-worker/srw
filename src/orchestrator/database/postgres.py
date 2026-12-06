@@ -38089,13 +38089,16 @@ class PostgresDB:
         retirable_attention_reasons: frozenset[str] = frozenset(),
         completion_commands_enabled: bool = False,
     ) -> dict[str, Any] | None:
-        """Join a Resume to the paused Job's workspace creation still in flight.
+        """Join a Resume to the paused or created Job's workspace creation
+        still in flight.
 
         An explicit Resume that finds the replacement Pod of an earlier Resume
         still starting keeps that creation: shedding its projection would drop
         the live runtime (the authority trigger refuses it). New feedback is
         appended to the feedback already queued, oldest first; a repeat that
         adds nothing writes nothing. A matching operator pause hold is lifted.
+        A created Job (its first Pod still starting) takes no feedback: the
+        fresh start does not deliver ``queued_feedback``.
 
         Returns ``None`` when the Job has no in-flight creation, so the caller
         takes the ordinary path. Otherwise ``outcome`` is:
@@ -38105,6 +38108,7 @@ class PostgresDB:
           ``retirable_attention_reasons``; the feedback is queued and the
           caller retires the exact runtime so the dispatcher recreates it;
         - ``start_failed``: attention for any other reason; nothing written;
+        - ``not_started``: a created Job was given feedback; nothing written;
         - ``conflict``: a newer hold, a worker hold or a completion control
           claim owns the Job; nothing written.
         """
@@ -38127,7 +38131,7 @@ class PostgresDB:
                     "FROM jobs WHERE id=$1 FOR UPDATE",
                     job_uuid,
                 )
-                if owner is None or owner["status"] != "paused":
+                if owner is None or owner["status"] not in ("paused", "created"):
                     return None
                 try:
                     context = _strict_json_object(owner["context"], label="context")
@@ -38196,6 +38200,8 @@ class PostgresDB:
                     if receipt["runtime_incarnation"] is None:
                         return {**result, "outcome": "start_failed"}
                     outcome = "retire"
+                if feedback and owner["status"] == "created":
+                    return {**result, "outcome": "not_started"}
                 merge: dict[str, Any] = {}
                 queued = context.get("queued_feedback")
                 if feedback:
@@ -38215,9 +38221,10 @@ class PostgresDB:
                     updated = await conn.fetchval(
                         f"UPDATE jobs SET context = {base} || $2::jsonb, "
                         "updated_at = CURRENT_TIMESTAMP "
-                        "WHERE id=$1 AND status='paused' RETURNING id",
+                        "WHERE id=$1 AND status::text=$3 RETURNING id",
                         job_uuid,
                         json.dumps(merge),
+                        owner["status"],
                     )
                     if updated is None:
                         return {**result, "outcome": "conflict"}

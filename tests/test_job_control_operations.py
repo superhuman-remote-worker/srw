@@ -1187,3 +1187,78 @@ async def test_resume_of_a_paused_job_with_a_starting_workspace_joins_the_creati
     assert "ssh_deadline" in kwargs["retirable_attention_reasons"]
     store.prepare_stateless_job_for_workspace_resume.assert_not_awaited()
     operations.dependencies.trigger_dispatch.assert_called_once_with()
+
+
+def _created_job_with_starting_workspace(tmp_path: Path, join: AsyncMock):
+    """A created pinned Job whose first Pod is still starting (owner 2026-12-06)."""
+
+    class _Store(MagicMock):
+        join_resume_to_job_workspace_creation = join
+
+    store = _Store()
+    store.queue_job_for_resume = AsyncMock(return_value=True)
+    store.shed_workspace_context = AsyncMock(return_value=True)
+    store.prepare_pinned_job_for_workspace_resume = AsyncMock(return_value=True)
+    operations = _operations(tmp_path, store=store)
+    workspace = {
+        "provisioner": "k8s",
+        "status": "creating",
+        "_creation_reservation_id": "b8d74c39",
+    }
+    operations.dependencies.get_container_context.return_value = workspace
+    operations.dependencies.resume_missing_workspace.return_value = "sandbox"
+    job = {
+        **_frozen_job(execution_lane="pinned"),
+        "status": "created",
+        "freeze_data": None,
+        "context": {"workspace_container": workspace},
+    }
+    return store, operations, job
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_created_job_with_a_starting_workspace_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    join = AsyncMock(
+        return_value={
+            "outcome": "queued",
+            "reservation_id": "b8d74c39",
+            "feedback_appended": False,
+        }
+    )
+    store, operations, job = _created_job_with_starting_workspace(tmp_path, join)
+
+    result = await operations.resume_job_internal(
+        JOB_ID, user={"id": "user-a"}, job=job
+    )
+
+    assert result["status"] == "queued"
+    assert "has not started yet" in result["message"]
+    assert join.await_args.kwargs["feedback"] is None
+    store.shed_workspace_context.assert_not_awaited()
+    store.queue_job_for_resume.assert_not_awaited()
+    store.prepare_pinned_job_for_workspace_resume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_created_job_refuses_feedback_it_could_not_deliver(
+    tmp_path: Path,
+) -> None:
+    join = AsyncMock(
+        return_value={"outcome": "not_started", "reservation_id": "b8d74c39"}
+    )
+    store, operations, job = _created_job_with_starting_workspace(tmp_path, join)
+
+    with pytest.raises(HTTPException) as refused:
+        await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=job,
+            request=job_controls_module.JobResumeRequest(feedback="Use German."),
+        )
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "job_not_started"
+    store.shed_workspace_context.assert_not_awaited()
+    store.queue_job_for_resume.assert_not_awaited()
