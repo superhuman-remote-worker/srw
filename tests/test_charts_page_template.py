@@ -343,3 +343,5 @@ def test_set_canvas_names_every_field_of_the_chart_page():
         assert re.search(rf"\b{name}\b", canvas._DATA_DESCRIPTION), name
     for kind in schema["properties"]["kind"]["enum"]:
         assert f"'{kind}'" in canvas._DATA_DESCRIPTION, kind
+    # The singular name read as one value to Opus on camera (demo take 4).
+    assert "highlight_x (a list of x values" in canvas._DATA_DESCRIPTION

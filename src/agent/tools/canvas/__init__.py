@@ -63,10 +63,11 @@ _DATA_DESCRIPTION = (
     "fields the skill documents. For the charts template: title (the message "
     "as a sentence), kind ('line', 'bar', 'area' or 'table'), x (the "
     "categories or dates, in order), series ([{name, values}], one number or "
-    "null per x); optional summary, stacked, x_kind ('category' or 'date'), "
-    "highlight_x, unit, locale, source, and highlight on a series. The page "
-    "is written and shown with 'html-interactive' unless renderer names "
-    "another."
+    "null per x); optional summary, stacked (true to stack bars or areas), "
+    "x_kind ('category' or 'date'), highlight_x (a list of x values to stand "
+    "out), unit, locale, source, and highlight (true on the series that "
+    "carries the message). The page is written and shown with "
+    "'html-interactive' unless renderer names another."
 )
 
 
@@ -665,9 +666,9 @@ def _write_filled_page(
             raise data_slot.PageFillRefused(
                 f"The template's schema {schema_path} is not valid JSON."
             ) from exc
-        errors = data_slot.validate_data(
-            data, data_slot.check_schema(schema, schema_path)
-        )
+        schema = data_slot.check_schema(schema, schema_path)
+        data = data_slot.wrap_single_values(data, schema)
+        errors = data_slot.validate_data(data, schema)
         if errors:
             raise data_slot.PageFillRefused(
                 "data does not fit the page template; nothing was written. "
