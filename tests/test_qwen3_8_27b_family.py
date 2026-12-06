@@ -80,6 +80,10 @@ def test_loaded_defaults(tmp_path, model, role):
     assert config.limits.model_max_context_tokens == 262144
     assert config.limits.context_threshold_tokens == int(262144 * 0.8)
     assert config.limits.image_tokens["mode"] == "openai_patches"
+    # The template renders earlier reasoning back into the prompt
+    # (`preserve_thinking`, on by default); a turn sent without it becomes an
+    # empty think block.
+    assert config.llm.replay_reasoning_content is True
     cap = loader.reasoning_capability(config.llm.model)
     assert cap["options"] == ["low", "medium", "xhigh"]
     assert cap["default"] == config.llm.reasoning_level
@@ -201,7 +205,10 @@ _SRW_SHAPED_HISTORY = [
     SystemMessage(content="System prompt."),
     SystemMessage(content="[Summary of prior work]\nEarlier steps."),
     HumanMessage(content="Continue the task."),
-    AIMessage(content="Working on it."),
+    AIMessage(
+        content="Working on it.",
+        additional_kwargs={"reasoning_content": "earlier reasoning"},
+    ),
     SystemMessage(content="OBSERVATION: no progress."),
     HumanMessage(content="Todo list."),
 ]
@@ -277,6 +284,7 @@ async def test_serialized_request(
             assert "reasoning" not in body
         roles = [m["role"] for m in body["messages"]]
         assert roles == ["system", "user", "assistant", "user", "user"]
+        assert body["messages"][2]["reasoning_content"] == "earlier reasoning"
         assert body["messages"][0]["content"] == (
             "System prompt.\n\n[Summary of prior work]\nEarlier steps."
         )

@@ -7,7 +7,7 @@ API will return a 400 error." langchain-openai builds an assistant message
 from content and tool calls only, so ``ReasoningChatOpenAI`` puts the captured
 reasoning back (``attach_reasoning_content``) for a family whose settings ask
 for it (model_config_matrix.yaml: ``deepseek``, ``glm-5.3``, ``glm-5.3-flash``,
-``gemma``).
+``gemma``, ``qwen3.8-27b``, ``minimax-m4``).
 
 These tests pin:
 
@@ -532,6 +532,12 @@ class TestFamilySetting:
             ("openrouter/z-ai/glm-5.3-flash", "glm-5.3-flash"),
             ("gemma-4-moe", "gemma"),
             ("RedHatAI/gemma-4-31B-it-FP8-Dynamic", "gemma"),
+            # The template renders it back (`preserve_thinking`, on by default).
+            ("Qwen/Qwen3.8-27B", "qwen3.8-27b"),
+            ("openrouter/qwen/qwen3.8-27b", "qwen3.8-27b"),
+            # MiniMax asks for the whole assistant message back.
+            ("MiniMax-M4", "minimax-m4"),
+            ("openrouter/minimax/minimax-m4", "minimax-m4"),
         ],
     )
     def test_these_families_have_it(self, model, family):
@@ -548,6 +554,9 @@ class TestFamilySetting:
             "grok-4.7",
             "gpt-5.5",
             "z-ai/glm-5.2",
+            # Not checked for M3 and M2.7: only M4 has it.
+            "MiniMax-M3",
+            "minimax-m2.7",
             "",
         ],
     )

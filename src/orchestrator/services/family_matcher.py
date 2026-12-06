@@ -87,8 +87,17 @@ _FAMILY_RULES: list[tuple[re.Pattern, str | Callable[[re.Match], FamilyDetection
     (re.compile(r"^gpt-4", re.IGNORECASE), "default"),
     # Google
     (re.compile(r"gemma", re.IGNORECASE), "gemma"),
-    # Argon and 3.8 Flash before the generic gemini rule — mirrors family_of().
-    (re.compile(r"(?:^|/)gemini-4-argon(?![\w.])", re.IGNORECASE), "gemini-4-argon"),
+    # Gemini 4 (Argon, Carbon, Neon, Hydrogen: one family each, named after
+    # the model) and 3.8 Flash before the generic gemini rule — mirrors
+    # family_of().
+    (
+        re.compile(
+            r"(?:^|/)gemini-4-(argon|carbon|neon|hydrogen)(?![\w.])", re.IGNORECASE
+        ),
+        lambda m: FamilyDetection(
+            family=f"gemini-4-{m.group(1).lower()}", source="matched"
+        ),
+    ),
     (
         re.compile(
             r"(?:^|/)gemini-3\.8-flash(?![\w.])(?!-(?:lite|image|tts|live))",
@@ -99,8 +108,11 @@ _FAMILY_RULES: list[tuple[re.Pattern, str | Callable[[re.Match], FamilyDetection
     (re.compile(r"gemini", re.IGNORECASE), "gemini"),
     # Other open-weight families
     (re.compile(r"gpt-oss", re.IGNORECASE), "gpt-oss"),
-    # minimax-m3 must beat the generic `minimax` rule below — real M3 IDs
-    # (e.g. `MiniMax-M3`, `minimax/minimax-m3`) contain the `minimax` substring.
+    # minimax-m4 and minimax-m3 must beat the generic `minimax` rule below —
+    # real ids (e.g. `MiniMax-M4`, `minimax/minimax-m3`) contain the `minimax`
+    # substring. The M4 guard keeps a later M4.x id off the family; mirrors
+    # family_of().
+    (re.compile(r"minimax[-_]?m4(?![\w.])", re.IGNORECASE), "minimax-m4"),
     (re.compile(r"minimax[-_]?m3", re.IGNORECASE), "minimax-m3"),
     (re.compile(r"minimax", re.IGNORECASE), "minimax"),
     # V4.1 Flash takes images, so it has its own family; mirrors family_of().

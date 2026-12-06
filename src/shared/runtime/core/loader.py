@@ -5410,13 +5410,15 @@ def _create_anthropic_llm(
 # "high" raises latency and loop risk) and do NOT inflate ``max_output_tokens`` (a
 # loop just fills whatever cap it's given — more tokens wasted before the guard
 # fires, not fewer). A family that declares Google's thinking ladder in the
-# matrix (Argon, 3.8 Flash) defaults to the provider's own "medium" and sends
-# the level as ``thinking_level``, so a higher level is the user's explicit pick.
+# matrix (the Gemini 4 models, 3.8 Flash) defaults to the provider's own level
+# ("medium", or "high" on Neon and Hydrogen) and sends it as ``thinking_level``,
+# so a higher level is the user's explicit pick.
 _GEMINI_THINKING_MIN_TEMPERATURE = 1.0
 
 #: Google's ``ThinkingLevel`` enum. A family ladder value outside it never
-#: reaches the wire.
-_GEMINI_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
+#: reaches the wire. ``xhigh`` exists on Gemini 4 Neon and Hydrogen only and
+#: reaches the wire only through their ladders (langchain-google-genai >= 4.5.1).
+_GEMINI_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 
 
 def _is_gemini_3_or_later(model: str) -> bool:
@@ -5488,7 +5490,7 @@ def _create_google_llm(
                 thinking_mode += f" temp={_GEMINI_THINKING_MIN_TEMPERATURE}"
 
     # Thinking depth rides `thinking_level` only when the model's own matrix
-    # family declares an effort ladder (Argon, 3.8 Flash). The generic `gemini`
+    # family declares an effort ladder (Gemini 4, 3.8 Flash). The generic `gemini`
     # block declares none, so older rows keep the model's default (2.5 takes a
     # token budget instead), and a Gemini id that fell through to `default`
     # never inherits that block's ladder.
@@ -5505,7 +5507,20 @@ def _create_google_llm(
             llm_kwargs["thinking_level"] = level
             thinking_mode += f" level={level}"
 
-    llm = ChatGoogleGenerativeAI(**llm_kwargs)
+    try:
+        llm = ChatGoogleGenerativeAI(**llm_kwargs)
+    except ValueError:
+        # langchain-google-genai before 4.5.1 types thinking_level without
+        # xhigh (Gemini 4 Neon and Hydrogen) and refuses to build the client.
+        # Run one level lower rather than fail the job; any other refusal
+        # is not ours to hide.
+        if llm_kwargs.get("thinking_level") != "xhigh":
+            raise
+        llm_kwargs["thinking_level"] = "high"
+        thinking_mode = thinking_mode.replace(
+            "level=xhigh", "level=high (client has no xhigh)"
+        )
+        llm = ChatGoogleGenerativeAI(**llm_kwargs)
 
     logger.info(
         f"Created Google LLM: model={config.model}, "
@@ -5659,6 +5674,26 @@ def _create_openrouter_llm(
             _rplan["value"], _supported_efforts(_rplan["cap"])
         )
         extra_body["reasoning"] = {"effort": level}
+    elif (
+        _rplan["method"] == "effort_enum"
+        and isinstance(config.reasoning_level, str)
+        and config.reasoning_level.lower() == "none"
+        and "none" in _supported_efforts(_rplan["cap"])
+    ):
+        # `none` sends nothing, and the provider's default effort applies. A
+        # family whose own ladder has a level of that name (DeepSeek, GLM-5.2)
+        # means OpenRouter's thinking-off by it. Measured 2026-12-06 on
+        # deepseek-v4.1-flash: 41 reasoning tokens with no field, 0 with
+        # effort `none`.
+        extra_body["reasoning"] = {"effort": "none"}
+    elif _rplan["method"] == "binary_toggle" and _rplan.get("value"):
+        # A family's own toggle (gemma's vLLM chat-template kwarg, M3's
+        # `thinking.type`) does not reach an OpenRouter provider. A family
+        # whose OpenRouter providers take OpenRouter's switch names it in
+        # `openrouter_toggle_param`; without it nothing is sent.
+        _toggle = _rplan["cap"].get("openrouter_toggle_param")
+        if _toggle:
+            _set_nested(extra_body, _toggle, _rplan["value"] == "on")
 
     # top_k is likewise non-standard for the typed Chat Completions signature.
     responses_only = _is_responses_only(config.model)

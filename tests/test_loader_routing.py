@@ -1312,6 +1312,87 @@ class TestFamilyCenteredReasoning:
         call_kwargs = mock_chat.call_args[1]
         assert call_kwargs["extra_body"]["reasoning"] == {"effort": "xhigh"}
 
+    @pytest.mark.parametrize(
+        "level,enabled",
+        [(None, True), ("high", True), ("on", True), ("none", False), ("off", False)],
+    )
+    @pytest.mark.parametrize(
+        "model",
+        ["openrouter/google/gemma-4-26b-a4b-it", "openrouter/google/gemma-4-31b-it"],
+    )
+    @patch("shared.runtime.core.loader.ReasoningChatOpenAI")
+    def test_openrouter_gemma_sends_openrouters_own_switch(
+        self, mock_chat, model, level, enabled
+    ):
+        """OpenRouter serves Gemma 4 with thinking off and does not forward the
+        vLLM chat-template kwarg, so the family's toggle rides
+        ``reasoning.enabled`` there."""
+        mock_chat.return_value = MagicMock()
+        config = _make_config(model=model, reasoning_level=level, api_key="sk-or-test")
+
+        _create_openrouter_llm(config, limits=None)
+
+        extra_body = mock_chat.call_args[1]["extra_body"]
+        assert extra_body["reasoning"] == {"enabled": enabled}
+        assert "chat_template_kwargs" not in extra_body
+
+    @pytest.mark.parametrize("level", [None, "high", "none"])
+    @patch("shared.runtime.core.loader.ReasoningChatOpenAI")
+    def test_openrouter_toggle_family_without_a_switch_sends_nothing(
+        self, mock_chat, level
+    ):
+        """M3 names no OpenRouter switch: its toggle cannot be expressed there."""
+        mock_chat.return_value = MagicMock()
+        config = _make_config(
+            model="openrouter/minimax/minimax-m3",
+            reasoning_level=level,
+            api_key="sk-or-test",
+        )
+
+        _create_openrouter_llm(config, limits=None)
+
+        extra_body = mock_chat.call_args[1].get("extra_body") or {}
+        assert "reasoning" not in extra_body
+        assert "thinking" not in extra_body
+
+    @pytest.mark.parametrize(
+        "model",
+        ["openrouter/deepseek/deepseek-v4.1-flash", "openrouter/z-ai/glm-5.2"],
+    )
+    @patch("shared.runtime.core.loader.ReasoningChatOpenAI")
+    def test_openrouter_none_is_sent_when_the_family_ladder_has_it(
+        self, mock_chat, model
+    ):
+        """`none` is one of the family's own levels: thinking off, not "send
+        nothing", which leaves the provider's default effort on."""
+        mock_chat.return_value = MagicMock()
+        config = _make_config(model=model, reasoning_level="none", api_key="sk-or-test")
+
+        _create_openrouter_llm(config, limits=None)
+
+        assert mock_chat.call_args[1]["extra_body"]["reasoning"] == {"effort": "none"}
+
+    @pytest.mark.parametrize(
+        "model,level",
+        [
+            # Not a level of these families: nothing is sent.
+            ("openrouter/qwen/qwen3.8-27b", "none"),
+            ("openrouter/minimax/minimax-m4", "none"),
+            ("openrouter/anthropic/claude-opus-5.5", "none"),
+            # An unset level stays unset, also where `none` is a level.
+            ("openrouter/deepseek/deepseek-v4.1-flash", None),
+        ],
+    )
+    @patch("shared.runtime.core.loader.ReasoningChatOpenAI")
+    def test_openrouter_none_sends_nothing_elsewhere(self, mock_chat, model, level):
+        mock_chat.return_value = MagicMock()
+        config = _make_config(model=model, reasoning_level=level, api_key="sk-or-test")
+
+        _create_openrouter_llm(config, limits=None)
+
+        extra_body = mock_chat.call_args[1].get("extra_body") or {}
+        assert "reasoning" not in extra_body
+
 
 class TestMinimaxM3ThinkingToggle:
     """minimax-m3 (binary_toggle) drives the native MiniMax API's

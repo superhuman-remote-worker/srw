@@ -62,12 +62,19 @@ describe('detectModelFamily — Muse Spark 1.3', () => {
   );
 });
 
-describe('detectModelFamily — Gemini 4 Argon and 3.8 Flash', () => {
+describe('detectModelFamily — Gemini 4 and 3.8 Flash', () => {
   it.each(['', 'google/', 'models/', 'openrouter/google/'])(
-    'claims Argon and 3.8 Flash with prefix %s', (prefix) => {
+    'gives each Gemini 4 model its own family, and 3.8 Flash, with prefix %s', (prefix) => {
       expect(detectModelFamily(`${prefix}gemini-4-argon`)).toBe('gemini-4-argon');
       expect(detectModelFamily(`${prefix}Gemini-4-Argon`)).toBe('gemini-4-argon');
       expect(detectModelFamily(`${prefix}gemini-4-argon-cyber-permissive`)).toBe('gemini-4-argon');
+      expect(detectModelFamily(`${prefix}gemini-4-carbon`)).toBe('gemini-4-carbon');
+      expect(detectModelFamily(`${prefix}Gemini-4-Carbon:batch`)).toBe('gemini-4-carbon');
+      expect(detectModelFamily(`${prefix}gemini-4-carbon-cyber-permissive`)).toBe('gemini-4-carbon');
+      expect(detectModelFamily(`${prefix}gemini-4-neon`)).toBe('gemini-4-neon');
+      expect(detectModelFamily(`${prefix}gemini-4-neon-20261118`)).toBe('gemini-4-neon');
+      expect(detectModelFamily(`${prefix}gemini-4-hydrogen`)).toBe('gemini-4-hydrogen');
+      expect(detectModelFamily(`${prefix}gemini-4-hydrogen:batch`)).toBe('gemini-4-hydrogen');
       expect(detectModelFamily(`${prefix}gemini-3.8-flash`)).toBe('gemini-3.8-flash');
       expect(detectModelFamily(`${prefix}gemini-3.8-flash-preview-09-2026`)).toBe('gemini-3.8-flash');
       expect(detectModelFamily(`${prefix}gemini-3.8-flash:batch`)).toBe('gemini-3.8-flash');
@@ -82,7 +89,29 @@ describe('detectModelFamily — Gemini 4 Argon and 3.8 Flash', () => {
       expect(detectModelFamily(`${prefix}gemini-3.8-live`)).toBe('gemini');
       expect(detectModelFamily(`${prefix}gemini-3.80-flash`)).toBe('gemini');
       expect(detectModelFamily(`${prefix}gemini-4-argonx`)).toBe('gemini');
+      expect(detectModelFamily(`${prefix}gemini-4-neonx`)).toBe('gemini');
+      expect(detectModelFamily(`${prefix}gemini-4-carbon.5`)).toBe('gemini');
+      expect(detectModelFamily(`${prefix}gemini-4-live`)).toBe('gemini');
+      expect(detectModelFamily(`${prefix}gemini-4-live-translate`)).toBe('gemini');
+      expect(detectModelFamily(`${prefix}gemini-4-helium`)).toBe('gemini');
       expect(detectModelFamily(`${prefix}gemini-3.1-pro-preview`)).toBe('gemini');
+    },
+  );
+});
+
+describe('detectModelFamily — MiniMax M4', () => {
+  it.each(['', 'minimax/', 'openrouter/minimax/'])(
+    'claims M4 but no later M4.x, and leaves M3 and M2.7 alone, with prefix %s', (prefix) => {
+      expect(detectModelFamily(`${prefix}MiniMax-M4`)).toBe('minimax-m4');
+      expect(detectModelFamily(`${prefix}minimax-m4`)).toBe('minimax-m4');
+      expect(detectModelFamily(`${prefix}minimax_m4`)).toBe('minimax-m4');
+      expect(detectModelFamily(`${prefix}minimax-m4:batch`)).toBe('minimax-m4');
+      expect(detectModelFamily(`${prefix}minimax-m4-20261203`)).toBe('minimax-m4');
+      expect(detectModelFamily(`${prefix}minimax-m4.1-flash`)).toBe('minimax');
+      expect(detectModelFamily(`${prefix}minimax-m40`)).toBe('minimax');
+      expect(detectModelFamily(`${prefix}MiniMax-M3`)).toBe('minimax-m3');
+      expect(detectModelFamily(`${prefix}MiniMax-M3.1-Flash`)).toBe('minimax-m3');
+      expect(detectModelFamily(`${prefix}minimax-m2.7`)).toBe('minimax');
     },
   );
 });

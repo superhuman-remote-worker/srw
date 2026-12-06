@@ -268,12 +268,16 @@ export function detectModelFamily(model: string): string {
   if (/(?:^|\/)qwen3\.8-max(?![\w.])/.test(name)) return 'qwen3.8-max';
   if (name.includes('qwen') || name.includes('qwq')) return 'qwen';
   if (name.includes('llama')) return 'llama';
-  // Argon and 3.8 Flash before the generic gemini rule — mirrors family_of().
-  if (/(?:^|\/)gemini-4-argon(?![\w.])/.test(name)) return 'gemini-4-argon';
+  // Gemini 4 (one family per model) and 3.8 Flash before the generic gemini
+  // rule — mirrors family_of().
+  const gemini4 = /(?:^|\/)gemini-4-(argon|carbon|neon|hydrogen)(?![\w.])/.exec(name);
+  if (gemini4) return `gemini-4-${gemini4[1]}`;
   if (/(?:^|\/)gemini-3\.8-flash(?![\w.])(?!-(?:lite|image|tts|live))/.test(name)) return 'gemini-3.8-flash';
   if (name.startsWith('gemini')) return 'gemini';
   if (name.startsWith('gpt-oss')) return 'gpt-oss';
   if (name.includes('gemma')) return 'gemma';
+  // M4 before M3; the guard keeps a later M4.x id off it — mirrors family_of().
+  if (/minimax[-_]?m4(?![\w.])/.test(name)) return 'minimax-m4';
   if (name.includes('minimax') && name.includes('m3')) return 'minimax-m3';
   if (name.includes('minimax')) return 'minimax';
 
