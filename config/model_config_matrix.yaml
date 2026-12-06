@@ -1084,9 +1084,15 @@ gpt-6.1-sol:
 # The "Using GPT-6.2" guide says "tool calling requires Responses", says to
 # omit temperature / top_p, and says to "start with `medium`"; the factories
 # treat the family like gpt-6.1-sol on every endpoint (_RESPONSES_ONLY_FAMILIES
-# in loader.py). Its effort values are not listed there; the ladder below is
-# 6.1 Sol's, which the 6.2 pages do not contradict.
+# in loader.py).
 #   https://developers.openai.com/api/docs/guides/latest-model
+# Measured on OpenAI's API 2026-12-06, both tiers: effort low, medium, high,
+# xhigh and max accepted; `none` and `minimal` refused with "Supported values
+# are: 'low', 'medium', 'high', 'xhigh', and 'max'". Chat Completions refuses
+# function tools with or without an effort (400); `temperature: 1.0` is
+# accepted, any other value and `top_p` are refused; two independent reads
+# come back as two calls in one response. OpenRouter's Chat Completions route
+# (`openai/gpt-6.2-sol`, OpenAI serving) takes tool calls.
 # Prompts alias the 6.1 Sol set: the guide's 6.2 notes ("may propose a next
 # step and wait for confirmation"; make "reasonable, reversible assumptions")
 # are what its execution contract already says. Fork into _gpt_6_2 files only
