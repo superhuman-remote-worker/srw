@@ -43,6 +43,7 @@ import {AppToastService} from '../../ui/toast';
 import {AppMenuComponent, AppMenuItemComponent, AppMenuTriggerDirective} from '../../ui/menu';
 import {ViewportService} from '../../core/services/viewport.service';
 import {
+  canResumeFromJobsList,
   effectiveJobStatus,
   isTerminalJobStatus,
   jobStatusTone as sharedJobStatusTone,
@@ -492,7 +493,7 @@ export type {JobCloudAction};
                         >
                           {{ 'jobs.action.retryRecovery' | transloco }}
                         </app-button>
-                      } @else if (canChange(row.job) && !row.job.workspace_recovery && (!row.job.vm_creation || row.job.vm_creation.resumable) && !isBlockedUndelivered(row.job) && (row.job.status === 'failed' || row.job.status === 'cancelled' || row.job.status === 'paused' || row.job.status === 'created')) {
+                      } @else if (canChange(row.job) && canResumeFromJobsList(row.job)) {
                         <app-button
                           variant="success"
                           size="sm"
@@ -522,7 +523,7 @@ export type {JobCloudAction};
                         <app-menu-item (activated)="retryWorkspaceRecovery(row.job)">{{ 'jobs.action.retryRecovery' | transloco }}</app-menu-item>
                       } @else if (row.job.status === 'processing' && canChange(row.job)) {
                         <app-menu-item (activated)="pauseJob(row.job.id)">{{ 'jobs.action.pause' | transloco }}</app-menu-item>
-                      } @else if (canChange(row.job) && !row.job.workspace_recovery && (!row.job.vm_creation || row.job.vm_creation.resumable) && !isBlockedUndelivered(row.job) && (row.job.status === 'failed' || row.job.status === 'cancelled' || row.job.status === 'paused' || row.job.status === 'created')) {
+                      } @else if (canChange(row.job) && canResumeFromJobsList(row.job)) {
                         <app-menu-item (activated)="resumeJob(row.job.id)">{{ 'jobs.action.resume' | transloco }}</app-menu-item>
                       }
                       @if (getWorkspaceUrl(row.job)) {
@@ -1224,6 +1225,8 @@ export class JobListComponent implements OnInit, OnDestroy {
   private readonly transloco = inject(TranslocoService);
   private readonly router = inject(Router);
   protected readonly viewport = inject(ViewportService);
+  /** The Jobs list's Resume rule, for the button and the row menu. */
+  protected readonly canResumeFromJobsList = canResumeFromJobsList;
   private readonly route = inject(ActivatedRoute);
   private readonly destroyRef = inject(DestroyRef);
   private readonly pageSizePreference = inject(JobPageSizePreference);
@@ -2183,7 +2186,9 @@ export class JobListComponent implements OnInit, OnDestroy {
 
   resumeJob(jobId: string): void {
     const job = this.jobs().find(row => row.id === jobId);
-    if (job?.vm_creation && !job.vm_creation.resumable) return;
+    // The row can change between render and click (a VM creation stops
+    // asking for a retry, a workspace leaves attention).
+    if (job && !canResumeFromJobsList(job)) return;
     this.api.resumeJob(jobId).subscribe((result) => {
       if (result) {
         this.refresh();

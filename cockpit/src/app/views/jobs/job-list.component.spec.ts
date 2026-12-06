@@ -149,6 +149,59 @@ describe('typed workspace creation on job rows', () => {
     expect(text).toContain('Workspace needs attention');
     expect(text).not.toContain('0/3 nodes');
   });
+  it('offers Resume on a created job only when its workspace ran out of time starting', async () => {
+    // Owner 2026-12-06: created rows whose workspace was coming up showed a
+    // green Resume, which answered 409 or parked the job as paused.
+    const startup = (state: string, reason_code: string) => ({
+      stage: 'readiness', state, reason_code, readiness_deadline_at: null, exit_code: null,
+    }) as JobSummary['workspace_creation'];
+    const {fixture} = mountLogic({rendered: true, api: {
+      getJobsPage: vi.fn().mockReturnValue(of(page([
+        job('created-observing', {status: 'created', workspace_creation: startup('observing', 'observation_pending')}),
+        job('created-starting', {status: 'created', workspace_creation: startup('starting', 'scheduled')}),
+        job('created-no-workspace', {status: 'created'}),
+        job('created-timed-out', {status: 'created', workspace_creation: startup('attention', 'readiness_deadline')}),
+        job('created-bad-image', {status: 'created', workspace_creation: startup('attention', 'invalid_image')}),
+        job('paused-job', {status: 'paused'}),
+        job('failed-job', {status: 'failed'}),
+        job('cancelled-job', {status: 'cancelled'}),
+        job('created-vm-retry', {status: 'created', vm_creation: {resumable: true} as JobSummary['vm_creation']}),
+      ]))),
+    }});
+    fixture.detectChanges();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    fixture.detectChanges();
+    const offered = new Map<string, {button: boolean; menu: boolean}>();
+    for (const row of (fixture.nativeElement as HTMLElement).querySelectorAll('tr:not(.detail-row)')) {
+      const id = row.querySelector('.job-id')?.textContent?.trim();
+      if (!id) continue;
+      offered.set(id, {
+        button: [...row.querySelectorAll('app-button')].some((b) => b.textContent?.includes('jobs.action.resume')),
+        menu: [...row.querySelectorAll('app-menu-item')].some((m) => m.textContent?.includes('jobs.action.resume')),
+      });
+    }
+
+    for (const id of ['created-observing', 'created-starting', 'created-no-workspace', 'created-bad-image']) {
+      expect(offered.get(id), id).toEqual({button: false, menu: false});
+    }
+    for (const id of ['created-timed-out', 'paused-job', 'failed-job', 'cancelled-job', 'created-vm-retry']) {
+      expect(offered.get(id), id).toEqual({button: true, menu: true});
+    }
+  });
+
+  it('sends no Resume for a created job whose workspace is still starting', () => {
+    const {fixture, component, api} = mountLogic();
+    fixture.detectChanges();
+    component.jobs.set([job('starting', {
+      status: 'created', workspace_creation: {stage: 'scheduling', state: 'observing',
+        reason_code: 'observation_pending', readiness_deadline_at: null, exit_code: null},
+    }) as JobSummary]);
+
+    component.resumeJob('starting');
+
+    expect(api.resumeJob).not.toHaveBeenCalled();
+  });
+
   it('names the exit code when a Job container exited before it was ready', async () => {
     const {fixture} = mountLogic({rendered: true, api: {
       getJobsPage: vi.fn().mockReturnValue(of(page([job('exited', {
