@@ -1142,10 +1142,8 @@ def _watched_open(on_write, opened: list):
     def opener(path, mode="r", *args, **kwargs):
         if "w" not in mode and "+" not in mode and "a" not in mode:
             return open(path, mode, *args, **kwargs)
-        size_before = Path(path).stat().st_size if Path(path).exists() else None
         watched = _WatchedArchive(open(path, mode, *args, **kwargs), on_write)
         watched.mode = mode
-        watched.size_before = size_before
         opened.append((str(path), watched))
         return watched
 
@@ -1492,3 +1490,40 @@ async def test_a_capture_file_created_under_a_cancellation_is_removed(
 
     # The caller never learned the path, so the file is gone again.
     assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_an_archive_opened_under_a_cancellation_is_closed_again(
+    tmp_path: Path,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    entered = threading.Event()
+    release = threading.Event()
+    opened: list = []
+    path = tmp_path / "archive"
+    path.write_bytes(b"")
+
+    def slow_open(*args, **kwargs):
+        handle = open(*args, **kwargs)
+        opened.append(handle)
+        entered.set()
+        release.wait(timeout=5)
+        return handle
+
+    with patch(
+        "orchestrator.services.snapshot_service.open", new=slow_open, create=True
+    ):
+        task = asyncio.create_task(snapshot_service._open_capture_file(str(path)))
+        try:
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert len(opened) == 1 and opened[0].closed

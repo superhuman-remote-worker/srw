@@ -330,6 +330,26 @@ async def _new_capture_file(creator: Callable[..., str], *args: Any) -> str:
         raise
 
 
+async def _open_capture_file(path: str) -> Any:
+    """Open one of the capture's files for writing, without truncating it, in
+    a worker thread. A cancellation that arrives meanwhile closes the file
+    again: the caller never gets the handle."""
+
+    handles: list[Any] = []
+
+    def _open() -> Any:
+        handle = open(path, "r+b")
+        handles.append(handle)
+        return handle
+
+    try:
+        return await _joined_blocking_call(_open)
+    except BaseException:
+        for handle in handles:
+            await _joined_blocking_call(handle.close)
+        raise
+
+
 async def _pinned_known_hosts(
     ssh_host: str, ssh_port: int, expected_host_key_fingerprint: str
 ) -> str:
@@ -1395,7 +1415,7 @@ class SnapshotService:
             # worker threads. It is opened without truncating: on ext4 the
             # close of a file that was truncated on open starts the writeback
             # of its pages in the closing thread.
-            f = await _joined_blocking_call(open, tar_path, "r+b")
+            f = await _open_capture_file(tar_path)
             try:
                 while True:
                     read = process.stdout.read(1024 * 1024)  # 1 MB chunks
