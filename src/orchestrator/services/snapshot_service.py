@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import shlex
+import tempfile
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
@@ -269,14 +270,71 @@ def parse_home_size(output: bytes) -> int | None:
     return None
 
 
+# The capture's own files. Creating, writing and removing a file can block
+# for as long as the disk is busy, so each of these runs in a worker thread
+# (``_joined_blocking_call``) and never on the event loop.
+
+
+def _create_archive_file(created: list[str], job_id: str) -> str:
+    """Create the capture's empty archive file; its path is also appended to
+    ``created``."""
+
+    with tempfile.NamedTemporaryFile(
+        suffix=".tar.zst",
+        delete=False,
+        prefix=f"snapshot_{job_id[:8]}_",
+        dir=snapshot_tmp_dir(),
+    ) as tmp:
+        created.append(tmp.name)
+        return tmp.name
+
+
+def _write_known_hosts_file(created: list[str], lines: list[bytes]) -> str:
+    """Write a known_hosts file of ``lines``; its path is also appended to
+    ``created``."""
+
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        delete=False,
+        prefix="snapshot_known_hosts_",
+        dir=snapshot_tmp_dir(),
+    ) as known_hosts:
+        created.append(known_hosts.name)
+        known_hosts.write(b"\n".join(lines) + b"\n")
+        return known_hosts.name
+
+
+def _remove_files(paths: tuple[str | None, ...]) -> None:
+    """Remove each named file that exists."""
+
+    for path in paths:
+        if not path:
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+async def _new_capture_file(creator: Callable[..., str], *args: Any) -> str:
+    """Create one of the capture's files in a worker thread and return its
+    path. A cancellation that arrives meanwhile removes the file again: the
+    caller never learns its path, so nobody else could."""
+
+    created: list[str] = []
+    try:
+        return await _joined_blocking_call(creator, created, *args)
+    except asyncio.CancelledError:
+        await _joined_blocking_call(_remove_files, tuple(created))
+        raise
+
+
 async def _pinned_known_hosts(
     ssh_host: str, ssh_port: int, expected_host_key_fingerprint: str
 ) -> str:
     """A known_hosts file holding only the scanned host keys that match the
     expected fingerprint; the caller removes it. Raises ``RuntimeError`` when
     no scanned key matches (the host's identity changed)."""
-
-    import tempfile
 
     scan_process = await create_owned_subprocess_exec(
         "ssh-keyscan",
@@ -316,14 +374,7 @@ async def _pinned_known_hosts(
             matching_lines.append(line)
     if not matching_lines:
         raise RuntimeError("workspace SSH host identity changed before snapshot")
-    with tempfile.NamedTemporaryFile(
-        mode="wb",
-        delete=False,
-        prefix="snapshot_known_hosts_",
-        dir=snapshot_tmp_dir(),
-    ) as known_hosts:
-        known_hosts.write(b"\n".join(matching_lines) + b"\n")
-        return known_hosts.name
+    return await _new_capture_file(_write_known_hosts_file, matching_lines)
 
 
 def _workspace_ssh_command(
@@ -1183,8 +1234,6 @@ class SnapshotService:
             )
             return False
 
-        import tempfile
-
         # Remembered before "capturing" overwrites it: a failed re-capture must
         # hand an existing snapshot back rather than bury it under an error.
         had_available_snapshot = await self._snapshot_is_available(job_id, entity_type)
@@ -1202,13 +1251,7 @@ class SnapshotService:
         verify_stderr_task: asyncio.Task[bytes] | None = None
         try:
             # Create temp file for the tarball
-            with tempfile.NamedTemporaryFile(
-                suffix=".tar.zst",
-                delete=False,
-                prefix=f"snapshot_{job_id[:8]}_",
-                dir=snapshot_tmp_dir(),
-            ) as tmp:
-                tar_path = tmp.name
+            tar_path = await _new_capture_file(_create_archive_file, job_id)
 
             # Directories to capture (exclude patterns handled by tar)
             include_dirs = [
@@ -1373,7 +1416,14 @@ class SnapshotService:
                             entity_type=entity_type,
                         )
                         return False
-                    f.write(chunk)
+                    # In a worker thread: a write to a busy disk can block for
+                    # seconds, and on the event loop that would stop every
+                    # request, the health probe included. A cancellation is
+                    # let through only once the write has returned, so the
+                    # file is never closed or removed under it.
+                    await _joined_blocking_call(f.write, chunk)
+                # Nothing is left for the close below to write.
+                await _joined_blocking_call(f.flush)
 
             remaining = capture_deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
@@ -1560,17 +1610,9 @@ class SnapshotService:
                     await asyncio.gather(*tasks, return_exceptions=True)
 
             await joined_async_call(_cleanup_processes())
-            # Clean up temp file
-            if tar_path:
-                try:
-                    os.unlink(tar_path)
-                except OSError:
-                    pass
-            if known_hosts_path:
-                try:
-                    os.unlink(known_hosts_path)
-                except OSError:
-                    pass
+            # Clean up the temp files, in one worker call so that a second
+            # cancellation cannot leave one of them behind.
+            await _joined_blocking_call(_remove_files, (tar_path, known_hosts_path))
 
     async def measure_strict_home_bytes(
         self,

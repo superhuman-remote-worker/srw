@@ -1097,3 +1097,270 @@ async def test_a_docker_capture_still_archives_usr_local() -> None:
     assert " /home/agent-host/ /usr/local/ " in ssh_command
     assert manifest["captured_paths"] == ["/home/agent-host/", "/usr/local/"]
     assert manifest["source_type"] == "container"
+
+
+class _WatchedArchive:
+    """The capture's archive file with an observable ``write``."""
+
+    def __init__(self, real, on_write) -> None:
+        self._real = real
+        self._on_write = on_write
+        self.errors: list[BaseException] = []
+
+    def __enter__(self):
+        self._real.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        return self._real.__exit__(*exc)
+
+    def write(self, data):
+        self._on_write()
+        try:
+            return self._real.write(data)
+        except BaseException as exc:
+            self.errors.append(exc)
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _watched_open(on_write, opened: list):
+    """A stand-in for the module's ``open`` that watches every file opened
+    for writing and appends ``(path, file)`` to ``opened``."""
+
+    def opener(path, mode="r", *args, **kwargs):
+        handle = open(path, mode, *args, **kwargs)
+        if "w" not in mode:
+            return handle
+        watched = _WatchedArchive(handle, on_write)
+        opened.append((str(path), watched))
+        return watched
+
+    return opener
+
+
+def _capture_service() -> SnapshotService:
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    return service
+
+
+@pytest.mark.asyncio
+async def test_the_archive_is_not_written_on_the_event_loop_thread() -> None:
+    loop_thread = threading.get_ident()
+    writers: list[int] = []
+    stored: list[bytes] = []
+    service = _capture_service()
+
+    async def upload(**kwargs):
+        stored.append(Path(kwargs["tar_path"]).read_bytes())
+        return True
+
+    service.upload_snapshot = AsyncMock(side_effect=upload)
+    chunks = [b"first-", b"second-", b"third"]
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=_capture_process(stdout=chunks, returncode=0)),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(lambda: writers.append(threading.get_ident()), []),
+            create=True,
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "job-thread", "10.0.0.5", 22, source_type="pod"
+        )
+
+    assert captured is True
+    assert len(writers) == len(chunks)
+    assert loop_thread not in writers
+    assert stored == [b"first-second-third"]
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_archive_write_does_not_stop_the_event_loop() -> None:
+    release = threading.Event()
+    state = {"blocked": False, "released_by_the_loop": None}
+
+    def on_write() -> None:
+        if state["blocked"]:
+            return
+        state["blocked"] = True
+        # Only a running event loop can set this. On the loop's own thread
+        # the wait would end by its timeout.
+        state["released_by_the_loop"] = release.wait(timeout=3)
+
+    async def other_work() -> None:
+        while not state["blocked"]:
+            await asyncio.sleep(0.01)
+        release.set()
+
+    service = _capture_service()
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(
+                return_value=_capture_process(stdout=[b"one", b"two"], returncode=0)
+            ),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(on_write, []),
+            create=True,
+        ),
+    ):
+        captured, _ = await asyncio.wait_for(
+            asyncio.gather(
+                service.capture_vm_snapshot(
+                    "job-blocked", "10.0.0.5", 22, source_type="pod"
+                ),
+                other_work(),
+            ),
+            timeout=5,
+        )
+
+    assert captured is True
+    assert state["released_by_the_loop"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_capture_waits_for_its_write_and_removes_the_archive() -> (
+    None
+):
+    entered = threading.Event()
+    release = threading.Event()
+    opened: list = []
+
+    def on_write() -> None:
+        entered.set()
+        release.wait(timeout=5)
+
+    process = MagicMock()
+    process.returncode = None
+    process.stdout.read = AsyncMock(side_effect=[b"chunk", b""])
+    process.stderr.read = AsyncMock(side_effect=[b""])
+    process.wait = AsyncMock(return_value=0)
+    process.kill = MagicMock()
+    process.terminate = MagicMock()
+    service = _capture_service()
+
+    with (
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(on_write, opened),
+            create=True,
+        ),
+    ):
+        task = asyncio.create_task(
+            service.capture_vm_snapshot("job-cancel", "10.0.0.5", 22, source_type="pod")
+        )
+        try:
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            # The write is still running in its thread: the capture waits for
+            # it, and the archive is not removed under it.
+            assert not task.done()
+            path, archive = opened[0]
+            assert Path(path).exists()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert archive.errors == []
+    assert not Path(path).exists()
+    process.terminate.assert_called_once_with()
+    process.kill.assert_not_called()
+    assert process.wait.await_count >= 1
+
+
+@pytest.mark.asyncio
+async def test_the_known_hosts_file_is_written_off_the_event_loop() -> None:
+    loop_thread = threading.get_ident()
+    calls: list[tuple[str, int]] = []
+    real = tempfile.NamedTemporaryFile
+
+    def recorder(*args, **kwargs):
+        calls.append((kwargs.get("prefix", ""), threading.get_ident()))
+        return real(*args, **kwargs)
+
+    scan, fingerprint = _host_key_scan_process()
+    capture = _capture_process(stdout=[b"archive"], returncode=0)
+    service = _capture_service()
+    with (
+        patch("tempfile.NamedTemporaryFile", new=recorder),
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(side_effect=[scan, capture]),
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "job-known-hosts",
+            "10.0.0.5",
+            22,
+            source_type="pod",
+            expected_host_key_fingerprint=fingerprint,
+        )
+
+    assert captured is True
+    prefixes = [prefix for prefix, _ in calls]
+    assert any(p.startswith("snapshot_known_hosts_") for p in prefixes), prefixes
+    assert any(p.startswith("snapshot_job-know") for p in prefixes), prefixes
+    assert all(thread != loop_thread for _, thread in calls), calls
+
+
+@pytest.mark.asyncio
+async def test_a_capture_file_created_under_a_cancellation_is_removed(
+    tmp_path: Path,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    entered = threading.Event()
+    release = threading.Event()
+    path = tmp_path / "created-under-cancellation"
+
+    def creator(created: list[str], content: bytes) -> str:
+        path.write_bytes(content)
+        created.append(str(path))
+        entered.set()
+        release.wait(timeout=5)
+        return str(path)
+
+    task = asyncio.create_task(snapshot_service._new_capture_file(creator, b"x"))
+    try:
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        # The creation is still running: nothing is removed under it.
+        assert not task.done()
+        assert path.exists()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # The caller never learned the path, so the file is gone again.
+    assert not path.exists()
