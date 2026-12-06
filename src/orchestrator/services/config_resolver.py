@@ -196,9 +196,9 @@ def _raw_leaf_llm_keys(config_path: str) -> set:
     Mirrors ``load_agent_config``: the settings matrix refines only the keys
     it owns and must never clobber an explicitly-set llm value. Without this
     the base-only resolve would diverge from the agent's ``from_config``
-    fallback. ``authored_llm_keys`` is chain-aware for a role root (the
-    overlay + ``expert_base`` pair is one authored base), lifts legacy tier
-    blocks first, and returns an empty set for unreadable input.
+    fallback. ``authored_llm_keys`` counts a role overlay's own keys and none
+    of ``expert_base``'s (the fallback below the model family), lifts legacy
+    tier blocks first, and returns an empty set for unreadable input.
     """
     return authored_llm_keys(config_path)
 

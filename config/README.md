@@ -209,6 +209,12 @@ Every expert resolves on the same chain, most specific last:
 expert_base  <-  overlays/<role>  <-  expert ($extends chain)  <-  model family (matrix)  <-  job / thread / roster override
 ```
 
+The model family is applied after the files are merged, and it fills only what
+nobody above the shared root set. For an `llm` key such as `temperature` or
+`reasoning_level` the order of precedence is therefore: a job, thread or
+roster override; the expert; the role overlay; the model family;
+`expert_base.yaml`.
+
 - `expert_base.yaml` carries everything every role shares (llm, tools, limits,
   memory, auxiliary, browser, shell, ...). It is never loaded on its own by a
   runtime.
@@ -438,7 +444,9 @@ How each section resolves:
 - **`settings`**: the expert matrix is deep-merged over the base matrix, then
   the family block over `default`. Most keys are written to `llm`, but an `llm`
   key that the expert or a layer above it (project, user or job/thread
-  override) sets itself wins over the family value. A few keys go elsewhere:
+  override) sets itself wins over the family value, and so does one a role
+  overlay sets. A value in `expert_base.yaml` does not: it is the fallback for
+  a model whose family leaves the key out. A few keys go elsewhere:
   `image_tokens` and `pdf_render_dpi` to `limits`, `shell_mode` to
   `shell.mode` (only when no config sets it), and `session_max_concurrent` to
   the `delegation` block.
@@ -590,8 +598,15 @@ An expert has one `llm.model`. The legacy per-phase tiers `llm.strategic`,
 of its own, and `subagent` moves to `subagents.llm`.
 
 Inference parameters you leave out come from the model family (see
-[Model Config Matrix](#model-config-matrix)). A `reasoning_level` the family
-does not offer is clamped to the nearest level it does, preferring lower ones.
+[Model Config Matrix](#model-config-matrix)). The order is: a value an expert,
+a job, a session, a user default or a catalog row sets; then the family's;
+then the fallback in `expert_base.yaml` (`temperature: 0.0`,
+`reasoning_level: high`). The base's values never replace a family's. Until
+2026-12-06 they did, on every dispatched job and session.
+
+A `reasoning_level` the family does not offer is clamped to the nearest level
+it does, preferring lower ones. An expert that sets `high` therefore runs at
+`medium` on Qwen3.8, whose levels are `low`, `medium` and `xhigh`.
 
 `reasoning_level: none` sends no level, so the provider's own default applies.
 There are two exceptions. A family with an on/off switch (`gemma`,

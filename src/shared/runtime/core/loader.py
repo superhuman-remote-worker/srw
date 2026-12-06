@@ -7756,15 +7756,18 @@ def authored_llm_keys(config_path: str) -> Set[str]:
     """``llm`` keys the named config authored itself — the keys the settings
     matrix must not clobber (``_apply_settings_matrix``'s ``expert_llm_keys``).
 
-    For an expert that is the leaf's own ``llm`` block, exactly as before. For
-    a role root the named config is the overlay *and* ``expert_base`` together
-    (one framework base authored in two files), so the union of both counts:
-    a base loaded directly, or the base layer under a bundled expert in the
-    orchestrator resolver, keeps its ``temperature`` against a family default
-    exactly as the single-file base did. Legacy tier blocks are lifted first so
-    a lifted key is explicit too. Unreadable input -> empty set.
+    For an expert that is the leaf's own ``llm`` block; for a role root, the
+    overlay's own block. The shared root (``expert_base``) authors nothing in
+    this sense. Its ``llm`` values are the fallback below the model family:
+    an expert, job or session value wins, then the family's, then the base's
+    (owner's rule, 2026-12-06). Until then the base's keys counted for a role
+    root, and its ``temperature`` and ``reasoning_level`` shadowed every
+    family's values on a dispatched run. Legacy tier blocks are lifted first
+    so a lifted key is explicit too. Unreadable input -> empty set.
     """
     path = canonical_config_name(str(config_path))
+    if _root_name_for_path(path) == EXPERT_BASE:
+        return set()
     try:
         from shared.runtime.core.srw_manifest_config import read_srw_config
 
@@ -7774,11 +7777,7 @@ def authored_llm_keys(config_path: str) -> Set[str]:
     if not isinstance(raw, dict):
         return set()
     raw = normalize_llm_tiers(raw, source=str(path))
-    keys = set((raw.get("llm") or {}).keys())
-    if role_of_root(_root_name_for_path(path)) is not None and raw.get("$extends"):
-        parent_path, _ = resolve_config_path(str(raw["$extends"]))
-        keys |= authored_llm_keys(parent_path)
-    return keys
+    return set((raw.get("llm") or {}).keys())
 
 
 # =============================================================================

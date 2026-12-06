@@ -711,21 +711,81 @@ def test_ignored_keys_pruned_after_request_layers():
     assert "verification" not in blob["agent"]
 
 
-def test_bundled_expert_base_layer_keeps_the_frameworks_explicit_llm_keys():
-    """Pre-split resolver behaviour, pinned: the framework base's own llm keys
-    (now authored across expert_base + the overlay) are explicit under a
-    bundled expert, so a family default does not clobber the base's
-    temperature at dispatch. (This differs from ``load_agent_config(expert)``,
-    where only the leaf's keys are explicit — a long-standing resolver
-    property the split must not silently change either way.)"""
+def _resolved_llm(base: str, role: str, model: str, **override) -> dict:
     blob = resolve_config(
-        base_config_name="developer",
-        request_override={"llm": {"model": "openai/minimax-m2.7"}},
-        expert_type="worker",
+        base_config_name=base,
+        request_override={"llm": {"model": model, **override}},
+        expert_type=role,
     )
-    assert blob["agent"]["llm"]["model"] == "openai/minimax-m2.7"
-    assert blob["agent"]["llm"]["temperature"] == 0.0  # base-authored, kept
-    assert blob["agent"]["llm"]["top_p"] == 0.95  # matrix-owned, applied
+    assert blob["agent"]["llm"]["model"] == model
+    return blob["agent"]["llm"]
+
+
+@pytest.mark.parametrize(
+    "base,role",
+    [
+        ("session_base", "session"),
+        ("worker_base", "worker"),
+        ("assistant", "session"),
+        ("general-worker", "worker"),
+    ],
+)
+@pytest.mark.parametrize(
+    "model,temperature,level",
+    [
+        ("openrouter/qwen/qwen3.8-27b", 1.0, "xhigh"),
+        ("MiniMax-M4", 1.0, "max"),
+        ("openrouter/z-ai/glm-5.3-flash", 1.0, "max"),
+        ("gemini-4-carbon", 1.0, "medium"),
+        ("gemini-4-neon", 1.0, "high"),
+        ("gpt-6.2-sol", 1.0, "medium"),
+        ("RedHatAI/gemma-4-31B-it-FP8-Dynamic", 0.3, "high"),
+        ("deepseek-v4.1-flash", 0.0, "high"),
+        # A family that sets no level: the base's fallback stays.
+        ("claude-opus-5-5", 1.0, "high"),
+        ("openai/minimax-m2.7", 1.0, "high"),
+        # An unknown model: the `default` family's temperature, the base's level.
+        ("acme-unknown-1", 0.0, "high"),
+    ],
+)
+def test_family_values_replace_the_bases_fallback(
+    base, role, model, temperature, level
+):
+    """Owner's rule (2026-12-06): a job or expert value wins, then the model
+    family's, then ``expert_base``'s. Until then the base's ``temperature``
+    0.0 and ``reasoning_level`` high counted as set by the expert and
+    shadowed every family on a dispatched run."""
+    llm = _resolved_llm(base, role, model)
+    assert llm["temperature"] == temperature
+    assert llm["reasoning_level"] == level
+
+
+def test_an_experts_own_level_beats_the_family():
+    """``developer`` and ``engineer`` set ``reasoning_level: high`` themselves."""
+    for expert in ("developer", "engineer"):
+        llm = _resolved_llm(expert, "worker", "MiniMax-M4")
+        assert llm["reasoning_level"] == "high"  # the expert's, not M4's max
+        assert llm["temperature"] == 1.0  # not set by the expert: the family's
+        assert llm["top_p"] == 0.95  # matrix-owned, applied
+
+
+def test_a_request_value_beats_the_family_and_the_base():
+    llm = _resolved_llm(
+        "session_base",
+        "session",
+        "openrouter/qwen/qwen3.8-27b",
+        temperature=0.2,
+        reasoning_level="low",
+    )
+    assert llm["temperature"] == 0.2
+    assert llm["reasoning_level"] == "low"
+    assert llm["top_k"] == 20  # the rest of the family still applies
+
+
+def test_a_role_overlays_own_llm_key_still_counts_as_authored():
+    """The worker overlay sets ``max_retries: 0``; the base says 3."""
+    assert _resolved_llm("worker_base", "worker", "MiniMax-M4")["max_retries"] == 0
+    assert _resolved_llm("session_base", "session", "MiniMax-M4")["max_retries"] == 3
 
 
 # --- U1 WP4: the roster at dispatch — prefetched DB rows, the drop policy ---

@@ -943,6 +943,12 @@ claude-opus-5:
 # carrying `high` over would silently buy a deeper, costlier default than the
 # provider tuned for. `high`/`xhigh`/`max` stay one dropdown pick away.
 #
+# Not in effect (2026-12-06): this family has no `settings.reasoning_level`, so
+# a run with no level set gets expert_base's fallback `high`, and only the
+# Cockpit marks `medium` as the default. Which of the two it should be is the
+# owner's open decision
+# (knowledge-base/knowledge/features/srw_claude_efficiency_round_2026_11.md §6.3).
+#
 # 5.5 also rejects two things Opus 5 accepted, both upstream 400s — which on
 # the subscription proxy bench the whole Claude credential for ~60s:
 #   - thinking cannot be disabled (`thinking.type` disabled/enabled+budget).

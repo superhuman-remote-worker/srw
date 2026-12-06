@@ -528,23 +528,33 @@ def test_role_base_merged_dict_is_identical_to_the_pre_split_base(role):
 @pytest.mark.parametrize("role", sorted(_PRE_SPLIT))
 def test_role_base_effective_config_is_identical_to_the_pre_split_base(role):
     """``agent.py --config worker_base|session_base`` boots on the same
-    effective config as before: matrix applied with the same explicit keys,
-    same prompts, same instructions."""
+    effective config as before: same prompts, same instructions, and the same
+    matrix values but one. Since 2026-12-06 the base's ``llm`` values are a
+    fallback below the model family (owner's rule), so a root runs its
+    model's family temperature (Gemma 4: 0.3) where the single-file base kept
+    its own 0.0."""
     root_path, deployment_dir = resolve_config_path(ROLE_ROOTS[role])
-    assert _effective_without_post_split_bindings(
-        root_path, deployment_dir, role
-    ) == _effective(str(_PRE_SPLIT[role]), None, role)
+    post = _effective_without_post_split_bindings(root_path, deployment_dir, role)
+    pre = _effective(str(_PRE_SPLIT[role]), None, role)
+    assert pre["agent"]["llm"].pop("temperature") == 0.0
+    assert post["agent"]["llm"].pop("temperature") == 0.3
+    assert post == pre
 
 
 @pytest.mark.parametrize("role", sorted(_PRE_SPLIT))
-def test_authored_llm_keys_of_a_root_match_the_pre_split_base(role):
-    """The settings matrix must skip exactly the llm keys the framework base
-    authored — now split over overlay + expert_base, so the union counts."""
+def test_authored_llm_keys_of_a_root_are_the_overlays_own(role):
+    """The settings matrix skips the llm keys a config authored itself. For a
+    role root that is the overlay's block. ``expert_base`` authors none: its
+    values are the fallback below the model family. A leaf file (here the
+    frozen single-file base) keeps its whole block."""
     root_path, _ = resolve_config_path(ROLE_ROOTS[role])
+    overlay = yaml.safe_load(Path(root_path).read_text(encoding="utf-8")) or {}
+    assert authored_llm_keys(root_path) == set(overlay.get("llm") or {})
+    base_path, _ = resolve_config_path("expert_base")
+    assert authored_llm_keys(base_path) == set()
     raw = _srw_config_fragment(
         yaml.safe_load(_PRE_SPLIT[role].read_text(encoding="utf-8"))
     )
-    assert authored_llm_keys(root_path) == set(raw["llm"])
     assert authored_llm_keys(str(_PRE_SPLIT[role])) == set(raw["llm"])
 
 
