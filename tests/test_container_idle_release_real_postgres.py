@@ -124,6 +124,17 @@ class FakeSnapshots:
         self.verify_answer = (True, "ok")
         self.verify_hook = None
         self.verifies: list[tuple] = []
+        # The release's reads of the store, and the error they raise.
+        self.manifest_reads: list[tuple[str, str, bool]] = []
+        self.manifest_error: BaseException | None = None
+
+    async def get_manifest(
+        self, job_id, phase_number=None, entity_type="jobs", *, raise_unreachable=False
+    ):
+        self.manifest_reads.append((job_id, entity_type, raise_unreachable))
+        if self.manifest_error is not None:
+            raise self.manifest_error
+        return None
 
     async def capture_vm_snapshot(
         self, job_id, ssh_host, ssh_port, *, capture_authority=None, **kwargs

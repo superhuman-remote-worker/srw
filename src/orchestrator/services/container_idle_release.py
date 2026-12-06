@@ -12,7 +12,8 @@ run in a fixed order, each only after the one before it succeeded:
 2. identity: the exact Pod, its address and its SSH host key, and no
    volume: the Pod must be the one the record names (its UID); the address
    and host key are the ones a fresh attestation of that Pod reads;
-3. quiesce: the user's processes stop and the credentials go
+3. quiesce: once the snapshot store has answered, the user's processes
+   stop and the credentials go
    (:func:`~orchestrator.services.job_workspace_quiesce.quiesce_job_workspace`);
 4. capture: a strict snapshot of ``/home/agent-host`` from that Pod, which
    asks the authority before it reads and before it publishes;
@@ -466,6 +467,10 @@ class ContainerIdleReleaseService:
         if not allowed:
             reason = await self._stopped_reason(job_id, record, authority=False)
             return await self._abandon(job_id, record, reason, durations)
+        # A store that does not answer would fail the capture only after the
+        # quiesce had stopped the job's processes: it is asked first.
+        if not await self._store_answers(job_id, entity_type="jobs")():
+            return await self._abandon(job_id, record, "store_unreachable", durations)
         started = time.monotonic()
         quiesced = await quiesce_job_workspace(
             host=identity.pod_ip,
@@ -1266,25 +1271,31 @@ class ContainerIdleReleaseService:
 
         return authority
 
-    def _store_answers(self, thread_id: str) -> Callable[[], Awaitable[bool]]:
+    def _store_answers(
+        self, owner_id: str, *, entity_type: str = "threads"
+    ) -> Callable[[], Awaitable[bool]]:
         """Whether the snapshot store answers (Stage 3's reachability read).
 
-        A manifest or none is an answer; a store that cannot be reached, or
-        any other error of the read, is not. ``is_available`` is a startup
-        flag and does not notice a later outage.
+        Asked for a Session (``threads``) before its process-stage mark and
+        for a job (``jobs``) before its quiesce. A manifest or none is an answer;
+        a store that cannot be reached, or any other error of the read, is
+        not. ``is_available`` is a startup flag and does not notice a later
+        outage.
         """
+        owner_kind = {"threads": "Session", "jobs": "job"}[entity_type]
 
         async def answers() -> bool:
             try:
                 await self._snapshot_service.get_manifest(
-                    thread_id, entity_type="threads", raise_unreachable=True
+                    owner_id, entity_type=entity_type, raise_unreachable=True
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning(
-                    "Snapshot store did not answer for Session %s: %s",
-                    thread_id,
+                    "Snapshot store did not answer for %s %s: %s",
+                    owner_kind,
+                    owner_id,
                     type(exc).__name__,
                 )
                 return False

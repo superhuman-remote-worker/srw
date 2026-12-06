@@ -40,6 +40,7 @@ from orchestrator.services.container_provisioner import (
     WorkspaceTeardownIdentity,
 )
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
+from orchestrator.services.snapshot_service import SnapshotStoreUnreachable
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
 JOB_ID = str(uuid4())
@@ -148,6 +149,9 @@ class World:
         self.capture_result = True
         self.capture_writes: dict | None = dict(SNAPSHOT)
         self.capture_calls: list[dict] = []
+        # The release's reads of the snapshot store, and the error they raise.
+        self.manifest_reads: list[tuple[str, str, bool]] = []
+        self.manifest_error: BaseException | None = None
         self.verify_answer = (True, "ok")
         # The checksum the stored manifest names.
         self.manifest_checksum = CHECKSUM
@@ -261,6 +265,15 @@ class FakeSnapshots:
     @property
     def is_available(self):
         return self.available
+
+    async def get_manifest(
+        self, job_id, phase_number=None, entity_type="jobs", *, raise_unreachable=False
+    ):
+        # Not in ``world.calls``: the order of the other steps stays as it is.
+        self.world.manifest_reads.append((job_id, entity_type, raise_unreachable))
+        if self.world.manifest_error is not None:
+            raise self.world.manifest_error
+        return None
 
     async def capture_vm_snapshot(self, job_id, ssh_host, ssh_port, **kwargs):
         self.world.calls.append("capture")
@@ -550,6 +563,38 @@ def test_the_capture_authority_says_no_when_it_cannot_be_read(world, caplog):
         assert run(authority()) is False
     unreadable = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(unreadable) == 1 and unreadable[0].exc_info is not None
+
+
+# --- the store is asked before the quiesce ---------------------------------------
+
+
+def test_a_job_is_not_quiesced_while_the_store_does_not_answer(world, caplog):
+    world.manifest_error = SnapshotStoreUnreachable("down")
+
+    with caplog.at_level(logging.WARNING, logger=release_module.logger.name):
+        outcome = run(service_for(world).release_job(JOB_ID))
+
+    assert outcome == ReleaseOutcome("abandoned", "store_unreachable")
+    assert world.quiesce_calls == []
+    assert "capture" not in world.calls
+    assert world.manifest_reads == [(JOB_ID, "jobs", True)]
+    assert world.calls == AFTER_IDENTITY + ["authority", "abandon"]
+    # Nothing was timed: the quiesce never ran.
+    assert world.abandoned == [("store_unreachable", {})]
+    assert world.context["last_idle_release"]["reason"] == "store_unreachable"
+    assert [r.getMessage() for r in caplog.records] == [
+        f"Snapshot store did not answer for job {JOB_ID}: SnapshotStoreUnreachable"
+    ]
+
+
+def test_a_job_whose_store_answers_is_quiesced_as_before(world):
+    outcome = run(service_for(world).release_job(JOB_ID))
+
+    assert outcome == ReleaseOutcome("released", "ok")
+    assert world.quiesce_calls == [
+        {"host": POD_IP, "port": 30022, "host_key_fingerprint": FINGERPRINT}
+    ]
+    assert world.abandoned == []
 
 
 # --- every reason a release is dropped ----------------------------------------
