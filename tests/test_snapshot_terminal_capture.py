@@ -15,6 +15,7 @@ import pytest
 from orchestrator.services.snapshot_service import (
     CREDENTIAL_EXCLUDE_PATTERNS,
     SnapshotService,
+    _may_record_failure,
     _read_stream_tail,
     _snapshot_tar_pipeline,
     _tool_error_lines,
@@ -75,6 +76,106 @@ async def test_capture_revalidates_authority_before_context_and_ssh() -> None:
     )
     create.assert_not_awaited()
     service.upload_snapshot.assert_not_awaited()
+
+
+async def _capture_ending_with_status_2(
+    capture_authority,
+) -> tuple[bool, SnapshotService]:
+    """A non-strict capture whose SSH child sends a partial archive and ends
+    with status 2; ``_record_capture_failure`` is a mock."""
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    service._record_capture_failure = AsyncMock()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    failed = _capture_process(stdout=[b"partial"], returncode=2)
+    with patch(
+        "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+        new=AsyncMock(return_value=failed),
+    ):
+        captured = await service.capture_vm_snapshot(
+            job_id="job-status-2",
+            ssh_host="10.0.0.5",
+            ssh_port=22,
+            capture_authority=capture_authority,
+        )
+    return captured, service
+
+
+@pytest.mark.asyncio
+async def test_a_capture_that_lost_its_authority_records_no_failure(caplog) -> None:
+    from orchestrator.services import snapshot_service
+
+    # Three asks before the spawn (the start, before "capturing", before the
+    # SSH read); the fourth is the failure write's, after the child ended.
+    authority = AsyncMock(side_effect=[True, True, True, False])
+
+    with caplog.at_level("INFO", logger=snapshot_service.logger.name):
+        captured, service = await _capture_ending_with_status_2(authority)
+
+    assert captured is False
+    service._set_snapshot_context.assert_awaited_once_with(
+        "job-status-2", {"status": "capturing"}, entity_type="jobs"
+    )
+    service._record_capture_failure.assert_not_awaited()
+    assert authority.await_count == 4
+    not_recorded = [
+        record
+        for record in caplog.records
+        if "not recorded: the capture is no longer the authority" in record.getMessage()
+    ]
+    assert [(r.levelname, r.getMessage()) for r in not_recorded] == [
+        (
+            "INFO",
+            "Snapshot failure of job job-status-2 not recorded: the capture "
+            "is no longer the authority",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_capture_that_keeps_its_authority_records_its_failure() -> None:
+    authority = AsyncMock(return_value=True)
+
+    captured, service = await _capture_ending_with_status_2(authority)
+
+    assert captured is False
+    service._record_capture_failure.assert_awaited_once_with(
+        "job-status-2",
+        "SSH tar/zstd failed (rc=2)",
+        entity_type="jobs",
+        previously_available=False,
+    )
+    assert authority.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_a_capture_without_an_authority_records_its_failure_as_before() -> None:
+    captured, service = await _capture_ending_with_status_2(None)
+
+    assert captured is False
+    service._record_capture_failure.assert_awaited_once_with(
+        "job-status-2",
+        "SSH tar/zstd failed (rc=2)",
+        entity_type="jobs",
+        previously_available=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_authority_that_raises_forbids_the_failure_write() -> None:
+    async def may_record(authority) -> bool:
+        return await _may_record_failure(
+            authority, entity_type="threads", entity_id="thread-1"
+        )
+
+    assert await may_record(None) is True
+    assert await may_record(AsyncMock(return_value=True)) is True
+    assert await may_record(AsyncMock(return_value=False)) is False
+    assert await may_record(AsyncMock(side_effect=RuntimeError("read broke"))) is False
+    with pytest.raises(asyncio.CancelledError):
+        await may_record(AsyncMock(side_effect=asyncio.CancelledError()))
 
 
 @pytest.mark.asyncio

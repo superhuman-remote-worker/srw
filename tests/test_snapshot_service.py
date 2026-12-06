@@ -261,6 +261,34 @@ async def test_upload_revalidates_authority_before_canonical_publication(
     fake_svc._set_snapshot_context.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_an_upload_that_lost_its_authority_records_no_failure(
+    fake_svc, fake_s3, tmp_path
+):
+    archive = _write_tar(tmp_path, "lost.tar.zst", b"captured-bytes")
+    # True at the start; False when the failure write asks.
+    authority = AsyncMock(side_effect=[True, False])
+    fake_s3.upload_file = MagicMock(side_effect=OSError("staging upload broke"))
+
+    uploaded = await fake_svc.upload_snapshot(
+        job_id="job-lost-authority",
+        tar_path=archive,
+        manifest={"version": 1, "size_compressed_bytes": len(b"captured-bytes")},
+        publication_authority=authority,
+    )
+
+    assert uploaded is False
+    fake_s3.upload_file.assert_called_once()
+    failure_writes = [
+        call
+        for call in fake_svc._set_snapshot_context.await_args_list
+        if call.args[1].get("status") == "capture_failed"
+    ]
+    assert failure_writes == []
+    assert authority.await_count == 2
+    assert "jobs/job-lost-authority/env.tar.zst" not in fake_s3.store
+
+
 # =============================================================================
 # _streaming_sha256_from_s3
 # =============================================================================

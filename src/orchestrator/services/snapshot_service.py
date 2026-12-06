@@ -46,6 +46,36 @@ logger = logging.getLogger(__name__)
 
 SnapshotCaptureAuthority = Callable[[], Awaitable[bool]]
 
+
+async def _may_record_failure(
+    authority: SnapshotCaptureAuthority | None,
+    *,
+    entity_type: str,
+    entity_id: str,
+) -> bool:
+    """Whether a capture or upload may still write its failure.
+
+    A capture that lost its authority (a cancel's teardown took over, for
+    example) must not write its failure over the record of the one that took
+    over. Without an authority the answer is True. An authority that answers
+    False or raises answers False; a cancellation propagates.
+    """
+    if authority is None:
+        return True
+    try:
+        still_authority = bool(await authority())
+    except Exception:
+        still_authority = False
+    if not still_authority:
+        logger.info(
+            "Snapshot failure of %s %s not recorded: the capture is no longer "
+            "the authority",
+            entity_type.rstrip("s"),
+            entity_id,
+        )
+    return still_authority
+
+
 # Waits between re-probes of a store that failed its startup probe; the last
 # one repeats until the store answers.
 SNAPSHOT_REPROBE_DELAYS_S = (5, 10, 20, 40, 60)
@@ -777,17 +807,23 @@ class SnapshotService:
                             actual_size,
                             expected_size,
                         )
-                        await self._set_snapshot_context(
-                            job_id,
-                            {
-                                "status": "capture_failed",
-                                "error": (
-                                    f"post-upload size mismatch (s3={actual_size} "
-                                    f"manifest={expected_size})"
-                                ),
-                            },
+                        if await _may_record_failure(
+                            publication_authority,
                             entity_type=entity_type,
-                        )
+                            entity_id=job_id,
+                        ):
+                            await self._set_snapshot_context(
+                                job_id,
+                                {
+                                    "status": "capture_failed",
+                                    "error": (
+                                        "post-upload size mismatch "
+                                        f"(s3={actual_size} "
+                                        f"manifest={expected_size})"
+                                    ),
+                                },
+                                entity_type=entity_type,
+                            )
                         # Canonical is untouched — nothing above this
                         # point ever wrote to it. `finally` below deletes
                         # the bad staging object.
@@ -920,14 +956,17 @@ class SnapshotService:
                 job_id,
                 e,
             )
-            await self._set_snapshot_context(
-                job_id,
-                {
-                    "status": "capture_failed",
-                    "error": str(e),
-                },
-                entity_type=entity_type,
-            )
+            if await _may_record_failure(
+                publication_authority, entity_type=entity_type, entity_id=job_id
+            ):
+                await self._set_snapshot_context(
+                    job_id,
+                    {
+                        "status": "capture_failed",
+                        "error": str(e),
+                    },
+                    entity_type=entity_type,
+                )
             return False
 
     # =========================================================================
@@ -1220,14 +1259,17 @@ class SnapshotService:
                 entity_type.rstrip("s"),
                 job_id,
             )
-            await self._set_snapshot_context(
-                job_id,
-                {
-                    "status": "capture_failed",
-                    "error": "strict snapshot host identity is unavailable",
-                },
-                entity_type=entity_type,
-            )
+            if await _may_record_failure(
+                capture_authority, entity_type=entity_type, entity_id=job_id
+            ):
+                await self._set_snapshot_context(
+                    job_id,
+                    {
+                        "status": "capture_failed",
+                        "error": "strict snapshot host identity is unavailable",
+                    },
+                    entity_type=entity_type,
+                )
             return False
 
         from orchestrator.services.ssh_helpers import orchestrator_can_reach
@@ -1433,14 +1475,19 @@ class SnapshotService:
                             job_id,
                             os.environ.get("SNAPSHOT_MAX_SIZE_GB", "10"),
                         )
-                        await self._set_snapshot_context(
-                            job_id,
-                            {
-                                "status": "capture_failed",
-                                "error": "Snapshot exceeds size limit",
-                            },
+                        if await _may_record_failure(
+                            capture_authority,
                             entity_type=entity_type,
-                        )
+                            entity_id=job_id,
+                        ):
+                            await self._set_snapshot_context(
+                                job_id,
+                                {
+                                    "status": "capture_failed",
+                                    "error": "Snapshot exceeds size limit",
+                                },
+                                entity_type=entity_type,
+                            )
                         return False
                     # In a worker thread: a write to a busy disk can block for
                     # seconds, and on the event loop that would stop every
@@ -1485,12 +1532,15 @@ class SnapshotService:
                 tool_text = _tool_error_lines(stderr_tail) if strict_terminal else ""
                 if tool_text:
                     failure = f"{failure}: {tool_text}"
-                await self._record_capture_failure(
-                    job_id,
-                    failure,
-                    entity_type=entity_type,
-                    previously_available=had_available_snapshot,
-                )
+                if await _may_record_failure(
+                    capture_authority, entity_type=entity_type, entity_id=job_id
+                ):
+                    await self._record_capture_failure(
+                        job_id,
+                        failure,
+                        entity_type=entity_type,
+                        previously_available=had_available_snapshot,
+                    )
                 return False
             if strict_terminal:
                 if total_bytes == 0:
@@ -1608,14 +1658,17 @@ class SnapshotService:
                 e,
                 exc_info=True,
             )
-            await self._set_snapshot_context(
-                job_id,
-                {
-                    "status": "capture_failed",
-                    "error": str(e),
-                },
-                entity_type=entity_type,
-            )
+            if await _may_record_failure(
+                capture_authority, entity_type=entity_type, entity_id=job_id
+            ):
+                await self._set_snapshot_context(
+                    job_id,
+                    {
+                        "status": "capture_failed",
+                        "error": str(e),
+                    },
+                    entity_type=entity_type,
+                )
             return False
         finally:
 
