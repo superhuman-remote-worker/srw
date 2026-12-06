@@ -1050,6 +1050,9 @@ async def test_actual_create_json_keeps_row_nulls_extensions_and_serialization(
         "existing_extension": {"nullable": None},
         "workspace_recovery": None,
         "vm_creation": None,
+        # The job projection says whether a sandbox workspace is asleep,
+        # starting, being put to sleep or held; a new job has no record yet.
+        "workspace_lifecycle": None,
     }
     wire.db.create_job.assert_awaited_once()
     wire.provision.assert_awaited_once()
