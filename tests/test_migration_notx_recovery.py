@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import re
+import sys
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -1033,6 +1034,22 @@ _CONCURRENT_INDEX_RE = re.compile(
 )
 
 
+_SQL_COMMENT_RE = re.compile(r"--[^\r\n]*|/\*.*?\*/", re.DOTALL)
+
+
+def _without_sql_comments(sql: str) -> str:
+    return _SQL_COMMENT_RE.sub(" ", sql)
+
+
+def _sql_statements(sql: str) -> list[str]:
+    """Split comment-free SQL on semicolons, with whitespace collapsed."""
+    return [
+        " ".join(part.split())
+        for part in _without_sql_comments(sql).split(";")
+        if part.strip()
+    ]
+
+
 def test_every_new_concurrent_index_migration_has_a_recovery() -> None:
     # Older files predate the registry rule; every later one must be listed.
     first_registered_number = (
@@ -1045,11 +1062,75 @@ def test_every_new_concurrent_index_migration_has_a_recovery() -> None:
         for path in sorted(migrations_dir.glob("*.notx.sql")):
             if int(path.name[:4]) < first_number:
                 continue
-            if _CONCURRENT_INDEX_RE.search(path.read_text()):
+            if _CONCURRENT_INDEX_RE.search(_without_sql_comments(path.read_text())):
                 concurrent.append(path.name)
 
     assert IDLE_EPISODE_INDEX.name in concurrent
     assert [name for name in concurrent if name not in NOTX_RECOVERIES] == []
+    # The phrase inside a comment is not a build.
+    assert not _CONCURRENT_INDEX_RE.search(
+        _without_sql_comments(
+            "-- CREATE INDEX CONCURRENTLY probe_idx ON jobs (id);\n"
+            "/* CREATE UNIQUE INDEX CONCURRENTLY probe_idx ON jobs (id); */\n"
+            "SELECT 1;\n"
+        )
+    )
+
+
+def _builds_only_its_index(sql: str, recovery: ConcurrentIndexRecovery) -> bool:
+    """One statement, and it builds exactly the registered index."""
+    statements = _sql_statements(sql)
+    return len(statements) == 1 and (
+        re.fullmatch(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS "
+            f"{re.escape(recovery.index_name)} "
+            rf"ON (?:public\.)?{re.escape(recovery.table_name)}\b.*",
+            statements[0],
+            re.IGNORECASE,
+        )
+        is not None
+    )
+
+
+def test_a_not_required_index_migration_builds_only_its_index_in_one_statement() -> (
+    None
+):
+    # The runner executes the file's bytes only when the index is absent, so
+    # a second statement or another index in the file would never converge.
+    not_required = {
+        filename: recovery
+        for filename, recovery in NOTX_RECOVERIES.items()
+        if not recovery.required
+    }
+    assert IDLE_EPISODE_INDEX.name in not_required
+    for filename, recovery in not_required.items():
+        paths = [
+            migrations_dir / filename
+            for migrations_dir in (APP_MIGRATIONS, VECTOR_MIGRATIONS, AUDIT_MIGRATIONS)
+            if (migrations_dir / filename).is_file()
+        ]
+        assert len(paths) == 1, filename
+        assert _builds_only_its_index(paths[0].read_text(), recovery), filename
+
+    # The check refuses what it must refuse.
+    recovery = NOTX_RECOVERIES[IDLE_EPISODE_INDEX.name]
+    statement = (
+        f"CREATE INDEX CONCURRENTLY IF NOT EXISTS {IDLE_EPISODE_INDEX_NAME} "
+        "ON public.jobs (id) WHERE workspace_idle_episode IS NOT NULL;"
+    )
+    assert _builds_only_its_index(
+        f"-- header; with a semicolon\n/* block; comment */\n{statement}\n",
+        recovery,
+    )
+    for wrong in (
+        f"{statement}\nCREATE TABLE second_statement_probe (id integer);",
+        statement.replace(IDLE_EPISODE_INDEX_NAME, "another_idx"),
+        statement.replace("public.jobs", "public.jobs_archive"),
+        statement.replace(" IF NOT EXISTS", ""),
+        statement.replace("CREATE INDEX", "CREATE UNIQUE INDEX"),
+        f"-- {statement}\nSELECT 1;",
+    ):
+        assert not _builds_only_its_index(wrong, recovery), wrong
 
 
 def test_a_failure_without_text_records_the_exception_type() -> None:
@@ -1346,3 +1427,90 @@ async def test_two_runners_build_the_optional_index_once(
         )
         _assert_applied_idle_episode_ledger(await _idle_episode_ledger(conn))
         _assert_built_idle_episode_index(await _idle_episode_index(conn))
+
+
+@pytest.mark.asyncio
+async def test_a_failing_unregistered_notx_migration_stops_this_run_and_the_next(
+    recovery_db: asyncpg.Pool,
+    tmp_path: Path,
+) -> None:
+    migrations_dir = tmp_path / "unregistered-notx-failure"
+    migrations_dir.mkdir()
+    filename = "0001_unregistered_index_probe.notx.sql"
+    assert filename not in NOTX_RECOVERIES
+    (migrations_dir / filename).write_text(
+        "CREATE INDEX CONCURRENTLY unregistered_probe_idx ON jobs (no_such_column);\n"
+    )
+
+    with pytest.raises(asyncpg.UndefinedColumnError):
+        await run_migrations(recovery_db, migrations_dir)
+
+    async with recovery_db.acquire() as conn:
+        ledger = await conn.fetchrow(
+            "SELECT success, error FROM schema_migrations WHERE filename = $1",
+            filename,
+        )
+        assert ledger is not None
+        assert ledger["success"] is False
+        assert "no_such_column" in ledger["error"]
+
+    with pytest.raises(
+        RuntimeError,
+        match=(rf"dirty migration '{re.escape(filename)}' .*manual repair required"),
+    ):
+        await run_migrations(recovery_db, migrations_dir)
+
+
+@pytest.mark.asyncio
+async def test_the_migrate_command_fails_while_a_migration_is_left_failed(
+    idle_episode_db: asyncpg.Pool,
+    recovery_pg_dsn: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """CI and the schema snapshot run the command; it must not pass a failure.
+
+    The orchestrator's own start goes on past a failed index that is not
+    required (the tests above); ``python -m orchestrator.database.migrate``
+    after a real run exits non-zero while any row is still recorded as failed.
+    """
+    _shorten_optional_index_timeout(monkeypatch)
+
+    async def migrate_command(migrations_dir: Path, *options: str) -> int:
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "migrate",
+                "--dir",
+                str(migrations_dir),
+                "--database-url",
+                recovery_pg_dsn,
+                *options,
+            ],
+        )
+        return await asyncio.wait_for(migrate_module._main(), timeout=15)
+
+    assert (
+        await migrate_command(_stage_idle_episode_chain(tmp_path, with_index=False))
+        == 0
+    )
+    chain = _stage_idle_episode_chain(tmp_path, with_index=True)
+    capsys.readouterr()
+
+    blocker = await _open_snapshot_blocker(recovery_pg_dsn)
+    try:
+        assert await migrate_command(chain) != 0
+        error_output = capsys.readouterr().err
+        assert IDLE_EPISODE_INDEX.name in error_output
+        assert "TimeoutError" in error_output
+        # A dry run never reads the result of the non-transactional pass.
+        assert await migrate_command(chain, "--dry-run") == 0
+    finally:
+        await blocker.close()
+
+    assert await migrate_command(chain) == 0
+    async with idle_episode_db.acquire() as conn:
+        _assert_built_idle_episode_index(await _idle_episode_index(conn))
+        _assert_applied_idle_episode_ledger(await _idle_episode_ledger(conn))

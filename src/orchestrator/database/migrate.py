@@ -31,6 +31,7 @@ import hashlib
 import logging
 import os
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -1166,11 +1167,28 @@ async def run_migrations(
                 )
 
 
+async def _failed_migration_rows(pool: asyncpg.Pool) -> list[asyncpg.Record]:
+    """Return the ledger rows that are still recorded as failed."""
+    async with pool.acquire() as conn:
+        if await conn.fetchval(
+            "SELECT pg_catalog.to_regclass('public.schema_migrations') IS NULL"
+        ):
+            return []
+        return await conn.fetch(
+            "SELECT filename, error FROM public.schema_migrations "
+            "WHERE success = FALSE ORDER BY filename"
+        )
+
+
 async def _main() -> int:
     """Entrypoint for ``python -m orchestrator.database.migrate``.
 
-    Used by CI for the dry-run gate and for ad-hoc local runs against a
-    DATABASE_URL. The orchestrator itself drives the runner via lifespan.
+    Used by CI for the dry-run gate and the real apply, by
+    ``scripts/schema-snapshot.sh`` and for ad-hoc local runs against a
+    DATABASE_URL. The orchestrator itself drives the runner via lifespan and
+    starts past a failed index that is not required; this command exits 1
+    after a real run while any migration is still recorded as failed, so that
+    CI and the schema snapshot do not pass a broken migration.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1206,9 +1224,15 @@ async def _main() -> int:
     pool = await asyncpg.create_pool(args.database_url, min_size=1, max_size=2)
     try:
         await run_migrations(pool, Path(args.dir), dry_run=args.dry_run)
+        failed = [] if args.dry_run else await _failed_migration_rows(pool)
     finally:
         await pool.close()
-    return 0
+    for row in failed:
+        print(
+            f"migration {row['filename']} is recorded as failed: {row['error']}",
+            file=sys.stderr,
+        )
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
