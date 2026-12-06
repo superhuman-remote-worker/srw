@@ -808,12 +808,17 @@ def _never_signal(monkeypatch):
         "tree:+7",
         "tree: 7",
         "tree:٣",
-        f"tree:{os.getpid()}",
-        f"tree:{os.getppid()}",
+        # This process and its parent, read when the test runs: a pid in the
+        # test id gives every xdist worker a different list of tests, and
+        # pytest-xdist then aborts the whole run.
+        pytest.param(os.getpid, id="tree:own-pid"),
+        pytest.param(os.getppid, id="tree:parent-pid"),
     ],
 )
 def test_tree_mode_refuses_an_unsafe_root(monkeypatch, mode):
     _never_signal(monkeypatch)
+    if callable(mode):
+        mode = f"tree:{mode()}"
 
     assert program.main(["prog", mode]) == 2
 
