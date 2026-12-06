@@ -50,8 +50,9 @@ The bounds, each with its minimum and why:
   healthy read: the SSH read's own bound ``SNAPSHOT_CAPTURE_TIMEOUT_S``
   (300 by default), the verify (120) and the upload, with room for an
   operator who raises the capture timeout. A request whose read hangs on a
-  live event loop is taken over at most this long plus the lease plus one
-  tick after its read began.
+  live event loop is taken over at most this long plus one renewal interval
+  (the ceiling is checked after each wait) plus the lease plus one tick after
+  its read began.
 
 Standard library only: the database layer and the services both read it.
 """

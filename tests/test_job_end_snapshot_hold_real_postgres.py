@@ -192,15 +192,71 @@ def logged(caplog, logger, level, text):
 
 class S36Snapshots(FakeSnapshots):
     """The snapshot service of a captured S36 completion: no earlier terminal
-    generation is recorded, so the request captures one."""
+    generation is recorded, so the request captures one. ``probe_hook`` runs
+    where the real service asks the store for that generation."""
 
     def __init__(self, db):
         super().__init__(db)
         self.terminal_reconciles: list[dict] = []
+        self.probe_hook = None
 
     async def reconcile_terminal_snapshot_generation(self, job_id, **kwargs):
         self.terminal_reconciles.append(kwargs)
+        if self.probe_hook is not None:
+            await self.probe_hook(job_id)
         return (False, None)
+
+
+async def leased(db, intent_id):
+    """Whether the request's lease on the intent lies in the future."""
+    return await db.fetchval(
+        "SELECT eligible_after > now() "
+        "FROM managed_repository_workspace_cleanup_intents WHERE id = $1",
+        intent_id,
+    )
+
+
+async def held_until(db, intent_id):
+    return await db.fetchval(
+        "SELECT eligible_after FROM managed_repository_workspace_cleanup_intents "
+        "WHERE id = $1",
+        intent_id,
+    )
+
+
+async def eventually(condition, *, deadline=10.0):
+    """Wait for ``condition()`` to be true, polling every 50 ms."""
+    loop = asyncio.get_running_loop()
+    give_up = loop.time() + deadline
+    while not await condition():
+        assert loop.time() < give_up, "condition not reached within the deadline"
+        await asyncio.sleep(0.05)
+
+
+def hold_tasks(job_id):
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_name() == f"job-end-snapshot-hold:{job_id}" and not task.done()
+    ]
+
+
+def write_waits_after_commit(monkeypatch, db, *, call):
+    """The ``call``-th lease write commits and then waits for ``go`` before
+    it answers: a write whose answer is still on the wire."""
+    real = type(db).hold_job_end_workspace_cleanup
+    gate = SimpleNamespace(calls=0, committed=asyncio.Event(), go=asyncio.Event())
+
+    async def write(self, job_id, **kwargs):
+        gate.calls += 1
+        written = await real(self, job_id, **kwargs)
+        if gate.calls == call:
+            gate.committed.set()
+            await gate.go.wait()
+        return written
+
+    monkeypatch.setattr(type(db), "hold_job_end_workspace_cleanup", write)
+    return gate
 
 
 ADMITTED = {
@@ -348,7 +404,10 @@ async def test_a_sweep_during_the_job_end_read_deletes_nothing(
     [read] = during
     assert read["delete_attempts"] == (0, 0)
     assert read["pod"] is True
-    # The clean-up did not prepare, claim or delete the intent.
+    # The clean-up's replay did not prepare, claim or delete the intent. (The
+    # tick's per-instance paths do prepare and claim it before they read the
+    # hold, but they delete nothing either: see
+    # test_the_tick_delete_of_a_held_job_end_deletes_nothing_and_the_request_settles.)
     assert read["intent"]["id"] == admitted["id"]
     assert read["intent"]["attempts"] == 0
     assert read["intent"]["claimed_by"] is None
@@ -370,6 +429,166 @@ async def test_a_sweep_during_the_job_end_read_deletes_nothing(
         assert [
             call["terminal_generation"] for call in snapshots.terminal_reconciles
         ] == ["1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("end", "path"),
+    [("cancelled", "job_end_teardown"), ("completed", "s36_strict_terminal")],
+)
+async def test_only_the_request_lease_keeps_the_sweep_off_during_the_read(
+    db, monkeypatch, caplog, end, path
+):
+    """The admission hold is over before the request runs, so during the read
+    only the request's own lease keeps the clean-up off. With completion
+    commands the lease is taken before the probe for an earlier terminal
+    generation, and the clean-up must not cut that off either."""
+    w = await waiting_pod_job(db)
+    sweep_sees_only(monkeypatch, db, w)
+    s36 = path == "s36_strict_terminal"
+    snapshots = S36Snapshots(db) if s36 else w.snapshots
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", snapshots)
+    seen = []
+
+    def sweep_and_look(where):
+        async def hook(job_id):
+            before = w.cluster.delete_attempts
+            await sweep(w)
+            await sweep(w)
+            seen.append(
+                {
+                    "where": where,
+                    "delete_attempts": (before, w.cluster.delete_attempts),
+                    "pod": "pod" in w.cluster.resources,
+                    "leased": await leased(db, admitted["id"]),
+                }
+            )
+
+        return hook
+
+    snapshots.hook = sweep_and_look("read")
+    if s36:
+        snapshots.probe_hook = sweep_and_look("probe")
+    admitted = await end_job(db, w, end)
+    await age_admission(db, admitted["id"], JOB_END_SNAPSHOT_ADMISSION_HOLD_SECONDS + 1)
+    caplog.set_level(logging.WARNING, logger=HOLD_LOGGER)
+
+    [released] = await asyncio.gather(the_request(db, w, path), return_exceptions=True)
+
+    for look in seen:
+        assert look["delete_attempts"] == (0, 0), look["where"]
+        assert look["pod"] is True, look["where"]
+        assert look["leased"] is True, look["where"]
+    assert [look["where"] for look in seen] == (["probe", "read"] if s36 else ["read"])
+    assert released is True
+    assert w.cluster.delete_attempts == 1
+    assert (await job_intent(db, w))["result_kind"] == "settled"
+    context = (await job_row(db, w.job_id))["context"]
+    assert context["snapshot"]["checksum_sha256"] == snapshots.checksums[-1]
+    # The lease came after the admission hold had lapsed, and says so.
+    assert (
+        len(
+            logged(
+                caplog,
+                HOLD_LOGGER,
+                logging.WARNING,
+                "was free to take the workspace before this request held it",
+            )
+        )
+        == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_the_tick_delete_of_a_held_job_end_deletes_nothing_and_the_request_settles(
+    db, monkeypatch, caplog
+):
+    """The tick's per-instance delete (``drain``, the unhealthy delete,
+    ``give_up`` and the reap reach ``_delete_owned``) of a freshly ended job:
+    its automatic prepare claims the held intent and records its resources,
+    then the guarded reconcile reads the hold and deletes nothing. The
+    request's teardown then reads its snapshot and settles that same intent
+    as the claim's holder."""
+    from orchestrator.services.lifecycle import Instance, WorkspaceInstanceManager
+
+    w = await waiting_pod_job(db)
+    sweep_sees_only(monkeypatch, db, w)
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    # The tick admits automatic cleanup only where it is switched on.
+    monkeypatch.setattr(
+        w.provisioner, "_workspace_cleanup_reconciliation_enabled", True
+    )
+    reconcile = w.provisioner.reconcile_workspace_cleanup_intent
+    outcomes = []
+
+    async def recorded_reconcile(owner, **kwargs):
+        outcome = await reconcile(owner, **kwargs)
+        outcomes.append((kwargs.get("respect_job_end_hold"), outcome))
+        return outcome
+
+    monkeypatch.setattr(
+        w.provisioner, "reconcile_workspace_cleanup_intent", recorded_reconcile
+    )
+    admitted = await end_job(db, w, "cancelled")
+    manager = WorkspaceInstanceManager(
+        container_provisioner=w.provisioner,
+        suspension_service=None,
+        snapshot_service=w.snapshots,
+        db=db,
+    )
+    instance = Instance(
+        kind="workspace",
+        id=w.owner.pod_name,
+        bound_to=str(w.job_id),
+        metadata={
+            "labels": {"srw/job-id": str(w.job_id)},
+            "pod_uid": w.runtime,
+            "job_status": "cancelled",
+        },
+    )
+    caplog.set_level(logging.INFO, logger=CLEANUP_LOGGER)
+
+    await manager.delete(instance, grace_s=10)
+
+    assert outcomes == [(True, RETRYABLE)]
+    assert w.cluster.delete_attempts == 0
+    assert "pod" in w.cluster.resources
+    prepared = await job_intent(db, w)
+    assert prepared["id"] == admitted["id"]
+    assert prepared["settled_at"] is None
+    # What the per-instance path leaves: the resources recorded and the claim
+    # of its capture, outside the guard, before the hold was read.
+    assert prepared["resources_captured_at"] is not None
+    assert prepared["claimed_by"].startswith("cleanup-capture:")
+    assert (
+        len(
+            logged(
+                caplog,
+                CLEANUP_LOGGER,
+                logging.INFO,
+                "is left to the request that ended the job",
+            )
+        )
+        == 1
+    )
+
+    actions = await thread_retirement.archive_and_cleanup_workspace(
+        str(w.job_id), dependencies=await teardown_dependencies(db, w)
+    )
+
+    assert "k8s workspace released" in actions
+    assert len(w.snapshots.captures) == 1
+    assert (await job_row(db, w.job_id))["context"]["snapshot"]["checksum_sha256"] == (
+        w.snapshots.checksums[-1]
+    )
+    assert w.cluster.delete_attempts == 1
+    settled = await job_intent(db, w)
+    assert settled["id"] == admitted["id"]
+    assert settled["result_kind"] == "settled"
+    # The request's own reconcile passed no keyword.
+    assert outcomes[1:] == [
+        (None, WorkspaceCleanupOutcome("settled", settled["intent_generation"]))
+    ]
 
 
 @pytest.mark.asyncio
@@ -654,41 +873,165 @@ async def test_a_hold_check_that_fails_leaves_the_intent_for_a_later_pass(
 
 
 @pytest.mark.asyncio
+async def test_a_hold_check_without_an_answer_leaves_the_intent_for_a_later_pass(
+    db, monkeypatch, caplog
+):
+    async def no_answer(self, intent_id):
+        return None
+
+    monkeypatch.setattr(type(db), "job_end_workspace_cleanup_is_held", no_answer)
+    w = await waiting_pod_job(db)
+    sweep_sees_only(monkeypatch, db, w)
+    admitted = await end_job(db, w, "cancelled")
+    await age_admission(db, admitted["id"], JOB_END_SNAPSHOT_ADMISSION_HOLD_SECONDS + 1)
+    caplog.set_level(logging.WARNING, logger=CLEANUP_LOGGER)
+
+    assert await reconcile_held(w, admitted) == RETRYABLE
+
+    assert w.cluster.delete_attempts == 0
+    [warning] = logged(
+        caplog, CLEANUP_LOGGER, logging.WARNING, "waits for a later pass"
+    )
+    assert warning.exc_info is None
+
+
+@pytest.mark.asyncio
 async def test_the_hold_is_renewed_and_stops_at_its_ceiling(db, monkeypatch, caplog):
-    monkeypatch.setattr(hold_bounds, "JOB_END_SNAPSHOT_RENEW_SECONDS", 0.2)
+    monkeypatch.setattr(hold_bounds, "JOB_END_SNAPSHOT_RENEW_SECONDS", 0.1)
     monkeypatch.setattr(hold_bounds, "JOB_END_SNAPSHOT_LEASE_SECONDS", 5)
-    monkeypatch.setattr(hold_bounds, "JOB_END_SNAPSHOT_HOLD_MAX_SECONDS", 1)
+    monkeypatch.setattr(hold_bounds, "JOB_END_SNAPSHOT_HOLD_MAX_SECONDS", 2)
     w = await waiting_pod_job(db)
     sweep_sees_only(monkeypatch, db, w)
     admitted = await end_job(db, w, "cancelled")
     caplog.set_level(logging.WARNING, logger=HOLD_LOGGER)
 
-    async def held_until():
-        return await db.fetchval(
-            "SELECT eligible_after FROM managed_repository_workspace_cleanup_intents "
-            "WHERE id = $1",
-            admitted["id"],
-        )
-
     hold = JobEndSnapshotHold(db, job_id=str(w.job_id), runtime_incarnation=w.runtime)
     await hold.start()
     try:
-        first = await held_until()
-        await asyncio.sleep(0.5)
-        assert await held_until() > first
+        first = await held_until(db, admitted["id"])
 
-        await asyncio.sleep(1.2)
-        assert (
-            len(logged(caplog, HOLD_LOGGER, logging.WARNING, "is no longer renewed"))
-            == 1
-        )
-        last = await held_until()
-        await asyncio.sleep(0.5)
-        assert await held_until() == last
+        async def renewed():
+            return await held_until(db, admitted["id"]) > first
+
+        await eventually(renewed)
+
+        async def stopped_at_the_ceiling():
+            return len(
+                logged(caplog, HOLD_LOGGER, logging.WARNING, "is no longer renewed")
+            ) == 1 and not hold_tasks(w.job_id)
+
+        await eventually(stopped_at_the_ceiling)
+        last = await held_until(db, admitted["id"])
+        # The renewal has ended; three intervals more write nothing.
+        await asyncio.sleep(0.3)
+        assert await held_until(db, admitted["id"]) == last
     finally:
         await hold.close()
 
     assert await db.job_end_workspace_cleanup_is_held(str(admitted["id"])) is False
+
+
+@pytest.mark.asyncio
+async def test_a_renewal_write_in_flight_when_the_request_returns_is_put_back(
+    db, monkeypatch
+):
+    monkeypatch.setattr(hold_bounds, "JOB_END_SNAPSHOT_RENEW_SECONDS", 0.05)
+    w = await waiting_pod_job(db)
+    sweep_sees_only(monkeypatch, db, w)
+    admitted = await end_job(db, w, "cancelled")
+    # The first renewal (the second write) commits, and its answer waits.
+    gate = write_waits_after_commit(monkeypatch, db, call=2)
+    hold = JobEndSnapshotHold(db, job_id=str(w.job_id), runtime_incarnation=w.runtime)
+    await hold.start()
+    first = await held_until(db, admitted["id"])
+    await asyncio.wait_for(gate.committed.wait(), 10)
+    assert await held_until(db, admitted["id"]) > first
+
+    # The request returns while that answer is on the wire.
+    closing = asyncio.create_task(hold.close())
+    await asyncio.sleep(0.2)
+    gate.go.set()
+    await asyncio.wait_for(closing, 10)
+
+    assert await db.job_end_workspace_cleanup_is_held(str(admitted["id"])) is False
+    assert await leased(db, admitted["id"]) is False
+    assert gate.calls == 2
+    assert not hold_tasks(w.job_id)
+
+
+@pytest.mark.asyncio
+async def test_close_returns_at_once_when_no_renewal_write_is_in_flight(
+    db, monkeypatch
+):
+    monkeypatch.setattr(hold_bounds, "JOB_END_SNAPSHOT_RENEW_SECONDS", 30)
+    w = await waiting_pod_job(db)
+    sweep_sees_only(monkeypatch, db, w)
+    admitted = await end_job(db, w, "cancelled")
+    hold = JobEndSnapshotHold(db, job_id=str(w.job_id), runtime_incarnation=w.runtime)
+    await hold.start()
+    assert await leased(db, admitted["id"]) is True
+
+    loop = asyncio.get_running_loop()
+    began = loop.time()
+    await asyncio.wait_for(hold.close(), 10)
+
+    # Far less than one renewal interval: the renewal is not waited out.
+    assert loop.time() - began < 5
+    assert await db.job_end_workspace_cleanup_is_held(str(admitted["id"])) is False
+    assert not hold_tasks(w.job_id)
+
+
+@pytest.mark.asyncio
+async def test_a_request_cancelled_during_its_first_write_still_puts_the_hold_back(
+    db, monkeypatch
+):
+    w = await waiting_pod_job(db)
+    sweep_sees_only(monkeypatch, db, w)
+    admitted = await end_job(db, w, "cancelled")
+    await age_admission(db, admitted["id"], JOB_END_SNAPSHOT_ADMISSION_HOLD_SECONDS + 1)
+    gate = write_waits_after_commit(monkeypatch, db, call=1)
+    hold = JobEndSnapshotHold(db, job_id=str(w.job_id), runtime_incarnation=w.runtime)
+
+    starting = asyncio.create_task(hold.start())
+    await asyncio.wait_for(gate.committed.wait(), 10)
+    assert await leased(db, admitted["id"]) is True
+    starting.cancel()
+    await asyncio.sleep(0.2)
+    gate.go.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(starting, 10)
+    # What ``release_workspace``'s ``finally`` does on the way out.
+    await hold.close()
+
+    assert await leased(db, admitted["id"]) is False
+    assert await db.job_end_workspace_cleanup_is_held(str(admitted["id"])) is False
+    assert not hold_tasks(w.job_id)
+
+
+@pytest.mark.asyncio
+async def test_a_close_cancelled_during_a_renewal_write_puts_the_hold_back_and_stays_cancelled(
+    db, monkeypatch
+):
+    monkeypatch.setattr(hold_bounds, "JOB_END_SNAPSHOT_RENEW_SECONDS", 0.05)
+    w = await waiting_pod_job(db)
+    sweep_sees_only(monkeypatch, db, w)
+    admitted = await end_job(db, w, "cancelled")
+    gate = write_waits_after_commit(monkeypatch, db, call=2)
+    hold = JobEndSnapshotHold(db, job_id=str(w.job_id), runtime_incarnation=w.runtime)
+    await hold.start()
+    await asyncio.wait_for(gate.committed.wait(), 10)
+
+    closing = asyncio.create_task(hold.close())
+    await asyncio.sleep(0.2)
+    closing.cancel()
+    await asyncio.sleep(0.2)
+    gate.go.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(closing, 10)
+    assert closing.cancelled()
+    assert await db.job_end_workspace_cleanup_is_held(str(admitted["id"])) is False
+    assert not hold_tasks(w.job_id)
 
 
 @pytest.mark.asyncio

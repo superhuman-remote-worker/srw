@@ -20,12 +20,18 @@ from datetime import datetime
 from typing import Any, Callable
 
 from orchestrator.database import job_end_snapshot_hold as bounds
+from orchestrator.database.job_end_snapshot_hold import JobEndCleanupHoldWrite
 
 logger = logging.getLogger(__name__)
 
 
 class JobEndSnapshotHold:
-    """The lease of one job-end request on its job's cleanup intent."""
+    """The lease of one job-end request on its job's cleanup intent.
+
+    Every lease write runs to its end, even when the request is cancelled
+    while it waits for the answer, so the lease in the row is always one this
+    hold remembers and can put back.
+    """
 
     def __init__(self, db: Any, *, job_id: str, runtime_incarnation: str) -> None:
         self._db = db
@@ -34,6 +40,7 @@ class JobEndSnapshotHold:
         self._started = False
         self._held_until: datetime | None = None
         self._renewal: asyncio.Task[None] | None = None
+        self._stop = asyncio.Event()
 
     async def start(self) -> None:
         """Write the lease and start renewing it; once per request."""
@@ -45,7 +52,7 @@ class JobEndSnapshotHold:
         if not callable(hold):
             return
         try:
-            written = await self._write(hold)
+            written = await self._write_lease(hold)
         except Exception as exc:
             logger.warning(
                 "Job %s: the hold on the workspace for its snapshot read could "
@@ -64,19 +71,34 @@ class JobEndSnapshotHold:
                 "still delete the Pod during the snapshot read",
                 self._job_id,
             )
-        self._held_until = written.held_until
         self._renewal = asyncio.create_task(
             self._renew(hold, time.monotonic()),
             name=f"job-end-snapshot-hold:{self._job_id}",
         )
 
     async def close(self) -> None:
-        """Stop renewing and put the hold back; never raises."""
+        """Stop renewing and put the hold back; raises only a cancellation.
 
+        The renewal is told to stop, not cancelled: a renewal write already
+        sent runs to its end first, so the put-back names the lease that is in
+        the row. If this request is cancelled while it waits for that write,
+        it still waits for the write once more and puts the hold back, then
+        the cancellation goes on; a second cancellation ends the wait and the
+        lease runs out by itself.
+        """
+
+        self._stop.set()
         renewal, self._renewal = self._renewal, None
         if renewal is not None:
-            renewal.cancel()
-            await asyncio.gather(renewal, return_exceptions=True)
+            try:
+                await asyncio.wait({renewal})
+            except asyncio.CancelledError:
+                await asyncio.wait({renewal})
+                await self._put_back()
+                raise
+        await self._put_back()
+
+    async def _put_back(self) -> None:
         held_until, self._held_until = self._held_until, None
         if held_until is None:
             return
@@ -101,17 +123,49 @@ class JobEndSnapshotHold:
                 bounds.JOB_END_SNAPSHOT_LEASE_SECONDS,
             )
 
-    async def _write(self, hold: Callable[..., Any]) -> Any:
-        return await hold(
-            self._db,
-            self._job_id,
-            runtime_incarnation=self._runtime_incarnation,
-            hold_seconds=bounds.JOB_END_SNAPSHOT_LEASE_SECONDS,
+    async def _write_lease(
+        self, hold: Callable[..., Any]
+    ) -> JobEndCleanupHoldWrite | None:
+        """Write the lease and remember it.
+
+        The write runs in its own task. If the caller is cancelled while it
+        waits for the answer, the write that was sent still ends and its lease
+        is remembered before the cancellation goes on.
+        """
+
+        write = asyncio.ensure_future(
+            hold(
+                self._db,
+                self._job_id,
+                runtime_incarnation=self._runtime_incarnation,
+                hold_seconds=bounds.JOB_END_SNAPSHOT_LEASE_SECONDS,
+            )
         )
+        try:
+            written = await asyncio.shield(write)
+        except asyncio.CancelledError:
+            await asyncio.wait({write})
+            if not write.cancelled() and write.exception() is None:
+                self._remember(write.result())
+            raise
+        self._remember(written)
+        return written
+
+    def _remember(self, written: JobEndCleanupHoldWrite | None) -> None:
+        if written is not None:
+            self._held_until = written.held_until
 
     async def _renew(self, hold: Callable[..., Any], started_at: float) -> None:
         while True:
-            await asyncio.sleep(bounds.JOB_END_SNAPSHOT_RENEW_SECONDS)
+            try:
+                await asyncio.wait_for(
+                    self._stop.wait(), timeout=bounds.JOB_END_SNAPSHOT_RENEW_SECONDS
+                )
+            except TimeoutError:
+                pass
+            else:
+                # close(): the request's teardown has returned.
+                return
             held_for = time.monotonic() - started_at
             if held_for >= bounds.JOB_END_SNAPSHOT_HOLD_MAX_SECONDS:
                 logger.warning(
@@ -124,7 +178,7 @@ class JobEndSnapshotHold:
                 )
                 return
             try:
-                written = await self._write(hold)
+                written = await self._write_lease(hold)
             except Exception as exc:
                 logger.warning(
                     "Job %s: the hold on the workspace could not be renewed (%s); "
@@ -145,4 +199,3 @@ class JobEndSnapshotHold:
                     "may have deleted the Pod",
                     self._job_id,
                 )
-            self._held_until = written.held_until
