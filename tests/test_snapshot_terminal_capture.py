@@ -1037,3 +1037,63 @@ def test_unusable_snapshot_tmp_dir_warns_once(monkeypatch, tmp_path, caplog) -> 
     monkeypatch.setenv("SNAPSHOT_TMPDIR", "")
     assert snapshot_tmp_dir() is None
     assert caplog.records == []
+
+
+async def _plain_capture(**capture_kwargs) -> tuple[str, dict, AsyncMock]:
+    """One non-strict capture with a faked SSH child and a faked upload: the
+    remote command, the manifest handed to the upload, and the mock of the
+    environment collection."""
+
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    create = AsyncMock(return_value=_capture_process(stdout=[b"archive"], returncode=0))
+    environment = AsyncMock(return_value={})
+    with (
+        patch.object(SnapshotService, "_collect_environment_info", environment),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=create,
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "plain-capture", "10.0.0.5", 22, **capture_kwargs
+        )
+    assert captured is True
+    manifest = service.upload_snapshot.await_args.kwargs["manifest"]
+    return create.await_args.args[-1], manifest, environment
+
+
+@pytest.mark.asyncio
+async def test_a_non_strict_pod_capture_archives_the_home_folder_only() -> None:
+    ssh_command, manifest, environment = await _plain_capture(source_type="pod")
+
+    assert " /home/agent-host/ " in ssh_command
+    assert "/usr/local/" not in ssh_command
+    # The mode is unchanged: only the include list narrows.
+    assert "--exclude=.git/objects" in ssh_command
+    assert "--exclude=*/repos/*" in ssh_command
+    assert manifest["captured_paths"] == ["/home/agent-host/"]
+    assert manifest["source_type"] == "pod"
+    assert "strict_terminal" not in manifest
+    environment.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_vm_capture_still_archives_usr_local() -> None:
+    ssh_command, manifest, _ = await _plain_capture()
+
+    assert " /home/agent-host/ /usr/local/ " in ssh_command
+    assert manifest["captured_paths"] == ["/home/agent-host/", "/usr/local/"]
+    assert manifest["source_type"] == "vm"
+
+
+@pytest.mark.asyncio
+async def test_a_docker_capture_still_archives_usr_local() -> None:
+    ssh_command, manifest, _ = await _plain_capture(source_type="container")
+
+    assert " /home/agent-host/ /usr/local/ " in ssh_command
+    assert manifest["captured_paths"] == ["/home/agent-host/", "/usr/local/"]
+    assert manifest["source_type"] == "container"

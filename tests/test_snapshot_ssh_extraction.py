@@ -990,6 +990,89 @@ class TestCaptureVmSnapshotAcceptGate:
             assert any(m.endswith(f"agent-host/{kept}") for m in listing), kept
         assert any(m.endswith("agent-host/workspace/notes.md") for m in listing)
 
+    def test_a_narrow_pod_archive_extracts_with_the_home_only_command(self, tmp_path):
+        """A Pod's archive holds the home folder only, and the home-only
+        extract (the member form of ``EXTRACT_HOME_REMOTE_CMD``: the path
+        without its leading slash) brings its files back.
+
+        A finished job's IDE and every restore into a Pod read such an
+        archive.
+        """
+        for tool in ("tar", "zstd", "bash"):
+            if shutil.which(tool) is None:
+                pytest.skip(f"{tool} not available")
+        # The capture excludes /tmp/*; keep the fixture under the home
+        # directory like the production root.
+        with tempfile.TemporaryDirectory(
+            prefix="snapshot-narrow-", dir=os.path.expanduser("~")
+        ) as root:
+            home = os.path.join(root, "agent-host")
+            fixture = {
+                "workspace/notes.md": "kept\n",
+                ".config/tool/settings.json": "{}\n",
+            }
+            for relative, content in fixture.items():
+                path = os.path.join(home, relative)
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w") as handle:
+                    handle.write(content)
+
+            async def capture() -> str:
+                fake = _fake_capture_proc(returncode=0)
+                svc = SnapshotService()
+                svc._available = True
+                svc._set_snapshot_context = AsyncMock()
+                svc._collect_environment_info = AsyncMock(return_value={})
+                svc.upload_snapshot = AsyncMock(return_value=True)
+                with patch(
+                    "asyncio.create_subprocess_exec",
+                    new=AsyncMock(return_value=fake),
+                ) as mock_exec:
+                    await svc.capture_vm_snapshot(
+                        "job-narrow", "192.0.2.10", 2222, source_type="pod"
+                    )
+                return mock_exec.call_args.args[-1]
+
+            remote_cmd = asyncio.run(capture())
+            assert " /home/agent-host/ /usr/local/ " not in remote_cmd
+            local_cmd = remote_cmd.replace(" /home/agent-host/ ", f" {home}/ ")
+            assert local_cmd != remote_cmd
+            archive = os.path.join(tmp_path, "env.tar.zst")
+            with open(archive, "wb") as output:
+                completed = subprocess.run(
+                    ["bash", "-c", local_cmd], stdout=output, check=False
+                )
+            assert completed.returncode in (0, 1)
+            listing = subprocess.run(
+                ["bash", "-c", f"zstd -dc -- {shlex.quote(archive)} | tar -tf -"],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.splitlines()
+            member = home.lstrip("/")
+            assert listing
+            assert all(m.rstrip("/").startswith(member) for m in listing), listing
+
+            restored = os.path.join(tmp_path, "restored")
+            os.makedirs(restored)
+            extracted = subprocess.run(
+                [
+                    "bash",
+                    "-o",
+                    "pipefail",
+                    "-c",
+                    f"zstd -dc -- {shlex.quote(archive)} | "
+                    f"tar -xf - -C {shlex.quote(restored)} {shlex.quote(member)}",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert extracted.returncode == 0, extracted.stderr
+            for relative, content in fixture.items():
+                with open(os.path.join(restored, member, relative)) as handle:
+                    assert handle.read() == content
+
 
 def test_xattr_exclude_wins_over_include(tmp_path) -> None:
     source = tmp_path / "src"

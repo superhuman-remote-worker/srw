@@ -199,12 +199,12 @@ def _tool_error_lines(stderr_tail: bytes, *, limit: int = 2048) -> str:
     return joined.decode(errors="replace").replace("\x00", "")
 
 
-# What the strict capture of a stateless Pod archives: its home folder only.
-# Workspace images provide /usr/local as immutable root-owned image content,
-# and the stateless restore principal cannot overwrite it. The only mutable
-# authority required for shell, files, tasks, Git/undo, and caches is
-# agent-host's home.
-STRICT_POD_CAPTURE_DIRS = ("/home/agent-host/",)
+# What a capture of a Pod archives, in every mode: its home folder only.
+# A Pod's image provides /usr/local as root-owned content, and no restore
+# into a Pod can write it, so archiving it only costs time and space. The
+# home folder holds all the state a shell, files, tasks, Git/undo and caches
+# need. A VM's snapshot and a Docker capture keep /usr/local.
+POD_CAPTURE_DIRS = ("/home/agent-host/",)
 
 
 def _snapshot_exclude_patterns(*, strict_terminal: bool) -> list[str]:
@@ -248,7 +248,7 @@ def snapshot_home_size_command() -> str:
 
     excludes = _snapshot_exclude_patterns(strict_terminal=True)
     return "du -sb " + " ".join(
-        shlex.quote(part) for part in (*excludes, *STRICT_POD_CAPTURE_DIRS)
+        shlex.quote(part) for part in (*excludes, *POD_CAPTURE_DIRS)
     )
 
 
@@ -1215,8 +1215,8 @@ class SnapshotService:
                 "/home/agent-host/",
                 "/usr/local/",
             ]
-            if strict_terminal and source_type == "pod":
-                include_dirs = list(STRICT_POD_CAPTURE_DIRS)
+            if source_type == "pod":
+                include_dirs = list(POD_CAPTURE_DIRS)
             exclude_patterns = [
                 # System/build caches
                 "--exclude=/var/cache/*",

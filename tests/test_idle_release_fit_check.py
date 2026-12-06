@@ -19,7 +19,7 @@ from orchestrator.services.container_idle_release import (
     TooLargeMemo,
 )
 from orchestrator.services.snapshot_service import (
-    STRICT_POD_CAPTURE_DIRS,
+    POD_CAPTURE_DIRS,
     SnapshotService,
     _snapshot_exclude_patterns,
     _snapshot_tar_pipeline,
@@ -43,18 +43,18 @@ def _du_process(*, stdout: bytes, returncode: int) -> MagicMock:
 
 def test_the_size_command_reads_exactly_what_the_strict_capture_archives():
     command = snapshot_home_size_command()
-    tar = _snapshot_tar_pipeline(list(STRICT_POD_CAPTURE_DIRS), strict_terminal=True)
+    tar = _snapshot_tar_pipeline(list(POD_CAPTURE_DIRS), strict_terminal=True)
     excludes = _snapshot_exclude_patterns(strict_terminal=True)
 
     assert command.startswith("du -sb ")
-    assert STRICT_POD_CAPTURE_DIRS == ("/home/agent-host/",)
+    assert POD_CAPTURE_DIRS == ("/home/agent-host/",)
     assert command.endswith(" /home/agent-host/")
     # One list of excluded paths for both: every pattern the capture's tar
     # is given is given to du, quoted so no shell expands it.
     for pattern in excludes:
         assert pattern in tar
         assert f" {shlex.quote(pattern)} " in command
-    assert shlex.split(command) == ["du", "-sb", *excludes, *STRICT_POD_CAPTURE_DIRS]
+    assert shlex.split(command) == ["du", "-sb", *excludes, *POD_CAPTURE_DIRS]
     assert command.count("--exclude=") == len(excludes)
     # The strict capture keeps the Git object store and repositories; so
     # does the measurement.
@@ -185,7 +185,7 @@ async def test_the_capture_runs_on_the_same_channel():
         "agent-host@10.0.0.5",
     )
     assert ssh[-1] == _snapshot_tar_pipeline(
-        list(STRICT_POD_CAPTURE_DIRS), strict_terminal=True
+        list(POD_CAPTURE_DIRS), strict_terminal=True
     )
 
 
