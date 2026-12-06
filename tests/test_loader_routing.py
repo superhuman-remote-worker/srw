@@ -265,12 +265,16 @@ class TestReasoningSummaryRouting:
         assert call_kwargs["use_responses_api"] is True
         assert call_kwargs["reasoning"] == {"effort": "low", "summary": "auto"}
 
-    @pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-6.1-sol-api"])
+    @pytest.mark.parametrize(
+        "model", ["gpt-6.1-sol", "gpt-6.1-sol-api", "gpt-6.2-sol", "gpt-6.2-astra"]
+    )
     @pytest.mark.parametrize(
         "base_url", [None, "https://api.openai.com/v1", "https://sol.invalid/v1"]
     )
     @patch("shared.runtime.core.loader.ReasoningChatOpenAI")
-    def test_sol_6_1_unchanged_on_every_endpoint(self, mock_chat, model, base_url):
+    def test_responses_only_families_on_every_endpoint(
+        self, mock_chat, model, base_url
+    ):
         mock_chat.return_value = MagicMock()
         config = _make_config(
             model=model, base_url=base_url, reasoning_level="xhigh", temperature=0.2

@@ -67,6 +67,11 @@ _FAMILY_RULES: list[tuple[re.Pattern, str | Callable[[re.Match], FamilyDetection
         re.compile(r"(?:^|/)gpt-6\.1-sol(?:$|[-:])", re.IGNORECASE),
         "gpt-6.1-sol",
     ),
+    # GPT-6.2 Astra and Sol share one family; family_of() matches the same ids.
+    (
+        re.compile(r"(?:^|/)gpt-6\.2-(?:astra|sol)(?:$|[-:])", re.IGNORECASE),
+        "gpt-6.2",
+    ),
     # GPT-6 (Astra). Sits below the codex rules on purpose: those match any id
     # containing "codex", so a future gpt-6 codex variant keeps landing in the
     # codex family rather than here — family_of() in model_registry.py encodes

@@ -1061,6 +1061,47 @@ gpt-6.1-sol:
     max_output_tokens: 128000
     image_tokens: { mode: openai_patches, patch_px: 32, budget: 10000, flat: 3000 }
 
+# GPT-6.2 Astra and GPT-6.2 Sol: ONE family, because OpenAI's model pages give
+# the two the same contract on everything this matrix carries (1.05M context,
+# 922K max input, 128K max output, text + image in, `none` effort rejected).
+# Only the price differs (Astra 4x Sol), and prices live in the model catalog.
+#   https://developers.openai.com/api/docs/models/gpt-6.2-astra
+#   https://developers.openai.com/api/docs/models/gpt-6.2-sol
+# The "Using GPT-6.2" guide says "tool calling requires Responses", says to
+# omit temperature / top_p, and says to "start with `medium`"; the factories
+# treat the family like gpt-6.1-sol on every endpoint (_RESPONSES_ONLY_FAMILIES
+# in loader.py). Its effort values are not listed there; the ladder below is
+# 6.1 Sol's, which the 6.2 pages do not contradict.
+#   https://developers.openai.com/api/docs/guides/latest-model
+# Prompts alias the 6.1 Sol set: the guide's 6.2 notes ("may propose a next
+# step and wait for confirmation"; make "reasonable, reversible assumptions")
+# are what its execution contract already says. Fork into _gpt_6_2 files only
+# when 6.2-specific drift actually shows up.
+# family_of() matches only the astra and sol tiers: any other gpt-6.2 id stays
+# on gpt-6 until its own page is read.
+gpt-6.2:
+  reasoning: { method: effort_enum, delivery: native, default: medium, options: [low, medium, high, xhigh, max] }
+  prompts:
+    systemprompt: systemprompt_gpt_6_1_sol.txt
+    systemprompt_interactive: systemprompt_interactive_gpt_6_1_sol.txt
+    persona: persona_gpt_6_1_sol.txt
+    summarization: summarization_prompt_gpt_5.txt
+    memory_extraction: memory_extraction_prompt_gpt_5.txt
+    curation: curation_prompt_gpt_5.txt
+  guardrails:
+    file: gpt_6.yaml
+  settings:
+    compaction: { strategy: native, recipe: codex }  # the model summarizes itself with Codex's prompt (compaction WP6)
+    shell_mode: persistent
+    structured_output_method: json_schema
+    reasoning_level: medium
+    temperature: 1.0  # Internal compatibility value; never sent on the wire.
+    multimodal: true
+    parallel_tool_calls: true
+    model_max_context_tokens: 1050000  # 80% compaction = 840K, below 922K max input.
+    max_output_tokens: 128000
+    image_tokens: { mode: openai_patches, patch_px: 32, budget: 10000, flat: 3000 }
+
 codex:
   reasoning: { method: effort_enum, delivery: native, default: high, options: [low, medium, high] }
   prompts:

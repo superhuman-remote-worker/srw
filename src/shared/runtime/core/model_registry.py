@@ -344,6 +344,10 @@ def family_of(model_id: str, default: str = "default") -> str:
     # batch IDs, while rejecting near-matches such as gpt-6.1-solstice.
     if re.match(r"gpt-6\.1-sol(?:$|[-:])", name):
         return "gpt-6.1-sol"
+    # 6.2 Astra and Sol share one family (identical model-page contract).
+    # Only those two tiers: another 6.2 id stays on gpt-6 until it is read.
+    if re.match(r"gpt-6\.2-(?:astra|sol)(?:$|[-:])", name):
+        return "gpt-6.2"
     # GPT-6 (Astra) — a single flagship row today, no tier suffixes. Must sit
     # below the codex checks (which now also cover a future gpt-6 codex
     # variant) so the two resolvers agree; family_matcher.detect_family orders

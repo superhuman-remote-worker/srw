@@ -4315,6 +4315,17 @@ def _should_use_reasoning_summary(model: str) -> bool:
     return any(model_lower.startswith(p) for p in reasoning_prefixes)
 
 
+# Families whose model pages say tool calling requires the Responses API and
+# whose sampling controls must be omitted, on EVERY endpoint rather than only
+# on OpenAI's own. The openai and codex factories run them on Responses; no
+# factory sends them temperature, top_p or top_k, even from a session override.
+_RESPONSES_ONLY_FAMILIES = frozenset({"gpt-6.1-sol", "gpt-6.2"})
+
+
+def _is_responses_only(model: str) -> bool:
+    return family_of(model) in _RESPONSES_ONLY_FAMILIES
+
+
 # Reasoning levels assumed for the OpenAI wire when a family declares no usable
 # `options` list (conservative fallback; the matrix `reasoning.options` is the
 # source of truth — see knowledge-history/done/family_centered_reasoning.md).
@@ -4972,8 +4983,9 @@ def _create_openai_llm(
     extra_body: dict = {}
     wire_model = wire_model_name(config)
     # Which wire API this client speaks. Chat Completions everywhere except:
-    #  - Sol 6.1, on any endpoint: it needs Responses for tool calls, including
-    #    when no effort is injected and the provider's default reasoning applies.
+    #  - GPT-6.1 Sol and GPT-6.2 (_RESPONSES_ONLY_FAMILIES), on any endpoint:
+    #    they need Responses for tool calls, including when no effort is
+    #    injected and the provider's default reasoning applies.
     #  - OpenAI's own reasoning models (o-series, gpt-5*, gpt-6*) on OpenAI's
     #    own endpoint, ALWAYS — not only when an effort is sent. OpenAI rejects
     #    function tools with any reasoning effort on /v1/chat/completions for
@@ -4991,8 +5003,7 @@ def _create_openai_llm(
     # with tools daily (model_config_matrix.yaml, `gpt-5` block).
     from shared.runtime.core.transport_resolution import is_openai_default_endpoint
 
-    sol_6_1 = family_of(config.model) == "gpt-6.1-sol"
-    responses_api = sol_6_1 or (
+    responses_api = _is_responses_only(config.model) or (
         is_openai_default_endpoint(base_url)
         and _should_use_reasoning_summary(wire_model)
     )
@@ -5629,8 +5640,8 @@ def _create_openrouter_llm(
         extra_body["reasoning"] = {"effort": level}
 
     # top_k is likewise non-standard for the typed Chat Completions signature.
-    sol_6_1 = family_of(config.model) == "gpt-6.1-sol"
-    if config.top_k is not None and not sol_6_1:
+    responses_only = _is_responses_only(config.model)
+    if config.top_k is not None and not responses_only:
         extra_body["top_k"] = config.top_k
 
     # Declared provider params (family settings-matrix `extra_body`) — same
@@ -5657,7 +5668,7 @@ def _create_openrouter_llm(
     # Build kwargs for ReasoningChatOpenAI
     llm_kwargs = {
         "model": model,
-        "temperature": None if sol_6_1 else config.temperature,
+        "temperature": None if responses_only else config.temperature,
         "api_key": api_key,
         "base_url": base_url,
         "max_retries": config.max_retries,
@@ -5666,7 +5677,7 @@ def _create_openrouter_llm(
         # which is not compatible with all OpenRouter-routed models.
         "use_responses_api": False,
     }
-    if config.top_p is not None and not sol_6_1:
+    if config.top_p is not None and not responses_only:
         llm_kwargs["top_p"] = config.top_p
 
     # Add optional OpenRouter headers for leaderboard identification
@@ -5924,17 +5935,17 @@ def _create_codex_llm(
     # We must use the Responses API here. LangChain's Responses API streaming
     # has a known bug with tool call args (langchain-ai/langchain#34660),
     # but the ainvoke workaround in persistent_graph.py handles this.
-    sol_6_1 = family_of(config.model) == "gpt-6.1-sol"
+    responses_only = _is_responses_only(config.model)
     llm_kwargs = {
         "model": model,
-        "temperature": None if sol_6_1 else config.temperature,
+        "temperature": None if responses_only else config.temperature,
         "api_key": api_key,
         "base_url": base_url,
         "max_retries": config.max_retries,
     }
-    if sol_6_1:
+    if responses_only:
         llm_kwargs["use_responses_api"] = True
-    if config.top_p is not None and not sol_6_1:
+    if config.top_p is not None and not responses_only:
         llm_kwargs["top_p"] = config.top_p
 
     # Reasoning via Responses API (required by Codex proxy). Codex models are

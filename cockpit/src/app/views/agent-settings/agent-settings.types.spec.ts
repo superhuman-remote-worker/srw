@@ -253,6 +253,27 @@ describe('detectModelFamily — GPT-6.1 Sol', () => {
   });
 });
 
+describe('detectModelFamily — GPT-6.2', () => {
+  it.each(['', 'openai/', 'codex/', 'openrouter/openai/'])(
+    'resolves Astra and Sol through %s', (prefix) => {
+      for (const model of [
+        'gpt-6.2-astra', 'gpt-6.2-sol', 'GPT-6.2-SOL', 'gpt-6.2-sol-20261120', 'gpt-6.2-astra:batch',
+      ]) {
+        expect(detectModelFamily(prefix + model)).toBe('gpt-6.2');
+      }
+    },
+  );
+
+  it('preserves Codex variants and leaves other 6.2 ids on gpt-6', () => {
+    expect(detectModelFamily('gpt-6.2-sol-codex')).toBe('codex');
+    expect(detectModelFamily('codex/gpt-6.2-astra-codex-spark')).toBe('codex-spark');
+    expect(detectModelFamily('gpt-6.2-luna')).toBe('gpt-6');
+    expect(detectModelFamily('gpt-6.20-sol')).toBe('gpt-6');
+    expect(detectModelFamily('gpt-6.2-solstice')).toBe('gpt-6');
+    expect(detectModelFamily('gpt-6.1-sol')).toBe('gpt-6.1-sol');
+  });
+});
+
 describe('detectModelFamily — Mistral', () => {
   it('maps Mistral 3 family + specialists across transports', () => {
     expect(detectModelFamily('mistral-large-latest')).toBe('mistral');
