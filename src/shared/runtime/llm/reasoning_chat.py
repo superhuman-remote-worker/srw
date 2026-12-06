@@ -1200,7 +1200,9 @@ def fold_system_messages(messages: list) -> list:
     return out
 
 
-def attach_reasoning_content(messages: list, payload_messages: list) -> list:
+def attach_reasoning_content(
+    messages: list, payload_messages: list, *, current_turn_only: bool = False
+) -> list:
     """Send each assistant turn's reasoning back as ``reasoning_content``.
 
     For Chat Completions providers that continue from their earlier reasoning
@@ -1213,6 +1215,13 @@ def attach_reasoning_content(messages: list, payload_messages: list) -> list:
     reasoning a restore did not bring back) gets the empty string, so the
     field is present on every assistant turn.
 
+    ``current_turn_only`` (family setting ``replay_reasoning_scope:
+    current_turn``): only the assistant messages after the last ``user``
+    message get theirs; the earlier ones get ``""``. That is what a chat
+    template that keeps a thought only in the current turn renders anyway
+    (Gemma 4), and it keeps the request's token count equal to what the model
+    reads.
+
     ``messages`` are the LangChain messages ``payload_messages`` were converted
     from. The conversion is one-to-one; on a length mismatch the indices cannot
     be mapped and the payload is returned unchanged. Returns a new list; the
@@ -1220,10 +1229,20 @@ def attach_reasoning_content(messages: list, payload_messages: list) -> list:
     """
     if len(messages) != len(payload_messages):
         return payload_messages
+    first = 0
+    if current_turn_only:
+        first = 1 + max(
+            (i for i, w in enumerate(payload_messages) if w.get("role") == "user"),
+            default=-1,
+        )
     out = []
-    for message, wire in zip(messages, payload_messages):
+    for i, (message, wire) in enumerate(zip(messages, payload_messages)):
         if isinstance(message, AIMessage) and wire.get("role") == "assistant":
-            reasoning = (message.additional_kwargs or {}).get("reasoning_content")
+            reasoning = (
+                (message.additional_kwargs or {}).get("reasoning_content")
+                if i >= first
+                else None
+            )
             wire = {
                 **wire,
                 "reasoning_content": reasoning if isinstance(reasoning, str) else "",
@@ -1370,6 +1389,9 @@ class ReasoningChatOpenAI(ChatOpenAI):
     # each assistant turn's captured reasoning back — see
     # attach_reasoning_content.
     replay_reasoning_content: bool = False
+    # Family setting `replay_reasoning_scope: current_turn`: only the assistant
+    # turns after the last user message get their reasoning back (Gemma 4).
+    replay_current_turn_only: bool = False
 
     # Family setting `send_max_tokens` (model_config_matrix.yaml): send the
     # output cap as `max_tokens`. langchain-openai renames it to
@@ -1437,7 +1459,9 @@ class ReasoningChatOpenAI(ChatOpenAI):
         # (folding the system messages changes the count).
         if self.replay_reasoning_content and isinstance(payload.get("messages"), list):
             payload["messages"] = attach_reasoning_content(
-                self._convert_input(input_).to_messages(), payload["messages"]
+                self._convert_input(input_).to_messages(),
+                payload["messages"],
+                current_turn_only=self.replay_current_turn_only,
             )
         if self.single_system_message and isinstance(payload.get("messages"), list):
             payload["messages"] = fold_system_messages(payload["messages"])

@@ -6,7 +6,8 @@ requests ... If your code does not correctly pass back reasoning_content, the
 API will return a 400 error." langchain-openai builds an assistant message
 from content and tool calls only, so ``ReasoningChatOpenAI`` puts the captured
 reasoning back (``attach_reasoning_content``) for a family whose settings ask
-for it (model_config_matrix.yaml: ``deepseek``).
+for it (model_config_matrix.yaml: ``deepseek``, ``glm-5.3``, ``glm-5.3-flash``,
+``gemma``).
 
 These tests pin:
 
@@ -202,6 +203,24 @@ class TestAttachReasoningContent:
         out = attach_reasoning_content([message], [{"role": "assistant"}])
         assert out[0]["reasoning_content"] == ""
 
+    def test_current_turn_only_stops_at_the_last_user_message(self):
+        history = [*_history(), _tool_turn("step two reasoning")]
+        payload = [
+            {"role": "system", "content": "System prompt."},
+            {"role": "user", "content": "Read the note."},
+            {"role": "assistant", "content": ""},
+            {"role": "tool", "content": "note text", "tool_call_id": "call_1"},
+            {"role": "assistant", "content": "Phase complete."},
+            {"role": "user", "content": "Continue."},
+            {"role": "assistant", "content": ""},
+        ]
+        out = attach_reasoning_content(history, payload, current_turn_only=True)
+        assert [m["reasoning_content"] for m in out if m["role"] == "assistant"] == [
+            "",
+            "",
+            "step two reasoning",
+        ]
+
     def test_length_mismatch_returns_the_payload_unchanged(self):
         payload = [{"role": "assistant", "content": "x"}]
         assert attach_reasoning_content(_history(), payload) is payload
@@ -312,6 +331,112 @@ async def test_two_step_tool_loop_sends_each_response_back(tmp_path, monkeypatch
         await llm.http_async_client.aclose()
 
 
+@pytest.mark.parametrize(
+    "model,provider,base_url,family_body",
+    [
+        # Z.ai's own endpoint: native reasoning_effort, plus "keep it".
+        (
+            "glm-5.3-flash",
+            "openai",
+            "https://zai-fixture.invalid/v1",
+            {"thinking": {"type": "enabled", "clear_thinking": False}},
+        ),
+        (
+            "openrouter/z-ai/glm-5.3",
+            "openrouter",
+            "https://openrouter-fixture.invalid/v1",
+            {"thinking": {"type": "enabled", "clear_thinking": False}},
+        ),
+    ],
+)
+def test_glm_requests_carry_earlier_reasoning(
+    tmp_path, monkeypatch, model, provider, base_url, family_body
+):
+    captured = _capture(monkeypatch, _reply)
+    config = _load(
+        tmp_path,
+        model,
+        provider=provider,
+        api_key="fixture-key",
+        base_url=base_url,
+        max_retries=0,
+        streaming=False,
+    )
+    assert config.llm.replay_reasoning_content is True
+    llm = loader.create_llm(config.llm, limits=config.limits)
+    try:
+        assert llm.replay_reasoning_content is True
+        llm.bind_tools([_TOOL]).invoke(_history())
+        body = captured[0]
+        for key, value in family_body.items():
+            assert body[key] == value
+        assistants = [m for m in body["messages"] if m["role"] == "assistant"]
+        assert [m["reasoning_content"] for m in assistants] == [
+            "step one reasoning",
+            "",
+        ]
+    finally:
+        llm.http_client.close()
+
+
+def test_gemma_gets_its_reasoning_back_within_the_current_turn(tmp_path, monkeypatch):
+    """Google: keep thoughts between the function calls of one turn; its
+    template drops them at the next user message, so SRW sends "" there."""
+    captured = _capture(monkeypatch, _reply)
+    config = _load(
+        tmp_path,
+        "gemma-4-moe",
+        provider="openai",
+        api_key="fixture-key",
+        base_url="https://vllm-fixture.invalid/v1",
+        max_retries=0,
+        streaming=False,
+    )
+    llm = loader.create_llm(config.llm, limits=config.limits)
+    try:
+        assert llm.replay_reasoning_content is True
+        assert llm.replay_current_turn_only is True
+        bound = llm.bind_tools([_TOOL])
+        bound.invoke(_history()[:4])  # system, user, tool-call turn, its result
+        bound.invoke(_history())  # ... then SRW's own turn and the next input
+        in_loop, next_turn = captured
+
+        def sent(body):
+            return [
+                m["reasoning_content"]
+                for m in body["messages"]
+                if m["role"] == "assistant"
+            ]
+
+        assert in_loop["chat_template_kwargs"] == {"enable_thinking": True}
+        assert sent(in_loop) == ["step one reasoning"]
+        assert sent(next_turn) == ["", ""]
+    finally:
+        llm.http_client.close()
+
+
+def test_a_job_can_turn_the_glm_replay_off(tmp_path, monkeypatch):
+    """The off switch stops the replay; Z.ai's keep flag is a family param."""
+    captured = _capture(monkeypatch, _reply)
+    config = _load(
+        tmp_path,
+        "glm-5.3-flash",
+        provider="openai",
+        api_key="fixture-key",
+        base_url="https://zai-fixture.invalid/v1",
+        max_retries=0,
+        streaming=False,
+        replay_reasoning_content=False,
+    )
+    llm = loader.create_llm(config.llm, limits=config.limits)
+    try:
+        assert llm.replay_reasoning_content is False
+        llm.bind_tools([_TOOL]).invoke(_history())
+        assert all("reasoning_content" not in m for m in captured[0]["messages"])
+    finally:
+        llm.http_client.close()
+
+
 def test_a_job_can_turn_the_replay_off(tmp_path, monkeypatch):
     captured = _capture(monkeypatch, _reply)
     config = _deepseek_config(tmp_path, streaming=False, replay_reasoning_content=False)
@@ -326,7 +451,7 @@ def test_a_job_can_turn_the_replay_off(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "model", ["gpt-oss-120b", "kimi-k3", "qwen/qwen3.8-max", "grok-4.7", "glm-5.3"]
+    "model", ["gpt-oss-120b", "kimi-k3", "qwen/qwen3.8-max", "grok-4.7", "glm-5.2"]
 )
 def test_other_families_send_no_reasoning(tmp_path, monkeypatch, model):
     """Family-gated, and an explicit ``true`` cannot arm a family without it."""
@@ -402,16 +527,29 @@ class TestFamilySetting:
             ("deepseek-flash", "deepseek-v4.1-flash"),
             ("deepseek-v4-pro", "deepseek"),
             ("deepseek/deepseek-v4-flash", "deepseek"),
+            ("glm-5.3", "glm-5.3"),
+            ("z-ai/glm-5.3-flash", "glm-5.3-flash"),
+            ("openrouter/z-ai/glm-5.3-flash", "glm-5.3-flash"),
+            ("gemma-4-moe", "gemma"),
+            ("RedHatAI/gemma-4-31B-it-FP8-Dynamic", "gemma"),
         ],
     )
-    def test_deepseek_has_it(self, model, family):
+    def test_these_families_have_it(self, model, family):
         assert family_of(model) == family
         assert loader.resolve_model_settings(model)["replay_reasoning_content"] is True
         assert loader.replays_reasoning_content(model) is True
 
     @pytest.mark.parametrize(
         "model",
-        ["gpt-oss-120b", "kimi-k3", "qwen/qwen3.8-max", "grok-4.7", "gpt-5.5", ""],
+        [
+            "gpt-oss-120b",
+            "kimi-k3",
+            "qwen/qwen3.8-max",
+            "grok-4.7",
+            "gpt-5.5",
+            "z-ai/glm-5.2",
+            "",
+        ],
     )
     def test_no_other_family_has_it(self, model):
         assert loader.replays_reasoning_content(model) is False
@@ -478,6 +616,22 @@ class TestTokenCounts:
         deepseek = get_token_counter("deepseek-flash")(messages)
         other = get_token_counter("gpt-oss-120b")(messages)
         assert deepseek - other > 1000
+
+    def test_gemma_counts_it_only_in_the_current_turn(self):
+        """What attach_reasoning_content sends is what the counters count."""
+        in_loop = [HumanMessage(content="hi"), _tool_turn(self.REASONING)]
+        next_turn = [*in_loop, HumanMessage(content="and now?")]
+        gemma = get_token_counter("gemma-4-moe")
+        other = get_token_counter("gpt-oss-120b")
+        assert gemma(in_loop) - other(in_loop) > 1000
+        assert gemma(next_turn) == other(next_turn)
+        # GLM keeps every turn's reasoning.
+        glm = get_token_counter("glm-5.3-flash")
+        assert glm(next_turn) - other(next_turn) > 1000
+        approx = count_tokens_approximate(
+            next_turn, count_reasoning=True, reasoning_current_turn_only=True
+        )
+        assert approx == count_tokens_approximate(next_turn)
 
 
 # ---------------------------------------------------------------------------

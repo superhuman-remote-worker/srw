@@ -1109,6 +1109,25 @@ def replays_reasoning_content(model: str) -> bool:
         return False
 
 
+def replays_current_turn_reasoning_only(model: str) -> bool:
+    """Whether ``model``'s replay stops at the last user message.
+
+    The family setting ``replay_reasoning_scope: current_turn``, for a chat
+    template that renders a model turn's thought only after the latest user
+    message (Gemma 4). The reasoning of earlier turns is then sent as ``""``
+    and not counted: the model never sees it, and counting it would make the
+    request look larger than it is.
+    """
+    if not replays_reasoning_content(model):
+        return False
+    try:
+        return resolve_model_settings(model).get("replay_reasoning_scope") == (
+            "current_turn"
+        )
+    except Exception:  # an unreadable matrix must not fail a client or a count
+        return False
+
+
 def bundled_settings_for_family(family: str, name: str) -> Any:
     """File-resolved settings leaf for <family> (default ⊕ family), ignoring DB
     overrides. ``name`` may be a dotted path into limits (e.g.
@@ -5152,6 +5171,8 @@ def _create_openai_llm(
         config.model
     ):
         llm_kwargs["replay_reasoning_content"] = True
+        if replays_current_turn_reasoning_only(config.model):
+            llm_kwargs["replay_current_turn_only"] = True
 
     # Claude through the subscription proxy: without explicit breakpoints the
     # proxy marks the last message, which is the per-turn injection tail, and
@@ -5741,6 +5762,8 @@ def _create_openrouter_llm(
         config.model
     ):
         llm_kwargs["replay_reasoning_content"] = True
+        if replays_current_turn_reasoning_only(config.model):
+            llm_kwargs["replay_current_turn_only"] = True
 
     if tls_pin is not None:
         llm_kwargs["tls_pin"] = tls_pin

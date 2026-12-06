@@ -1011,6 +1011,16 @@ Sampling and reasoning follow [Z.ai's documented settings](https://docs.z.ai/gui
 Context limits can vary by OpenRouter provider; an explicit catalog context/output
 limit overrides the family values. Adding a family does not create a catalog row.
 
+Both families send the model's earlier reasoning back (`replay_reasoning_content:
+true`, see DeepSeek V4 below) and ask Z.ai to keep it with
+`thinking.clear_thinking: false`. Z.ai's
+[thinking guide](https://docs.z.ai/guides/capabilities/thinking-mode) says
+"thinking blocks should be explicitly preserved and returned together with the
+tool results", and its standard API drops earlier reasoning for models before
+GLM-5.4 unless asked not to. Measured through OpenRouter on 2026-12-06 (served by
+Z.AI, Wafer and Decart): the reasoning sent back reaches the prompt, in a tool loop
+and after a new user message alike. Z.ai's direct API was not measured.
+
 ## Meta Muse Spark 1.3
 
 The `muse-spark-1.3` family supplies worker/chat/persona prompts, image input,
@@ -1205,10 +1215,19 @@ SRW wrote itself is sent with an empty `reasoning_content`.
 The reasoning sent back counts as input tokens. A job or an expert turns it off
 with `llm.replay_reasoning_content: false`. The setting can only be turned off
 this way, not on: a family without it never gets the field. OpenRouter documents
-`reasoning_content` as an alias of its own `reasoning` field on input. Other
+`reasoning_content` as an alias of its own `reasoning` field on input.
+
+Since 2026-12-06 `glm-5.3`, `glm-5.3-flash` (see Z.ai GLM-5.3 above) and `gemma`
+have the setting too. Gemma 4's chat template keeps the thoughts after the last
+user message and drops older ones itself, as Google asks: thoughts "must NOT be
+removed between the function calls" of one turn. So the family also sets
+`replay_reasoning_scope: current_turn`: only the assistant turns after the last
+user message get their reasoning back, and only those are counted, because the
+template renders nothing else. vLLM reads `reasoning_content` and `reasoning`
+alike (measured on vLLM serving gemma-4-26B-A4B-it). Other
 families whose providers ask for the same (Kimi K3, Qwen with
-`preserve_thinking`, GLM with `clear_thinking: false`, MiniMax) do not have the
-setting yet; each needs one live check first.
+`preserve_thinking`, older GLM models, MiniMax) do not have the setting yet; each
+needs one live check first.
 
 The family also sets `send_max_tokens: true`: the output cap goes out as
 `max_tokens`. The client library sends it as `max_completion_tokens`, and

@@ -109,10 +109,15 @@ WORKER_SCENARIOS = [s for s in SCENARIOS if s.startswith("worker")]
 # in the memory and knowledge store records).
 CONTEXT_ONLY_SCENARIOS = {"worker-memory-churn"}
 
-_GEMMA_GEN_PROMPT = (
-    "after tool results the Gemma 4 generation prompt opens a thought channel "
-    "('<|channel>thought'), and the replayed model turn has none because SRW "
-    "does not send reasoning_content back"
+# Gemma gets its reasoning back (replay_reasoning_content), so the replayed
+# model turn now carries the thought the generation prompt opened: the strict
+# gemma-4 check no longer breaks on every tool step and is a gate again.
+_GEMMA_NEW_TURN = (
+    "intrinsic: Gemma 4's template renders a model turn's thought only after "
+    "the latest user message, so turn two re-renders turn one's tool loop "
+    "without its thoughts. Google asks for exactly that: strip earlier turns' "
+    "thoughts, keep them between the function calls of one turn, which is why "
+    "SRW sends them back (replay_reasoning_content)"
 )
 _GEMMA_TURN_CLOSE = (
     "Gemma 4 closes a model turn that has visible text with <turn|> only when "
@@ -128,20 +133,12 @@ _MINIMAX_GEN_PROMPT = (
 )
 INTRINSIC_CAUSES = {
     **{
-        (scenario, "gemma-4"): (
-            f"intrinsic: {_GEMMA_GEN_PROMPT}; and {_GEMMA_TURN_CLOSE} "
-            "(gemma-4-history isolates the second)"
-        )
+        (scenario, family): f"intrinsic: {_GEMMA_TURN_CLOSE}"
         for scenario in WORKER_SCENARIOS
+        for family in ("gemma-4", "gemma-4-history")
     },
-    ("session-two-turns", "gemma-4"): (
-        f"intrinsic: {_GEMMA_GEN_PROMPT}; only the generation-prompt tail of "
-        "request N differs (gemma-4-history passes)"
-    ),
-    **{
-        (scenario, "gemma-4-history"): f"intrinsic: {_GEMMA_TURN_CLOSE}"
-        for scenario in WORKER_SCENARIOS
-    },
+    ("session-two-turns", "gemma-4"): _GEMMA_NEW_TURN,
+    ("session-two-turns", "gemma-4-history"): _GEMMA_NEW_TURN,
     **{(scenario, "minimax-m2"): _MINIMAX_GEN_PROMPT for scenario in SCENARIOS},
     ("session-two-turns", "qwen3.6"): (
         "intrinsic: Qwen3.6 renders the <think></think> wrapper only on "
@@ -160,8 +157,9 @@ INTRINSIC_CAUSES = {
 
 # The strict check of these families already breaks on (almost) every pair of
 # the injection-free control, so it cannot separate injection breaks; their
-# *-history family is the injection gate.
-SATURATED = {"gemma-4", "minimax-m2"}
+# *-history family is the injection gate. (gemma-4 left this set when Gemma got
+# its reasoning back.)
+SATURATED = {"minimax-m2"}
 
 
 def _case(scenario: str, variant: str, family: str):

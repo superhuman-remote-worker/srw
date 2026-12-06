@@ -216,7 +216,9 @@ async def test_serialized_request(
         else:
             assert body.get("reasoning_effort") == expected
             assert "reasoning" not in body
-        assert "thinking" not in body
+        # Thinking stays on (it cannot be turned off) and Z.ai keeps earlier
+        # reasoning, which SRW sends back (replay_reasoning_content).
+        assert body["thinking"] == {"type": "enabled", "clear_thinking": False}
         if model.endswith("flash"):
             assert body["messages"][0]["content"][1]["type"] == "image_url"
     finally:
