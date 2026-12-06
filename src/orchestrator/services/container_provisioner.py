@@ -120,6 +120,7 @@ from orchestrator.services.stateless_workspace_gate import thread_metadata_objec
 from orchestrator.services.managed_repository_process_retirement import (
     retire_managed_repository_processes,
 )
+from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
 from orchestrator.services.sandbox_workspace_settings import (
     SandboxImagePolicy,
     SandboxPodProfile,
@@ -9373,8 +9374,15 @@ class ContainerProvisioner:
         expected_runtime_incarnation: str,
         intent_generation: int | None = None,
         _recovery_receipt: ContainerRecoveryCleanup | None = None,
+        respect_job_end_hold: bool = False,
     ) -> WorkspaceCleanupOutcome:
-        """Idempotently reconcile one durable cleanup intent to settlement."""
+        """Idempotently reconcile one durable cleanup intent to settlement.
+
+        ``respect_job_end_hold`` is the background clean-up's: it leaves a
+        finished job's intent to the request that ended the job while that
+        request holds it for its snapshot read. The request itself, and every
+        other explicit owner, reconciles without it.
+        """
 
         if self._db is None or not self._k8s_available:
             return _WORKSPACE_CLEANUP_RETRYABLE
@@ -9388,7 +9396,60 @@ class ContainerProvisioner:
                 expected_runtime_incarnation=expected_runtime_incarnation,
                 intent_generation=intent_generation,
                 _recovery_receipt=_recovery_receipt,
+                respect_job_end_hold=respect_job_end_hold,
             )
+
+    async def _job_end_snapshot_hold_blocks(
+        self,
+        owner: WorkspaceOwner,
+        intent: Mapping[str, Any],
+    ) -> bool:
+        """Whether the request that ended the job still holds its workspace.
+
+        Read under the mutation guard, so a clean-up that listed the intent
+        before the request took its lease still leaves it. An answer that
+        cannot be read leaves the intent for a later pass.
+        """
+
+        is_held = getattr(type(self._db), "job_end_workspace_cleanup_is_held", None)
+        if not callable(is_held):
+            return False
+        runtime = intent.get("runtime_incarnation")
+        generation = intent.get("intent_generation")
+        try:
+            held = await is_held(self._db, str(intent.get("id")))
+        except Exception:
+            logger.warning(
+                "Workspace cleanup of job %s (runtime %s, generation %s) waits "
+                "for a later pass: whether the request that ended the job still "
+                "holds the workspace could not be read",
+                owner.id,
+                runtime,
+                generation,
+                exc_info=True,
+            )
+            return True
+        if held is True:
+            logger.info(
+                "Workspace cleanup of job %s (runtime %s, generation %s) is left "
+                "to the request that ended the job: it still holds the workspace "
+                "for its snapshot",
+                owner.id,
+                runtime,
+                generation,
+            )
+            return True
+        if held is False:
+            return False
+        logger.warning(
+            "Workspace cleanup of job %s (runtime %s, generation %s) waits for a "
+            "later pass: whether the request that ended the job still holds the "
+            "workspace could not be read",
+            owner.id,
+            runtime,
+            generation,
+        )
+        return True
 
     async def _reconcile_workspace_cleanup_intent_guarded(
         self,
@@ -9397,6 +9458,7 @@ class ContainerProvisioner:
         expected_runtime_incarnation: str,
         intent_generation: int | None = None,
         _recovery_receipt: ContainerRecoveryCleanup | None = None,
+        respect_job_end_hold: bool = False,
     ) -> WorkspaceCleanupOutcome:
         """Reconcile after taking the dedicated cross-replica mutation guard."""
 
@@ -9456,6 +9518,12 @@ class ContainerProvisioner:
                 "superseded", int(intent["intent_generation"])
             )
         if str(intent.get("target_disposition") or "") == "ambiguous":
+            return _WORKSPACE_CLEANUP_RETRYABLE
+        if (
+            respect_job_end_hold
+            and owner.kind == "job"
+            and await self._job_end_snapshot_hold_blocks(owner, intent)
+        ):
             return _WORKSPACE_CLEANUP_RETRYABLE
 
         if (
@@ -10005,6 +10073,7 @@ class ContainerProvisioner:
                     owner,
                     expected_runtime_incarnation=str(intent["runtime_incarnation"]),
                     intent_generation=int(intent["intent_generation"]),
+                    respect_job_end_hold=True,
                 )
             else:
                 outcome = await self.reconcile_ide_cleanup_intent(
@@ -11883,6 +11952,23 @@ class ContainerProvisioner:
             ),
         )
 
+    def _job_end_snapshot_hold(
+        self,
+        owner: WorkspaceOwner,
+        identity: WorkspaceTeardownIdentity,
+    ) -> JobEndSnapshotHold | None:
+        """The hold of a job's captured teardown on its cleanup intent.
+
+        None for a Session, for a teardown without an exact Pod UID, or
+        without a database: those take no hold.
+        """
+
+        if owner.kind != "job" or identity.pod_uid is None or self._db is None:
+            return None
+        return JobEndSnapshotHold(
+            self._db, job_id=owner.id, runtime_incarnation=str(identity.pod_uid)
+        )
+
     async def release_workspace(
         self,
         owner: "WorkspaceOwner",
@@ -11946,21 +12032,29 @@ class ContainerProvisioner:
             )
 
         if teardown_identity is not None:
-            return await self._release_captured_workspace(
-                owner,
-                teardown_identity,
-                reclaim_volume=reclaim_volume,
-                require_snapshot=require_snapshot,
-                expected_runtime_incarnation=expected_runtime_incarnation,
-                expected_host_key_fingerprint=expected_host_key_fingerprint,
-                on_snapshot_captured=on_snapshot_captured,
-                capture_snapshot=capture_snapshot,
-                strict_terminal_snapshot=strict_terminal_snapshot,
-                terminal_snapshot_generation=terminal_snapshot_generation,
-                terminal_snapshot_created_at=terminal_snapshot_created_at,
-                strict=strict,
-                exact_absence_timeout_seconds=exact_absence_timeout_seconds,
-            )
+            # A finished job's request holds its workspace from the clean-up
+            # while it reads the snapshot, and puts the hold back on return.
+            job_end_hold = self._job_end_snapshot_hold(owner, teardown_identity)
+            try:
+                return await self._release_captured_workspace(
+                    owner,
+                    teardown_identity,
+                    reclaim_volume=reclaim_volume,
+                    require_snapshot=require_snapshot,
+                    expected_runtime_incarnation=expected_runtime_incarnation,
+                    expected_host_key_fingerprint=expected_host_key_fingerprint,
+                    on_snapshot_captured=on_snapshot_captured,
+                    capture_snapshot=capture_snapshot,
+                    strict_terminal_snapshot=strict_terminal_snapshot,
+                    terminal_snapshot_generation=terminal_snapshot_generation,
+                    terminal_snapshot_created_at=terminal_snapshot_created_at,
+                    strict=strict,
+                    exact_absence_timeout_seconds=exact_absence_timeout_seconds,
+                    job_end_hold=job_end_hold,
+                )
+            finally:
+                if job_end_hold is not None:
+                    await job_end_hold.close()
 
         if expected_runtime_incarnation is not None:
             # Shell retirement and archive are two separate network effects.
@@ -12277,6 +12371,7 @@ class ContainerProvisioner:
         terminal_snapshot_created_at: str | None,
         strict: bool,
         exact_absence_timeout_seconds: float,
+        job_end_hold: JobEndSnapshotHold | None = None,
     ) -> bool:
         """Release only the Kubernetes objects captured in an S36 intent."""
 
@@ -12303,6 +12398,8 @@ class ContainerProvisioner:
                 or not self._snapshot_service.is_available
             ):
                 return False
+            if job_end_hold is not None:
+                await job_end_hold.start()
             (
                 snapshot_captured,
                 _,
@@ -12378,6 +12475,8 @@ class ContainerProvisioner:
                                 "expected_runtime_incarnation": identity.pod_uid,
                             }
                         )
+                    if job_end_hold is not None:
+                        await job_end_hold.start()
                     try:
                         captured = bool(
                             await self._snapshot_service.capture_vm_snapshot(

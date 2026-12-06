@@ -207,6 +207,7 @@ def _assert_exact_workspace_delete(
         owner,
         expected_runtime_incarnation=runtime_uid,
         intent_generation=7,
+        respect_job_end_hold=True,
     )
     container.delete_workspace.assert_not_awaited()
     container.delete_workspace_with_outcome.assert_not_awaited()
@@ -2631,6 +2632,7 @@ class TestReapOrphans:
             WorkspaceOwner.job("jdone"),
             expected_runtime_incarnation=("11111111-1111-4111-8111-111111111111"),
             intent_generation=7,
+            respect_job_end_hold=True,
         )
         container._delete_pvc.assert_not_awaited()
         container._delete_service.assert_not_awaited()

@@ -110,6 +110,10 @@ from orchestrator.database.container_startup_stage import (
     WorkspaceCreationView,
     public_workspace_creation_view,
 )
+from orchestrator.database.job_end_snapshot_hold import (
+    JobEndCleanupHoldWrite,
+    job_end_snapshot_hold_sql,
+)
 
 from orchestrator.services.datasource_policy_errors import (
     DatasourcePolicyError as DatasourcePolicyError,
@@ -23456,11 +23460,18 @@ class PostgresDB:
             # shell for that runtime, the explicit owner (End, Delete or
             # Resume retrying the marker) holds it: deleting the Pod first
             # would destroy the only object that can produce those proofs.
+            #
+            # The request that ended a job holds that job's intent while it
+            # reads the job's snapshot (``job_end_snapshot_hold_sql``):
+            # deleting the Pod first would cut the read off and lose the home
+            # folder. The clean-up's guarded reconcile reads the same
+            # predicate again under the mutation guard.
             rows = await conn.fetch(
                 "SELECT * FROM managed_repository_workspace_cleanup_intents "
                 "AS intent WHERE intent.settled_at IS NULL "
                 "AND intent.intent_generation > $1 "
                 "AND intent.next_attempt_at <= now() "
+                f"AND NOT {job_end_snapshot_hold_sql('intent')} "
                 "AND NOT EXISTS (SELECT 1 FROM threads AS owner "
                 "WHERE intent.owner_kind = 'thread' "
                 "AND intent.scope = 'workspace_container' "
@@ -23482,6 +23493,127 @@ class PostgresDB:
                 limit,
             )
         return [dict(row) for row in rows]
+
+    async def hold_job_end_workspace_cleanup(
+        self,
+        job_id: str,
+        *,
+        runtime_incarnation: str,
+        hold_seconds: int,
+    ) -> JobEndCleanupHoldWrite | None:
+        """Hold a finished job's cleanup intent for the request's snapshot read.
+
+        Moves ``eligible_after`` of the job's unsettled ``workspace_container``
+        intent for this runtime, admitted by the terminal-status trigger, to
+        at least ``hold_seconds`` from now; it never moves it back. The write
+        takes only the row's own lock, never the workspace mutation guard.
+        None for a malformed argument or when no such intent exists.
+        """
+
+        try:
+            owner_uuid = UUID(str(job_id))
+            runtime = _canonical_uuid_text(
+                runtime_incarnation, label="job-end cleanup hold runtime"
+            )
+        except (TypeError, ValueError, RuntimeError):
+            return None
+        if (
+            isinstance(hold_seconds, bool)
+            or not isinstance(hold_seconds, int)
+            or hold_seconds < 1
+            or hold_seconds > 3600
+        ):
+            return None
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                "WITH current AS ("
+                f"SELECT intent.id, {job_end_snapshot_hold_sql('intent')} "
+                "AS was_held "
+                "FROM managed_repository_workspace_cleanup_intents AS intent "
+                "WHERE intent.owner_kind = 'job' AND intent.owner_id = $1 "
+                "AND intent.scope = 'workspace_container' "
+                "AND intent.runtime_incarnation = $2::uuid "
+                "AND intent.settled_at IS NULL "
+                "AND intent.lifecycle_fingerprint ->> 'admitted_by' = "
+                "'terminal_owner_transition' "
+                "FOR UPDATE) "
+                "UPDATE managed_repository_workspace_cleanup_intents AS intent "
+                "SET eligible_after = GREATEST(intent.eligible_after, "
+                "now() + make_interval(secs => $3)) "
+                "FROM current WHERE intent.id = current.id "
+                "RETURNING intent.eligible_after AS held_until, current.was_held",
+                owner_uuid,
+                runtime,
+                hold_seconds,
+            )
+        if row is None:
+            return None
+        return JobEndCleanupHoldWrite(
+            held_until=row["held_until"], was_held=bool(row["was_held"])
+        )
+
+    async def release_job_end_workspace_cleanup_hold(
+        self,
+        job_id: str,
+        *,
+        runtime_incarnation: str,
+        held_until: datetime,
+    ) -> bool:
+        """Put the request's hold back once its teardown has returned.
+
+        Only while the intent still carries this request's last lease
+        (``held_until``): a hold another request has renewed since is left
+        alone. Afterwards the hold predicate is FALSE for this admission, so
+        the clean-up's next pass takes over a teardown the request left
+        unfinished.
+        """
+
+        try:
+            owner_uuid = UUID(str(job_id))
+            runtime = _canonical_uuid_text(
+                runtime_incarnation, label="job-end cleanup hold runtime"
+            )
+        except (TypeError, ValueError, RuntimeError):
+            return False
+        if not isinstance(held_until, datetime):
+            return False
+        async with self.acquire() as conn:
+            released = await conn.fetchval(
+                "UPDATE managed_repository_workspace_cleanup_intents AS intent "
+                "SET eligible_after = GREATEST(now(), "
+                "intent.next_attempt_at + interval '1 millisecond') "
+                "WHERE intent.owner_kind = 'job' AND intent.owner_id = $1 "
+                "AND intent.scope = 'workspace_container' "
+                "AND intent.runtime_incarnation = $2::uuid "
+                "AND intent.settled_at IS NULL "
+                "AND intent.eligible_after = $3 "
+                "RETURNING intent.id",
+                owner_uuid,
+                runtime,
+                held_until,
+            )
+        return released is not None
+
+    async def job_end_workspace_cleanup_is_held(self, intent_id: str) -> bool | None:
+        """Whether the request that ended a job holds this cleanup intent.
+
+        None for a malformed id or an intent that does not exist.
+        """
+
+        try:
+            intent_uuid = UUID(str(intent_id))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                f"SELECT {job_end_snapshot_hold_sql('intent')} AS held "
+                "FROM managed_repository_workspace_cleanup_intents AS intent "
+                "WHERE intent.id = $1",
+                intent_uuid,
+            )
+        if row is None:
+            return None
+        return bool(row["held"])
 
     async def claim_managed_repository_workspace_cleanup_intent(
         self,
