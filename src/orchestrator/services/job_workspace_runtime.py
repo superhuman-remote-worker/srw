@@ -26,8 +26,6 @@ import os
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Optional, Protocol
 
-from fastapi import HTTPException
-
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 from shared.backend_kinds import LITE_BACKENDS
 from shared.workspace_contract import (
@@ -222,6 +220,11 @@ def resolve_requested_job_execution_lane(
     ``None`` is preserved unless a capable omitted root opts into defaulting,
     so Postgres can still distinguish authoritative child-lane inheritance.
     """
+    # Imported here, not at module level: the database layer imports this
+    # module (for job_needs_vm) and must import without FastAPI
+    # (tests/test_database_layer_imports_without_fastapi.py).
+    from fastapi import HTTPException
+
     container_provisioner = dependencies.workspace_provisioner
     same_cluster_vm = needs_vm and dependencies.vm_workspaces_on_pod_network()
     if needs_vm and not same_cluster_vm:
