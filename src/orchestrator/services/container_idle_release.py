@@ -12,8 +12,9 @@ run in a fixed order, each only after the one before it succeeded:
 2. identity: the exact Pod, its address and its SSH host key, and no
    volume: the Pod must be the one the record names (its UID); the address
    and host key are the ones a fresh attestation of that Pod reads;
-3. quiesce: once the snapshot store has answered, the user's processes
-   stop and the credentials go
+3. quiesce: once the snapshot store has answered and then, as the last read
+   before it, the record is still the authority, the user's processes stop
+   and the credentials go
    (:func:`~orchestrator.services.job_workspace_quiesce.quiesce_job_workspace`);
 4. capture: a strict snapshot of ``/home/agent-host`` from that Pod, which
    asks the authority before it reads and before it publishes;
@@ -451,6 +452,13 @@ class ContainerIdleReleaseService:
         if identity.pvc_uid is not None:
             return await self._abandon(job_id, record, "has_volume", durations)
 
+        # A store that does not answer would fail the capture only after the
+        # quiesce had stopped the job's processes: it is asked first, before
+        # the authority read, so that the authority read stays the last step
+        # before the quiesce.
+        if not await self._store_answers(job_id, entity_type="jobs")():
+            return await self._abandon(job_id, record, "store_unreachable", durations)
+
         # The quiesce stops a person's processes: it runs only while the
         # record is still the authority.
         try:
@@ -467,10 +475,6 @@ class ContainerIdleReleaseService:
         if not allowed:
             reason = await self._stopped_reason(job_id, record, authority=False)
             return await self._abandon(job_id, record, reason, durations)
-        # A store that does not answer would fail the capture only after the
-        # quiesce had stopped the job's processes: it is asked first.
-        if not await self._store_answers(job_id, entity_type="jobs")():
-            return await self._abandon(job_id, record, "store_unreachable", durations)
         started = time.monotonic()
         quiesced = await quiesce_job_workspace(
             host=identity.pod_ip,

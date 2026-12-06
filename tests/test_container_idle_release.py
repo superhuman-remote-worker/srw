@@ -152,6 +152,7 @@ class World:
         # The release's reads of the snapshot store, and the error they raise.
         self.manifest_reads: list[tuple[str, str, bool]] = []
         self.manifest_error: BaseException | None = None
+        self.during_manifest_read = None
         self.verify_answer = (True, "ok")
         # The checksum the stored manifest names.
         self.manifest_checksum = CHECKSUM
@@ -271,6 +272,8 @@ class FakeSnapshots:
     ):
         # Not in ``world.calls``: the order of the other steps stays as it is.
         self.world.manifest_reads.append((job_id, entity_type, raise_unreachable))
+        if self.world.during_manifest_read is not None:
+            self.world.during_manifest_read()
         if self.world.manifest_error is not None:
             raise self.world.manifest_error
         return None
@@ -578,7 +581,9 @@ def test_a_job_is_not_quiesced_while_the_store_does_not_answer(world, caplog):
     assert world.quiesce_calls == []
     assert "capture" not in world.calls
     assert world.manifest_reads == [(JOB_ID, "jobs", True)]
-    assert world.calls == AFTER_IDENTITY + ["authority", "abandon"]
+    # The store is asked before the authority: neither was read.
+    assert world.authority_calls == []
+    assert world.calls == AFTER_IDENTITY + ["abandon"]
     # Nothing was timed: the quiesce never ran.
     assert world.abandoned == [("store_unreachable", {})]
     assert world.context["last_idle_release"]["reason"] == "store_unreachable"
@@ -595,6 +600,26 @@ def test_a_job_whose_store_answers_is_quiesced_as_before(world):
         {"host": POD_IP, "port": 30022, "host_key_fingerprint": FINGERPRINT}
     ]
     assert world.abandoned == []
+
+
+def test_the_authority_is_read_after_the_store_and_last_before_the_quiesce(world):
+    # The quiesce stops a person's processes: no read that may take long
+    # comes between the authority read and the quiesce.
+    calls_at_the_store_read = []
+    world.during_manifest_read = lambda: calls_at_the_store_read.append(
+        list(world.calls)
+    )
+
+    outcome = run(service_for(world).release_job(JOB_ID))
+
+    assert outcome == ReleaseOutcome("released", "ok")
+    # The one store read came after the identity, before the authority read.
+    assert calls_at_the_store_read == [AFTER_IDENTITY]
+    # The authority read is the step right before the quiesce.
+    assert world.calls[: len(AFTER_IDENTITY) + 2] == AFTER_IDENTITY + [
+        "authority",
+        "quiesce",
+    ]
 
 
 # --- every reason a release is dropped ----------------------------------------
