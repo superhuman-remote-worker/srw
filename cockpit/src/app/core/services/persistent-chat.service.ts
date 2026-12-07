@@ -3472,9 +3472,7 @@ export class PersistentChatService {
       // Asleep with a wake under way or a release held (a reload or remount
       // during one included): it ends without a frame, so follow it. Plain
       // asleep changes only on a message, which follows it itself, or SSH.
-      const containerState = this.containerLifecycle()?.state;
-      if (this.threadStatus() === 'suspended' &&
-          (containerState === 'waking' || containerState === 'release_held')) {
+      if (this._asleepWorkspaceComingBackOrHeld()) {
         this._followAsleepSession(threadId, { readNow: false });
       }
       return thread;
@@ -3977,17 +3975,26 @@ export class PersistentChatService {
     }
   }
 
+  /** A container Session asleep whose workspace is coming back or whose
+   *  release is held: it leaves that state without a frame. */
+  private _asleepWorkspaceComingBackOrHeld(): boolean {
+    const state = this.containerLifecycle()?.state;
+    return this.threadStatus() === 'suspended' && (state === 'waking' || state === 'release_held');
+  }
+
   /**
    * Follow an asleep Session that will wake without a frame: read it every
-   * watchdog interval while it still says suspended. Started by a send it
-   * accepted (`readNow`: read at once) and by a read that finds it waking
-   * or its release held (the next read after an interval). A stateless
-   * Session falls asleep without a terminal frame, and a message kept behind
-   * an idle release past its point of no return (a held one included)
-   * leaves the row suspended until the release finishes. The watchdog does
-   * not read a suspended Session. Stops on any other status (the watchdog
-   * reads from there), on a switch, a close, the terminal latch or a 404
-   * (see _readThreadMeta); disconnect() cancels it. One runs at a time.
+   * watchdog interval while it is asleep with its workspace coming back or
+   * its release held. Started by a send it accepted (`readNow`: one read at
+   * once) and by a read that finds it so (the next read after an interval).
+   * A stateless Session falls asleep without a terminal frame, and a message
+   * kept behind an idle release past its point of no return (a held one
+   * included) leaves the row suspended until the release finishes. The
+   * watchdog does not read a suspended Session. Any other read result stops
+   * it: awake (the watchdog reads from there), plain asleep, no container
+   * view (VM, pinned) or a 404 (see _readThreadMeta); so do a switch, a
+   * close and the terminal latch. A read that fails otherwise is tried again
+   * at the same interval. disconnect() cancels it. One runs at a time.
    */
   private _followAsleepSession(threadId: string, opts: { readNow: boolean }): void {
     const generation = this.connectGeneration;
@@ -4017,12 +4024,20 @@ export class PersistentChatService {
     const read = async (): Promise<void> => {
       follower.timer = null;
       if (!following()) return end();
-      await this.loadThreadMeta(threadId, generation, { fresh: true, lifecycleOnly: true });
-      if (following() && this.threadStatus() === 'suspended') schedule();
+      const observation = await this.loadThreadMeta(threadId, generation, {
+        fresh: true,
+        lifecycleOnly: true,
+      });
+      // null while still following: the read failed (a 404 has already
+      // stopped it), so nothing new was learned; try again while asleep.
+      const again = observation === null
+        ? this.threadStatus() === 'suspended'
+        : this._asleepWorkspaceComingBackOrHeld();
+      if (following() && again) schedule();
       else end();
     };
     if (opts.readNow) void read();
-    else if (viewed() && this.threadStatus() === 'suspended') schedule();
+    else if (viewed() && this._asleepWorkspaceComingBackOrHeld()) schedule();
     else end();
   }
 
