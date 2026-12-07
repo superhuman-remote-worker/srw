@@ -49,11 +49,12 @@ mark a release can be cancelled (by a snapshot store that does not answer,
 a Pod that is not the exact live one its marker names, or the feature
 switched off), which leaves the Session as it was; a Session whose Pod is not
 live is not begun at all, and neither is one whose home folder is larger than
-the snapshot store accepts (measured before anything is written; such a
-Session stays warm). After the mark a failed step is retried by the next
-sweeper pass, also with the feature switched off (the switch means "begin no
-new release"), and End or Delete can take the release over; a release past
-its mark that keeps not finishing is reported to the operator.
+the snapshot store accepts or holds an entry the capture cannot read
+(measured before anything is written; such a Session stays warm). After the
+mark a failed step is retried by the next sweeper pass, also with the feature
+switched off (the switch means "begin no new release"), and End or Delete can
+take the release over; a release past its mark that keeps not finishing is
+reported to the operator.
 """
 
 from __future__ import annotations
@@ -92,7 +93,10 @@ from orchestrator.services.container_provisioner import (
     WorkspaceTeardownIdentity,
 )
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
-from orchestrator.services.snapshot_service import _snapshot_archive_max_bytes
+from orchestrator.services.snapshot_service import (
+    HomeMeasurement,
+    _snapshot_archive_max_bytes,
+)
 from orchestrator.services.thread_retirement import (
     idle_release_stop_reason,
     reconcile_stateless_thread_retirement,
@@ -116,8 +120,10 @@ class ReleaseOutcome:
 
 
 # A fresh release of a Session whose home folder does not fit the snapshot
-# store is not begun (the outcome's reason).
+# store, or holds an entry the capture cannot read, is not begun (the
+# outcome's reasons).
 TOO_LARGE = "too_large"
+UNREADABLE = "unreadable"
 #: The most Sessions each of the in-memory records below remembers, as the
 #: sweeper's offer list (``session_attention.IDLE_RELEASE_OFFERS_CAPACITY``).
 IDLE_RELEASE_MEMORY_CAPACITY = 1024
@@ -125,42 +131,42 @@ IDLE_RELEASE_MEMORY_CAPACITY = 1024
 PAST_MARK_REPORT_SECONDS = 3600.0
 
 
-class TooLargeMemo:
-    """The Sessions found too large to be released, each with the wait it was
-    measured in (``awaiting_user_since``).
+class FitRefusalMemo:
+    """The Sessions whose home folder the measurement refused (too large, or
+    holding an entry the capture cannot read), each with the wait it was
+    measured in (``awaiting_user_since``) and the reason.
 
     A Session is measured once per idle period: until its wait starts again
     (a turn, a message) it is skipped without being measured again. In
     memory only: after a restart it is measured once more. Nothing else
-    reads it. At most ``capacity`` Sessions, the least recently found
+    reads it. At most ``capacity`` Sessions, the least recently refused
     dropped first.
     """
 
     def __init__(self, capacity: int = IDLE_RELEASE_MEMORY_CAPACITY) -> None:
         self._capacity = capacity
-        self._since: OrderedDict[str, Any] = OrderedDict()
+        self._refusals: OrderedDict[str, tuple[Any, str]] = OrderedDict()
 
-    def remember(self, thread_id: str, since: Any) -> None:
+    def remember(self, thread_id: str, since: Any, reason: str) -> None:
         thread_id = str(thread_id)
-        self._since.pop(thread_id, None)
-        self._since[thread_id] = since
-        while len(self._since) > self._capacity:
-            self._since.popitem(last=False)
+        self._refusals.pop(thread_id, None)
+        self._refusals[thread_id] = (since, reason)
+        while len(self._refusals) > self._capacity:
+            self._refusals.popitem(last=False)
 
-    def still_too_large(self, thread_id: str, since: Any) -> bool:
-        """It was found too large in this same idle period."""
-        thread_id = str(thread_id)
-        return (
-            since is not None
-            and thread_id in self._since
-            and self._since[thread_id] == since
-        )
+    def refused(self, thread_id: str, since: Any) -> str | None:
+        """The reason it was refused in this same idle period; None when it
+        was not."""
+        refusal = self._refusals.get(str(thread_id))
+        if since is None or refusal is None or refusal[0] != since:
+            return None
+        return refusal[1]
 
     def forget(self, thread_id: str) -> None:
-        self._since.pop(str(thread_id), None)
+        self._refusals.pop(str(thread_id), None)
 
     def __len__(self) -> int:
-        return len(self._since)
+        return len(self._refusals)
 
 
 class PastMarkWatch:
@@ -312,7 +318,7 @@ class ContainerIdleReleaseService:
             maxsize=container_idle_release_max_per_tick()
         )
         self._queued: set[tuple[str, str]] = set()
-        self._too_large = TooLargeMemo()
+        self._fit_refusals = FitRefusalMemo()
         self._past_mark = PastMarkWatch()
         self._clock: Callable[[], float] = time.monotonic
 
@@ -889,12 +895,20 @@ class ContainerIdleReleaseService:
             # The read before the lock saw a release that is gone now: with
             # the switch off no new release is begun.
             return self._session_outcome(thread_id, "skipped", "switch_off", durations)
-        if pending is None and self._too_large.still_too_large(
-            thread_id, (thread or {}).get("awaiting_user_since")
-        ):
-            # Found too large in this same idle period: not measured again
-            # until its wait starts again.
-            return self._session_outcome(thread_id, "skipped", TOO_LARGE, durations)
+        refused = (
+            self._fit_refusals.refused(
+                thread_id, (thread or {}).get("awaiting_user_since")
+            )
+            if pending is None
+            else None
+        )
+        if refused is not None:
+            # Refused by its measurement in this same idle period: not
+            # measured again until its wait starts again, and its outcome is
+            # logged at DEBUG, so the idle period has one INFO line.
+            return self._session_outcome(
+                thread_id, "skipped", refused, durations, quiet=True
+            )
         if pending is None and await self._fresh_release_pod_not_live(
             thread_id, thread
         ):
@@ -904,11 +918,17 @@ class ContainerIdleReleaseService:
             return self._session_outcome(
                 thread_id, "skipped", "pod_not_live", durations
             )
-        if pending is None and await self._fresh_release_too_large(thread_id, thread):
-            # Its home folder would not fit the snapshot store: the capture
-            # would fail only after the point of no return. Nothing is
-            # written; the Session stays warm.
-            return self._session_outcome(thread_id, "skipped", TOO_LARGE, durations)
+        does_not_fit = (
+            await self._fresh_release_does_not_fit(thread_id, thread)
+            if pending is None
+            else None
+        )
+        if does_not_fit is not None:
+            # Its home folder holds an entry the capture cannot read, or would
+            # not fit the snapshot store: the capture would fail only after
+            # the point of no return. Nothing is written; the Session stays
+            # warm.
+            return self._session_outcome(thread_id, "skipped", does_not_fit, durations)
 
         started = time.monotonic()
         try:
@@ -1112,23 +1132,26 @@ class ContainerIdleReleaseService:
             return True
         return authority != "exact_live"
 
-    async def _fresh_release_too_large(
+    async def _fresh_release_does_not_fit(
         self, thread_id: str, thread: dict | None
-    ) -> bool:
-        """The home folder a capture would archive is larger than the
-        snapshot store accepts (``SNAPSHOT_MAX_SIZE_GB``).
+    ) -> str | None:
+        """Why the home folder a capture would archive does not fit the
+        snapshot: :data:`UNREADABLE` when it holds an entry the capture
+        cannot read, :data:`TOO_LARGE` when it is larger than the snapshot
+        store accepts (``SNAPSHOT_MAX_SIZE_GB``); None when it fits.
 
         Measured before anything is written, over the capture's own channel
         to the Pod the workspace record names, attested as the capture
         attests it (address, port and host key from a fresh attestation;
         the Pod's UID and host key those of the workspace record). A
         measurement that cannot be made, fails or times out is not a
-        refusal: the release goes on as before (logged at INFO). Too large:
-        one WARNING, and the Session is remembered for this idle period.
+        refusal: the release goes on as before (logged at INFO). A refusal:
+        one WARNING, and the Session is remembered with its reason for this
+        idle period.
         """
-        measure = getattr(self._snapshot_service, "measure_strict_home_bytes", None)
+        measure = getattr(self._snapshot_service, "measure_strict_home", None)
         if measure is None or thread is None:
-            return False
+            return None
         metadata = _decoded_metadata(thread)
         workspace = metadata.get("workspace_container")
         binding = metadata.get("_workspace_binding")
@@ -1154,8 +1177,8 @@ class ContainerIdleReleaseService:
                     "the attested live one; the release goes on",
                     thread_id,
                 )
-                return False
-            size = await measure(
+                return None
+            measurement = await measure(
                 identity.pod_ip,
                 identity.ssh_port,
                 expected_host_key_fingerprint=identity.ssh_host_key_fingerprint,
@@ -1169,27 +1192,44 @@ class ContainerIdleReleaseService:
                 thread_id,
                 type(exc).__name__,
             )
-            return False
-        if type(size) is not int:
+            return None
+        if (
+            not isinstance(measurement, HomeMeasurement)
+            or type(measurement.size_bytes) is not int
+        ):
             logger.info(
                 "Workspace of Session %s could not be measured; the release goes on",
                 thread_id,
             )
-            return False
+            return None
+        since = thread.get("awaiting_user_since")
+        if measurement.unreadable_example is not None:
+            self._fit_refusals.remember(thread_id, since, UNREADABLE)
+            logger.warning(
+                "Idle release of Session %s is not begun: its home folder holds "
+                "an entry the snapshot cannot read (%s); the workspace stays "
+                "warm. Fix the entry's owner or mode in the Pod; it is checked "
+                "again after the Session's next message or a restart of the "
+                "orchestrator.",
+                thread_id,
+                measurement.unreadable_example,
+            )
+            return UNREADABLE
         limit = _snapshot_archive_max_bytes()
-        if size <= limit:
-            self._too_large.forget(thread_id)
-            return False
-        self._too_large.remember(thread_id, thread.get("awaiting_user_since"))
+        if measurement.size_bytes <= limit:
+            self._fit_refusals.forget(thread_id)
+            return None
+        self._fit_refusals.remember(thread_id, since, TOO_LARGE)
         logger.warning(
             "Idle release of Session %s is not begun: its home folder measures "
             "%d bytes, above the snapshot limit of %d bytes; the workspace "
-            "stays warm until it is smaller or s3.snapshotMaxSizeGb is raised",
+            "stays warm. It is measured again after the Session's next message "
+            "or a restart of the orchestrator, or raise s3.snapshotMaxSizeGb.",
             thread_id,
-            size,
+            measurement.size_bytes,
             limit,
         )
-        return True
+        return TOO_LARGE
 
     def _pod_attests(self, thread_id: str) -> Callable[[], Awaitable[bool]]:
         """Whether the Pod is the exact live one the pending release names, by
@@ -1320,8 +1360,11 @@ class ContainerIdleReleaseService:
         durations: dict[str, int],
         *,
         not_dropped: str | None = None,
+        quiet: bool = False,
     ) -> ReleaseOutcome:
-        logger.info(
+        """The outcome, logged at INFO, or at DEBUG when ``quiet``."""
+        logger.log(
+            logging.DEBUG if quiet else logging.INFO,
             "Idle release of Session %s: %s (%s)%s, durations_ms=%s",
             thread_id,
             state,

@@ -26,7 +26,10 @@ import logging
 import os
 import shlex
 import tempfile
+import unicodedata
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 
@@ -274,20 +277,101 @@ def _snapshot_exclude_patterns(*, strict_terminal: bool) -> list[str]:
     return exclude_patterns
 
 
+# The line of a home measurement's output that ends the size and begins the
+# unreadable-entry section.
+UNREADABLE_SECTION_MARKER = "--srw-unreadable--"
+# The most characters of an unreadable entry's path a measurement keeps.
+_UNREADABLE_EXAMPLE_MAX_CHARS = 200
+
+
+@dataclass(frozen=True, slots=True)
+class HomeMeasurement:
+    """What a strict capture of a Pod's home folder would archive."""
+
+    size_bytes: int
+    unreadable_example: str | None  # the first entry find flagged; None: none
+
+
+def home_unreadable_check_command(include_dirs: Sequence[str]) -> str:
+    """A read-only ``find`` that prints the first entry a strict capture's
+    ``tar`` could not read under ``include_dirs``, and prints nothing when
+    there is none.
+
+    The capture runs as the Pod's unprivileged user, as this check does. It
+    fails on a file it cannot open and on a directory it cannot list or
+    enter. The prune before the test drops what the capture's exact-name
+    excludes drop with everything under them (``__pycache__``,
+    ``lost+found``, ``.srw-credentials``, ``.ssh/srw-managed``); the prune
+    after it drops only the contents of ``node_modules`` (the capture
+    excludes ``*/node_modules/*`` but opens the directory itself). A
+    symbolic link is never tested: the capture archives the link and does
+    not follow it. The capture's other excludes are globs and are not
+    pruned, so an unreadable entry one of them drops is still named.
+    """
+
+    return shlex.join(
+        [
+            "find",
+            *include_dirs,
+            "(",
+            "-name",
+            "__pycache__",
+            "-o",
+            "-name",
+            "lost+found",
+            "-o",
+            "-name",
+            ".srw-credentials",
+            "-o",
+            "-path",
+            "*/.ssh/srw-managed",
+            ")",
+            "-prune",
+            "-o",
+            "!",
+            "-type",
+            "l",
+            "(",
+            "!",
+            "-readable",
+            "-o",
+            "-type",
+            "d",
+            "!",
+            "-executable",
+            ")",
+            "-print",
+            "-quit",
+            "-o",
+            "-name",
+            "node_modules",
+            "-prune",
+        ]
+    )
+
+
 def snapshot_home_size_command() -> str:
     """A read-only command that prints the uncompressed size of exactly what
-    a strict capture of a stateless Pod archives, in bytes.
+    a strict capture of a stateless Pod archives, in bytes, then
+    :data:`UNREADABLE_SECTION_MARKER`, then the first entry the capture could
+    not read (:func:`home_unreadable_check_command`), if there is one.
 
     ``du -sb`` over the capture's include directory with the capture's own
     exclude patterns (GNU ``du`` matches ``--exclude`` as GNU ``tar`` does:
     unanchored, ``*`` also matching ``/``). Each pattern is quoted so no
     shell expands it. The archive is compressed, so a size above the
-    archive limit is a conservative refusal.
+    archive limit is a conservative refusal. The Pod's own ``timeout`` stops
+    both after 25 seconds (exit 124), also when the caller stopped waiting
+    first: a walk nobody reads does not go on in the Pod.
     """
 
     excludes = _snapshot_exclude_patterns(strict_terminal=True)
-    return "du -sb " + " ".join(
+    du = "du -sb " + " ".join(
         shlex.quote(part) for part in (*excludes, *POD_CAPTURE_DIRS)
+    )
+    find = home_unreadable_check_command(POD_CAPTURE_DIRS)
+    return "LC_ALL=C timeout 25 sh -c " + shlex.quote(
+        du + "; echo " + UNREADABLE_SECTION_MARKER + "; " + find
     )
 
 
@@ -306,6 +390,35 @@ def parse_home_size(output: bytes) -> int | None:
         if line.strip():
             return None
     return None
+
+
+def parse_home_measurement(output: bytes) -> HomeMeasurement | None:
+    """The size and the first unreadable entry that
+    :func:`snapshot_home_size_command` printed, or None when it printed no
+    marker line or no size before it.
+
+    The entry is the first line after the marker that is not empty, without
+    control characters and cut to 200 characters (it is logged); None when
+    there is no such line.
+    """
+
+    lines = output.split(b"\n")
+    marker = UNREADABLE_SECTION_MARKER.encode()
+    if marker not in lines:
+        return None
+    index = lines.index(marker)
+    size = parse_home_size(b"\n".join(lines[:index]))
+    if size is None:
+        return None
+    for line in lines[index + 1 :]:
+        example = "".join(
+            ch
+            for ch in line.decode(errors="replace")
+            if unicodedata.category(ch) != "Cc"
+        )
+        if example:
+            return HomeMeasurement(size, example[:_UNREADABLE_EXAMPLE_MAX_CHARS])
+    return HomeMeasurement(size, None)
 
 
 # The capture's own files. Creating, writing and removing a file can block
@@ -459,6 +572,20 @@ def _workspace_ssh_command(
     ]
 
 
+def _snapshot_tar_command(include_dirs: list[str], *, strict_terminal: bool) -> str:
+    """The ``tar`` of a workspace snapshot, writing its archive to stdout.
+
+    A strict capture sorts by name; both keep extended attributes and ACLs.
+    """
+
+    exclude_patterns = _snapshot_exclude_patterns(strict_terminal=strict_terminal)
+    stable_order = "--sort=name " if strict_terminal else ""
+    return (
+        f"tar {stable_order}--xattrs --xattrs-include='*' --acls -cf - "
+        f"{' '.join(exclude_patterns)} {' '.join(shlex.quote(path) for path in include_dirs)}"
+    )
+
+
 def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) -> str:
     """Build the remote archive pipeline used by workspace snapshots.
 
@@ -468,13 +595,10 @@ def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) ->
     be mistaken for a valid archive merely because zstd emitted some bytes.
     """
 
-    exclude_patterns = _snapshot_exclude_patterns(strict_terminal=strict_terminal)
-    stable_order = "--sort=name " if strict_terminal else ""
     # Strict capture keeps tar's own error text: the capture stores its tail.
     stderr_sink = "" if strict_terminal else "2>/dev/null "
     pipeline = (
-        f"tar {stable_order}--xattrs --xattrs-include='*' --acls -cf - "
-        f"{' '.join(exclude_patterns)} {' '.join(shlex.quote(path) for path in include_dirs)} "
+        f"{_snapshot_tar_command(include_dirs, strict_terminal=strict_terminal)} "
         f"{stderr_sink}| zstd -1 -T0"
     )
     return (
@@ -1707,23 +1831,25 @@ class SnapshotService:
                 # worker call so that neither file is left behind.
                 await _joined_blocking_call(_remove_files, (tar_path, known_hosts_path))
 
-    async def measure_strict_home_bytes(
+    async def measure_strict_home(
         self,
         ssh_host: str,
         ssh_port: int,
         *,
         expected_host_key_fingerprint: Optional[str],
         timeout_s: float = 30.0,
-    ) -> int | None:
+    ) -> HomeMeasurement | None:
         """The uncompressed size of what a strict capture of this Pod would
-        archive, or None when it could not be measured.
+        archive and the first entry it could not read, or None when it could
+        not be measured.
 
-        Read-only: ``du`` (:func:`snapshot_home_size_command`) over the
-        strict capture's own channel, with its key, its connection options
-        and its pinned host key (a measurement without an exact expected
-        fingerprint is not made). Bounded by ``timeout_s`` in all. Any
-        failure, a timeout included, answers None: a caller must not read it
-        as "too large".
+        Read-only: ``du`` and ``find`` (:func:`snapshot_home_size_command`)
+        over the strict capture's own channel, with its key, its connection
+        options and its pinned host key (a measurement without an exact
+        expected fingerprint is not made). Bounded by ``timeout_s`` in all,
+        and in the Pod by its own ``timeout``. Any failure, a timeout
+        included, answers None: a caller must not read it as "too large" or
+        "unreadable".
         """
         if not _valid_ssh_sha256_fingerprint(expected_host_key_fingerprint):
             return None
@@ -1778,11 +1904,12 @@ class SnapshotService:
                     os.unlink(known_hosts_path)
                 except OSError:
                     pass
-        # du's own statuses are 0 and 1 (some entry unreadable: its total is
-        # then a lower bound); anything else is ssh's or a shell's failure.
+        # The status is find's: 0, or 1 when the walk met an error (an entry
+        # that vanished, for one; du's total is then a lower bound); 124 is
+        # the Pod's timeout, and anything else is ssh's or a shell's failure.
         if process.returncode not in (0, 1):
             return None
-        return parse_home_size(stdout)
+        return parse_home_measurement(stdout)
 
     async def _collect_environment_info(
         self,
