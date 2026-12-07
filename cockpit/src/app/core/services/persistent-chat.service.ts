@@ -1940,6 +1940,12 @@ export class PersistentChatService {
 
   private sse: EventSource | null = null;
   private sseWatchdogTimer: ReturnType<typeof setInterval> | null = null;
+  /** Reads an asleep Session after a send it accepted (_followAsleepSession). */
+  private asleepFollower: {
+    threadId: string;
+    generation: number;
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null = null;
   private sseRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private sseRetryProbeInFlight: { generation: number } | null = null;
   private sseRetryAttempt = 0;
@@ -3958,6 +3964,51 @@ export class PersistentChatService {
   }
 
   /**
+   * After a send an asleep Session accepted: read it now, and again every
+   * watchdog interval while it still says suspended. No frame reports the
+   * wake: a stateless Session falls asleep without a terminal frame, and a
+   * message kept behind an idle release past its point of no return (a held
+   * one included) leaves the row suspended until the release finishes. The
+   * watchdog does not read a suspended Session. Stops on any other status
+   * (the watchdog reads from there), on a switch, a close or the terminal
+   * latch; disconnect() cancels it. One runs at a time.
+   */
+  private _followAsleepSession(threadId: string): void {
+    const generation = this.connectGeneration;
+    const running = this.asleepFollower;
+    if (running?.threadId === threadId && running.generation === generation) return;
+    this._stopAsleepFollower();
+    const follower = {
+      threadId,
+      generation,
+      timer: null as ReturnType<typeof setTimeout> | null,
+    };
+    this.asleepFollower = follower;
+    const following = (): boolean =>
+      this.asleepFollower === follower &&
+      !this.intentionalClose &&
+      this._isCurrentConnect(threadId, generation) &&
+      this.terminalControlThreadId !== threadId;
+    const read = async (): Promise<void> => {
+      follower.timer = null;
+      if (following()) {
+        await this.loadThreadMeta(threadId, generation, { fresh: true, lifecycleOnly: true });
+        if (following() && this.threadStatus() === 'suspended') {
+          follower.timer = setTimeout(() => void read(), SSE_WATCHDOG_INTERVAL_MS);
+          return;
+        }
+      }
+      if (this.asleepFollower === follower) this.asleepFollower = null;
+    };
+    void read();
+  }
+
+  private _stopAsleepFollower(): void {
+    if (this.asleepFollower?.timer) clearTimeout(this.asleepFollower.timer);
+    this.asleepFollower = null;
+  }
+
+  /**
    * Re-validate liveness on tab resume (visibilitychange / online / offline /
    * focus). The SSE is the single liveness authority for "Connected": if it
    * isn't OPEN or has gone silent past the watchdog timeout, force a reopen
@@ -5648,6 +5699,7 @@ export class PersistentChatService {
     this.controlWsReconnectAttempt = 0;
     this.pendingCanvasSourceUpdate = null;
     this._stopSseWatchdog();
+    this._stopAsleepFollower();
     this._stopControlWsWatchdog();
     this._clearSendKickstart();
     if (this.cloudDiffRefreshTimer) {
@@ -6460,18 +6512,10 @@ export class PersistentChatService {
           // the banner is now lying. Clear both.
           this.outboxStalled.set(false);
           this.error.set(null);
-          // An asleep Session woke for this send, and no frame says so: a
-          // stateless one falls asleep without a terminal frame, and the
-          // watchdog does not read a suspended one. Read it once, through
-          // the shared reader and its guards, so the status and the
-          // workspace state stop saying asleep; the watchdog reads on from
-          // there.
-          if (this.threadStatus() === 'suspended') {
-            void this.loadThreadMeta(tidAtPost, this.connectGeneration, {
-              fresh: true,
-              lifecycleOnly: true,
-            });
-          }
+          // An asleep Session accepted this send, and no frame reports the
+          // wake. Read it through the shared reader and its guards until
+          // the status and the workspace state stop saying asleep.
+          if (this.threadStatus() === 'suspended') this._followAsleepSession(tidAtPost);
           continue;
         }
         if (result.status === 404 || result.status === 410) {
