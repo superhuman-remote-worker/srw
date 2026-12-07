@@ -246,9 +246,12 @@ _SHIM_SECURITY: Mapping[str, Any] = {
     # Its own profile: the workspace pod's may be Unconfined for FUSE.
     "seccompProfile": {"type": "RuntimeDefault"},
 }
+# No ephemeral-storage limit: a Pod's limit is the larger of its containers'
+# sum and its largest init container's, and the workspace sets none, so this
+# one would cap the whole Pod's disk and get it evicted. It writes nothing.
 _SHIM_RESOURCES: Mapping[str, Any] = {
     "requests": {"cpu": "10m", "memory": "16Mi", "ephemeral-storage": "16Mi"},
-    "limits": {"cpu": "100m", "memory": "32Mi", "ephemeral-storage": "32Mi"},
+    "limits": {"cpu": "100m", "memory": "32Mi"},
 }
 
 

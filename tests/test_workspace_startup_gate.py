@@ -48,6 +48,7 @@ from orchestrator.services.workspace_startup_gate import (
     WorkspaceNetworkGateError,
     WorkspaceStartupGate,
     WorkspaceStartupGateUnavailable,
+    canary_wait_container,
     network_gate_failure,
     network_gate_passed_at,
     parse_startup_gate,
@@ -103,7 +104,7 @@ CANARY_WAIT = {
     ],
     "resources": {
         "requests": {"cpu": "10m", "memory": "16Mi", "ephemeral-storage": "16Mi"},
-        "limits": {"cpu": "100m", "memory": "32Mi", "ephemeral-storage": "32Mi"},
+        "limits": {"cpu": "100m", "memory": "32Mi"},
     },
     "securityContext": {
         "allowPrivilegeEscalation": False,
@@ -184,6 +185,19 @@ def capture_manifest(p: ContainerProvisioner) -> dict:
 
     p._build_pod_manifest = build_pod_manifest
     return seen
+
+
+def keep_manifest(p: ContainerProvisioner) -> list[dict]:
+    """The manifest a creation really builds; the creation stops there."""
+    built: list[dict] = []
+    build_pod_manifest = p._build_pod_manifest
+
+    def keep(**kwargs):
+        built.append(build_pod_manifest(**kwargs))
+        raise _Built
+
+    p._build_pod_manifest = keep
+    return built
 
 
 # --------------------------------------------------------------------------- #
@@ -314,6 +328,18 @@ def test_with_a_cloud_plan_the_check_runs_before_the_mount_sidecars(monkeypatch)
         "srw-cloud-mount",
     ]
     assert manifest["spec"]["initContainers"][0] == CANARY_WAIT
+
+
+def test_the_network_gate_does_not_cap_the_workspace_pods_disk():
+    # A Pod's disk limit is the larger of its containers' sum and its largest
+    # init container's limit. The workspace sets none, so a limit here would
+    # be the whole Pod's: the kubelet evicted Pods past 32Mi of /tmp.
+    resources = canary_wait_container(ENTRY)["resources"]
+    assert "ephemeral-storage" not in resources["limits"]
+    assert resources == {
+        "requests": {"cpu": "10m", "memory": "16Mi", "ephemeral-storage": "16Mi"},
+        "limits": {"cpu": "100m", "memory": "32Mi"},
+    }
 
 
 def test_the_gate_off_gives_exactly_todays_manifest(monkeypatch):
@@ -471,6 +497,65 @@ async def test_the_legacy_ide_pod_carries_the_check(monkeypatch):
     with pytest.raises(_Built):
         await p._create_ide_pod_legacy(p, JOB_ID)
     assert seen["network_gate"] == ENTRY
+
+
+async def _job_pod(p):
+    owner, profile, plan = await _job_plan(p)
+    p._db.get_job = AsyncMock(return_value={"context": {}})
+    p._start_workspace_creation_reservation = AsyncMock(return_value=True)
+    p._workspace_creation_reservation_is_current = AsyncMock(return_value=True)
+    await p._prepare_workspace_reserved(
+        owner,
+        _creation_reservation={
+            "id": RESERVATION,
+            "claim_token": 1,
+            "operation_kind": "create",
+            "desired_manifest_digest": plan["digest"],
+        },
+        _creation_plan=plan,
+        _creation_profile=profile,
+    )
+
+
+async def _session_pod(p):
+    await p.create_workspace(
+        Fixture._owner(),
+        stateless_creation_generation=Fixture.GENERATION,
+        allow_stateless_create=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("creation", ["job", "session", "session-with-cloud-mounts"])
+async def test_no_container_of_a_workspace_pod_plan_limits_ephemeral_storage(
+    monkeypatch, creation
+):
+    # Its own disk use is all a workspace Pod has outside a volume (/tmp,
+    # installs, a home without a volume): any one container's limit on it
+    # would be the whole Pod's, and the kubelet evicts the Pod past it.
+    if creation == "session-with-cloud-mounts":
+        monkeypatch.setenv("CONNECTOR_IN_POD_OPENER_IMAGE", OPENER)
+        monkeypatch.setenv("CONNECTOR_IN_POD_RCLONE_IMAGE", RCLONE)
+    p = gated(monkeypatch)
+    if creation == "session-with-cloud-mounts":
+        p._cloud_mount_planner = AsyncMock(return_value=PLAN)
+    built = keep_manifest(p)
+    with pytest.raises(_Built):
+        await (_job_pod(p) if creation == "job" else _session_pod(p))
+    [manifest] = built
+    containers = manifest["spec"]["containers"] + manifest["spec"]["initContainers"]
+    assert [item["name"] for item in manifest["spec"]["initContainers"]] == [
+        "canary-wait",
+        *(
+            ["srw-fuse-opener", "srw-cloud-mount"]
+            if creation == "session-with-cloud-mounts"
+            else []
+        ),
+    ]
+    assert {
+        item["name"]: item["resources"].get("limits", {}).get("ephemeral-storage")
+        for item in containers
+    } == {item["name"]: None for item in containers}
 
 
 def test_the_pinned_fingerprint_covers_the_gate_only_when_on(monkeypatch):
