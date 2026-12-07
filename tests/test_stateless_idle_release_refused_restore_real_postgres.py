@@ -20,6 +20,8 @@ recorded refusal still holds End with a 503. Resume after the End through the
 refusal restores the files into a new Pod, from the clear the wake wrote for
 the released Pod; once the cluster accepts that Pod the Session can be used or
 deleted, and while it refuses, the restore is asked for again after the pause.
+A restore Pod the cluster accepted but whose start-up check stopped it strands
+the Session: that defect is pinned here as an expected failure.
 
 The protocol, the restore and the database run their production code; only
 Kubernetes, the snapshot store and the SSH-bearing stages are fakes, as in
@@ -28,6 +30,7 @@ Kubernetes, the snapshot store and the SSH-bearing stages are fakes, as in
 
 import json
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
@@ -36,15 +39,23 @@ import pytest
 from fastapi import HTTPException
 
 from orchestrator.services import thread_retirement
+from orchestrator.services.container_provisioner import (
+    _pod_stopped_by_its_network_gate,
+)
 from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.ssh_gateway_targets import workspace_restore_on_its_way
 from orchestrator.services.workspace_lifecycle import EnsureOutcome, WorkspaceOwner
+from orchestrator.services.workspace_startup_gate import (
+    WorkspaceNetworkGateError,
+    startup_gate_from_env,
+)
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
 from tests import test_stateless_failed_start_end_real_postgres as initial
 from tests import test_stateless_idle_release_protocol_real_postgres as idle_protocol
 from tests import test_stateless_idle_release_real_postgres as idle
 from tests import test_stateless_refused_creation_end_real_postgres as refused
 from tests import test_workspace_pull_failure_real_postgres as pull_fixtures
+from tests import test_workspace_startup_gate as gate_tests
 
 actor = idle.actor
 database = idle.database
@@ -1024,3 +1035,120 @@ async def test_after_the_resume_a_refused_restore_pod_keeps_end_and_delete_on_th
     )
     assert ensures
     assert_live_and_unended(thread)
+
+
+# A restore Pod stopped by its network gate (Task 5).
+
+
+def next_pod_stops_in_its_network_gate(case, monkeypatch):
+    """The start-up gate is on, and the next Pod created stops in its check
+    as the Pod measured on k3s does (exit 1: the cluster did not enforce the
+    workspace's network policy); every later Pod starts. Returns the list
+    that receives that Pod's UID once it is created."""
+    # As ``gated`` does for a new provisioner: the chart value, and a probe
+    # Service whose ClusterIP can be read.
+    monkeypatch.setenv("WORKSPACE_STARTUP_GATE", json.dumps(gate_tests.GATE))
+    case.provisioner._startup_gate = startup_gate_from_env()
+    read_service = case.cluster.read_namespaced_service
+
+    def read_namespaced_service(*, name, **kwargs):
+        if name == gate_tests.GATE["service"]:
+            return SimpleNamespace(spec=SimpleNamespace(cluster_ip=gate_tests.PROBE_IP))
+        return read_service(name=name, **kwargs)
+
+    stopped = []
+    create = case.cluster.create_namespaced_pod
+    become_ready = case.cluster.become_ready
+
+    def create_namespaced_pod(*, body, **kwargs):
+        pod = create(body=body, **kwargs)
+        if not stopped:
+            stopped.append(pod.metadata.uid)
+        return pod
+
+    def become_ready_unless_stopped():
+        # Called by every readiness wait (``ready_session``'s ``ready_on_wait``).
+        pod = case.cluster.objects.get("pod")
+        if pod is None or pod.metadata.uid not in stopped:
+            become_ready()
+            return
+        measured = gate_tests.measured("exit-1")
+        pod.spec.restart_policy = measured.spec.restart_policy
+        pod.spec.node_name = measured.spec.node_name
+        pod.status = measured.status
+
+    monkeypatch.setattr(
+        case.cluster, "read_namespaced_service", read_namespaced_service
+    )
+    monkeypatch.setattr(case.cluster, "create_namespaced_pod", create_namespaced_pod)
+    monkeypatch.setattr(case.cluster, "become_ready", become_ready_unless_stopped)
+    return stopped
+
+
+def readiness_errors(case, monkeypatch):
+    """What each readiness wait raised."""
+    raised = []
+    wait_for_ready = case.provisioner._wait_for_ready
+
+    async def recorded(*args, **kwargs):
+        try:
+            return await wait_for_ready(*args, **kwargs)
+        except Exception as exc:
+            raised.append(exc)
+            raise
+
+    monkeypatch.setattr(case.provisioner, "_wait_for_ready", recorded)
+    return raised
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason=(
+        "A Session restore Pod stopped by its network gate strands the Session: "
+        "the gate-stopped restore Pod B is never deleted (restore-mode clear "
+        "requires exact_absent); issue filed by the controller"
+    ),
+)
+async def test_a_session_restore_pod_stopped_by_its_network_gate_is_not_stranded(
+    database, actor, monkeypatch
+):
+    try:
+        case = await idle.asleep_session(database, actor, monkeypatch)
+    except AssertionError as exc:
+        pytest.fail(f"the Session was not put to sleep: {exc}")
+    idle.restored_pods_have_their_own_host_key(monkeypatch)
+    stopped = next_pod_stops_in_its_network_gate(case, monkeypatch)
+    raised = readiness_errors(case, monkeypatch)
+    await idle.admit(database, case)
+    creates = case.cluster.pod_create_calls
+
+    # The wake's restore creates B, publishes it, and its wait sees B stop in
+    # its start-up check.
+    await end_resume.ensure_passes(case, database, limit=1)
+
+    # Preconditions, read before a fix could change them; a miss is not the
+    # expected failure.
+    if case.cluster.pod_create_calls != creates + 1 or len(stopped) != 1:
+        pytest.fail("the wake's restore did not create exactly one Pod")
+    (stopped_uid,) = stopped
+    workspace = await workspace_of(database, case)
+    if (
+        workspace.get("_runtime_incarnation") != stopped_uid
+        or workspace.get("_snapshot_restore_required") is not True
+        or (workspace.get("_runtime_creation") or {}).get("mode") != "restore"
+    ):
+        pytest.fail(f"the restore Pod B was not published: {workspace}")
+    pod = case.cluster.objects.get("pod")
+    if pod is None or not _pod_stopped_by_its_network_gate(pod):
+        pytest.fail("B does not read as stopped by its network gate")
+    if [type(exc) for exc in raised] != [WorkspaceNetworkGateError]:
+        pytest.fail(f"the restore's wait did not stop on B's check: {raised!r}")
+
+    await end_resume.ensure_passes(case, database, limit=2)
+
+    # What a fix must give: B is deleted and the restore asks for a new Pod.
+    pod = case.cluster.objects.get("pod")
+    assert pod is None or pod.metadata.uid != stopped_uid
+    assert case.cluster.pod_create_calls == creates + 2
