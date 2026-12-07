@@ -220,6 +220,15 @@ IDE_RESTORE_HELD_ERROR = (
     "The IDE could not be prepared from the saved workspace. Open it again to retry."
 )
 
+#: The exit status of the managed Git command when its ``git fetch`` fails
+#: (``git_fetch_and_repoint_fragment``), told apart from the other steps
+#: through ``_log_ide_git_setup_failure``'s ``exit_code``. The command checks
+#: the remote with ``git ls-remote <url> HEAD`` before it fetches: a remote
+#: that does not answer fails that check with Git's own status (128), not
+#: with this one. 42 marks a fetch that fails after the check, unless the
+#: agent rollback that runs on a failed exit fails too (88).
+IDE_GIT_FETCH_FAILED_STATUS = 42
+
 
 def git_objects_repair_fragment(workspace_dir: str, branch: str) -> str:
     """Shell text that gives ``<workspace_dir>/.git`` back its ``objects/``,
@@ -242,23 +251,32 @@ def git_objects_repair_fragment(workspace_dir: str, branch: str) -> str:
     ``HEAD`` at the job's branch, also where it was detached or on another
     branch (a Cancel in the middle of a rebase or of a checkout of a tag): a
     detached ``HEAD`` would name a lost commit too.
-    ``git_fetch_and_repoint_fragment`` then fills the store and creates the
-    branch at the fetched tip.
+
+    The index names objects of the lost store as well: an unpushed commit's
+    files, staged files, and both sides of a merge that stopped on a
+    conflict (a reset keeps those as the index's undo records, and
+    ``git gc`` fails on them). A lock that a cut Git command left behind
+    (``index.lock``, ``HEAD.lock``) would fail ``symbolic-ref`` and the
+    reset. So the repair also removes the index and the two locks, before
+    ``symbolic-ref``. ``git_fetch_and_repoint_fragment`` then fills the
+    store, creates the branch at the fetched tip and builds a new index
+    from it.
 
     What the person loses: local tags, other local branches and the stash.
     Their objects were not in the archive, so they were unusable anyway;
     unpushed commits were already lost with the store (their files stay in
-    the working tree).
+    the working tree, as untracked or changed files).
 
     A whole repository (with ``objects/``) and a folder without ``.git`` are
-    left exactly as they are: the refs and ``HEAD`` of a repository that has
-    its objects are never touched.
+    left exactly as they are: the refs, the index and ``HEAD`` of a
+    repository that has its objects are never touched.
     """
     quoted = shlex.quote(workspace_dir)
     return (
         f"if test -d {quoted}/.git && ! test -d {quoted}/.git/objects; "
         f"then mkdir -p {quoted}/.git/objects; "
         f"rm -rf {quoted}/.git/refs {quoted}/.git/packed-refs {quoted}/.git/logs; "
+        f"rm -f {quoted}/.git/index {quoted}/.git/index.lock {quoted}/.git/HEAD.lock; "
         f"mkdir -p {quoted}/.git/refs/heads {quoted}/.git/refs/tags; "
         f"git -C {quoted} symbolic-ref HEAD {shlex.quote('refs/heads/' + branch)}; "
         "fi; "
@@ -268,30 +286,39 @@ def git_objects_repair_fragment(workspace_dir: str, branch: str) -> str:
 def git_fetch_and_repoint_fragment(workspace_dir: str, branch: str) -> str:
     """Shell text that fetches ``branch`` from ``origin`` into
     ``<workspace_dir>`` and, when ``HEAD`` does not resolve, creates
-    ``HEAD``'s branch at the fetched commit and rebuilds the index from it.
+    ``HEAD``'s branch at the fetched commit and builds the index from it.
 
     ``HEAD`` resolves in a whole repository, and the second command then does
     nothing. It does not resolve after ``git_objects_repair_fragment``
-    dropped the refs. The index the snapshot kept names objects of the lost
-    store (an unpushed commit's files, staged files), and Git would refuse to
-    commit from it; ``git reset -q`` rebuilds it from the fetched tip and
-    leaves the working tree alone, so those files come back as untracked or
-    changed files that can be committed.
+    dropped the refs and the index. ``git reset -q FETCH_HEAD`` creates the
+    branch at the fetched tip and builds the index from it in one step, and
+    leaves the working tree alone, so the files of an unpushed commit or of
+    a staged change come back as untracked or changed files that can be
+    committed.
 
-    The condition is "``HEAD`` does not resolve", not "the repair ran in
-    this pass": a pass whose fetch fails after the repair leaves
-    ``objects/`` in place, so the next pass skips the repair, and this text
-    still finishes the work then. The accepted cost: a whole repository whose
-    ``HEAD`` is unborn (an orphan branch) gets that branch at the fetched
-    tip and its index rebuilt; its files are untouched, and its staged
-    files become untracked.
+    Git writes the index before it moves the ref. A pass cut between the two
+    leaves the new index and a ``HEAD`` that still does not resolve, and the
+    next pass runs the reset again and finishes the work. The condition is
+    "``HEAD`` does not resolve", not "the repair ran in this pass": a pass
+    whose fetch fails after the repair leaves ``objects/`` in place, so the
+    next pass skips the repair, and this text still finishes the work then.
+    The accepted cost: a whole repository whose ``HEAD`` is unborn (an
+    orphan branch) gets that branch at the fetched tip and its index
+    rebuilt; its files are untouched, and its staged files become
+    untracked.
+
+    A failed fetch exits with :data:`IDE_GIT_FETCH_FAILED_STATUS` (42), so
+    the IDE's Git diagnostic tells it apart from the other steps. In
+    ``IdeSessionService._managed_git_command`` the remote is checked with
+    ``git ls-remote`` before this text runs; a remote that does not answer
+    fails that check with Git's own status, not with 42.
     """
     quoted = shlex.quote(workspace_dir)
     return (
-        f"git -C {quoted} fetch origin {shlex.quote(branch)}; "
+        f"git -C {quoted} fetch origin {shlex.quote(branch)} "
+        f"|| exit {IDE_GIT_FETCH_FAILED_STATUS}; "
         f"git -C {quoted} rev-parse -q --verify HEAD >/dev/null "
-        f"|| {{ git -C {quoted} update-ref HEAD FETCH_HEAD; "
-        f"git -C {quoted} reset -q; }}; "
+        f"|| git -C {quoted} reset -q FETCH_HEAD; "
     )
 
 

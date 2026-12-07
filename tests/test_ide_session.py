@@ -3997,6 +3997,82 @@ def test_an_unborn_head_in_a_whole_repository_is_pointed_at_the_fetched_tip(
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_the_step_after_the_fetch_can_be_run_again(tmp_path):
+    """Git writes the index before it moves the ref: a pass cut between the
+    two leaves the fetched tip's index and no branch ref, and the next pass
+    finishes the work."""
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    shutil.rmtree(ws / ".git" / "objects")
+    first = _run(env, "bash", "-c", _repair_and_fetch(ws))
+    assert first.returncode == 0, first.stderr
+    # The cut: the index is written, the branch ref is not.
+    _git_ok(env, ws, "update-ref", "-d", "refs/heads/main")
+
+    following = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
+    assert following.returncode == 0, following.stderr
+    assert _git_ok(env, ws, "symbolic-ref", "HEAD") == "refs/heads/main"
+    assert _git_ok(env, ws, "rev-parse", "HEAD") == _origin_tip(env, tmp_path)
+    status = _run(env, "git", "-C", str(ws), "status", "--porcelain")
+    assert status.returncode == 0, status.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_the_repair_drops_an_index_with_undo_records(tmp_path):
+    """A merge that stopped on a conflict leaves an index that names both
+    sides' versions of the file; after the object store is lost they are
+    gone, and an index still naming them would fail ``git gc``."""
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    _git_ok(env, ws, "checkout", "-q", "-b", "side")
+    (ws / "a.txt").write_text("side\n")
+    _git_ok(env, ws, *_AUTHOR, "commit", "-q", "-a", "-m", "side")
+    _git_ok(env, ws, "checkout", "-q", "main")
+    (ws / "a.txt").write_text("main\n")
+    _git_ok(env, ws, *_AUTHOR, "commit", "-q", "-a", "-m", "main")
+    merged = _run(env, "git", "-C", str(ws), *_AUTHOR, "merge", "-q", "side")
+    assert merged.returncode != 0, "the merge was expected to conflict"
+    shutil.rmtree(ws / ".git" / "objects")
+
+    done = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
+    assert done.returncode == 0, done.stderr
+    collected = _run(env, "git", "-C", str(ws), "gc", "--quiet")
+    assert collected.returncode == 0, collected.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_leftover_index_lock_or_head_lock_does_not_fail_the_pass(tmp_path):
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    shutil.rmtree(ws / ".git" / "objects")
+    (ws / ".git" / "index.lock").write_text("")
+    (ws / ".git" / "HEAD.lock").write_text("")
+
+    done = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
+    assert done.returncode == 0, done.stderr
+    assert _git_ok(env, ws, "rev-parse", "HEAD") == _origin_tip(env, tmp_path)
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_failed_fetch_ends_with_its_own_status(tmp_path):
+    """Status 42 tells a fetch that failed apart from the other steps of the
+    managed Git command."""
+    from orchestrator.services.ide_session import IDE_GIT_FETCH_FAILED_STATUS
+
+    env = _git_env(tmp_path)
+    ws = _repository_with_one_commit(env, tmp_path)
+    shutil.rmtree(tmp_path / "remote.git")
+
+    done = _run(env, "bash", "-c", _repair_and_fetch(ws))
+
+    assert IDE_GIT_FETCH_FAILED_STATUS == 42
+    assert done.returncode == 42, done.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
 def test_the_repair_puts_head_on_a_job_branch_whose_name_has_a_slash(tmp_path):
     branch = "job/abcd1234"
     env = _git_env(tmp_path)
@@ -4103,16 +4179,18 @@ def test_managed_git_command_contains_the_repair_before_its_git_branch(
         "rm -rf /home/agent-host/workspace/.git/refs "
         "/home/agent-host/workspace/.git/packed-refs "
         "/home/agent-host/workspace/.git/logs; "
+        "rm -f /home/agent-host/workspace/.git/index "
+        "/home/agent-host/workspace/.git/index.lock "
+        "/home/agent-host/workspace/.git/HEAD.lock; "
         "mkdir -p /home/agent-host/workspace/.git/refs/heads "
         "/home/agent-host/workspace/.git/refs/tags; "
         "git -C /home/agent-host/workspace symbolic-ref HEAD refs/heads/main; fi; "
     )
     fetch = git_fetch_and_repoint_fragment(workspace, "main")
     assert fetch == (
-        "git -C /home/agent-host/workspace fetch origin main; "
+        "git -C /home/agent-host/workspace fetch origin main || exit 42; "
         "git -C /home/agent-host/workspace rev-parse -q --verify HEAD >/dev/null "
-        "|| { git -C /home/agent-host/workspace update-ref HEAD FETCH_HEAD; "
-        "git -C /home/agent-host/workspace reset -q; }; "
+        "|| git -C /home/agent-host/workspace reset -q FETCH_HEAD; "
     )
     assert command.count(fragment) == 1
     assert command.count(fetch) == 1
