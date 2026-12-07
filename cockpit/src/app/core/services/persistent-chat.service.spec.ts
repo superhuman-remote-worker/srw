@@ -4179,6 +4179,53 @@ describe('PersistentChatService — REST sends', () => {
     }
   });
 
+  it("a page open while the session falls asleep follows it from the watchdog's read", async () => {
+    // The watchdog reads a live Session every interval and stops at
+    // suspended; its first suspended read lands while the release runs.
+    vi.useFakeTimers();
+    try {
+      const ctx = createService();
+      const threadId = 'thread-falls-asleep';
+      let answer: Record<string, unknown> = { status: 'active', container_lifecycle: null };
+      ctx.mockHttp.get.mockImplementation((url: string) =>
+        String(url).endsWith(`/persistent/threads/${threadId}`)
+          ? of({
+              execution_lane: 'stateless',
+              runtime_retirement_pending: false,
+              session_runtime_generation: SESSION_RUNTIME_GENERATION,
+              ...answer,
+            })
+          : activeSessionGet(url),
+      );
+      const reads = () =>
+        ctx.mockHttp.get.mock.calls.filter((call: any[]) =>
+          String(call[0]).endsWith(`/persistent/threads/${threadId}`),
+        ).length;
+      await ctx.service.connect(threadId);
+      fireSseOpen(ctx.sseInstances[0]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ctx.service.threadStatus()).toBe('active');
+
+      const falling = { ...lifecycleView('suspended'), since: null };
+      answer = { status: 'suspended', container_lifecycle: falling };
+      const before = reads();
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(reads()).toBe(before + 1);
+      expect(ctx.service.threadStatus()).toBe('suspended');
+      expect(ctx.service.containerLifecycle()).toEqual(falling);
+
+      const asleep = lifecycleView('suspended');
+      answer = { status: 'suspended', container_lifecycle: asleep };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(reads()).toBe(before + 2);
+      expect(ctx.service.containerLifecycle()).toEqual(asleep);
+      await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
+      expect(reads()).toBe(before + 2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a follower stops when a held release clears to plain asleep', async () => {
     // With no message behind it, a release's finish clears the hold and the
     // Session stays asleep: nothing more to follow.
