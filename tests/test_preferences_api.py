@@ -242,6 +242,11 @@ async def test_empty_role_defaults_preserve_none_and_platform_fallbacks(
     [
         ({"language": "en"}, {"language": "en"}),
         ({"language": None}, {"language": None}),
+        # The legion switch (legion_view_on_the_new_chat_landing.md § The
+        # switch): false is kept, null removes the key (on by default).
+        ({"legion_view": False}, {"legion_view": False}),
+        ({"legion_view": True}, {"legion_view": True}),
+        ({"legion_view": None}, {"legion_view": None}),
         ({"persistent_agent": None}, {"persistent_agent": None}),
         ({"persistent_agent": {}}, {"persistent_agent": {}}),
         (
@@ -342,6 +347,8 @@ async def test_empty_or_only_unknown_patch_remains_400_after_auth(
         ({"communication": {"quiet_hours": "not-object"}}, "communication"),
         ({"language": "de_DE"}, "language"),
         ({"admin_view_mode": "user"}, "admin_view_mode"),
+        ({"legion_view": "maybe"}, "legion_view"),
+        ({"legion_view": {"on": True}}, "legion_view"),
     ],
 )
 @pytest.mark.asyncio
@@ -429,6 +436,10 @@ def test_focused_openapi_contract(preferences_api):
     assert (
         "communication" in schema["properties"] and "language" in schema["properties"]
     )
+    assert schema["properties"]["legion_view"] == {
+        "anyOf": [{"type": "boolean"}, {"type": "null"}],
+        "title": "Legion View",
+    }
 
 
 # ---------------------------------------------------------------------------
