@@ -3698,14 +3698,16 @@ workspace:
   # its claim back. What happens when that claim cannot be used depends on
   # how the workspace comes back:
   #   * a Session resumed after an End, and a job that gets a new Pod after
-  #     its old one was released or died: the claim is taken back by name and
-  #     must still have the storage class in ephemeralStorageClass, or the
+  #     its idle Pod was released: the claim is taken back by name and must
+  #     still have the storage class in ephemeralStorageClass, or the
   #     workspace is not started. If the claim is gone, a new, empty one is
   #     made with pvcSize, and the orchestrator logs a WARNING;
-  #   * a workspace restored from a suspension, and a held job that is
-  #     recovered: the exact claim it was saved with is required, whatever
-  #     its storage class. If that claim is gone or was replaced, the
-  #     workspace stays waiting and no new claim is made.
+  #   * a workspace restored from a suspension, a held job that is recovered
+  #     after its Pod died, and a Session that was ended before its first
+  #     start had finished: the exact claim it was saved with is required,
+  #     whatever its storage class. If that claim is gone or was replaced,
+  #     the workspace is not started (it waits, or its Resume is refused)
+  #     and no new claim is made.
   # Pinned Sessions are the exception for now: a pinned Session that has a
   # volume cannot get a new Pod while this value is false.
   pvcEnabled: false
