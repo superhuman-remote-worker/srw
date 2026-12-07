@@ -11,6 +11,7 @@ test runs the real GNU ``tar`` and ``find`` on its own ``tmp_path`` only.
 """
 
 import asyncio
+import inspect
 import os
 import shlex
 import shutil
@@ -62,10 +63,15 @@ def test_the_size_command_reads_exactly_what_the_strict_capture_archives():
     excludes = _snapshot_exclude_patterns(strict_terminal=True)
 
     # One shell in the Pod, bounded by the Pod's own timeout, in the C locale.
+    # ``du`` and ``find`` share it: 50 seconds, as long as ``du`` alone had.
     words = shlex.split(command)
     inner = words[5]
-    assert words[:6] == ["LC_ALL=C", "timeout", "25", "sh", "-c", inner]
+    assert words[:6] == ["LC_ALL=C", "timeout", "50", "sh", "-c", inner]
     assert len(words) == 6
+    # The caller's bound also covers the host-key scan and the connect, so
+    # it is longer than the Pod's own.
+    measure = inspect.signature(SnapshotService.measure_strict_home)
+    assert measure.parameters["timeout_s"].default == 60.0
     du_part, find_part = inner.split(f"; echo {UNREADABLE_SECTION_MARKER}; ")
     assert POD_CAPTURE_DIRS == ("/home/agent-host/",)
     # One list of excluded paths for both: every pattern the capture's tar

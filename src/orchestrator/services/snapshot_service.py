@@ -365,11 +365,11 @@ def snapshot_home_size_command() -> str:
     unanchored, ``*`` also matching ``/``). Each pattern is quoted so no
     shell expands it. The archive is compressed, so a size above the
     archive limit is a conservative refusal. The Pod's own ``timeout`` stops
-    both after 25 seconds (exit 124), also when the caller stopped waiting
+    both after 50 seconds (exit 124), also when the caller stopped waiting
     first: a walk nobody reads does not go on in the Pod.
     """
 
-    return "LC_ALL=C timeout 25 sh -c " + shlex.quote(
+    return "LC_ALL=C timeout 50 sh -c " + shlex.quote(
         _home_measurement_script(POD_CAPTURE_DIRS)
     )
 
@@ -1879,7 +1879,7 @@ class SnapshotService:
         ssh_port: int,
         *,
         expected_host_key_fingerprint: Optional[str],
-        timeout_s: float = 30.0,
+        timeout_s: float = 60.0,
     ) -> HomeMeasurement | None:
         """The uncompressed size of what a strict capture of this Pod would
         archive and the first entry it could not read, or None when it could
