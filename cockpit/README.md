@@ -1,72 +1,97 @@
-# Debug Cockpit
+# Cockpit
 
-Angular dashboard for debugging and visualizing Superhuman Remote Worker agent execution. Features a tiling layout system with pluggable components for viewing audit trails, graph changes, database tables, and LLM requests.
+The Cockpit is SRW's web application, written in Angular. Users chat with
+Sessions, run and review Jobs, and manage Projects, Experts, Skills, connectors
+and their settings. Admins also manage models, users, grants, usage and
+capacity. The **Workbench** (`/workbench`) is a tiling view for inspecting one
+job: its audit trail, its conversation, the LLM requests it sent and more.
 
-## Quick Start
+## Run it
+
+**With the full application.** Follow the
+[local Kubernetes guide](../docs/local-kubernetes.md). On the local k3d cluster
+the Cockpit is served at <https://localhost>. Tilt syncs `cockpit/src/` into the
+running development server, so an edit shows up after the next compile without
+an image rebuild. See [Fast inner loop with Tilt](../docs/development.md#fast-inner-loop-with-tilt).
+
+**The development server alone.**
 
 ```bash
-# Terminal 1: Start Orchestrator backend from the repository root
-pip install -r src/orchestrator/requirements.txt
-pip install --no-deps -e .
-uvicorn orchestrator.main:app --reload --port 8085
-
-# Terminal 2: Start Angular frontend
 cd cockpit
-npm install
+npm ci
 npm start
-# Open http://localhost:4200
 ```
+
+The server prints its local URL. The Cockpit calls the orchestrator API at
+`http://localhost:8085/api` unless `assets/env.js` sets `window.env.apiUrl`
+(defaults in `src/app/core/environment.ts`; the Helm chart mounts its own
+`env.js`). To run the orchestrator on the host, see
+[Run services on the host](../docs/development.md#run-services-on-the-host).
+Backend and sign-in behavior still depend on the configured cluster or
+host-side orchestrator.
 
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                     Angular Frontend                         │
-│                    http://localhost:4200                     │
-├─────────────────────────────────────────────────────────────┤
-│                   Orchestrator Backend                       │
-│                    http://localhost:8085                     │
-├──────────────────┬──────────────────┬───────────────────────┤
-│    PostgreSQL    │     MongoDB      │        Neo4j          │
-│   (jobs, reqs)   │  (audit trail)   │   (graph changes)     │
-└──────────────────┴──────────────────┴───────────────────────┘
-        │
-        └──── MCP Server (stdio) ← Claude Code
+Browser ── Cockpit (Angular) ── Orchestrator API (/api)
+                                   ├── PostgreSQL: jobs, Sessions, projects, users, settings
+                                   ├── Audit PostgreSQL: agent audit, chat history, LLM requests, usage
+                                   └── Neo4j (optional): graph changes
+
+MCP clients (Claude Code, …) ── MCP server ── Orchestrator API
 ```
 
-## Features
+The Cockpit talks only to the orchestrator API. For calling that API yourself,
+see [Automate SRW with the API](../docs/api.md). The wider system is described
+in the [architecture overview](../docs/architecture.md).
 
-- Dark themed UI (Catppuccin Mocha)
-- Timeline scrubber with global time synchronization
-- Resizable panel layout with drag handles
-- Component switcher dropdown in each panel
-- Split buttons to divide panels
+## Workbench
 
-### Components
+The Workbench shows one job at a time. The job is part of the URL
+(`/workbench?job=<id>`), so a reload or a shared link opens the same job.
 
-| Component | Description |
-|-----------|-------------|
-| Agent Activity | MongoDB audit trail with filtering and pagination |
-| Graph Viewer | Neo4j graph visualization with timeline playback |
-| DB Table | PostgreSQL table browser |
-| Request Viewer | Full LLM request/response inspector. A request reads as the model was sent it, oldest message first, and does not follow the Oldest/Newest order of the other panels; **↓ Response** jumps to the answer |
+- **Top bar:** the job picker, a refresh button and **AUTO**. AUTO is off by
+  default. When on, the open panels follow a running job and the job list
+  refreshes every 15 seconds. The refresh button brings every open panel up to
+  date whatever AUTO says.
+- **Tiling layout:** split any panel horizontally or vertically, drag the
+  dividers to resize, and switch a panel's component from its header. The
+  layout is saved in this browser. The layout picker offers presets (Debug, Job
+  Dashboard, Job Management, and plain grids). The default layout is Request
+  Viewer, Agent Activity and PostgreSQL Tables side by side.
+
+### Panels for inspecting a job
+
+| Panel | What it shows |
+|-------|---------------|
+| Agent Activity | The job's audit trail: LLM calls, file, tool and citation calls, memory steps, system rows and errors. Filter by row type; the filters combine, and Errors also lists failed tool calls. Its Oldest/Newest order is shared with Chat History and remembered per job |
+| Chat History | The job's conversation, turn by turn. Shares Agent Activity's Oldest/Newest order |
+| Request Viewer | One stored LLM request and the model's response. A request reads as the model was sent it, oldest message first, and does not follow the Oldest/Newest order of the other panels; **↓ Response** jumps to the answer. Click a request ID in Agent Activity to open it here |
+| Graph Timeline | The job's graph changes over time. Needs Neo4j |
+| Todo List | The job's current and archived todos |
+| Memory Panel | The job's memories |
+| PostgreSQL Tables | Browse the application database's tables |
+
+Most Cockpit pages can be opened as panels too, among them Jobs, New Job, Job
+Review, Agents, Experts, Projects, Connectors, Statistics, Workspace Browser,
+Action Center and Config Editor.
 
 ## Development
 
 ```bash
-# Start dev server
-npm start
-
-# Build for production
-npm run build
-
-# Run tests
-npm test
+npm test            # unit tests (Vitest)
+npm run build       # production build; the only step that type-checks templates
+npm run i18n:check  # locale parity and hard-coded strings
 ```
+
+The [development guide](../docs/development.md#develop-and-verify) lists the browser
+(end-to-end) suites and what to run before a change is done.
 
 ## Internationalization (i18n)
 
-The cockpit ships English (`en`) and German (`de-DE`). Runtime switching is driven by `users.settings.language`; English is the source-of-truth. Full design lives in [`knowledge-base/knowledge/features/i18n.md`](../knowledge-base/knowledge/features/i18n.md).
+The Cockpit ships English (`en`) and German (`de-DE`). The user's
+`users.settings.language` picks the language at runtime. English is the source
+of truth.
 
 **Locale files:** `src/assets/i18n/en.json` and `src/assets/i18n/de-DE.json`. Always edit `en.json` first, then mirror the change in `de-DE.json` — parity is CI-enforced.
 
@@ -99,41 +124,43 @@ this.toast.error(this.errors.translate(err, 'errors.jobs.createFailed'));
   - `errors.<feature>.<action>Failed` — caller-supplied fallbacks
 - **Brand names stay untranslated:** `OpenAI`, `Anthropic`, `Groq`, `Keycloak`, etc. — render verbatim in both locales.
 
-**Admin / workbench surfaces stay in English** (see `src/app/workbench/**`, `src/app/shared/components/statistics/**`). Not customer-facing.
+**The Workbench's own panels stay in English** (`src/app/workbench/**`): they are
+an admin and debugging surface. Panels whose code lives outside that folder, such
+as Chat History, Jobs and Statistics, are translated.
 
 **CI checks (`npm run i18n:check`):**
 
 - `i18n:check:parity` — `de-DE.json` must have exactly the same keys as `en.json`.
-- `i18n:check:hardcoded` — flags new `toast.*('literal')` / `alert('literal')` / `confirm('literal')` / `prompt('literal')` calls in `src/app`. Add `// i18n-exempt` on the line to silence intentionally. Allowlisted: `debug/**`, `statistics/**`, `*.spec.ts`.
+- `i18n:check:hardcoded` — flags new `toast.*('literal')` / `alert('literal')` / `confirm('literal')` / `prompt('literal')` calls in `src/app`. Add `// i18n-exempt` on the line to silence intentionally. Allowlisted: `src/app/workbench/**`, `*.spec.ts` and `test-setup.ts`.
 
-## API Endpoints
+## Workbench endpoints
 
-The orchestrator backend runs on port **8085** and provides:
+The Workbench panels read these orchestrator routes, among others:
 
-- `GET /api/tables` - List available PostgreSQL tables
-- `GET /api/tables/{name}` - Get paginated table data
-- `GET /api/jobs` - List jobs with audit counts
-- `GET /api/jobs/{id}/audit` - Get paginated audit entries
-- `GET /api/jobs/{id}/audit/timerange` - Get time bounds for timeline
-- `GET /api/graph/changes/{id}` - Get graph deltas for visualization
-- `GET /api/requests/{doc_id}` - Get full LLM request document
+- `GET /api/jobs` — the job list
+- `GET /api/jobs/{id}/audit` — the audit trail, in pages
+- `GET /api/jobs/{id}/audit/timerange` — the first and last audit time
+- `GET /api/jobs/{id}/chat` — the conversation, in pages
+- `GET /api/requests/{doc_id}` — one stored LLM request and its response
+- `GET /api/graph/changes/{id}` — graph changes (Neo4j)
+- `GET /api/tables` and `GET /api/tables/{name}` — the database table browser
 
-## Environment
+## MCP server
 
-The orchestrator backend requires these environment variables (see `.env.example`):
+The MCP (Model Context Protocol) server in `src/mcp_server/` lets MCP clients
+such as Claude Code inspect and operate SRW. It checks the caller's token and
+calls the orchestrator API on the caller's behalf. Its tools cover jobs and their run records, sources and
+citations, Sessions, projects and their members and officers, Experts, Skills,
+models, connectors, knowledge notes, manifests, sudo requests and the
+database tables.
 
-- `DATABASE_URL` - PostgreSQL connection string
-- `MONGODB_URL` - MongoDB connection string (optional)
-- `NEO4J_URI` - Neo4j Bolt URI
-- `NEO4J_USERNAME` / `NEO4J_PASSWORD` - Neo4j credentials
+### Run it
 
-## MCP Server
+**On the local k3d cluster** it runs as its own Deployment, served at
+<https://mcp.localhost/mcp>.
 
-The MCP (Model Context Protocol) server exposes cockpit metrics to LLMs like Claude Code, enabling AI-assisted debugging of agent jobs.
+**On the host:**
 
-### Setup
-
-**Local development:**
 ```bash
 # From the repository root
 pip install -r src/mcp_server/requirements.txt
@@ -141,40 +168,23 @@ pip install --no-deps -e .
 python -m mcp_server
 ```
 
-**On the cluster (k3d):** the MCP server runs as its own Deployment. Reach it
-over HTTP by port-forwarding the Service:
+It listens on HTTP port 8055 by default (`MCP_PORT`; `MCP_TRANSPORT=stdio` for
+stdio).
 
-```bash
-kubectl --context=k3d-srw -n srw port-forward svc/srw-mcp 8055:8055
-```
+### Connect Claude Code
 
-### Claude Code Configuration
+Create a token in the Cockpit under **Settings → MCP tokens**, then add the
+server to `.mcp.json` in the repository root. The file is gitignored, so the
+token stays out of Git:
 
-The project includes `.mcp.json` with the MCP server configuration. Claude Code will prompt you to enable it.
-
-To point Claude Code at a cluster-hosted MCP server, create or update
-`.mcp.json` with its HTTP endpoint and a token minted in the cockpit:
 ```json
 {
   "mcpServers": {
     "orchestrator": {
       "type": "http",
-      "url": "http://localhost:8055/mcp",
+      "url": "https://mcp.localhost/mcp",
       "headers": { "Authorization": "Bearer srw_..." }
     }
   }
 }
 ```
-
-### Available Tools
-
-| Tool | Description |
-|------|-------------|
-| `list_jobs` | List jobs with status filter |
-| `get_job` | Get job details by ID |
-| `get_audit_trail` | Get paginated audit entries |
-| `get_chat_history` | Get conversation turns |
-| `get_todos` | Get current and archived todos |
-| `get_graph_changes` | Get Neo4j graph mutations timeline |
-| `get_llm_request` | Get full LLM request/response |
-| `search_audit` | Search audit entries by pattern |
