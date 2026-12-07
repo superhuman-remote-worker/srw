@@ -25130,6 +25130,7 @@ class PostgresDB:
         *,
         generation: str,
         expected_runtime: str,
+        attempted: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
         """Resolve the settled predecessor A a restore replaces, under owner lock.
 
@@ -25140,6 +25141,10 @@ class PostgresDB:
         release had suspended A before that End. Returns the source and the
         settled receipt that cleared A's runtime from the projection, or None
         as the receipt while suspended A is still projected.
+
+        The creation marker's ``attempted`` must equal ``attempted``: a wake
+        or Resume arms the restore unattempted; End reads the predecessor of a
+        restore whose one create the cluster refused with ``attempted=True``.
         """
         try:
             metadata, workspace, runtime, marker = _stateless_runtime_creation_context(
@@ -25151,7 +25156,7 @@ class PostgresDB:
             marker is None
             or marker["mode"] != "restore"
             or marker["generation"] != generation
-            or marker["attempted"] is not False
+            or marker["attempted"] is not attempted
             or marker["replaces_uid"] != expected_runtime
             or workspace.get("_snapshot_restore_required") is not True
         ):
@@ -49263,6 +49268,12 @@ class PostgresDB:
         earlier creation whose Pod ran and settled, that runtime's preserve
         cleanup, and the binding to the PVC both creations recorded. Those
         replace the first-generation rule that nothing else ever existed.
+
+        A woken Session's refused restore names its ``restored`` lineage: the
+        released Pod A it replaces (the binding still names A, and the restore
+        marker stays), A's settled suspension S whose restore claimed the
+        creation, and the clear D the wake wrote for A. D must still be the
+        owner's latest cleanup and none may be open, in place of that rule.
         """
         from shared.session_retirement import (
             active_claim_authority,
@@ -49278,9 +49289,18 @@ class PostgresDB:
         except RuntimeError:
             return None
         retained = unpublished.get("retained")
+        restored = unpublished.get("restored")
         workspace = metadata.get("workspace_container")
         binding = metadata.get("_workspace_binding")
-        if retained is None:
+        if restored is not None:
+            lineage_matches = bool(
+                isinstance(binding, dict)
+                and isinstance(workspace, dict)
+                and binding.get("backing_id")
+                == f"k8s-pod:{unpublished['namespace']}:{restored['replaces_uid']}"
+                and workspace.get("namespace") == unpublished["namespace"]
+            )
+        elif retained is None:
             lineage_matches = bool(
                 not binding
                 and isinstance(workspace, dict)
@@ -49313,7 +49333,8 @@ class PostgresDB:
             or not isinstance(workspace, dict)
             or workspace.get("provisioner") != "k8s"
             or workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY) is not None
-            or workspace.get("_snapshot_restore_required", False) is not False
+            or workspace.get("_snapshot_restore_required", False)
+            is not (restored is not None)
         ):
             return None
         queue = await conn.fetchrow(
@@ -49322,10 +49343,12 @@ class PostgresDB:
         if admission:
             # The same queue and claim history the initial End admits,
             # including a container upgrade's (C1) served lite turns. A
-            # Resumed Session has served turns by definition.
+            # Resumed Session, and a Session woken from its snapshot, has
+            # served turns by definition.
             upgrade_history = bool(
                 (
                     retained is not None
+                    or restored is not None
                     or workspace_upgrade_seed_from(metadata) is not None
                 )
                 and queue is not None
@@ -49396,7 +49419,8 @@ class PostgresDB:
                 str(creation["thread_runtime_generation"]) != unpublished["generation"],
                 creation["reservation_generation"]
                 != unpublished["reservation_generation"],
-                creation["operation_kind"] != "create",
+                creation["operation_kind"]
+                != ("restore" if restored is not None else "create"),
                 creation["runtime_incarnation"] is not None,
                 creation["pod_uid"] is not None,
                 retained is not None
@@ -49417,7 +49441,25 @@ class PostgresDB:
             or pod_effect.get("observed_uid") is not None
         ):
             return None
-        if retained is None:
+        if restored is not None:
+            # The clear the wake wrote for A is still the owner's latest
+            # cleanup, and no cleanup of the owner is open.
+            latest = await self._latest_workspace_cleanup_intent_on_conn(
+                conn, thread["id"]
+            )
+            if (
+                latest is None
+                or str(latest["id"]) != restored["clear_intent_id"]
+                or await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM "
+                    "managed_repository_workspace_cleanup_intents "
+                    "WHERE owner_kind='thread' AND owner_id=$1::uuid "
+                    "AND scope='workspace_container' AND settled_at IS NULL)",
+                    thread["id"],
+                )
+            ):
+                return None
+        elif retained is None:
             if await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_creation_reservations "
                 "WHERE owner_kind='thread' AND owner_id=$1::uuid AND id<>$2::uuid) "
@@ -49437,15 +49479,26 @@ class PostgresDB:
                 creation_marker = _stateless_runtime_creation_marker(workspace)
             except RuntimeError:
                 return None
+            # A refused restore is admitted only with its recorded definite
+            # refusal, as claimed by the restore of S; a cancellation then
+            # takes the claim over.
+            if restored is not None and (
+                creation["claimed_by"]
+                != f"container-restore:{restored['suspension_intent_id']}"
+                or _recorded_pod_refusal(creation["external_effects"]) is None
+            ):
+                return None
             # The lease may have lapsed; quiescence alone says no late create
             # can still land.
             if not (
                 creation_marker
                 == {
                     "generation": unpublished["generation"],
-                    "mode": "create",
+                    "mode": "create" if restored is None else "restore",
                     "attempted": True,
-                    "replaces_uid": None,
+                    "replaces_uid": (
+                        None if restored is None else restored["replaces_uid"]
+                    ),
                     "legacy": False,
                 }
                 and workspace.get("status") != "ready"
@@ -49554,7 +49607,8 @@ class PostgresDB:
                 if thread is None:
                     return None
                 creation = await conn.fetchrow(
-                    "SELECT id, reservation_generation, thread_runtime_generation "
+                    "SELECT id, reservation_generation, thread_runtime_generation, "
+                    "operation_kind "
                     "FROM managed_repository_workspace_creation_reservations "
                     "WHERE owner_kind='thread' AND owner_id=$1::uuid "
                     "AND scope='workspace_container' AND settled_at IS NULL",
@@ -49568,6 +49622,38 @@ class PostgresDB:
                     "reservation_generation": int(creation["reservation_generation"]),
                     "namespace": namespace,
                 }
+                if creation["operation_kind"] == "restore":
+                    # A woken Session: the restore replaced the released Pod A
+                    # from A's snapshot. Its lineage is A's settled suspension
+                    # S and the clear D the wake wrote, read as the restore
+                    # read them, for the attempted creation.
+                    try:
+                        _, _, _, marker = _stateless_runtime_creation_context(thread)
+                    except RuntimeError:
+                        return None
+                    if marker is None or marker["replaces_uid"] is None:
+                        return None
+                    proof = await self._stateless_restore_predecessor_on_conn(
+                        conn,
+                        thread["id"],
+                        thread,
+                        generation=unpublished["generation"],
+                        expected_runtime=marker["replaces_uid"],
+                        attempted=True,
+                    )
+                    if proof is None or proof[1] is None:
+                        return None
+                    suspension, clear = proof
+                    unpublished["restored"] = {
+                        "replaces_uid": marker["replaces_uid"],
+                        "suspension_intent_id": str(suspension["id"]),
+                        "clear_intent_id": str(clear["id"]),
+                    }
+                    if not await self._unpublished_creation_retirement_is_current_on_conn(
+                        conn, thread, unpublished, admission=True
+                    ):
+                        return None
+                    return unpublished
                 # A Resumed Session: the create was to reuse the storage its
                 # previous runtime left behind.
                 predecessor = await conn.fetchrow(
@@ -51788,17 +51874,22 @@ class PostgresDB:
                 unpublished = marker.get("unpublished_creation")
                 if unpublished is not None:
                     # The refused creation settled with no Pod; its one-shot
-                    # create marker has nothing left to protect.
+                    # create marker has nothing left to protect. A refused
+                    # restore keeps the restore marker: its files wait in the
+                    # snapshot of the Pod it replaced.
                     if not await self._unpublished_creation_retirement_is_current_on_conn(
                         conn, thread, unpublished, require_settled=True
                     ):
                         return False
+                    restored = unpublished.get("restored")
                     creation = workspace.get(_STATELESS_RUNTIME_CREATION_KEY)
                     if creation != {
                         "generation": unpublished["generation"],
-                        "mode": "create",
+                        "mode": "create" if restored is None else "restore",
                         "attempted": True,
-                        "replaces_uid": None,
+                        "replaces_uid": (
+                            None if restored is None else restored["replaces_uid"]
+                        ),
                     }:
                         return False
                     workspace = dict(workspace)

@@ -483,6 +483,38 @@ async def _restore_need_not_finish_before_end(
     )
 
 
+def _ends_a_refused_restore(metadata: Mapping[str, Any]) -> bool:
+    """A pending or settled End of the Session names a refused restore.
+
+    Such an End settled the restore creation the cluster refused, without a
+    Pod; the Pod it replaced (``unpublished_creation.restored``) is not yet
+    retired for a permanent Delete.
+    """
+
+    for key in (
+        "_stateless_claim_retirement",
+        "_stateless_workspace_retirement_settled",
+    ):
+        marker = metadata.get(key)
+        unpublished = (
+            marker.get("unpublished_creation") if isinstance(marker, Mapping) else None
+        )
+        if isinstance(unpublished, Mapping) and "restored" in unpublished:
+            return True
+    return False
+
+
+def _restore_not_ready_for_retirement() -> HTTPException:
+    """End's retryable refusal while a creation or restore is not exactly Ready."""
+    return HTTPException(
+        status_code=503,
+        detail=(
+            "Stateless workspace creation and restore must reach "
+            "exact Ready authority before retirement"
+        ),
+    )
+
+
 async def reconcile_stateless_thread_retirement(
     thread_id: str,
     *,
@@ -582,6 +614,11 @@ async def reconcile_stateless_thread_retirement(
     if preflight_thread is None:
         return {"state": "missing"}
     preflight_metadata = thread_metadata_object(preflight_thread)
+    if permanent and _ends_a_refused_restore(preflight_metadata):
+        # The Pod a refused restore replaced cannot yet be retired for a
+        # permanent Delete (its terminal reclaim needs a runtime the End's
+        # marker does not name). Refuse before Begin writes anything.
+        raise _restore_not_ready_for_retirement()
     if (
         not idle_release
         and not permanent
@@ -717,6 +754,28 @@ async def reconcile_stateless_thread_retirement(
                 unpublished_creation = await capture_unpublished(
                     container_provisioner, WorkspaceOwner.session(thread_id)
                 )
+        elif creation_pending and restore_pending and not preflight_runtime:
+            # A woken Session whose one restore create the cluster refused: no
+            # Pod or UID exists, and its files wait in the snapshot. End
+            # settles that creation instead of an ensure pass, which could
+            # give the creation back and create a Pod inside End.
+            capture_unpublished = getattr(
+                type(container_provisioner),
+                "capture_unpublished_stateless_creation_retirement",
+                None,
+            )
+            if callable(capture_unpublished):
+                unpublished_creation = await capture_unpublished(
+                    container_provisioner, WorkspaceOwner.session(thread_id)
+                )
+            if (
+                permanent
+                and isinstance(unpublished_creation, dict)
+                and "restored" in unpublished_creation
+            ):
+                # A permanent Delete cannot yet retire the Pod the restore
+                # replaced: refuse before Begin, with nothing written.
+                raise _restore_not_ready_for_retirement()
         if (creation_pending or restore_pending) and (
             initial_creation is None
             and retained_startup_attention is None
@@ -772,13 +831,7 @@ async def reconcile_stateless_thread_retirement(
                 or post_restore_malformed
                 or post_restore_pending
             ):
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        "Stateless workspace creation and restore must reach "
-                        "exact Ready authority before retirement"
-                    ),
-                )
+                raise _restore_not_ready_for_retirement()
 
     if retained_startup_attention is not None and permanent:
         raise HTTPException(

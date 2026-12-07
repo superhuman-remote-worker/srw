@@ -138,14 +138,28 @@ def unpublished_creation_retirement_authority(value: Any) -> dict[str, Any]:
     It names only the aborted reservation: there is no runtime UID, so no
     shell, resident or process ever needs a stop proof. A Resumed Session's
     refused create also names, under ``retained``, the earlier creation whose
-    PVC soft End kept and the binding that still points at it.
+    PVC soft End kept and the binding that still points at it. A woken
+    Session's refused restore names instead, under ``restored``, the released
+    Pod it replaces, that Pod's settled suspension and the clear the wake
+    wrote for it; its files wait in the snapshot.
     """
 
     fields = {"generation", "reservation_id", "reservation_generation", "namespace"}
-    if not isinstance(value, dict) or set(value) - {"retained"} != fields:
+    if (
+        not isinstance(value, dict)
+        or set(value) - {"retained", "restored"} != fields
+        or {"retained", "restored"} <= set(value)
+    ):
         raise RuntimeError("unpublished creation retirement authority is malformed")
     result = dict(value)
     identities = [(result, ("generation", "reservation_id"))]
+    if "restored" in result:
+        restored = result["restored"]
+        restored_fields = ("replaces_uid", "suspension_intent_id", "clear_intent_id")
+        if not isinstance(restored, dict) or set(restored) != set(restored_fields):
+            raise RuntimeError("unpublished creation retirement authority is malformed")
+        result["restored"] = dict(restored)
+        identities.append((result["restored"], restored_fields))
     if "retained" in result:
         retained = result["retained"]
         retained_fields = (
@@ -390,6 +404,9 @@ def stateless_retirement_authority(
             marker["unpublished_creation"]
         )
         retained = unpublished.get("retained")
+        # A woken Session's refused restore keeps the binding of the Pod it
+        # replaces; the database checks that binding against ``restored``.
+        restored = "restored" in unpublished
         # No Pod was ever accepted, so there is no shell or resident to retire.
         # A Resumed Session keeps the binding of the storage it resumed from.
         if (
@@ -401,12 +418,17 @@ def stateless_retirement_authority(
             or marker["shell_retirement_required"]
             or marker["resident_cleanup_required"]
             or (
-                marker["workspace_generation"] is not None
-                if retained is None
-                else marker["workspace_generation"] != retained["binding_generation"]
+                not restored
+                and (
+                    marker["workspace_generation"] is not None
+                    if retained is None
+                    else marker["workspace_generation"]
+                    != retained["binding_generation"]
+                )
             )
             or (
                 retained is None
+                and not restored
                 and any(
                     marker[field] is not None
                     for field in ("endpoint_generation", "host_key_fingerprint")
@@ -817,18 +839,26 @@ def stateless_settled_retirement_authority(
             settled["unpublished_creation"]
         )
         retained = unpublished.get("retained")
+        restored = unpublished.get("restored")
+        # A refused restore's files wait in the snapshot of the Pod it
+        # replaces, whose binding the Session keeps.
+        if restored is not None:
+            expected_backing = (
+                f"k8s-pod:{unpublished['namespace']}:{restored['replaces_uid']}"
+            )
+        elif retained is not None:
+            expected_backing = (
+                f"k8s-pvc:{unpublished['namespace']}:{retained['pvc_uid']}"
+            )
+        else:
+            expected_backing = None
         if (
             "initial_creation" in settled
             or "retained_startup_attention" in settled
             or settled["runtime_incarnation"] is not None
             or settled["terminal_token"] <= 0
-            or settled["snapshot_restore_required"] is not False
-            or backing_id
-            != (
-                None
-                if retained is None
-                else f"k8s-pvc:{unpublished['namespace']}:{retained['pvc_uid']}"
-            )
+            or settled["snapshot_restore_required"] is not (restored is not None)
+            or backing_id != expected_backing
         ):
             raise RuntimeError("settled unpublished creation authority disagrees")
     return settled
