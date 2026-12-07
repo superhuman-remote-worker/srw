@@ -50,90 +50,9 @@ env:
   SRW_RELEASE_VERSION: 0.0.0-dev.sha-${{ github.sha }}
 
 jobs:
-  # ---------------------------------------------------------------------------
-  # Release pull request open: main.yml checks this push, so this run does not
-  # ---------------------------------------------------------------------------
-  # While a pull request from develop into main is open, every push to develop
-  # also starts main.yml's pull_request run, the whole suite on the merge of the
-  # same commit. Running this pipeline as well checks the same code twice on the
-  # same runners, and each run gets half of them. So a push to develop that such
-  # a pull request contains skips every job below: the jobs without `needs` wait
-  # for this one and skip, and the rest skip with them. That includes the dev
-  # chart. The images and the chart catch up on the first push after the merge,
-  # because the rebuild predicate in `changes` asks the registry, not the push
-  # range.
-  #
-  # It skips only when it is sure that main.yml runs: the pull request comes
-  # from this repository, contains the pushed commit and is mergeable. GitHub
-  # starts no pull_request workflow for a pull request with a merge conflict.
-  # Anything else, an error included, runs this pipeline as before. Pull
-  # requests into develop and manual dispatches never skip; a dispatch is how
-  # to get a dev deploy while the release pull request is open.
-  release-pr:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    outputs:
-      checked-by-main: ${{ steps.find.outputs.checked-by-main }}
-    steps:
-      - name: Find an open pull request from develop into main
-        id: find
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          EVENT: ${{ github.event_name }}
-          REF: ${{ github.ref }}
-          SHA: ${{ github.sha }}
-        run: |
-          decide() {
-            echo "checked-by-main=$1" >> "$GITHUB_OUTPUT"
-            echo "$2"
-            echo "$2" >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          }
-          if [ "$EVENT" != push ] || [ "$REF" != refs/heads/develop ]; then
-            decide false "Runs: this is not a push to develop."
-          fi
-          if ! pr=$(gh pr list --base main --head develop --state open \
-                      --json number,isCrossRepository \
-                      --jq '[.[] | select(.isCrossRepository | not)][0].number // empty'); then
-            decide false "Runs: the open pull requests could not be read."
-          fi
-          if [ -z "$pr" ]; then
-            decide false "Runs: no pull request from develop into main is open."
-          fi
-          # GitHub moves the pull request's head and works out whether it can
-          # merge a few seconds after the push, so this waits up to 2 minutes.
-          for attempt in $(seq 1 24); do
-            if [ "$attempt" -gt 1 ]; then sleep 5; fi
-            state=$(gh pr view "$pr" --json headRefOid,mergeable \
-                      --jq '.headRefOid + " " + .mergeable') || continue
-            head=${state% *}
-            mergeable=${state#* }
-            if [ "$head" != "$SHA" ]; then
-              # A later push already moved the head: main.yml checks that one,
-              # and it contains this commit when the head is ahead of it.
-              status=$(gh api "repos/$GH_REPO/compare/$SHA...$head" --jq .status) || continue
-              [ "$status" = ahead ] || continue
-            fi
-            case "$mergeable" in
-              MERGEABLE)
-                decide true "Skipped: pull request #$pr from develop into main is open and contains $SHA, so main.yml's pull_request run checks it."
-                ;;
-              CONFLICTING)
-                decide false "Runs: pull request #$pr has a merge conflict, and GitHub starts no pull_request workflow for it."
-                ;;
-            esac
-          done
-          decide false "Runs: could not confirm within 2 minutes that pull request #$pr contains $SHA and can merge."
-
   # These are separate runtime environments; the combined unit environment below
   # cannot validate either image's dependency closure/Python target.
   dependency-locks:
-    needs: release-pr
-    if: ${{ !cancelled() && needs.release-pr.outputs.checked-by-main != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -196,8 +115,6 @@ jobs:
   # 2026-09-14 until the develop -> main PR went red.
   # ---------------------------------------------------------------------------
   lint:
-    needs: release-pr
-    if: ${{ !cancelled() && needs.release-pr.outputs.checked-by-main != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -357,8 +274,6 @@ jobs:
   # CodeQL — static analysis for security vulnerabilities
   # ---------------------------------------------------------------------------
   codeql:
-    needs: release-pr
-    if: ${{ !cancelled() && needs.release-pr.outputs.checked-by-main != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
@@ -387,8 +302,6 @@ jobs:
   # Dependency audit — blocking (rarely fails, catches real CVEs)
   # ---------------------------------------------------------------------------
   dependency-audit:
-    needs: release-pr
-    if: ${{ !cancelled() && needs.release-pr.outputs.checked-by-main != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -709,8 +622,7 @@ jobs:
   # audit job above remains the blocking policy gate.
   # ---------------------------------------------------------------------------
   license-inventory:
-    needs: release-pr
-    if: ${{ github.event_name == 'push' && !cancelled() && needs.release-pr.outputs.checked-by-main != 'true' }}
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
@@ -782,8 +694,6 @@ jobs:
   # Detect which components changed — build jobs only run when needed
   # ---------------------------------------------------------------------------
   changes:
-    needs: release-pr
-    if: ${{ !cancelled() && needs.release-pr.outputs.checked-by-main != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # packages: read — the rebuild predicate asks the registry whether a
@@ -1352,8 +1262,6 @@ jobs:
   # CI cannot commit a refresh, and the committed file went two months stale.
   # Fails open to the committed file, which costs balance, never coverage.
   pytest-weights:
-    needs: release-pr
-    if: ${{ !cancelled() && needs.release-pr.outputs.checked-by-main != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

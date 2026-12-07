@@ -308,15 +308,6 @@ module-scoped fixtures retain their normal lifetime. Both `main` and `develop`
 Python CI jobs use this runner inside six independent shards; `develop` can
 select affected test files. CI completes every shard even when a test fails.
 
-While a pull request from `develop` into `main` is open, a push to `develop`
-runs only `main`'s pull request checks, which cover the whole suite. The
-`develop` pipeline skips that push, including the dev chart, as long as the pull
-request contains the push and can merge. It runs as usual when the pull request
-has a merge conflict, because GitHub then runs no pull request checks. To
-publish a dev chart while the pull request is open, start the `develop`
-workflow by hand. Images and the chart catch up on the first push after the
-merge.
-
 The runner uses the active `python`. Select an interpreter explicitly with
 `SRW_PYTHON`, and override the worker count with `SRW_PYTEST_WORKERS` when needed:
 
