@@ -156,6 +156,24 @@ def _captured_workspace_runtime(workspace: Any) -> str | None:
     return canonical if value == canonical else None
 
 
+def _creation_pod_refused(creation: Any) -> bool:
+    """Whether a creation's Pod effect records a definite refusal
+    (``external_effects.pod.refused``; the effects as an object or JSON text)."""
+
+    if not isinstance(creation, dict):
+        return False
+    effects = creation.get("external_effects")
+    if isinstance(effects, str):
+        try:
+            effects = json.loads(effects)
+        except (TypeError, ValueError):
+            return False
+    if not isinstance(effects, dict):
+        return False
+    pod = effects.get("pod")
+    return isinstance(pod, dict) and isinstance(pod.get("refused"), dict)
+
+
 def _settled_restore_runtime(
     workspace: Any,
     creation: Any,
@@ -3283,7 +3301,15 @@ class WorkspaceSuspensionService:
                             or str(restore_creation.get("result_kind") or "")
                             != "settled"
                         ):
-                            logger.error(
+                            # A Pod the cluster definitely refused is asked
+                            # for again after a pause, and that give-back
+                            # logs it.
+                            logger.log(
+                                (
+                                    logging.INFO
+                                    if _creation_pod_refused(restore_creation)
+                                    else logging.ERROR
+                                ),
                                 "Failed to create pod for restore of thread %s",
                                 thread_id,
                             )

@@ -18,6 +18,7 @@ from uuid import UUID
 from orchestrator.security.access import redact_config_override
 from orchestrator.services.cloud_mount_sidecar import PLAN_CONTEXT_KEY
 from orchestrator.services.container_provisioner import (
+    WORKSPACE_RESTORE_REFUSALS_KEY,
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
 from orchestrator.services.job_projection import redact_nested_workspace_state
@@ -127,8 +128,14 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     # The Pod's recorded cloud mount plan names internal remotes and the
     # account they use; the owner reads cloud_mount_status instead. A pending
     # upgrade's copy source carries the old workspace binding; the owner reads
-    # the projected ``workspace_upgrade`` instead.
-    internal_workspace_keys = (PLAN_CONTEXT_KEY, SEED_FROM_KEY)
+    # the projected ``workspace_upgrade`` instead. The count of refused
+    # restore Pods carries the cluster's own words; it is for people reading
+    # the database.
+    internal_workspace_keys = (
+        PLAN_CONTEXT_KEY,
+        SEED_FROM_KEY,
+        WORKSPACE_RESTORE_REFUSALS_KEY,
+    )
     if isinstance(workspace, dict) and any(
         key in workspace for key in internal_workspace_keys
     ):

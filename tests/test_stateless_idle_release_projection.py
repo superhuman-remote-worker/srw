@@ -146,3 +146,37 @@ def test_release_records_are_not_in_public_session_responses():
         "last_idle_release",
     ):
         assert key not in published
+
+
+def test_restore_refusals_are_not_in_public_session_responses():
+    """The count of a refused restore Pod and the cluster's own reason are for
+    people reading the database, not for the owner API."""
+    thread = {
+        "id": THREAD_ID,
+        "status": "created",
+        "execution_lane": "stateless",
+        "runtime_generation": GENERATION,
+        "metadata": json.dumps(
+            {
+                "workspace_container": {
+                    "status": "deleted",
+                    "provisioner": "k8s",
+                    "_snapshot_restore_required": True,
+                    "restore_refusals": {
+                        "replaces_uid": POD_UID,
+                        "count": 2,
+                        "last_status": 403,
+                        "last_reason": "exceeded quota: workspace-pods",
+                        "last_at": "2026-12-07T04:00:00+00:00",
+                    },
+                }
+            }
+        ),
+    }
+
+    result = redact_thread_metadata(thread)
+
+    workspace = result["metadata"]["workspace_container"]
+    assert "restore_refusals" not in workspace
+    assert workspace["status"] == "deleted"
+    assert "exceeded quota" not in json.dumps(result)

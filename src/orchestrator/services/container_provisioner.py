@@ -4568,7 +4568,15 @@ class ContainerProvisioner:
                 ),
             )
         except Exception as e:
-            logger.error(
+            # A Session's restore Pod the cluster definitely refused is asked
+            # for again after a pause, and that give-back logs it.
+            refused_restore = (
+                owner.kind == "session"
+                and _creation_reservation.get("operation_kind") == "restore"
+                and definite_admission_refusal_status(e) is not None
+            )
+            logger.log(
+                logging.INFO if refused_restore else logging.ERROR,
                 "Failed to create workspace container for %s %s: %s",
                 owner.kind,
                 owner.id,
@@ -9271,6 +9279,84 @@ class ContainerProvisioner:
                 suspended_at=suspended_at,
                 snapshot_restore_required=snapshot_restore_required,
             )
+
+    async def give_back_refused_stateless_restore(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        generation: str,
+    ) -> Literal["given_back", "waiting", "none"]:
+        """Give a Session's restore creation back once the cluster refused its Pod.
+
+        Asked by an ensure pass whose restore creation of ``generation`` is
+        attempted. ``"none"``: no definite refusal is recorded (a create that
+        may have stored its Pod keeps holding, as before). ``"waiting"``: the
+        refusal's pause has not passed, or its reservation is not yet cancelled
+        or given back; the pass creates nothing. ``"given_back"``: the refused
+        reservation is cancelled (``aborted``) and the creation's ``attempted``
+        reset, so the same pass asks for the Pod again.
+
+        The caller holds the Session's ensure lock (an advisory lock on its own
+        connection) and no lock of the thread row; the read and the give-back
+        each lock the row in their own transaction, and the cancel takes the
+        workspace mutation guard, as a create does after it.
+        """
+
+        if owner.kind != "session" or self._db is None:
+            return "none"
+        read = getattr(type(self._db), "get_refused_stateless_restore_creation", None)
+        give_back = getattr(
+            type(self._db), "give_back_refused_stateless_restore_creation", None
+        )
+        if not callable(read) or not callable(give_back):
+            return "none"
+        refused = await read(self._db, owner.id, generation=generation)
+        if not isinstance(refused, dict):
+            return "none"
+        if refused.get("due") is not True:
+            return "waiting"
+        if refused.get("settled") is not True:
+            cancelled = await self.request_workspace_creation_cancellation(
+                owner,
+                target_disposition="deleted",
+                reclaim_shared_resources=False,
+                snapshot_restore_required=True,
+            )
+            if (
+                not isinstance(cancelled, dict)
+                or cancelled.get("reconciliation_outcome") != "aborted"
+            ):
+                return "waiting"
+        given_back = await give_back(
+            self._db,
+            owner.id,
+            generation=generation,
+            reservation_id=str(refused["reservation_id"]),
+        )
+        if not isinstance(given_back, dict):
+            return "waiting"
+        count = int(given_back["count"])
+        if count == 1:
+            logger.warning(
+                "The cluster refused the restore Pod of Session %s (HTTP %d: %s; "
+                "refusal %d); asking for it again now. While the cluster keeps "
+                "refusing, each new try waits longer, up to 5 minutes, and is "
+                "logged at INFO.",
+                owner.id,
+                given_back["status"],
+                given_back["reason"],
+                count,
+            )
+        else:
+            logger.info(
+                "The cluster refused the restore Pod of Session %s again (HTTP %d: "
+                "%s; refusal %d); asking for it again now.",
+                owner.id,
+                given_back["status"],
+                given_back["reason"],
+                count,
+            )
+        return "given_back"
 
     async def cancel_ide_restore_attempt(
         self,

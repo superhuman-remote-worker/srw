@@ -1,29 +1,56 @@
-"""A Session whose restore Pod the cluster refused can at least be deleted.
+"""A Session whose restore Pod the cluster refused asks for it again, and can at
+least be deleted.
 
 An asleep Session is woken by a message; its restore arms a one-shot Pod
 creation, and the cluster refuses that create (an admission policy or a
 quota answering 403). An attempted creation only adopts, never creates
 again, so the workspace record stays ``deleted`` with the restore marker and
-the creation armed. A permanent Delete gives the snapshot up, so it must get
-such a Session out; a soft End stays refused as before.
+the creation armed. Once the refusal's pause has passed (15 s, doubling to
+5 minutes), the next ensure pass gives the creation back and asks for the Pod
+again; until then every pass waits quietly. A permanent Delete gives the
+snapshot up, so it must get such a Session out; a soft End stays refused as
+before.
 
 The protocol, the restore and the database run their production code; only
 Kubernetes, the snapshot store and the SSH-bearing stages are fakes, as in
 ``test_stateless_idle_release_real_postgres``.
 """
 
+import logging
+
 import pytest
 from fastapi import HTTPException
 
+from orchestrator.services.session_provisioner import ensure_session_workspace
+from orchestrator.services.ssh_gateway_targets import workspace_restore_on_its_way
+from orchestrator.services.workspace_lifecycle import EnsureOutcome, WorkspaceOwner
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
 from tests import test_stateless_idle_release_protocol_real_postgres as idle_protocol
 from tests import test_stateless_idle_release_real_postgres as idle
 from tests import test_stateless_refused_creation_end_real_postgres as refused
+from tests import test_workspace_pull_failure_real_postgres as pull_fixtures
 
 actor = idle.actor
 database = idle.database
 postgres_url = idle.postgres_url
 metadata = idle.metadata
+
+# The loggers of the ensure pass, the restore and the provisioner.
+ENSURE_LOGGERS = {
+    "orchestrator.services.container_provisioner",
+    "orchestrator.services.workspace_suspension",
+    "orchestrator.services.session_provisioner",
+}
+
+
+def give_back():
+    """Task 1's helpers (``age_refusal``, ``restore_reservations``, ``cancel``).
+
+    That file imports this one, so it is imported when first used.
+    """
+    from tests import test_stateless_refused_restore_give_back_real_postgres
+
+    return test_stateless_refused_restore_give_back_real_postgres
 
 
 async def restore_pod_refused(database, actor, monkeypatch):
@@ -98,3 +125,242 @@ async def test_a_soft_end_of_a_session_whose_restore_pod_was_refused_is_refused_
     thread = await database.get_thread(case.thread_id)
     assert thread["status"] != "ended"
     assert "_stateless_workspace_retirement_pending" not in metadata(thread)
+
+
+# The refused restore is asked for again after a growing pause (Task 2).
+
+
+def accept_again(case, monkeypatch):
+    """The quota frees: the fake cluster's own create is used again."""
+    monkeypatch.delattr(case.cluster, "create_namespaced_pod")
+
+
+async def one_pass(case, database):
+    return await ensure_session_workspace(
+        case.thread_id,
+        db=database,
+        provisioner=case.provisioner,
+        suspension=case.suspension,
+    )
+
+
+async def workspace_of(database, case):
+    return metadata(await database.get_thread(case.thread_id))["workspace_container"]
+
+
+async def generation_of(database, case):
+    return str((await database.get_thread(case.thread_id))["runtime_generation"])
+
+
+async def close_the_ambiguity_window(database, thread_id):
+    """The latest restore creation's window for a late Pod has long passed."""
+    await database.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET external_effects = jsonb_set(external_effects, '{pod,ambiguity_until}', "
+        "to_jsonb(now() - interval '600 seconds')) "
+        "WHERE id = (SELECT id FROM managed_repository_workspace_creation_reservations "
+        "WHERE owner_kind='thread' AND owner_id=$1::uuid "
+        "AND scope='workspace_container' AND operation_kind='restore' "
+        "ORDER BY reservation_generation DESC LIMIT 1)",
+        thread_id,
+    )
+
+
+# The give-back's lines, worded for the owner (W1 for a wake's first refusal,
+# W2 for every later one).
+W1 = (
+    "The cluster refused the restore Pod of Session %s (HTTP %d: %s; refusal %d); "
+    "asking for it again now. While the cluster keeps refusing, each new try "
+    "waits longer, up to 5 minutes, and is logged at INFO."
+)
+W2 = (
+    "The cluster refused the restore Pod of Session %s again (HTTP %d: %s; "
+    "refusal %d); asking for it again now."
+)
+
+
+def refusal_lines(caplog):
+    """The give-back's lines: (level, text, refusal count)."""
+    return [
+        (record.levelno, record.msg, record.args[3])
+        for record in caplog.records
+        if record.msg in (W1, W2)
+    ]
+
+
+def _status_error(code):
+    return give_back()._status_error(code)
+
+
+@pytest.mark.asyncio
+async def test_a_wake_refused_by_the_cluster_is_created_again_once_the_quota_frees(
+    database, actor, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    refused_creates = case.cluster.pod_create_calls
+    await give_back().age_refusal(database, case.thread_id, 16)
+    accept_again(case, monkeypatch)
+
+    passes = await end_resume.ensure_passes(case, database, limit=4)
+
+    assert passes[-1].outcome == EnsureOutcome.READY
+    # Two creates since the wake: the refused one and the one asked for again.
+    assert case.cluster.pod_create_calls == refused_creates + 1
+    case.suspension._extract_snapshot.assert_awaited_once()
+    first, second = await give_back().restore_reservations(database, case.thread_id)
+    assert (first["result_kind"], second["result_kind"]) == ("aborted", "settled")
+    # The new creation was planned as the first: same predecessor, same storage.
+    assert second["desired_manifest_digest"] == first["desired_manifest_digest"]
+    workspace = await workspace_of(database, case)
+    assert workspace["status"] == "ready"
+    assert workspace.get("_snapshot_restore_required") is not True
+    assert "_runtime_creation" not in workspace
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+        and case.thread_id in record.getMessage()
+        and "403" in record.getMessage()
+        and refused.REFUSAL in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert refusal_lines(caplog) == [(logging.WARNING, W1, 1)]
+    assert not [
+        record
+        for record in caplog.records
+        if record.levelno >= logging.ERROR
+        and "Failed to create pod for restore" in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_polls_during_the_pause_create_nothing_and_log_nothing(
+    database, actor, monkeypatch, caplog
+):
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    creates = case.cluster.pod_create_calls
+    before = await database.get_thread(case.thread_id)
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+
+    for _ in range(5):
+        result = await one_pass(case, database)
+        assert result is not None and result.outcome == EnsureOutcome.PENDING
+
+    assert case.cluster.pod_create_calls == creates
+    assert [
+        (record.name, record.levelname, record.getMessage())
+        for record in caplog.records
+        if record.name in ENSURE_LOGGERS and record.levelno >= logging.WARNING
+    ] == []
+    # A poll writes nothing.
+    assert await database.get_thread(case.thread_id) == before
+
+
+@pytest.mark.asyncio
+async def test_a_cluster_that_keeps_refusing_is_tried_with_a_growing_pause(
+    database, actor, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    creates = case.cluster.pod_create_calls
+
+    # Each pause is one doubling longer: 15 s, 30 s, 60 s.
+    for seconds in (16, 31, 61):
+        await give_back().age_refusal(database, case.thread_id, seconds)
+        await one_pass(case, database)
+
+    # Four creates since the wake, each refused.
+    assert case.cluster.pod_create_calls == creates + 3
+    assert (await workspace_of(database, case))["restore_refusals"]["count"] == 3
+    assert refusal_lines(caplog) == [
+        (logging.WARNING, W1, 1),
+        (logging.INFO, W2, 2),
+        (logging.INFO, W2, 3),
+    ]
+
+    # The fourth pause is 120 s.
+    await give_back().age_refusal(database, case.thread_id, 119)
+    await one_pass(case, database)
+    assert case.cluster.pod_create_calls == creates + 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [
+        lambda: pull_fixtures.ApiException(status=403, reason="Forbidden"),
+        lambda: _status_error(409),
+        lambda: _status_error(500),
+        lambda: TimeoutError("no answer"),
+    ],
+    ids=["403-without-a-body", "409", "500", "timeout"],
+)
+async def test_a_create_that_failed_without_a_definite_refusal_still_holds(
+    database, actor, monkeypatch, error
+):
+    # restore_pod_refused raises whatever refused._refusal() returns.
+    monkeypatch.setattr(refused, "_refusal", error)
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    creates = case.cluster.pod_create_calls
+    # Long past any pause, and past the window for a late Pod: such a create
+    # may still have stored the Pod, so only a recorded refusal gives it back.
+    await give_back().age_refusal(database, case.thread_id, 600)
+    await close_the_ambiguity_window(database, case.thread_id)
+
+    await end_resume.ensure_passes(case, database, limit=3)
+
+    # One create in all since the wake.
+    assert case.cluster.pod_create_calls == creates
+    workspace = await workspace_of(database, case)
+    assert workspace["_runtime_creation"]["attempted"] is True
+    assert "restore_refusals" not in workspace
+
+
+@pytest.mark.asyncio
+async def test_a_give_back_cut_after_its_cancel_is_finished_by_the_next_pass(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    creates = case.cluster.pod_create_calls
+    await give_back().age_refusal(database, case.thread_id, 16)
+    # The give-back's cancel, then a cut (a restart): the creation is still
+    # attempted.
+    await give_back().cancel(case)
+    assert (await workspace_of(database, case))["_runtime_creation"]["attempted"]
+    accept_again(case, monkeypatch)
+
+    await one_pass(case, database)
+
+    assert case.cluster.pod_create_calls == creates + 1
+    passes = await end_resume.ensure_passes(case, database, limit=4)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    assert case.cluster.pod_create_calls == creates + 1
+
+
+@pytest.mark.asyncio
+async def test_a_session_waiting_out_a_refusal_says_restoring(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    current = await generation_of(database, case)
+
+    # Refused, waiting out the pause.
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] == "created"
+    assert workspace_restore_on_its_way(metadata(thread)["workspace_container"])
+
+    # Given back, its Pod not yet asked for.
+    await give_back().age_refusal(database, case.thread_id, 16)
+    assert (
+        await case.provisioner.give_back_refused_stateless_restore(
+            WorkspaceOwner.session(case.thread_id), generation=current
+        )
+        == "given_back"
+    )
+    thread = await database.get_thread(case.thread_id)
+    workspace = metadata(thread)["workspace_container"]
+    assert workspace["_runtime_creation"]["attempted"] is False
+    assert thread["status"] == "created"
+    assert workspace_restore_on_its_way(workspace)
