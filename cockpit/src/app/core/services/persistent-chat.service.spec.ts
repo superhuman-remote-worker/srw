@@ -3826,6 +3826,110 @@ describe('PersistentChatService — REST sends', () => {
     expect(staleApplies).toBe(false);
   });
 
+  it('an accepted send to an asleep session reads the session once more and stops when it is awake', async () => {
+    // A stateless Session falls asleep without a terminal frame, so nothing
+    // re-reads it after the message that wakes it is accepted: the view
+    // kept saying asleep until a reload. One read after that accept brings
+    // its status and its workspace state; the watchdog reads from then on.
+    const ctx = createService();
+    ctx.service.threadId.set('thread-asleep');
+    ctx.service.executionLane.set('stateless');
+    ctx.service.threadStatus.set('suspended');
+
+    const connect = vi.spyOn(ctx.service, 'connect').mockResolvedValue();
+    await expect(ctx.service.sendMessage('hello')).resolves.toBe(true);
+    expect(connect).toHaveBeenCalledWith('thread-asleep', { preserveReviewPlane: true });
+
+    (ctx.service as any).sessionRuntimeGeneration = SESSION_RUNTIME_GENERATION_B;
+    ctx.service.sessionReady.set(true);
+    const waking = {
+      state: 'waking',
+      since: null,
+      reason_code: null,
+      idle_expires_at: null,
+      next_retry_at: null,
+    };
+    ctx.mockHttp.get.mockImplementation((url: string) =>
+      String(url).endsWith('/persistent/threads/thread-asleep')
+        ? of({
+            status: 'created',
+            execution_lane: 'stateless',
+            runtime_retirement_pending: false,
+            session_runtime_generation: SESSION_RUNTIME_GENERATION_B,
+            container_lifecycle: waking,
+          })
+        : of({ messages: [], total: 0 }),
+    );
+    ctx.mockHttp.get.mockClear();
+    const sessionReads = () =>
+      ctx.mockHttp.get.mock.calls.filter((call: any[]) =>
+        String(call[0]).endsWith('/persistent/threads/thread-asleep'),
+      );
+    const settle = async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    };
+
+    await (ctx.service as any)._flushOutbox();
+    await settle();
+
+    expect(sessionReads()).toHaveLength(1);
+    expect(ctx.service.threadStatus()).toBe('created');
+    expect(ctx.service.containerLifecycle()?.state).toBe('waking');
+
+    // Awake: a send reads nothing more; the watchdog keeps reading.
+    await expect(ctx.service.sendMessage('again')).resolves.toBe(true);
+    await (ctx.service as any)._flushOutbox();
+    await settle();
+    expect(
+      ctx.mockHttp.post.mock.calls.filter((call: any[]) =>
+        String(call[0]).endsWith('/persistent/threads/thread-asleep/input'),
+      ),
+    ).toHaveLength(2);
+    expect(sessionReads()).toHaveLength(1);
+  });
+
+  it('a thread read sets the container lifecycle and a switch or an End clears it', async () => {
+    const ctx = createService();
+    const id = 'thread-container-state';
+    ctx.service.threadId.set(id);
+    const asleep = {
+      state: 'suspended',
+      since: '2026-12-06T10:12:00+00:00',
+      reason_code: null,
+      idle_expires_at: null,
+      next_retry_at: null,
+    };
+    let meta: Record<string, unknown> = {};
+    ctx.mockHttp.get.mockImplementation((url: string) =>
+      String(url).endsWith(`/persistent/threads/${id}`)
+        ? of({ status: 'suspended', execution_lane: 'stateless', runtime_retirement_pending: false, ...meta })
+        : of({ messages: [], total: 0 }),
+    );
+    const read = () =>
+      (ctx.service as any).loadThreadMeta(id, (ctx.service as any).connectGeneration, { fresh: true });
+
+    meta = { container_lifecycle: asleep };
+    await read();
+    expect(ctx.service.containerLifecycle()).toEqual(asleep);
+    expect(ctx.service.workspaceLifecycle()).toBeNull();
+
+    meta = {};
+    await read();
+    expect(ctx.service.containerLifecycle()).toBeNull();
+
+    meta = { container_lifecycle: asleep };
+    await read();
+    expect(ctx.service.containerLifecycle()).toEqual(asleep);
+    ctx.service.disconnect();
+    expect(ctx.service.containerLifecycle()).toBeNull();
+
+    await read();
+    expect(ctx.service.containerLifecycle()).toEqual(asleep);
+    (ctx.service as any)._retireTerminalControl(id);
+    expect(ctx.service.threadStatus()).toBe('ended');
+    expect(ctx.service.containerLifecycle()).toBeNull();
+  });
+
   it('sendMessage with an attachment on an ended thread resumes FIRST and uploads after', async () => {
     // Pre-Task-4 the upload ran above the ended-thread branch, so on a
     // pod/VM-tier ended thread it 409'd against a torn-down workspace,

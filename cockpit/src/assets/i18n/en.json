@@ -813,6 +813,7 @@
     "emptyFilterActive": "No active sessions.",
     "emptyFilterEnded": "No ended sessions.",
     "endedTag": "ended",
+    "asleepTag": "asleep",
     "untitledSession": "Untitled Session",
     "ownerTooltip": "{{ name }}'s session",
     "ownerUnknown": "Unknown user",
@@ -1162,7 +1163,10 @@
         "attention": "The workspace is waiting for a safe retry.",
         "restoreFailed": "The saved workspace could not be restored. Continue the job to try again.",
         "storeUnavailable": "The snapshot store cannot be reached.",
-        "startFailed": "The workspace could not be started. Continue the job to try again."
+        "startFailed": "The workspace could not be started. Continue the job to try again.",
+        "clusterRefused": "The cluster did not accept the workspace; SRW tries again by itself.",
+        "releaseFailed": "Saving the workspace failed several times. An administrator may have to look at it; messages you send wait until it works.",
+        "storeUnreachable": "The workspace could not be saved because the snapshot store cannot be reached. Please contact your administrator. Messages you send wait until the store is back."
       },
       "idleAt": "May pause at",
       "nextRetry": "Next retry",
@@ -2592,7 +2596,12 @@
       "waiting": "Waiting for an available agent…",
       "busy": "Our systems are busier than usual — this may take a few minutes. You can leave this page; the reply will be here when you return.",
       "unavailable": "Chat is temporarily unavailable; an administrator has been notified. Your message is saved.",
-      "elapsed": "Waiting for {{time}}"
+      "elapsed": "Waiting for {{time}}",
+      "waking": "Bringing your workspace back…",
+      "wakingHint": "Its files are being restored from the saved copy. This takes from a few seconds to a few minutes."
+    },
+    "workspace": {
+      "asleepHint": "A message or an SSH connection brings it back."
     },
     "parked": {
       "title": "This message couldn't be processed",

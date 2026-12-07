@@ -2345,6 +2345,9 @@ export interface Thread {
   /** True only while a retirement is pending AND it is a permanent Delete. */
   retirement_permanent?: boolean;
   workspace_lifecycle?: WorkspaceLifecycleView | null;
+  /** A container Session's workspace: asleep, waking or a release held. Null for any
+   *  other Session; a VM Session reports workspace_lifecycle. */
+  container_lifecycle?: WorkspaceLifecycleView | null;
   /** Bounded progress for this exact pinned VM creation source. */
   vm_creation?: VMCreationView | null;
   workspace_creation?: WorkspaceCreationView | null;

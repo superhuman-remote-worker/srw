@@ -8,6 +8,12 @@ describe('workspaceLifecycleReasonKey', () => {
     expect(workspaceLifecycleReasonKey('workspace_start_failed')).toBe('jobs.lifecycle.reason.startFailed');
   });
 
+  it('maps the reasons a container session\'s workspace is held or retried for', () => {
+    expect(workspaceLifecycleReasonKey('cluster_refused')).toBe('jobs.lifecycle.reason.clusterRefused');
+    expect(workspaceLifecycleReasonKey('release_failed')).toBe('jobs.lifecycle.reason.releaseFailed');
+    expect(workspaceLifecycleReasonKey('store_unreachable')).toBe('jobs.lifecycle.reason.storeUnreachable');
+  });
+
   it('keeps the VM reasons', () => {
     expect(workspaceLifecycleReasonKey('identity_unverified')).toBe('jobs.lifecycle.reason.identity');
     expect(workspaceLifecycleReasonKey('resource_reservation_unavailable')).toBe('jobs.lifecycle.reason.capacity');

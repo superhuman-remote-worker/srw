@@ -1531,6 +1531,10 @@ export class PersistentChatService {
       !this.retirementPermanent(),
   );
   readonly workspaceLifecycle = signal<WorkspaceLifecycleView | null>(null);
+  /** A container Session's workspace from the Session read: asleep, waking
+   *  or a release held. Null for any other Session (a VM Session has
+   *  workspaceLifecycle). */
+  readonly containerLifecycle = signal<WorkspaceLifecycleView | null>(null);
   readonly workspaceCreation = signal<WorkspaceCreationView | null>(null);
   /** The Session read's in-place upgrade state (stateless C1; C2 shares it).
    *  Unknown phases are carried through; only `failed` is acted on here. */
@@ -2557,6 +2561,7 @@ export class PersistentChatService {
     this.sessionReady.set(false);
     if (lifecycle === 'ended' || this.retirementDisposition() === 'ended') {
       this.workspaceLifecycle.set(null);
+      this.containerLifecycle.set(null);
     }
     this.startupPhase.set(null);
     this.connectionState.set('disconnected');
@@ -3434,6 +3439,7 @@ export class PersistentChatService {
         this._switchToPinnedTransport(threadId, 'lane-read');
       }
       this.workspaceLifecycle.set(thread.workspace_lifecycle ?? null);
+      this.containerLifecycle.set(thread.container_lifecycle ?? null);
       this.workspaceCreation.set(thread.workspace_creation ?? null);
       this.workspaceUpgrade.set(thread.workspace_upgrade ?? null);
       if (!lifecycleOnly) {
@@ -5741,6 +5747,7 @@ export class PersistentChatService {
     this.sshHandle.set(null);
     this.threadStatus.set(null);
     this.workspaceLifecycle.set(null);
+    this.containerLifecycle.set(null);
     this.workspaceCreation.set(null);
     this.workspaceUpgrade.set(null);
     this.workspaceUpgradeFailureAnnounced = null;
@@ -6453,6 +6460,18 @@ export class PersistentChatService {
           // the banner is now lying. Clear both.
           this.outboxStalled.set(false);
           this.error.set(null);
+          // An asleep Session woke for this send, and no frame says so: a
+          // stateless one falls asleep without a terminal frame, and the
+          // watchdog does not read a suspended one. Read it once, through
+          // the shared reader and its guards, so the status and the
+          // workspace state stop saying asleep; the watchdog reads on from
+          // there.
+          if (this.threadStatus() === 'suspended') {
+            void this.loadThreadMeta(tidAtPost, this.connectGeneration, {
+              fresh: true,
+              lifecycleOnly: true,
+            });
+          }
           continue;
         }
         if (result.status === 404 || result.status === 410) {
