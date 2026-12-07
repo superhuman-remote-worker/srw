@@ -49,7 +49,7 @@ npm start
 | Agent Activity | MongoDB audit trail with filtering and pagination |
 | Graph Viewer | Neo4j graph visualization with timeline playback |
 | DB Table | PostgreSQL table browser |
-| Request Viewer | Full LLM request/response inspector |
+| Request Viewer | Full LLM request/response inspector. A request reads as the model was sent it, oldest message first, and does not follow the Oldest/Newest order of the other panels; **↓ Response** jumps to the answer |
 
 ## Development
 
