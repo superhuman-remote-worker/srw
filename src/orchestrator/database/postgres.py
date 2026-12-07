@@ -9611,7 +9611,7 @@ class PostgresDB:
                 # ask once more; anything else is refused as before.
                 try:
                     repaired = await recovery_store.complete_settled_container_completion_leftover(
-                        owner_id
+                        owner_id, permit.admission_id
                     )
                 except Exception as repair_exc:
                     logger.warning(

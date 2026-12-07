@@ -1945,10 +1945,18 @@ class VMWorkspaceRecoveryStore:
             return True
 
     async def complete_settled_container_completion_leftover(
-        self, job_id: UUID
+        self, job_id: UUID, refusing_admission_id: UUID
     ) -> bool:
         """Complete the job's leftover legacy completion admission once its
         workspace is proven released. True only when this call completed it.
+
+        ``refusing_admission_id`` is the open admission that refused the
+        caller. A lock-free read first asks whether it can be the leftover at
+        all: this job's, open, the legacy identity with no claim UID and no
+        parent, on a job without a VM whose cleanup is not the cancel replay's.
+        When it cannot, the answer is False before any lock is taken, so VM
+        Deletes and the cancel settle loop take no lock here. That read is an
+        early exit and never a grant: everything is proven again under locks.
 
         One transaction, in the lock order of ``acquire_cleanup_permit_on_conn``
         and the queue-before-jobs order: owner advisory locks, the queue row,
@@ -1957,42 +1965,66 @@ class VMWorkspaceRecoveryStore:
         teardown writes.
         """
         from orchestrator.services.completion_teardown_replay import (
+            legacy_completion_cleanup_identity,
             select_settled_container_completion_leftover,
         )
 
-        async with self.db.acquire() as conn, conn.transaction():
-            membership = await conn.fetchrow(
-                "SELECT parent_job_id FROM jobs WHERE id=$1", job_id
+        request_id, intent_digest = legacy_completion_cleanup_identity(job_id)
+        async with self.db.acquire() as conn:
+            could_be_leftover = await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM vm_workspace_cleanup_admissions a "
+                "JOIN jobs j ON j.id=a.owner_id "
+                "WHERE a.id=$1 AND a.owner_kind='job' AND a.owner_id=$2 "
+                "AND a.completed_at IS NULL "
+                "AND a.source='completion_workspace_teardown' "
+                "AND a.request_id=$3 AND a.intent_digest=$4 "
+                "AND a.pvc_uid IS NULL AND a.parent_admission_id IS NULL "
+                "AND COALESCE(j.context->'vm','{}'::jsonb)='{}'::jsonb "
+                "AND NOT (j.context ? '_stateless_cancel_cleanup_pending'))",
+                refusing_admission_id,
+                job_id,
+                request_id,
+                intent_digest,
             )
-            if membership is None:
+            if not could_be_leftover:
                 return False
-            owner_locks = {("job", job_id)}
-            if membership["parent_job_id"] is not None:
-                owner_locks.add(("job", membership["parent_job_id"]))
-            for kind, identifier in sorted(owner_locks):
-                await conn.execute(
-                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-                    f"workspace-recovery:{kind}:{identifier}",
+            async with conn.transaction():
+                membership = await conn.fetchrow(
+                    "SELECT parent_job_id FROM jobs WHERE id=$1", job_id
                 )
-            await conn.fetchrow(
-                "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", job_id
-            )
-            locked = await conn.fetchrow(
-                "SELECT parent_job_id FROM jobs WHERE id=$1 FOR UPDATE", job_id
-            )
-            if locked is None or locked["parent_job_id"] != membership["parent_job_id"]:
-                return False
-            admission_id = await select_settled_container_completion_leftover(
-                conn, job_id
-            )
-            if admission_id is None:
-                return False
-            completed = await conn.fetchval(
-                "UPDATE vm_workspace_cleanup_admissions "
-                "SET completed_at=clock_timestamp(),outcome='completed' "
-                "WHERE id=$1 AND completed_at IS NULL RETURNING id",
-                admission_id,
-            )
+                if membership is None:
+                    return False
+                owner_locks = {("job", job_id)}
+                if membership["parent_job_id"] is not None:
+                    owner_locks.add(("job", membership["parent_job_id"]))
+                for kind, identifier in sorted(owner_locks):
+                    await conn.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                        f"workspace-recovery:{kind}:{identifier}",
+                    )
+                await conn.fetchrow(
+                    "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE",
+                    job_id,
+                )
+                locked = await conn.fetchrow(
+                    "SELECT parent_job_id FROM jobs WHERE id=$1 FOR UPDATE", job_id
+                )
+                if (
+                    locked is None
+                    or locked["parent_job_id"] != membership["parent_job_id"]
+                ):
+                    return False
+                admission_id = await select_settled_container_completion_leftover(
+                    conn, job_id
+                )
+                if admission_id is None:
+                    return False
+                completed = await conn.fetchval(
+                    "UPDATE vm_workspace_cleanup_admissions "
+                    "SET completed_at=clock_timestamp(),outcome='completed' "
+                    "WHERE id=$1 AND completed_at IS NULL RETURNING id",
+                    admission_id,
+                )
         if completed is None:
             return False
         logger.info(

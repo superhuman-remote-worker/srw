@@ -476,9 +476,10 @@ async def _change_proof(db, job, parent, change):
                 json.dumps(context),
             )
             return
-        if change in {"status", "lane", "assignment", "parent"}:
+        if change in {"status", "unfinished", "lane", "assignment", "parent"}:
             clause, value = {
                 "status": ("status", "completed"),
+                "unfinished": ("status", "processing"),
                 "lane": ("execution_lane", "pinned"),
                 "assignment": ("assigned_agent_id", uuid4()),
                 "parent": ("parent_job_id", uuid4()),
@@ -987,6 +988,8 @@ _CLEARED_BY_THE_STATELESS_DELETE_FENCE = {
     "assignment",
     "queue_leased",
     "queue_leftover_holder",
+    # Delete's fence writes ``cancelled`` over a status that is not finished.
+    "unfinished",
 }
 _BLOCKED = "blocked by workspace recovery authority"
 # An inherited workspace makes the admission itself refuse, before the repair
@@ -1019,6 +1022,8 @@ _REFUSAL = {"inherited": "Canonical workspace ownership changed"}
         "recovery",
         "receipt_missing",
         "snapshot_capturing",
+        "unfinished",
+        "vm_null",
     ],
 )
 async def test_a_leftover_completion_admission_stays_while_the_workspace_is_not_proven_released(
@@ -1039,7 +1044,10 @@ async def test_a_leftover_completion_admission_stays_while_the_workspace_is_not_
 
     # The proof itself, before any Delete fence changes the rows.
     store = VMWorkspaceRecoveryStore(db)
-    assert await store.complete_settled_container_completion_leftover(job) is False
+    assert (
+        await store.complete_settled_container_completion_leftover(job, parent["id"])
+        is False
+    )
 
     if change in _CLEARED_BY_THE_STATELESS_DELETE_FENCE:
         # Delete's own fence closes the queue row and clears the assignment
@@ -1075,9 +1083,15 @@ async def test_completing_a_leftover_completion_admission_twice_changes_nothing_
     ) = await _stranded_terminal_completion_parent(db, "completed")
     store = VMWorkspaceRecoveryStore(db)
 
-    assert await store.complete_settled_container_completion_leftover(job) is True
+    assert (
+        await store.complete_settled_container_completion_leftover(job, parent["id"])
+        is True
+    )
     first = await _admissions(db, job)
-    assert await store.complete_settled_container_completion_leftover(job) is False
+    assert (
+        await store.complete_settled_container_completion_leftover(job, parent["id"])
+        is False
+    )
 
     assert await _admissions(db, job) == first
     assert len(first) == 1
@@ -1114,3 +1128,133 @@ async def test_a_repair_that_cannot_be_read_leaves_the_delete_prune_refused_as_b
     ) in caplog.messages
     assert await _admissions(db, job) == [parent]
     assert await checkpoint_row_counts(db, job) == (2, 2, 2)
+
+
+class _RecordingConnection:
+    """The real connection; records each statement sent while the repair runs."""
+
+    def __init__(self, conn, recorder):
+        self._conn = conn
+        self._recorder = recorder
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def _record(self, query):
+        if self._recorder.active:
+            self._recorder.statements.append(query)
+
+    async def execute(self, query, *args, **kwargs):
+        self._record(query)
+        return await self._conn.execute(query, *args, **kwargs)
+
+    async def fetch(self, query, *args, **kwargs):
+        self._record(query)
+        return await self._conn.fetch(query, *args, **kwargs)
+
+    async def fetchrow(self, query, *args, **kwargs):
+        self._record(query)
+        return await self._conn.fetchrow(query, *args, **kwargs)
+
+    async def fetchval(self, query, *args, **kwargs):
+        self._record(query)
+        return await self._conn.fetchval(query, *args, **kwargs)
+
+
+def _record_the_repair(db, monkeypatch):
+    """Record what the leftover repair sends and answers, called by the real hook."""
+    recorder = SimpleNamespace(active=False, statements=[], answers=[])
+    acquire = db.acquire
+    repair = VMWorkspaceRecoveryStore.complete_settled_container_completion_leftover
+
+    @asynccontextmanager
+    async def recording_acquire():
+        async with acquire() as conn:
+            yield _RecordingConnection(conn, recorder)
+
+    async def recorded_repair(self, *args, **kwargs):
+        recorder.active = True
+        try:
+            answer = await repair(self, *args, **kwargs)
+        finally:
+            recorder.active = False
+        recorder.answers.append(answer)
+        return answer
+
+    monkeypatch.setattr(db, "acquire", recording_acquire)
+    monkeypatch.setattr(
+        VMWorkspaceRecoveryStore,
+        "complete_settled_container_completion_leftover",
+        recorded_repair,
+    )
+    return recorder
+
+
+def _locks(statements):
+    return [
+        statement
+        for statement in statements
+        if "FOR UPDATE" in statement or "pg_advisory" in statement
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["vm_job", "cancel_replay_pending"])
+async def test_the_repair_takes_no_lock_when_the_refusing_admission_cannot_be_the_leftover(
+    db, monkeypatch, case
+):
+    if case == "vm_job":
+        # A VM Delete: the refusing admission is the legacy row, the job a VM.
+        (
+            job,
+            parent,
+            _dependencies,
+            _calls,
+            _provisioner,
+        ) = await _stranded_terminal_completion_parent(db, "completed")
+        await _change_proof(db, job, parent, "vm_nonempty")
+        prune = partial(db.prepare_stateless_job_for_delete, str(job))
+    else:
+        # The cancel settle loop's prune while the cancel replay owns the row.
+        (
+            job,
+            parent,
+            _dependencies,
+            _calls,
+            _provisioner,
+        ) = await _stranded_completion_parent(db)
+        prune = partial(db.finalize_cancelled_stateless_job, str(job))
+    repair = _record_the_repair(db, monkeypatch)
+
+    with pytest.raises(RuntimeError, match=_BLOCKED):
+        await prune()
+
+    assert repair.answers == [False]
+    assert repair.statements  # the lock-free read ran
+    assert _locks(repair.statements) == []
+    assert await _admissions(db, job) == [parent]
+    assert await checkpoint_row_counts(db, job) == (2, 2, 2)
+
+
+@pytest.mark.asyncio
+async def test_the_repair_locks_in_the_admission_order_when_the_refusing_admission_can_be_the_leftover(
+    db, monkeypatch
+):
+    (
+        job,
+        _parent,
+        _dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, "completed")
+    repair = _record_the_repair(db, monkeypatch)
+
+    assert await db.prepare_stateless_job_for_delete(str(job)) is True
+
+    assert repair.answers == [True]
+    locks = _locks(repair.statements)
+    assert len(locks) == 3
+    assert "pg_advisory_xact_lock" in locks[0]
+    assert "FROM run_queue" in locks[1] and "FOR UPDATE" in locks[1]
+    assert "FROM jobs" in locks[2] and "FOR UPDATE" in locks[2]
+    assert _locks(repair.statements[:1]) == []
