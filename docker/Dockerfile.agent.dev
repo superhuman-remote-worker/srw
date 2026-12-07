@@ -100,12 +100,18 @@ WORKDIR /app
 
 # NodeSource bootstrap — kept in its own layer because the curl|bash
 # pattern is non-cacheable in interesting ways and we want the failure
-# blast radius small.
+# blast radius small. The script exits 0 when its own apt steps fail, leaving
+# no repository and Debian's nodejs (no npx) for the next step: the candidate
+# check fails here instead (docker/Dockerfile.agent explains the retries).
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean && \
+    echo 'Acquire::Retries "10";' > /etc/apt/apt.conf.d/80-retries && \
     apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && if ! apt-cache policy nodejs | grep -q 'Candidate: .*nodesource'; then \
+           echo 'NodeSource setup did not add its repository (see its output above)' >&2; exit 1; \
+       fi
 
 # Big runtime package set. With the cache mount, the rebuild path is
 # "apt resolves dependency graph + installs from cache" — fast (~30 s on
