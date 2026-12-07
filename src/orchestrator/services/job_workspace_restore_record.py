@@ -330,25 +330,46 @@ def _context_mapping(context: Any) -> Mapping[str, Any]:
     return context if isinstance(context, Mapping) else {}
 
 
+#: A job's end deletes its volume: the terminal status write admits a
+#: ``terminal_reclaim`` cleanup with ``reclaim_shared_resources`` for its
+#: ``workspace_container`` (trigger
+#: ``cancel_workspace_creation_on_terminal_owner_transition``).
+_TERMINAL_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+
+def _job_status(job: Mapping[str, Any]) -> str | None:
+    """The row's ``status`` as text: a plain string, or an enum's ``value``."""
+    status = job.get("status")
+    status = getattr(status, "value", status)
+    return status if isinstance(status, str) else None
+
+
 def git_rebuild_expected(job: Mapping[str, Any]) -> bool:
     """Whether the job's agent rebuilds its workspace from Git.
 
     ``job`` is the row a missing-workspace branch read before any shed: the
     job is queued for a new workspace, and the new Pod starts empty when all
     of these hold. Its contract does not assign the VM tier
-    (``job_needs_vm``). Its context (a dict or JSON text) has a
-    ``workspace_container`` with ``provisioner == "k8s"`` and a string
-    ``_runtime_incarnation``: a Pod existed. The wake does not take it
+    (``job_needs_vm``). Its ``status`` is not ``created``: a job that never
+    started gets its first start, not a rebuild. Its context (a dict or JSON
+    text) has a ``workspace_container`` with ``provisioner == "k8s"`` and a
+    string ``_runtime_incarnation``: a Pod existed. The wake does not take it
     (``job_workspace_needs_wake``): an asleep workspace is restored from its
     snapshot. ``_workspace_binding.backing_id`` names an ``emptyDir``
-    (``volume_kept_from_backing`` is False); a volume, or a backing that is
-    not known, keeps or may keep the files. And ``repo_name`` is a non-empty
-    string: the agent clones that repository. Pure.
+    (``volume_kept_from_backing`` is False), or a volume (``k8s-pvc:``) of a
+    job whose status is ``completed``, ``failed`` or ``cancelled``: the
+    job's end deleted that volume. A volume of a job that has not ended, or
+    a backing that is not known, keeps or may keep the files. And
+    ``repo_name`` is a non-empty string: the agent clones that repository.
+    Pure.
     """
     from orchestrator.services.job_workspace_runtime import job_needs_vm
     from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
 
     if job_needs_vm(dict(job)):
+        return False
+    status = _job_status(job)
+    if status == "created":
         return False
     context = _context_mapping(job.get("context"))
     workspace = context.get("workspace_container")
@@ -362,7 +383,10 @@ def git_rebuild_expected(job: Mapping[str, Any]) -> bool:
         return False
     binding = context.get("_workspace_binding")
     backing_id = binding.get("backing_id") if isinstance(binding, Mapping) else None
-    if volume_kept_from_backing(backing_id) is not False:
+    volume_kept = volume_kept_from_backing(backing_id)
+    if volume_kept is None:
+        return False
+    if volume_kept and status not in _TERMINAL_JOB_STATUSES:
         return False
     repo_name = job.get("repo_name")
     return isinstance(repo_name, str) and bool(repo_name)

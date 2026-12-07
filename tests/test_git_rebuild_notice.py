@@ -10,6 +10,7 @@ as the branch read it, and only then is the agent told.
 from __future__ import annotations
 
 import json
+from enum import Enum
 
 import pytest
 
@@ -34,12 +35,19 @@ ASLEEP = {
 _ABSENT = object()
 
 
+class JobStatus(Enum):
+    """A status that arrives as an enum rather than text."""
+
+    FAILED = "failed"
+
+
 def _job(
     *,
     workspace=GONE_POD,
     binding=EMPTY_DIR,
     repo_name="r",
     backend="sandbox",
+    status="paused",
     as_text=False,
 ) -> dict:
     context = {}
@@ -49,7 +57,7 @@ def _job(
         context["_workspace_binding"] = binding
     job = {
         "id": JOB_ID,
-        "status": "paused",
+        "status": status,
         "execution_lane": "pinned",
         "config_override": {"workspace": {"backend": backend}},
         "context": json.dumps(context) if as_text else context,
@@ -84,6 +92,16 @@ def _job(
         (_job(repo_name=None), False),
         (_job(repo_name=""), False),
         (_job(workspace={**GONE_POD, "provisioner": "docker"}), False),
+        # A job's end deleted its volume (terminal_reclaim); one that has not
+        # ended keeps it.
+        (_job(binding=VOLUME, status="failed"), True),
+        (_job(binding=VOLUME, status="cancelled"), True),
+        (_job(binding=VOLUME, status="completed"), True),
+        (_job(binding=VOLUME, status=JobStatus.FAILED), True),
+        (_job(binding=VOLUME, status="pending_review"), False),
+        (_job(binding={"backing_id": "unknown"}, status="failed"), False),
+        # A job that never started gets its first start, not a rebuild.
+        (_job(status="created"), False),
     ],
     ids=[
         "lost_pod_without_a_volume",
@@ -99,6 +117,13 @@ def _job(
         "repository_null",
         "repository_empty",
         "docker",
+        "volume_of_a_failed_job",
+        "volume_of_a_cancelled_job",
+        "volume_of_a_completed_job",
+        "volume_of_a_failed_job_status_as_enum",
+        "volume_of_a_job_waiting_for_review",
+        "unknown_backing_of_a_failed_job",
+        "never_started",
     ],
 )
 def test_git_rebuild_expected_answers_only_for_a_lost_pod_without_a_volume(

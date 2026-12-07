@@ -639,10 +639,15 @@ class IdeSessionService:
             }
 
         # 2. Check for active IDE session. An IDE opened from Git (the Gitea
-        # choice or the fallback after a Pod snapshot restore) says so.
+        # choice or the fallback after a Pod snapshot restore) says so. Only
+        # a Kubernetes IDE's writes set ``from_git``; on a VM or local
+        # restore it can be left from an earlier one, and says nothing.
         session_status = session_ctx.get("status")
         git_fallback = (
-            {"git_fallback": True} if session_ctx.get("from_git") is True else {}
+            {"git_fallback": True}
+            if session_ctx.get("from_git") is True
+            and session_ctx.get("restore_type") == "k8s_container"
+            else {}
         )
         if session_status in ("active", "idle"):
             url = session_ctx.get("code_server_url")

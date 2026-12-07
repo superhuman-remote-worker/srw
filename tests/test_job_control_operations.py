@@ -1442,12 +1442,17 @@ ASLEEP_POD = {
 
 
 def _job_whose_workspace_is_gone(
-    *, workspace=GONE_POD, backing: str = "k8s-pod", backend: str = "sandbox"
+    *,
+    workspace=GONE_POD,
+    backing: str = "k8s-pod",
+    backend: str = "sandbox",
+    status: str = "paused",
 ) -> dict:
-    """A paused pinned job whose Pod was deleted, as Resume reads it."""
+    """A pinned job (paused by default) whose Pod was deleted, as Resume
+    reads it."""
     return {
         "id": JOB_ID,
-        "status": "paused",
+        "status": status,
         "execution_lane": "pinned",
         "repo_name": "r",
         "config_override": {"workspace": {"backend": backend}},
@@ -1560,6 +1565,34 @@ async def test_resume_of_a_job_with_a_kept_volume_arms_no_git_notice(
     assert result["status"] == "queued"
     store.queue_job_for_resume.assert_awaited_once()
     success.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_cancelled_job_whose_volume_went_with_it_arms_the_git_notice(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The cancel's terminal_reclaim deleted the volume: the new Pod mounts a
+    # new, empty claim and the agent clones again.
+    monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
+    store, operations = _resume_of_a_missing_workspace(tmp_path)
+    success = AsyncMock()
+
+    with patch(
+        "orchestrator.services.job_workspace_restore_record.record_restore_success",
+        success,
+    ):
+        result = await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=_job_whose_workspace_is_gone(backing="k8s-pvc", status="cancelled"),
+        )
+
+    assert result["status"] == "queued"
+    store.queue_job_for_resume.assert_awaited_once()
+    assert (
+        store.queue_job_for_resume.await_args.kwargs["expected_status"] == "cancelled"
+    )
+    success.assert_awaited_once_with(store, job_id=JOB_ID, source="git")
 
 
 @pytest.mark.asyncio

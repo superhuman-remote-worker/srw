@@ -671,6 +671,32 @@ async def test_ide_status_flags_a_git_fallback(service_factory, status, from_git
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["active", "idle", "restoring"])
+@pytest.mark.parametrize("restore_type", ["vm", None], ids=["vm", "absent"])
+async def test_only_a_kubernetes_ide_says_it_came_from_git(
+    service_factory, status, restore_type
+):
+    """``from_git`` is written by a Kubernetes IDE only; on a VM or local
+    restore it can be left from an earlier one."""
+    svc = service_factory
+    ide = {
+        "status": status,
+        "from_git": True,
+        "code_server_url": None if status == "restoring" else "https://ide.invalid",
+    }
+    if restore_type is not None:
+        ide["restore_type"] = restore_type
+    svc._get_job = AsyncMock(
+        return_value={"id": "job-git-vm", "context": {"ide_session": ide}}
+    )
+
+    result = await svc._resolve_session_status("job-git-vm")
+
+    assert result["status"] == status
+    assert "git_fallback" not in result
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("held", [False, True], ids=["failed", "restore_held"])
 async def test_other_ide_answers_carry_no_git_flag(service_factory, held):
     svc = service_factory
