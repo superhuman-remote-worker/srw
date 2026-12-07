@@ -382,6 +382,9 @@ class WorkspaceInstanceManager:
         # or with CONTAINER_IDLE_RELEASE_ENABLED off, the tick queues nothing
         # and the reap predicates answer as they always did.
         self._idle_release = idle_release
+        # Owned waiting workspaces whose Pod never got an address, by instance
+        # id: neither released nor reaped, so each is reported once per process.
+        self._reported_addressless_idle_jobs: set[str] = set()
         # What the tick wakes an interrupted restore with (``WakeDependencies``:
         # the dispatcher's store and suspension service, and its preflight
         # timeout). Without it the tick continues no restore.
@@ -567,6 +570,9 @@ class WorkspaceInstanceManager:
         command (a Pod in any other phase is the unhealthy path's, or not up
         yet). A Pod whose restore has not finished (``restore_required``) is
         never a candidate; its restore is :meth:`continue_restores`' work.
+        An owned waiting job whose Pod has had no address for the wait period
+        (and no unfinished restore) is reported once per Pod with a WARNING:
+        neither the release nor the reaper takes it.
         One read-only query (:func:`due_idle_release_job_ids`) says
         which of them get a turn and in which order; their ids are submitted
         in that order until ``container_idle_release_max_per_tick()`` were
@@ -592,6 +598,24 @@ class WorkspaceInstanceManager:
         for inst in instances:
             if not self._idle_release_owns(inst):
                 continue
+            pod_age_s = inst.metadata.get("pod_age_s")
+            if (
+                inst.metadata.get("job_status") in _IDLE_RELEASE_JOB_STATUSES
+                and not inst.metadata.get("pod_ip")
+                and inst.metadata.get("restore_required") is not True
+                and isinstance(pod_age_s, (int, float))
+                and not isinstance(pod_age_s, bool)
+                and pod_age_s >= container_idle_wait_seconds()
+                and inst.id not in self._reported_addressless_idle_jobs
+            ):
+                self._reported_addressless_idle_jobs.add(inst.id)
+                logger.warning(
+                    "Idle release: job %s waits with workspace Pod %s that has "
+                    "no address (phase %s); it is neither released nor reaped",
+                    inst.bound_to,
+                    inst.id,
+                    inst.metadata.get("pod_phase"),
+                )
             if (
                 inst.metadata.get("job_status") not in _IDLE_RELEASE_JOB_STATUSES
                 or inst.metadata.get("pod_phase") != "Running"
