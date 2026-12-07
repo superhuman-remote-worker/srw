@@ -39,6 +39,11 @@ image_quality: standard
 llm:
   model: RedHatAI/gemma-4-31B-it-FP8-Dynamic
   provider: null  # Auto-detect from model name (claude-* → anthropic, gemini-* → google)
+  # Fallbacks, the last of three: an expert, job or session value wins, then the
+  # model family's (settings in config/model_config_matrix.yaml), then these.
+  # Nearly every family sets its own temperature, and its own level where the
+  # provider's default is not `high`. No llm key of this file shadows a family
+  # value (authored_llm_keys in loader.py; until 2026-12-06 these two did).
   temperature: 0.0
   reasoning_level: high
   reasoning_method: null  # Auto-detect from model name (prompt/api/none)
@@ -51,11 +56,11 @@ llm:
   max_retries: 3
   # NOTE: do NOT declare max_output_tokens here, even as null. It is matrix-driven
   # (per-family settings.max_output_tokens in config/model_config_matrix.yaml,
-  # clamped to the context window by _resolve_max_output_tokens). A base
-  # declaration enters explicit_llm_keys and SHADOWS the family value the same way
-  # a base model_max_context_tokens would (see
-  # knowledge-base/knowledge/features/reasoning_aware_max_output_tokens.md). A per-job/expert override
-  # still wins — it re-enters explicit_llm_keys with a real value.
+  # clamped to the context window by _resolve_max_output_tokens; see
+  # knowledge-base/knowledge/features/reasoning_aware_max_output_tokens.md).
+  # A value here would only be a fallback below the family's, like the two
+  # above, and a role overlay that restated it would shadow every family.
+  # A per-job/expert override still wins: it is an authored value.
   #
   # One model per expert: `model` runs every phase and every session turn (U1
   # collapsed the old strategic/tactical tiers). The only remaining override is
@@ -341,6 +346,14 @@ memory:
     review_floor: 0.5   # measured 2026-06-17 (lifecycle probe): 0.6→0.5 halves missed-retire (catches cosine-0.547 supersede), false-retire stays 0
   extraction:
     write_gate: false                # completeness over precision — relevance is gated at retrieval now, not at write time
+
+# The knowledge-base feed: before each model call of a job, or each turn of a
+# Session, up to five notes of the attached knowledge bases go into the
+# context (agent/core/knowledge_injection.py). Separate from memory.
+# overlays/worker.yaml turns it off for jobs (owner decision 2026-12-07);
+# Sessions inherit this true.
+knowledge_injection:
+  enabled: true
 
 # Auxiliary LLM — unified support task system for background LLM tasks.
 # Handles memory extraction, knowledge curation, and other support tasks

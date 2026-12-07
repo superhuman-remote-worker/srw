@@ -1764,6 +1764,11 @@ class TestJobMutationGates:
                 "orchestrator.main.app.state.resources.vector_db",
                 _make_dud("vector_db"),
             ),
+            # This graph's job let no Pod go: its workspace history is complete.
+            patch(
+                "orchestrator.services.job_workspace_history_cleanup.reclaim_job_workspace_history",
+                AsyncMock(return_value=True),
+            ),
         ):
             result = await delete_job(fake_request, str(job_a["id"]))
 

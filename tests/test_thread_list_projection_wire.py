@@ -73,5 +73,5 @@ def test_list_projects_settled_permanent_cleanup_without_failing_other_rows(
     assert refused["runtime_retirement_pending"] is False
     assert refused["retirement_permanent"] is False
     store.list_threads.assert_awaited_once_with(
-        user_id="owner-1", project_id=None, status=None
+        user_id="owner-1", project_id=None, status=None, include_other_users=False
     )

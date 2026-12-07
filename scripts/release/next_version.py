@@ -26,15 +26,19 @@ Usage (from the repository root)::
     python3 scripts/release/next_version.py [--release-as X.Y.Z] [--rev HEAD]
 
 Prints ``key=value`` lines for ``$GITHUB_OUTPUT``: ``version``, ``tag``,
-``previous_tag`` (empty for the first release), ``bump`` and ``title``. The
-reasoning goes to stderr. Standard library only; release_notes.py reuses the
-parsing below.
+``previous_tag`` (empty for the first release), ``bump`` and ``title``. With
+``--draw-name`` the title also carries the release's name, two words drawn
+from a dictionary (see "release names" below). The reasoning goes to stderr.
+Standard library only; release_notes.py reuses the parsing below.
 """
 
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import gzip
+import hashlib
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -84,6 +88,7 @@ class Tag:
     name: str
     object_type: str  # "tag" for an annotated tag, "commit" for a lightweight one
     subject: str  # the annotation's first line; the commit's subject if lightweight
+    commit: str = ""  # the commit the tag points to, as read_tags reports it
 
     @property
     def version(self) -> Version | None:
@@ -179,6 +184,7 @@ class Decision:
     previous: Version | None
     bump: str  # "patch" | "minor" | "major" | "override"
     reasons: tuple[str, ...]
+    name: str | None = None  # drawn by --draw-name; see "release names"
 
     @property
     def outputs(self) -> dict[str, str]:
@@ -187,19 +193,168 @@ class Decision:
             "tag": self.version.tag,
             "previous_tag": self.previous.tag if self.previous else "",
             "bump": self.bump,
-            "title": release_title(self.version),
+            "title": release_title(self.version, self.name),
         }
 
 
-def release_title(version: Version) -> str:
-    """``vX.Y.Z``; every 0.y release from 0.1 on is the public beta.
+def release_title(version: Version, name: str | None = None) -> str:
+    """``vX.Y.Z``, the release's name if one was drawn, and the beta label.
 
-    v0.0.x is the alpha history. The beta label lives in the title (and the
-    README badge), never in the version string: helm, Fleet and Renovate hide
-    pre-release versions by default.
+    v0.0.x is the alpha history; every 0.y release from 0.1 on is the public
+    beta. The beta label and the name live in the title (the label also in
+    the README badge), never in the version string: helm, Fleet and Renovate
+    hide pre-release versions by default.
     """
+    title = f"{version.tag} “{name}”" if name else version.tag
     beta = version.major == 0 and version.minor >= 1
-    return version.tag + (PUBLIC_BETA_SUFFIX if beta else "")
+    return title + (PUBLIC_BETA_SUFFIX if beta else "")
+
+
+# --- release names ----------------------------------------------------------
+#
+# From 0.6.0 on, a release has a two-word name in its title: v0.6.1 "<adjective>
+# <Noun>". Both words are drawn at random from the whole dictionary. Nobody
+# chooses them, there is no list of allowed or forbidden words, and nothing
+# overrides a draw: a release carries what it gets.
+#
+# The dice are commit hashes, which nobody knows before the commit exists:
+#
+# * the adjective is drawn for each release, from the commit that is released;
+# * the noun is drawn once for a minor line (0.6, 0.7, later 1.0, 1.1) and
+#   stays for its patch releases. It is drawn from the commit of the line's
+#   first release, which later releases of the line find through that
+#   release's tag;
+# * a noun is used only once within a major version. When a line draws a noun
+#   that an earlier line of the same major holds, it draws again. Another
+#   major may draw the same noun. The earlier lines' nouns are not stored
+#   either: they are drawn again, in order, from their first releases' tags.
+#
+# So the same release gets the same name on every run, with nothing stored,
+# and a pull request cannot show the name: the commit that will be released
+# does not exist before the merge. The name is only decoration. It is never
+# part of the version, the tag, the chart or an image.
+#
+# The dictionary is Moby Part-of-Speech II by Grady Ward (public domain,
+# Project Gutenberg etext 3203), kept as published in mobypos.txt.gz. An
+# adjective is every entry it marks "A" and a noun every entry it marks "N";
+# a word that is both is in both lists. Nothing is filtered: names, rude
+# words and oddities are all in. Only the 292 entries with a space in them
+# are left out, because a name is two words.
+
+FIRST_NAMED_RELEASE = Version(0, 6, 0)
+DICTIONARY = Path(__file__).with_name("mobypos.txt.gz")
+
+
+def read_dictionary(path: Path = DICTIONARY) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """``(adjectives, nouns)``, each sorted, from the Moby part-of-speech file.
+
+    A line is ``word\\codes``; "A" among the codes marks an adjective and "N"
+    a noun. The file is in Mac OS Roman (it has "façade" and "röntgenoscopy").
+    """
+    adjectives: set[str] = set()
+    nouns: set[str] = set()
+    with gzip.open(path, "rb") as handle:
+        entries = handle.read().splitlines()
+    for entry in entries:
+        word, separator, codes = entry.rpartition(b"\\")
+        if not separator or not word or b" " in word:
+            continue
+        text = word.decode("mac_roman")
+        if b"A" in codes:
+            adjectives.add(text)
+        if b"N" in codes:
+            nouns.add(text)
+    return tuple(sorted(adjectives)), tuple(sorted(nouns))
+
+
+def release_line(version: Version) -> tuple[int, int]:
+    """The minor line a release belongs to; its patch releases share a noun."""
+    return (version.major, version.minor)
+
+
+def _draw(words: Sequence[str], *dice: str) -> str:
+    # sha256, not the random module: the same dice must give the same word on
+    # every Python that runs this script.
+    digest = hashlib.sha256("\n".join(dice).encode()).digest()
+    return words[int.from_bytes(digest, "big") % len(words)]
+
+
+def _as_noun(word: str) -> str:
+    """A noun as the title shows it: "orange" and "Orange" are one noun there."""
+    return f"{word[:1].upper()}{word[1:]}"
+
+
+_REDRAWS = 1000
+
+
+def _draw_unused(words: Sequence[str], used: set[str], *dice: str) -> str:
+    """Draw a noun that is not in ``used``, drawing again when one is."""
+    noun = _as_noun(_draw(words, *dice))
+    for attempt in range(1, _REDRAWS + 1):
+        if noun not in used:
+            return noun
+        noun = _as_noun(_draw(words, *dice, str(attempt)))
+    # Nearly every noun is taken. Take the first free one; when the major has
+    # used the whole dictionary, a noun comes a second time.
+    return next((n for n in map(_as_noun, words) if n not in used), noun)
+
+
+def line_noun(
+    version: Version, release_commit: str, tags: Sequence[Tag], nouns: Sequence[str]
+) -> str:
+    """The noun of ``version``'s line.
+
+    The lines of the same major are drawn in order, each from the commit of
+    its first release and without the nouns of the lines before it; the last
+    one drawn is this line's. A line without a release yet is this release's
+    own, and is drawn from ``release_commit``.
+    """
+    first: dict[tuple[int, int], tuple[Version, str]] = {}
+    for tag in tags:
+        released = tag.version
+        if (
+            released is None
+            or not tag.written_by_release_workflow
+            or not tag.commit
+            or released.major != version.major
+            or released < FIRST_NAMED_RELEASE
+            or released >= version
+        ):
+            continue
+        line = release_line(released)
+        if line not in first or released < first[line][0]:
+            first[line] = (released, tag.commit)
+    first.setdefault(release_line(version), (version, release_commit))
+
+    used: set[str] = set()
+    noun = ""
+    for major, minor in sorted(first):
+        commit = first[(major, minor)][1]
+        noun = _draw_unused(nouns, used, "noun", f"{major}.{minor}", commit)
+        used.add(noun)
+    return noun
+
+
+def release_name(
+    version: Version,
+    release_commit: str,
+    tags: Sequence[Tag],
+    adjectives: Sequence[str],
+    nouns: Sequence[str],
+) -> str:
+    """``<adjective> <Noun>`` for the release of ``release_commit`` as ``version``."""
+    noun = line_noun(version, release_commit, tags, nouns)
+    adjective = _draw(adjectives, "adjective", str(version), release_commit)
+    return f"{adjective} {noun}"
+
+
+def draw_release_name(version: Version, tags: Sequence[Tag], rev: str) -> str | None:
+    """Draw the name of the release of ``rev`` as ``version``; None before 0.6.0."""
+    if version < FIRST_NAMED_RELEASE:
+        return None
+    release_commit = _git("rev-parse", "--verify", f"{rev}^{{commit}}").strip()
+    adjectives, nouns = read_dictionary()
+    return release_name(version, release_commit, tags, adjectives, nouns)
 
 
 def last_release(tags: Sequence[Tag]) -> Version | None:
@@ -306,13 +461,18 @@ def read_tags() -> list[Tag]:
     out = _git(
         "for-each-ref",
         "refs/tags/v*",
-        "--format=%(refname:strip=2)%1f%(objecttype)%1f%(contents:subject)",
+        # %(*objectname) is the commit an annotated tag points to; it is empty
+        # for a lightweight tag, whose own %(objectname) is the commit.
+        "--format=%(refname:strip=2)%1f%(objecttype)%1f%(contents:subject)"
+        "%1f%(*objectname)%1f%(objectname)",
     )
     tags = []
     for line in out.splitlines():
         if line:
-            name, object_type, subject = (line.split("\x1f", 2) + ["", ""])[:3]
-            tags.append(Tag(name, object_type, subject))
+            name, object_type, subject, peeled, own = (
+                line.split("\x1f", 4) + ["", "", "", ""]
+            )[:5]
+            tags.append(Tag(name, object_type, subject, peeled or own))
     return tags
 
 
@@ -342,10 +502,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="exact X.Y.Z to release (the workflow_dispatch input); empty = derive",
     )
     parser.add_argument("--rev", default="HEAD", help="the commit being released")
+    parser.add_argument(
+        "--draw-name",
+        action="store_true",
+        help="draw the release's name from --rev; only the release run does, "
+        "because a name drawn from any other commit is not the release's",
+    )
     args = parser.parse_args(argv)
 
     try:
-        previous = last_release(read_tags())
+        tags = read_tags()
+        previous = last_release(tags)
         commits = read_commits(args.rev, previous)
         decision = next_version(previous, commits, args.release_as.strip() or None)
     except ReleaseError as exc:
@@ -357,6 +524,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 1
 
+    if args.draw_name:
+        # The name is decoration: a release is never held up for it.
+        try:
+            decision = replace(
+                decision, name=draw_release_name(decision.version, tags, args.rev)
+            )
+        except (OSError, EOFError, ZeroDivisionError) as exc:
+            print(
+                f"::warning title=Release name::no name drawn, the dictionary "
+                f"{DICTIONARY.name} could not be read: {exc!r}",
+                file=sys.stderr,
+            )
+        except subprocess.CalledProcessError as exc:
+            print(
+                f"::warning title=Release name::no name drawn, git failed: "
+                f"{exc.stderr.strip()}",
+                file=sys.stderr,
+            )
+
     last = previous.tag if previous else "(no release yet)"
     print(
         f"Last release: {last}; {len(commits)} commit(s) since. "
@@ -365,6 +551,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     for reason in decision.reasons:
         print(f"  {reason}", file=sys.stderr)
+    if decision.name:
+        print(f"Name: {decision.name}", file=sys.stderr)
     for key, value in decision.outputs.items():
         print(f"{key}={value}")
     return 0

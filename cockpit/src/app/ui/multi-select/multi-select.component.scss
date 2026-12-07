@@ -4,6 +4,14 @@
 :host {
   display: inline-block;
   position: relative;
+
+  // A long selection shortens the summary; it never widens the container.
+  max-width: 100%;
+
+  &[data-full-width] {
+    display: block;
+    width: 100%;
+  }
 }
 
 // --- Disclosure button -------------------------------------------------------
@@ -53,6 +61,11 @@
 }
 
 .app-multi-select__summary {
+  // min-width: 0 lets the flex item shrink below its text, so the ellipsis
+  // shows instead of the text pushing the chevron out of the trigger.
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: left;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -74,9 +87,10 @@
     flex-direction: column;
     gap: v.$space-xs;
     position: fixed;
-    z-index: v.$z-overlay;
-    min-width: 200px;
-    max-width: 360px;
+    z-index: v.$z-popover;
+
+    // reposition() writes the real bounds from the trigger's width.
+    max-width: calc(100vw - 16px);
     padding: v.$space-xs;
     background: var(--surface-2, var(--surface-1));
     border: 1px solid var(--border-color);
@@ -96,7 +110,7 @@
   display: flex;
   flex-direction: column;
   max-height: 240px;
-  overflow-y: auto;
+  overflow: hidden auto;
 }
 
 .app-multi-select__option {
@@ -110,10 +124,15 @@
     background: var(--hover, var(--surface-1));
   }
 
+  // A label with no space to break at (an id, an e-mail address) wraps
+  // anywhere rather than giving the list a horizontal scrollbar.
+  overflow-wrap: anywhere;
+
   // The row's focus ring rides on the checkbox tile (roving tabindex focuses
   // the native input inside app-checkbox), so nothing is needed here.
   app-checkbox {
     width: 100%;
+    min-width: 0;
   }
 }
 

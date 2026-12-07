@@ -134,9 +134,33 @@ def operator_pause_hold_merged_feedback_sql(
     Returns ``'{}'`` (no overlay) otherwise.
     """
 
-    held = operator_pause_hold_present_sql(context_expression)
+    return appended_queued_feedback_sql(
+        context_expression,
+        merge_expression,
+        reason_parameter,
+        when=operator_pause_hold_present_sql(context_expression),
+    )
+
+
+def appended_queued_feedback_sql(
+    context_expression: str,
+    merge_expression: str,
+    reason_parameter: str,
+    *,
+    when: str,
+) -> str:
+    """SQL ``jsonb`` overlay that appends queued feedback when ``when`` holds.
+
+    ``when`` is an SQL predicate on the pre-update row. While it holds and
+    both the row and the merge carry a ``queued_feedback`` string, the merged
+    value is the row's feedback, a ``---`` separator and the merge's feedback,
+    with ``reason_parameter`` as its ``queued_feedback_reason``. The row's
+    feedback is the one not delivered yet: a delivery removes it. Returns
+    ``'{}'`` (no overlay) otherwise.
+    """
+
     return (
-        f"CASE WHEN {held} "
+        f"CASE WHEN {when} "
         f"AND jsonb_typeof(({context_expression})->'queued_feedback') = 'string' "
         f"AND jsonb_typeof(({merge_expression})->'queued_feedback') = 'string' "
         "THEN jsonb_build_object("
@@ -202,6 +226,33 @@ def explicit_resume_hold_source(context: Any) -> str | None:
     return None
 
 
+def public_pause_hold_current(context: dict) -> bool:
+    """Whether a person's public Pause holds the job, and nothing else does.
+
+    True only for a well-formed hold the public Pause wrote (this version,
+    ``source == "public_pause"``, a non-empty ``hold_id``) and no worker
+    execution hold. A recovery hold (another ``source``) or an unknown
+    command outcome is not a wait for a person, unlike
+    :func:`operator_pause_hold_present`, which any shape satisfies.
+
+    The idle-owner check of the cleanup admission in
+    ``PostgresDB.prepare_managed_repository_workspace_cleanup_intent``
+    carries this same rule inline, ported unchanged from its source commit;
+    it is to be folded into this function when that branch merges.
+    """
+    if not isinstance(context, dict) or WORKER_EXECUTION_HOLD_KEY in context:
+        return False
+    pause = context.get(OPERATOR_PAUSE_HOLD_CONTEXT_KEY)
+    return (
+        isinstance(pause, dict)
+        and type(pause.get("version")) is int
+        and pause["version"] == OPERATOR_PAUSE_HOLD_VERSION
+        and pause.get("source") == "public_pause"
+        and isinstance(pause.get("hold_id"), str)
+        and bool(pause["hold_id"])
+    )
+
+
 def operator_pause_lift_already_consumed(
     job: Mapping[str, Any] | None, token: str, *, feedback: str | None
 ) -> bool:
@@ -238,6 +289,7 @@ def operator_pause_lift_token(job: Mapping[str, Any] | None) -> str:
 
 __all__ = [
     "HELD_FEEDBACK_REASON",
+    "appended_queued_feedback_sql",
     "LAST_OPERATOR_PAUSE_HOLD_CONTEXT_KEY",
     "OPERATOR_PAUSE_HOLD_CONTEXT_KEY",
     "OPERATOR_PAUSE_HOLD_VERSION",
@@ -250,4 +302,5 @@ __all__ = [
     "operator_pause_hold_present_sql",
     "operator_pause_lift_already_consumed",
     "operator_pause_lift_token",
+    "public_pause_hold_current",
 ]

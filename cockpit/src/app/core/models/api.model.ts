@@ -2677,9 +2677,11 @@ export interface WorkspaceUpgradeView {
   reason_code?: string | null;
 }
 
-/** VM compute state beside the human wait or Job/session status. */
+/** Workspace compute state beside the human wait or Job/session status. */
 export interface WorkspaceLifecycleView {
   state: 'warm' | 'releasing' | 'release_held' | 'suspended' | 'waking' | 'wake_held' | 'ready' | 'unsupported';
+  /** When the state began; null when it is not known. */
+  since?: string | null;
   idle_expires_at?: string | null;
   reason_code?: string | null;
   next_retry_at?: string | null;

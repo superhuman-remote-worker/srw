@@ -20,6 +20,7 @@ from uuid import UUID
 
 from orchestrator.services.workspace_binding import remote_canvas_presentation_available
 from shared.backend_kinds import LITE_BACKENDS
+from shared.session_retirement import stateless_retirement_authority
 
 # Gitea setup writes the repository keys for every tier, including
 # virtual/none.  Soft End writes the exact boolean ``volume_reclaimed`` outcome
@@ -177,6 +178,42 @@ def _runtime_creation_marker_valid(
     return (marker["mode"] == "restore") is restore_required
 
 
+def _idle_release_pending(metadata: dict[str, Any]) -> bool:
+    """The Session's pending retirement marker is an idle release's.
+
+    Read as every retirement reader reads it (a malformed marker is not one).
+    The release's process stage leaves the workspace ``retiring_process_zero``
+    while the Session only sleeps, and a message is kept behind it. No caller
+    starts work on such a workspace. The claim, input, control, interrupt,
+    upload, Canvas, browser, IDE, background-push, Resume, End and upgrade
+    paths also meet the pending marker (a stop marker) or the Session's
+    ``suspended`` status in their own checks. These callers have no such
+    check of their own, and start nothing on it:
+
+    - the Session settings PATCH only changes settings;
+    - the workspace ensure reads the Pod and is then refused any creation by
+      the creation context (a ``suspended`` Session or a pending marker arms
+      none);
+    - the creation continuation acts only on an armed creation, of which this
+      shape has none;
+    - the magic-link permission wake (``session_attention``) goes on only for
+      a session queue ``queued`` or ``leased`` with unconsumed input, read
+      under the thread's row lock, and a pending release's queue is fenced
+      ``done`` with nothing reviving it while the marker stands;
+    - ``PostgresDB.create_thread`` checks a new row, which has no marker;
+    - ``PostgresDB.rebase_stateless_thread_workspace_retirement`` reads the
+      gate only for a replacement Pod that is ``ready``, under End's own
+      pending marker.
+    """
+    if metadata.get("_stateless_workspace_retirement_pending") is not True:
+        return False
+    try:
+        marker = stateless_retirement_authority(metadata)
+    except RuntimeError:
+        return False
+    return marker is not None and marker.get("disposition") == "suspended"
+
+
 def _sandbox_workspace_refusal(metadata: dict[str, Any]) -> str | None:
     workspace_context = metadata.get("workspace_container")
     if not isinstance(workspace_context, dict) or not workspace_context:
@@ -185,7 +222,9 @@ def _sandbox_workspace_refusal(metadata: dict[str, Any]) -> str | None:
         return "workspace_not_k8s"
 
     status = workspace_context.get("status")
-    if status not in _K8S_LIFECYCLE_STATUSES:
+    if status not in _K8S_LIFECYCLE_STATUSES and not (
+        status == "retiring_process_zero" and _idle_release_pending(metadata)
+    ):
         return "workspace_status_unavailable"
 
     # Restore intent is an orchestrator-owned exact boolean. ``True`` is a

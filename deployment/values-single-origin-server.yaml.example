@@ -5,9 +5,6 @@
 # immutable srw-protected-effect Secret as documented in
 # helm/README.md. TCP 30443 must be reachable from users. No DNS, mkcert,
 # or cert-manager installation is required.
-license:
-  acceptTerms: true
-
 fullnameOverride: srw
 
 secrets:

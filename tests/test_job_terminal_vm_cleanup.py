@@ -16,10 +16,29 @@ from orchestrator.services.job_mutation_controls import (
     _terminal_vm_needs_release,
 )
 from orchestrator.services import thread_retirement
+from orchestrator.services.job_workspace_quiesce import QuiesceResult
 
 
 JOB_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 VM = {"status": "ready", "provision_generation": "11111111-2222-4333-8444-555555555555"}
+
+
+@pytest.fixture(autouse=True)
+def job_end_quiesce(monkeypatch):
+    """No test here runs the real quiesce, its program or its remote command."""
+    calls: list[dict] = []
+
+    async def quiesce_job_workspace(*, host, port, host_key_fingerprint, **_kwargs):
+        calls.append(
+            {"host": host, "port": port, "host_key_fingerprint": host_key_fingerprint}
+        )
+        return QuiesceResult(True, "ok", 0)
+
+    monkeypatch.setattr(
+        "orchestrator.services.container_provisioner.quiesce_job_workspace",
+        quiesce_job_workspace,
+    )
+    yield calls
 
 
 def controls(*, store, archive=None):
@@ -794,3 +813,128 @@ async def test_terminal_vm_archive_keeps_reserved_storage_and_attests_charge(
     assert acquire_permit.await_args.kwargs["purge_disk"] is False
     assert provisioner.release_vm_captured.await_args.kwargs["purge_disk"] is False
     assert complete.await_args.kwargs["provisioner"] is provisioner
+
+
+def _container_teardown(owner_row, *, entity_type="jobs"):
+    """The real ``archive_and_cleanup_workspace`` over a Kubernetes workspace."""
+    from orchestrator.services.container_provisioner import (
+        WorkspaceTeardownIdentity,
+    )
+    from orchestrator.services.vm_workspace_policy import vm_needs_release
+
+    identity = WorkspaceTeardownIdentity(
+        pod_uid="33333333-4444-4555-8666-777777777777",
+        pvc_uid=None,
+        service_uid=None,
+        pod_ip="10.42.0.17",
+        ssh_host_key_fingerprint="SHA256:fixture",
+    )
+    store = SimpleNamespace(
+        get_job=AsyncMock(return_value=owner_row),
+        get_thread=AsyncMock(return_value=owner_row),
+    )
+    container = SimpleNamespace(
+        is_available=True,
+        replay_terminal_workspace_cleanup=AsyncMock(return_value=None),
+        capture_terminal_workspace_identity=AsyncMock(return_value=identity),
+        release_workspace=AsyncMock(return_value=True),
+    )
+    dependencies = SimpleNamespace(
+        store=store,
+        container_provisioner=container,
+        vm_provisioner=SimpleNamespace(lifecycle_available=False),
+        recovery_store=SimpleNamespace(),
+        docker_provisioner=None,
+        get_container_context=lambda job: job["context"]["workspace_container"],
+        get_vm_context=lambda _job: {},
+        vm_needs_release=vm_needs_release,
+    )
+    return (
+        container,
+        identity,
+        thread_retirement.archive_and_cleanup_workspace(
+            str(owner_row["id"]), entity_type, dependencies=dependencies
+        ),
+    )
+
+
+def _k8s_workspace(restore_required):
+    return {
+        "provisioner": "k8s",
+        "status": "ready",
+        "pod_ip": "10.42.0.17",
+        "_runtime_incarnation": "33333333-4444-4555-8666-777777777777",
+        "_snapshot_restore_required": restore_required,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore_required", [True, False])
+async def test_job_end_does_not_capture_a_pod_that_is_not_restored(restore_required):
+    """A Pod whose restore marker is set holds only part of the home: the
+    teardown deletes it without a capture, so the idle snapshot stays the last
+    whole copy. A restored workspace (marker False) is captured as before."""
+    from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+
+    job = {
+        "id": JOB_ID,
+        "status": "cancelled",
+        "execution_lane": "pinned",
+        "context": {"workspace_container": _k8s_workspace(restore_required)},
+    }
+    container, identity, teardown = _container_teardown(job)
+
+    assert await teardown == ["k8s workspace released"]
+
+    expected = {"teardown_identity": identity, "strict": True}
+    if restore_required:
+        expected |= {"capture_snapshot": False, "require_snapshot": False}
+    else:
+        expected |= {"strict_terminal_snapshot": True, "non_strict_retry": True}
+    container.release_workspace.assert_awaited_once_with(
+        WorkspaceOwner.job(JOB_ID), **expected
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+async def test_job_end_capture_is_strict(status):
+    """Every end of a job takes the strict, quiesced capture, with one
+    non-strict second try (the provisioner runs both)."""
+    from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+
+    job = {
+        "id": JOB_ID,
+        "status": status,
+        "execution_lane": "pinned",
+        "context": {"workspace_container": _k8s_workspace(False)},
+    }
+    container, identity, teardown = _container_teardown(job)
+
+    assert await teardown == ["k8s workspace released"]
+    container.release_workspace.assert_awaited_once_with(
+        WorkspaceOwner.job(JOB_ID),
+        teardown_identity=identity,
+        strict=True,
+        strict_terminal_snapshot=True,
+        non_strict_retry=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_teardown_ignores_the_job_restore_marker():
+    from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+
+    thread = {
+        "id": JOB_ID,
+        "metadata": {"workspace_container": _k8s_workspace(True)},
+    }
+    container, identity, teardown = _container_teardown(thread, entity_type="threads")
+
+    assert await teardown == ["k8s thread workspace released"]
+    container.release_workspace.assert_awaited_once_with(
+        WorkspaceOwner.session(JOB_ID),
+        reclaim_volume=True,
+        teardown_identity=identity,
+        strict=True,
+    )

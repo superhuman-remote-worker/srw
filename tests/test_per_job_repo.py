@@ -185,6 +185,15 @@ class TestDeleteJobGiteaCleanup:
             vector_db.acquire.return_value.__aenter__.return_value = connection
             yield connection
 
+    @pytest.fixture(autouse=True)
+    def workspace_history(self):
+        """These jobs let no Pod go: their workspace history is complete."""
+        with patch(
+            "orchestrator.services.job_workspace_history_cleanup.reclaim_job_workspace_history",
+            AsyncMock(return_value=True),
+        ) as history:
+            yield history
+
     @pytest.mark.asyncio
     async def test_vm_terminal_audit_hold_is_retryable(self):
         job = {

@@ -60,6 +60,11 @@ from orchestrator.services.job_workspace_runtime import stateless_worker_workspa
 from orchestrator.services.job_workspace_runtime import (
     scholar_provision_parent_id as _scholar_provision_parent_id,
 )
+from orchestrator.services.job_workspace_wake import (
+    WakeState,
+    job_workspace_needs_wake,
+    wake_job_workspace,
+)
 from orchestrator.services.manifest_experts import (
     HarnessImageClass,
     approved_srw_images,
@@ -80,6 +85,9 @@ from orchestrator.services.workspace_lifecycle import (
     EnsureOutcome,
     WorkspaceOwner,
     ensure_workspace,
+)
+from orchestrator.services.workspace_suspension import (
+    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
 )
 from shared.runtime.core.loader import canonical_config_name
 from shared.workspace_contract import resolve_workspace_runtime
@@ -326,6 +334,11 @@ def _needs_mutation(job: dict[str, Any], dependencies: JobDispatchDependencies) 
         # waits for the parent; it cannot create before Ready is established.
         # A missing live runtime still takes the explicit mutation deferral.
         return False
+    if job_workspace_needs_wake(job):
+        # The wake may restore (create and extract): only the bounded mutation
+        # lane runs it. Asked before ``job_needs_sandbox``, which answers False
+        # for an attested ready Pod whatever its restore marker says.
+        return True
     if _job_needs_vm(job):
         return _get_vm_context(job).get("status") != "ready"
     if dependencies.job_needs_sandbox(job):
@@ -868,6 +881,36 @@ async def _preflight_job(
         )
         return None
 
+    # The job's own workspace may be asleep, being put to sleep, not restored,
+    # held, or under an open release record of its current Pod: the wake
+    # decides before the step chooses its VM, sandbox or pre-assigned branch,
+    # because an attested ready Pod takes the pre-assigned branch whatever its
+    # restore marker says.
+    # The job stays queued until the wake answers READY; this also holds a
+    # stateless job back from admission. A restore this pass starts runs
+    # inline in this application's mutation task and drains with it. The
+    # pass can also find a restore the lifecycle tick started in the
+    # background (``continue_restores``): the wake answers WAKING without
+    # starting a second one, and shutdown ends that one through
+    # ``cancel_background_restores``. A subjob's overlaid parent workspace is
+    # not its own (``job_workspace_needs_wake``).
+    if job_workspace_needs_wake(job):
+        wake = await wake_job_workspace(job_id, dependencies=dependencies, inline=True)
+        if wake.state is not WakeState.READY:
+            if wake.state is WakeState.UNAVAILABLE:
+                # No status write and no failed job: the job stays queued,
+                # and nothing will wake it without a person.
+                own_workspace = _get_container_context(job)
+                marker = own_workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY)
+                logger.warning(
+                    "Dispatcher: job %s keeps waiting: its workspace (status %r, "
+                    "restore marker %s) cannot be woken",
+                    job_id,
+                    own_workspace.get("status"),
+                    "set" if marker is True else "not set",
+                )
+            return None
+
     if job_needs_vm:
         # Admin-gated permission check (kill-switch + per-user grant).
         # Re-verified here in case a grant was revoked or the
@@ -1259,12 +1302,6 @@ async def _preflight_job(
             return None  # Skip — wait for container to become ready
         # K8s create (when status absent) + all lifecycle states route
         # through the shared, owner-agnostic state machine.
-        if container_status == "suspended":
-            # Restore belongs to this application's mutation task and drains
-            # with it; the generic lifecycle's historical background path is
-            # not used by the dispatcher.
-            await dependencies.workspace_suspension.restore(WorkspaceOwner.job(job_id))
-            return None
         res = await ensure_workspace(
             WorkspaceOwner.job(job_id),
             provisioner=dependencies.container_provisioner,

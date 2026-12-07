@@ -184,6 +184,8 @@ class TestSettings:
         for model, expected in (
             ("gpt-6-sol", {"strategy": "native", "recipe": "codex"}),
             ("gpt-6.1-sol", {"strategy": "native", "recipe": "codex"}),
+            ("gpt-6.2-astra", {"strategy": "native", "recipe": "codex"}),
+            ("gpt-6.2-sol", {"strategy": "native", "recipe": "codex"}),
             ("gpt-5-mini", {"strategy": "native", "recipe": "codex"}),
             ("claude-opus-5-5", {"strategy": "native", "recipe": "claude"}),
             ("claude-sonnet-5-5", {"strategy": "native", "recipe": "claude"}),

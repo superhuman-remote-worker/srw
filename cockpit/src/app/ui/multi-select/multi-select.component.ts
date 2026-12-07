@@ -6,6 +6,7 @@ import {
   OnDestroy,
   ViewChild,
   afterEveryRender,
+  afterNextRender,
   computed,
   inject,
   input,
@@ -27,6 +28,12 @@ export interface MultiSelectOption {
 
 /** Unique `aria-controls` target per instance. */
 let nextPanelId = 0;
+
+/** How wide the panel may grow past a narrow trigger to fit its labels. */
+const PANEL_MAX_WIDTH = 360;
+const PANEL_MIN_WIDTH = 200;
+/** Gap kept between the panel and the viewport edge. */
+const VIEWPORT_EDGE = 8;
 
 /**
  * FocusKeyManager option backed by a rendered checkbox row.
@@ -70,6 +77,9 @@ class MultiSelectRow implements FocusableOption {
   standalone: true,
   imports: [TranslocoPipe, AppInputComponent, AppCheckboxComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
+  host: {
+    '[attr.data-full-width]': 'fullWidth() || null',
+  },
   template: `
     <button
       #trigger
@@ -149,6 +159,11 @@ export class AppMultiSelectComponent implements OnDestroy {
   readonly disabled = input<boolean>(false);
   /** Labels shown in the summary before it collapses to `… +N`. */
   readonly maxSummaryItems = input<number>(2);
+  /**
+   * Fill the container's width, like `app-select` in a form. Off by default:
+   * the filter bars and table cells that also use this size it to its text.
+   */
+  readonly fullWidth = input<boolean>(false);
 
   readonly selectionChange = output<string[]>();
 
@@ -210,6 +225,9 @@ export class AppMultiSelectComponent implements OnDestroy {
   private readonly onDocKeydown = (event: KeyboardEvent) => {
     if (event.key !== 'Escape') return;
     event.preventDefault();
+    // This capture listener runs first; stopping here keeps the Escape from
+    // also reaching a dialog the trigger sits in and closing it too.
+    event.stopPropagation();
     this.close();
   };
   private readonly onScroll = () => this.reposition();
@@ -218,6 +236,10 @@ export class AppMultiSelectComponent implements OnDestroy {
   constructor() {
     // Roving tabindex has to be written to DOM the component does not own.
     afterEveryRender(() => this.syncRows());
+    // Portal once, at the first render, so the first open does exactly what
+    // every later open does. Moving the panel out of its host on the first
+    // click made that one open paint the panel away from the trigger.
+    afterNextRender(() => this.portal());
   }
 
   ngOnDestroy(): void {
@@ -230,10 +252,7 @@ export class AppMultiSelectComponent implements OnDestroy {
 
   open(): void {
     if (this.isOpen() || this.disabled()) return;
-    const panel = this.panelRef?.nativeElement;
-    if (panel && panel.parentElement !== this.doc.body) {
-      this.doc.body.appendChild(panel);
-    }
+    this.portal();
     this.isOpen.set(true);
 
     this.doc.addEventListener('mousedown', this.onDocMouseDown, true);
@@ -241,8 +260,8 @@ export class AppMultiSelectComponent implements OnDestroy {
     this.doc.addEventListener('scroll', this.onScroll, true);
     this.doc.defaultView?.addEventListener('resize', this.onResize);
 
-    // reposition() force-sets [data-open] before change detection applies the
-    // binding, so the panel is laid out (not display:none) and focusable now.
+    // reposition() places the panel, then force-sets [data-open] before change
+    // detection applies the binding, so it is laid out and focusable now.
     this.reposition();
     this.syncRows();
     this.focusFilter();
@@ -383,36 +402,57 @@ export class AppMultiSelectComponent implements OnDestroy {
     this.rows.forEach((row, i) => row.setTabbable(i === roving));
   }
 
+  /** Move the panel to <body>, out of any dialog or scroll box that would clip it. */
+  private portal(): void {
+    const panel = this.panelRef?.nativeElement;
+    if (panel && panel.parentElement !== this.doc.body) {
+      this.doc.body.appendChild(panel);
+    }
+  }
+
+  /**
+   * Place the panel under the trigger, or above it when it does not fit below.
+   *
+   * The panel never stands anywhere else, not even unseen: its width and the
+   * spot below the trigger are written while it is still `display: none`, and
+   * only then does [data-open] show it, so its first frame is already in place.
+   */
   private reposition(): void {
     const panel = this.panelRef?.nativeElement;
     const anchor = this.triggerRef?.nativeElement;
     if (!panel || !anchor || !this.isOpen()) return;
-    if (!panel.hasAttribute('data-open')) panel.setAttribute('data-open', '');
 
     const margin = 4;
+    const edge = VIEWPORT_EDGE;
     const a = anchor.getBoundingClientRect();
-
-    panel.style.visibility = 'hidden';
-    panel.style.left = '0px';
-    panel.style.top = '0px';
-    panel.style.minWidth = `${Math.round(a.width)}px`;
-    const p = panel.getBoundingClientRect();
-
     const view = this.doc.defaultView;
     const viewW = view?.innerWidth ?? 1024;
     const viewH = view?.innerHeight ?? 768;
 
+    // As wide as the trigger at least; past a narrow one only as far as the
+    // labels need (a full-width one, not at all); never wider than the
+    // viewport. Long labels wrap instead.
+    const room = Math.max(0, viewW - 2 * edge);
+    const triggerW = Math.round(a.width);
+    const widest = this.fullWidth() ? triggerW : Math.max(triggerW, PANEL_MAX_WIDTH);
+    panel.style.minWidth = `${Math.min(Math.max(triggerW, PANEL_MIN_WIDTH), room)}px`;
+    panel.style.maxWidth = `${Math.min(Math.max(widest, PANEL_MIN_WIDTH), room)}px`;
+
     let left = a.left;
     let top = a.bottom + margin;
+    panel.style.left = `${Math.round(left)}px`;
+    panel.style.top = `${Math.round(top)}px`;
+    if (!panel.hasAttribute('data-open')) panel.setAttribute('data-open', '');
+
+    const p = panel.getBoundingClientRect();
     // Flip above the trigger when the panel would not fit below it.
-    if (top + p.height > viewH - 8 && a.top - p.height - margin >= 8) {
+    if (top + p.height > viewH - edge && a.top - p.height - margin >= edge) {
       top = a.top - p.height - margin;
     }
-    left = Math.max(8, Math.min(left, viewW - p.width - 8));
-    top = Math.max(8, Math.min(top, viewH - p.height - 8));
+    left = Math.max(edge, Math.min(left, viewW - p.width - edge));
+    top = Math.max(edge, Math.min(top, viewH - p.height - edge));
 
     panel.style.left = `${Math.round(left)}px`;
     panel.style.top = `${Math.round(top)}px`;
-    panel.style.visibility = 'visible';
   }
 }

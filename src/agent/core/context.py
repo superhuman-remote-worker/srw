@@ -1077,11 +1077,27 @@ def _replayed_reasoning(msg: BaseMessage) -> str:
     return reasoning if isinstance(reasoning, str) else ""
 
 
+def _first_replayed_index(messages: List[BaseMessage], current_turn_only: bool) -> int:
+    """Index from which an assistant turn's reasoning is in the request.
+
+    ``0`` when every turn's reasoning is sent back. With the family setting
+    ``replay_reasoning_scope: current_turn`` (Gemma 4) only the turns after the
+    last user message carry it, as ``attach_reasoning_content`` sends them.
+    """
+    if not current_turn_only:
+        return 0
+    for i in range(len(messages) - 1, -1, -1):
+        if isinstance(messages[i], HumanMessage):
+            return i + 1
+    return 0
+
+
 def count_tokens_tiktoken(
     messages: List[BaseMessage],
     model: str = "gpt-4",
     image_config: Optional[Dict[str, Any]] = None,
     count_reasoning: bool = False,
+    reasoning_current_turn_only: bool = False,
 ) -> int:
     """Count tokens using tiktoken for accurate counting.
 
@@ -1092,12 +1108,16 @@ def count_tokens_tiktoken(
             blocks are billed by their pixel dimensions, never their base64.
         count_reasoning: Count each assistant turn's captured reasoning too
             (a family that gets it sent back, see ``_replayed_reasoning``).
+        reasoning_current_turn_only: Count it only after the last user
+            message (see ``_first_replayed_index``).
 
     Returns:
         Token count
     """
     if not TIKTOKEN_AVAILABLE:
-        return count_tokens_approximate(messages, image_config, count_reasoning)
+        return count_tokens_approximate(
+            messages, image_config, count_reasoning, reasoning_current_turn_only
+        )
 
     try:
         # Try to get encoding for specific model
@@ -1116,6 +1136,7 @@ def count_tokens_tiktoken(
 
         total = 0
         debug_details = []
+        first_reasoning = _first_replayed_index(messages, reasoning_current_turn_only)
         for i, msg in enumerate(messages):
             msg_tokens = 0
             # Count message content. Multimodal content is a list of blocks;
@@ -1139,7 +1160,7 @@ def count_tokens_tiktoken(
                 )
                 msg_tokens += tool_call_tokens
 
-            if count_reasoning:
+            if count_reasoning and i >= first_reasoning:
                 reasoning = _replayed_reasoning(msg)
                 if reasoning:
                     msg_tokens += len(enc.encode(reasoning, disallowed_special=()))
@@ -1171,13 +1192,16 @@ def count_tokens_tiktoken(
 
     except Exception as e:
         logger.warning(f"tiktoken error, falling back to approximate: {e}")
-        return count_tokens_approximate(messages, image_config, count_reasoning)
+        return count_tokens_approximate(
+            messages, image_config, count_reasoning, reasoning_current_turn_only
+        )
 
 
 def count_tokens_approximate(
     messages: List[BaseMessage],
     image_config: Optional[Dict[str, Any]] = None,
     count_reasoning: bool = False,
+    reasoning_current_turn_only: bool = False,
 ) -> int:
     """Approximate token count using character-based estimation.
 
@@ -1188,13 +1212,15 @@ def count_tokens_approximate(
         messages: List of messages to count
         image_config: Resolved per-family image-token estimator config.
         count_reasoning: Count each assistant turn's captured reasoning too.
+        reasoning_current_turn_only: Count it only after the last user message.
 
     Returns:
         Approximate token count
     """
     total_chars = 0
     total_image_tokens = 0
-    for msg in messages:
+    first_reasoning = _first_replayed_index(messages, reasoning_current_turn_only)
+    for i, msg in enumerate(messages):
         text, image_blocks = split_text_and_image_blocks(msg.content)
         total_chars += len(text)
         total_image_tokens += sum(
@@ -1205,7 +1231,7 @@ def count_tokens_approximate(
         if hasattr(msg, "tool_calls") and msg.tool_calls:
             total_chars += len(str(msg.tool_calls))
 
-        if count_reasoning:
+        if count_reasoning and i >= first_reasoning:
             total_chars += len(_replayed_reasoning(msg))
 
     # ~4 chars per token on average, plus flat per-image tokens
@@ -1229,14 +1255,20 @@ def get_token_counter(
     """
     # A family that gets its reasoning sent back carries it in every request,
     # so its counter counts it; every other family's count is unchanged.
-    from shared.runtime.core.loader import replays_reasoning_content
+    from shared.runtime.core.loader import (
+        replays_current_turn_reasoning_only,
+        replays_reasoning_content,
+    )
 
     count_reasoning = replays_reasoning_content(model)
+    current_turn_only = replays_current_turn_reasoning_only(model)
     if TIKTOKEN_AVAILABLE:
         return lambda msgs: count_tokens_tiktoken(
-            msgs, model, image_config, count_reasoning
+            msgs, model, image_config, count_reasoning, current_turn_only
         )
-    return lambda msgs: count_tokens_approximate(msgs, image_config, count_reasoning)
+    return lambda msgs: count_tokens_approximate(
+        msgs, image_config, count_reasoning, current_turn_only
+    )
 
 
 def _client_model_name(llm: Any) -> str:

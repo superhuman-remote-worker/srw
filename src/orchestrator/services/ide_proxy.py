@@ -240,6 +240,9 @@ class IdeProxyService:
           2. workspace_container.pod_ip  (live workspace containers)
           3. vm.ssh_host / vm.pod_ip  (live VMs)
 
+        A live job's ready Kubernetes workspace comes before step 1, and one
+        that still carries the restore marker gives no target at all.
+
         Returns:
             Exact target, or ``None`` when authority cannot be proven.
         """
@@ -251,7 +254,12 @@ class IdeProxyService:
             return None
 
         owner_kind, row, ctx = entity
-        backend, scope, runtime, coordinate = self._classify_target(ctx)
+        backend, scope, runtime, coordinate = self._classify_target(
+            ctx,
+            ready_job_workspace_first=(
+                owner_kind == "job" and self._owner_is_live(owner_kind, row)
+            ),
+        )
         if backend == "fenced" or backend is None:
             self.evict(entity_id)
             return None
@@ -407,10 +415,45 @@ class IdeProxyService:
         return entity[2] if entity is not None else None
 
     @staticmethod
+    def _is_k8s_workspace(ws_ctx: dict) -> bool:
+        provisioner = str(ws_ctx.get("provisioner") or "")
+        workspace_ip = ws_ctx.get("pod_ip")
+        return (
+            provisioner == "k8s"
+            or ws_ctx.get("_runtime_incarnation") is not None
+            or (
+                isinstance(workspace_ip, str)
+                and bool(workspace_ip)
+                and provisioner != "docker"
+            )
+        )
+
+    @staticmethod
     def _classify_target(
         ctx: dict,
+        *,
+        ready_job_workspace_first: bool = False,
     ) -> tuple[str | None, str | None, dict | None, str | None]:
-        """Classify a target without treating a coordinate as K8s authority."""
+        """Classify a target without treating a coordinate as K8s authority.
+
+        ``ready_job_workspace_first`` is set only for a live job: its ready
+        Kubernetes workspace is then the target whatever IDE record is left
+        over, and a ready one still under restore is fenced. Every other
+        owner keeps the IDE-record-first order below.
+        """
+
+        if ready_job_workspace_first:
+            # The status endpoint already advertises a ready workspace as the live target; the proxy must agree with it (S2 E18).
+            ws_ctx = ctx.get("workspace_container", {})
+            if (
+                isinstance(ws_ctx, dict)
+                and ws_ctx
+                and IdeProxyService._is_k8s_workspace(ws_ctx)
+                and ws_ctx.get("status") == "ready"
+            ):
+                if ws_ctx.get("_snapshot_restore_required") is True:
+                    return "fenced", None, None, None
+                return "k8s", "workspace_container", ws_ctx, None
 
         ide_ctx = ctx.get("ide_session", {})
         if isinstance(ide_ctx, dict) and ide_ctx:
@@ -445,18 +488,8 @@ class IdeProxyService:
 
         ws_ctx = ctx.get("workspace_container", {})
         if isinstance(ws_ctx, dict) and ws_ctx:
-            provisioner = str(ws_ctx.get("provisioner") or "")
             workspace_ip = ws_ctx.get("pod_ip")
-            k8s_workspace = (
-                provisioner == "k8s"
-                or ws_ctx.get("_runtime_incarnation") is not None
-                or (
-                    isinstance(workspace_ip, str)
-                    and bool(workspace_ip)
-                    and provisioner != "docker"
-                )
-            )
-            if k8s_workspace:
+            if IdeProxyService._is_k8s_workspace(ws_ctx):
                 if ws_ctx.get("status") != "ready":
                     return "fenced", None, None, None
                 return "k8s", "workspace_container", ws_ctx, None
@@ -629,7 +662,11 @@ class IdeProxyService:
             return None
         initial_owner_kind, initial_row, initial_ctx = entity
         initial_backend, initial_scope, current_runtime, _ = self._classify_target(
-            initial_ctx
+            initial_ctx,
+            ready_job_workspace_first=(
+                initial_owner_kind == "job"
+                and self._owner_is_live(initial_owner_kind, initial_row)
+            ),
         )
         if (
             initial_owner_kind != owner_kind
@@ -727,7 +764,13 @@ class IdeProxyService:
             return None
         confirmed_owner_kind, confirmed_row, confirmed_ctx = confirmed
         confirmed_backend, confirmed_scope, confirmed_runtime, _ = (
-            self._classify_target(confirmed_ctx)
+            self._classify_target(
+                confirmed_ctx,
+                ready_job_workspace_first=(
+                    confirmed_owner_kind == "job"
+                    and self._owner_is_live(confirmed_owner_kind, confirmed_row)
+                ),
+            )
         )
         if (
             confirmed_owner_kind != owner_kind

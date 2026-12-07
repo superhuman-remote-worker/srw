@@ -909,6 +909,59 @@ BEGIN
         RETURNING id INTO inserted_cleanup;
         END IF;
 
+        -- A Job workspace an idle release put to sleep (0592) already
+        -- reached process zero: its Pod is gone and its workspace is in S3.
+        -- Admit its terminal storage intent above and project it `deleted`
+        -- with the same UID; it never comes back, so the restore marker and
+        -- the release time go. context.snapshot is not touched.
+        IF source_kind = 'job'
+           AND scope_name = 'workspace_container'
+           AND runtime_state ->> 'status' = 'suspended'
+           AND public.managed_repository_workspace_has_process_zero_receipt(
+               source_kind, NEW.id, scope_name, runtime_uid
+           )
+           AND public.managed_repository_workspace_cleanup_projection_is_settled(
+               source_kind, NEW.id, scope_name, runtime_uid,
+               runtime_uid, 'suspended'
+           ) THEN
+            runtime_state := jsonb_set(
+                runtime_state - ARRAY['_snapshot_restore_required', 'suspended_at'],
+                ARRAY['status'], to_jsonb('deleted'::TEXT), TRUE
+            );
+            source_state := jsonb_set(
+                source_state, ARRAY[state_key], runtime_state, TRUE
+            );
+            CONTINUE;
+        END IF;
+
+        -- A stateless Session's workspace an idle release put to sleep
+        -- (0595) reached process zero the same way. Admit its terminal
+        -- storage intent above and project it `deleted` with the same UID.
+        -- A Session can be resumed, so the restore marker stays: it says the
+        -- files are in the snapshot. Only the release time goes.
+        IF source_kind = 'thread'
+           AND scope_name = 'workspace_container'
+           AND to_jsonb(NEW) ->> 'execution_lane' = 'stateless'
+           AND NEW.status::TEXT = 'ended'
+           AND runtime_state ->> 'status' = 'suspended'
+           AND runtime_state -> '_snapshot_restore_required' = 'true'::JSONB
+           AND public.managed_repository_workspace_has_process_zero_receipt(
+               source_kind, NEW.id, scope_name, runtime_uid
+           )
+           AND public.managed_repository_workspace_cleanup_projection_is_settled(
+               source_kind, NEW.id, scope_name, runtime_uid,
+               runtime_uid, 'suspended'
+           ) THEN
+            runtime_state := jsonb_set(
+                runtime_state - 'suspended_at',
+                ARRAY['status'], to_jsonb('deleted'::TEXT), TRUE
+            );
+            source_state := jsonb_set(
+                source_state, ARRAY[state_key], runtime_state, TRUE
+            );
+            CONTINUE;
+        END IF;
+
         IF EXISTS (
             SELECT 1
               FROM public.managed_repository_workspace_cleanup_intents AS intent
@@ -16349,6 +16402,7 @@ DECLARE
     terminal_cancel_projection_authorized BOOLEAN;
     safe_retirement_projection BOOLEAN;
     terminal_snapshot_projection_authorized BOOLEAN;
+    suspended_terminal_projection_authorized BOOLEAN;
     managed_k8s_envelope BOOLEAN;
     uidless_k8s_candidate BOOLEAN;
     initial_uidless_precreate BOOLEAN;
@@ -16547,6 +16601,79 @@ BEGIN
             AND new_runtime = old_runtime
             AND new_status = 'retiring_process_zero'
             AND (old_envelope - 'status') = (new_envelope - 'status');
+        -- A terminal Job retires the workspace an idle release put to sleep
+        -- (0592): its settled `suspended` projection becomes `deleted` with
+        -- the same UID while the terminal storage intent for that UID is
+        -- pending. Only the status and the dropped restore marker change.
+        suspended_terminal_projection_authorized := COALESCE((
+            source_kind = 'job'
+            AND scope_name = 'workspace_container'
+            AND old_status = 'suspended'
+            AND new_status = 'deleted'
+            AND old_runtime IS NOT NULL
+            AND new_runtime = old_runtime
+            AND new_envelope = old_envelope || jsonb_build_object(
+                'status', 'deleted',
+                '_snapshot_restore_required', NULL
+            )
+            AND NEW.status::TEXT IN ('completed', 'failed', 'cancelled')
+            AND public.managed_repository_workspace_has_process_zero_receipt(
+                source_kind, source_id, scope_name, old_runtime
+            )
+            AND public.managed_repository_workspace_cleanup_projection_is_settled(
+                source_kind, source_id, scope_name, old_runtime,
+                old_runtime, 'suspended'
+            )
+            AND EXISTS (
+                SELECT 1
+                  FROM public.managed_repository_workspace_cleanup_intents AS intent
+                 WHERE intent.owner_kind = source_kind
+                   AND intent.owner_id = source_id
+                   AND intent.scope = scope_name
+                   AND intent.runtime_incarnation::TEXT = old_runtime
+                   AND intent.target_disposition = 'deleted'
+                   AND intent.settled_at IS NULL
+            )
+        ), FALSE);
+        -- A stateless Session becoming `ended` retires the workspace an idle
+        -- release put to sleep the same way (0595). The restore marker stays
+        -- (the Session can be resumed from that snapshot), so only the
+        -- status changes in the envelope.
+        suspended_terminal_projection_authorized :=
+            suspended_terminal_projection_authorized OR COALESCE((
+                source_kind = 'thread'
+                AND TG_OP = 'UPDATE'
+                AND to_jsonb(NEW) ->> 'execution_lane' = 'stateless'
+                AND to_jsonb(OLD) ->> 'status' IS DISTINCT FROM 'ended'
+                AND to_jsonb(NEW) ->> 'status' = 'ended'
+                AND scope_name = 'workspace_container'
+                AND old_status = 'suspended'
+                AND new_status = 'deleted'
+                AND old_runtime IS NOT NULL
+                AND new_runtime = old_runtime
+                AND old_state #> ARRAY[state_key, '_snapshot_restore_required']
+                    = 'true'::JSONB
+                AND new_envelope = old_envelope || jsonb_build_object(
+                    'status', 'deleted'
+                )
+                AND public.managed_repository_workspace_has_process_zero_receipt(
+                    source_kind, source_id, scope_name, old_runtime
+                )
+                AND public.managed_repository_workspace_cleanup_projection_is_settled(
+                    source_kind, source_id, scope_name, old_runtime,
+                    old_runtime, 'suspended'
+                )
+                AND EXISTS (
+                    SELECT 1
+                      FROM public.managed_repository_workspace_cleanup_intents AS intent
+                     WHERE intent.owner_kind = source_kind
+                       AND intent.owner_id = source_id
+                       AND intent.scope = scope_name
+                       AND intent.runtime_incarnation::TEXT = old_runtime
+                       AND intent.target_disposition = 'deleted'
+                       AND intent.settled_at IS NULL
+                )
+            ), FALSE);
         terminal_snapshot_projection_authorized := FALSE;
         IF source_kind = 'thread' AND scope_name = 'workspace_container'
            AND TG_OP = 'UPDATE'
@@ -16694,6 +16821,9 @@ BEGIN
                    AND new_runtime = old_runtime
                    AND new_status = 'retiring_process_zero'
                )
+               -- 0592: the pending terminal storage intent for this UID is
+               -- the one this `deleted` projection moves toward.
+               AND NOT suspended_terminal_projection_authorized
                AND NOT new_settled THEN
                 RAISE EXCEPTION USING
                     ERRCODE = '23514',
@@ -16705,7 +16835,8 @@ BEGIN
 
             IF has_receipt AND old_settled
                AND new_runtime = old_runtime
-               AND new_status IS DISTINCT FROM old_status THEN
+               AND new_status IS DISTINCT FROM old_status
+               AND NOT suspended_terminal_projection_authorized THEN
                 RAISE EXCEPTION USING
                     ERRCODE = '23514',
                     CONSTRAINT = CASE WHEN scope_name = 'ide'
@@ -16750,6 +16881,7 @@ BEGIN
            AND NOT terminal_cancel_projection_authorized
            AND NOT safe_retirement_projection
            AND NOT terminal_snapshot_projection_authorized
+           AND NOT suspended_terminal_projection_authorized
            AND NOT adoption_reversal_authorized
            AND NOT initial_uidless_precreate
            AND NOT uidless_precreate_progress THEN
@@ -35784,6 +35916,27 @@ CREATE TABLE public.worker_batch_attempts (
 
 
 --
+-- Name: workspace_access_leases; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.workspace_access_leases (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    owner_kind text NOT NULL,
+    owner_id uuid NOT NULL,
+    access_kind text NOT NULL,
+    holder text NOT NULL,
+    runtime_incarnation uuid,
+    acquired_at timestamp with time zone DEFAULT now() NOT NULL,
+    renewed_at timestamp with time zone DEFAULT now() NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    closed_at timestamp with time zone,
+    CONSTRAINT workspace_access_leases_access_kind_check CHECK ((access_kind = ANY (ARRAY['ide'::text, 'ssh'::text, 'sftp'::text]))),
+    CONSTRAINT workspace_access_leases_holder_check CHECK (((length(holder) >= 1) AND (length(holder) <= 200))),
+    CONSTRAINT workspace_access_leases_owner_kind_check CHECK ((owner_kind = ANY (ARRAY['job'::text, 'thread'::text])))
+);
+
+
+--
 -- Name: workspace_intervals; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -39125,6 +39278,22 @@ ALTER TABLE ONLY public.worker_batch_attempts
 
 
 --
+-- Name: workspace_access_leases workspace_access_leases_owner_kind_owner_id_access_kind_hol_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_access_leases
+    ADD CONSTRAINT workspace_access_leases_owner_kind_owner_id_access_kind_hol_key UNIQUE (owner_kind, owner_id, access_kind, holder);
+
+
+--
+-- Name: workspace_access_leases workspace_access_leases_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.workspace_access_leases
+    ADD CONSTRAINT workspace_access_leases_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: workspace_intervals workspace_intervals_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -40708,6 +40877,13 @@ CREATE UNIQUE INDEX jobs_verification_uniq ON public.jobs USING btree (parent_jo
 
 
 --
+-- Name: jobs_workspace_idle_episode_holders_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX jobs_workspace_idle_episode_holders_idx ON public.jobs USING btree (id) WHERE (workspace_idle_episode IS NOT NULL);
+
+
+--
 -- Name: legacy_workspace_cutover_plans_pending_idx; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -41790,6 +41966,13 @@ CREATE UNIQUE INDEX vm_workspace_recovery_jobs_one_open_job ON public.vm_workspa
 --
 
 CREATE INDEX vm_workspace_recovery_retention_pin_sync_due_idx ON public.vm_workspace_recovery_retention_pins USING btree (controller_sync_after) WHERE (controller_released_at IS NULL);
+
+
+--
+-- Name: workspace_access_leases_owner_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX workspace_access_leases_owner_idx ON public.workspace_access_leases USING btree (owner_kind, owner_id, expires_at);
 
 
 --

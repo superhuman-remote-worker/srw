@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import copy
 import dataclasses
 import functools
 import inspect
@@ -23,7 +24,14 @@ import pytest
 
 from orchestrator.database.dispatch_discovery import discovery_order
 from orchestrator.security.access import vm_workspaces_on_pod_network
-from orchestrator.services import job_dispatcher, job_workspace_authority
+from orchestrator.services import (
+    job_dispatcher,
+    job_workspace_authority,
+    job_workspace_runtime,
+    job_workspace_wake,
+    workspace_lifecycle,
+)
+from orchestrator.services.job_workspace_wake import WakeResult, WakeState
 from orchestrator.services.job_dispatcher import (
     JobDispatchDependencies,
     JobDispatchState,
@@ -1377,6 +1385,552 @@ class TestHarnessImagePairing:
 
         delivery.initiate_pause.assert_not_awaited()
         assert state.pause_pending_job_ids == set()
+
+
+# =============================================================================
+# The workspace step wakes a released workspace
+# =============================================================================
+
+POD_UID = "0b5a4c1e-4f7e-4e0e-9a51-2c1a3d4e5f60"
+#: The row a failed or cut-off restore leaves: the new Pod as its creation
+#: published it, attested and addressable, with the marker still set.
+NOT_RESTORED = {
+    "status": "ready",
+    "pod_ip": "10.42.0.100",
+    "_snapshot_restore_required": True,
+}
+
+
+def _production_job_needs_sandbox():
+    """``job_workspace_runtime.job_needs_sandbox`` as the application binds it."""
+    return functools.partial(
+        job_workspace_runtime.job_needs_sandbox,
+        dependencies=job_workspace_runtime.JobWorkspaceRuntimeDependencies(
+            store=None,
+            vm_mode=lambda: "external",
+            workspace_provisioner=SimpleNamespace(is_available=True, in_cluster=True),
+            vm_workspaces_on_pod_network=lambda: False,
+            stateless_worker_enabled=lambda: True,
+            backend_from_override=lambda _override: None,
+        ),
+    )
+
+
+def _sandbox_job(job_id: str, workspace: dict, **context: Any) -> dict[str, Any]:
+    """A Kubernetes sandbox job whose workspace record is ``workspace``."""
+    return _job(
+        job_id,
+        config_override={"workspace": {"backend": "sandbox"}},
+        context={
+            "workspace_container": {
+                "provisioner": "k8s",
+                "_runtime_incarnation": POD_UID,
+                **workspace,
+            },
+            **context,
+        },
+    )
+
+
+class _RowCopyStore(FakeStore):
+    """Hands out a copy of a row on every read, as the database does: the
+    in-memory overlay an inheritor's step makes never reaches the stored row."""
+
+    async def get_job(self, job_id):
+        return copy.deepcopy(await super().get_job(job_id))
+
+
+def _open_record(phase: str) -> dict[str, Any]:
+    return {
+        "release_id": "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d",
+        "phase": phase,
+        "wait_status": "pending_review",
+        "episode_id": "5b4c3d2e-1f0a-4b9c-8d7e-6f5a4b3c2d1e",
+        "episode_revision": 1,
+        "runtime_incarnation": POD_UID,
+        "workspace_generation": "6c5d4e3f-2a1b-4c0d-9e8f-7a6b5c4d3e2f",
+        "ssh_host_key_fingerprint": "SHA256:" + "R" * 43,
+        "recorded_at": "2026-12-02T01:00:00+00:00",
+    }
+
+
+class TestWorkspaceWake:
+    """The step asks ``wake_job_workspace`` for every workspace that may not
+    be whole, before it chooses its VM, sandbox or pre-assigned branch. Every
+    test runs with the production ``job_needs_sandbox``."""
+
+    @staticmethod
+    def _wired(monkeypatch, store: FakeStore, answer: WakeResult, **deps_kwargs):
+        deps = dataclasses.replace(
+            _deps(store, **deps_kwargs),
+            job_needs_sandbox=_production_job_needs_sandbox(),
+        )
+        lanes: list[bool] = []
+
+        async def wake(job_id, *, dependencies, retry_held=False, inline=False):
+            lanes.append(dependencies.state.active[job_id][1])
+            return answer
+
+        wake_mock = AsyncMock(side_effect=wake)
+        ensure = AsyncMock(
+            return_value=workspace_lifecycle.EnsureResult(
+                workspace_lifecycle.EnsureOutcome.READY, status="ready"
+            )
+        )
+        monkeypatch.setattr(job_dispatcher, "wake_job_workspace", wake_mock)
+        monkeypatch.setattr(job_dispatcher, "ensure_workspace", ensure)
+        return deps, wake_mock, ensure, lanes
+
+    @staticmethod
+    def _kept_queued(store: FakeStore, ensure: AsyncMock) -> None:
+        assert store.called("claim_job_for_agent") == []
+        assert store.called("update_job_status") == []
+        ensure.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_wakes_a_suspended_job_and_keeps_it_queued(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job(
+            "j1",
+            {"status": "suspended", "_snapshot_restore_required": True},
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, lanes = self._wired(
+            monkeypatch, store, WakeResult(WakeState.WAKING)
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        assert lanes == [True]
+        self._kept_queued(store, ensure)
+        assert job["status"] == "created"
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_continues_an_interrupted_restore(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        # A restore that failed or was cut off: the new Pod is published
+        # ready, and its marker says it is not restored.
+        job = _sandbox_job("j1", NOT_RESTORED)
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, lanes = self._wired(
+            monkeypatch, store, WakeResult(WakeState.WAKING)
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        # A restore creates and extracts: only the mutation lane runs it.
+        assert lanes == [True]
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "workspace",
+        [
+            {"status": "suspended", "_snapshot_restore_required": True},
+            {"status": "ready", "pod_ip": "10.42.0.100"},
+        ],
+        ids=["suspended", "ready"],
+    )
+    async def test_dispatcher_does_not_fail_a_held_job(
+        self, monkeypatch, no_dispatcher_error, workspace
+    ):
+        held = {
+            "attempts": 5,
+            "held": True,
+            "last_error": "snapshot extraction failed on restore",
+        }
+        job = _sandbox_job("j1", workspace, workspace_restore=held)
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch,
+            store,
+            WakeResult(WakeState.HELD, "snapshot extraction failed on restore"),
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        assert not [
+            call
+            for call in store.called("update_job_status")
+            if call[1].get("status") == "failed"
+        ]
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_waits_while_a_release_settles(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job("j1", {"status": "retiring_process_zero"})
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch, store, WakeResult(WakeState.RELEASING)
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_drops_an_open_release_record_before_it_dispatches(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job(
+            "j1",
+            {"status": "ready", "pod_ip": "10.42.0.100"},
+            idle_release=_open_record("captured"),
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch, store, WakeResult(WakeState.READY)
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        # READY: the step goes on with its normal path, which for an attested
+        # ready Pod is the pre-assigned branch.
+        ensure.assert_not_awaited()
+        assert store.called("claim_job_for_agent") == [(("j1", "a1"), GUARD_KWARGS)]
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_waits_out_a_possible_quiesce(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job(
+            "j1",
+            {"status": "ready", "pod_ip": "10.42.0.100"},
+            idle_release=_open_record("recorded"),
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch,
+            store,
+            WakeResult(WakeState.RELEASING, "quiesce may be running"),
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "context",
+        [
+            {},
+            {"idle_release": {**_open_record("settling"), "phase": "released"}},
+            {"workspace_restore": {"attempts": 2, "held": False}},
+        ],
+        ids=["plain", "released-record", "counted-attempts"],
+    )
+    async def test_dispatcher_does_not_wake_a_restored_workspace(
+        self, monkeypatch, no_dispatcher_error, context
+    ):
+        job = _sandbox_job(
+            "j1",
+            {
+                "status": "ready",
+                "pod_ip": "10.42.0.100",
+                "_snapshot_restore_required": False,
+            },
+            **context,
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch, store, WakeResult(WakeState.WAKING)
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_not_awaited()
+        assert store.called("claim_job_for_agent") == [(("j1", "a1"), GUARD_KWARGS)]
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_does_not_wake_a_deleted_workspace_with_a_leftover_marker(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        # A job that ended under restore and was resumed: its workspace is
+        # gone, and the marker is a leftover nothing is restored from. The
+        # sandbox branch makes it a new workspace.
+        job = _sandbox_job(
+            "j1", {"status": "deleted", "_snapshot_restore_required": True}
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch, store, WakeResult(WakeState.UNAVAILABLE, "deleted")
+        )
+        assert deps.job_needs_sandbox(job) is True
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_not_awaited()
+        ensure.assert_awaited_once()
+        assert ensure.await_args.args[0] == workspace_lifecycle.WorkspaceOwner.job("j1")
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_never_claims_a_ready_pod_whose_marker_is_set(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job("j1", NOT_RESTORED)
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        restore = AsyncMock(return_value=True)
+        # The real wake: it continues the restore inline.
+        deps = dataclasses.replace(
+            _deps(store),
+            job_needs_sandbox=_production_job_needs_sandbox(),
+            workspace_suspension=SimpleNamespace(restore=restore),
+        )
+        ensure = AsyncMock()
+        monkeypatch.setattr(job_dispatcher, "ensure_workspace", ensure)
+        # This shape skips the sandbox branch: production says it needs no
+        # sandbox, because the Pod is attested and ready.
+        assert deps.job_needs_sandbox(job) is False
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        restore.assert_awaited_once_with(workspace_lifecycle.WorkspaceOwner.job("j1"))
+        assert store.called("claim_job_for_agent") == []
+        assert store.called("update_job_status") == []
+        ensure.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_inheritor_is_never_claimed_on_a_parent_pod_whose_marker_is_set(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        # The parent's row as a failed restore leaves it: ready, with a Pod
+        # address and a runtime incarnation, and the marker set. Its child
+        # rides the parent's workspace and owns none.
+        parent = _sandbox_job("parent", NOT_RESTORED)
+        parent["status"] = "waiting"  # a scholar holds its parent there
+        child = _job(
+            "child",
+            parent_job_id="parent",
+            config_override={"workspace": {"backend": "sandbox"}},
+            context={"inherits_parent_workspace": True},
+        )
+        store = _RowCopyStore(
+            pinned=[child],
+            agents=[{"id": "a1", "metadata": {}}],
+            jobs={"parent": parent},
+        )
+        restore = AsyncMock(return_value=True)
+        suspension = SimpleNamespace(restore=restore)
+        # The real resolver, reached through the real workspace step.
+        authority = SimpleNamespace(
+            store=store,
+            logger=logging.getLogger(__name__),
+            workspace_provisioner=object(),
+            workspace_suspension=suspension,
+            preflight_timeout_seconds=lambda: None,
+        )
+        authority.resolve_inherited_workspace = functools.partial(
+            job_workspace_authority.resolve_subjob_inherited_workspace,
+            dependencies=authority,
+        )
+        deps = dataclasses.replace(
+            _deps(store),
+            job_needs_sandbox=_production_job_needs_sandbox(),
+            workspace_suspension=suspension,
+            prepare_job_workspace_runtime=functools.partial(
+                job_workspace_authority.prepare_job_workspace_runtime,
+                dependencies=authority,
+            ),
+        )
+        ensure = AsyncMock()
+        monkeypatch.setattr(job_dispatcher, "ensure_workspace", ensure)
+        # The real wake, watched: which job, how, and from which lane.
+        real_wake = job_workspace_authority.wake_job_workspace
+        wakes: list[tuple[str, bool, bool]] = []
+
+        async def watched_wake(job_id, **kwargs):
+            wakes.append((job_id, kwargs["inline"], deps.state.active["child"][1]))
+            return await real_wake(job_id, **kwargs)
+
+        monkeypatch.setattr(job_workspace_authority, "wake_job_workspace", watched_wake)
+
+        try:
+            await dispatch_pending_jobs(dependencies=deps)
+            await _drain_tasks()
+
+            assert store.called("claim_job_for_agent") == []
+            # The child's step runs in the ready lane: the parent's restore
+            # is started in the background.
+            assert wakes == [("parent", False, False)]
+            restore.assert_awaited_once_with(
+                workspace_lifecycle.WorkspaceOwner.job("parent")
+            )
+            assert store.called("update_job_status") == []
+            ensure.assert_not_awaited()
+            assert parent["status"] == "waiting"
+        finally:
+            await job_workspace_wake.cancel_background_restores()
+
+    @pytest.mark.asyncio
+    async def test_a_job_upgraded_to_a_vm_is_not_woken_and_gets_its_vm(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        # A job frozen for a VM upgrade waited in pending_review, where its
+        # container was put to sleep. The upgrade assigned the VM tier and
+        # left the container; it is cleaned when the job ends.
+        job = _job(
+            "j1",
+            status="paused",
+            config_override={"workspace": {"backend": "vm"}},
+            context={
+                "_workspace_contract": {
+                    "version": 1,
+                    "requested_backend": "vm",
+                    "assigned_backend": "vm",
+                    "assignment_source": "operator_vm_upgrade",
+                },
+                "vm": {"requested": True, "upgrade_from": "container"},
+                "workspace_container": {
+                    "provisioner": "k8s",
+                    "_runtime_incarnation": POD_UID,
+                    "status": "suspended",
+                    "_snapshot_restore_required": True,
+                },
+            },
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        restore = AsyncMock(return_value=True)
+        create_vm = AsyncMock(return_value=True)
+        permission = AsyncMock(return_value=None)
+        # The real wake, and the dispatcher's own VM branch.
+        deps = dataclasses.replace(
+            _deps(store),
+            job_needs_sandbox=_production_job_needs_sandbox(),
+            workspace_suspension=SimpleNamespace(restore=restore),
+            vm_provisioner=SimpleNamespace(
+                mode="external", is_available=True, create_vm=create_vm
+            ),
+            check_vm_permission=permission,
+        )
+        monkeypatch.setattr(
+            job_dispatcher, "vm_provisioning_options", AsyncMock(return_value={})
+        )
+        ensure = AsyncMock()
+        monkeypatch.setattr(job_dispatcher, "ensure_workspace", ensure)
+        assert job_workspace_runtime.job_needs_vm(job) is True
+
+        try:
+            await dispatch_pending_jobs(dependencies=deps)
+            await _drain_tasks()
+
+            restore.assert_not_awaited()
+            # The VM branch ran: the permission check, then the VM create.
+            permission.assert_awaited_once()
+            create_vm.assert_awaited_once()
+            assert create_vm.await_args.kwargs["job_id"] == "j1"
+            assert store.called("claim_job_for_agent") == []
+            assert store.called("update_job_status") == []
+            ensure.assert_not_awaited()
+        finally:
+            await job_workspace_wake.cancel_background_restores()
+
+    @pytest.mark.asyncio
+    async def test_dispatcher_asks_the_wake_before_the_preassigned_branch_for_an_open_record(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job(
+            "j1",
+            {"status": "ready", "pod_ip": "10.42.0.100"},
+            idle_release=_open_record("captured"),
+        )
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        # The store refused the drop (the record moved on meanwhile).
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch, store, WakeResult(WakeState.RELEASING)
+        )
+        assert deps.job_needs_sandbox(job) is False
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    async def test_a_marker_pod_goes_to_the_mutation_lane(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job("j1", NOT_RESTORED)
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, lanes = self._wired(
+            monkeypatch, store, WakeResult(WakeState.WAKING)
+        )
+
+        assert job_dispatcher._needs_mutation(job, deps) is True
+        await dispatch_pending_jobs(dependencies=deps)
+
+        assert lanes == [True]
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    async def test_stateless_admission_waits_for_the_wake(
+        self, monkeypatch, no_dispatcher_error
+    ):
+        job = _sandbox_job("s1", NOT_RESTORED)
+        job["execution_lane"] = "stateless"
+        store = FakeStore(stateless=[job])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch,
+            store,
+            WakeResult(WakeState.WAKING),
+            auto_assign_enabled=False,
+            stateless_worker_enabled=True,
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("s1", dependencies=deps, inline=True)
+        assert store.called("admit_stateless_worker_job") == []
+        self._kept_queued(store, ensure)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("workspace", "marker"),
+        [
+            ({"status": "failed", "_snapshot_restore_required": True}, "set"),
+            ({"status": "suspended"}, "not set"),
+            ({"status": "restoring"}, "not set"),
+        ],
+        ids=[
+            "failed-marker",
+            "suspended-no-marker",
+            "restoring-no-marker",
+        ],
+    )
+    async def test_dispatcher_warns_for_every_job_it_keeps_waiting_for_an_unavailable_workspace(
+        self, monkeypatch, no_dispatcher_error, workspace, marker
+    ):
+        job = _sandbox_job("j1", workspace)
+        store = FakeStore(pinned=[job], agents=[{"id": "a1", "metadata": {}}])
+        deps, wake, ensure, _ = self._wired(
+            monkeypatch,
+            store,
+            WakeResult(WakeState.UNAVAILABLE, workspace["status"]),
+        )
+
+        await dispatch_pending_jobs(dependencies=deps)
+
+        wake.assert_awaited_once_with("j1", dependencies=deps, inline=True)
+        warnings = [
+            r.getMessage()
+            for r in no_dispatcher_error.records
+            if r.name == LOGGER_NAME
+            and r.levelno == logging.WARNING
+            and "cannot be woken" in r.getMessage()
+        ]
+        [message] = warnings
+        assert "j1" in message and repr(workspace["status"]) in message
+        assert f"restore marker {marker}" in message
+        self._kept_queued(store, ensure)
 
 
 # =============================================================================

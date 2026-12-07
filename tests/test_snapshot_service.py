@@ -25,12 +25,29 @@ See knowledge-base/knowledge/features/workspace_durability_tiering.md §C2/§C3.
 import hashlib
 import json
 import logging
+import os
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import (
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    HTTPClientError,
+    IncompleteReadError,
+    ProxyConnectionError,
+    ReadTimeoutError,
+    ResponseStreamingError,
+    SSLError,
+)
 
-from orchestrator.services.snapshot_service import SnapshotService
+from orchestrator.services.snapshot_service import (
+    SnapshotService,
+    SnapshotStoreUnreachable,
+    snapshot_store_unreachable,
+)
 
 # A payload bigger than one 1 MB read-chunk, so a correct streaming
 # implementation is forced to call .read() more than once — a single
@@ -113,6 +130,10 @@ class FakeS3:
         if src_key not in self.store:
             raise _not_found("CopyObject")
         self.store[Key] = self.store[src_key]
+
+    def copy_object(self, Bucket: str, CopySource: dict, Key: str, **kwargs) -> None:
+        """Plain (non-managed) copy, as ``_soft_delete_snapshot`` uses it."""
+        self.copy(CopySource, Bucket, Key)
 
     def delete_object(self, Bucket: str, Key: str) -> None:
         self.store.pop(Key, None)
@@ -238,6 +259,64 @@ async def test_upload_revalidates_authority_before_canonical_publication(
     assert "jobs/job-authority/env.tar.zst" not in fake_s3.store
     assert not _history_generations(fake_s3, "jobs/job-authority")
     fake_svc._set_snapshot_context.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_upload_that_lost_its_authority_records_no_failure(
+    fake_svc, fake_s3, tmp_path
+):
+    archive = _write_tar(tmp_path, "lost.tar.zst", b"captured-bytes")
+    # True at the start; False when the failure write asks.
+    authority = AsyncMock(side_effect=[True, False])
+    fake_s3.upload_file = MagicMock(side_effect=OSError("staging upload broke"))
+
+    uploaded = await fake_svc.upload_snapshot(
+        job_id="job-lost-authority",
+        tar_path=archive,
+        manifest={"version": 1, "size_compressed_bytes": len(b"captured-bytes")},
+        publication_authority=authority,
+    )
+
+    assert uploaded is False
+    fake_s3.upload_file.assert_called_once()
+    failure_writes = [
+        call
+        for call in fake_svc._set_snapshot_context.await_args_list
+        if call.args[1].get("status") == "capture_failed"
+    ]
+    assert failure_writes == []
+    assert authority.await_count == 2
+    assert "jobs/job-lost-authority/env.tar.zst" not in fake_s3.store
+
+
+@pytest.mark.asyncio
+async def test_an_upload_size_mismatch_that_lost_its_authority_records_no_failure(
+    fake_svc, fake_s3, tmp_path, caplog
+):
+    archive = _write_tar(tmp_path, "mismatch.tar.zst", b"captured-bytes")
+    # True at the start; False when the mismatch's failure write asks.
+    authority = AsyncMock(side_effect=[True, False])
+
+    with caplog.at_level(logging.INFO, logger="orchestrator.services.snapshot_service"):
+        uploaded = await fake_svc.upload_snapshot(
+            job_id="job-mismatch",
+            tar_path=archive,
+            manifest={"version": 1, "size_compressed_bytes": 999},
+            publication_authority=authority,
+        )
+
+    assert uploaded is False
+    assert any(
+        "Snapshot upload size mismatch for job job-mismatch" in r.getMessage()
+        for r in caplog.records
+    )
+    fake_svc._set_snapshot_context.assert_not_awaited()
+    assert authority.await_count == 2
+    # The staging object was written and is deleted again; canonical and
+    # history are untouched.
+    assert not _staging_keys(fake_s3, "jobs/job-mismatch")
+    assert "jobs/job-mismatch/env.tar.zst" not in fake_s3.store
+    assert not _history_generations(fake_s3, "jobs/job-mismatch")
 
 
 # =============================================================================
@@ -538,6 +617,79 @@ class TestVerifySnapshot:
         svc._s3.head_object.assert_called_once_with(
             Bucket="test-bucket", Key="threads/thread-1/env.tar.zst"
         )
+
+    # -- tied to the checksum the caller is about to record -------------------
+
+    @pytest.mark.asyncio
+    async def test_expected_checksum_that_matches_changes_nothing(self, svc):
+        svc.get_manifest = AsyncMock(return_value=dict(GOOD_MANIFEST))
+        svc._s3.head_object = MagicMock(return_value={"ContentLength": len(_BIG_BYTES)})
+        svc._s3.get_object = MagicMock(return_value={"Body": _FakeS3Body(_BIG_BYTES)})
+
+        result = await svc.verify_snapshot(
+            "job-1", deep=True, expected_checksum_sha256=_BIG_SHA
+        )
+
+        assert result == (True, "ok")
+        svc._s3.get_object.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_expected_checksum_that_differs_is_refused_before_any_download(
+        self, svc
+    ):
+        svc.get_manifest = AsyncMock(return_value=dict(GOOD_MANIFEST))
+        svc._s3.head_object = MagicMock(return_value={"ContentLength": len(_BIG_BYTES)})
+        svc._s3.get_object = MagicMock(return_value={"Body": _FakeS3Body(_BIG_BYTES)})
+        svc._streaming_sha256_from_s3 = MagicMock(return_value=_BIG_SHA)
+
+        ok, reason = await svc.verify_snapshot(
+            "job-1", deep=True, expected_checksum_sha256="d" * 64
+        )
+
+        assert ok is False
+        assert "checksum mismatch" in reason
+        svc._s3.head_object.assert_not_called()
+        svc._s3.get_object.assert_not_called()
+        svc._streaming_sha256_from_s3.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("deep", [True, False])
+    async def test_expected_checksum_without_one_in_the_manifest_is_refused(
+        self, svc, deep
+    ):
+        legacy_manifest = {"size_compressed_bytes": len(_BIG_BYTES)}
+        svc.get_manifest = AsyncMock(return_value=legacy_manifest)
+        svc._s3.head_object = MagicMock(return_value={"ContentLength": len(_BIG_BYTES)})
+        svc._s3.get_object = MagicMock(return_value={"Body": _FakeS3Body(_BIG_BYTES)})
+
+        ok, reason = await svc.verify_snapshot(
+            "job-1", deep=deep, expected_checksum_sha256=_BIG_SHA
+        )
+
+        assert ok is False
+        assert "checksum mismatch" in reason
+        svc._s3.head_object.assert_not_called()
+        svc._s3.get_object.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_without_an_expected_checksum_any_manifest_checksum_passes(self, svc):
+        # The manifest names another archive's checksum than some caller may
+        # hold; without the keyword only the archive and its manifest count.
+        other_bytes = b"another-archive"
+        manifest = {
+            "checksum_sha256": hashlib.sha256(other_bytes).hexdigest(),
+            "size_compressed_bytes": len(other_bytes),
+        }
+        svc.get_manifest = AsyncMock(return_value=manifest)
+        svc._s3.head_object = MagicMock(
+            return_value={"ContentLength": len(other_bytes)}
+        )
+        svc._s3.get_object = MagicMock(return_value={"Body": _FakeS3Body(other_bytes)})
+
+        result = await svc.verify_snapshot("job-1", deep=True)
+
+        assert result == (True, "ok")
+        svc._s3.get_object.assert_called_once()
 
 
 # =============================================================================
@@ -1036,3 +1188,209 @@ class TestStoreReprobe:
 
         assert svc.needs_reprobe is False
         assert await svc.reprobe() is False
+
+
+class TestGcSoftDeleteUnfinishedJobs:
+    """The retention clean-up must not expire the snapshot of a job that is
+    not finished: that snapshot may be the only copy of its workspace."""
+
+    _JOB_ID = "11111111-1111-1111-1111-111111111111"
+
+    def _seed_old_snapshot(self, fake_svc, fake_s3, monkeypatch, job) -> None:
+        monkeypatch.setenv("SNAPSHOT_RETENTION_DAYS", "90")
+        created = datetime.now(timezone.utc) - timedelta(days=200)
+        prefix = f"jobs/{self._JOB_ID}/"
+        fake_s3.store[prefix + "manifest.json"] = json.dumps(
+            {"created_at": created.isoformat()}
+        ).encode()
+        fake_s3.store[prefix + "workspace.tar.zst"] = b"archive"
+        fake_svc._db = MagicMock()
+        fake_svc._db.get_job = AsyncMock(return_value=job)
+
+    async def _run_gc(self, fake_svc) -> dict:
+        stats = {"soft_deleted": 0, "purged": 0, "errors": 0}
+        await fake_svc._gc_soft_delete(
+            datetime.now(timezone.utc),
+            int(os.environ["SNAPSHOT_RETENTION_DAYS"]),
+            stats,
+        )
+        return stats
+
+    @pytest.mark.asyncio
+    async def test_gc_keeps_the_snapshot_of_an_unfinished_job(
+        self, fake_svc, fake_s3, monkeypatch
+    ):
+        self._seed_old_snapshot(
+            fake_svc,
+            fake_s3,
+            monkeypatch,
+            {"status": "pending_review", "context": {}},
+        )
+        before = set(fake_s3.store)
+
+        stats = await self._run_gc(fake_svc)
+
+        assert stats["soft_deleted"] == 0
+        assert stats["errors"] == 0
+        assert set(fake_s3.store) == before
+
+    @pytest.mark.asyncio
+    async def test_gc_expires_the_snapshot_of_a_finished_job(
+        self, fake_svc, fake_s3, monkeypatch
+    ):
+        self._seed_old_snapshot(
+            fake_svc, fake_s3, monkeypatch, {"status": "completed", "context": {}}
+        )
+
+        stats = await self._run_gc(fake_svc)
+
+        assert stats["soft_deleted"] == 1
+        assert not [k for k in fake_s3.store if k.startswith(f"jobs/{self._JOB_ID}/")]
+
+    @pytest.mark.asyncio
+    async def test_gc_expires_a_snapshot_whose_job_row_is_gone(
+        self, fake_svc, fake_s3, monkeypatch
+    ):
+        self._seed_old_snapshot(fake_svc, fake_s3, monkeypatch, None)
+
+        stats = await self._run_gc(fake_svc)
+
+        assert stats["soft_deleted"] == 1
+
+
+class TestStoreUnreachable:
+    """A caller that asks (``raise_unreachable=True``) learns that the store
+    could not be reached: the S3 client's connection and time-out errors
+    raise ``SnapshotStoreUnreachable``. An answer of the store (a missing
+    object, access denied, a 5xx) is not one, and a caller that does not
+    ask sees exactly what it saw before: ``None`` or ``False``."""
+
+    _JOB_ID = "11111111-2222-4333-8444-555555555555"
+    _ARCHIVE = b"an archive"
+
+    @staticmethod
+    def _answers(svc, **by_name):
+        """``get_object`` answers each object name with bytes or raises."""
+
+        reads = []
+
+        def get_object(*, Bucket, Key):
+            name = Key.rsplit("/", 1)[-1]
+            reads.append(name)
+            answer = by_name[name]
+            if isinstance(answer, Exception):
+                raise answer
+            body = MagicMock()
+            chunks = [answer, b""]
+            body.read.side_effect = lambda _size: chunks.pop(0)
+            return {"Body": body}
+
+        svc._s3.get_object.side_effect = get_object
+        return reads
+
+    def _manifest(self) -> bytes:
+        return json.dumps(
+            {
+                "checksum_sha256": hashlib.sha256(self._ARCHIVE).hexdigest(),
+                "size_compressed_bytes": len(self._ARCHIVE),
+            }
+        ).encode()
+
+    @pytest.mark.parametrize(
+        ("error", "unreachable"),
+        [
+            (EndpointConnectionError(endpoint_url="http://garage:3900"), True),
+            (ConnectTimeoutError(endpoint_url="http://garage:3900"), True),
+            (ProxyConnectionError(proxy_url="http://proxy:3128"), True),
+            (ReadTimeoutError(endpoint_url="http://garage:3900"), True),
+            (ConnectionClosedError(endpoint_url="http://garage:3900"), True),
+            (ResponseStreamingError(error="connection broken"), True),
+            (IncompleteReadError(actual_bytes=10, expected_bytes=4096), True),
+            (SSLError(endpoint_url="https://garage:3900", error="bad cert"), True),
+            (ConnectionResetError("connection reset by peer"), True),
+            (ConnectionRefusedError("connection refused"), True),
+            (TimeoutError("timed out"), True),
+            (SnapshotStoreUnreachable("down"), True),
+            (HTTPClientError(error="Invalid URL 'http//garage'"), False),
+            (ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject"), False),
+            (ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"), False),
+            (ClientError({"Error": {"Code": "NoSuchBucket"}}, "GetObject"), False),
+            (ClientError({"Error": {"Code": "503"}}, "GetObject"), False),
+            (ValueError("S3 object exceeds download cap"), False),
+            (OSError(28, "No space left on device"), False),
+        ],
+    )
+    def test_which_errors_say_the_store_cannot_be_reached(self, error, unreachable):
+        assert snapshot_store_unreachable(error) is unreachable
+
+    @pytest.mark.asyncio
+    async def test_a_manifest_the_store_does_not_answer(self, svc):
+        reads = self._answers(
+            svc,
+            **{"manifest.json": EndpointConnectionError(endpoint_url="http://g")},
+        )
+
+        assert await svc.get_manifest(self._JOB_ID) is None
+        with pytest.raises(SnapshotStoreUnreachable):
+            await svc.get_manifest(self._JOB_ID, raise_unreachable=True)
+        assert reads == ["manifest.json", "manifest.json"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["NoSuchKey", "AccessDenied", "NoSuchBucket"])
+    async def test_a_manifest_the_store_refused_is_none(self, svc, code):
+        self._answers(
+            svc,
+            **{"manifest.json": ClientError({"Error": {"Code": code}}, "GetObject")},
+        )
+
+        assert await svc.get_manifest(self._JOB_ID, raise_unreachable=True) is None
+
+    @pytest.mark.asyncio
+    async def test_an_archive_the_store_stops_answering(self, svc, tmp_path):
+        reads = self._answers(
+            svc,
+            **{
+                "manifest.json": self._manifest(),
+                "env.tar.zst": ReadTimeoutError(endpoint_url="http://g"),
+            },
+        )
+        dest = tmp_path / "restore.tar.zst"
+
+        assert await svc.download_snapshot(self._JOB_ID, str(dest)) is False
+        assert not dest.exists()
+        with pytest.raises(SnapshotStoreUnreachable):
+            await svc.download_snapshot(self._JOB_ID, str(dest), raise_unreachable=True)
+        assert not dest.exists()
+        assert reads == ["manifest.json", "env.tar.zst"] * 2
+
+    @pytest.mark.asyncio
+    async def test_a_missing_archive_is_false(self, svc, tmp_path):
+        self._answers(
+            svc,
+            **{
+                "manifest.json": self._manifest(),
+                "env.tar.zst": ClientError(
+                    {"Error": {"Code": "NoSuchKey"}}, "GetObject"
+                ),
+            },
+        )
+        dest = tmp_path / "restore.tar.zst"
+
+        assert (
+            await svc.download_snapshot(self._JOB_ID, str(dest), raise_unreachable=True)
+            is False
+        )
+        assert not dest.exists()
+
+    @pytest.mark.asyncio
+    async def test_an_archive_the_store_serves(self, svc, tmp_path):
+        self._answers(
+            svc,
+            **{"manifest.json": self._manifest(), "env.tar.zst": self._ARCHIVE},
+        )
+        dest = tmp_path / "restore.tar.zst"
+
+        assert await svc.download_snapshot(
+            self._JOB_ID, str(dest), raise_unreachable=True
+        )
+        assert dest.read_bytes() == self._ARCHIVE

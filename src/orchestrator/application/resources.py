@@ -40,6 +40,9 @@ if TYPE_CHECKING:
     )
     from orchestrator.services.completion_session_memory import SessionMemoryRuntime
     from orchestrator.services.connector_drivers import ConnectorDriverRegistry
+    from orchestrator.services.container_idle_release import (
+        ContainerIdleReleaseService,
+    )
     from orchestrator.services.expert_catalog_contracts import ExpertCatalogState
     from orchestrator.services.gitea import GiteaClient
     from orchestrator.services.infrastructure_metering.bootstrap import (
@@ -165,6 +168,9 @@ class ApplicationResources:
     #: cloud page shows it. ``None`` once established.
     main_cloud_authority_unavailable: str | None = None
     persistent_thread_recycler: PersistentThreadRecycler | None = None
+    #: The idle release of job and Session workspaces; built by the
+    #: background tasks after the attention sleeper, whose provider reads it.
+    container_idle_release: ContainerIdleReleaseService | None = None
     usage_ledger: UsageLedger | None = None
     usage_rollup: UsageRollup | None = None
     usage_cloud_estimator: CloudCostEstimator | None = None

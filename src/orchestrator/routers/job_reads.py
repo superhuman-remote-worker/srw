@@ -144,7 +144,10 @@ async def list_jobs(
         owner_ids=[str(job["id"]) for job in result["jobs"]],
     )
     for job in result["jobs"]:
-        job["workspace_lifecycle"] = states.get(str(job["id"]))
+        # A VM's state, else the container's (query_jobs computed it).
+        job["workspace_lifecycle"] = states.get(str(job["id"])) or job.get(
+            "workspace_lifecycle"
+        )
     creations = await dependencies.store.container_workspace_creation_views(
         "job", [str(job["id"]) for job in result["jobs"]]
     )
@@ -178,7 +181,10 @@ async def get_job(
             owner_kind="job",
             owner_ids=[job_id],
         )
-        result["workspace_lifecycle"] = states.get(job_id)
+        # A VM's state, else the container's from the projection.
+        result["workspace_lifecycle"] = states.get(job_id) or result.get(
+            "workspace_lifecycle"
+        )
     else:
         result["workspace_lifecycle"] = None
     creations = await dependencies.store.container_workspace_creation_views(

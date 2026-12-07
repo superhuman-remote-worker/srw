@@ -12,7 +12,7 @@ server, etc.) — see [Production install](#production-install-bring-your-own).
 
 - **Chart:** `oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote-worker`
 - **Source:** <https://github.com/superhuman-remote-worker/srw>
-- **License:** see [LICENSE](https://github.com/superhuman-remote-worker/srw/blob/main/LICENSE) — you must accept the terms to install (`license.acceptTerms: true`).
+- **License:** [Apache-2.0](https://github.com/superhuman-remote-worker/srw/blob/main/LICENSE). Nothing to accept at install: `license.acceptTerms` from chart 0.5.0 and earlier is no longer read, and a values file that still sets it keeps working.
 
 ---
 
@@ -320,7 +320,6 @@ Keycloak, Gitea, OpenCloud all bundled):
 helm install srw oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote-worker \
   --version <chart-version> \
   --namespace srw --create-namespace \
-  --set license.acceptTerms=true \
   --set global.domain=srw.example.com \
   --set ingress.tls.issuerName=letsencrypt-prod \
   --set secrets.create=true
@@ -477,7 +476,6 @@ $EDITOR my-values.yaml
 ```
 
 Edit at minimum:
-- `license.acceptTerms` → `true`
 - `global.domain` → your base hostname
 - `secrets.existingSecret` → name of a Secret you create yourself (see below)
 - `databases.{postgres,vector}.externalHost` / `externalDb` → your managed
@@ -1175,6 +1173,106 @@ workspace:
   makes the older code fail on that Project. Before you roll back, apply such
   Projects again with the shorthand (`workspace: <alias>`) or without the
   field.
+
+---
+
+## Idle release for container workspaces (preview)
+
+A container workspace keeps its Pod for as long as its Job or Session lives,
+also while it only waits for a person. With idle release on, SRW saves such a
+workspace to the snapshot store, releases its Pod, and brings the workspace
+back when the work goes on. It is off by default and it is a preview: run it
+on a test installation before you turn it on where people work.
+
+```yaml
+orchestrator:
+  containerIdleRelease:
+    enabled: true
+    waitMinutes: 15
+```
+
+| Key | Shipped value | Meaning |
+|---|---|---|
+| `orchestrator.containerIdleRelease.enabled` | `false` | Release container workspaces that wait for a person |
+| `orchestrator.containerIdleRelease.waitMinutes` | `15` | Minutes a workspace stays warm after the wait starts, or after the last IDE or SSH connection ends, whichever is later |
+| `orchestrator.containerIdleRelease.maxFailuresPastMark` | `5` | How many passes of a Session's release may fail after its processes were stopped before the release is held |
+
+A change of these values replaces the orchestrator Pods.
+
+**What is released.**
+
+- A Job's workspace, when the Job has waited for a person (a review, a reply
+  or a Pause) longer than `waitMinutes`.
+- A chat Session's workspace on the stateless lane, when the Session has
+  waited for its person that long.
+
+**What is never released.**
+
+- A workspace with a volume (`workspace.pvcEnabled`), and a VM workspace.
+- A pinned Session, and an officer or conference Session.
+- A workspace with an open IDE or SSH connection, and a Job's workspace while
+  a sub-job that shares its Pod runs.
+- A workspace whose home folder is larger than `s3.snapshotMaxSizeGb`, and a
+  Session whose home folder holds an entry the snapshot cannot read.
+- Any workspace while the snapshot store does not answer or refuses writes.
+
+**What a release keeps.** SRW stops the workspace's processes, saves the home
+folder (`/home/agent-host`) to the snapshot store, checks the archive, and
+only then removes the Pod. The archive holds the home folder and nothing
+else. Running processes are not kept, and neither are packages installed
+outside the home folder. The contents of `node_modules` folders and Python
+bytecode caches are left out, as are the credential files SRW manages itself.
+
+**What brings a workspace back.**
+
+- A Job: Resume, with or without feedback, or a reply to the agent. The Job
+  stays queued while its workspace starts. Opening the IDE on a waiting Job
+  also starts the workspace, and does not resume the agent.
+- A Session: a message, an SSH connection, the end of a Job it started, or a
+  scheduled wake. The IDE of a Session opens once one of these has brought
+  the workspace back.
+
+Approve, Cancel and Delete work on a Job whose workspace is asleep, and End
+and Delete on such a Session, without starting the workspace first.
+The agent is told once that its workspace was restored, or that its processes
+were stopped while its files were kept.
+
+**What people see.** A Job's panel in the Cockpit shows **Pausing
+workspace…**, **Workspace asleep** or **Starting workspace…**, and since
+when. `GET /api/jobs/{id}` and the Job list carry the same state in
+`workspace_lifecycle`. A restore that keeps failing never fails the Job: it is
+held, shown as **Workspace start needs attention**, and tried again on Resume.
+A sleeping Session is shown as asleep.
+
+**When the cluster refuses the Pod of a Session that is being woken** (for
+example because a ResourceQuota is used up), the Session stays awake and is
+shown as starting. SRW asks for the Pod again after a pause that grows from
+15 seconds to 5 minutes, until the cluster accepts it. Such a Session can be
+ended, which keeps its saved files. It can be deleted permanently only after a
+Resume, once the cluster accepts its Pod again. A Session resumed while the
+cluster still refuses its Pod can be neither ended nor deleted until the
+cluster accepts the Pod.
+
+**When a Session's release keeps failing** after its processes were stopped,
+it is held after `maxFailuresPastMark` passes: SRW tries it once per wait
+period instead of every minute, logs one WARNING, and shows the Session as
+needing attention. The Pod keeps its files and the Session's messages wait
+until a try works. A permanent Delete with force ends the Session.
+
+**Before you turn it on.**
+
+- The snapshot store must work: the bundled Garage, or your own store in
+  `s3.endpoint`. `s3.snapshotMaxSizeGb` (10 by default) is the largest
+  archive SRW stores; a home folder larger than that is not released.
+- Leave `orchestrator.completionCommandsEnabled` off. A completion command
+  does not yet wait for, or wake, a workspace that is being released.
+- With `workspace.pvcEnabled: true` new workspaces get a volume, and idle
+  release never releases those. A workspace released without a volume comes
+  back without one, also after `workspace.pvcEnabled` was turned on.
+
+**Switching it off.** No new release begins. A release that has begun is
+finished, or cancelled if it had not stopped anything yet. Workspaces that
+are asleep still come back.
 
 ---
 
@@ -2151,6 +2249,59 @@ After the upgrade:
 - Each container workspace start takes a few seconds longer: 4 to 5 seconds
   on a single-node K3s, 3 to 4 seconds for the check itself on each node of a
   five-node K3s cluster.
+
+### Changed defaults and the snapshot scratch volume (0.6.0)
+
+0.6.0 needs no new value and no new Secret key. It changes what work gets
+when nobody set a value, and it gives the orchestrator a bounded scratch
+volume for snapshot archives.
+
+Before upgrading:
+
+- **Back up the databases.** Migrations 0592 to 0595 run at orchestrator
+  start; an older orchestrator does not start on a database that has them.
+- **Write `s3.snapshotMaxSizeGb` as a whole number of GiB.** The chart now
+  refuses a fraction, a unit or a word (`"2.5"`, `"10Gi"`), which the
+  orchestrator could not read before either. The shipped `"10"` is fine.
+- **`license.acceptTerms` is no longer read.** SRW is Apache-2.0 and installs
+  without an acceptance step. A values file that still sets the key keeps
+  working.
+
+After the upgrade:
+
+- **Jobs no longer get knowledge-base notes put into their context.** They
+  still reach the knowledge base with their Knowledge tools, and Sessions
+  still get up to five notes each turn. To give a Project's Jobs the notes
+  again, turn on **Feed knowledge-base notes to jobs** in Project → Settings,
+  or set `knowledge_injection.enabled: true` in a Job's or an Expert's
+  configuration.
+- **Temperature and thinking level follow the model family** where no Job,
+  Session or Expert sets them. Before, such a run got temperature 0.0 and the
+  level `high`. To keep those, set `llm.temperature` and
+  `llm.reasoning_level` in the Expert.
+  [Model Config Matrix](../config/README.md#model-config-matrix) lists what
+  each family sets.
+- **A Job's snapshot holds its home folder only.** The archive taken at the
+  end of a Job no longer carries the image's `/usr/local`. Packages a Job
+  installed outside its home folder are not in it.
+- **The orchestrator mounts a scratch volume for snapshot archives**
+  (`orchestrator.snapshotTmp.sizeLimit`), an `emptyDir` on the node's disk.
+  Its limit is the larger of 32Gi and three times `s3.snapshotMaxSizeGb`.
+  Every capture and restore that runs at the same time shares it, and the
+  kubelet evicts the orchestrator Pod when the volume grows past the limit.
+  Raise the limit if you raised `s3.snapshotMaxSizeGb` and many Jobs end
+  together.
+- **The liveness probe waits about a minute** (six failures, 10 seconds
+  apart, 5 seconds each) before it restarts the orchestrator, instead of
+  about 30 seconds. The three probes are values now
+  (`orchestrator.probes`).
+- **`workspace.pvcEnabled` decides for new workspaces only.** A workspace
+  that comes back keeps the storage it was saved with. Pinned Sessions are
+  the exception: the value decides for them each time a Pod is made. The
+  comment at the value in `values.yaml` says what turning it on or off does
+  to the workspaces that exist.
+- **Idle release is off.** See
+  [Idle release for container workspaces](#idle-release-for-container-workspaces-preview).
 
 ### What an upgrade leaves alone in the bundled Keycloak realm
 

@@ -4,7 +4,7 @@
 
 [![Main CI](https://github.com/superhuman-remote-worker/srw/actions/workflows/main.yml/badge.svg)](https://github.com/superhuman-remote-worker/srw/actions/workflows/main.yml)
 [![Latest tag](https://img.shields.io/github/v/tag/superhuman-remote-worker/srw?label=release)](https://github.com/superhuman-remote-worker/srw/tags)
-[![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-9c2832)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-9c2832)](LICENSE)
 [![Status: public beta](https://img.shields.io/badge/status-public%20beta-5b4a8b)](docs/versioning.md)
 
 [Website](https://superhuman-remote-worker.com/) ·
@@ -307,12 +307,14 @@ reports.
 
 ## License
 
-SRW is **source-available** under the
-[Functional Source License 1.1, ALv2 Future License](LICENSE). Current versions
-may be used, modified, and redistributed for permitted purposes, but may not be
-used to offer a competing product or service. Each released version converts to
-the Apache License 2.0 two years after that version is made available.
+SRW is **open source** under the [Apache License 2.0](LICENSE). You may use,
+modify, and redistribute it for any purpose, including commercially, and it
+comes without warranty. A redistribution keeps the license text and the
+[NOTICE](NOTICE) file. The license does not cover the project's name and logo.
 
-This is not an OSI-approved open-source license during the FSL term. Third-party
-software shipped in SRW images is documented in
+Releases up to and including v0.5.0 were published under the Functional Source
+License (FSL-1.1-ALv2). They are now offered under the Apache License 2.0 as
+well.
+
+Third-party software shipped in SRW images is documented in
 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).

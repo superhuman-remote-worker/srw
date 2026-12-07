@@ -91,6 +91,7 @@ from starlette.routing import Route, WebSocketRoute
 from orchestrator.services.ssh_gateway_ca import load_user_ca
 from orchestrator.services.ssh_gateway_client import (
     close_attachment,
+    container_access,
     mark_key_used,
     record_attachment,
     resolve_target,
@@ -746,6 +747,17 @@ def _build_app() -> Starlette:
         vm_renew=functools.partial(vm_access, config, vm_signer, action="renew"),
         vm_close=functools.partial(vm_access, config, vm_signer, action="close"),
         native_first_use=functools.partial(post_native_first_use, config, vm_signer),
+        # The same signer proves a Session's container access: the lease that
+        # keeps its workspace Pod while a connection is open, and the wake.
+        container_admit=functools.partial(
+            container_access, config, vm_signer, action="admit"
+        ),
+        container_renew=functools.partial(
+            container_access, config, vm_signer, action="renew"
+        ),
+        container_close=functools.partial(
+            container_access, config, vm_signer, action="close"
+        ),
     )
     return application
 

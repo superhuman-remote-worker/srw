@@ -31,9 +31,20 @@ from orchestrator.schemas.job_controls import (
 from orchestrator.schemas.workspaces import VMCreateRequest
 from orchestrator.services import connector_credential_leases
 from orchestrator.services.grant_enforcement import GrantDenied
+from orchestrator.services.job_end_teardown import start_job_end_teardown
 from orchestrator.services.job_projection import (
     public_live_vm_status,
     public_vm_status,
+)
+from orchestrator.services.job_workspace_restore_record import (
+    RESTORE_KEY,
+    reset_restore_hold,
+)
+from orchestrator.services.job_workspace_wake import (
+    QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON,
+    WORKSPACE_ASLEEP_MESSAGE,
+    job_workspace_needs_wake,
+    workspace_wake_message,
 )
 from orchestrator.services.manifest_runtime_ownership import (
     require_srw_runtime,
@@ -87,6 +98,25 @@ def resume_reject_should_requeue(status_code: int) -> bool:
 
 async def _no_mint_gate(_job: Any) -> tuple[str, str | None]:
     return "dispatch", None
+
+
+def _job_context(job: Mapping[str, Any]) -> dict[str, Any]:
+    context = job.get("context") or {}
+    if isinstance(context, str):
+        try:
+            context = json.loads(context)
+        except (TypeError, ValueError):
+            return {}
+    return context if isinstance(context, dict) else {}
+
+
+@dataclass(frozen=True, slots=True)
+class _WorkspaceWakeQueue:
+    """A job queued for the dispatcher's wake: whether the write won, and the
+    answer for the row's state."""
+
+    queued: bool
+    message: str
 
 
 #: Startup attention reasons a Resume may retire and recreate (owner decision
@@ -189,6 +219,9 @@ class JobControlDependencies:
     #: A job's provider-minted credentials before its claim (connector
     #: drivers C5, ``connector_minted_credentials.job_mint_gate``).
     job_mint_gate: Callable[[Any], Awaitable[tuple[str, str | None]]] = _no_mint_gate
+    #: The job-end teardown (snapshot, then delete the Pod) that Approve starts
+    #: in the background (``thread_retirement.archive_and_cleanup_workspace``).
+    archive_and_cleanup_workspace: Callable[[str], Awaitable[list[str]]] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -967,15 +1000,23 @@ class JobControlOperations:
         feedback_reason: str | None,
         lift_operator_pause_hold: str,
     ) -> dict[str, str] | None:
-        """A Resume of a paused Job whose replacement Pod is still starting.
+        """A Resume of a paused or created Job whose Pod is still starting.
 
         Owner decision D-A (2026-11-08): keep the creation and append the new
         feedback. D-B: a creation whose startup window ran out is retired
         (exact Pod, PVC kept) so the dispatcher starts a new one.
         ``None`` means no creation is in flight; take the ordinary path.
+
+        A created Job is joined the same way (owner, 2026-12-06), except that
+        it takes no feedback: it has not started, and only the resume lane
+        delivers ``queued_feedback``, so the fresh start would drop it. The
+        ordinary path would only try to shed the starting workspace, which the
+        shed refuses (a 409).
+        knowledge-base/knowledge/issues/created_job_offers_resume_while_its_workspace_starts.md
         """
 
-        if str(job.get("status") or "") != "paused":
+        status = str(job.get("status") or "")
+        if status not in ("paused", "created"):
             return None
         workspace = self.dependencies.get_container_context(job)
         if (
@@ -1006,6 +1047,18 @@ class JobControlOperations:
         outcome = joined.get("outcome")
         if outcome == "conflict":
             raise HTTPException(status_code=409, detail=dict(JOB_STATE_CONFLICT_DETAIL))
+        if outcome == "not_started":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "job_not_started",
+                    "message": (
+                        "This job has not started yet, so it cannot take "
+                        "feedback. Resume it without feedback, or send the "
+                        "feedback to the job as a message once it runs."
+                    ),
+                },
+            )
         if outcome == "start_failed":
             raise HTTPException(
                 status_code=409,
@@ -1025,7 +1078,16 @@ class JobControlOperations:
             )
             message = (
                 "The workspace did not start in time; it is being replaced and "
-                "the Job will continue on the same storage"
+                + (
+                    "the Job will start on the same storage"
+                    if status == "created"
+                    else "the Job will continue on the same storage"
+                )
+            )
+        elif status == "created":
+            message = (
+                "The Job has not started yet: its workspace is still starting, "
+                "and the Job runs once it is ready"
             )
         else:
             message = "The workspace for an earlier resume is still starting; " + (
@@ -1041,6 +1103,98 @@ class JobControlOperations:
         )
         self.dependencies.trigger_dispatch()
         return {"status": "queued", "message": message, "job_id": job_id}
+
+    async def _queue_for_workspace_wake(
+        self,
+        job_id: str,
+        job: dict[str, Any],
+        *,
+        resume_control: bool,
+        context_merge: Mapping[str, Any] | None,
+        expected_status: str,
+        lift_operator_pause_hold: str | None = None,
+        expected_route_id: str | None = None,
+        completion_owner_command_id: str | None = None,
+        completion_owner: str | None = None,
+        control_claim: Any | None = None,
+    ) -> _WorkspaceWakeQueue | None:
+        """Queue a waiting job for the dispatcher when its own workspace needs
+        the wake; ``None`` when it does not, and nothing is written.
+
+        ``job`` is the job's own row. Its own workspace may be asleep, not
+        restored (a failed restore leaves a ``ready`` Pod with an address),
+        held, or under an open release record of its current Pod whose quiesce
+        may still be stopping its processes: no control may hand it to an agent
+        or make its worker batch runnable. The job is queued with its workspace
+        record kept, which the wake works from: on the stateless lane through
+        the workspace preflight, whose worker batch stays closed until the
+        dispatcher's wake answers READY and the leader admits the job; on the
+        pinned lane with the guarded resume write, behind the dispatcher's
+        gate. ``context_merge`` (the person's text) is delivered when the job
+        is dispatched; its ``queued_feedback`` is appended to feedback the
+        row still holds (queued by an earlier control, not delivered yet),
+        never written over it, on both lanes: a job waiting for the wake may
+        wait long, a held one until a person resumes it.
+
+        Only the Resume control (``resume_control``) resets a held restore,
+        before the write: a reply, an approval or an automatic resume queues
+        the held job and leaves it held, so the wake answers HELD until a
+        person resumes it. An automatic resume that reset the hold would
+        retry a failing restore for ever.
+
+        The caller handles a lost write in its own way and triggers the
+        dispatcher. ``job`` is updated in place when the row moved to the
+        pinned lane while this ran.
+        """
+        if not job_workspace_needs_wake({**job, "id": job_id}):
+            return None
+        store = self.dependencies.store
+        if resume_control:
+            restore = _job_context(job).get(RESTORE_KEY)
+            if isinstance(restore, dict) and restore.get("held") is True:
+                await reset_restore_hold(store, job_id=job_id)
+        message = workspace_wake_message(job, hold_reset=resume_control)
+        fences: dict[str, Any] = {
+            "expected_status": expected_status,
+            "append_queued_feedback_reason": QUEUED_BEHIND_THE_WAKE_FEEDBACK_REASON,
+        }
+        if lift_operator_pause_hold is not None:
+            fences["lift_operator_pause_hold"] = lift_operator_pause_hold
+        if expected_route_id is not None:
+            fences["expected_route_id"] = expected_route_id
+        fences.update(
+            self.dependencies.completion_control.resume_guard_kwargs(
+                completion_owner_command_id, completion_owner, control_claim
+            )
+        )
+        if job.get("execution_lane") == "stateless":
+            queued = await store.prepare_stateless_job_for_workspace_resume(
+                job_id,
+                "workspace_container",
+                context_merge,
+                keep_workspace_container=True,
+                **fences,
+            )
+            if not queued:
+                # A legacy/operator-created VM row may be repaired to the
+                # pinned lane while this request waits for the queue lock.
+                # Refresh exactly once and retry the pinned write; its status
+                # CAS still prevents a concurrent terminal control from being
+                # resurrected.
+                refreshed = await store.get_job(job_id)
+                if (
+                    refreshed
+                    and refreshed.get("execution_lane") == "pinned"
+                    and str(refreshed.get("status") or "") == expected_status
+                ):
+                    queued = await store.queue_job_for_resume(
+                        job_id, context_merge, **fences
+                    )
+                    if queued:
+                        job.update(refreshed)
+        else:
+            queued = await store.queue_job_for_resume(job_id, context_merge, **fences)
+        return _WorkspaceWakeQueue(queued=bool(queued), message=message)
 
     async def _retire_unstarted_workspace(self, job_id: str, runtime: str) -> None:
         """Retire exactly the runtime whose startup ran out; keep its PVC."""
@@ -1483,6 +1637,83 @@ class JobControlOperations:
             if joined is not None:
                 return joined
 
+            def _resume_context_merge() -> dict[str, Any] | None:
+                """The feedback this Resume queues, stashed in context so it
+                survives until a real agent picks it up."""
+                feedback = request.feedback if request else None
+                context_merge = (
+                    {
+                        "queued_feedback": feedback,
+                        "queued_feedback_reason": feedback_reason,
+                    }
+                    if feedback
+                    else None
+                )
+                if job.get("execution_lane") == "pinned":
+                    context_merge = stamp_pinned_resume_input_ids(context_merge)
+                return context_merge
+
+            async def _queued_answer(
+                message: str, queued: bool, *, control_claim: Any | None = None
+            ) -> dict[str, str]:
+                """Answer a queue write of this Resume: queued, the dispatcher
+                kicked and ``message`` given; or the write lost and the reason
+                raised, unless a concurrent resume lifted the same hold."""
+                feedback = request.feedback if request else None
+                if not queued:
+                    await self.dependencies.completion_control.abort(control_claim)
+                    refreshed = await self.dependencies.store.get_job(job_id)
+                    refreshed_context = (refreshed or {}).get("context") or {}
+                    if isinstance(refreshed_context, str):
+                        try:
+                            refreshed_context = json.loads(refreshed_context)
+                        except (TypeError, ValueError):
+                            refreshed_context = {}
+                    if (
+                        refreshed
+                        and refreshed.get("execution_lane") == "stateless"
+                        and isinstance(refreshed_context, dict)
+                        and (
+                            refreshed_context.get("_stateless_delete_pending") is True
+                            or refreshed_context.get(
+                                "_stateless_cancel_cleanup_pending"
+                            )
+                            is True
+                        )
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Job lifecycle cleanup is already in progress",
+                        )
+                    if operator_pause_lift_already_consumed(
+                        refreshed, operator_pause_lift, feedback=feedback
+                    ):
+                        # A concurrent explicit resume (a double-click) lifted
+                        # this exact hold first, carrying the same feedback.
+                        # The job IS resumed; answer as the winner did.
+                        self.dependencies.logger.info(
+                            "Resume of job %s joined a concurrent resume of "
+                            "operator pause hold %s",
+                            job_id,
+                            operator_pause_lift,
+                        )
+                        return {
+                            "status": "queued",
+                            "message": "Operator pause hold already lifted by a "
+                            "concurrent resume; job queued for auto-dispatch",
+                            "job_id": job_id,
+                        }
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Job changed while it was being queued for resume",
+                    )
+                self.dependencies.logger.info(
+                    f"Queued job {job_id} for auto-dispatch (previous status: "
+                    f"{job['status']}, feedback: {bool(feedback)})"
+                )
+                self.dependencies.trigger_dispatch()
+                return {"status": "queued", "message": message, "job_id": job_id}
+
             async def _queue_for_dispatch(
                 message: str,
                 *,
@@ -1499,17 +1730,7 @@ class JobControlOperations:
                 must not leave it paused-but-invisible to the dispatcher
                 (``get_dispatchable_jobs`` requires ``freeze_data IS NULL``).
                 """
-                feedback = request.feedback if request else None
-                context_merge = (
-                    {
-                        "queued_feedback": feedback,
-                        "queued_feedback_reason": feedback_reason,
-                    }
-                    if feedback
-                    else None
-                )
-                if job.get("execution_lane") == "pinned":
-                    context_merge = stamp_pinned_resume_input_ids(context_merge)
+                context_merge = _resume_context_merge()
                 expected_status = expected_status_override or str(job["status"])
                 if (
                     job.get("execution_lane") == "stateless"
@@ -1634,59 +1855,9 @@ class JobControlOperations:
                             )
                         if queued:
                             job.update(refreshed)
-                if not queued:
-                    await self.dependencies.completion_control.abort(control_claim)
-                    refreshed = await self.dependencies.store.get_job(job_id)
-                    refreshed_context = (refreshed or {}).get("context") or {}
-                    if isinstance(refreshed_context, str):
-                        try:
-                            refreshed_context = json.loads(refreshed_context)
-                        except (TypeError, ValueError):
-                            refreshed_context = {}
-                    if (
-                        refreshed
-                        and refreshed.get("execution_lane") == "stateless"
-                        and isinstance(refreshed_context, dict)
-                        and (
-                            refreshed_context.get("_stateless_delete_pending") is True
-                            or refreshed_context.get(
-                                "_stateless_cancel_cleanup_pending"
-                            )
-                            is True
-                        )
-                    ):
-                        raise HTTPException(
-                            status_code=409,
-                            detail="Job lifecycle cleanup is already in progress",
-                        )
-                    if operator_pause_lift_already_consumed(
-                        refreshed, operator_pause_lift, feedback=feedback
-                    ):
-                        # A concurrent explicit resume (a double-click) lifted
-                        # this exact hold first, carrying the same feedback.
-                        # The job IS resumed; answer as the winner did.
-                        self.dependencies.logger.info(
-                            "Resume of job %s joined a concurrent resume of "
-                            "operator pause hold %s",
-                            job_id,
-                            operator_pause_lift,
-                        )
-                        return {
-                            "status": "queued",
-                            "message": "Operator pause hold already lifted by a "
-                            "concurrent resume; job queued for auto-dispatch",
-                            "job_id": job_id,
-                        }
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Job changed while it was being queued for resume",
-                    )
-                self.dependencies.logger.info(
-                    f"Queued job {job_id} for auto-dispatch (previous status: "
-                    f"{job['status']}, feedback: {bool(feedback)})"
+                return await _queued_answer(
+                    message, queued, control_claim=control_claim
                 )
-                self.dependencies.trigger_dispatch()
-                return {"status": "queued", "message": message, "job_id": job_id}
 
             if job.get("execution_lane") in {"stateless", "pinned"} and (
                 os.getenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false").lower() == "true"
@@ -1749,6 +1920,27 @@ class JobControlOperations:
                     },
                 )
 
+            # The job's own workspace is asleep, not restored (the Pod a failed
+            # restore leaves is ``ready`` with an address, which the live path
+            # below would hand to the agent directly), held, or under an open
+            # release record of its current Pod. Neither the missing-workspace
+            # branch nor the live path below may take it: the dispatcher's wake
+            # restores it or drops the record first, its preflight gives the
+            # workspace its credentials back, and the delivery carries the
+            # notice. The workspace record is kept; the wake works from it.
+            # This is the Resume control: a held restore is reset and tried
+            # again.
+            wake_queue = await self._queue_for_workspace_wake(
+                job_id,
+                job,
+                resume_control=True,
+                context_merge=_resume_context_merge(),
+                expected_status=str(job["status"]),
+                lift_operator_pause_hold=operator_pause_lift,
+            )
+            if wake_queue is not None:
+                return await _queued_answer(wake_queue.message, wake_queue.queued)
+
             # A workspace-backed job with no live workspace cannot be resumed onto an
             # agent — nothing in this path provisions. Shed the stale context and hand
             # it to the dispatcher, the only thing that rebuilds a workspace. This is
@@ -1776,8 +1968,23 @@ class JobControlOperations:
                         job_id, workspace_context_key
                     ):
                         raise HTTPException(409, "Workspace cleanup is still pending")
+                # A released workspace keeps its ``suspended`` record; the
+                # dispatcher restores its snapshot instead of starting empty.
+                released_workspace = (
+                    resume_context.get(workspace_context_key)
+                    if workspace_context_key == "workspace_container"
+                    and isinstance(resume_context, dict)
+                    else None
+                )
+                workspace_asleep = (
+                    isinstance(released_workspace, dict)
+                    and released_workspace.get("status") == "suspended"
+                    and released_workspace.get("_snapshot_restore_required") is True
+                )
                 return await _queue_for_dispatch(
-                    f"No live {missing_workspace} workspace — queued for re-provisioning",
+                    WORKSPACE_ASLEEP_MESSAGE
+                    if workspace_asleep
+                    else f"No live {missing_workspace} workspace — queued for re-provisioning",
                     workspace_preflight_required=True,
                     workspace_context_key=workspace_context_key,
                     control_claim=control_claim,
@@ -2042,17 +2249,21 @@ class JobControlOperations:
                 idle_episode = json.loads(idle_episode)
             except (TypeError, ValueError):
                 idle_episode = None
-        vm_phase_wait = bool(
-            isinstance(idle_episode, dict)
-            and idle_episode.get("wait_kind") == "human_approval"
-            and isinstance(idle_episode.get("runtime_identity"), dict)
-            and idle_episode["runtime_identity"].get("backend") == "vm"
+        # The terminal-review and phase-approval protocols belong to VM
+        # episodes. A container job's `kubernetes` episode only times its
+        # wait, so it is approved as a job without an episode.
+        idle_runtime = (
+            idle_episode.get("runtime_identity")
+            if isinstance(idle_episode, dict)
+            else None
         )
-        if (
-            isinstance(idle_episode, dict)
-            and idle_episode.get("wait_kind") == "human_review"
-            and review_snapshot is None
-        ):
+        vm_wait_kind = (
+            idle_episode.get("wait_kind")
+            if isinstance(idle_runtime, dict) and idle_runtime.get("backend") == "vm"
+            else None
+        )
+        vm_phase_wait = vm_wait_kind == "human_approval"
+        if vm_wait_kind == "human_review" and review_snapshot is None:
             raise HTTPException(
                 status_code=409, detail="terminal review source changed"
             )
@@ -2226,7 +2437,26 @@ class JobControlOperations:
                             "phase_number": frozen_data.get("phase_number"),
                             "command": frozen_data.get("command"),
                         }
-                if job.get("execution_lane") == "stateless":
+                # A job whose own workspace needs the wake goes to the
+                # dispatcher with its record kept, on both lanes; an approval
+                # leaves a held restore held.
+                wake_queue = await self._queue_for_workspace_wake(
+                    job_id,
+                    job,
+                    resume_control=False,
+                    context_merge=None,
+                    expected_status=str(job["status"]),
+                    control_claim=control_claim,
+                )
+                if wake_queue is not None:
+                    if not wake_queue.queued:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Job changed while approval was re-enqueuing it",
+                        )
+                    control_claim_finished = control_claim is not None
+                    self.dependencies.trigger_dispatch()
+                elif job.get("execution_lane") == "stateless":
                     if freeze_type == "phase_boundary":
                         from orchestrator.services.vm_idle_lifecycle import (
                             VMIdleLifecycleStore,
@@ -2325,7 +2555,8 @@ class JobControlOperations:
                     # Pinned agent is still parked in-process and resumes directly.
                     await self.dependencies.store.resume_pinned_job_in_process(job_id)
                 if (
-                    job.get("execution_lane") == "stateless"
+                    wake_queue is not None
+                    or job.get("execution_lane") == "stateless"
                     or control_claim is not None
                 ) and local_frozen.exists():
                     local_frozen.unlink()
@@ -2582,6 +2813,14 @@ class JobControlOperations:
 
             self.dependencies.logger.info(
                 f"Job {job_id} approved (gitea={wrote_to_gitea})"
+            )
+            # The job's last snapshot, taken from its live Kubernetes
+            # workspace after the status write; the answer does not wait.
+            start_job_end_teardown(
+                job_id,
+                job,
+                getattr(self.dependencies, "archive_and_cleanup_workspace", None),
+                source="approve",
             )
 
             # 5b. Terminal-transition side effects (§6.6) — the SAME call the
@@ -3150,7 +3389,33 @@ class JobControlOperations:
         resume_context = {"sudo_denial": sudo_denial, "queued_feedback": feedback}
         if job.get("execution_lane") != "stateless":
             resume_context = stamp_pinned_resume_input_ids(resume_context)
-        if job.get("execution_lane") == "stateless":
+        # A job whose own workspace needs the wake goes to the dispatcher with
+        # its record kept, on both lanes; the decision leaves a held restore
+        # held.
+        try:
+            wake_queue = await self._queue_for_workspace_wake(
+                job_id,
+                job,
+                resume_control=False,
+                context_merge=resume_context,
+                expected_status=str(job["status"]),
+                completion_owner_command_id=completion_owner_command_id,
+                completion_owner=completion_owner,
+                control_claim=control_claim,
+            )
+        except Exception:
+            await self.dependencies.completion_control.abort(control_claim)
+            raise
+        if wake_queue is not None:
+            if not wake_queue.queued:
+                await self.dependencies.completion_control.abort(control_claim)
+                raise HTTPException(
+                    status_code=409,
+                    detail="Job changed while it was being re-enqueued without a VM",
+                )
+            if local_frozen.exists():
+                local_frozen.unlink()
+        elif job.get("execution_lane") == "stateless":
             try:
                 queued = await self.dependencies.store.queue_stateless_job_for_resume(
                     job_id,
@@ -3350,7 +3615,22 @@ class JobControlOperations:
                     is not None
                 )
 
-        if job.get("execution_lane") == "stateless":
+        # A job whose own workspace needs the wake is queued for the
+        # dispatcher with its record kept, never made runnable for a worker;
+        # a held restore stays held (only Resume restores it again).
+        wake_queue = await self._queue_for_workspace_wake(
+            job_id,
+            job,
+            resume_control=False,
+            context_merge=updates,
+            expected_status=observed_status,
+            expected_route_id=expected_route_id,
+            completion_owner_command_id=completion_owner_command_id,
+            completion_owner=completion_owner,
+        )
+        if wake_queue is not None:
+            queued = wake_queue.queued
+        elif job.get("execution_lane") == "stateless":
             queued = await self.dependencies.store.queue_stateless_job_for_resume(
                 job_id,
                 updates,

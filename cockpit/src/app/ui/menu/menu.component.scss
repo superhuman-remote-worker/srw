@@ -12,7 +12,7 @@
     display: flex;
     flex-direction: column;
     position: fixed;
-    z-index: v.$z-overlay;
+    z-index: v.$z-popover;
     min-width: 160px;
     max-width: 320px;
     padding: v.$space-xs;

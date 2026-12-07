@@ -32,6 +32,8 @@ from orchestrator.services import (
 )
 from orchestrator.services import job_workspace_runtime as job_workspace_runtime_module
 from orchestrator.services import workspace_lifecycle as workspace_lifecycle_module
+from orchestrator.services import workspace_suspension as workspace_suspension_module
+from orchestrator.services.job_workspace_wake import WakeResult, WakeState
 
 
 def _ensure(outcome, status):
@@ -373,6 +375,339 @@ class TestProvisionParentWorkspaceForScholar:
         assert "worktree_path" in query
         assert args[0] == "/home/agent-host/workspace/worktrees/aabbccdd-scholar"
         assert args[1] == scholar_job["id"]
+
+
+PARENT_POD_UID = "0b5a4c1e-4f7e-4e0e-9a51-2c1a3d4e5f60"
+#: The parent's workspace after a release: the Pod is gone, the snapshot is
+#: to be restored.
+SUSPENDED_PARENT_WORKSPACE = {
+    "provisioner": "k8s",
+    "status": "suspended",
+    "_snapshot_restore_required": True,
+}
+#: A restore's new Pod as its creation published it: ready, addressed and
+#: attested, with the marker still set (being restored, or the restore failed).
+NOT_RESTORED_PARENT_WORKSPACE = {
+    **READY_CONTAINER,
+    "provisioner": "k8s",
+    "_runtime_incarnation": PARENT_POD_UID,
+    "_snapshot_restore_required": True,
+}
+#: A running parent Pod that was never released.
+RUNNING_PARENT_WORKSPACE = {
+    key: value
+    for key, value in NOT_RESTORED_PARENT_WORKSPACE.items()
+    if key != "_snapshot_restore_required"
+}
+#: The parent's workspace restored onto a new Pod (B), while its release
+#: record still names the Pod the release deleted (``PARENT_POD_UID``).
+RESTORED_ON_A_NEW_POD_PARENT_WORKSPACE = {
+    **NOT_RESTORED_PARENT_WORKSPACE,
+    "_runtime_incarnation": "7e6d5c4b-3a29-4180-9f8e-0d1c2b3a4f5e",
+    "_snapshot_restore_required": False,
+}
+RESTORE_FAILURE = "snapshot extraction failed on restore"
+
+
+def _open_release_record(phase):
+    return {
+        "release_id": "4a3b2c1d-0e9f-4a8b-9c7d-6e5f4a3b2c1d",
+        "phase": phase,
+        "wait_status": "pending_review",
+        "episode_id": "5b4c3d2e-1f0a-4b9c-8d7e-6f5a4b3c2d1e",
+        "episode_revision": 1,
+        "runtime_incarnation": PARENT_POD_UID,
+        "workspace_generation": "6c5d4e3f-2a1b-4c0d-9e8f-7a6b5c4d3e2f",
+        "ssh_host_key_fingerprint": "SHA256:" + "R" * 43,
+        "recorded_at": "2026-12-02T01:00:00+00:00",
+    }
+
+
+class TestScholarWakesItsParent:
+    """The scholar decides on its parent's own row before ``ensure_workspace``,
+    which answers READY for a ready parent Pod whatever its restore marker
+    says. Its step runs in the dispatcher's mutation lane, so a restore it
+    starts is awaited there."""
+
+    @pytest.fixture
+    def scholar_job(self):
+        return {"id": "aabbccdd-1111-2222-3333-444455556666", "config_name": "scholar"}
+
+    @pytest.fixture
+    def wire(self, monkeypatch):
+        state = {"merge": [], "conn": _FakeConn(), "fail": AsyncMock()}
+        monkeypatch.setattr(
+            main.app.state.resources.postgres_db,
+            "merge_job_context",
+            AsyncMock(
+                side_effect=lambda jid, delta: state["merge"].append((jid, delta))
+            ),
+        )
+        monkeypatch.setattr(
+            main.app.state.resources.postgres_db,
+            "acquire",
+            lambda: _FakeAcquire(state["conn"]),
+        )
+        monkeypatch.setattr(
+            job_workspace_authority_module,
+            "fail_subjob_and_unblock_parent",
+            state["fail"],
+        )
+        state["ensure"] = AsyncMock(return_value=_ensure(EnsureOutcome.READY, "ready"))
+        monkeypatch.setattr(
+            workspace_lifecycle_module, "ensure_workspace", state["ensure"]
+        )
+        return state
+
+    @staticmethod
+    def _parent(monkeypatch, workspace, *, status="waiting", **context):
+        parent = {
+            "id": "parent-uuid",
+            "status": status,
+            "context": {"workspace_container": dict(workspace), **context},
+            "config_override": {},
+        }
+        monkeypatch.setattr(
+            main.app.state.resources.postgres_db,
+            "get_job",
+            AsyncMock(return_value=parent),
+        )
+        return parent
+
+    @staticmethod
+    def _wake(monkeypatch, answer):
+        mock = AsyncMock(return_value=answer)
+        monkeypatch.setattr(job_workspace_authority_module, "wake_job_workspace", mock)
+        return mock
+
+    @staticmethod
+    async def _provision(scholar_job):
+        return await job_workspace_authority_module.provision_parent_workspace_for_scholar(
+            scholar_job,
+            "parent-uuid",
+            dependencies=preparation_composition.job_workspace_authority_dependencies(
+                main.app.state.resources
+            ),
+        )
+
+    @staticmethod
+    def _assert_parent_woken_inline(mock):
+        resources = main.app.state.resources
+        mock.assert_awaited_once()
+        assert mock.await_args.args == ("parent-uuid",)
+        kwargs = mock.await_args.kwargs
+        assert kwargs["inline"] is True
+        assert kwargs.get("retry_held", False) is False
+        dependencies = kwargs["dependencies"]
+        assert dependencies.store is resources.postgres_db
+        assert (
+            dependencies.workspace_suspension
+            is workspace_suspension_module.workspace_suspension_service
+        )
+        assert (
+            dependencies.preflight_timeout_seconds
+            == resources.settings.dispatch_preflight_timeout_seconds
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "workspace",
+        [SUSPENDED_PARENT_WORKSPACE, NOT_RESTORED_PARENT_WORKSPACE],
+        ids=["suspended", "ready-with-marker"],
+    )
+    @pytest.mark.parametrize("state", [WakeState.WAKING, WakeState.RELEASING])
+    async def test_scholar_provisioning_wakes_a_parent_that_is_not_restored(
+        self, monkeypatch, scholar_job, wire, workspace, state
+    ):
+        self._parent(monkeypatch, workspace)
+        woken = self._wake(monkeypatch, WakeResult(state))
+
+        # What it answers today while the parent's workspace is provisioned.
+        assert await self._provision(scholar_job) == "wait"
+
+        self._assert_parent_woken_inline(woken)
+        wire["ensure"].assert_not_awaited()
+        assert state_unchanged(wire)
+
+    @pytest.mark.asyncio
+    async def test_scholar_provisioning_fails_when_the_parents_restore_is_held(
+        self, monkeypatch, scholar_job, wire
+    ):
+        held = {"attempts": 5, "held": True, "last_error": RESTORE_FAILURE}
+        self._parent(monkeypatch, SUSPENDED_PARENT_WORKSPACE, workspace_restore=held)
+        woken = self._wake(monkeypatch, WakeResult(WakeState.HELD, RESTORE_FAILURE))
+
+        assert await self._provision(scholar_job) == "fail"
+
+        self._assert_parent_woken_inline(woken)
+        wire["fail"].assert_awaited_once()
+        failed_job, message = wire["fail"].await_args.args
+        assert failed_job is scholar_job
+        assert "parent workspace could not be restored" in message
+        assert RESTORE_FAILURE in message
+        wire["ensure"].assert_not_awaited()
+        assert not wire["merge"]
+
+    @staticmethod
+    def _parent_rows(monkeypatch, before, after, answer):
+        """The parent's row reads ``before`` until the wake is asked and
+        ``after`` from then on; the wake answers ``answer``."""
+        rows = {"current": before}
+
+        async def get_job(job_id):
+            assert job_id == "parent-uuid"
+            return dict(rows["current"])
+
+        async def wake_job_workspace(job_id, **kwargs):
+            rows["current"] = after
+            return answer
+
+        woken = AsyncMock(side_effect=wake_job_workspace)
+        monkeypatch.setattr(
+            main.app.state.resources.postgres_db,
+            "get_job",
+            AsyncMock(side_effect=get_job),
+        )
+        monkeypatch.setattr(job_workspace_authority_module, "wake_job_workspace", woken)
+        return woken
+
+    @staticmethod
+    def _row(workspace, *, status="waiting", **context):
+        return {
+            "id": "parent-uuid",
+            "status": status,
+            "context": {"workspace_container": dict(workspace), **context},
+            "config_override": {},
+        }
+
+    @pytest.mark.asyncio
+    async def test_scholar_provisioning_goes_on_when_the_parents_release_record_was_dropped(
+        self, monkeypatch, scholar_job, wire
+    ):
+        # The wake dropped the open record; the fresh row's Pod is asked about.
+        fresh = {**RUNNING_PARENT_WORKSPACE, "pod_ip": "10.42.0.10"}
+        woken = self._parent_rows(
+            monkeypatch,
+            self._row(
+                RUNNING_PARENT_WORKSPACE,
+                idle_release=_open_release_record("captured"),
+            ),
+            self._row(fresh),
+            WakeResult(WakeState.READY),
+        )
+
+        assert await self._provision(scholar_job) == "promoted"
+
+        self._assert_parent_woken_inline(woken)
+        wire["ensure"].assert_awaited_once()
+        assert wire["ensure"].await_args.kwargs["current_status"] == "ready"
+
+    @pytest.mark.asyncio
+    async def test_scholar_provisioning_waits_when_the_fresh_row_needs_the_wake_again(
+        self, monkeypatch, scholar_job, wire
+    ):
+        self._parent_rows(
+            monkeypatch,
+            self._row(
+                RUNNING_PARENT_WORKSPACE,
+                idle_release=_open_release_record("captured"),
+            ),
+            self._row(NOT_RESTORED_PARENT_WORKSPACE),
+            WakeResult(WakeState.READY),
+        )
+
+        assert await self._provision(scholar_job) == "wait"
+
+        wire["ensure"].assert_not_awaited()
+        assert state_unchanged(wire)
+
+    @pytest.mark.asyncio
+    async def test_scholar_provisioning_asks_ensure_workspace_when_nothing_can_be_woken(
+        self, monkeypatch, scholar_job, wire
+    ):
+        self._parent(
+            monkeypatch,
+            {
+                "provisioner": "k8s",
+                "status": "failed",
+                "_snapshot_restore_required": True,
+            },
+        )
+        woken = self._wake(monkeypatch, WakeResult(WakeState.UNAVAILABLE, "failed"))
+        wire["ensure"].return_value = _ensure(EnsureOutcome.FAILED, "failed")
+
+        # As at base: ensure_workspace answers for a parent with no usable
+        # workspace, and its FAILED fails the scholar.
+        assert await self._provision(scholar_job) == "fail"
+
+        self._assert_parent_woken_inline(woken)
+        wire["ensure"].assert_awaited_once()
+        assert wire["ensure"].await_args.kwargs["current_status"] == "failed"
+        wire["fail"].assert_awaited_once()
+        assert not wire["merge"]
+
+    @pytest.mark.asyncio
+    async def test_scholar_provisioning_of_a_restored_parent_is_unchanged(
+        self, monkeypatch, scholar_job, wire
+    ):
+        restored = {
+            **NOT_RESTORED_PARENT_WORKSPACE,
+            "_snapshot_restore_required": False,
+        }
+        self._parent(monkeypatch, restored)
+        woken = self._wake(monkeypatch, WakeResult(WakeState.WAKING))
+
+        assert await self._provision(scholar_job) == "promoted"
+
+        woken.assert_not_awaited()
+        wire["ensure"].assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_release_record_of_another_pod_does_not_hold_the_scholar(
+        self, monkeypatch, scholar_job, wire
+    ):
+        # The re-review's row: the wake leaves a record of another Pod alone
+        # and answers READY, so a scholar that asked it would wait for ever.
+        self._parent(
+            monkeypatch,
+            RESTORED_ON_A_NEW_POD_PARENT_WORKSPACE,
+            idle_release=_open_release_record("settling"),
+        )
+        woken = self._wake(monkeypatch, WakeResult(WakeState.READY))
+
+        assert await self._provision(scholar_job) == "promoted"
+
+        woken.assert_not_awaited()
+        wire["ensure"].assert_awaited_once()
+        assert wire["ensure"].await_args.kwargs["current_status"] == "ready"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+    @pytest.mark.parametrize(
+        ("workspace", "context"),
+        [
+            (SUSPENDED_PARENT_WORKSPACE, {}),
+            (NOT_RESTORED_PARENT_WORKSPACE, {}),
+            (
+                RUNNING_PARENT_WORKSPACE,
+                {"idle_release": _open_release_record("captured")},
+            ),
+        ],
+        ids=["suspended", "ready-with-marker", "running-with-open-record"],
+    )
+    async def test_scholar_provisioning_does_not_wake_a_finished_parent(
+        self, monkeypatch, scholar_job, wire, workspace, context, status
+    ):
+        self._parent(monkeypatch, workspace, status=status, **context)
+        woken = self._wake(monkeypatch, WakeResult(WakeState.WAKING))
+
+        assert await self._provision(scholar_job) == "fail"
+
+        woken.assert_not_awaited()
+        wire["ensure"].assert_not_awaited()
+        wire["fail"].assert_awaited_once()
+        _, message = wire["fail"].await_args.args
+        assert f"workspace is unavailable (parent status={status}" in message
 
 
 def state_unchanged(wire) -> bool:

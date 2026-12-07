@@ -151,18 +151,34 @@ def container_retained_projection_sql(context: str, owner_id: str = "jobs.id") -
     ``create_workspace`` replaces the runtime under a new creation reservation,
     reattaching a retained claim by name. Moving the envelope aside instead is
     refused by the 0198 authority trigger, so the settled projection stays.
+    A settled suspension with its restore marker also stays, and the
+    dispatcher restores it.
     """
 
     workspace = f"{context}->'workspace_container'"
     return f"""(
-        {workspace}->>'provisioner' = 'k8s'
-        AND {workspace}->>'status' = 'deleted'
-        AND jsonb_typeof({workspace}->'_runtime_incarnation') = 'string'
-        AND public.managed_repository_workspace_cleanup_projection_is_settled(
-            'job', {owner_id}, 'workspace_container',
-            {workspace}->>'_runtime_incarnation',
-            {workspace}->>'_runtime_incarnation',
-            'deleted'
+        (
+            {workspace}->>'provisioner' = 'k8s'
+            AND {workspace}->>'status' = 'deleted'
+            AND jsonb_typeof({workspace}->'_runtime_incarnation') = 'string'
+            AND public.managed_repository_workspace_cleanup_projection_is_settled(
+                'job', {owner_id}, 'workspace_container',
+                {workspace}->>'_runtime_incarnation',
+                {workspace}->>'_runtime_incarnation',
+                'deleted'
+            )
+        )
+        OR (
+            {workspace}->>'provisioner' = 'k8s'
+            AND {workspace}->>'status' = 'suspended'
+            AND jsonb_typeof({workspace}->'_runtime_incarnation') = 'string'
+            AND {workspace}->'_snapshot_restore_required' = 'true'::jsonb
+            AND public.managed_repository_workspace_cleanup_projection_is_settled(
+                'job', {owner_id}, 'workspace_container',
+                {workspace}->>'_runtime_incarnation',
+                {workspace}->>'_runtime_incarnation',
+                'suspended'
+            )
         )
     )"""
 

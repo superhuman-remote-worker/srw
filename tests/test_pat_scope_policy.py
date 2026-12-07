@@ -219,6 +219,37 @@ class TestReadsThatWrite:
             assert classify_route("GET", path) == scope
             assert classify_route("HEAD", path) == scope
 
+    def test_the_ide_status_poll_is_gated_as_the_wake_it_starts(self, endpoints):
+        # Of a job whose workspace is starting, or asleep while someone has
+        # its IDE open, the poll takes the workspace's "wake" access lease
+        # (which keeps the workspace from being released) and starts its
+        # restore. A token that may only read jobs must not do either.
+        ide = "/api/jobs/{job_id}/ide"
+        assert ("GET", ide) in {(e.method, e.path) for e in endpoints}
+        assert READS_THAT_WRITE[ide] == "jobs:write"
+        for method in ("GET", "HEAD", "POST", "DELETE"):
+            assert classify_route(method, ide) == "jobs:write"
+        # Only this route moves: the job beside it stays a read.
+        assert classify_route("GET", "/api/jobs/{job_id}") == "jobs:read"
+
+        def poll(scopes):
+            request = SimpleNamespace(
+                scope={
+                    "type": "http",
+                    "method": "GET",
+                    "route": SimpleNamespace(path=ide),
+                }
+            )
+            return enforce_route_scopes(
+                request, {"auth_method": "pat", "scopes": scopes}
+            )
+
+        with pytest.raises(HTTPException) as refused:
+            poll(["jobs:read"])
+        assert refused.value.status_code == 403
+        assert refused.value.detail == "Insufficient token scope: requires jobs:write"
+        assert poll(["jobs:write"]) == "jobs:write"
+
     def test_bookkeeping_reads_are_still_mounted_reads(self, endpoints):
         mounted = {(e.method, e.path) for e in endpoints}
         for path in _BOOKKEEPING_READS:

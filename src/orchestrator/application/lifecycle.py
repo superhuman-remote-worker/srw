@@ -65,6 +65,7 @@ from orchestrator.services.cloud import instance_registry
 from orchestrator.services.cloud.reload import fire_reload
 from orchestrator.services.cloud_pricing import CloudCostEstimator
 from orchestrator.services.infrastructure_metering import bootstrap
+from orchestrator.services.job_workspace_wake import WakeDependencies
 from orchestrator.services.persistent_recycler import PersistentThreadRecycler
 from orchestrator.services.usage_ledger import UsageLedger, UsageRates
 from orchestrator.services.usage_rollup import UsageRollup
@@ -630,13 +631,23 @@ async def bind_services(resources: ApplicationResources) -> None:
             "Jobs requiring workspaces will fail."
         )
 
-    # Initialize IDE session service
+    # Initialize IDE session service. Opening the IDE of an unfinished job
+    # wakes the job's own workspace through the dispatcher's wake: its store,
+    # suspension service and preflight timeout (a background restore without
+    # that bound would never be counted when it hangs).
     ide_session.ide_session_service.connect(
         db=resources.postgres_db,
         snapshot_service=snapshot_service_module.snapshot_service,
         vm_provisioner=vm_provisioner_module.vm_provisioner,
         gitea_client=resources.gitea_client,
         container_provisioner=container_provisioner_module.container_provisioner,
+        wake_dependencies=WakeDependencies(
+            store=resources.postgres_db,
+            workspace_suspension=workspace_suspension.workspace_suspension_service,
+            preflight_timeout_seconds=(
+                resources.settings.dispatch_preflight_timeout_seconds
+            ),
+        ),
     )
 
     # Initialize persistent agent provisioner (legacy, kept for backward compat)
@@ -789,18 +800,21 @@ async def stop_application(
     Live session admissions drain first, before dispatch and stores.
 
     1. dispatch passes and preemptions (``job_dispatch_state``);
-    2. KB datasource reindexes (``kb_datasource_tasks``);
-    3. attach-abort successor provisioning (``attach_abort_successor_tasks``);
-    4. stateless workspace reconciles (``stateless_workspace_ensure_registry``);
-    5. late session-folder provisioning (``late_cloud_setup_tasks``);
-    6. protected-cloud engages and cloud stages (``cloud_task_registry``),
+    2. job workspace restores the wake runs in the background
+       (``job_workspace_wake.cancel_background_restores``, waited for a
+       bounded time); a cancelled restore counts no attempt;
+    3. KB datasource reindexes (``kb_datasource_tasks``);
+    4. attach-abort successor provisioning (``attach_abort_successor_tasks``);
+    5. stateless workspace reconciles (``stateless_workspace_ensure_registry``);
+    6. late session-folder provisioning (``late_cloud_setup_tasks``);
+    7. protected-cloud engages and cloud stages (``cloud_task_registry``),
        then "Connect your cloud" flows (``cloud_root_connect_flows``);
-    7. background project repairs (``project_repair_state``);
-    8. job naming calls (``job_naming_tasks``); a cancelled call wrote nothing
+    8. background project repairs (``project_repair_state``);
+    9. job naming calls (``job_naming_tasks``); a cancelled call wrote nothing
        and the job keeps its task text as its name;
-    9. provider mints still running (C5,
-       ``connector_minted_credentials.settle_background_mints``), waited for
-       a bounded time so what a provider minted is recorded for its revoke.
+    10. provider mints still running (C5,
+        ``connector_minted_credentials.settle_background_mints``), waited for
+        a bounded time so what a provider minted is recorded for its revoke.
 
     Work that provisions or awaits other work is stopped before the leaf work
     it may be waiting on. A drain that fails is logged and the next one still
@@ -809,6 +823,7 @@ async def stop_application(
     """
 
     from orchestrator.services import connector_minted_credentials
+    from orchestrator.services import job_workspace_wake
     from orchestrator.services.application_tasks import drain_task_mapping
 
     # Signal shutdown to background tasks and wait for each of them. A task
@@ -831,6 +846,12 @@ async def stop_application(
     drains = (
         ("live session admissions", lambda: resources.live_tasks.drain()),
         ("dispatch passes", lambda: resources.job_dispatch_state.drain()),
+        # The lifecycle tick and the release worker stopped above; the
+        # restores they or the dispatcher started in the background go next.
+        (
+            "background workspace restores",
+            lambda: job_workspace_wake.cancel_background_restores(),
+        ),
         ("KB datasource reindexes", lambda: resources.kb_datasource_tasks.drain()),
         (
             "attach-abort successors",

@@ -1073,6 +1073,9 @@ class TestRealMatrixFamilies:
             ("openrouter/google/gemini-3.1-pro-preview", "gemini"),
             ("openrouter/google/gemini-2.5-flash", "gemini"),
             ("gemini-4-argon", "gemini-4-argon"),
+            ("gemini-4-carbon", "gemini-4-carbon"),
+            ("openrouter/google/gemini-4-neon", "gemini-4-neon"),
+            ("openrouter/google/gemini-4-hydrogen", "gemini-4-hydrogen"),
             ("openrouter/google/gemini-3.8-flash", "gemini-3.8-flash"),
         ],
     )

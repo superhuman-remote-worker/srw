@@ -223,6 +223,11 @@ def job_diff_dependencies(
                     )
                 )
             ),
+            archive_and_cleanup_workspace=(
+                controls_composition.thread_retirement_operations(
+                    resources
+                ).archive_and_cleanup_workspace
+            ),
         ),
     )
 

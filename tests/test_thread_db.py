@@ -679,6 +679,39 @@ class TestListThreads:
         sql = " ".join(conn.fetch.call_args[0][0].split())
         assert "LIMIT 50" in sql
 
+    @pytest.mark.asyncio
+    async def test_other_users_are_a_second_capped_half(self):
+        """An admin's view: the caller's newest 50 and everyone else's newest
+        50, so a busy fleet never pushes the caller's own sessions out."""
+        conn = _mock_conn()
+        conn.fetch = AsyncMock(return_value=[])
+        db = _make_db_with_conn(conn)
+
+        await db.list_threads(
+            user_id="u1", project_id="p1", status="active", include_other_users=True
+        )
+        sql = " ".join(conn.fetch.call_args[0][0].split())
+        own, others = sql.split(" UNION ALL ")
+        assert "(user_id = $1 OR user_id IS NULL)" in own
+        assert "user_id <> $1" in others
+        for half in (own, others):
+            assert "kind = 'session'" in half
+            assert "project_id = $2" in half
+            assert "status = $3" in half
+            assert "LIMIT 50" in half
+        assert sql.endswith("ORDER BY created_at DESC")
+        assert conn.fetch.call_args[0][1:] == ("u1", "p1", "active")
+
+    @pytest.mark.asyncio
+    async def test_other_users_need_a_caller(self):
+        conn = _mock_conn()
+        conn.fetch = AsyncMock(return_value=[])
+        db = _make_db_with_conn(conn)
+
+        await db.list_threads(include_other_users=True)
+        sql = " ".join(conn.fetch.call_args[0][0].split())
+        assert "UNION" not in sql
+
 
 # =============================================================================
 # 6.4: end_thread
@@ -1537,7 +1570,9 @@ class TestEndThread:
         assert marker["generation"] == resumed_generation
         assert marker["mode"] == mode
         assert marker["attempted"] is False
-        assert marker["replaces_uid"] is None
+        assert marker["replaces_uid"] == (
+            "22222222-2222-4222-8222-222222222222" if mode == "restore" else None
+        )
         assert str(UUID(marker["generation"])) == marker["generation"]
 
     @pytest.mark.asyncio
@@ -1575,6 +1610,64 @@ class TestEndThread:
 
         assert await db.resume_thread(_RESUME_THREAD_ID) is False
         conn.fetchval.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "runtime_incarnation",
+        ["not-a-uuid", "22222222-2222-4222-8222-22222222222A"],
+    )
+    async def test_resume_refuses_settled_emptydir_with_noncanonical_runtime_uid(
+        self, runtime_incarnation
+    ):
+        # The restore would name this Pod as the one it replaces; a UID that is
+        # not canonical can name no Pod, so the Session stays ended.
+        metadata = {
+            "_stateless_workspace_retirement_settled": {
+                "terminal_token": 8,
+                "cleanup_complete": True,
+                "permanent": False,
+                "backing_id": "k8s-pod:agent-workspaces:pod-uid",
+                "runtime_incarnation": runtime_incarnation,
+                "snapshot_restore_required": True,
+            },
+            "workspace_container": {
+                "status": "deleted",
+                "provisioner": "k8s",
+                "_runtime_incarnation": None,
+                "_snapshot_restore_required": True,
+            },
+        }
+        conn = _mock_conn()
+        # The same rows as a Resume that arms its marker, so that only the
+        # tombstone's UID decides the outcome.
+        conn.fetchrow = AsyncMock(
+            side_effect=[
+                {"pvc": None},
+                {
+                    "status": "ended",
+                    "execution_lane": "stateless",
+                    "runtime_generation": None,
+                    "runtime_retirement_token": None,
+                    "metadata": metadata,
+                },
+                {"unit_kind": "session_turn"},
+            ]
+        )
+        conn.fetchval = AsyncMock(
+            side_effect=[
+                None,
+                _RESUME_THREAD_ID,
+                "33333333-3333-4333-8333-333333333333",
+                _RESUME_THREAD_ID,
+            ]
+        )
+        db = _make_db_with_conn(conn)
+
+        assert await db.resume_thread(_RESUME_THREAD_ID) is False
+        conn.fetchval.assert_not_awaited()
+        assert not any(
+            "UPDATE threads" in str(call.args) for call in conn.execute.await_args_list
+        )
 
 
 class TestInactiveThreadControlCapability:

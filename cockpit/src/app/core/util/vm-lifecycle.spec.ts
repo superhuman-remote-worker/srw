@@ -1,0 +1,62 @@
+import {describe, expect, it} from 'vitest';
+import {jobRunsInVm, workspaceLifecycleReasonKey, workspaceLifecycleSince} from './vm-lifecycle';
+
+describe('workspaceLifecycleReasonKey', () => {
+  it('maps the reasons a container workspace is held for', () => {
+    expect(workspaceLifecycleReasonKey('restore_failed')).toBe('jobs.lifecycle.reason.restoreFailed');
+    expect(workspaceLifecycleReasonKey('snapshot_store_unavailable')).toBe('jobs.lifecycle.reason.storeUnavailable');
+    expect(workspaceLifecycleReasonKey('workspace_start_failed')).toBe('jobs.lifecycle.reason.startFailed');
+  });
+
+  it('keeps the VM reasons', () => {
+    expect(workspaceLifecycleReasonKey('identity_unverified')).toBe('jobs.lifecycle.reason.identity');
+    expect(workspaceLifecycleReasonKey('resource_reservation_unavailable')).toBe('jobs.lifecycle.reason.capacity');
+    expect(workspaceLifecycleReasonKey('resource_reservation_held')).toBe('jobs.lifecycle.reason.capacity');
+    expect(workspaceLifecycleReasonKey('active_workspace_access')).toBe('jobs.lifecycle.reason.access');
+  });
+
+  it('maps an unknown reason to the generic text, never to its code', () => {
+    expect(workspaceLifecycleReasonKey('something_new')).toBe('jobs.lifecycle.reason.attention');
+    expect(workspaceLifecycleReasonKey('')).toBe('jobs.lifecycle.reason.attention');
+  });
+});
+
+describe('workspaceLifecycleSince', () => {
+  it('reads a server time', () => {
+    expect(workspaceLifecycleSince({state: 'suspended', since: '2026-12-01T10:00:00Z'})?.toISOString())
+      .toBe('2026-12-01T10:00:00.000Z');
+  });
+
+  it('has no time when the view has none or one that is not a date', () => {
+    expect(workspaceLifecycleSince({state: 'waking'})).toBeNull();
+    expect(workspaceLifecycleSince({state: 'suspended', since: null})).toBeNull();
+    expect(workspaceLifecycleSince({state: 'suspended', since: ''})).toBeNull();
+    expect(workspaceLifecycleSince({state: 'suspended', since: 'yesterday'})).toBeNull();
+    expect(workspaceLifecycleSince({state: 'suspended', since: 42 as unknown as string})).toBeNull();
+    expect(workspaceLifecycleSince(null)).toBeNull();
+    expect(workspaceLifecycleSince(undefined)).toBeNull();
+  });
+});
+
+describe('jobRunsInVm', () => {
+  it('reads the tier the workspace contract assigns', () => {
+    expect(jobRunsInVm({workspace_contract: {assigned_backend: 'vm', state: 'waiting'}})).toBe(true);
+    expect(jobRunsInVm({workspace_contract: {assigned_backend: 'sandbox', state: 'ready'}})).toBe(false);
+    expect(jobRunsInVm({workspace_contract: {assigned_backend: 'virtual', state: 'ready'}})).toBe(false);
+  });
+
+  it('does not take a lifecycle state for a VM: a container job has one too', () => {
+    expect(jobRunsInVm({
+      workspace_contract: {assigned_backend: 'sandbox', state: 'waiting'},
+      workspace_lifecycle: {state: 'suspended'},
+    })).toBe(false);
+    expect(jobRunsInVm({workspace_lifecycle: {state: 'suspended'}})).toBe(false);
+  });
+
+  it('says no without a contract or an assignment', () => {
+    expect(jobRunsInVm({workspace_contract: {requested_backend: 'vm', state: 'invalid'}})).toBe(false);
+    expect(jobRunsInVm({workspace_contract: undefined})).toBe(false);
+    expect(jobRunsInVm(null)).toBe(false);
+    expect(jobRunsInVm(undefined)).toBe(false);
+  });
+});

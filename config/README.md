@@ -182,9 +182,9 @@ config/
 │   ├── systemprompt_kimi_k3.txt            # Kimi K3 worker prompt
 │   ├── systemprompt_interactive_kimi_k3.txt # Kimi K3 chat prompt
 │   ├── persona_kimi_k3.txt                 # Kimi K3 persona
-│   ├── systemprompt_gemini_4_argon.txt     # Gemini 4 Argon / 3.8 Flash worker prompt
-│   ├── systemprompt_interactive_gemini_4_argon.txt # Gemini 4 Argon / 3.8 Flash chat prompt
-│   └── persona_gemini_4_argon.txt          # Gemini 4 Argon / 3.8 Flash persona
+│   ├── systemprompt_gemini_4_argon.txt     # Gemini 4 / 3.8 Flash worker prompt
+│   ├── systemprompt_interactive_gemini_4_argon.txt # Gemini 4 / 3.8 Flash chat prompt
+│   └── persona_gemini_4_argon.txt          # Gemini 4 / 3.8 Flash persona
 └── templates/                   # Instruction templates (non-prompt files)
     ├── instructions.md                  # Default agent instructions
     ├── instructions_minimax.md          # MiniMax M2.7-optimized instructions
@@ -208,6 +208,12 @@ Every expert resolves on the same chain, most specific last:
 ```
 expert_base  <-  overlays/<role>  <-  expert ($extends chain)  <-  model family (matrix)  <-  job / thread / roster override
 ```
+
+The model family is applied after the files are merged, and it fills only what
+nobody above the shared root set. For an `llm` key such as `temperature` or
+`reasoning_level` the order of precedence is therefore: a job, thread or
+roster override; the expert; the role overlay; the model family;
+`expert_base.yaml`.
 
 - `expert_base.yaml` carries everything every role shares (llm, tools, limits,
   memory, auxiliary, browser, shell, ...). It is never loaded on its own by a
@@ -438,7 +444,9 @@ How each section resolves:
 - **`settings`**: the expert matrix is deep-merged over the base matrix, then
   the family block over `default`. Most keys are written to `llm`, but an `llm`
   key that the expert or a layer above it (project, user or job/thread
-  override) sets itself wins over the family value. A few keys go elsewhere:
+  override) sets itself wins over the family value, and so does one a role
+  overlay sets. A value in `expert_base.yaml` does not: it is the fallback for
+  a model whose family leaves the key out. A few keys go elsewhere:
   `image_tokens` and `pdf_render_dpi` to `limits`, `shell_mode` to
   `shell.mode` (only when no config sets it), and `session_max_concurrent` to
   the `delegation` block.
@@ -590,8 +598,30 @@ An expert has one `llm.model`. The legacy per-phase tiers `llm.strategic`,
 of its own, and `subagent` moves to `subagents.llm`.
 
 Inference parameters you leave out come from the model family (see
-[Model Config Matrix](#model-config-matrix)). A `reasoning_level` the family
-does not offer is clamped to the nearest level it does, preferring lower ones.
+[Model Config Matrix](#model-config-matrix)). The order is: a value an expert,
+a job, a session, a user default or a catalog row sets; then the family's;
+then the fallback in `expert_base.yaml` (`temperature: 0.0`,
+`reasoning_level: high`). The base's values never replace a family's. Until
+2026-12-06 they did, on every dispatched job and session.
+
+A `reasoning_level` the family does not offer is clamped to the nearest level
+it does, preferring lower ones. An expert that sets `high` therefore runs at
+`medium` on Qwen3.8, whose levels are `low`, `medium` and `xhigh`.
+
+`reasoning_level: none` sends no level, so the provider's own default applies.
+There are two exceptions. A family with an on/off switch (`gemma`,
+`minimax-m3`) reads `none` as off. Through OpenRouter, a family whose own
+levels include `none` (`deepseek`, `deepseek-v4.1-flash`, `glm`) sends it, and
+that turns thinking off.
+
+A family's on/off switch goes out as its endpoint's own field: for `gemma` on a
+vLLM endpoint the chat-template argument `enable_thinking`, for `minimax-m3` on
+MiniMax's API `thinking.type`. OpenRouter forwards neither. It serves Gemma 4
+with thinking off unless the request sets `reasoning.enabled`, so the `gemma`
+family sends its switch under that name there (`openrouter_toggle_param` in the
+family's `reasoning` block; measured 2026-12-06 on `google/gemma-4-26b-a4b-it`
+and `google/gemma-4-31b-it`). `minimax-m3` has no such field on OpenRouter and
+runs at the provider's default there.
 
 ### Workspace Configuration
 
@@ -1011,6 +1041,63 @@ Sampling and reasoning follow [Z.ai's documented settings](https://docs.z.ai/gui
 Context limits can vary by OpenRouter provider; an explicit catalog context/output
 limit overrides the family values. Adding a family does not create a catalog row.
 
+Both families send the model's earlier reasoning back (`replay_reasoning_content:
+true`, see DeepSeek V4 below) and ask Z.ai to keep it with
+`thinking.clear_thinking: false`. Z.ai's
+[thinking guide](https://docs.z.ai/guides/capabilities/thinking-mode) says
+"thinking blocks should be explicitly preserved and returned together with the
+tool results", and its standard API drops earlier reasoning for models before
+GLM-5.4 unless asked not to. Measured through OpenRouter on 2026-12-06 (served by
+Z.AI, Wafer and Decart): the reasoning sent back reaches the prompt, in a tool loop
+and after a new user message alike. Z.ai's direct API was not measured.
+
+## Z.ai GLM-5.4
+
+The `glm-5.4` family covers Z.ai's GLM-5.4 (launched 2026-11-23; its API and
+OpenRouter's `z-ai/glm-5.4` opened on 2026-12-02). Z.ai says its "text
+parameters are consistent with GLM-5.3", so the family reuses the GLM-5.3
+prompts and settings: temperature `1.0`, top-p `0.95`, reasoning `max` (options:
+`low`, `high`, `max`), a 1M-token context, and a 131,072-token output budget
+that includes reasoning. Unlike the GLM-5.3 flagship, GLM-5.4 takes images
+(and video, which SRW does not send), so image input is on.
+
+In **Settings → Models → Catalog**, add `z-ai/glm-5.4` using your OpenRouter
+provider; `openrouter/z-ai/glm-5.4` is also recognized. For Z.ai's own
+OpenAI-compatible endpoint use the bare ID `glm-5.4`. Detection leaves a later
+`glm-5.40` alone, and keeps the `glm-5.4[1m]` spelling that Claude Code uses.
+
+Things to know, from [Z.ai's model page](https://docs.z.ai/guides/llm/glm-5.4),
+its [thinking guide](https://docs.z.ai/guides/capabilities/thinking) and
+probes through OpenRouter on 2026-12-06:
+
+- **Thinking is always on.** `thinking.type` accepts `enabled` only.
+  OpenRouter answers HTTP 400 "Reasoning is mandatory for this endpoint and
+  cannot be disabled" to `reasoning.effort: none` and to `reasoning.enabled:
+  false`. SRW sends nothing for `none` on this family, so the model thinks at
+  its default `max`.
+- **Three effort levels.** Z.ai accepts `low`, `high` and `max` and rejects any
+  other value (error code 1210). SRW moves a level the family lacks down the
+  ladder (`medium` → `low`, `xhigh` → `high`).
+- **Output cap.** Z.ai rejects `max_tokens` above 131,072 (code 1210), which is
+  the family's value. Some OpenRouter providers list more; the cap stays.
+- **Earlier reasoning.** From GLM-5.4 on, Z.ai keeps earlier reasoning by
+  default (`clear_thinking` defaults to `false`). The family still sends
+  `thinking.clear_thinking: false` and replays each assistant turn's reasoning
+  (`replay_reasoning_content: true`, as for GLM-5.3). Measured through
+  OpenRouter (Z.AI serving): with the reasoning sent back, the next request
+  counted 551 prompt tokens instead of 306, so it reaches the model.
+- **Image tokens.** One token per 28×28 px tile plus 2, with no downscale up to
+  2,048 px, and at most 89×89 tiles for larger images. Measured on Z.AI, Crusoe
+  and Friendli alike: 363, 786, 1,371, 5,478 and 7,923 tokens for 512, 768,
+  1,024, 2,048 and 4,096 px squares, and 2,693 for 1920×1080.
+- **Parallel tool calls.** No OpenRouter provider lists `parallel_tool_calls`,
+  as for GLM-5.3. The model wrote two files in one reply when asked.
+- **Long thinking.** Z.ai notes the model can get caught in over-long thinking
+  loops. A job that stalls on it can pick `high` or `low`.
+- **Streaming tool calls on Z.ai's own API.** Z.ai recommends `tool_stream:
+  true` next to `stream: true`. SRW does not send it, and OpenRouter does not
+  list it.
+
 ## Meta Muse Spark 1.3
 
 The `muse-spark-1.3` family supplies worker/chat/persona prompts, image input,
@@ -1076,11 +1163,34 @@ sets `single_system_message: true`, which folds each request to one leading
 system message before it is sent (later system messages become user messages).
 Families without the setting are unchanged.
 
+The family sends the model's earlier reasoning back
+(`replay_reasoning_content: true`, since 2026-12-06). Qwen's chat template
+renders every assistant turn's `reasoning_content` into the prompt
+(`preserve_thinking`, "enabled by default for all workloads"); a turn sent
+without it becomes an empty think block. Measured through OpenRouter: a
+1,000-token thought on an earlier turn added 1,031 prompt tokens, inside a tool
+loop and before a later user message. The reasoning counts as input tokens; a
+job or an expert turns it off with `llm.replay_reasoning_content: false`.
+
 Self-host with vLLM using `--reasoning-parser qwen3 --enable-auto-tool-choice
---tool-call-parser qwen3_xml` ([recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-27B)),
-then add the served model in **Settings → Models → Catalog** on an OpenAI-compatible endpoint.
-Via OpenRouter, add `qwen/qwen3.8-27b`. The family is detected automatically;
-pick it by hand if the served model name does not contain `qwen3.8-27b`.
+--tool-call-parser qwen3_coder` ([recipe](https://recipes.vllm.ai/Qwen/Qwen3.8-27B);
+SGLang's cookbook names the same two parsers), then add the served model in
+**Settings → Models → Catalog** on an OpenAI-compatible endpoint. Via OpenRouter,
+add `qwen/qwen3.8-27b`. The family is detected automatically; pick it by hand if
+the served model name does not contain `qwen3.8-27b`.
+
+Known behaviour, as of 2026-12-06:
+
+- Do not run the model at temperature 0. Users report empty answers on every
+  call ([QwenLM/Qwen3.8 issue 216](https://github.com/QwenLM/Qwen3.8/issues/216)).
+- At `xhigh` the model can end its turn inside the think block. The reply is
+  HTTP 200 with empty content and `finish_reason: stop`; no engine fixes this yet.
+- OpenRouter and Alibaba Model Studio do not raise on `high`, `max` or `none`:
+  they map the first two to a level the model has, and `none` turns thinking
+  off. SRW still sends only `low`, `medium` and `xhigh`.
+- OpenRouter's providers differ. Most serve the 262,144-token window (three
+  serve 1M), five have no structured output, four refuse a forced tool choice.
+  Replies start with the blank lines that follow the think block.
 
 ## Qwen3.8 Max
 
@@ -1135,40 +1245,102 @@ any non-default sampling value. SRW sends none of these: structured output uses
 `json_schema`, and 1.0 is Anthropic's default temperature. Do not switch the
 family to `function_calling`.
 
-## Gemini 4 Argon / Gemini 3.8 Flash
+## Gemini 4 / Gemini 3.8 Flash
 
-The `gemini-4-argon` family covers Argon, including its allowlist-only
-`-cyber-permissive` variant. The `gemini-3.8-flash` family covers 3.8 Flash.
-Flash-Lite, TTS, image and Live ids are not matched, and neither are older
-Gemini rows. Those keep the generic `gemini` family. Both families use
-the same worker/chat/persona prompts. They follow the structure of Google's
-Gemini CLI system prompt, which Google sends to every Gemini 3.x model. Both
-families also have image input, parallel tool calls, a 1,048,576-token window
-and a 65,536-token response budget that includes thinking. Argon's window is
-shared by input and output.
+Each Gemini 4 model has a family named after it: `gemini-4-argon`,
+`gemini-4-carbon`, `gemini-4-neon` and `gemini-4-hydrogen`, each including its
+allowlist-only `-cyber-permissive` variant. The `gemini-3.8-flash` family covers
+3.8 Flash. `gemini-4-live`, Flash-Lite, TTS and image ids are not matched, and
+neither are older Gemini rows. Those keep the generic `gemini` family.
 
-Thinking is always on. Effort is `low`, `medium` (default, as at Google), or
-`high`. `minimal` and `thinking_budget` return HTTP 400 on Argon. SRW clamps
-`minimal` and "off" to `low` and never sends a budget. The native Google
-provider sends the level as `thinking_level`. OpenRouter and OpenAI-compatible
-endpoints send their own effort field. Both models ignore temperature, top_p and
-top_k. The families leave top_p and top_k unset and keep temperature at 1.0,
-because the factories always send one.
+All five families use the same worker/chat/persona prompts. They follow the
+structure of Google's Gemini CLI system prompt; Google publishes one prompting
+style for the Gemini 3 and 4 series and no per-model guidance. All five also
+have image input, parallel tool calls, a 1,048,576-token window shared by
+input, thinking and output, and a 65,536-token response budget that includes
+thinking.
 
-Long decode (Argon output past 65,536 tokens through continuation tokens) is
-not wired. A non-streaming direct HTTP request stops at 32,768 output tokens.
-Google asks for thought signatures to be sent back on function-calling turns.
-The native client keeps them within a live turn. A resumed history without
-them can be rejected, as with older Gemini 3 models.
+Thinking is always on. The families differ only in the effort ladder:
 
-In **Settings → Models → Catalog**, add `gemini-4-argon` or `gemini-3.8-flash` with a Google
-provider, or `google/gemini-4-argon` / `google/gemini-3.8-flash` with your
+| Family | Effort levels | Default (as at Google) |
+|---|---|---|
+| `gemini-4-argon`, `gemini-4-carbon`, `gemini-3.8-flash` | `low`, `medium`, `high` | `medium` |
+| `gemini-4-neon`, `gemini-4-hydrogen` | `low`, `medium`, `high`, `xhigh` | `high` |
+
+SRW clamps a level the model lacks to the nearest one below it (`xhigh` on
+Carbon runs as `high`), clamps `minimal` and "off" to `low`, and never sends a
+thinking budget. The native Google provider sends the level as
+`thinking_level`; `xhigh` needs `langchain-google-genai` 4.5.1 or later, and
+with an older client the model runs at `high`. OpenRouter and OpenAI-compatible
+endpoints send their own effort field. The models ignore temperature, top_p and
+top_k, and Google plans to reject them later. The families leave top_p and top_k
+unset and keep temperature at 1.0, because the factories always send one.
+
+Long decode (output past 65,536 tokens through continuation tokens) is not
+wired. On Argon and Carbon, a non-streaming REST request above 32,768 output
+tokens returns HTTP 400 unless it carries a continuation token; Google's SDK
+continues by itself.
+
+Google returns a validation error when a function call is sent back without its
+thought signature. The native client keeps signatures within a live turn. A
+resumed history without them can be rejected, as with older Gemini 3 models.
+OpenRouter accepted tool results without signatures on all four models
+(2026-12-06). Do not run a Gemini 4 tool loop through Google's own
+OpenAI-compatible endpoint: it returns the signature in a field the OpenAI
+client does not send back.
+
+Argon is deprecated on the Gemini API since 2026-12-01. From 2026-12-15 Google
+routes `gemini-4-argon` requests there to Carbon. Vertex and OpenRouter still
+list Argon.
+
+In **Settings → Models → Catalog**, add the model id (for example
+`gemini-4-carbon`) with a Google provider, or `google/gemini-4-carbon` with your
 OpenRouter provider. The family is detected automatically, including
 `openrouter/`, `google/` and `models/` prefixes. Adding the family does not
 create a catalog row. Sources: the
 [Gemini models list](https://ai.google.dev/gemini-api/docs/models), the
-[Argon guide](https://ai.google.dev/gemini-api/docs/generate-content/latest-model),
-and the [3.8 Flash model page](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash).
+[thinking guide](https://ai.google.dev/gemini-api/docs/thinking), the
+[thought signatures guide](https://ai.google.dev/gemini-api/docs/thought-signatures)
+and the [deprecations page](https://ai.google.dev/gemini-api/docs/deprecations).
+
+## MiniMax M4
+
+The `minimax-m4` family covers MiniMax M4 (`MiniMax-M4` on MiniMax's API,
+`minimax/minimax-m4` on OpenRouter). It is settings-only (default prompts):
+MiniMax publishes no prompting guide for M4, and the `minimax` prompt set was
+written for M2.7. M4 takes image and video input and has a 1,000,000-token
+window. MiniMax M3 and M3.1 Flash keep the `minimax-m3` family, and a later
+M4.x id is not matched.
+
+M4 does not share M3's request shape:
+
+- **Reasoning cannot be turned off.** Effort is `low`, `medium`, `high`,
+  `xhigh` or `max` (default, as at MiniMax), sent as `reasoning_effort`. M3's
+  toggle (`thinking.type: disabled`) and effort `none` return HTTP 400 on M4, so
+  SRW sends no `thinking` field and never sends `none`.
+- **Earlier reasoning is sent back** (`replay_reasoning_content: true`).
+  MiniMax asks for the whole assistant message, `reasoning_content` included.
+  Measured through OpenRouter: a 900-token thought on an earlier turn added 901
+  prompt tokens, inside a tool loop and before a later user message.
+- **The response cap is 131,072 tokens**, MiniMax's recommended value;
+  reasoning counts toward it. Above 262,144 the API returns HTTP 400, although
+  OpenRouter lists 524,288.
+- **Structured output goes through a tool call** (`function_calling`).
+  `response_format` is ignored: a strict `json_schema` request came back as
+  prose. `tool_choice` takes `auto` only.
+- **Sampling is fixed** at temperature 1 and top_p 0.95; other values and
+  penalties have no effect.
+
+`reasoning_split: true` is sent as for M3, so thinking arrives in
+`reasoning_content` and not inside the answer. Images are counted at one token
+per 28x28 px after a downscale to 2,016 px on the long side, which matched what
+the API charged for 512, 1,024 and 2,048 px images.
+
+In **Settings → Models → Catalog**, add `MiniMax-M4` on an OpenAI-compatible
+endpoint at `https://api.minimax.io/v1`, or `minimax/minimax-m4` with your
+OpenRouter provider. The family is detected automatically. Sources: MiniMax's
+[Chat Completions reference](https://platform.minimax.io/docs/api-reference/text-chat-openai)
+and [function-call guide](https://platform.minimax.io/docs/guides/text-m3-function-call).
 
 ## DeepSeek V4
 
@@ -1176,7 +1348,11 @@ The `deepseek` family covers DeepSeek V4 Pro and the April and July V4 Flash
 checkpoints, on DeepSeek's own API (`https://api.deepseek.com/v1`, an
 OpenAI-compatible endpoint) or through OpenRouter. Thinking is on by default;
 the reasoning arrives beside the answer as `reasoning_content` and is kept on
-the assistant message.
+the assistant message. Through OpenRouter, the level `none` turns thinking off
+(measured 2026-12-06 on `deepseek/deepseek-v4.1-flash`: 41 reasoning tokens
+with no level sent, none with `none`). On DeepSeek's own API `none` sends no
+level and thinking stays on; what that API takes to turn it off has not been
+checked.
 
 V4.1 Flash takes images, so it has its own family, `deepseek-v4.1-flash`: the
 `deepseek` entry with `multimodal: true`. DeepSeek's API serves it as
@@ -1205,10 +1381,21 @@ SRW wrote itself is sent with an empty `reasoning_content`.
 The reasoning sent back counts as input tokens. A job or an expert turns it off
 with `llm.replay_reasoning_content: false`. The setting can only be turned off
 this way, not on: a family without it never gets the field. OpenRouter documents
-`reasoning_content` as an alias of its own `reasoning` field on input. Other
-families whose providers ask for the same (Kimi K3, Qwen with
-`preserve_thinking`, GLM with `clear_thinking: false`, MiniMax) do not have the
-setting yet; each needs one live check first.
+`reasoning_content` as an alias of its own `reasoning` field on input.
+
+Since 2026-12-06 `glm-5.3`, `glm-5.3-flash` (see Z.ai GLM-5.3 above) and `gemma`
+have the setting too. Gemma 4's chat template keeps the thoughts after the last
+user message and drops older ones itself, as Google asks: thoughts "must NOT be
+removed between the function calls" of one turn. So the family also sets
+`replay_reasoning_scope: current_turn`: only the assistant turns after the last
+user message get their reasoning back, and only those are counted, because the
+template renders nothing else. vLLM reads `reasoning_content` and `reasoning`
+alike (measured on vLLM serving gemma-4-26B-A4B-it). `qwen3.8-27b`,
+`minimax-m4` and `glm-5.4` have the setting since 2026-12-06 as well (see their
+sections).
+Other families whose providers ask for the same (Kimi K3, Qwen3.8 Max, older
+GLM models, MiniMax M3 and M2.7) do not have the setting yet; each needs one
+live check first.
 
 The family also sets `send_max_tokens: true`: the output cap goes out as
 `max_tokens`. The client library sends it as `max_completion_tokens`, and

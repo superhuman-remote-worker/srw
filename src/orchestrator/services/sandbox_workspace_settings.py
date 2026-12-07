@@ -13,6 +13,7 @@ from datetime import datetime
 import json
 import math
 import os
+import unicodedata
 from typing import Any, Literal
 from uuid import UUID
 
@@ -411,6 +412,36 @@ def definite_admission_refusal_status(exc: BaseException) -> int | None:
     ):
         return status
     return None
+
+
+_ADMISSION_REFUSAL_REASON_MAX_CHARS = 300
+
+
+def admission_refusal_reason(exc: BaseException) -> str:
+    """The cluster's own words for a refusal: its Status ``message``, else ``reason``.
+
+    Control characters become spaces and the text is cut to 300 characters,
+    so it can be stored on the creation as it is. ``""`` without a body.
+    """
+    body = getattr(exc, "body", None)
+    if isinstance(body, (bytes, bytearray)):
+        body = body.decode("utf-8", "replace")
+    try:
+        parsed = json.loads(body or "")
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    text = parsed.get("message")
+    if not isinstance(text, str) or not text:
+        text = parsed.get("reason")
+    if not isinstance(text, str):
+        return ""
+    cleaned = "".join(
+        " " if unicodedata.category(character) == "Cc" else character
+        for character in text
+    )
+    return cleaned[:_ADMISSION_REFUSAL_REASON_MAX_CHARS]
 
 
 def pod_admission_rejection(exc: BaseException) -> str | None:

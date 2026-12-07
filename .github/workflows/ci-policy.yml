@@ -49,3 +49,23 @@ jobs:
         run: pip install 'pyyaml>=6.0'
       - name: Check runner-routing policy
         run: python scripts/check_ci_runners.py
+
+  # Outside contributions carry a Signed-off-by line on every commit (the DCO,
+  # CONTRIBUTING.md "Licence and sign-off"). A pull request from a branch of
+  # this repository is a maintainer's own, such as a release from develop to
+  # main, and is not asked for one. HEAD is GitHub's merge of the base (first
+  # parent) and the pull request (second parent), so HEAD^1..HEAD^2 is exactly
+  # what the pull request adds, however far the base has moved since.
+  dco:
+    name: DCO sign-off
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check that every commit is signed off
+        run: python3 scripts/check_dco.py 'HEAD^1' 'HEAD^2'

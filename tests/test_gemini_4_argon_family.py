@@ -1,4 +1,5 @@
-"""Gemini 4 Argon and Gemini 3.8 Flash config, prompts, and offline requests."""
+"""Gemini 4 (Argon, Carbon, Neon, Hydrogen) and Gemini 3.8 Flash config, prompts,
+and offline requests."""
 
 import json
 
@@ -13,7 +14,17 @@ from shared.runtime.core import loader
 from shared.runtime.core.model_registry import family_of
 from shared.runtime.llm import reasoning_chat
 
-_NEW_FAMILIES = {"gemini-4-argon", "gemini-3.8-flash"}
+_NEW_FAMILIES = {
+    "gemini-4-argon",
+    "gemini-4-carbon",
+    "gemini-4-neon",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+}
+#: Argon's ladder (low|medium|high, default medium) and the Neon/Hydrogen one
+#: (adds xhigh, default high).
+_MEDIUM_DEFAULT = ["gemini-4-argon", "gemini-4-carbon", "gemini-3.8-flash"]
+_HIGH_DEFAULT = ["gemini-4-neon", "gemini-4-hydrogen"]
 
 
 @pytest.mark.parametrize("prefix", ["", "google/", "models/", "openrouter/google/"])
@@ -24,6 +35,15 @@ _NEW_FAMILIES = {"gemini-4-argon", "gemini-3.8-flash"}
         ("Gemini-4-Argon", "gemini-4-argon"),
         ("gemini-4-argon-cyber-permissive", "gemini-4-argon"),
         ("gemini-4-argon:batch", "gemini-4-argon"),
+        ("gemini-4-carbon", "gemini-4-carbon"),
+        ("Gemini-4-Carbon", "gemini-4-carbon"),
+        ("gemini-4-carbon-cyber-permissive", "gemini-4-carbon"),
+        ("gemini-4-carbon:batch", "gemini-4-carbon"),
+        ("gemini-4-neon", "gemini-4-neon"),
+        ("gemini-4-neon-cyber-permissive", "gemini-4-neon"),
+        ("gemini-4-neon-20261118", "gemini-4-neon"),
+        ("gemini-4-hydrogen", "gemini-4-hydrogen"),
+        ("gemini-4-hydrogen:batch", "gemini-4-hydrogen"),
         ("gemini-3.8-flash", "gemini-3.8-flash"),
         ("gemini-3.8-flash-preview-09-2026", "gemini-3.8-flash"),
         ("gemini-3.8-flash:batch", "gemini-3.8-flash"),
@@ -48,6 +68,13 @@ def test_detectors_claim_the_new_models(prefix, model, family):
         "gemini-3.8-live",
         "gemini-3.80-flash",
         "gemini-4-argonx",
+        "gemini-4-neonx",
+        "gemini-4-carbon.5",
+        # Live API only: no synchronous request, no structured output.
+        "gemini-4-live",
+        "gemini-4-live-translate",
+        # An element Google has not shipped stays unread.
+        "gemini-4-helium",
     ],
 )
 def test_older_and_sibling_ids_stay_generic(prefix, model):
@@ -63,7 +90,8 @@ def test_rolling_alias_is_not_claimed():
 
 
 def test_discovery_flags_gemini_4_as_vision():
-    assert "vision" in _capabilities_from_model_id("gemini-4-argon")
+    for model in ("argon", "carbon", "neon", "hydrogen"):
+        assert "vision" in _capabilities_from_model_id(f"gemini-4-{model}")
     assert "vision" in _capabilities_from_model_id("gemini-3.8-flash")
 
 
@@ -83,13 +111,27 @@ def _load(tmp_path, model, *, role="worker_base", **overrides):
 
 
 @pytest.mark.parametrize(
-    "model",
-    ["gemini-4-argon", "gemini-3.8-flash", "openrouter/google/gemini-3.8-flash"],
+    "model,effort,options",
+    [
+        ("gemini-4-argon", "medium", ["low", "medium", "high"]),
+        ("gemini-4-carbon", "medium", ["low", "medium", "high"]),
+        ("openrouter/google/gemini-4-carbon", "medium", ["low", "medium", "high"]),
+        ("gemini-3.8-flash", "medium", ["low", "medium", "high"]),
+        ("openrouter/google/gemini-3.8-flash", "medium", ["low", "medium", "high"]),
+        # Neon and Hydrogen: Google's default is high, and they take xhigh.
+        ("gemini-4-neon", "high", ["low", "medium", "high", "xhigh"]),
+        ("gemini-4-hydrogen", "high", ["low", "medium", "high", "xhigh"]),
+        (
+            "openrouter/google/gemini-4-hydrogen",
+            "high",
+            ["low", "medium", "high", "xhigh"],
+        ),
+    ],
 )
 @pytest.mark.parametrize("role", ["worker_base", "session_base"])
-def test_loaded_defaults_and_prompts(tmp_path, model, role):
+def test_loaded_defaults_and_prompts(tmp_path, model, effort, options, role):
     config = _load(tmp_path, model, role=role)
-    assert config.llm.reasoning_level == "medium"
+    assert config.llm.reasoning_level == effort
     assert config.llm.temperature == 1.0
     # Both models ignore sampling parameters; the generic gemini block's
     # top_p/top_k must not leak in.
@@ -104,7 +146,7 @@ def test_loaded_defaults_and_prompts(tmp_path, model, role):
     assert config.limits.model_max_context_tokens == 1048576
     assert config.limits.context_threshold_tokens == int(1048576 * 0.8)
     cap = loader.reasoning_capability(config.llm.model)
-    assert cap["options"] == ["low", "medium", "high"]
+    assert cap["options"] == options
     assert cap["default"] == config.llm.reasoning_level
 
     prompt = loader.get_phase_system_prompt(
@@ -154,7 +196,7 @@ def _native_generation_config(tmp_path, model, **overrides):
     return request["config"].model_dump(exclude_none=True)
 
 
-@pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-3.8-flash"])
+@pytest.mark.parametrize("model", _MEDIUM_DEFAULT)
 @pytest.mark.parametrize(
     "requested,expected",
     [
@@ -183,6 +225,99 @@ def test_native_request_sends_thinking_level(tmp_path, model, requested, expecte
     assert gen["max_output_tokens"] == 65536
 
 
+def _client_takes_xhigh() -> bool:
+    """langchain-google-genai knows thinking level xhigh from 4.5.1 on."""
+    from langchain_google_genai import ChatGoogleGenerativeAI
+
+    try:
+        ChatGoogleGenerativeAI(
+            model="gemini-4-neon", google_api_key="fixture-key", thinking_level="xhigh"
+        )
+    except ValueError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("model", _HIGH_DEFAULT)
+@pytest.mark.parametrize(
+    "requested,expected",
+    [
+        (None, "HIGH"),  # the family default, also Google's for these two
+        ("minimal", "LOW"),  # refused by both models
+        ("low", "LOW"),
+        ("medium", "MEDIUM"),
+        ("high", "HIGH"),
+        ("xhigh", "XHIGH"),
+        ("max", "XHIGH"),
+        ("off", "LOW"),  # thinking cannot be disabled
+        ("none", None),  # no level sent; the provider default applies
+    ],
+)
+def test_native_request_sends_xhigh_to_neon_and_hydrogen(
+    tmp_path, model, requested, expected
+):
+    if expected == "XHIGH" and not _client_takes_xhigh():
+        # A client before 4.5.1 refuses the level; the factory then runs the
+        # model at high instead of failing the job.
+        expected = "HIGH"
+    overrides = {} if requested is None else {"reasoning_level": requested}
+    gen = _native_generation_config(tmp_path, model, **overrides)
+    thinking = gen["thinking_config"]
+    assert thinking["include_thoughts"] is True
+    level = thinking.get("thinking_level")
+    sent = getattr(level, "value", level)
+    assert (sent.upper() if sent is not None else None) == expected
+    assert "thinking_budget" not in thinking
+    assert "top_p" not in gen
+    assert "top_k" not in gen
+    assert gen["max_output_tokens"] == 65536
+
+
+def test_native_client_without_xhigh_runs_at_high(tmp_path, monkeypatch):
+    """An older client must not fail the job over a level it does not know."""
+    import langchain_google_genai
+
+    built = []
+
+    class OlderClient:
+        def __init__(self, **kwargs):
+            if kwargs.get("thinking_level") == "xhigh":
+                raise ValueError("Input should be 'minimal', 'low', 'medium' or 'high'")
+            built.append(kwargs)
+
+    monkeypatch.setattr(langchain_google_genai, "ChatGoogleGenerativeAI", OlderClient)
+    config = _load(
+        tmp_path,
+        "gemini-4-neon",
+        provider="google",
+        api_key="fixture-key",
+        max_retries=0,
+        reasoning_level="xhigh",
+    )
+    loader.create_llm(config.llm, limits=config.limits)
+    assert [kwargs["thinking_level"] for kwargs in built] == ["high"]
+
+
+def test_native_client_refusal_for_another_reason_is_raised(tmp_path, monkeypatch):
+    import langchain_google_genai
+
+    class BrokenClient:
+        def __init__(self, **kwargs):
+            raise ValueError("unrelated refusal")
+
+    monkeypatch.setattr(langchain_google_genai, "ChatGoogleGenerativeAI", BrokenClient)
+    config = _load(
+        tmp_path,
+        "gemini-4-neon",
+        provider="google",
+        api_key="fixture-key",
+        max_retries=0,
+        reasoning_level="high",
+    )
+    with pytest.raises(ValueError, match="unrelated refusal"):
+        loader.create_llm(config.llm, limits=config.limits)
+
+
 @pytest.mark.parametrize(
     "model", ["gemini-3.5-flash", "gemini-2.5-flash", "models/gemini-2.5-flash"]
 )
@@ -196,24 +331,30 @@ def test_native_request_leaves_older_gemini_without_a_level(tmp_path, model):
 @pytest.mark.parametrize("mode", ["sync", "async"])
 @pytest.mark.parametrize("provider", ["openai", "openrouter"])
 @pytest.mark.parametrize(
-    "requested,expected",
+    "name,requested,expected",
     [
-        ("low", "low"),
-        ("medium", "medium"),
-        ("high", "high"),
-        ("max", "high"),
-        ("none", None),
+        ("gemini-3.8-flash", "low", "low"),
+        ("gemini-3.8-flash", "medium", "medium"),
+        ("gemini-3.8-flash", "high", "high"),
+        ("gemini-3.8-flash", "max", "high"),
+        ("gemini-3.8-flash", "none", None),
+        # Carbon follows Argon's ladder: xhigh is not a level it has.
+        ("gemini-4-carbon", "xhigh", "high"),
+        ("gemini-4-carbon", "minimal", "low"),
+        # Neon and Hydrogen take xhigh; max clamps down to it.
+        ("gemini-4-neon", "xhigh", "xhigh"),
+        ("gemini-4-neon", "max", "xhigh"),
+        ("gemini-4-hydrogen", "xhigh", "xhigh"),
+        ("gemini-4-hydrogen", "minimal", "low"),
     ],
 )
 @pytest.mark.asyncio
 async def test_serialized_request(
-    tmp_path, monkeypatch, mode, provider, requested, expected
+    tmp_path, monkeypatch, mode, provider, name, requested, expected
 ):
     """Exercise the real SDK through offline HTTP; no provider acceptance claim."""
     captured = []
-    wire_model = (
-        "google/gemini-3.8-flash" if provider == "openrouter" else "gemini-3.8-flash"
-    )
+    wire_model = f"google/{name}" if provider == "openrouter" else name
 
     def respond(request):
         captured.append(json.loads(request.content))
@@ -256,9 +397,7 @@ async def test_serialized_request(
     monkeypatch.setattr(reasoning_chat, "count_request_tokens", lambda *a, **kw: 10)
     config = _load(
         tmp_path,
-        "openrouter/google/gemini-3.8-flash"
-        if provider == "openrouter"
-        else "gemini-3.8-flash",
+        f"openrouter/google/{name}" if provider == "openrouter" else name,
         provider=provider,
         api_key="fixture-key",
         base_url="https://gemini-fixture.invalid/v1",

@@ -217,6 +217,9 @@ def _workspace_authority_deps() -> (
                 main.app.state.resources,
             )
         ),
+        preflight_timeout_seconds=lambda: (
+            main.app.state.resources.settings.dispatch_preflight_timeout_seconds
+        ),
     )
 
 
@@ -4486,6 +4489,13 @@ LATE_BINDING_TABLE = [
             "workspace_runtime_unchanged_before_delivery",
         ),
         _PREP.job_workspace_authority_dependencies,
+    ),
+    (
+        _workspace_authority_deps,
+        "preflight_timeout_seconds",
+        _SETTING,
+        "dispatch_preflight_timeout_seconds",
+        None,
     ),
     (_dispatch_credential_deps, "store", _RESOURCE, "postgres_db", None),
     (_dispatch_credential_deps, "logger", _OWNER, (_PREP, "logger"), None),

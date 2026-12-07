@@ -4,6 +4,8 @@ import asyncio
 import base64
 import hashlib
 import io
+import os
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -15,8 +17,11 @@ import pytest
 from orchestrator.services.snapshot_service import (
     CREDENTIAL_EXCLUDE_PATTERNS,
     SnapshotService,
+    _may_record_failure,
     _read_stream_tail,
     _snapshot_tar_pipeline,
+    _tool_error_lines,
+    snapshot_tmp_dir,
 )
 
 
@@ -73,6 +78,192 @@ async def test_capture_revalidates_authority_before_context_and_ssh() -> None:
     )
     create.assert_not_awaited()
     service.upload_snapshot.assert_not_awaited()
+
+
+async def _capture_ending_with_status_2(
+    capture_authority, *, previously_available: bool = False
+) -> tuple[bool, SnapshotService]:
+    """A non-strict capture whose SSH child sends a partial archive and ends
+    with status 2; ``_record_capture_failure`` is the real method under a
+    mock that records its awaits."""
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=previously_available)
+    service._set_snapshot_context = AsyncMock()
+    service._record_capture_failure = AsyncMock(wraps=service._record_capture_failure)
+    service.upload_snapshot = AsyncMock(return_value=True)
+    failed = _capture_process(stdout=[b"partial"], returncode=2)
+    with patch(
+        "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+        new=AsyncMock(return_value=failed),
+    ):
+        captured = await service.capture_vm_snapshot(
+            job_id="job-status-2",
+            ssh_host="10.0.0.5",
+            ssh_port=22,
+            capture_authority=capture_authority,
+        )
+    return captured, service
+
+
+@pytest.mark.asyncio
+async def test_a_capture_that_lost_its_authority_records_no_failure(caplog) -> None:
+    from orchestrator.services import snapshot_service
+
+    # Three asks before the spawn (the start, before "capturing", before the
+    # SSH read); the fourth is the failure write's, after the child ended.
+    authority = AsyncMock(side_effect=[True, True, True, False])
+
+    with caplog.at_level("INFO", logger=snapshot_service.logger.name):
+        captured, service = await _capture_ending_with_status_2(authority)
+
+    assert captured is False
+    service._set_snapshot_context.assert_awaited_once_with(
+        "job-status-2", {"status": "capturing"}, entity_type="jobs"
+    )
+    service._record_capture_failure.assert_not_awaited()
+    assert authority.await_count == 4
+    not_recorded = [
+        record
+        for record in caplog.records
+        if "not recorded: the capture is no longer the authority" in record.getMessage()
+    ]
+    assert [(r.levelname, r.getMessage()) for r in not_recorded] == [
+        (
+            "INFO",
+            "Snapshot failure of job job-status-2 not recorded: the capture "
+            "is no longer the authority",
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_capture_that_keeps_its_authority_records_its_failure() -> None:
+    authority = AsyncMock(return_value=True)
+
+    captured, service = await _capture_ending_with_status_2(authority)
+
+    assert captured is False
+    service._record_capture_failure.assert_awaited_once_with(
+        "job-status-2",
+        "SSH tar/zstd failed (rc=2)",
+        entity_type="jobs",
+        previously_available=False,
+    )
+    assert authority.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_a_capture_without_an_authority_records_its_failure_as_before() -> None:
+    captured, service = await _capture_ending_with_status_2(None)
+
+    assert captured is False
+    service._record_capture_failure.assert_awaited_once_with(
+        "job-status-2",
+        "SSH tar/zstd failed (rc=2)",
+        entity_type="jobs",
+        previously_available=False,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_capture_that_lost_its_authority_deliberately_does_not_hand_an_earlier_snapshot_back() -> (
+    None
+):
+    # Deliberate: writing `available` over the record of whoever took over
+    # could claim an archive that a delete removed.
+    authority = AsyncMock(side_effect=[True, True, True, False])
+
+    captured, service = await _capture_ending_with_status_2(
+        authority, previously_available=True
+    )
+
+    assert captured is False
+    service._record_capture_failure.assert_not_awaited()
+    service._set_snapshot_context.assert_awaited_once_with(
+        "job-status-2", {"status": "capturing"}, entity_type="jobs"
+    )
+    assert authority.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_a_capture_whose_authority_cannot_be_asked_warns_and_records_no_failure(
+    caplog,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    broke = RuntimeError("authority read broke")
+    authority = AsyncMock(side_effect=[True, True, True, broke])
+
+    with caplog.at_level("INFO", logger=snapshot_service.logger.name):
+        captured, service = await _capture_ending_with_status_2(authority)
+
+    assert captured is False
+    service._record_capture_failure.assert_not_awaited()
+    service._set_snapshot_context.assert_awaited_once_with(
+        "job-status-2", {"status": "capturing"}, entity_type="jobs"
+    )
+    not_asked = [r for r in caplog.records if "could not be asked" in r.getMessage()]
+    assert [(r.levelname, r.getMessage()) for r in not_asked] == [
+        (
+            "WARNING",
+            "Snapshot failure for job job-status-2 not recorded: its capture's "
+            "authority could not be asked",
+        )
+    ]
+    assert not_asked[0].exc_info is not None
+    assert not_asked[0].exc_info[1] is broke
+    assert not [
+        r for r in caplog.records if "no longer the authority" in r.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_strict_refusal_that_lost_its_authority_records_no_failure() -> None:
+    service = SnapshotService()
+    service._available = True
+    service._set_snapshot_context = AsyncMock()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    create = AsyncMock(side_effect=AssertionError("strict pin precedes SSH"))
+    # True at the start; False when the refusal's failure write asks.
+    authority = AsyncMock(side_effect=[True, False])
+
+    with patch(
+        "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+        new=create,
+    ):
+        captured = await service.capture_vm_snapshot(
+            job_id="terminal-thread",
+            ssh_host="10.0.0.5",
+            ssh_port=30022,
+            source_type="pod",
+            entity_type="threads",
+            expected_host_key_fingerprint=None,
+            strict_terminal=True,
+            capture_authority=authority,
+        )
+
+    assert captured is False
+    service._set_snapshot_context.assert_not_awaited()
+    assert authority.await_count == 2
+    # The refusal comes before any file or process: nothing to clean up.
+    create.assert_not_awaited()
+    service.upload_snapshot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_authority_that_raises_forbids_the_failure_write() -> None:
+    async def may_record(authority) -> bool:
+        return await _may_record_failure(
+            authority, entity_type="threads", entity_id="thread-1"
+        )
+
+    assert await may_record(None) is True
+    assert await may_record(AsyncMock(return_value=True)) is True
+    assert await may_record(AsyncMock(return_value=False)) is False
+    assert await may_record(AsyncMock(side_effect=RuntimeError("read broke"))) is False
+    with pytest.raises(asyncio.CancelledError):
+        await may_record(AsyncMock(side_effect=asyncio.CancelledError()))
 
 
 @pytest.mark.asyncio
@@ -295,6 +486,116 @@ def test_strict_archive_round_trip_preserves_git_objects_and_repo_state(
         restored_repo = next(restored.rglob("repos/project/state.txt"))
         assert restored_git.read_bytes() == b"durable-git-object"
         assert restored_repo.read_text(encoding="utf-8") == "undo-authority"
+
+
+def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    """Real Git, untouched by this machine's own Git configuration."""
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": str(cwd),
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "LC_ALL": "C",
+    }
+    return subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=SRW test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "init.defaultBranch=main",
+            *args,
+        ],
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+
+
+@pytest.mark.skipif(
+    not all(shutil.which(tool) for tool in ("tar", "zstd", "git")),
+    reason="needs tar, zstd and git",
+)
+def test_strict_round_trip_keeps_uncommitted_and_ignored_files(tmp_path: Path) -> None:
+    """A strict job-end archive gives back the working tree as the job left
+    it: uncommitted changes, ignored files and the checkouts under ``repos/``,
+    with a repository Git can read."""
+    # The pipeline excludes /tmp/*, so the fixture lives under the home folder.
+    with tempfile.TemporaryDirectory(
+        prefix="snapshot-worktree-", dir=Path.home()
+    ) as root:
+        home = Path(root) / "agent-host"
+        workspace = home / "workspace"
+        workspace.mkdir(parents=True)
+        files = {
+            "committed.txt": b"committed and unchanged\n",
+            "notes.txt": b"changed after the last commit\n",
+            "build/output.log": b"ignored build output\n",
+            "repos/x/state.txt": b"a checkout's own file\n",
+        }
+        assert _git("init", "-q", cwd=workspace).returncode == 0
+        (workspace / ".gitignore").write_text("build/\nrepos/\n", encoding="utf-8")
+        (workspace / "committed.txt").write_bytes(files["committed.txt"])
+        (workspace / "notes.txt").write_bytes(b"as committed\n")
+        assert _git("add", ".", cwd=workspace).returncode == 0
+        assert _git("commit", "-q", "-m", "base", cwd=workspace).returncode == 0
+        (workspace / "notes.txt").write_bytes(files["notes.txt"])
+        (workspace / "build").mkdir()
+        (workspace / "build" / "output.log").write_bytes(files["build/output.log"])
+        checkout = workspace / "repos" / "x"
+        checkout.mkdir(parents=True)
+        assert _git("init", "-q", cwd=checkout).returncode == 0
+        (checkout / "state.txt").write_bytes(files["repos/x/state.txt"])
+        assert _git("add", "state.txt", cwd=checkout).returncode == 0
+        assert _git("commit", "-q", "-m", "checkout", cwd=checkout).returncode == 0
+        archive = tmp_path / "workspace.tar.zst"
+
+        command = _snapshot_tar_pipeline([str(home)], strict_terminal=True)
+        with archive.open("wb") as output:
+            completed = subprocess.run(
+                ["bash", "-c", command],
+                stdout=output,
+                stderr=subprocess.PIPE,
+                check=False,
+            )
+        assert completed.returncode == 0, completed.stderr.decode(errors="replace")
+
+        restored = tmp_path / "restored"
+        restored.mkdir()
+        extracted = subprocess.run(
+            [
+                "bash",
+                "-o",
+                "pipefail",
+                "-c",
+                f"zstd -dc -- {archive} | tar -xf - -C {restored}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        assert extracted.returncode == 0, extracted.stderr.decode(errors="replace")
+
+    restored_workspace = next(
+        path.parent
+        for path in restored.rglob("workspace/.git")
+        if path.parent.name == "workspace"
+    )
+    for name, content in files.items():
+        assert (restored_workspace / name).read_bytes() == content, name
+    assert (restored_workspace / "repos" / "x" / ".git").is_dir()
+
+    status = _git("status", "--porcelain", cwd=restored_workspace)
+    assert status.returncode == 0, status.stderr.decode(errors="replace")
+    assert status.stdout.decode().splitlines() == [" M notes.txt"]
+    fsck = _git("fsck", cwd=restored_workspace)
+    assert fsck.returncode == 0, fsck.stderr.decode(errors="replace")
+    checkout_fsck = _git("fsck", cwd=restored_workspace / "repos" / "x")
+    assert checkout_fsck.returncode == 0, checkout_fsck.stderr.decode(errors="replace")
 
 
 def test_strict_archive_omits_connector_credentials_and_keeps_user_ssh(
@@ -877,3 +1178,694 @@ def test_every_mount_start_rewrites_the_excluded_rclone_files(auth_type) -> None
     if auth_type != "basic":
         token = script.index(f"cat > {state.token_path} <<")
         assert mkdir < token < create
+
+
+def test_strict_pipeline_reports_the_file_tar_could_not_read() -> None:
+    command = _snapshot_tar_pipeline(["/nonexistent-srw-path"], strict_terminal=True)
+    completed = subprocess.run(
+        ["bash", "-c", command], capture_output=True, check=False, timeout=30
+    )
+    # The capture accepts a strict archive only when the pipeline as a whole
+    # exits 0 (pipefail); tar's text now reaches the SSH stderr tail.
+    assert completed.returncode != 0
+    assert b"nonexistent-srw-path" in completed.stderr
+
+
+def test_non_strict_pipeline_is_unchanged() -> None:
+    command = _snapshot_tar_pipeline(["/home/agent-host/"], strict_terminal=False)
+    assert "2>/dev/null | zstd -1 -T0" in command
+    assert "--exclude=.git/objects" in command
+    assert not command.startswith("bash")
+
+
+def test_snapshot_tmp_dir(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("SNAPSHOT_TMPDIR", raising=False)
+    assert snapshot_tmp_dir() is None
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", str(tmp_path))
+    assert snapshot_tmp_dir() == str(tmp_path)
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", str(tmp_path / "missing"))
+    assert snapshot_tmp_dir() is None
+
+
+@pytest.mark.asyncio
+async def test_capture_archive_is_written_under_the_snapshot_tmp_dir(
+    monkeypatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", str(tmp_path))
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    calls: list[dict] = []
+    real = tempfile.NamedTemporaryFile
+
+    def recorder(*args, **kwargs):
+        calls.append(kwargs)
+        return real(*args, **kwargs)
+
+    failed = _capture_process(stdout=[], returncode=255)
+    with (
+        patch("tempfile.NamedTemporaryFile", new=recorder),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=failed),
+        ),
+    ):
+        await service.capture_vm_snapshot(
+            job_id="job-tmpdir", ssh_host="10.0.0.5", ssh_port=22, source_type="vm"
+        )
+
+    assert calls and calls[0]["dir"] == str(tmp_path)
+
+
+def test_tool_error_lines_keep_only_tar_and_zstd() -> None:
+    tail = (
+        b"Warning: Permanently added '10.42.0.7' (ED25519) to known hosts.\n"
+        b"ssh: connect to host 10.42.0.7 port 22: Connection refused\n"
+        b"tar: /home/agent-host/x: Cannot open: Permission denied\n"
+        b"  zstd: error 70 : Write error\n"
+    )
+    assert _tool_error_lines(tail) == (
+        "tar: /home/agent-host/x: Cannot open: Permission denied\n"
+        "  zstd: error 70 : Write error"
+    )
+
+
+def test_tool_error_lines_edge_cases() -> None:
+    assert _tool_error_lines(b"ssh: nope\nWarning: x\n") == ""
+    many = b"".join(b"tar: file%05d: Cannot open\n" % i for i in range(300))
+    out = _tool_error_lines(many)
+    expected = "\n".join(line for line in many.decode().splitlines()).encode()[-2048:]
+    assert out.encode() == expected
+    assert len(out.encode()) == 2048
+    assert _tool_error_lines(b"tar: a\x00b\n") == "tar: ab"
+
+
+async def _failed_capture(*, strict: bool, stderr: bytes) -> dict:
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    failed = _capture_process(stdout=[b"partial"], returncode=2)
+    failed.stderr.read = AsyncMock(side_effect=[stderr, b""])
+    scan, fingerprint = _host_key_scan_process()
+    with patch(
+        "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+        new=AsyncMock(side_effect=[scan, failed] if strict else [failed]),
+    ):
+        kwargs = (
+            dict(
+                source_type="pod",
+                entity_type="threads",
+                expected_host_key_fingerprint=fingerprint,
+                strict_terminal=True,
+            )
+            if strict
+            else dict(source_type="vm")
+        )
+        captured = await service.capture_vm_snapshot(
+            job_id="terminal-thread", ssh_host="10.0.0.5", ssh_port=22, **kwargs
+        )
+    assert captured is False
+    return service._set_snapshot_context.await_args_list[-1].args[1]
+
+
+_MIXED_STDERR = (
+    b"ssh: connect to host 10.0.0.5 port 22: Connection reset\n"
+    b"tar: /home/agent-host/secret: Cannot open: EACCES\n"
+)
+
+
+@pytest.mark.asyncio
+async def test_strict_capture_failure_stores_tars_lines_and_no_ssh_line() -> None:
+    stored = await _failed_capture(strict=True, stderr=_MIXED_STDERR)
+    assert stored["status"] == "capture_failed"
+    assert stored["error"] == (
+        "SSH tar/zstd failed (rc=2): tar: /home/agent-host/secret: Cannot open: EACCES"
+    )
+    assert "ssh:" not in stored["error"]
+
+
+@pytest.mark.asyncio
+async def test_strict_capture_failure_without_tool_lines_keeps_old_text() -> None:
+    stored = await _failed_capture(strict=True, stderr=b"ssh: broken\n")
+    assert stored["error"] == "SSH tar/zstd failed (rc=2)"
+
+
+@pytest.mark.asyncio
+async def test_non_strict_capture_failure_stores_the_old_text() -> None:
+    stored = await _failed_capture(strict=False, stderr=_MIXED_STDERR)
+    assert stored["error"] == "SSH tar/zstd failed (rc=2)"
+
+
+def test_unusable_snapshot_tmp_dir_warns_once(monkeypatch, tmp_path, caplog) -> None:
+    from orchestrator.services import snapshot_service
+
+    monkeypatch.setattr(snapshot_service, "_warned_tmp_dirs", set())
+    missing = str(tmp_path / "missing")
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", missing)
+    with caplog.at_level("WARNING", logger=snapshot_service.logger.name):
+        assert snapshot_tmp_dir() is None
+        assert snapshot_tmp_dir() is None
+    warnings = [r for r in caplog.records if missing in r.getMessage()]
+    assert len(warnings) == 1
+    caplog.clear()
+    monkeypatch.delenv("SNAPSHOT_TMPDIR")
+    with caplog.at_level("WARNING", logger=snapshot_service.logger.name):
+        assert snapshot_tmp_dir() is None
+    monkeypatch.setenv("SNAPSHOT_TMPDIR", "")
+    assert snapshot_tmp_dir() is None
+    assert caplog.records == []
+
+
+async def _plain_capture(**capture_kwargs) -> tuple[str, dict, AsyncMock]:
+    """One non-strict capture with a faked SSH child and a faked upload: the
+    remote command, the manifest handed to the upload, and the mock of the
+    environment collection."""
+
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    create = AsyncMock(return_value=_capture_process(stdout=[b"archive"], returncode=0))
+    environment = AsyncMock(return_value={})
+    with (
+        patch.object(SnapshotService, "_collect_environment_info", environment),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=create,
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "plain-capture", "10.0.0.5", 22, **capture_kwargs
+        )
+    assert captured is True
+    manifest = service.upload_snapshot.await_args.kwargs["manifest"]
+    return create.await_args.args[-1], manifest, environment
+
+
+@pytest.mark.asyncio
+async def test_a_non_strict_pod_capture_archives_the_home_folder_only() -> None:
+    ssh_command, manifest, environment = await _plain_capture(source_type="pod")
+
+    assert " /home/agent-host/ " in ssh_command
+    assert "/usr/local/" not in ssh_command
+    # The mode is unchanged: only the include list narrows.
+    assert "--exclude=.git/objects" in ssh_command
+    assert "--exclude=*/repos/*" in ssh_command
+    assert manifest["captured_paths"] == ["/home/agent-host/"]
+    assert manifest["source_type"] == "pod"
+    assert "strict_terminal" not in manifest
+    environment.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_vm_capture_still_archives_usr_local() -> None:
+    ssh_command, manifest, _ = await _plain_capture()
+
+    assert " /home/agent-host/ /usr/local/ " in ssh_command
+    assert manifest["captured_paths"] == ["/home/agent-host/", "/usr/local/"]
+    assert manifest["source_type"] == "vm"
+
+
+@pytest.mark.asyncio
+async def test_a_docker_capture_still_archives_usr_local() -> None:
+    ssh_command, manifest, _ = await _plain_capture(source_type="container")
+
+    assert " /home/agent-host/ /usr/local/ " in ssh_command
+    assert manifest["captured_paths"] == ["/home/agent-host/", "/usr/local/"]
+    assert manifest["source_type"] == "container"
+
+
+class _WatchedArchive:
+    """The capture's archive file with an observable ``write``; it also
+    records the thread that opened it and the thread that closed it."""
+
+    def __init__(self, real, on_write) -> None:
+        self._real = real
+        self._on_write = on_write
+        self.errors: list[BaseException] = []
+        self.mode = ""
+        self.opened_by = threading.get_ident()
+        self.closed_by: list[int] = []
+
+    def close(self):
+        self.closed_by.append(threading.get_ident())
+        return self._real.close()
+
+    def __enter__(self):
+        self._real.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self.closed_by.append(threading.get_ident())
+        return self._real.__exit__(*exc)
+
+    def write(self, data):
+        self._on_write()
+        try:
+            return self._real.write(data)
+        except BaseException as exc:
+            self.errors.append(exc)
+            raise
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+def _watched_open(on_write, opened: list):
+    """A stand-in for the module's ``open`` that watches every file opened
+    for writing and appends ``(path, file)`` to ``opened``."""
+
+    def opener(path, mode="r", *args, **kwargs):
+        if "w" not in mode and "+" not in mode and "a" not in mode:
+            return open(path, mode, *args, **kwargs)
+        watched = _WatchedArchive(open(path, mode, *args, **kwargs), on_write)
+        watched.mode = mode
+        opened.append((str(path), watched))
+        return watched
+
+    return opener
+
+
+def _capture_service() -> SnapshotService:
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    return service
+
+
+@pytest.mark.asyncio
+async def test_the_archive_is_not_written_on_the_event_loop_thread() -> None:
+    loop_thread = threading.get_ident()
+    writers: list[int] = []
+    opened: list = []
+    stored: list[bytes] = []
+    service = _capture_service()
+
+    async def upload(**kwargs):
+        stored.append(Path(kwargs["tar_path"]).read_bytes())
+        return True
+
+    service.upload_snapshot = AsyncMock(side_effect=upload)
+    chunks = [b"first-", b"second-", b"third"]
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=_capture_process(stdout=chunks, returncode=0)),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(lambda: writers.append(threading.get_ident()), opened),
+            create=True,
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "job-thread", "10.0.0.5", 22, source_type="pod"
+        )
+
+    assert captured is True
+    assert len(writers) == len(chunks)
+    assert loop_thread not in writers
+    assert stored == [b"first-second-third"]
+    # The open and the close are file work too. On ext4 the close of a file
+    # that was truncated on open starts its writeback in the closing thread,
+    # so the archive is opened without truncating and closed off the loop.
+    assert len(opened) == 1
+    _, archive = opened[0]
+    assert archive.opened_by != loop_thread
+    assert archive.closed_by and loop_thread not in archive.closed_by
+    assert "w" not in archive.mode
+
+
+@pytest.mark.asyncio
+async def test_a_capture_over_the_size_limit_closes_its_archive_off_the_loop(
+    monkeypatch,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    loop_thread = threading.get_ident()
+    opened: list = []
+    service = _capture_service()
+    monkeypatch.setattr(snapshot_service, "_snapshot_archive_max_bytes", lambda: 4)
+    with (
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(
+                return_value=_capture_process(stdout=[b"four", b"more"], returncode=0)
+            ),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(lambda: None, opened),
+            create=True,
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "job-too-large", "10.0.0.5", 22, source_type="pod"
+        )
+
+    assert captured is False
+    path, archive = opened[0]
+    assert archive.closed_by and loop_thread not in archive.closed_by
+    assert not Path(path).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_capture_over_the_size_limit_that_lost_its_authority_records_no_failure(
+    monkeypatch,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    opened: list = []
+    service = _capture_service()
+    monkeypatch.setattr(snapshot_service, "_snapshot_archive_max_bytes", lambda: 4)
+    # Three asks before the spawn; the fourth is the size limit's failure write.
+    authority = AsyncMock(side_effect=[True, True, True, False])
+    with (
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(
+                return_value=_capture_process(stdout=[b"four", b"more"], returncode=0)
+            ),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(lambda: None, opened),
+            create=True,
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "job-too-large",
+            "10.0.0.5",
+            22,
+            source_type="pod",
+            capture_authority=authority,
+        )
+
+    assert captured is False
+    service._set_snapshot_context.assert_awaited_once_with(
+        "job-too-large", {"status": "capturing"}, entity_type="jobs"
+    )
+    assert authority.await_count == 4
+    path, archive = opened[0]
+    assert archive.closed_by
+    assert not Path(path).exists()
+    service.upload_snapshot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_second_cancellation_during_the_cleanup_still_removes_the_archive() -> (
+    None
+):
+    reaping = asyncio.Event()
+    reaped = asyncio.Event()
+    opened: list = []
+
+    async def blocked_read(_size):
+        await asyncio.sleep(3600)
+
+    async def slow_wait():
+        reaping.set()
+        await reaped.wait()
+        return 0
+
+    process = MagicMock()
+    process.returncode = None
+    process.stdout.read = AsyncMock(side_effect=blocked_read)
+    process.stderr.read = AsyncMock(side_effect=[b""])
+    process.wait = AsyncMock(side_effect=slow_wait)
+    process.kill = MagicMock()
+    process.terminate = MagicMock()
+    service = _capture_service()
+
+    with (
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(lambda: None, opened),
+            create=True,
+        ),
+    ):
+        task = asyncio.create_task(
+            service.capture_vm_snapshot("job-twice", "10.0.0.5", 22, source_type="pod")
+        )
+        try:
+            while not opened:
+                await asyncio.sleep(0.01)
+            path, _ = opened[0]
+            task.cancel()
+            await asyncio.wait_for(reaping.wait(), timeout=5)
+            # The capture is reaping its child. Cancel it once more.
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            assert Path(path).exists()
+        finally:
+            reaped.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert not Path(path).exists()
+
+
+@pytest.mark.asyncio
+async def test_a_capture_file_whose_creation_fails_is_removed(tmp_path: Path) -> None:
+    from orchestrator.services import snapshot_service
+
+    path = tmp_path / "created-then-failed"
+
+    def creator(created: list[str]) -> str:
+        path.write_bytes(b"")
+        created.append(str(path))
+        raise OSError(28, "No space left on device")
+
+    with pytest.raises(OSError):
+        await snapshot_service._new_capture_file(creator)
+
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_archive_write_does_not_stop_the_event_loop() -> None:
+    release = threading.Event()
+    state = {"blocked": False, "released_by_the_loop": None}
+
+    def on_write() -> None:
+        if state["blocked"]:
+            return
+        state["blocked"] = True
+        # Only a running event loop can set this. On the loop's own thread
+        # the wait would end by its timeout.
+        state["released_by_the_loop"] = release.wait(timeout=3)
+
+    async def other_work() -> None:
+        while not state["blocked"]:
+            await asyncio.sleep(0.01)
+        release.set()
+
+    service = _capture_service()
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(
+                return_value=_capture_process(stdout=[b"one", b"two"], returncode=0)
+            ),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(on_write, []),
+            create=True,
+        ),
+    ):
+        captured, _ = await asyncio.wait_for(
+            asyncio.gather(
+                service.capture_vm_snapshot(
+                    "job-blocked", "10.0.0.5", 22, source_type="pod"
+                ),
+                other_work(),
+            ),
+            timeout=5,
+        )
+
+    assert captured is True
+    assert state["released_by_the_loop"] is True
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_capture_waits_for_its_write_and_removes_the_archive() -> (
+    None
+):
+    entered = threading.Event()
+    release = threading.Event()
+    opened: list = []
+
+    def on_write() -> None:
+        entered.set()
+        release.wait(timeout=5)
+
+    process = MagicMock()
+    process.returncode = None
+    process.stdout.read = AsyncMock(side_effect=[b"chunk", b""])
+    process.stderr.read = AsyncMock(side_effect=[b""])
+    process.wait = AsyncMock(return_value=0)
+    process.kill = MagicMock()
+    process.terminate = MagicMock()
+    service = _capture_service()
+
+    with (
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.open",
+            new=_watched_open(on_write, opened),
+            create=True,
+        ),
+    ):
+        task = asyncio.create_task(
+            service.capture_vm_snapshot("job-cancel", "10.0.0.5", 22, source_type="pod")
+        )
+        try:
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            # The write is still running in its thread: the capture waits for
+            # it, and the archive is not removed under it.
+            assert not task.done()
+            path, archive = opened[0]
+            assert Path(path).exists()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert archive.errors == []
+    assert not Path(path).exists()
+    process.terminate.assert_called_once_with()
+    process.kill.assert_not_called()
+    assert process.wait.await_count >= 1
+
+
+@pytest.mark.asyncio
+async def test_the_known_hosts_file_is_written_off_the_event_loop() -> None:
+    loop_thread = threading.get_ident()
+    calls: list[tuple[str, int]] = []
+    real = tempfile.NamedTemporaryFile
+
+    def recorder(*args, **kwargs):
+        calls.append((kwargs.get("prefix", ""), threading.get_ident()))
+        return real(*args, **kwargs)
+
+    scan, fingerprint = _host_key_scan_process()
+    capture = _capture_process(stdout=[b"archive"], returncode=0)
+    service = _capture_service()
+    with (
+        patch("tempfile.NamedTemporaryFile", new=recorder),
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(side_effect=[scan, capture]),
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "job-known-hosts",
+            "10.0.0.5",
+            22,
+            source_type="pod",
+            expected_host_key_fingerprint=fingerprint,
+        )
+
+    assert captured is True
+    prefixes = [prefix for prefix, _ in calls]
+    assert any(p.startswith("snapshot_known_hosts_") for p in prefixes), prefixes
+    assert any(p.startswith("snapshot_job-know") for p in prefixes), prefixes
+    assert all(thread != loop_thread for _, thread in calls), calls
+
+
+@pytest.mark.asyncio
+async def test_a_capture_file_created_under_a_cancellation_is_removed(
+    tmp_path: Path,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    entered = threading.Event()
+    release = threading.Event()
+    path = tmp_path / "created-under-cancellation"
+
+    def creator(created: list[str], content: bytes) -> str:
+        path.write_bytes(content)
+        created.append(str(path))
+        entered.set()
+        release.wait(timeout=5)
+        return str(path)
+
+    task = asyncio.create_task(snapshot_service._new_capture_file(creator, b"x"))
+    try:
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        # The creation is still running: nothing is removed under it.
+        assert not task.done()
+        assert path.exists()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # The caller never learned the path, so the file is gone again.
+    assert not path.exists()
+
+
+@pytest.mark.asyncio
+async def test_an_archive_opened_under_a_cancellation_is_closed_again(
+    tmp_path: Path,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    entered = threading.Event()
+    release = threading.Event()
+    opened: list = []
+    path = tmp_path / "archive"
+    path.write_bytes(b"")
+
+    def slow_open(*args, **kwargs):
+        handle = open(*args, **kwargs)
+        opened.append(handle)
+        entered.set()
+        release.wait(timeout=5)
+        return handle
+
+    with patch(
+        "orchestrator.services.snapshot_service.open", new=slow_open, create=True
+    ):
+        task = asyncio.create_task(snapshot_service._open_capture_file(str(path)))
+        try:
+            while not entered.is_set():
+                await asyncio.sleep(0.01)
+            task.cancel()
+            await asyncio.sleep(0.05)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert len(opened) == 1 and opened[0].closed

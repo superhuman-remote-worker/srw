@@ -619,6 +619,7 @@ describe('ProjectDetailPageComponent archived read-only settings', () => {
     component.saveSettings();
     component.onRenameProject('Renamed');
     component.toggleProjectMemory(true);
+    component.toggleProjectKnowledgeFeed(true);
     component.onNetworkTierChange('home-allowed');
 
     expect(api.updateProjectFields).not.toHaveBeenCalled();
@@ -730,6 +731,83 @@ describe('ProjectDetailPageComponent project-memory toggle', () => {
         ...override,
         memory: {project_scoped: false, recall_limit: 5},
       },
+    });
+  });
+});
+
+describe('ProjectDetailPageComponent knowledge-feed toggle', () => {
+  // knowledge_injection.enabled in the project's default config: whether this
+  // project's jobs get knowledge-base notes before each model call. The worker
+  // base ships it off (owner decision 2026-12-07); the project layer reaches
+  // jobs only, so sessions keep their own default.
+  function withDefaults(config: Record<string, unknown> | null) {
+    const made = createComponent();
+    (
+      made.component as unknown as {
+        frameworkDefaults: {set: (v: Record<string, unknown> | null) => void};
+      }
+    ).frameworkDefaults.set(config);
+    return made;
+  }
+
+  function withOverride(override: Record<string, unknown> | null) {
+    const made = withDefaults({knowledge_injection: {enabled: false}});
+    made.component.project.set({
+      id: 'project-a',
+      name: 'P',
+      status: 'active',
+      default_config_override: override,
+    } as never);
+    return made;
+  }
+
+  it('shows what the project stores when it stores a value', () => {
+    expect(withOverride({knowledge_injection: {enabled: true}}).component.projectKnowledgeFeed()).toBe(true);
+    expect(withOverride({knowledge_injection: {enabled: false}}).component.projectKnowledgeFeed()).toBe(false);
+  });
+
+  it("falls back to the worker base's value when the project stores none", () => {
+    const {component} = withDefaults({knowledge_injection: {enabled: true}});
+    component.project.set({id: 'project-a', name: 'P', status: 'active', default_config_override: null} as never);
+
+    expect(component.projectKnowledgeFeed()).toBe(true);
+  });
+
+  it('shows off while neither the project nor the worker base is known, as jobs run', () => {
+    const {component} = withDefaults(null);
+    component.project.set({id: 'project-a', name: 'P', status: 'active'} as never);
+
+    expect(component.projectKnowledgeFeed()).toBe(false);
+  });
+
+  it('writes back the override it read with only knowledge_injection.enabled changed', () => {
+    // Same rule as the memory toggle: the GET serves the override redacted and
+    // the PATCH restores secrets only into sections it leaves unchanged, so
+    // every other section goes back exactly as read.
+    const override = {
+      memory: {project_scoped: true, recall_limit: 5},
+      llm: {model: 'openrouter/some-model', base_url: 'https://openrouter.ai/api/v1'},
+      knowledge_injection: {enabled: false, note: 'kept'},
+    };
+    const {api, component} = withOverride(override);
+
+    component.toggleProjectKnowledgeFeed(true);
+
+    expect(api.updateProjectFields).toHaveBeenCalledExactlyOnceWith('project-a', {
+      default_config_override: {
+        ...override,
+        knowledge_injection: {enabled: true, note: 'kept'},
+      },
+    });
+  });
+
+  it('adds the section when the project has no override yet', () => {
+    const {api, component} = withOverride(null);
+
+    component.toggleProjectKnowledgeFeed(true);
+
+    expect(api.updateProjectFields).toHaveBeenCalledExactlyOnceWith('project-a', {
+      default_config_override: {knowledge_injection: {enabled: true}},
     });
   });
 });

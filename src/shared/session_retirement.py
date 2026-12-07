@@ -138,14 +138,28 @@ def unpublished_creation_retirement_authority(value: Any) -> dict[str, Any]:
     It names only the aborted reservation: there is no runtime UID, so no
     shell, resident or process ever needs a stop proof. A Resumed Session's
     refused create also names, under ``retained``, the earlier creation whose
-    PVC soft End kept and the binding that still points at it.
+    PVC soft End kept and the binding that still points at it. A woken
+    Session's refused restore names instead, under ``restored``, the released
+    Pod it replaces, that Pod's settled suspension and the clear the wake
+    wrote for it; its files wait in the snapshot.
     """
 
     fields = {"generation", "reservation_id", "reservation_generation", "namespace"}
-    if not isinstance(value, dict) or set(value) - {"retained"} != fields:
+    if (
+        not isinstance(value, dict)
+        or set(value) - {"retained", "restored"} != fields
+        or {"retained", "restored"} <= set(value)
+    ):
         raise RuntimeError("unpublished creation retirement authority is malformed")
     result = dict(value)
     identities = [(result, ("generation", "reservation_id"))]
+    if "restored" in result:
+        restored = result["restored"]
+        restored_fields = ("replaces_uid", "suspension_intent_id", "clear_intent_id")
+        if not isinstance(restored, dict) or set(restored) != set(restored_fields):
+            raise RuntimeError("unpublished creation retirement authority is malformed")
+        result["restored"] = dict(restored)
+        identities.append((result["restored"], restored_fields))
     if "retained" in result:
         retained = result["retained"]
         retained_fields = (
@@ -390,6 +404,9 @@ def stateless_retirement_authority(
             marker["unpublished_creation"]
         )
         retained = unpublished.get("retained")
+        # A woken Session's refused restore keeps the binding of the Pod it
+        # replaces; the database checks that binding against ``restored``.
+        restored = "restored" in unpublished
         # No Pod was ever accepted, so there is no shell or resident to retire.
         # A Resumed Session keeps the binding of the storage it resumed from.
         if (
@@ -401,12 +418,17 @@ def stateless_retirement_authority(
             or marker["shell_retirement_required"]
             or marker["resident_cleanup_required"]
             or (
-                marker["workspace_generation"] is not None
-                if retained is None
-                else marker["workspace_generation"] != retained["binding_generation"]
+                not restored
+                and (
+                    marker["workspace_generation"] is not None
+                    if retained is None
+                    else marker["workspace_generation"]
+                    != retained["binding_generation"]
+                )
             )
             or (
                 retained is None
+                and not restored
                 and any(
                     marker[field] is not None
                     for field in ("endpoint_generation", "host_key_fingerprint")
@@ -492,6 +514,236 @@ def stateless_retirement_authority(
         ):
             raise RuntimeError("terminal workspace authority changed")
     return marker
+
+
+PENDING_RETIREMENT_NONE = "none"
+PENDING_IDLE_RELEASE = "idle_release"
+PENDING_RETIREMENT_OTHER = "other"
+
+
+def is_idle_release_marker(marker: Any) -> bool:
+    """The pending retirement record has an idle release's shape.
+
+    Its disposition is ``suspended``, its terminal token an exact integer
+    above zero (a release at token 0 could never be cancelled, marked or
+    finished), and ``process_stage_started`` an exact boolean. Reads the
+    record as stored or as parsed. :func:`classify_pending_retirement` (and
+    so the SSH and IDE access module, message admission and the durable
+    event delivery) and the database's own reader
+    :func:`pending_idle_release_marker` decide with it; some other readers of the marker look at its disposition only.
+    """
+    return bool(
+        isinstance(marker, dict)
+        and marker.get("disposition") == "suspended"
+        and type(marker.get("terminal_token")) is int
+        and marker["terminal_token"] > 0
+        and type(marker.get("process_stage_started")) is bool
+    )
+
+
+def classify_pending_retirement(metadata: Any) -> tuple[str, dict[str, Any] | None]:
+    """Whether a Session's pending retirement marker is an idle release's.
+
+    ``(PENDING_RETIREMENT_NONE, None)``: no pending marker.
+    ``(PENDING_IDLE_RELEASE, marker)``: a pending idle release, with the marker
+    as :func:`stateless_retirement_authority` parses it.
+    ``(PENDING_RETIREMENT_OTHER, None)``: any other pending marker: End's or
+    Delete's, one the parser refuses, or a metadata root that is not an object.
+
+    The workspace's status never decides it, but the parser reads more than
+    the marker: the acknowledgement records, the claim-loss ledger and, once
+    a protocol acknowledgement is recorded (past the release's mark), the
+    workspace's binding and record, refusing drift from the attested Pod;
+    such a refusal makes the marker "other".
+
+    The database's reader (:func:`pending_idle_release_marker`, under the
+    thread's row lock) checks the shape only, not the parser, so
+    it accepts a superset. That difference fails closed: where this says
+    "other" and the database says "idle release", SSH answers ``ending``,
+    message admission refuses, no lease is taken and nothing is cancelled,
+    and the release runs to its finish.
+    """
+    try:
+        root = _json_object(metadata)
+    except RuntimeError:
+        return PENDING_RETIREMENT_OTHER, None
+    if (
+        WORKSPACE_RETIREMENT_PENDING_KEY not in root
+        and CLAIM_RETIREMENT_KEY not in root
+    ):
+        return PENDING_RETIREMENT_NONE, None
+    try:
+        marker = stateless_retirement_authority(root)
+    except RuntimeError:
+        return PENDING_RETIREMENT_OTHER, None
+    if marker is None or not is_idle_release_marker(marker):
+        return PENDING_RETIREMENT_OTHER, None
+    return PENDING_IDLE_RELEASE, marker
+
+
+def pending_idle_release_marker(row: Any, terminal_token: Any) -> dict[str, Any] | None:
+    """The pending idle-release marker of a locked thread row at that token.
+
+    None unless the row is a stateless thread in ``suspended`` whose pending
+    retirement marker has an idle release's shape (:func:`is_idle_release_marker`,
+    the check :func:`classify_pending_retirement` also makes) at that exact
+    token. Decides from the marker only, never from the release's record for
+    people. ``row`` carries ``status``, ``execution_lane`` and ``metadata``.
+
+    It does not run the protocol parser that :func:`classify_pending_retirement`
+    runs (its acknowledgement, claim-loss and workspace-drift checks would add
+    refusals to the mark, the cancel, the wake flag and the finish that they
+    do not have), so it accepts a superset of what that classifier calls an
+    idle release. The difference fails closed: where the classifier says
+    "other" and this says "idle release", SSH answers ``ending``, message and
+    event admission refuse, no lease is taken and no connection cancels, and
+    the release runs to its finish.
+    """
+    if row is None or type(terminal_token) is not int or terminal_token <= 0:
+        return None
+    if (
+        str(row["execution_lane"] or "") != "stateless"
+        or str(row["status"] or "") != "suspended"
+    ):
+        return None
+    try:
+        metadata = _json_object(row["metadata"])
+    except RuntimeError:
+        return None
+    marker = metadata.get(CLAIM_RETIREMENT_KEY)
+    if (
+        metadata.get(WORKSPACE_RETIREMENT_PENDING_KEY) is not True
+        or not is_idle_release_marker(marker)
+        or marker["terminal_token"] != terminal_token
+    ):
+        return None
+    return dict(marker)
+
+
+_LOCK_IDLE_RELEASE_THREAD_SQL = (
+    "SELECT status::text AS status, execution_lane, metadata "
+    "FROM threads WHERE id = $1::uuid FOR UPDATE"
+)
+
+
+async def cancel_idle_release_on_conn(
+    conn: Any, thread_id: Any, *, terminal_token: int, reason: str
+) -> bool:
+    """Give an idle release up before its process stage; the Session waits again.
+
+    THE cancel statement: ``PostgresDB.cancel_stateless_thread_idle_release``
+    and the durable event delivery (``shared.persistent_input_delivery``) both
+    run it. It runs in the caller's transaction and takes the thread's row
+    lock (a no-op for a caller that holds it).
+
+    Before its mark the release has touched nothing of the workspace, so the
+    cancel gives back exactly the state the Session would have without a
+    release, whatever the workspace record says by then: it reads only the
+    marker. The queue row stays ``done`` at the release's token, so input
+    admission revives it as for any idle Session. False once the process
+    stage has started (the point of no return), or when no such release is
+    pending (End or Delete took it over).
+    """
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValueError("an idle release cancel names its reason")
+    row = await conn.fetchrow(_LOCK_IDLE_RELEASE_THREAD_SQL, thread_id)
+    marker = pending_idle_release_marker(row, terminal_token)
+    if marker is None or marker["process_stage_started"] is not False:
+        return False
+    updated = await conn.fetchval(
+        """
+        UPDATE threads
+           SET status = 'awaiting_user',
+               metadata = (COALESCE(metadata, '{}'::jsonb)
+                             - '_stateless_workspace_retirement_pending'
+                             - '_stateless_claim_retirement'
+                             - '_stateless_resident_retirement_ack'
+                             - '_stateless_shell_retirement_ack'
+                             - 'idle_release')
+                   || jsonb_build_object(
+                       'last_idle_release', jsonb_build_object(
+                           'release_id',
+                           metadata #> '{idle_release,release_id}',
+                           'outcome', 'cancelled',
+                           'reason', $2::text,
+                           'finished_at', clock_timestamp(),
+                           'durations_ms', '{}'::jsonb))
+         WHERE id = $1::uuid
+           AND execution_lane = 'stateless'
+           AND status = 'suspended'
+        RETURNING id
+        """,
+        thread_id,
+        reason,
+    )
+    return updated is not None
+
+
+async def set_idle_release_wake_on_conn(
+    conn: Any, thread_id: Any, *, terminal_token: int
+) -> bool:
+    """Ask a release past its process stage to wake the Session at finish.
+
+    THE wake-flag write: ``PostgresDB.set_stateless_thread_idle_release_wake``
+    (message admission) and the durable event delivery both run it. It runs
+    in the caller's transaction and takes the thread's row lock. The write
+    repeats the marker's guards, so it never lands on a release End took
+    over.
+    """
+    row = await conn.fetchrow(_LOCK_IDLE_RELEASE_THREAD_SQL, thread_id)
+    marker = pending_idle_release_marker(row, terminal_token)
+    if marker is None or marker["process_stage_started"] is not True:
+        return False
+    if marker.get("wake_after_release") is True:
+        return True
+    updated = await conn.fetchval(
+        """
+        UPDATE threads
+           SET metadata = jsonb_set(
+               metadata,
+               '{_stateless_claim_retirement,wake_after_release}',
+               'true'::jsonb,
+               true)
+         WHERE id = $1::uuid
+           AND execution_lane = 'stateless'
+           AND status = 'suspended'
+           AND metadata #> '{_stateless_workspace_retirement_pending}'
+               = 'true'::jsonb
+           AND metadata #> '{_stateless_claim_retirement,terminal_token}'
+               = to_jsonb($2::bigint)
+           AND metadata #>> '{_stateless_claim_retirement,disposition}'
+               = 'suspended'
+           AND metadata #> '{_stateless_claim_retirement,process_stage_started}'
+               = 'true'::jsonb
+        RETURNING id
+        """,
+        thread_id,
+        terminal_token,
+    )
+    return updated is not None
+
+
+async def keep_input_behind_idle_release_on_conn(
+    conn: Any, thread_id: Any, input_seq: int
+) -> str | None:
+    """Advance only the input counter of a release's fenced queue.
+
+    THE statement that keeps an input behind an idle release past its process
+    stage: message admission and the durable event delivery both run it, with
+    :func:`set_idle_release_wake_on_conn`. No status write and no revive: the
+    release's finish revives the queue for the kept input. The queue's state
+    (``done``), or None when the Session has no fenced queue row.
+    """
+    return await conn.fetchval(
+        """
+        UPDATE run_queue
+           SET input_seq = GREATEST(COALESCE(input_seq, 0), $2::bigint)
+         WHERE unit_id = $1::uuid AND unit_kind = 'session_turn' AND state = 'done'
+        RETURNING state
+        """,
+        thread_id,
+        int(input_seq),
+    )
 
 
 def stateless_retirement_release_authorized(metadata: Any) -> dict[str, Any]:
@@ -587,18 +839,26 @@ def stateless_settled_retirement_authority(
             settled["unpublished_creation"]
         )
         retained = unpublished.get("retained")
+        restored = unpublished.get("restored")
+        # A refused restore's files wait in the snapshot of the Pod it
+        # replaces, whose binding the Session keeps.
+        if restored is not None:
+            expected_backing = (
+                f"k8s-pod:{unpublished['namespace']}:{restored['replaces_uid']}"
+            )
+        elif retained is not None:
+            expected_backing = (
+                f"k8s-pvc:{unpublished['namespace']}:{retained['pvc_uid']}"
+            )
+        else:
+            expected_backing = None
         if (
             "initial_creation" in settled
             or "retained_startup_attention" in settled
             or settled["runtime_incarnation"] is not None
             or settled["terminal_token"] <= 0
-            or settled["snapshot_restore_required"] is not False
-            or backing_id
-            != (
-                None
-                if retained is None
-                else f"k8s-pvc:{unpublished['namespace']}:{retained['pvc_uid']}"
-            )
+            or settled["snapshot_restore_required"] is not (restored is not None)
+            or backing_id != expected_backing
         ):
             raise RuntimeError("settled unpublished creation authority disagrees")
     return settled
@@ -788,8 +1048,11 @@ async def acknowledge_session_claim_quiesced(
             if expected_terminal_token is not None:
                 parsed_retirement = stateless_retirement_authority(metadata)
                 if (
-                    str(thread["status"] or "") != "ended"
-                    or parsed_retirement is None
+                    parsed_retirement is None
+                    # The thread's status is the marker's disposition: ``ended``
+                    # for End, ``suspended`` for an idle release.
+                    or str(thread["status"] or "")
+                    != (parsed_retirement.get("disposition") or "ended")
                     or parsed_retirement["terminal_token"]
                     != int(expected_terminal_token)
                 ):
@@ -1103,6 +1366,9 @@ __all__ = [
     "CLAIM_LOSS_RECEIPTS_KEY",
     "CLAIM_LOSS_RECEIPT_LIMIT",
     "CLAIM_RETIREMENT_KEY",
+    "PENDING_IDLE_RELEASE",
+    "PENDING_RETIREMENT_NONE",
+    "PENDING_RETIREMENT_OTHER",
     "RESIDENT_RETIREMENT_ACK_KEY",
     "SHELL_RETIREMENT_ACK_KEY",
     "STATELESS_STOP_KEYS",
@@ -1111,9 +1377,15 @@ __all__ = [
     "ClaimantAuthority",
     "active_claim_authority",
     "acknowledge_session_claim_quiesced",
+    "cancel_idle_release_on_conn",
     "claim_loss_hold",
+    "classify_pending_retirement",
+    "is_idle_release_marker",
+    "keep_input_behind_idle_release_on_conn",
     "mark_stateless_claim_active",
     "mark_session_claim_eviction_requested",
+    "pending_idle_release_marker",
+    "set_idle_release_wake_on_conn",
     "stateless_stop_markers",
     "stateless_retirement_authority",
     "stateless_retirement_release_authorized",

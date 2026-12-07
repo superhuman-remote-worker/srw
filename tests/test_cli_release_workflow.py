@@ -161,7 +161,7 @@ def test_the_image_follows_the_publication_gate():
     assert image["file"] == "./docker/Dockerfile.cli"
     assert image["platforms"] == "linux/amd64,linux/arm64"
     assert image["push"] == "${{ " + PUBLISH + " }}"
-    assert "org.opencontainers.image.licenses=FSL-1.1-ALv2" in image["labels"]
+    assert "org.opencontainers.image.licenses=Apache-2.0" in image["labels"]
     meta = step_using(build, "docker/metadata-action")["with"]
     assert meta["images"] == "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}-cli"
     # A second architecture without emulation: nothing may run in the last
@@ -204,12 +204,14 @@ def test_the_asset_names_are_the_public_contract(tmp_path):
     with tarfile.open(tmp_path / "srw_linux_amd64.tar.gz") as archive:
         assert sorted(archive.getnames()) == [
             "LICENSE",
+            "NOTICE",
             "THIRD_PARTY_NOTICES.md",
             "srw",
         ]
     with zipfile.ZipFile(tmp_path / "srw_windows_amd64.zip") as archive:
         assert sorted(archive.namelist()) == [
             "LICENSE",
+            "NOTICE",
             "THIRD_PARTY_NOTICES.md",
             "srw.exe",
         ]

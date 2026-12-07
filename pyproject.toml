@@ -7,9 +7,8 @@ build-backend = "setuptools.build_meta"
 name = "superhuman-remote-worker"
 version = "0.0.0"
 description = "Superhuman Remote Worker application packages"
-# Functional Source License 1.1, Apache 2.0 future license (see LICENSE).
-license = "FSL-1.1-ALv2"
-license-files = ["LICENSE"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 # Images install their existing, separate requirements before --no-deps -e .
 dependencies = []

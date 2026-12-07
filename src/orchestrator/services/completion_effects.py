@@ -21,6 +21,9 @@ from orchestrator.services.vm_workspace_recovery_store import (
     prepare_vm_cleanup_resource,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+from orchestrator.services.workspace_suspension import (
+    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+)
 from orchestrator.services.completion_teardown_replay import (
     CancelledContainerCompletionReplay,
 )
@@ -456,19 +459,37 @@ async def run_completion_workspace_teardown(
             replayed = completed_cleanup_outcome(cleanup)
             if replayed is not None:
                 return replayed
+            current_job = await postgres_db.get_job(job_id)
+            restore_pending = (
+                current_job is not None
+                and _get_container_context(current_job).get(
+                    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY
+                )
+                is True
+            )
+            if restore_pending:
+                # The idle snapshot is the last whole copy; this Pod is only partly restored.
+                snapshot_kwargs: dict[str, Any] = {
+                    "require_snapshot": False,
+                    "capture_snapshot": False,
+                }
+            else:
+                snapshot_kwargs = {
+                    "require_snapshot": True,
+                    "strict_terminal_snapshot": True,
+                    "terminal_snapshot_generation": snapshot_generation,
+                    "terminal_snapshot_created_at": snapshot_created_at,
+                }
             released = await container_provisioner.release_workspace(
                 WorkspaceOwner.job(job_id),
                 teardown_identity=teardown_identity,
-                require_snapshot=True,
                 expected_runtime_incarnation=pod_uid,
                 expected_host_key_fingerprint=host_key,
-                strict_terminal_snapshot=True,
-                terminal_snapshot_generation=snapshot_generation,
-                terminal_snapshot_created_at=snapshot_created_at,
                 strict=True,
                 exact_absence_timeout_seconds=(
                     _COMPLETION_S36_EXACT_ABSENCE_TIMEOUT_SECONDS
                 ),
+                **snapshot_kwargs,
             )
             if released:
                 await _complete_destructive_cleanup(cleanup, "completed")

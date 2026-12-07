@@ -21,21 +21,6 @@ namespace:
   # or `kubectl apply -f namespace.yaml` before `helm install`).
   create: false
 
-# =============================================================================
-# License Acceptance
-# =============================================================================
-# The Superhuman Remote Worker source is publicly available under the terms in
-# the LICENSE file of the source repository. You must explicitly accept those
-# terms to install and run the application.
-#
-#   See: https://github.com/superhuman-remote-worker/srw/blob/main/LICENSE
-#
-# The chart refuses to render when license.acceptTerms is false, and the
-# orchestrator refuses to start (enforced at runtime via LICENSE_TERMS_ACCEPTED).
-license:
-  # -- REQUIRED: set to true to accept the license terms.
-  acceptTerms: false
-
 global:
   # -- REQUIRED: Base domain (e.g. "example.com"). All subdomains are derived automatically.
   domain: ""
@@ -624,6 +609,73 @@ orchestrator:
   # an image that cannot recognize them.
   vmIdleRelease:
     enabled: false
+  # -- Scratch space for snapshot archives: an emptyDir mounted in the
+  # orchestrator. It holds the compressed archive of a workspace while it is
+  # saved or restored, for jobs, Sessions and the IDE. All captures and
+  # restores running at the same time share it, so the limit must be larger
+  # than s3.snapshotMaxSizeGb times the number that run at once. When the
+  # volume grows past the limit, the kubelet evicts the orchestrator Pod.
+  # Empty (the default): the larger of 32Gi and three times
+  # s3.snapshotMaxSizeGb. A value set here is used as given.
+  snapshotTmp:
+    sizeLimit: ""
+  # -- Health probes of the orchestrator. Each probe calls GET /api/health.
+  # The liveness probe restarts the orchestrator after failureThreshold
+  # failures in a row, which stops every running job, so it waits about a
+  # minute by default. The readiness probe only takes the orchestrator out
+  # of its Service while it does not answer. A value that is not a whole
+  # number above zero is replaced by the default.
+  probes:
+    startup:
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 30
+    liveness:
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
+    readiness:
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 2
+  # -- Idle release for container workspaces. When a job has waited for a
+  # person (a review, a reply or a Pause) longer than waitMinutes, or a chat
+  # Session on the stateless lane has waited for its person that long, its
+  # home folder is saved to the snapshot store and checked, and its Pod is
+  # released. The workspace is restored when the job continues, or when the
+  # Session gets a message or an SSH connection. An open IDE or SSH
+  # connection keeps a workspace from being released. A workspace with a
+  # volume, a pinned Session and a workspace larger than s3.snapshotMaxSizeGb
+  # are never released this way. Off: no new release is begun; a release
+  # that has already begun is finished, or cancelled if it had not stopped
+  # anything yet, and workspaces already released still come back.
+  # When the cluster refuses the Pod of a Session that is being woken (for
+  # example because a ResourceQuota is used up), the Session stays awake and
+  # shown as starting, and the Pod is asked for again after a pause that
+  # grows from 15 seconds to 5 minutes, until the cluster accepts it. Such a
+  # Session can be ended, which keeps its saved files; it can be deleted
+  # permanently only after a Resume, once the cluster accepts its Pod again.
+  # A Session resumed while the cluster still refuses its Pod can be neither
+  # ended nor deleted until the cluster accepts the Pod.
+  # A workspace released this way has no volume and comes back without one,
+  # also after workspace.pvcEnabled was turned on (see the comment there).
+  # Do not turn it on together with completionCommandsEnabled: a completion
+  # command does not yet wait for, or wake, a workspace that is being
+  # released.
+  containerIdleRelease:
+    enabled: false
+    # -- Minutes a waiting job's or Session's workspace stays warm after the
+    # wait starts, or after the last IDE or SSH connection ends, whichever
+    # is later.
+    waitMinutes: 15
+    # -- How many passes of a Session's idle release may fail after its
+    # point of no return (its processes are stopped, so it cannot be given
+    # back) before the release is held. A held release is tried only once
+    # per wait period instead of every minute, the orchestrator logs one
+    # WARNING, and the Session is shown as needing attention. Its Pod keeps
+    # its files and its messages wait until a try works. A permanent Delete
+    # with force ends the Session.
+    maxFailuresPastMark: 5
   # -- Admit exact never-Ready cancelled Job VM retention. New admissions only:
   # persisted retention guards, retries and typed permanent Delete stay active
   # when false. Enable only after qualified controllers and cleanup actors have
@@ -3625,11 +3677,11 @@ workspace:
   # on this class, so all three claim kinds share one bucket.
   ephemeralStorageClass: ""
   # -- PVC-backed workspaces (Branch a). Covers BOTH jobs and sessions: every
-  # workspace pod gets a PVC named by its owner UUID (`pvc-workspace-<job>` /
-  # `pvc-ws-thread-<thread>`) so on-disk files survive pod crashes and reattach
-  # by name on recreate. A session ALSO gets a second claim for its agent pod
-  # (`pvc-agent-s-<thread>`), so one session consumes TWO claims; job agent pods
-  # stay emptyDir.
+  # workspace created while this is on gets a PVC named by its owner UUID
+  # (`pvc-workspace-<job>` / `pvc-ws-thread-<thread>`) so on-disk files survive
+  # pod crashes and reattach by name on recreate. A session ALSO gets a second
+  # claim for its agent pod (`pvc-agent-s-<thread>`), so one session consumes
+  # TWO claims; job agent pods stay emptyDir.
   #
   # Reclaim is asymmetric, and that is the part to internalize before flipping
   # this on:
@@ -3642,13 +3694,55 @@ workspace:
   #     concurrency — size `resourceQuota` and the backing pool for that, and
   #     prune threads you do not intend to reopen.
   #
-  # Default off → emptyDir (pre-Branch-a behavior) and the rollback posture.
-  # Mixed fleets are safe — the reaper reads each pod's actual volume mode — so
-  # this is a rolling flip, not a cutover; flipping it back off leaves existing
-  # PVCs to drain as their work finishes.
+  # Default off → emptyDir (pre-Branch-a behavior).
+  #
+  # This value decides only for NEW workspaces. A workspace that comes back
+  # (a Session woken, resumed or re-created after its Pod died; a job
+  # restored, resumed, or given a new Pod after idlePodReleaseSeconds or the
+  # lifecycle's give-up removed its old one) keeps the storage it was saved
+  # with, whatever this value says now:
+  #   * turning it off does not move workspaces that have a volume into the
+  #     snapshot store: they keep their claims until the job ends or the
+  #     Session is deleted, and idle release never releases them. The
+  #     workspace ResourceQuota (resourceQuota) is rendered only while this
+  #     value is true, so those claims are no longer capped;
+  #   * turning it on does not give workspaces without a volume one: they
+  #     come back without one, from the snapshot store if idle release or an
+  #     End saved them there, and with an empty home if their Pod died.
+  # A workspace with a volume that comes back while this value is false gets
+  # its claim back. What happens when that claim cannot be used depends on
+  # how the workspace comes back:
+  #   * a Session resumed after an End that came after its first start, or
+  #     re-created after its Pod died, and a job given a new Pod after
+  #     idlePodReleaseSeconds or the lifecycle's give-up removed its old one:
+  #     the claim is taken back by name and must still have the storage class
+  #     in ephemeralStorageClass, or the workspace is not started. If the claim
+  #     is gone, a new, empty one is made (pvcSize, or the size its
+  #     WorkspaceTemplate sets), and the orchestrator logs a WARNING;
+  #   * a workspace restored from a suspension, a held job that is recovered
+  #     after its Pod died, and a Session that was ended before its first
+  #     start had finished: the exact claim it was saved with is required,
+  #     whatever its storage class. If that claim is gone or was replaced (a
+  #     claim restored from a backup has a new UID and counts as replaced),
+  #     the workspace does not come back: a restore stays waiting, a held
+  #     job's Resume answers 409, a Session ended during its first start
+  #     answers 503 on Resume, and no new claim is made.
+  # Pinned Sessions (Sessions with their own agent Pod instead of the
+  # stateless executors, see agent.stateless) are the exception for now:
+  # this value decides for them each time a Pod is made. While it is false,
+  # a pinned Session whose workspace has a volume cannot get a new workspace
+  # Pod; while it is true, one without a volume gets a new, empty claim. The
+  # claim of a pinned Session's agent Pod (`pvc-agent-s-<thread>`) follows
+  # this value too: while it is false a new agent Pod starts on an empty
+  # /workspace and the old claim stays, unmounted, until the Session is
+  # deleted; while it is true a Session without that claim gets a new, empty
+  # one.
   pvcEnabled: false
-  # -- Size of each workspace PVC (only used when pvcEnabled). Applies to every
-  # claim: job workspace, session workspace, and session agent.
+  # -- Size of each new workspace PVC: used while pvcEnabled is true, and for
+  # the new, empty claim that replaces a gone claim on the first list under
+  # pvcEnabled. Applies to every claim: job workspace, session workspace, and
+  # session agent; a WorkspaceTemplate that sets a storage size takes its
+  # place for that template's workspace claims.
   pvcSize: "10Gi"
   # -- Single-replica node-loss fallback (Phase 3b). Extended ready-wait (s) for a
   # PVC REATTACH: a transient node reboot (the replica's node returning) recovers
@@ -4671,6 +4765,9 @@ s3:
   endpoint: ""
   bucket: "srw-snapshots"
   region: "us-east-1"
+  # Largest compressed snapshot archive, in GiB, as a whole number. The
+  # orchestrator uses at most 100. The orchestrator's snapshot temp volume is
+  # sized from it unless orchestrator.snapshotTmp.sizeLimit is set.
   snapshotMaxSizeGb: "10"
   snapshotRetentionDays: "90"
   # Fail-closed policy (opt-in). Default false = the orchestrator logs one loud

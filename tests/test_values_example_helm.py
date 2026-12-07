@@ -1,7 +1,7 @@
 """helm/values.example.yaml, the production starter overlay, stays current.
 
 helm/README.md tells operators to copy it as their starting point, so it must
-render once the license is accepted and must seed models the readiness gate
+render as written and must seed models the readiness gate
 accepts: the one-key OpenRouter set (4096-dim embedding plus a reranker).
 """
 
@@ -35,7 +35,7 @@ def test_the_example_uses_the_seed_and_no_removed_llm_keys():
 
 
 @pytest.mark.skipif(shutil.which("helm") is None, reason="Helm is not installed")
-def test_the_example_renders_once_the_license_is_accepted():
+def test_the_example_renders_as_written():
     result = subprocess.run(
         [
             "helm",
@@ -46,8 +46,6 @@ def test_the_example_renders_once_the_license_is_accepted():
             "srw",
             "-f",
             str(EXAMPLE),
-            "--set",
-            "license.acceptTerms=true",
         ],
         capture_output=True,
         text=True,

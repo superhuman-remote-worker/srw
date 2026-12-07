@@ -1,0 +1,118 @@
+"""The one-time notice an agent gets after its workspace was restored or kept.
+
+``shared.workspace_restore_notice`` holds the two texts and picks one from a
+job's ``context.workspace_restore``. The orchestrator side turns a pending
+notice into the two keys an agent reads and maps a delivery key the agent
+recorded back to its notice id.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from orchestrator.services.job_workspace_restore_record import (
+    delivered_notice_ids,
+    pending_notice_fields,
+)
+from shared.job_steering import context_delivery_key
+from shared.workspace_restore_notice import (
+    KEPT_NOTICE,
+    RESTORED_NOTICE,
+    workspace_notice,
+)
+
+NOTICE_ID = "6f1c2f0d-0a11-4c5e-9d43-8a3f0f535a10"
+
+
+def test_texts_are_verbatim():
+    assert RESTORED_NOTICE == (
+        "Your workspace was asleep and has been restored from its saved copy. "
+        "The files in your home folder are back, except the contents of "
+        "node_modules folders and Python bytecode caches. Processes you "
+        "started, shell tabs, browser sessions and packages installed outside "
+        "the home folder are gone. Start again what you still need, and "
+        "reinstall a package if a command is missing."
+    )
+    assert KEPT_NOTICE == (
+        "Your workspace was about to be put to sleep and was kept because "
+        "someone came back. Its files are unchanged. Processes you started, "
+        "shell tabs, IDE terminals and browser sessions were stopped. Start "
+        "again what you still need."
+    )
+
+
+def test_notice_selection():
+    assert workspace_notice(None) is None
+    assert workspace_notice({}) is None
+    assert (
+        workspace_notice(
+            {"notice_pending": False, "notice_id": NOTICE_ID, "source": "snapshot"}
+        )
+        is None
+    )
+    assert workspace_notice(
+        {"notice_pending": True, "notice_id": NOTICE_ID, "source": "snapshot"}
+    ) == (NOTICE_ID, RESTORED_NOTICE)
+    assert workspace_notice(
+        {"notice_pending": True, "notice_id": NOTICE_ID, "source": "kept"}
+    ) == (NOTICE_ID, KEPT_NOTICE)
+
+
+@pytest.mark.parametrize(
+    "restore",
+    [
+        {"notice_pending": True, "source": "snapshot"},
+        {"notice_pending": True, "notice_id": 7, "source": "snapshot"},
+        {"notice_pending": True, "notice_id": "", "source": "kept"},
+        {"notice_pending": "true", "notice_id": NOTICE_ID, "source": "kept"},
+        ["notice_pending", True],
+    ],
+    ids=["no_id", "id_not_text", "empty_id", "pending_not_bool", "not_a_record"],
+)
+def test_a_notice_needs_a_pending_flag_and_an_id(restore):
+    assert workspace_notice(restore) is None
+
+
+def test_a_notice_without_a_source_is_the_restored_one():
+    """Only ``source == "kept"`` says the files were kept."""
+
+    assert workspace_notice({"notice_pending": True, "notice_id": NOTICE_ID}) == (
+        NOTICE_ID,
+        RESTORED_NOTICE,
+    )
+
+
+def test_pending_notice_fields_are_the_two_keys_an_agent_reads():
+    restore = {"notice_pending": True, "notice_id": NOTICE_ID, "source": "kept"}
+
+    expected = {"workspace_notice": KEPT_NOTICE, "workspace_notice_id": NOTICE_ID}
+    assert pending_notice_fields({"workspace_restore": restore}) == expected
+    # asyncpg can hand the job's context back as JSON text.
+    assert pending_notice_fields(json.dumps({"workspace_restore": restore})) == (
+        expected
+    )
+    assert (
+        pending_notice_fields(
+            {"workspace_restore": {**restore, "notice_pending": False}}
+        )
+        == {}
+    )
+    assert pending_notice_fields({}) == {}
+    assert pending_notice_fields(None) == {}
+    assert pending_notice_fields("not json") == {}
+
+
+def test_delivered_notice_ids_are_read_from_the_agents_delivery_keys():
+    notice_key = context_delivery_key(
+        "workspace_notice", RESTORED_NOTICE, delivery_id=NOTICE_ID
+    )
+    feedback_key = context_delivery_key("feedback", "fix it", delivery_id=NOTICE_ID)
+    unkeyed_notice = context_delivery_key("workspace_notice", RESTORED_NOTICE)
+
+    assert delivered_notice_ids([feedback_key, notice_key, unkeyed_notice]) == [
+        NOTICE_ID
+    ]
+    assert delivered_notice_ids([]) == []
+    assert delivered_notice_ids(None) == []

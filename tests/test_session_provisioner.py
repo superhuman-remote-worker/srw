@@ -6,6 +6,7 @@ import pytest
 from unittest.mock import AsyncMock  # noqa: E402
 
 from orchestrator.services.session_provisioner import (  # noqa: E402
+    _stateless_creation_arguments,
     ensure_session_workspace,
     reconcile_session_workspaces,
 )
@@ -824,3 +825,129 @@ async def test_stateless_suspended_wake_keeps_its_successfully_restored_workspac
         expected_runtime_incarnation="11111111-1111-4111-8111-111111111111",
     )
     prov.release_workspace.assert_not_awaited()
+
+
+REFUSED_GENERATION = "44444444-4444-4444-8444-444444444444"
+RELEASED_POD_UID = "55555555-5555-4555-8555-555555555555"
+
+
+class _PlanDB:
+    """``prepare_stateless_thread_workspace_creation`` answers ``pending``
+    with the given creation marker."""
+
+    def __init__(self, marker):
+        self.marker = marker
+
+    async def prepare_stateless_thread_workspace_creation(self, *_args, **_kwargs):
+        return {"state": "pending", "creation": dict(self.marker)}
+
+
+def _creation_marker(*, mode, attempted):
+    return {
+        "generation": REFUSED_GENERATION,
+        "mode": mode,
+        "attempted": attempted,
+        "replaces_uid": RELEASED_POD_UID if mode == "restore" else None,
+    }
+
+
+async def _creation_arguments(marker, provisioner):
+    workspace = {
+        "status": "deleted",
+        "provisioner": "k8s",
+        "_runtime_creation": marker,
+    }
+    if marker["mode"] == "restore":
+        workspace["_snapshot_restore_required"] = True
+    return await _stateless_creation_arguments(
+        "t1",
+        db=_PlanDB(marker),
+        workspace_context=workspace,
+        requires_runtime_attestation=True,
+        lifecycle_lock_held=True,
+        provisioner=provisioner,
+    )
+
+
+class _NoGiveBack:
+    """A provisioner without the give-back (an older double)."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provisioner", "expected"),
+    [
+        (
+            AsyncMock(
+                give_back_refused_stateless_restore=AsyncMock(return_value="given_back")
+            ),
+            {
+                "stateless_creation_generation": REFUSED_GENERATION,
+                "allow_stateless_create": True,
+            },
+        ),
+        (
+            AsyncMock(
+                give_back_refused_stateless_restore=AsyncMock(return_value="waiting")
+            ),
+            {"stateless_creation_refused": True},
+        ),
+        (
+            AsyncMock(
+                give_back_refused_stateless_restore=AsyncMock(return_value="none")
+            ),
+            {
+                "stateless_creation_generation": REFUSED_GENERATION,
+                "allow_stateless_create": False,
+            },
+        ),
+        (
+            None,
+            {
+                "stateless_creation_generation": REFUSED_GENERATION,
+                "allow_stateless_create": False,
+            },
+        ),
+        (
+            _NoGiveBack(),
+            {
+                "stateless_creation_generation": REFUSED_GENERATION,
+                "allow_stateless_create": False,
+            },
+        ),
+    ],
+    ids=["given-back", "waiting", "none", "no-provisioner", "no-give-back"],
+)
+async def test_a_refused_restore_is_given_back_only_through_the_provisioner(
+    provisioner, expected
+):
+    marker = _creation_marker(mode="restore", attempted=True)
+
+    assert await _creation_arguments(marker, provisioner) == expected
+
+    give_back = getattr(provisioner, "give_back_refused_stateless_restore", None)
+    if give_back is not None:
+        give_back.assert_awaited_once_with(
+            WorkspaceOwner.session("t1"), generation=REFUSED_GENERATION
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "marker",
+    [
+        _creation_marker(mode="create", attempted=True),
+        _creation_marker(mode="restore", attempted=False),
+    ],
+    ids=["attempted-create", "unattempted-restore"],
+)
+async def test_a_create_or_an_unattempted_restore_never_asks_for_a_give_back(marker):
+    provisioner = AsyncMock(
+        give_back_refused_stateless_restore=AsyncMock(return_value="given_back")
+    )
+
+    assert await _creation_arguments(marker, provisioner) == {
+        "stateless_creation_generation": REFUSED_GENERATION,
+        "allow_stateless_create": marker["attempted"] is False,
+    }
+    provisioner.give_back_refused_stateless_restore.assert_not_awaited()

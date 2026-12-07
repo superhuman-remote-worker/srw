@@ -33,6 +33,7 @@ from typing import (
     Any,
     List,
     Dict,
+    Literal,
     Tuple,
     Mapping,
     Awaitable,
@@ -109,6 +110,10 @@ from orchestrator.database.container_startup_stage import (
     WorkspaceCreationView,
     public_workspace_creation_view,
 )
+from orchestrator.database.job_end_snapshot_hold import (
+    JobEndCleanupHoldWrite,
+    job_end_snapshot_hold_sql,
+)
 
 from orchestrator.services.datasource_policy_errors import (
     DatasourcePolicyError as DatasourcePolicyError,
@@ -154,7 +159,12 @@ from shared.pinned_workspace_evidence import (
     never_published_workspace_create,
     soft_fenced_workspace,
 )
-from shared.session_retirement import stateless_settled_retirement_authority
+from shared.session_retirement import (
+    cancel_idle_release_on_conn,
+    pending_idle_release_marker as _pending_idle_release_marker,
+    set_idle_release_wake_on_conn,
+    stateless_settled_retirement_authority,
+)
 from shared.subagent_parent_authority import (
     ParentExecutionAuthority,
     ParentExecutionAuthorityRefused,
@@ -206,6 +216,10 @@ from orchestrator.services.cloud.protected_reader_authority import (
 from orchestrator.services.cloud_staging.source_identity import (
     ProtectedMountSourceIdentity,
 )
+from shared.container_idle_wait import (
+    container_job_runtime_identity,
+    container_job_wait_kind,
+)
 from shared.container_recovery import (
     CONTAINER_CREATING_STATUSES,
     ContainerRecoveryCleanup,
@@ -220,6 +234,8 @@ from shared.worker_execution_hold import (
 from shared.operator_pause_hold import (
     HELD_FEEDBACK_REASON,
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
+    OPERATOR_PAUSE_HOLD_VERSION,
+    appended_queued_feedback_sql,
     operator_pause_held_ancestor_sql,
     operator_pause_hold_jsonb_sql,
     operator_pause_hold_lift_sql,
@@ -241,6 +257,11 @@ from shared.workspace_disk import (
     workspace_kept_clause,
     workspace_memory_attention,
 )
+from orchestrator.services.container_idle_release_store import (
+    idle_release_from_context,
+    idle_release_snapshot,
+)
+from orchestrator.services.workspace_access_leases import live_access_lease_sql
 from orchestrator.services.ssh_handles import is_valid_handle, mint_ssh_handle
 
 
@@ -412,6 +433,27 @@ _STATELESS_RUNTIME_CREATION_FIELDS = frozenset(
 _STATELESS_PROCESS_ZERO_OBSERVATION_FIELDS = frozenset(
     {"runtime_incarnation", "observed_at"}
 )
+# How often a Session's restore creation was given back after the cluster
+# definitely refused its Pod, for one released Pod (``replaces_uid``).
+_RESTORE_REFUSALS_KEY = "restore_refusals"
+RESTORE_REFUSAL_FIRST_PAUSE_SECONDS = 15
+RESTORE_REFUSAL_MAX_PAUSE_SECONDS = 300
+
+
+def restore_refusal_pause_seconds(given_back: int) -> int:
+    """The pause after a refused restore Pod before its creation is given back.
+
+    15 s after the first refusal of a wake, doubling with every give-back, at
+    most 300 s.
+    """
+    # The cap on the exponent only keeps the number small; the minimum decides.
+    doublings = min(max(given_back, 0), 32)
+    return min(
+        RESTORE_REFUSAL_FIRST_PAUSE_SECONDS * 2**doublings,
+        RESTORE_REFUSAL_MAX_PAUSE_SECONDS,
+    )
+
+
 _DOCKER_INVENTORY_COLUMNS = (
     "host, port, status, lease_id, owner_kind, owner_id, trust_mode, "
     "host_key_fingerprint, quarantine_reason"
@@ -1057,6 +1099,18 @@ def _canonical_uuid_text(value: Any, *, label: str) -> str:
     return canonical
 
 
+def _idle_release_durations(durations_ms: Any) -> dict[str, int]:
+    """Validate an idle release's stage durations for its record."""
+    if not isinstance(durations_ms, Mapping):
+        raise ValueError("idle release durations are a mapping")
+    durations: dict[str, int] = {}
+    for name, value in durations_ms.items():
+        if not isinstance(name, str) or not name or type(value) is not int or value < 0:
+            raise ValueError("idle release durations are whole milliseconds")
+        durations[name] = value
+    return durations
+
+
 def _stateless_runtime_creation_marker(
     workspace: dict[str, Any],
     *,
@@ -1116,6 +1170,39 @@ def _persisted_creation_marker(marker: dict[str, Any]) -> dict[str, Any]:
     """Only the four durable fields; ``legacy`` is a reader annotation."""
 
     return {key: value for key, value in marker.items() if key != "legacy"}
+
+
+def _recorded_pod_refusal(
+    raw_effects: Any,
+) -> tuple[int, str, str, datetime] | None:
+    """A creation's recorded definite Pod refusal: status, reason, and when.
+
+    ``pod.refused`` as ``record_refused_workspace_creation_pod_effect`` writes
+    it; anything else answers None. The time is returned as written and parsed.
+    """
+    try:
+        effects = _strict_json_object(raw_effects, label="creation effects")
+    except RuntimeError:
+        return None
+    pod = effects.get("pod")
+    refused = pod.get("refused") if isinstance(pod, dict) else None
+    if not isinstance(refused, dict) or set(refused) != {"status", "reason", "at"}:
+        return None
+    status, reason, at = refused["status"], refused["reason"], refused["at"]
+    if (
+        type(status) is not int
+        or status not in {403, 422}
+        or not isinstance(reason, str)
+        or not isinstance(at, str)
+    ):
+        return None
+    try:
+        refused_at = datetime.fromisoformat(at)
+    except ValueError:
+        return None
+    if refused_at.tzinfo is None:
+        return None
+    return status, reason, at, refused_at
 
 
 def _stateless_process_zero_observation(
@@ -1198,6 +1285,57 @@ def _stateless_runtime_creation_context(
     ):
         raise RuntimeError("workspace create marker disagrees with restore intent")
     return metadata, workspace, runtime, marker
+
+
+def _settled_preserved_cleanup_matches(
+    intent: Any, *, runtime: str, target: str
+) -> bool:
+    """One cleanup record settled ``target`` for exactly ``runtime``, keeping storage.
+
+    The per-record proof both restore-predecessor shapes share: the record names
+    the exact Pod, preserved the shared resources, captured them, and settled
+    after its cleanup and projection completed.
+    """
+
+    return bool(
+        str(intent["runtime_incarnation"]) == runtime
+        and str(intent["pod_uid"]) == runtime
+        and intent["target_disposition"] == target
+        and intent["resource_policy"] == "preserve"
+        and intent["reclaim_shared_resources"] is False
+        and intent["result_kind"] == "settled"
+        and intent["phase"] == "settled"
+        and intent["settled_at"] is not None
+        and intent["cleanup_completed_at"] is not None
+        and intent["projection_transaction_id"] is not None
+        and intent["capture_complete"] is True
+        and intent["resources_captured_at"] is not None
+    )
+
+
+def _restore_predecessor_location(
+    source: Any, metadata: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The predecessor's location, when the thread is still bound to its backing."""
+
+    try:
+        location = _strict_json_object(
+            source["resource_location"], label="restore predecessor location"
+        )
+    except RuntimeError:
+        return None
+    backing_kind = "pvc" if source["pvc_uid"] is not None else "pod"
+    backing_uid = source["pvc_uid"] or source["pod_uid"]
+    binding = metadata.get("_workspace_binding")
+    if (
+        not location.get("namespace")
+        or not isinstance(binding, dict)
+        or binding.get("kind") != "remote"
+        or binding.get("backing_id")
+        != f"k8s-{backing_kind}:{location['namespace']}:{backing_uid}"
+    ):
+        return None
+    return location
 
 
 def _advisory_identity_bytes(value: object) -> bytes:
@@ -4515,20 +4653,41 @@ class PostgresDB:
             preflight_creation_progress,
         )
         from orchestrator.services.job_projection import vm_provisioning_message
+        from orchestrator.services.container_lifecycle_view import (
+            container_job_lifecycle_view,
+        )
 
         for row in rows:
-            workspace_context = row.pop("_workspace_context", None)
+            # Decoded once; every reader below takes the dicts.
+            workspace_context = _json_object_or_empty(
+                row.pop("_workspace_context", None)
+            )
+            workspace_config = _json_object_or_empty(
+                row.pop("_workspace_config_override", None)
+            )
+            # What the job's container workspace is doing, read from the
+            # row's own context before it is dropped here (no wider query);
+            # the projection keeps it and the router lets a VM state win.
+            row["workspace_lifecycle"] = container_job_lifecycle_view(
+                {
+                    "id": row.get("id"),
+                    "status": row.get("status"),
+                    "parent_job_id": row.get("parent_job_id"),
+                    "config_override": workspace_config,
+                    "context": workspace_context,
+                }
+            )
             if not row.get("_vm_creation"):
                 row["_vm_creation"] = preflight_creation_progress(workspace_context)
             if row.get("status") in {"created", "paused"} and not row.get(
                 "error_message"
             ):
                 row["error_message"] = vm_provisioning_message(
-                    _json_object_or_empty(workspace_context).get("vm")
+                    workspace_context.get("vm")
                 )
             row["workspace_contract"] = workspace_contract_projection(
                 {
-                    "config_override": row.pop("_workspace_config_override", None),
+                    "config_override": workspace_config,
                     "context": workspace_context,
                 },
                 vm_mode=vm_mode_from_env(),
@@ -5736,16 +5895,25 @@ class PostgresDB:
         ``prevent_workspace_owner_delete_before_cleanup`` (migration 0198)
         refuses to delete a job row whose Kubernetes workspace or IDE
         projection has no settled ``terminal_reclaim`` cleanup for its
-        runtime. It fires at the row delete, after Delete has removed the
-        snapshot, the log archives, the repository and the vector scope. This
-        read asks the same question first, for the plain case only: a ``k8s``
-        projection with a runtime incarnation, no creation in flight, not
-        inherited from a parent job. What it does not cover is left to the
-        trigger, so it never refuses a Delete the trigger would let through.
+        runtime, and refuses any job with an unsettled cleanup intent or
+        creation reservation, or with a ``k8s`` process-zero receipt of any
+        earlier runtime that has no settled ``terminal_reclaim`` of its own.
+        It fires at the row delete, after Delete has removed the snapshot,
+        the log archives, the repository and the vector scope. This read asks
+        first: it checks the current runtimes (a ``k8s`` projection with a
+        runtime incarnation, no creation in flight, not inherited from a
+        parent job) and adds the guard's last clause for the whole job, so
+        every Pod the job ever had must be terminally reclaimed. The guard's
+        per-projection checks for malformed projections (no runtime
+        incarnation, a malformed one) are not repeated here; the guard still
+        refuses those at the row delete, which Delete answers 409.
 
-        Returns ``None`` when nothing here blocks, ``"releasing"`` when a
-        terminal reclaim is admitted and not settled yet, and ``"kept"`` when
-        none is admitted (a job waiting for review keeps its workspace).
+        Returns ``None`` when nothing here blocks. ``"releasing"`` when a
+        terminal reclaim is admitted and not settled yet, or when the job has
+        ended and its last clause still refuses (a teardown or an earlier
+        runtime's history is not complete). ``"kept"`` when none is admitted
+        (a job waiting for review keeps its workspace), or when the job has
+        not ended and its last clause refuses.
         """
         try:
             uuid_val = UUID(job_id)
@@ -5794,9 +5962,50 @@ class PostgresDB:
                 "     AND r.scope = s.scope AND r.settled_at IS NULL)",
                 uuid_val,
             )
-        unsettled = [row for row in rows if not row["settled"]]
-        if not unsettled:
-            return None
+            unsettled = [row for row in rows if not row["settled"]]
+            if not unsettled:
+                # The guard's last clause, for every runtime the job had.
+                guard = await conn.fetchrow(
+                    "SELECT j.status::text AS status, "
+                    "  EXISTS (SELECT 1 "
+                    "    FROM managed_repository_workspace_cleanup_intents "
+                    "   WHERE owner_kind = 'job' AND owner_id = j.id "
+                    "     AND settled_at IS NULL) "
+                    "  OR EXISTS (SELECT 1 "
+                    "    FROM managed_repository_workspace_creation_reservations "
+                    "   WHERE owner_kind = 'job' AND owner_id = j.id "
+                    "     AND settled_at IS NULL) "
+                    "  OR EXISTS (SELECT 1 "
+                    "    FROM managed_repository_process_zero_receipts AS receipt "
+                    "   WHERE receipt.owner_kind = 'job' "
+                    "     AND receipt.owner_id = j.id "
+                    "     AND receipt.provisioner = 'k8s' "
+                    "     AND receipt.scope IN "
+                    "         ('workspace_container', 'stateless_workspace', 'ide') "
+                    "     AND NOT EXISTS (SELECT 1 "
+                    "       FROM managed_repository_workspace_cleanup_intents "
+                    "            AS intent "
+                    "      WHERE intent.owner_kind = 'job' "
+                    "        AND intent.owner_id = j.id "
+                    "        AND intent.scope = CASE "
+                    "            WHEN receipt.scope = 'stateless_workspace' "
+                    "            THEN 'workspace_container' "
+                    "            ELSE receipt.scope END "
+                    "        AND intent.runtime_incarnation::TEXT "
+                    "            = receipt.runtime_incarnation "
+                    "        AND intent.resource_policy = 'terminal_reclaim' "
+                    "        AND intent.target_disposition = 'deleted' "
+                    "        AND intent.result_kind = 'settled' "
+                    "        AND intent.cleanup_completed_at IS NOT NULL "
+                    "        AND intent.settled_at IS NOT NULL)) AS refused "
+                    "FROM jobs j WHERE j.id = $1",
+                    uuid_val,
+                )
+                if guard is None or not guard["refused"]:
+                    return None
+                if guard["status"] in {"completed", "failed", "cancelled"}:
+                    return "releasing"
+                return "kept"
         if all(row["admitted"] for row in unsettled):
             return "releasing"
         return "kept"
@@ -9435,7 +9644,8 @@ class PostgresDB:
                 VMWorkspaceRecoveryStore,
             )
 
-            permit = await VMWorkspaceRecoveryStore(self).acquire_cleanup_permit(
+            recovery_store = VMWorkspaceRecoveryStore(self)
+            permit = await recovery_store.acquire_cleanup_permit(
                 owner_kind="job",
                 owner_id=owner_id,
                 pvc_uid=None,
@@ -9443,6 +9653,39 @@ class PostgresDB:
                 source=source,
                 intent_digest=intent_digest,
             )
+            if (
+                strict
+                and not permit.allowed
+                and permit.reason == "workspace_cleanup_already_admitted"
+                and permit.admission_id is not None
+            ):
+                # A completion whose teardown misread a released workspace as
+                # still there left its own admission open for good. Complete
+                # it once the database proves the workspace released, then
+                # ask once more; anything else is refused as before.
+                try:
+                    repaired = await recovery_store.complete_settled_container_completion_leftover(
+                        owner_id, permit.admission_id
+                    )
+                except Exception as repair_exc:
+                    logger.warning(
+                        "%s: whether the leftover completion admission of %s may "
+                        "be completed could not be read (%s: %s)",
+                        source,
+                        thread_id,
+                        type(repair_exc).__name__,
+                        repair_exc,
+                    )
+                    repaired = False
+                if repaired:
+                    permit = await recovery_store.acquire_cleanup_permit(
+                        owner_kind="job",
+                        owner_id=owner_id,
+                        pvc_uid=None,
+                        request_id=uuid4(),
+                        source=source,
+                        intent_digest=intent_digest,
+                    )
         except Exception as exc:
             # A deployment without the recovery schema cannot admit recovery,
             # so it keeps the pre-feature cleanup behavior. Once recovery is
@@ -14770,6 +15013,7 @@ class PostgresDB:
         completion_command_id: str | None = None,
         completion_finalizing_by: str | None = None,
         existing_only: bool = False,
+        remove_keys: Sequence[str] = (),
     ) -> bool:
         """Atomically merge updates into context.workspace_container.
 
@@ -14781,6 +15025,7 @@ class PostgresDB:
             container_updates: Dictionary of keys to merge into context.workspace_container
             existing_only: Only touch a projection naming its provisioner. Routine
                 activity must not create infrastructure state for virtual/none jobs.
+            remove_keys: Keys removed from the merged record in the same write.
 
         Returns:
             True if updated, False if not found
@@ -14830,12 +15075,16 @@ class PostgresDB:
             "- 'recovery_delete_pending' "
             "ELSE COALESCE(context->'workspace_container','{}'::jsonb) END"
         )
+        merged = f"({workspace_base}) || $1::jsonb"
+        if remove_keys:
+            values.append(list(remove_keys))
+            merged = f"({merged}) - ${len(values)}::text[]"
         query = (
             "UPDATE jobs "
             "SET context = jsonb_set("
             f"    {context_base}, "
             "    '{workspace_container}', "
-            f"    ({workspace_base}) || $1::jsonb"
+            f"    {merged}"
             "), "
             "    updated_at = CURRENT_TIMESTAMP "
             f"WHERE id = $2{command_guard}"
@@ -20644,20 +20893,25 @@ class PostgresDB:
         claimant: str,
         claim_token: int,
         refused_status: int,
+        refused_reason: str = "",
     ) -> bool:
         """End the wait for a late Pod create after a definite refusal.
 
         The API server answered this claim's Pod create with a 403/422 Status,
         so that request persisted nothing and no later answer can land for it.
-        Cleanup still reads the Pod by name before it settles anything; only
-        the ambiguity window for an unobserved create closes now. The effect
-        gains no diagnostic keys (container startup stage design).
+        Cleanup still reads the Pod by name before it settles anything; the
+        ambiguity window for an unobserved create closes now. The refusal is
+        recorded as ``pod.refused`` (``status``, the cluster's ``reason``,
+        ``at``), nested under the Pod effect because the job terminal-cancel
+        function refuses any other top-level effect key; a refusal already
+        recorded is kept.
         """
 
         if (
             owner_kind not in {"job", "thread"}
             or scope != "workspace_container"
             or refused_status not in {403, 422}
+            or not isinstance(refused_reason, str)
             or isinstance(reservation_generation, bool)
             or not isinstance(reservation_generation, int)
             or isinstance(claim_token, bool)
@@ -20673,9 +20927,12 @@ class PostgresDB:
         async with self.acquire() as conn:
             updated = await conn.execute(
                 "UPDATE managed_repository_workspace_creation_reservations "
-                "SET external_effects = jsonb_set(external_effects, "
+                "SET external_effects = jsonb_set(jsonb_set(external_effects, "
                 "'{pod,ambiguity_until}', to_jsonb(LEAST(now(), "
-                "(external_effects #>> '{pod,ambiguity_until}')::timestamptz))) "
+                "(external_effects #>> '{pod,ambiguity_until}')::timestamptz))), "
+                "'{pod,refused}', COALESCE(external_effects #> '{pod,refused}', "
+                "jsonb_build_object('status', $7::integer, 'reason', $8::text, "
+                "'at', now()))) "
                 "WHERE owner_kind = $1 AND owner_id = $2 AND scope = $3 "
                 "AND reservation_generation = $4 AND claimed_by = $5 "
                 "AND claim_token = $6 AND settled_at IS NULL "
@@ -20689,6 +20946,8 @@ class PostgresDB:
                 reservation_generation,
                 claimant,
                 claim_token,
+                refused_status,
+                refused_reason,
             )
         return updated == "UPDATE 1"
 
@@ -22564,6 +22823,8 @@ class PostgresDB:
         allow_stale_predecessor: bool = False,
         admission_source: str = "explicit",
         automatic_admission_enabled: bool = False,
+        require_idle_owner: bool = False,
+        expected_idle_release: tuple[str, int] | None = None,
     ) -> dict[str, Any] | None:
         """Persist one immutable exact-resource cleanup intent.
 
@@ -22572,6 +22833,21 @@ class PostgresDB:
         form is an already-receipted orphan proved by the lifecycle finalizer.
         Shared PVC/Service reclaim additionally requires absorbing terminal
         lifecycle authority; suspend/recovery intents preserve those names.
+
+        ``expected_idle_release`` is the settle of a job's idle release:
+        ``(release_id, idle revision)``.  It admits only the release's shape
+        (``suspended``, ``snapshot_restore_required``, no shared reclaim).
+        Under the owner row lock, before anything is written, the intent is
+        refused (``None``, nothing written, no older intent replayed) unless
+        the owner is a job whose ``context.idle_release`` is that release, in
+        phase ``settling``, for this Pod and this revision, with the verified
+        snapshot's SHA-256; the job's current snapshot record
+        (``context.snapshot``) is ``available`` with that same SHA-256;
+        ``workspace_idle_revision`` is still that revision; the job's status
+        is the record's ``wait_status``, no agent is assigned and it still
+        waits for a person; its ready Pod is the record's; and no access
+        lease is live.  A missing owner row and a stale-predecessor call are
+        refused as well.
         """
 
         if owner_kind not in {"job", "thread"} or scope not in {
@@ -22595,7 +22871,24 @@ class PostgresDB:
             or type(allow_orphan) is not bool
             or type(allow_stale_predecessor) is not bool
             or type(automatic_admission_enabled) is not bool
+            or type(require_idle_owner) is not bool
             or admission_source not in {"automatic", "explicit"}
+        ):
+            return None
+        if require_idle_owner and (
+            owner_kind != "job" or scope != "workspace_container"
+        ):
+            return None
+        if expected_idle_release is not None and (
+            owner_kind != "job"
+            or scope != "workspace_container"
+            or target_disposition != "suspended"
+            or snapshot_restore_required is not True
+            or reclaim_shared_resources
+            or type(expected_idle_release) is not tuple
+            or len(expected_idle_release) != 2
+            or type(expected_idle_release[1]) is not int
+            or expected_idle_release[1] < 0
         ):
             return None
         if allow_orphan and allow_stale_predecessor:
@@ -22640,6 +22933,11 @@ class PostgresDB:
                 if suspended_at is not None
                 else None
             )
+            expected_release_id = (
+                _canonical_uuid_text(expected_idle_release[0], label="idle release id")
+                if expected_idle_release is not None
+                else None
+            )
         except (TypeError, ValueError, RuntimeError):
             return None
 
@@ -22651,11 +22949,14 @@ class PostgresDB:
             async with conn.transaction():
                 owner = await conn.fetchrow(
                     f"SELECT status::text AS owner_status, {json_column} AS state, "
+                    "workspace_idle_revision, "
                     + (
                         "NULL::text AS execution_lane, "
-                        "NULL::uuid AS runtime_generation "
+                        "NULL::uuid AS runtime_generation, "
+                        "assigned_agent_id,freeze_data "
                         if owner_kind == "job"
-                        else "execution_lane, runtime_generation "
+                        else "execution_lane, runtime_generation, "
+                        "NULL::uuid AS assigned_agent_id,NULL::jsonb AS freeze_data "
                     )
                     + f"FROM {table} WHERE id = $1 FOR UPDATE",
                     owner_uuid,
@@ -22797,6 +23098,123 @@ class PostgresDB:
                     )
                     else "preserve"
                 )
+
+                # The settle of a job's idle release: admitted only if nothing
+                # moved since the release was recorded.  This runs before the
+                # reaper's idle check below, whose refusal may replay an
+                # earlier intent, and before this transaction's first write
+                # (the restore-work fence), so a refusal writes nothing and
+                # replays nothing.  It has no skip condition of its own.
+                if expected_idle_release is not None:
+                    if owner is None or stale_predecessor:
+                        return None
+                    release = idle_release_from_context(state)
+                    expected_revision = expected_idle_release[1]
+                    if (
+                        release is None
+                        or release.release_id != expected_release_id
+                        or release.phase != "settling"
+                        or release.runtime_incarnation != expected_runtime
+                        or release.episode_revision != expected_revision
+                        or owner["workspace_idle_revision"] != expected_revision
+                        or str(owner["owner_status"]) != release.wait_status
+                        or owner["assigned_agent_id"] is not None
+                    ):
+                        return None
+                    # The verified snapshot is still the job's current one.
+                    # SnapshotService merges every capture outcome into
+                    # context.snapshot and keeps the last checksum when a
+                    # later capture fails, hence the status as well, unless
+                    # that capture lost its authority: then nothing is
+                    # written, the status stays "capturing" and this settle
+                    # is refused.
+                    verified_checksum = idle_release_snapshot(state).get(
+                        "checksum_sha256"
+                    )
+                    current_snapshot = state.get("snapshot")
+                    if (
+                        not isinstance(verified_checksum, str)
+                        or not verified_checksum
+                        or not isinstance(current_snapshot, dict)
+                        or current_snapshot.get("status") != "available"
+                        or current_snapshot.get("checksum_sha256") != verified_checksum
+                    ):
+                        return None
+                    # At least what idle_release_authority checks: the job
+                    # still waits for a person, on the record's ready Pod.
+                    ready_runtime = container_job_runtime_identity(owner_uuid, state)
+                    if (
+                        container_job_wait_kind(
+                            status=str(owner["owner_status"]),
+                            assigned_agent_id=owner["assigned_agent_id"],
+                            context=state,
+                        )
+                        is None
+                        or ready_runtime is None
+                        or ready_runtime.runtime_uid != release.runtime_incarnation
+                    ):
+                        return None
+                    # Same transaction and clock as the lease store, which
+                    # takes this row lock before it writes a lease.
+                    if await conn.fetchval(
+                        "SELECT EXISTS (SELECT 1 FROM workspace_access_leases "
+                        "WHERE owner_kind = 'job' AND owner_id = $1 "
+                        f"AND {live_access_lease_sql()})",
+                        owner_uuid,
+                    ):
+                        return None
+
+                if require_idle_owner and owner is not None and not stale_predecessor:
+                    status = str(owner["owner_status"])
+                    pause = state.get(OPERATOR_PAUSE_HOLD_CONTEXT_KEY)
+                    public_pause = (
+                        isinstance(pause, dict)
+                        and type(pause.get("version")) is int
+                        and pause["version"] == OPERATOR_PAUSE_HOLD_VERSION
+                        and pause.get("source") == "public_pause"
+                        and isinstance(pause.get("hold_id"), str)
+                        and bool(pause["hold_id"])
+                        and WORKER_EXECUTION_HOLD_KEY not in state
+                    )
+                    if (
+                        status
+                        not in {
+                            "paused",
+                            "pending_review",
+                            "reviewing",
+                            "waiting_for_reply",
+                            "completed",
+                            "failed",
+                            "cancelled",
+                        }
+                        or (
+                            status not in {"completed", "failed", "cancelled"}
+                            and owner["assigned_agent_id"] is not None
+                        )
+                        or (
+                            status == "paused"
+                            and owner["assigned_agent_id"] is None
+                            and owner["freeze_data"] is None
+                            and not public_pause
+                        )
+                    ):
+                        # Only replay an exact committed intent. A stale idle
+                        # selection cannot fence restore work, cancel creation,
+                        # classify ambiguity or publish a new retirement.
+                        replay = await conn.fetchrow(
+                            "SELECT * FROM managed_repository_workspace_cleanup_intents "
+                            "WHERE owner_kind=$1 AND owner_id=$2 AND scope=$3 "
+                            "AND runtime_incarnation=$4::uuid "
+                            "AND target_disposition=$5 AND resource_policy=$6 "
+                            "ORDER BY intent_generation DESC LIMIT 1 FOR UPDATE",
+                            owner_kind,
+                            owner_uuid,
+                            scope,
+                            expected_runtime,
+                            target_disposition,
+                            intent_resource_policy,
+                        )
+                        return dict(replay) if replay is not None else None
 
                 # Default-dark is a true admission boundary, not merely an
                 # INSERT guard.  An automatic caller may replay an already
@@ -23117,6 +23535,75 @@ class PostgresDB:
             )
         return dict(row) if row is not None else None
 
+    async def get_managed_repository_workspace_cleanup_intent_by_id(
+        self, intent_id: str, *, owner_id: str, owner_kind: str, scope: str
+    ) -> dict[str, Any] | None:
+        """One cleanup intent by its id, only when it is this owner's in
+        ``scope``; another owner's intent, or one of another scope, is None."""
+        if owner_kind not in {"job", "thread"} or scope not in {
+            "workspace_container",
+            "ide",
+        }:
+            return None
+        try:
+            intent_uuid = UUID(str(intent_id))
+            owner_uuid = UUID(str(owner_id))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM managed_repository_workspace_cleanup_intents "
+                "WHERE id = $1 AND owner_kind = $2 AND owner_id = $3 "
+                "AND scope = $4",
+                intent_uuid,
+                owner_kind,
+                owner_uuid,
+                scope,
+            )
+        return dict(row) if row is not None else None
+
+    async def get_preserved_workspace_pvc_uids(
+        self, owner_id: str, *, owner_kind: str, namespace: str
+    ) -> frozenset[str]:
+        """The volume claims earlier Pods of this workspace recorded.
+
+        The ``pvc_uid`` of each settled ``preserve`` cleanup intent of the
+        owner's workspace in ``namespace`` whose Pod left its process-zero
+        receipt: the runtimes the history clean-up later records as preserved
+        (``stateless_workspace_history_cleanup``,
+        ``job_workspace_history_cleanup``). Another owner kind or a malformed
+        owner id is an empty set.
+        """
+        if owner_kind not in {"job", "thread"}:
+            return frozenset()
+        try:
+            owner_uuid = UUID(str(owner_id))
+        except (TypeError, ValueError):
+            return frozenset()
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT DISTINCT i.pvc_uid::text AS pvc_uid "
+                "FROM managed_repository_workspace_cleanup_intents i "
+                "WHERE i.owner_kind = $1 AND i.owner_id = $2 "
+                "AND i.scope = 'workspace_container' "
+                "AND i.resource_policy = 'preserve' "
+                "AND i.result_kind = 'settled' AND i.settled_at IS NOT NULL "
+                "AND i.cleanup_completed_at IS NOT NULL "
+                "AND i.capture_complete "
+                "AND i.pod_uid = i.runtime_incarnation "
+                "AND i.pvc_uid IS NOT NULL "
+                "AND i.resource_location->>'namespace' = $3 "
+                "AND EXISTS(SELECT 1 FROM "
+                "managed_repository_process_zero_receipts r "
+                "WHERE r.owner_kind = i.owner_kind AND r.owner_id = i.owner_id "
+                "AND r.scope = 'workspace_container' AND r.provisioner = 'k8s' "
+                "AND r.runtime_incarnation = i.runtime_incarnation::text)",
+                owner_kind,
+                owner_uuid,
+                namespace,
+            )
+        return frozenset(str(row["pvc_uid"]) for row in rows)
+
     async def list_pending_managed_repository_workspace_cleanup_intents(
         self,
         *,
@@ -23140,11 +23627,18 @@ class PostgresDB:
             # shell for that runtime, the explicit owner (End, Delete or
             # Resume retrying the marker) holds it: deleting the Pod first
             # would destroy the only object that can produce those proofs.
+            #
+            # The request that ended a job holds that job's intent while it
+            # reads the job's snapshot (``job_end_snapshot_hold_sql``):
+            # deleting the Pod first would cut the read off and lose the home
+            # folder. The clean-up's guarded reconcile reads the same
+            # predicate again under the mutation guard.
             rows = await conn.fetch(
                 "SELECT * FROM managed_repository_workspace_cleanup_intents "
                 "AS intent WHERE intent.settled_at IS NULL "
                 "AND intent.intent_generation > $1 "
                 "AND intent.next_attempt_at <= now() "
+                f"AND NOT {job_end_snapshot_hold_sql('intent')} "
                 "AND NOT EXISTS (SELECT 1 FROM threads AS owner "
                 "WHERE intent.owner_kind = 'thread' "
                 "AND intent.scope = 'workspace_container' "
@@ -23166,6 +23660,127 @@ class PostgresDB:
                 limit,
             )
         return [dict(row) for row in rows]
+
+    async def hold_job_end_workspace_cleanup(
+        self,
+        job_id: str,
+        *,
+        runtime_incarnation: str,
+        hold_seconds: int,
+    ) -> JobEndCleanupHoldWrite | None:
+        """Hold a finished job's cleanup intent for the request's snapshot read.
+
+        Moves ``eligible_after`` of the job's unsettled ``workspace_container``
+        intent for this runtime, admitted by the terminal-status trigger, to
+        at least ``hold_seconds`` from now; it never moves it back. The write
+        takes only the row's own lock, never the workspace mutation guard.
+        None for a malformed argument or when no such intent exists.
+        """
+
+        try:
+            owner_uuid = UUID(str(job_id))
+            runtime = _canonical_uuid_text(
+                runtime_incarnation, label="job-end cleanup hold runtime"
+            )
+        except (TypeError, ValueError, RuntimeError):
+            return None
+        if (
+            isinstance(hold_seconds, bool)
+            or not isinstance(hold_seconds, int)
+            or hold_seconds < 1
+            or hold_seconds > 3600
+        ):
+            return None
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                "WITH current AS ("
+                f"SELECT intent.id, {job_end_snapshot_hold_sql('intent')} "
+                "AS was_held "
+                "FROM managed_repository_workspace_cleanup_intents AS intent "
+                "WHERE intent.owner_kind = 'job' AND intent.owner_id = $1 "
+                "AND intent.scope = 'workspace_container' "
+                "AND intent.runtime_incarnation = $2::uuid "
+                "AND intent.settled_at IS NULL "
+                "AND intent.lifecycle_fingerprint ->> 'admitted_by' = "
+                "'terminal_owner_transition' "
+                "FOR UPDATE) "
+                "UPDATE managed_repository_workspace_cleanup_intents AS intent "
+                "SET eligible_after = GREATEST(intent.eligible_after, "
+                "now() + make_interval(secs => $3)) "
+                "FROM current WHERE intent.id = current.id "
+                "RETURNING intent.eligible_after AS held_until, current.was_held",
+                owner_uuid,
+                runtime,
+                hold_seconds,
+            )
+        if row is None:
+            return None
+        return JobEndCleanupHoldWrite(
+            held_until=row["held_until"], was_held=bool(row["was_held"])
+        )
+
+    async def release_job_end_workspace_cleanup_hold(
+        self,
+        job_id: str,
+        *,
+        runtime_incarnation: str,
+        held_until: datetime,
+    ) -> bool:
+        """Put the request's hold back once its teardown has returned.
+
+        Only while the intent still carries this request's last lease
+        (``held_until``): a hold another request has renewed since is left
+        alone. Afterwards the hold predicate is FALSE for this admission, so
+        the clean-up's next pass takes over a teardown the request left
+        unfinished.
+        """
+
+        try:
+            owner_uuid = UUID(str(job_id))
+            runtime = _canonical_uuid_text(
+                runtime_incarnation, label="job-end cleanup hold runtime"
+            )
+        except (TypeError, ValueError, RuntimeError):
+            return False
+        if not isinstance(held_until, datetime):
+            return False
+        async with self.acquire() as conn:
+            released = await conn.fetchval(
+                "UPDATE managed_repository_workspace_cleanup_intents AS intent "
+                "SET eligible_after = GREATEST(now(), "
+                "intent.next_attempt_at + interval '1 millisecond') "
+                "WHERE intent.owner_kind = 'job' AND intent.owner_id = $1 "
+                "AND intent.scope = 'workspace_container' "
+                "AND intent.runtime_incarnation = $2::uuid "
+                "AND intent.settled_at IS NULL "
+                "AND intent.eligible_after = $3 "
+                "RETURNING intent.id",
+                owner_uuid,
+                runtime,
+                held_until,
+            )
+        return released is not None
+
+    async def job_end_workspace_cleanup_is_held(self, intent_id: str) -> bool | None:
+        """Whether the request that ended a job holds this cleanup intent.
+
+        None for a malformed id or an intent that does not exist.
+        """
+
+        try:
+            intent_uuid = UUID(str(intent_id))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                f"SELECT {job_end_snapshot_hold_sql('intent')} AS held "
+                "FROM managed_repository_workspace_cleanup_intents AS intent "
+                "WHERE intent.id = $1",
+                intent_uuid,
+            )
+        if row is None:
+            return None
+        return bool(row["held"])
 
     async def claim_managed_repository_workspace_cleanup_intent(
         self,
@@ -24515,8 +25130,24 @@ class PostgresDB:
         *,
         generation: str,
         expected_runtime: str,
+        attempted: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
-        """Resolve suspended A, or its exact cleared projection, under owner lock."""
+        """Resolve the settled predecessor A a restore replaces, under owner lock.
+
+        Two sources are accepted, told apart by A's latest settled cleanup:
+        suspended A, or its exact cleared projection of the restore's own
+        generation (the derived receipt); and the settled deletion a soft End
+        left for A (``_stateless_end_restore_predecessor_on_conn``), also when
+        an idle release had suspended A before that End, or the clear of an
+        earlier generation that an End of the wake's refused restore left as
+        A's last record. Returns the source and the settled receipt that
+        cleared A's runtime from the projection, or None as the receipt while
+        suspended A is still projected.
+
+        The creation marker's ``attempted`` must equal ``attempted``: a wake
+        or Resume arms the restore unattempted; End reads the predecessor of a
+        restore whose one create the cluster refused with ``attempted=True``.
+        """
         try:
             metadata, workspace, runtime, marker = _stateless_runtime_creation_context(
                 row
@@ -24527,19 +25158,44 @@ class PostgresDB:
             marker is None
             or marker["mode"] != "restore"
             or marker["generation"] != generation
-            or marker["attempted"] is not False
+            or marker["attempted"] is not attempted
             or marker["replaces_uid"] != expected_runtime
             or workspace.get("_snapshot_restore_required") is not True
-            or (runtime, workspace.get("status"))
-            not in {(expected_runtime, "suspended"), (None, "deleted")}
         ):
             return None
-        latest = await conn.fetchrow(
-            "SELECT * FROM managed_repository_workspace_cleanup_intents "
+        # The latest settled cleanup of A decides which shape A is in: its
+        # suspension (or that suspension's cleared projection, written in the
+        # restore's own generation), or a soft End that retired A, also when
+        # an idle release had suspended A before. A clear of an earlier
+        # generation is End's too: End settled the wake's refused restore
+        # without a Pod and left that clear as A's last record; only Resume
+        # starts a new generation.
+        if runtime is None and not await conn.fetchval(
+            "SELECT target_disposition='suspended' "
+            "OR (lifecycle_fingerprint->>'admitted_by'="
+            "'stateless_restore_predecessor_clear' "
+            "AND thread_runtime_generation=$3::uuid) "
+            "FROM managed_repository_workspace_cleanup_intents "
             "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
-            "ORDER BY intent_generation DESC LIMIT 1 FOR UPDATE",
+            "AND runtime_incarnation=$2::uuid AND result_kind='settled' "
+            "ORDER BY intent_generation DESC LIMIT 1",
             thread_uuid,
-        )
+            expected_runtime,
+            generation,
+        ):
+            return await self._stateless_end_restore_predecessor_on_conn(
+                conn,
+                thread_uuid,
+                metadata,
+                workspace,
+                expected_runtime=expected_runtime,
+            )
+        if (runtime, workspace.get("status")) not in {
+            (expected_runtime, "suspended"),
+            (None, "deleted"),
+        }:
+            return None
+        latest = await self._latest_workspace_cleanup_intent_on_conn(conn, thread_uuid)
         if latest is None:
             return None
         derived = dict(latest) if runtime is None else None
@@ -24570,20 +25226,13 @@ class PostgresDB:
         for intent, target in ((source, "suspended"), (derived, "deleted")):
             if intent is None:
                 continue
+            # A suspension and its cleared projection belong to the restore's
+            # own generation and carry the restore flag themselves.
             if (
                 str(intent["thread_runtime_generation"]) != generation
-                or str(intent["runtime_incarnation"]) != expected_runtime
-                or str(intent["pod_uid"]) != expected_runtime
-                or intent["target_disposition"] != target
-                or intent["resource_policy"] != "preserve"
-                or intent["reclaim_shared_resources"] is not False
-                or intent["result_kind"] != "settled"
-                or intent["phase"] != "settled"
-                or intent["settled_at"] is None
-                or intent["cleanup_completed_at"] is None
-                or intent["projection_transaction_id"] is None
-                or intent["capture_complete"] is not True
-                or intent["resources_captured_at"] is None
+                or not _settled_preserved_cleanup_matches(
+                    intent, runtime=expected_runtime, target=target
+                )
                 or intent["snapshot_restore_required"] is not True
             ):
                 return None
@@ -24604,39 +25253,95 @@ class PostgresDB:
                     )
                 )
             )
-            or await conn.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents "
-                "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
-                "AND settled_at IS NULL)",
-                thread_uuid,
+            or not await self._restore_owner_proofs_on_conn(
+                conn, thread_uuid, runtime=expected_runtime
             )
-            or not await conn.fetchval(
+        ):
+            return None
+        location = _restore_predecessor_location(source, metadata)
+        if location is None:
+            return None
+        return {**dict(source), "resource_location": location}, derived
+
+    @staticmethod
+    async def _latest_workspace_cleanup_intent_on_conn(conn, thread_uuid: UUID):
+        """Lock and read the owner's latest workspace-container cleanup record."""
+
+        return await conn.fetchrow(
+            "SELECT * FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
+            "ORDER BY intent_generation DESC LIMIT 1 FOR UPDATE",
+            thread_uuid,
+        )
+
+    @staticmethod
+    async def _restore_owner_proofs_on_conn(
+        conn, thread_uuid: UUID, *, runtime: str
+    ) -> bool:
+        """No cleanup of the owner is still open, and ``runtime`` reached process zero."""
+
+        if await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents "
+            "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
+            "AND settled_at IS NULL)",
+            thread_uuid,
+        ):
+            return False
+        return bool(
+            await conn.fetchval(
                 "SELECT EXISTS (SELECT 1 FROM managed_repository_process_zero_receipts "
                 "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
                 "AND provisioner='k8s' AND runtime_incarnation=$2)",
                 thread_uuid,
-                expected_runtime,
+                runtime,
             )
-        ):
+        )
+
+    async def _stateless_end_restore_predecessor_on_conn(
+        self,
+        conn,
+        thread_uuid: UUID,
+        metadata: dict[str, Any],
+        workspace: dict[str, Any],
+        *,
+        expected_runtime: str,
+    ) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Resolve the settled deletion a soft End left for the Pod it retired.
+
+        End of a Pod without a volume captures a strict snapshot, records the
+        Pod's process zero, deletes it and settles its cleanup intent; the
+        projection keeps no runtime. That settled deletion is both the source
+        the restore names and the receipt that cleared the runtime. End of a
+        woken Session whose restore Pod the cluster refused writes no deletion:
+        the clear the wake wrote for the released Pod stays its last record,
+        and serves the same way. Anything
+        that does not prove that exact Pod gone answers None: a newer or
+        unsettled intent, a reclaim, a volume, a missing process-zero receipt,
+        or a binding that names another backing.
+        """
+        if workspace.get("status") != "deleted":
             return None
-        try:
-            location = _strict_json_object(
-                source["resource_location"], label="restore predecessor location"
-            )
-        except RuntimeError:
-            return None
-        backing_kind = "pvc" if source["pvc_uid"] is not None else "pod"
-        backing_uid = source["pvc_uid"] or source["pod_uid"]
-        binding = metadata.get("_workspace_binding")
+        # The owner's latest record must itself be End's deletion of this Pod:
+        # End leaves no newer record, and its Pod had no volume.
+        latest = await self._latest_workspace_cleanup_intent_on_conn(conn, thread_uuid)
         if (
-            not location.get("namespace")
-            or not isinstance(binding, dict)
-            or binding.get("kind") != "remote"
-            or binding.get("backing_id")
-            != f"k8s-{backing_kind}:{location['namespace']}:{backing_uid}"
+            latest is None
+            or latest["pvc_uid"] is not None
+            or not _settled_preserved_cleanup_matches(
+                latest, runtime=expected_runtime, target="deleted"
+            )
+            or not await self._restore_owner_proofs_on_conn(
+                conn, thread_uuid, runtime=expected_runtime
+            )
         ):
             return None
-        return {**dict(source), "resource_location": location}, derived
+        location = _restore_predecessor_location(latest, metadata)
+        if location is None:
+            return None
+        deletion = {**dict(latest), "resource_location": location}
+        # Two separate objects: a caller that changes the source must not change
+        # the receipt.
+        return deletion, {**deletion, "resource_location": dict(location)}
 
     async def get_stateless_thread_workspace_restore_predecessor(
         self,
@@ -24644,7 +25349,11 @@ class PostgresDB:
         *,
         generation: str,
     ) -> dict[str, Any] | None:
-        """Read original suspension only through an exact cleared restore receipt."""
+        """Read the restore's predecessor only through an exact settled receipt.
+
+        The original suspension through its derived cleared receipt, or the
+        settled deletion of the Pod a soft End retired.
+        """
         try:
             thread_uuid = UUID(str(thread_id))
         except (ValueError, TypeError):
@@ -24676,6 +25385,215 @@ class PostgresDB:
                     expected_runtime=marker["replaces_uid"],
                 )
                 return proof[0] if proof is not None and proof[1] is not None else None
+
+    async def _refused_stateless_restore_on_conn(
+        self,
+        conn,
+        thread_uuid: UUID,
+        *,
+        generation: str,
+    ) -> (
+        tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], bool]
+        | None
+    ):
+        """The restore creation of ``generation`` whose Pod was definitely refused.
+
+        Takes the thread row lock. The workspace has no Pod and its creation
+        was attempted for the released Pod A. The owner's latest reservation
+        is that restore, without a runtime, and carries ``pod.refused``: still
+        open with nothing that can still land, or cancelled (``aborted``,
+        target ``deleted``, storage preserved). Returns the read's answer, the
+        thread metadata, its workspace record, the parsed creation marker, and
+        whether any reservation of the owner is unsettled; else None.
+        """
+
+        row = await conn.fetchrow(
+            "SELECT status::text AS status, execution_lane, runtime_generation, "
+            "metadata FROM threads WHERE id=$1 FOR UPDATE",
+            thread_uuid,
+        )
+        if row is None:
+            return None
+        try:
+            metadata, workspace, runtime, marker = _stateless_runtime_creation_context(
+                row
+            )
+        except RuntimeError:
+            return None
+        if (
+            runtime is not None
+            or workspace.get("status") != "deleted"
+            or marker is None
+            or marker["mode"] != "restore"
+            or marker["generation"] != generation
+            or marker["attempted"] is not True
+            or marker["replaces_uid"] is None
+        ):
+            return None
+        reservation = await conn.fetchrow(
+            "SELECT r.*, now() AS database_now, "
+            "NOT EXISTS (SELECT 1 FROM jsonb_each(r.external_effects) effect "
+            "WHERE effect.value ->> 'observed_uid' IS NULL "
+            "AND (effect.value ->> 'ambiguity_until')::timestamptz > now()) "
+            "AS quiescent, "
+            "EXISTS (SELECT 1 FROM managed_repository_workspace_creation_reservations "
+            "o WHERE o.owner_kind='thread' AND o.owner_id=$1 "
+            "AND o.scope='workspace_container' AND o.settled_at IS NULL) "
+            "AS unsettled_exists "
+            "FROM managed_repository_workspace_creation_reservations r "
+            "WHERE r.owner_kind='thread' AND r.owner_id=$1 "
+            "AND r.scope='workspace_container' "
+            "ORDER BY r.reservation_generation DESC LIMIT 1",
+            thread_uuid,
+        )
+        if (
+            reservation is None
+            or reservation["operation_kind"] != "restore"
+            or str(reservation["thread_runtime_generation"]) != generation
+            or reservation["runtime_incarnation"] is not None
+            or reservation["pod_uid"] is not None
+        ):
+            return None
+        settled = reservation["settled_at"] is not None
+        if settled:
+            if (
+                reservation["phase"] != "aborted"
+                or reservation["result_kind"] != "aborted"
+                or reservation["cancel_target_disposition"] != "deleted"
+                or reservation["cancel_resource_policy"] != "preserve"
+            ):
+                return None
+        elif reservation["phase"] != "mutating" or reservation["quiescent"] is not True:
+            return None
+        refusal = _recorded_pod_refusal(reservation["external_effects"])
+        if refusal is None:
+            return None
+        status, reason, refused_at_text, refused_at = refusal
+        # Earlier give-backs count only for the same released Pod.
+        given_back = 0
+        record = workspace.get(_RESTORE_REFUSALS_KEY)
+        if record is not None:
+            if not isinstance(record, dict):
+                return None
+            if record.get("replaces_uid") == marker["replaces_uid"]:
+                count = record.get("count")
+                if type(count) is not int or count < 0:
+                    return None
+                given_back = count
+        due = reservation["database_now"] >= refused_at + timedelta(
+            seconds=restore_refusal_pause_seconds(given_back)
+        )
+        answer = {
+            "reservation_id": str(reservation["id"]),
+            "settled": settled,
+            "status": status,
+            "reason": reason,
+            "refused_at": refused_at_text,
+            "given_back": given_back,
+            "due": due,
+            "replaces_uid": marker["replaces_uid"],
+        }
+        return (
+            answer,
+            metadata,
+            workspace,
+            marker,
+            bool(reservation["unsettled_exists"]),
+        )
+
+    async def get_refused_stateless_restore_creation(
+        self,
+        thread_id: str,
+        *,
+        generation: str,
+    ) -> dict[str, Any] | None:
+        """The Session's restore creation whose Pod the cluster definitely refused.
+
+        Answers for ``generation`` only while that creation is attempted, has
+        no Pod and its latest reservation carries ``pod.refused`` (open and
+        quiescent, or cancelled). ``given_back`` counts the creations already
+        given back for the same released Pod; ``due`` says, in database time,
+        whether the refusal's pause (``restore_refusal_pause_seconds``) has
+        passed. Writes nothing.
+        """
+
+        try:
+            thread_uuid = UUID(str(thread_id))
+            generation = str(UUID(str(generation)))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                found = await self._refused_stateless_restore_on_conn(
+                    conn, thread_uuid, generation=generation
+                )
+        return None if found is None else found[0]
+
+    async def give_back_refused_stateless_restore_creation(
+        self,
+        thread_id: str,
+        *,
+        generation: str,
+        reservation_id: str,
+    ) -> dict[str, Any] | None:
+        """Give a refused restore creation back, so that it may create again.
+
+        Only the creation ``get_refused_stateless_restore_creation`` names,
+        with the named reservation cancelled (``aborted``), no reservation of
+        the owner unsettled, and the pause passed. In one UPDATE the creation's
+        ``attempted`` goes back to false (same generation, mode and released
+        Pod) and ``restore_refusals`` counts the give-back for that released
+        Pod. Returns ``{"count", "status", "reason"}``; else None, and nothing
+        changed.
+        """
+
+        try:
+            thread_uuid = UUID(str(thread_id))
+            generation = str(UUID(str(generation)))
+            reservation_id = str(UUID(str(reservation_id)))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                found = await self._refused_stateless_restore_on_conn(
+                    conn, thread_uuid, generation=generation
+                )
+                if found is None:
+                    return None
+                refused, metadata, workspace, marker, unsettled_exists = found
+                if (
+                    refused["reservation_id"] != reservation_id
+                    or refused["settled"] is not True
+                    or unsettled_exists
+                    or refused["due"] is not True
+                ):
+                    return None
+                count = refused["given_back"] + 1
+                marker["attempted"] = False
+                workspace[_STATELESS_RUNTIME_CREATION_KEY] = _persisted_creation_marker(
+                    marker
+                )
+                workspace[_RESTORE_REFUSALS_KEY] = {
+                    "replaces_uid": refused["replaces_uid"],
+                    "count": count,
+                    "last_status": refused["status"],
+                    "last_reason": refused["reason"],
+                    "last_at": refused["refused_at"],
+                }
+                metadata["workspace_container"] = workspace
+                result = await conn.execute(
+                    "UPDATE threads SET metadata = $2::jsonb, "
+                    "last_activity = CURRENT_TIMESTAMP WHERE id = $1",
+                    thread_uuid,
+                    json.dumps(metadata),
+                )
+                if result != "UPDATE 1":
+                    return None
+                return {
+                    "count": count,
+                    "status": refused["status"],
+                    "reason": refused["reason"],
+                }
 
     async def clear_stateless_thread_workspace_runtime_for_recreation(
         self,
@@ -25334,6 +26252,12 @@ class PostgresDB:
                         "snapshot_attempts": 0,
                     }
                 )
+                # A Pod made by a `create` is new and empty: a restore marker
+                # on its record is a leftover of the retired runtime (a job
+                # that ended under restore), which would hold the new Pod as a
+                # restore in progress.
+                workspace.pop("_snapshot_restore_required", None)
+                workspace.pop("suspended_at", None)
                 if host is None:
                     workspace.pop("host", None)
                 else:
@@ -30905,12 +31829,34 @@ class PostgresDB:
         Clearing rides on the CAS statement itself, so a refused claim leaves the
         row untouched. Distinct from clear_job_failure(), which handles a late
         completion report re-resolving an already-failed job.
+
+        A job whose own workspace needs the wake (asleep, not restored, held,
+        or under an open release record of its current Pod) as its row stands
+        under this claim's job-row lock is refused: the caller decided on a row
+        it read earlier, and a release recorded since then
+        (``record_idle_release`` takes the same lock) is seen here. The answer
+        is False, as for any lost claim.
         """
         try:
             job_uuid = UUID(job_id)
             agent_uuid = UUID(agent_id)
         except ValueError:
             return False
+
+        from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
+
+        async def lock_claimable_job(conn) -> bool:
+            # What the predicate reads, and nothing else: the owner test (id,
+            # parent_job_id, context) and the VM-tier test, which reads
+            # config_override for a row without a stamped contract. False when
+            # the row is gone.
+            locked = await conn.fetchrow(
+                "SELECT id, parent_job_id, config_override, context "
+                "FROM jobs WHERE id=$1::uuid FOR UPDATE",
+                job_uuid,
+            )
+            return locked is not None and not job_workspace_needs_wake(dict(locked))
+
         control_guard = (
             f" AND NOT ({_completion_control_active_sql('context')})"
             if completion_commands_enabled
@@ -31043,11 +31989,7 @@ class PostgresDB:
                         agent_uuid,
                     ):
                         return False
-                    locked = await conn.fetchval(
-                        "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE",
-                        job_uuid,
-                    )
-                    if locked is None:
+                    if not await lock_claimable_job(conn):
                         return False
                     if completion_commands_enabled and await conn.fetchval(
                         "SELECT EXISTS (SELECT 1 "
@@ -31064,20 +32006,22 @@ class PostgresDB:
                         *hold_args,
                     )
             elif not completion_commands_enabled:
-                row = await conn.fetchrow(
-                    query,
-                    job_uuid,
-                    agent_uuid,
-                    JOB_LEASE_PICKUP_SECONDS,
-                    *hold_args,
-                )
+                # The job-row lock orders this claim against a release record
+                # (``record_idle_release`` takes the same lock), as in the
+                # other two branches.
+                async with conn.transaction():
+                    if not await lock_claimable_job(conn):
+                        return False
+                    row = await conn.fetchrow(
+                        query,
+                        job_uuid,
+                        agent_uuid,
+                        JOB_LEASE_PICKUP_SECONDS,
+                        *hold_args,
+                    )
             else:
                 async with conn.transaction():
-                    locked = await conn.fetchval(
-                        "SELECT id FROM jobs WHERE id=$1::uuid FOR UPDATE",
-                        job_uuid,
-                    )
-                    if locked is None:
+                    if not await lock_claimable_job(conn):
                         return False
                     blocked = await conn.fetchval(
                         "SELECT EXISTS (SELECT 1 "
@@ -36745,6 +37689,7 @@ class PostgresDB:
         completion_owner: str | None = None,
         completion_control_claim_id: str | None = None,
         lift_operator_pause_hold: str | None = None,
+        append_queued_feedback_reason: str | None = None,
     ):
         """The Class-A resume write, reusable inside a caller transaction.
 
@@ -36762,6 +37707,13 @@ class PostgresDB:
         behind it. Only an explicit resume passes ``lift_operator_pause_hold``
         (the token of the row it authorized); the CAS then also requires that
         exact hold, so a stale resume cannot lift a newer pause.
+
+        ``append_queued_feedback_reason`` appends the merge's
+        ``queued_feedback`` to feedback the row still holds (not delivered
+        yet: a delivery removes it) instead of replacing it, oldest first, the
+        way feedback behind a hold is appended, and gives the joined text this
+        reason. A job queued for its workspace's wake passes it: it may wait
+        long, and nothing a person wrote may be overwritten while it waits.
         """
         context_merge = dict(context_merge or {})
         context_merge.pop(WORKER_EXECUTION_HOLD_KEY, None)
@@ -36868,6 +37820,14 @@ class PostgresDB:
         held_feedback = operator_pause_hold_merged_feedback_sql(
             "context", "$2::jsonb", f"${len(args)}"
         )
+        # Before the hold's overlay: when both append, the text is the same
+        # and the hold's reason is the one kept.
+        if append_queued_feedback_reason is not None:
+            args += (str(append_queued_feedback_reason),)
+            appended_feedback = appended_queued_feedback_sql(
+                "context", "$2::jsonb", f"${len(args)}", when="TRUE"
+            )
+            held_feedback = f"{appended_feedback} || {held_feedback}"
         return await conn.fetchrow(
             f"""
             UPDATE jobs
@@ -37063,6 +38023,7 @@ class PostgresDB:
         completion_owner: str | None = None,
         completion_control_claim_id: str | None = None,
         lift_operator_pause_hold: str | None = None,
+        append_queued_feedback_reason: str | None = None,
     ) -> bool:
         """Park a job as 'paused' (dispatchable) in ONE statement.
 
@@ -37099,6 +38060,9 @@ class PostgresDB:
         :meth:`_queue_job_for_resume_on_conn`); a held job stays out of
         dispatch with its queued feedback until then.
 
+        ``append_queued_feedback_reason`` appends queued feedback instead of
+        replacing it (see :meth:`_queue_job_for_resume_on_conn`).
+
         Returns True iff a row was updated.
         """
         try:
@@ -37127,6 +38091,7 @@ class PostgresDB:
                         completion_owner=completion_owner,
                         completion_control_claim_id=completion_control_claim_id,
                         lift_operator_pause_hold=lift_operator_pause_hold,
+                        append_queued_feedback_reason=append_queued_feedback_reason,
                     )
             else:
                 row = await self._queue_job_for_resume_on_conn(
@@ -37138,6 +38103,7 @@ class PostgresDB:
                     expected_route_id=expected_route_id,
                     completion_control_claim_id=completion_control_claim_id,
                     lift_operator_pause_hold=lift_operator_pause_hold,
+                    append_queued_feedback_reason=append_queued_feedback_reason,
                 )
             return row is not None
 
@@ -37271,6 +38237,15 @@ class PostgresDB:
         records its resume intent and feedback behind the hold, and the wake is
         closed before commit so no runnable unit is exposed; the worker claim
         refuses held rows as a backstop.
+
+        A job whose own workspace needs the wake (asleep, not restored, held,
+        or under an open release record of its current Pod) as its row stands
+        under this transaction's lock is queued the same way, with its worker
+        batch held for the leader's preflight instead of made runnable: the
+        caller decided on a row it read earlier, and a release recorded since
+        then (``record_idle_release`` takes the same lock) is seen here. The
+        dispatcher's preflight asks the wake and admits the job once its
+        workspace is back. The answer is True as for any queued resume.
         """
         try:
             job_uuid = UUID(job_id)
@@ -37288,10 +38263,12 @@ class PostgresDB:
         # START, so a report retry cannot accidentally continue the job.
         context_merge = _stateless_resume_context(context_merge)
 
+        from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
         from shared.run_queue import unpark_unit
         from shared.worker_queue import (
             cancel_queued_worker_batch,
             enqueue_worker_batch_wake,
+            hold_worker_batch_for_preflight,
             reset_worker_batch_attempts,
         )
 
@@ -37437,6 +38414,25 @@ class PostgresDB:
                         # resume, or admission once the parent runs again,
                         # enqueues a fresh wake.
                         await cancel_queued_worker_batch(conn, job_id=job_uuid)
+                    else:
+                        # What the predicate reads, and nothing else: the
+                        # owner test (id, parent_job_id, context) and the
+                        # VM-tier test, which reads config_override for a
+                        # row without a stamped contract.
+                        locked = await conn.fetchrow(
+                            "SELECT id,parent_job_id,config_override,context "
+                            "FROM jobs WHERE id=$1 FOR UPDATE",
+                            job_uuid,
+                        )
+                        if locked is not None and job_workspace_needs_wake(
+                            dict(locked)
+                        ):
+                            # The job's own workspace needs the wake on the
+                            # row as this transaction locked it. Close the
+                            # wake just enqueued for the leader's preflight,
+                            # as a Resume of such a job does; the dispatcher
+                            # admits the job once its workspace is back.
+                            await hold_worker_batch_for_preflight(conn, job_id=job_uuid)
             return True
         except _ResumeCASLostError:
             return False
@@ -37451,6 +38447,12 @@ class PostgresDB:
         completion_commands_enabled: bool = False,
         lift_operator_pause_hold: str | None = None,
         owner_resume_user_id: UUID | str | None = None,
+        keep_workspace_container: bool = False,
+        expected_route_id: str | None = None,
+        completion_owner_command_id: str | None = None,
+        completion_owner: str | None = None,
+        completion_control_claim_id: str | None = None,
+        append_queued_feedback_reason: str | None = None,
     ) -> bool:
         """Prepare an explicit worker resume that needs K8s reprovisioning.
 
@@ -37458,6 +38460,18 @@ class PostgresDB:
         runnable queue row is exposed until the leader provisions and attests
         the replacement workspace.  Queue-first serialization prevents a
         concurrent claimant/admission pass from observing a torn intent.
+
+        ``keep_workspace_container`` keeps ``context.workspace_container`` as
+        it is (every other guard still applies): a workspace the dispatcher's
+        wake must restore or settle first is the record the wake works from,
+        and a live one cannot be moved aside.
+
+        ``expected_route_id``, the completion owner and the control claim id
+        are the fences of :meth:`queue_stateless_job_for_resume`, for a reply,
+        an approval or a command-owned resume that queues through this
+        preflight instead. ``append_queued_feedback_reason`` appends queued
+        feedback instead of replacing it (see
+        :meth:`_queue_job_for_resume_on_conn`).
         """
 
         if workspace_context_key not in {"vm", "workspace_container"}:
@@ -37523,7 +38537,10 @@ class PostgresDB:
                     if (
                         completion_commands_enabled
                         and await self._completion_resume_blocked_on_conn(
-                            conn, job_uuid
+                            conn,
+                            job_uuid,
+                            completion_owner_command_id=completion_owner_command_id,
+                            completion_owner=completion_owner,
                         )
                     ):
                         raise _ResumeCASLostError
@@ -37531,7 +38548,8 @@ class PostgresDB:
                         f"""
                         UPDATE jobs
                            SET context = CASE
-                                WHEN $2::text='workspace_container' AND (context->'workspace_container' ? 'recovery_cleanup'
+                                WHEN $2::text='workspace_container' AND ($4::boolean
+                                    OR context->'workspace_container' ? 'recovery_cleanup'
                                     OR {container_retained_projection_sql("context")}) THEN context
                                 WHEN COALESCE(context, '{{}}'::jsonb) ? $2::text
                                 THEN (COALESCE(context, '{{}}'::jsonb) - $2::text)
@@ -37563,6 +38581,7 @@ class PostgresDB:
                         job_uuid,
                         workspace_context_key,
                         expected_status,
+                        bool(keep_workspace_container),
                     )
                     if shed is None:
                         raise _ResumeCASLostError
@@ -37573,8 +38592,13 @@ class PostgresDB:
                         void_completion_decision=True,
                         stateless_only=True,
                         expected_status=expected_status,
+                        expected_route_id=expected_route_id,
                         completion_commands_enabled=completion_commands_enabled,
+                        completion_owner_command_id=completion_owner_command_id,
+                        completion_owner=completion_owner,
+                        completion_control_claim_id=completion_control_claim_id,
                         lift_operator_pause_hold=lift_operator_pause_hold,
+                        append_queued_feedback_reason=append_queued_feedback_reason,
                     )
                     if queued is None:
                         raise _ResumeCASLostError
@@ -37592,13 +38616,16 @@ class PostgresDB:
         retirable_attention_reasons: frozenset[str] = frozenset(),
         completion_commands_enabled: bool = False,
     ) -> dict[str, Any] | None:
-        """Join a Resume to the paused Job's workspace creation still in flight.
+        """Join a Resume to the paused or created Job's workspace creation
+        still in flight.
 
         An explicit Resume that finds the replacement Pod of an earlier Resume
         still starting keeps that creation: shedding its projection would drop
         the live runtime (the authority trigger refuses it). New feedback is
         appended to the feedback already queued, oldest first; a repeat that
         adds nothing writes nothing. A matching operator pause hold is lifted.
+        A created Job (its first Pod still starting) takes no feedback: the
+        fresh start does not deliver ``queued_feedback``.
 
         Returns ``None`` when the Job has no in-flight creation, so the caller
         takes the ordinary path. Otherwise ``outcome`` is:
@@ -37608,6 +38635,7 @@ class PostgresDB:
           ``retirable_attention_reasons``; the feedback is queued and the
           caller retires the exact runtime so the dispatcher recreates it;
         - ``start_failed``: attention for any other reason; nothing written;
+        - ``not_started``: a created Job was given feedback; nothing written;
         - ``conflict``: a newer hold, a worker hold or a completion control
           claim owns the Job; nothing written.
         """
@@ -37630,7 +38658,7 @@ class PostgresDB:
                     "FROM jobs WHERE id=$1 FOR UPDATE",
                     job_uuid,
                 )
-                if owner is None or owner["status"] != "paused":
+                if owner is None or owner["status"] not in ("paused", "created"):
                     return None
                 try:
                     context = _strict_json_object(owner["context"], label="context")
@@ -37699,6 +38727,8 @@ class PostgresDB:
                     if receipt["runtime_incarnation"] is None:
                         return {**result, "outcome": "start_failed"}
                     outcome = "retire"
+                if feedback and owner["status"] == "created":
+                    return {**result, "outcome": "not_started"}
                 merge: dict[str, Any] = {}
                 queued = context.get("queued_feedback")
                 if feedback:
@@ -37718,9 +38748,10 @@ class PostgresDB:
                     updated = await conn.fetchval(
                         f"UPDATE jobs SET context = {base} || $2::jsonb, "
                         "updated_at = CURRENT_TIMESTAMP "
-                        "WHERE id=$1 AND status='paused' RETURNING id",
+                        "WHERE id=$1 AND status::text=$3 RETURNING id",
                         job_uuid,
                         json.dumps(merge),
+                        owner["status"],
                     )
                     if updated is None:
                         return {**result, "outcome": "conflict"}
@@ -39288,6 +40319,8 @@ class PostgresDB:
         user_id: str | None = None,
         project_id: str | None = None,
         status: str | None = None,
+        *,
+        include_other_users: bool = False,
     ) -> List[Dict[str, Any]]:
         """List SESSION threads with optional filters.
 
@@ -39297,13 +40330,22 @@ class PostgresDB:
         owner's sessions page (the single caller, ``GET
         /api/persistent/threads``). Child rows are listed per job through
         :meth:`list_subagent_threads` instead.
+
+        ``include_other_users`` (an admin's "All data" view) adds every other
+        user's sessions to ``user_id``'s own: the newest 50 of each, newest
+        first overall. Two capped halves rather than one cap over the whole
+        table, so a busy installation never pushes the admin's own sessions
+        (the rail's Recents) out of the answer.
         """
         conditions = ["kind = 'session'"]
         params = []
         idx = 1
 
+        own_clause = others_clause = None
         if user_id:
-            conditions.append(f"(user_id = ${idx} OR user_id IS NULL)")
+            own_clause = f"(user_id = ${idx} OR user_id IS NULL)"
+            others_clause = f"user_id <> ${idx}"
+            conditions.append(own_clause)
             params.append(user_id)
             idx += 1
         if project_id:
@@ -39316,12 +40358,18 @@ class PostgresDB:
             idx += 1
 
         where = f"WHERE {' AND '.join(conditions)}"
+        sql = f"SELECT * FROM threads {where} ORDER BY created_at DESC LIMIT 50"
+        if include_other_users and others_clause is not None:
+            others = [others_clause if c == own_clause else c for c in conditions]
+            sql = (
+                f"({sql}) UNION ALL "
+                f"(SELECT * FROM threads WHERE {' AND '.join(others)} "
+                "ORDER BY created_at DESC LIMIT 50) "
+                "ORDER BY created_at DESC"
+            )
 
         async with self.acquire() as conn:
-            rows = await conn.fetch(
-                f"SELECT * FROM threads {where} ORDER BY created_at DESC LIMIT 50",
-                *params,
-            )
+            rows = await conn.fetch(sql, *params)
         return [dict(row) for row in rows]
 
     # The columns every subagent read returns — the roster endpoint and the
@@ -48231,6 +49279,12 @@ class PostgresDB:
         earlier creation whose Pod ran and settled, that runtime's preserve
         cleanup, and the binding to the PVC both creations recorded. Those
         replace the first-generation rule that nothing else ever existed.
+
+        A woken Session's refused restore names its ``restored`` lineage: the
+        released Pod A it replaces (the binding still names A, and the restore
+        marker stays), A's settled suspension S whose restore claimed the
+        creation, and the clear D the wake wrote for A. D must still be the
+        owner's latest cleanup and none may be open, in place of that rule.
         """
         from shared.session_retirement import (
             active_claim_authority,
@@ -48246,9 +49300,18 @@ class PostgresDB:
         except RuntimeError:
             return None
         retained = unpublished.get("retained")
+        restored = unpublished.get("restored")
         workspace = metadata.get("workspace_container")
         binding = metadata.get("_workspace_binding")
-        if retained is None:
+        if restored is not None:
+            lineage_matches = bool(
+                isinstance(binding, dict)
+                and isinstance(workspace, dict)
+                and binding.get("backing_id")
+                == f"k8s-pod:{unpublished['namespace']}:{restored['replaces_uid']}"
+                and workspace.get("namespace") == unpublished["namespace"]
+            )
+        elif retained is None:
             lineage_matches = bool(
                 not binding
                 and isinstance(workspace, dict)
@@ -48281,7 +49344,8 @@ class PostgresDB:
             or not isinstance(workspace, dict)
             or workspace.get("provisioner") != "k8s"
             or workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY) is not None
-            or workspace.get("_snapshot_restore_required", False) is not False
+            or workspace.get("_snapshot_restore_required", False)
+            is not (restored is not None)
         ):
             return None
         queue = await conn.fetchrow(
@@ -48290,10 +49354,12 @@ class PostgresDB:
         if admission:
             # The same queue and claim history the initial End admits,
             # including a container upgrade's (C1) served lite turns. A
-            # Resumed Session has served turns by definition.
+            # Resumed Session, and a Session woken from its snapshot, has
+            # served turns by definition.
             upgrade_history = bool(
                 (
                     retained is not None
+                    or restored is not None
                     or workspace_upgrade_seed_from(metadata) is not None
                 )
                 and queue is not None
@@ -48364,7 +49430,8 @@ class PostgresDB:
                 str(creation["thread_runtime_generation"]) != unpublished["generation"],
                 creation["reservation_generation"]
                 != unpublished["reservation_generation"],
-                creation["operation_kind"] != "create",
+                creation["operation_kind"]
+                != ("restore" if restored is not None else "create"),
                 creation["runtime_incarnation"] is not None,
                 creation["pod_uid"] is not None,
                 retained is not None
@@ -48385,7 +49452,39 @@ class PostgresDB:
             or pod_effect.get("observed_uid") is not None
         ):
             return None
-        if retained is None:
+        if restored is not None:
+            # S is A's settled suspension by an idle release, not D; the clear
+            # the wake wrote for A is still the owner's latest cleanup, and no
+            # cleanup of the owner is open.
+            latest = await self._latest_workspace_cleanup_intent_on_conn(
+                conn, thread["id"]
+            )
+            if (
+                restored["suspension_intent_id"] == restored["clear_intent_id"]
+                or not await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM "
+                    "managed_repository_workspace_cleanup_intents "
+                    "WHERE id=$1::uuid AND owner_kind='thread' "
+                    "AND owner_id=$2::uuid AND scope='workspace_container' "
+                    "AND runtime_incarnation=$3::uuid "
+                    "AND target_disposition='suspended' "
+                    "AND result_kind='settled' AND settled_at IS NOT NULL)",
+                    restored["suspension_intent_id"],
+                    thread["id"],
+                    restored["replaces_uid"],
+                )
+                or latest is None
+                or str(latest["id"]) != restored["clear_intent_id"]
+                or await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM "
+                    "managed_repository_workspace_cleanup_intents "
+                    "WHERE owner_kind='thread' AND owner_id=$1::uuid "
+                    "AND scope='workspace_container' AND settled_at IS NULL)",
+                    thread["id"],
+                )
+            ):
+                return None
+        elif retained is None:
             if await conn.fetchval(
                 "SELECT EXISTS(SELECT 1 FROM managed_repository_workspace_creation_reservations "
                 "WHERE owner_kind='thread' AND owner_id=$1::uuid AND id<>$2::uuid) "
@@ -48405,15 +49504,26 @@ class PostgresDB:
                 creation_marker = _stateless_runtime_creation_marker(workspace)
             except RuntimeError:
                 return None
+            # A refused restore is admitted only with its recorded definite
+            # refusal, as claimed by the restore of S; a cancellation then
+            # takes the claim over.
+            if restored is not None and (
+                creation["claimed_by"]
+                != f"container-restore:{restored['suspension_intent_id']}"
+                or _recorded_pod_refusal(creation["external_effects"]) is None
+            ):
+                return None
             # The lease may have lapsed; quiescence alone says no late create
             # can still land.
             if not (
                 creation_marker
                 == {
                     "generation": unpublished["generation"],
-                    "mode": "create",
+                    "mode": "create" if restored is None else "restore",
                     "attempted": True,
-                    "replaces_uid": None,
+                    "replaces_uid": (
+                        None if restored is None else restored["replaces_uid"]
+                    ),
                     "legacy": False,
                 }
                 and workspace.get("status") != "ready"
@@ -48522,7 +49632,8 @@ class PostgresDB:
                 if thread is None:
                     return None
                 creation = await conn.fetchrow(
-                    "SELECT id, reservation_generation, thread_runtime_generation "
+                    "SELECT id, reservation_generation, thread_runtime_generation, "
+                    "operation_kind "
                     "FROM managed_repository_workspace_creation_reservations "
                     "WHERE owner_kind='thread' AND owner_id=$1::uuid "
                     "AND scope='workspace_container' AND settled_at IS NULL",
@@ -48536,6 +49647,47 @@ class PostgresDB:
                     "reservation_generation": int(creation["reservation_generation"]),
                     "namespace": namespace,
                 }
+                if creation["operation_kind"] == "restore":
+                    # A woken Session: the restore replaced the released Pod A
+                    # from A's snapshot. Its lineage is A's settled suspension
+                    # S and the clear D the wake wrote, read as the restore
+                    # read them, for the attempted creation.
+                    try:
+                        _, _, _, marker = _stateless_runtime_creation_context(thread)
+                    except RuntimeError:
+                        return None
+                    if marker is None or marker["replaces_uid"] is None:
+                        return None
+                    proof = await self._stateless_restore_predecessor_on_conn(
+                        conn,
+                        thread["id"],
+                        thread,
+                        generation=unpublished["generation"],
+                        expected_runtime=marker["replaces_uid"],
+                        attempted=True,
+                    )
+                    if proof is None or proof[1] is None:
+                        return None
+                    suspension, clear = proof
+                    # Only a Session woken from an idle release's sleep: S is
+                    # A's settled suspension and D the wake's clear of it. A
+                    # Session Resumed after an End names End's deletion as
+                    # both, and keeps the ensure path.
+                    if (
+                        suspension["id"] == clear["id"]
+                        or suspension["target_disposition"] != "suspended"
+                    ):
+                        return None
+                    unpublished["restored"] = {
+                        "replaces_uid": marker["replaces_uid"],
+                        "suspension_intent_id": str(suspension["id"]),
+                        "clear_intent_id": str(clear["id"]),
+                    }
+                    if not await self._unpublished_creation_retirement_is_current_on_conn(
+                        conn, thread, unpublished, admission=True
+                    ):
+                        return None
+                    return unpublished
                 # A Resumed Session: the create was to reuse the storage its
                 # previous runtime left behind.
                 predecessor = await conn.fetchrow(
@@ -48712,6 +49864,8 @@ class PostgresDB:
         initial_creation: dict[str, Any] | None = None,
         retained_startup_attention: dict[str, Any] | None = None,
         unpublished_creation: dict[str, Any] | None = None,
+        disposition: Literal["ended", "suspended"] = "ended",
+        idle_wait_seconds: int | None = None,
     ) -> Dict[str, Any]:
         """Atomically close a stateless session queue before external teardown.
 
@@ -48726,7 +49880,33 @@ class PostgresDB:
         Repeated calls while the marker is pending reuse the already-closed
         terminal token.  This is what lets an ambiguous remote acknowledgement
         or Kubernetes cleanup be retried without minting a new owner each time.
+
+        ``disposition="suspended"`` begins an idle release of a waiting
+        Session's Pod: the same fence and marker, but the thread becomes
+        ``suspended`` (still resumable, ``awaiting_user_since`` kept) and the
+        marker records the disposition. It answers ``{"state": "busy",
+        "reason": ...}`` before any write unless the Session is idle in every
+        sense the release needs. A later End or Delete takes a pending idle
+        release over; a Delete makes it a permanent End.
         """
+        if disposition not in ("ended", "suspended"):
+            raise ValueError("stateless retirement disposition is unknown")
+        if disposition == "suspended" and (
+            force
+            or permanent
+            or workspace_absence_proven
+            or initial_creation is not None
+            or retained_startup_attention is not None
+            or unpublished_creation is not None
+            or type(idle_wait_seconds) is not int
+            or idle_wait_seconds < 0
+        ):
+            raise ValueError(
+                "an idle release needs no force, permanence or creation "
+                "authority, and a whole number of seconds to wait"
+            )
+        if disposition == "ended" and idle_wait_seconds is not None:
+            raise ValueError("only an idle release waits for idle access")
         if retained_startup_attention is not None and permanent:
             raise RuntimeError("retained startup attention supports soft End only")
         if unpublished_creation is not None and (
@@ -48827,6 +50007,110 @@ class PostgresDB:
                         "stateless claim-loss hold disagrees with queue authority"
                     )
 
+                async def _pending_work() -> dict[str, Any]:
+                    """What a non-forced End refuses for, read under both locks."""
+                    queue_state = (
+                        str(queue["state"] or "") if queue is not None else None
+                    )
+                    input_seq = queue["input_seq"] if queue is not None else None
+                    consumed_seq = queue["consumed_seq"] if queue is not None else None
+                    pending_input = bool(
+                        input_seq is not None
+                        and (consumed_seq is None or int(input_seq) > int(consumed_seq))
+                    )
+                    control_input = (
+                        int(queue["control_input_seq"] or 0) if queue is not None else 0
+                    )
+                    control_consumed = (
+                        int(queue["control_consumed_seq"] or 0)
+                        if queue is not None
+                        else 0
+                    )
+                    pending_control = control_input > control_consumed
+                    pending_interrupt = bool(
+                        await conn.fetchval(
+                            "SELECT EXISTS (SELECT 1 FROM thread_interrupt_requests "
+                            "WHERE thread_id = $1::uuid "
+                            "AND (outcome IS NULL OR (outcome = 'applied' AND NOT "
+                            "(COALESCE(result, '{}'::jsonb) ? 'consumed_input_seq'))))",
+                            thread_id,
+                        )
+                    )
+                    pending_permission = bool(
+                        await conn.fetchval(
+                            "SELECT EXISTS (SELECT 1 FROM thread_permission_requests "
+                            "WHERE thread_id = $1::uuid AND status = 'pending')",
+                            thread_id,
+                        )
+                    )
+                    # An exact successor-admission park is an unknown tool
+                    # result, not runnable input. Normal End may retire that
+                    # held runtime without pretending the input or command
+                    # completed. Require the same current-epoch/token durable
+                    # park, not its reason string alone; every other
+                    # busy/claim-loss gate still applies.
+                    held_tool_input = bool(
+                        pending_input
+                        and queue is not None
+                        and queue_state == "parked"
+                        and int(queue["lease_token"] or 0) > 0
+                        and queue["park_reason"] == "loop_died_after_tool_effect"
+                        and queue["leased_by"] is None
+                        and queue["leased_until"] is None
+                        and active_claim is None
+                        and not claim_losses
+                        and loss_hold is None
+                        and await conn.fetchval(
+                            "SELECT EXISTS (SELECT 1 FROM thread_events "
+                            "WHERE thread_id=$1::uuid AND epoch=$2::integer "
+                            "AND kind='turn.parked' "
+                            "AND payload->'lease_token'=to_jsonb($3::bigint) "
+                            "AND payload->>'reason'='loop_died_after_tool_effect' "
+                            "AND payload->>'release_reason'='unresolved_predecessor_tool' "
+                            "AND payload->'retryable'='false'::jsonb)",
+                            thread_id,
+                            thread["events_epoch"],
+                            int(queue["lease_token"]),
+                        )
+                    )
+                    return {
+                        "queue_state": queue_state,
+                        "pending_input": pending_input,
+                        "pending_control": pending_control,
+                        "pending_interrupt": pending_interrupt,
+                        "pending_permission": pending_permission,
+                        "held_tool_input": held_tool_input,
+                    }
+
+                def _refuses_end(work: dict[str, Any]) -> bool:
+                    """Today's busy rule of a non-forced End."""
+                    return bool(
+                        work["queue_state"] == "leased"
+                        or (
+                            work["pending_input"]
+                            and retained_startup_attention is None
+                            and not work["held_tool_input"]
+                        )
+                        or work["pending_control"]
+                        or work["pending_interrupt"]
+                        or work["pending_permission"]
+                    )
+
+                def _busy(work: dict[str, Any]) -> dict[str, Any]:
+                    return {
+                        "state": "busy",
+                        "queue_state": work["queue_state"],
+                        "lease_token": (
+                            int(queue["lease_token"] or 0)
+                            if queue is not None
+                            else None
+                        ),
+                        "pending_input": work["pending_input"],
+                        "pending_control": work["pending_control"],
+                        "pending_interrupt": work["pending_interrupt"],
+                        "pending_permission": work["pending_permission"],
+                    }
+
                 if settled is not None:
                     if str(thread["status"] or "") != "ended":
                         raise RuntimeError(
@@ -48846,6 +50130,8 @@ class PostgresDB:
                         raise RuntimeError(
                             "settled stateless retirement disagrees with queue"
                         )
+                    if disposition == "suspended":
+                        return {"state": "busy", "reason": "not_waiting"}
                     if permanent and settled["permanent"] is not True:
                         settled = {**settled, "permanent": True}
                         metadata = dict(metadata)
@@ -48910,6 +50196,15 @@ class PostgresDB:
                     retirement = stateless_retirement_authority(metadata)
                     if retirement is None:
                         raise RuntimeError("pending retirement authority disappeared")
+                    pending_disposition = retirement.get("disposition") or "ended"
+                    if pending_disposition not in ("ended", "suspended"):
+                        raise RuntimeError(
+                            "stateless retirement disposition is malformed"
+                        )
+                    if disposition == "suspended" and pending_disposition != (
+                        "suspended"
+                    ):
+                        return {"state": "busy", "reason": "ending"}
                     if (
                         "retained_startup_attention" in retirement
                         and not await self._retained_startup_attention_is_current_on_conn(
@@ -48938,7 +50233,21 @@ class PostgresDB:
                             "pending stateless retirement claimant proof disagrees "
                             "with the unresolved-loss ledger"
                         )
-                    if retirement["permanent"] is False:
+                    if disposition == "ended" and pending_disposition == "suspended":
+                        # End or Delete takes a pending idle release over and
+                        # continues from the acknowledgements it recorded.
+                        # Without force, End and Delete refuse pending work as
+                        # they do for any other Session; only force skips it.
+                        if not force:
+                            work = await _pending_work()
+                            if _refuses_end(work):
+                                return _busy(work)
+                        retirement = (
+                            await self._take_over_stateless_idle_release_on_conn(
+                                conn, thread_id, metadata, permanent=permanent
+                            )
+                        )
+                    if retirement["permanent"] is False and disposition == "ended":
                         await self._terminalize_live_session_subagents_for_retirement(
                             conn,
                             parent_thread_id=thread_id,
@@ -48979,35 +50288,11 @@ class PostgresDB:
                 queue_state = str(queue["state"] or "") if queue is not None else None
                 if queue_state not in {None, "queued", "leased", "done", "parked"}:
                     return {"state": "incompatible"}
-                input_seq = queue["input_seq"] if queue is not None else None
-                consumed_seq = queue["consumed_seq"] if queue is not None else None
-                pending_input = bool(
-                    input_seq is not None
-                    and (consumed_seq is None or int(input_seq) > int(consumed_seq))
-                )
-                control_input = (
-                    int(queue["control_input_seq"] or 0) if queue is not None else 0
-                )
-                control_consumed = (
-                    int(queue["control_consumed_seq"] or 0) if queue is not None else 0
-                )
-                pending_control = control_input > control_consumed
-                pending_interrupt = bool(
-                    await conn.fetchval(
-                        "SELECT EXISTS (SELECT 1 FROM thread_interrupt_requests "
-                        "WHERE thread_id = $1::uuid "
-                        "AND (outcome IS NULL OR (outcome = 'applied' AND NOT "
-                        "(COALESCE(result, '{}'::jsonb) ? 'consumed_input_seq'))))",
-                        thread_id,
-                    )
-                )
-                pending_permission = bool(
-                    await conn.fetchval(
-                        "SELECT EXISTS (SELECT 1 FROM thread_permission_requests "
-                        "WHERE thread_id = $1::uuid AND status = 'pending')",
-                        thread_id,
-                    )
-                )
+                work = await _pending_work()
+                pending_input = work["pending_input"]
+                pending_control = work["pending_control"]
+                pending_interrupt = work["pending_interrupt"]
+                pending_permission = work["pending_permission"]
                 if (
                     retained_startup_attention is not None
                     and not await self._retained_startup_attention_is_current_on_conn(
@@ -49015,59 +50300,26 @@ class PostgresDB:
                     )
                 ):
                     raise RuntimeError("retained startup retirement admission changed")
-                # An exact successor-admission park is an unknown tool result,
-                # not runnable input. Normal End may retire that held runtime
-                # without pretending the input or command completed. Require
-                # the same current-epoch/token durable park, not its reason
-                # string alone; every other busy/claim-loss gate still applies.
-                held_tool_input = bool(
-                    pending_input
-                    and queue is not None
-                    and queue_state == "parked"
-                    and int(queue["lease_token"] or 0) > 0
-                    and queue["park_reason"] == "loop_died_after_tool_effect"
-                    and queue["leased_by"] is None
-                    and queue["leased_until"] is None
-                    and active_claim is None
-                    and not claim_losses
-                    and loss_hold is None
-                    and await conn.fetchval(
-                        "SELECT EXISTS (SELECT 1 FROM thread_events "
-                        "WHERE thread_id=$1::uuid AND epoch=$2::integer "
-                        "AND kind='turn.parked' "
-                        "AND payload->'lease_token'=to_jsonb($3::bigint) "
-                        "AND payload->>'reason'='loop_died_after_tool_effect' "
-                        "AND payload->>'release_reason'='unresolved_predecessor_tool' "
-                        "AND payload->'retryable'='false'::jsonb)",
+                if disposition == "suspended":
+                    refusal = await self._stateless_idle_release_refusal_on_conn(
+                        conn,
                         thread_id,
-                        thread["events_epoch"],
-                        int(queue["lease_token"]),
-                    )
-                )
-                if not force and (
-                    queue_state == "leased"
-                    or (
-                        pending_input
-                        and retained_startup_attention is None
-                        and not held_tool_input
-                    )
-                    or pending_control
-                    or pending_interrupt
-                    or pending_permission
-                ):
-                    return {
-                        "state": "busy",
-                        "queue_state": queue_state,
-                        "lease_token": (
+                        status=str(thread["status"] or ""),
+                        metadata=metadata,
+                        work=work,
+                        claim_debt=bool(claim_losses) or loss_hold is not None,
+                        idle_wait_seconds=int(idle_wait_seconds or 0),
+                        # The row's kind was checked above (``incompatible``).
+                        queue_lease_token=(
                             int(queue["lease_token"] or 0)
                             if queue is not None
                             else None
                         ),
-                        "pending_input": pending_input,
-                        "pending_control": pending_control,
-                        "pending_interrupt": pending_interrupt,
-                        "pending_permission": pending_permission,
-                    }
+                    )
+                    if refusal is not None:
+                        return {"state": "busy", "reason": refusal}
+                if not force and _refuses_end(work):
+                    return _busy(work)
 
                 prior_token = int(queue["lease_token"] or 0) if queue is not None else 0
                 workspace_raw = metadata.get("workspace_container", {})
@@ -49341,7 +50593,23 @@ class PostgresDB:
                     )
                 if unpublished_creation is not None:
                     marker["unpublished_creation"] = dict(unpublished_creation)
-                if not permanent:
+                # An idle release keeps the Session resumable: its live
+                # subagents refused it above, and its record for people is
+                # written with the marker.
+                idle_records: dict[str, Any] = {}
+                if disposition == "suspended":
+                    marker["disposition"] = "suspended"
+                    marker["process_stage_started"] = False
+                    recorded_at = await conn.fetchval("SELECT clock_timestamp()")
+                    idle_records["idle_release"] = {
+                        "release_id": str(uuid4()),
+                        "phase": "recorded",
+                        "terminal_token": terminal_token,
+                        "runtime_incarnation": marker["runtime_incarnation"],
+                        "ssh_host_key_fingerprint": marker["host_key_fingerprint"],
+                        "recorded_at": recorded_at.isoformat(),
+                    }
+                if not permanent and disposition == "ended":
                     await self._terminalize_live_session_subagents_for_retirement(
                         conn,
                         parent_thread_id=thread_id,
@@ -49379,8 +50647,9 @@ class PostgresDB:
                 updated = await conn.fetchval(
                     """
                     UPDATE threads
-                    SET status = 'ended',
-                        ended_at = CURRENT_TIMESTAMP,
+                    SET status = $4::text,
+                        ended_at = CASE WHEN $4::text = 'ended'
+                                        THEN CURRENT_TIMESTAMP ELSE ended_at END,
                         control_admission_agent_id = NULL,
                         metadata = jsonb_set(
                             jsonb_set(
@@ -49413,7 +50682,7 @@ class PostgresDB:
                             '{workspace_container}',
                             COALESCE(metadata->'workspace_container', '{}'::jsonb),
                             true
-                        )
+                        ) || $5::jsonb
                     WHERE id = $1::uuid
                       AND execution_lane = 'stateless'
                     RETURNING id
@@ -49437,6 +50706,8 @@ class PostgresDB:
                         sort_keys=True,
                         separators=(",", ":"),
                     ),
+                    disposition,
+                    json.dumps(idle_records, sort_keys=True, separators=(",", ":")),
                 )
                 if updated is None:
                     raise RuntimeError(
@@ -49448,9 +50719,12 @@ class PostgresDB:
                     revoke_execution_leases,
                 )
 
-                await revoke_execution_leases(
-                    conn, thread_id=thread_id, reason="session_end"
-                )
+                # An idle release revokes at its process-stage mark instead:
+                # until then a cancel leaves the Pod serving with what it had.
+                if disposition == "ended":
+                    await revoke_execution_leases(
+                        conn, thread_id=thread_id, reason="session_end"
+                    )
                 return {
                     "state": "closed",
                     "terminal_token": terminal_token,
@@ -49479,6 +50753,541 @@ class PostgresDB:
                     "pending_control": pending_control,
                     "pending_interrupt": pending_interrupt,
                     "pending_permission": pending_permission,
+                }
+
+    async def _stateless_idle_release_refusal_on_conn(
+        self,
+        conn: Any,
+        thread_id: str,
+        *,
+        status: str,
+        metadata: dict[str, Any],
+        work: dict[str, Any],
+        claim_debt: bool,
+        idle_wait_seconds: int,
+        queue_lease_token: int | None,
+    ) -> str | None:
+        """Why a waiting Session's Pod may not be released now, or None.
+
+        Begin calls it under the thread's row lock, which an access lease also
+        takes, so no IDE or SSH connection can open between this check and the
+        fence. A release is optional: every doubt refuses it before any write.
+        ``queue_lease_token`` is the Session's queue row's token, None without
+        a row: a release needs a terminal token above zero, or it could never
+        be cancelled, marked or finished.
+        """
+        from orchestrator.services.workspace_access_leases import (
+            read_access_state_on_conn,
+        )
+
+        if status != "awaiting_user":
+            return "not_waiting"
+        # The wait is decided here, by the database's clock, as the due list
+        # compares it: a turn that finished after the Session was selected
+        # restarts it. Only a fresh Begin comes here; the re-entry of a
+        # pending release does not.
+        if not await conn.fetchval(
+            "SELECT COALESCE(awaiting_user_since < clock_timestamp() "
+            "- make_interval(secs => $2::double precision), FALSE) "
+            "FROM threads WHERE id = $1::uuid",
+            thread_id,
+            float(idle_wait_seconds),
+        ):
+            return "warm"
+        workspace = metadata.get("workspace_container")
+        binding = metadata.get("_workspace_binding")
+        if (
+            queue_lease_token is None
+            or queue_lease_token + 1 <= 0
+            or not isinstance(workspace, dict)
+            or not isinstance(binding, dict)
+            or workspace.get("status") != "ready"
+            or not workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY)
+            or workspace.get("_snapshot_restore_required") is True
+            or _STATELESS_RUNTIME_CREATION_KEY in workspace
+            or not str(binding.get("backing_id") or "").startswith("k8s-pod:")
+        ):
+            return "not_releasable"
+        # Officer and conference Sessions are never released, whoever asks:
+        # the same expressions as the sweeper's due list
+        # (``session_attention.due_idle_release_sessions``), on the locked row.
+        if await conn.fetchval(
+            "SELECT COALESCE(metadata->'config_override'->'officer'->>'enabled', "
+            "'false') = 'true' "
+            "OR COALESCE(metadata->'config_override'->'officer'->>'conference', "
+            "'false') = 'true' "
+            "FROM threads WHERE id = $1::uuid",
+            thread_id,
+        ):
+            return "not_releasable"
+        if await conn.fetchval(
+            "SELECT EXISTS ("
+            "  SELECT 1 FROM threads"
+            "   WHERE kind = 'subagent' AND parent_job_id IS NULL"
+            "     AND parent_thread_id = $1::uuid AND status IN ('created', 'active'))",
+            thread_id,
+        ):
+            return "subagents"
+        access = await read_access_state_on_conn(
+            conn, owner_kind="thread", owner_id=thread_id
+        )
+        if access.live:
+            return "access_lease"
+        if access.last_access_at is not None and await conn.fetchval(
+            "SELECT $1::timestamptz > clock_timestamp() "
+            "- make_interval(secs => $2::double precision)",
+            access.last_access_at,
+            float(idle_wait_seconds),
+        ):
+            return "warm"
+        # Every pending input counts, even the held-tool park a non-forced
+        # End lets through, and so does an old claimant's unresolved claim:
+        # a cancelled release must not leave its claim debt without a hold.
+        if (
+            claim_debt
+            or work["queue_state"] == "leased"
+            or work["pending_input"]
+            or work["pending_control"]
+            or work["pending_interrupt"]
+            or work["pending_permission"]
+        ):
+            return "pending_work"
+        return None
+
+    async def _take_over_stateless_idle_release_on_conn(
+        self,
+        conn: Any,
+        thread_id: str,
+        metadata: dict[str, Any],
+        *,
+        permanent: bool,
+    ) -> dict[str, Any]:
+        """End or Delete takes a pending idle release over, in place.
+
+        The marker keeps its token and acknowledgements and becomes an End's
+        (a Delete's: permanent) marker; the thread is ended as End's Begin
+        ends it. The release's record for people says it ended.
+        """
+        from orchestrator.services.connector_credential_leases import (
+            revoke_execution_leases,
+        )
+        from shared.session_retirement import stateless_retirement_authority
+
+        raw_marker = metadata.get("_stateless_claim_retirement")
+        if not isinstance(raw_marker, dict):
+            raise RuntimeError("stateless idle release authority is malformed")
+        marker = dict(raw_marker)
+        marker["disposition"] = "ended"
+        marker.pop("process_stage_started", None)
+        marker.pop("wake_after_release", None)
+        if permanent:
+            marker["permanent"] = True
+        record = metadata.get("idle_release")
+        release_id = record.get("release_id") if isinstance(record, dict) else None
+        state = await conn.fetchval(
+            """
+            UPDATE threads
+               SET status = 'ended',
+                   ended_at = CURRENT_TIMESTAMP,
+                   control_admission_agent_id = NULL,
+                   metadata = (COALESCE(metadata, '{}'::jsonb) - 'idle_release')
+                       || jsonb_build_object(
+                           '_stateless_claim_retirement', $2::jsonb,
+                           'last_idle_release', jsonb_build_object(
+                               'release_id', $3::text,
+                               'outcome', 'ended',
+                               'reason', $4::text,
+                               'finished_at', clock_timestamp(),
+                               'durations_ms', '{}'::jsonb))
+             WHERE id = $1::uuid
+               AND execution_lane = 'stateless'
+               AND status = 'suspended'
+               AND metadata #> '{_stateless_workspace_retirement_pending}'
+                   = 'true'::jsonb
+               AND metadata #>> '{_stateless_claim_retirement,disposition}'
+                   = 'suspended'
+            RETURNING metadata
+            """,
+            thread_id,
+            json.dumps(marker, sort_keys=True, separators=(",", ":")),
+            None if release_id is None else str(release_id),
+            "delete" if permanent else "end",
+        )
+        if state is None:
+            raise RuntimeError("stateless idle release takeover lost thread authority")
+        await revoke_execution_leases(conn, thread_id=thread_id, reason="session_end")
+        retirement = stateless_retirement_authority(state)
+        if retirement is None:
+            raise RuntimeError("stateless idle release takeover lost its marker")
+        return retirement
+
+    async def mark_stateless_thread_idle_release_process_stage(
+        self, thread_id: str, *, terminal_token: int
+    ) -> bool:
+        """Record that the idle release is about to stop the Pod's processes.
+
+        From here on the release cannot be cancelled: the process stage leaves
+        the Pod ``retiring_process_zero``, which nothing returns to ``ready``.
+        So the Session's execution leases are revoked here, in the mark's own
+        transaction, and not at Begin. True when set now or already set for
+        this release; only the call that sets it revokes.
+        """
+        from orchestrator.services.connector_credential_leases import (
+            revoke_execution_leases,
+        )
+
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT status::text AS status, execution_lane, metadata "
+                    "FROM threads WHERE id = $1::uuid FOR UPDATE",
+                    thread_id,
+                )
+                marker = _pending_idle_release_marker(row, terminal_token)
+                if marker is None:
+                    return False
+                if marker["process_stage_started"] is True:
+                    return True
+                updated = await conn.fetchval(
+                    "UPDATE threads SET metadata = jsonb_set(metadata, "
+                    "'{_stateless_claim_retirement,process_stage_started}', "
+                    "'true'::jsonb, true) WHERE id = $1::uuid RETURNING id",
+                    thread_id,
+                )
+                if updated is None:
+                    return False
+                await revoke_execution_leases(
+                    conn, thread_id=thread_id, reason="session_suspended"
+                )
+                return True
+
+    async def set_stateless_thread_idle_release_wake(
+        self, conn: Any, thread_id: str, *, terminal_token: int
+    ) -> bool:
+        """Ask a release past its process stage to wake the Session at finish.
+
+        Runs on the caller's connection and transaction; the caller holds the
+        thread's row lock. The write repeats the marker's guards, so even
+        without that lock it never lands on a release End took over. The
+        statement is ``shared.session_retirement.set_idle_release_wake_on_conn``,
+        which the durable event delivery runs too.
+        """
+        return await set_idle_release_wake_on_conn(
+            conn, thread_id, terminal_token=terminal_token
+        )
+
+    async def cancel_stateless_thread_idle_release(
+        self,
+        thread_id: str,
+        *,
+        terminal_token: int,
+        reason: str,
+        conn: Any = None,
+    ) -> bool:
+        """Give a release up before its process stage; the Session waits again.
+
+        Before its mark the release has touched nothing of the workspace, so
+        the cancel gives back exactly the state the Session would have without
+        a release, whatever the workspace record says by then: it reads only
+        the marker. The queue row stays ``done`` at the release's token, so
+        input admission revives it as for any idle Session. False once the
+        process stage has started (the point of no return), or when no such
+        release is pending (End or Delete took it over). The statement is
+        ``shared.session_retirement.cancel_idle_release_on_conn``, which the
+        durable event delivery runs too.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("an idle release cancel names its reason")
+
+        async def _cancel(connection: Any) -> bool:
+            async with connection.transaction():
+                return await cancel_idle_release_on_conn(
+                    connection,
+                    thread_id,
+                    terminal_token=terminal_token,
+                    reason=reason,
+                )
+
+        if conn is not None:
+            return await _cancel(conn)
+        async with self.acquire() as own:
+            return await _cancel(own)
+
+    async def wake_suspended_stateless_thread_for_access(self, thread_id: str) -> bool:
+        """Wake an asleep Session for a person's connection (SSH), in one statement.
+
+        The Session waits for its person again (``awaiting_user`` from now, so
+        a full wait passes before it can be released again, and its magic-link
+        extension count restarts as every wake restarts it), without an agent;
+        no message, no input and no queue change. The caller schedules the
+        ensure, which restores the workspace's files into a new Pod. True only
+        for the asleep shape of a stateless ``k8s-pod`` Session with no pending
+        retirement.
+        """
+        async with self.acquire() as conn:
+            woken = await conn.fetchval(
+                """
+                UPDATE threads
+                   SET status = 'awaiting_user', awaiting_user_since = now(),
+                       extend_count = 0,
+                       agent_id = NULL, control_admission_agent_id = NULL
+                 WHERE id = $1::uuid
+                   AND execution_lane = 'stateless'
+                   AND status = 'suspended'
+                   AND NOT (metadata ? '_stateless_workspace_retirement_pending')
+                   AND metadata->'workspace_container'->>'status' = 'suspended'
+                   AND metadata->'workspace_container'->'_snapshot_restore_required'
+                       = 'true'::jsonb
+                   AND metadata->'workspace_container'->>'_runtime_incarnation'
+                       IS NOT NULL
+                   AND metadata->'_workspace_binding'->>'backing_id' LIKE 'k8s-pod:%'
+                RETURNING id
+                """,
+                thread_id,
+            )
+        return woken is not None
+
+    async def finish_stateless_thread_idle_release(
+        self,
+        thread_id: str,
+        *,
+        terminal_token: int,
+        durations_ms: Mapping[str, int],
+    ) -> bool:
+        """Close a settled idle release; the Session is asleep, not ended.
+
+        Requires the asleep shape for the release's own Pod: the workspace
+        ``suspended`` with the restore marker and that Pod's UID. Writes no
+        End tombstone. A release asked to wake revives the queue as Resume does
+        and leaves the Session ``created`` for the ensure to restore.
+        """
+        durations = _idle_release_durations(durations_ms)
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT status::text AS status, execution_lane, metadata "
+                    "FROM threads WHERE id = $1::uuid FOR UPDATE",
+                    thread_id,
+                )
+                marker = _pending_idle_release_marker(row, terminal_token)
+                if marker is None:
+                    return False
+                workspace = _strict_json_object(
+                    row["metadata"], label="thread metadata"
+                ).get("workspace_container")
+                if (
+                    not isinstance(workspace, dict)
+                    or workspace.get("status") != "suspended"
+                    or workspace.get("_snapshot_restore_required") is not True
+                    or not workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY)
+                    or workspace.get(_STATELESS_RUNTIME_INCARNATION_KEY)
+                    != marker.get("runtime_incarnation")
+                ):
+                    return False
+                wake = marker.get("wake_after_release") is True
+                if wake:
+                    queue = await conn.fetchrow(
+                        "SELECT unit_kind, state, lease_token FROM run_queue "
+                        "WHERE unit_id = $1::uuid FOR UPDATE",
+                        thread_id,
+                    )
+                    if (
+                        queue is None
+                        or str(queue["unit_kind"] or "") != "session_turn"
+                        or str(queue["state"] or "") != "done"
+                        or int(queue["lease_token"] or 0) != terminal_token
+                    ):
+                        return False
+                    if not await self._revive_stateless_session_queue_on_conn(
+                        conn, thread_id, queue=queue
+                    ):
+                        return False
+                updated = await conn.fetchval(
+                    """
+                    UPDATE threads
+                       SET status = CASE WHEN $3::boolean
+                                         THEN 'created' ELSE status END,
+                           awaiting_user_since = CASE WHEN $3::boolean
+                                         THEN NULL ELSE awaiting_user_since END,
+                           agent_id = CASE WHEN $3::boolean
+                                         THEN NULL ELSE agent_id END,
+                           control_admission_agent_id = CASE WHEN $3::boolean
+                                         THEN NULL ELSE control_admission_agent_id END,
+                           metadata = (COALESCE(metadata, '{}'::jsonb)
+                                         - '_stateless_workspace_retirement_pending'
+                                         - '_stateless_claim_retirement'
+                                         - '_stateless_resident_retirement_ack'
+                                         - '_stateless_shell_retirement_ack'
+                                         - 'idle_release')
+                               || jsonb_build_object(
+                                   'last_idle_release', jsonb_build_object(
+                                       'release_id',
+                                       metadata #> '{idle_release,release_id}',
+                                       'outcome', 'released',
+                                       'reason', 'ok',
+                                       'finished_at', clock_timestamp(),
+                                       'durations_ms', $2::jsonb))
+                     WHERE id = $1::uuid
+                       AND execution_lane = 'stateless'
+                       AND status = 'suspended'
+                    RETURNING id
+                    """,
+                    thread_id,
+                    json.dumps(durations, sort_keys=True, separators=(",", ":")),
+                    wake,
+                )
+                if updated is None:
+                    raise RuntimeError("stateless idle release finish lost its row")
+                return True
+
+    async def record_stateless_thread_idle_release_outcome(
+        self,
+        thread_id: str,
+        *,
+        terminal_token: int,
+        outcome: str,
+        reason: str,
+        durations_ms: Mapping[str, int],
+    ) -> bool:
+        """Record for people how a pending release's last attempt ended.
+
+        Changes nothing else; nothing decides from the record.
+        """
+        if not isinstance(outcome, str) or not outcome.strip():
+            raise ValueError("an idle release outcome is named")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("an idle release outcome names its reason")
+        durations = _idle_release_durations(durations_ms)
+        if type(terminal_token) is not int or terminal_token <= 0:
+            return False
+        async with self.acquire() as conn:
+            updated = await conn.fetchval(
+                """
+                UPDATE threads
+                   SET metadata = jsonb_set(
+                       metadata,
+                       '{last_idle_release}',
+                       jsonb_build_object(
+                           'release_id', metadata #> '{idle_release,release_id}',
+                           'outcome', $3::text,
+                           'reason', $4::text,
+                           'finished_at', clock_timestamp(),
+                           'durations_ms', $5::jsonb),
+                       true)
+                 WHERE id = $1::uuid
+                   AND execution_lane = 'stateless'
+                   AND status = 'suspended'
+                   AND metadata #> '{_stateless_workspace_retirement_pending}'
+                       = 'true'::jsonb
+                   AND metadata #> '{_stateless_claim_retirement,terminal_token}'
+                       = to_jsonb($2::bigint)
+                   AND metadata #>> '{_stateless_claim_retirement,disposition}'
+                       = 'suspended'
+                RETURNING id
+                """,
+                thread_id,
+                terminal_token,
+                outcome,
+                reason,
+                json.dumps(durations, sort_keys=True, separators=(",", ":")),
+            )
+        return updated is not None
+
+    async def count_stateless_thread_idle_release_failure(
+        self,
+        thread_id: str,
+        *,
+        reason: str,
+        max_failures: int,
+        terminal_token: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Count a failed pass of an idle release past its point of no return.
+
+        Changes the row only while the thread is ``suspended`` with the
+        release's pending marker past its mark (at ``terminal_token`` when one
+        is given) and its ``idle_release`` record: ``failed_passes`` grows by
+        one, ``last_failure_reason`` and ``last_failure_at`` (the database's
+        clock) are set, and once ``failed_passes`` reaches ``max_failures``
+        the release is held: ``attention_at`` is set, once. A held release is
+        offered once per wait period after its last failure
+        (``session_attention``) and shown as needing attention
+        (``session_workspace_view``); the finish and the End or Delete
+        takeover remove the record, and the hold with it. A release before
+        its mark is never counted.
+
+        Returns ``{"failed_passes", "attention_at", "newly_held"}``, or None
+        when nothing was changed.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("an idle release failure names its reason")
+        if type(max_failures) is not int or max_failures < 1:
+            raise ValueError("an idle release failure bound is at least one")
+        if terminal_token is not None and (
+            type(terminal_token) is not int or terminal_token <= 0
+        ):
+            return None
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT status::text AS status, execution_lane, metadata "
+                    "FROM threads WHERE id = $1::uuid FOR UPDATE",
+                    thread_id,
+                )
+                if row is None:
+                    return None
+                try:
+                    metadata = _strict_json_object(
+                        row["metadata"], label="thread metadata"
+                    )
+                except RuntimeError:
+                    return None
+                if terminal_token is None:
+                    stored = metadata.get("_stateless_claim_retirement")
+                    terminal_token = (
+                        stored.get("terminal_token")
+                        if isinstance(stored, dict)
+                        else None
+                    )
+                marker = _pending_idle_release_marker(row, terminal_token)
+                record = metadata.get("idle_release")
+                if (
+                    marker is None
+                    or marker["process_stage_started"] is not True
+                    or not isinstance(record, dict)
+                ):
+                    return None
+                previous = record.get("failed_passes")
+                failed_passes = (
+                    previous if type(previous) is int and previous > 0 else 0
+                ) + 1
+                failed_at = (
+                    await conn.fetchval("SELECT clock_timestamp()")
+                ).isoformat()
+                counted = dict(record)
+                counted["failed_passes"] = failed_passes
+                counted["last_failure_reason"] = reason
+                counted["last_failure_at"] = failed_at
+                newly_held = (
+                    failed_passes >= max_failures and record.get("attention_at") is None
+                )
+                if newly_held:
+                    counted["attention_at"] = failed_at
+                updated = await conn.fetchval(
+                    "UPDATE threads SET metadata = jsonb_set(metadata, "
+                    "'{idle_release}', $2::jsonb, false) "
+                    "WHERE id = $1::uuid RETURNING id",
+                    thread_id,
+                    json.dumps(counted, sort_keys=True, separators=(",", ":")),
+                )
+                if updated is None:
+                    return None
+                attention_at = counted.get("attention_at")
+                return {
+                    "failed_passes": failed_passes,
+                    "attention_at": attention_at
+                    if isinstance(attention_at, str)
+                    else None,
+                    "newly_held": newly_held,
                 }
 
     async def acknowledge_stateless_thread_resident_retirement(
@@ -49529,7 +51338,21 @@ class PostgresDB:
                 )
                 WHERE id = $1::uuid
                   AND execution_lane = 'stateless'
-                  AND status = 'ended'
+                  AND status::text = COALESCE(
+                      metadata->'_stateless_claim_retirement'->>'disposition',
+                      'ended'
+                  )
+                  -- An idle release acknowledges no process stage before
+                  -- its point of no return, the mark that revokes leases.
+                  AND (
+                      COALESCE(
+                          metadata->'_stateless_claim_retirement'->>'disposition',
+                          'ended'
+                      ) <> 'suspended'
+                      OR metadata #>
+                          '{_stateless_claim_retirement,process_stage_started}'
+                          = 'true'::jsonb
+                  )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
                   AND metadata #>
@@ -49628,7 +51451,21 @@ class PostgresDB:
                 )
                 WHERE id = $1::uuid
                   AND execution_lane = 'stateless'
-                  AND status = 'ended'
+                  AND status::text = COALESCE(
+                      metadata->'_stateless_claim_retirement'->>'disposition',
+                      'ended'
+                  )
+                  -- An idle release acknowledges no process stage before
+                  -- its point of no return, the mark that revokes leases.
+                  AND (
+                      COALESCE(
+                          metadata->'_stateless_claim_retirement'->>'disposition',
+                          'ended'
+                      ) <> 'suspended'
+                      OR metadata #>
+                          '{_stateless_claim_retirement,process_stage_started}'
+                          = 'true'::jsonb
+                  )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
                   AND metadata #>
@@ -49783,7 +51620,21 @@ class PostgresDB:
                 )
                 WHERE id = $1::uuid
                   AND execution_lane = 'stateless'
-                  AND status = 'ended'
+                  AND status::text = COALESCE(
+                      metadata->'_stateless_claim_retirement'->>'disposition',
+                      'ended'
+                  )
+                  -- An idle release acknowledges no process stage before
+                  -- its point of no return, the mark that revokes leases.
+                  AND (
+                      COALESCE(
+                          metadata->'_stateless_claim_retirement'->>'disposition',
+                          'ended'
+                      ) <> 'suspended'
+                      OR metadata #>
+                          '{_stateless_claim_retirement,process_stage_started}'
+                          = 'true'::jsonb
+                  )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
                   AND metadata #>
@@ -49912,7 +51763,21 @@ class PostgresDB:
                 )
                 WHERE id = $1::uuid
                   AND execution_lane = 'stateless'
-                  AND status = 'ended'
+                  AND status::text = COALESCE(
+                      metadata->'_stateless_claim_retirement'->>'disposition',
+                      'ended'
+                  )
+                  -- An idle release acknowledges no process stage before
+                  -- its point of no return, the mark that revokes leases.
+                  AND (
+                      COALESCE(
+                          metadata->'_stateless_claim_retirement'->>'disposition',
+                          'ended'
+                      ) <> 'suspended'
+                      OR metadata #>
+                          '{_stateless_claim_retirement,process_stage_started}'
+                          = 'true'::jsonb
+                  )
                   AND metadata #> '{_stateless_workspace_retirement_pending}'
                       = 'true'::jsonb
                   AND metadata #>
@@ -50140,17 +52005,22 @@ class PostgresDB:
                 unpublished = marker.get("unpublished_creation")
                 if unpublished is not None:
                     # The refused creation settled with no Pod; its one-shot
-                    # create marker has nothing left to protect.
+                    # create marker has nothing left to protect. A refused
+                    # restore keeps the restore marker: its files wait in the
+                    # snapshot of the Pod it replaced.
                     if not await self._unpublished_creation_retirement_is_current_on_conn(
                         conn, thread, unpublished, require_settled=True
                     ):
                         return False
+                    restored = unpublished.get("restored")
                     creation = workspace.get(_STATELESS_RUNTIME_CREATION_KEY)
                     if creation != {
                         "generation": unpublished["generation"],
-                        "mode": "create",
+                        "mode": "create" if restored is None else "restore",
                         "attempted": True,
-                        "replaces_uid": None,
+                        "replaces_uid": (
+                            None if restored is None else restored["replaces_uid"]
+                        ),
                     }:
                         return False
                     workspace = dict(workspace)
@@ -50296,6 +52166,68 @@ class PostgresDB:
                 )
                 return row is not None
 
+    async def _revive_stateless_session_queue_on_conn(
+        self, conn: Any, thread_id: str, *, queue: Any
+    ) -> bool:
+        """Revive a stateless Session's fenced queue for its pending input.
+
+        The one rule for which input wakes a Session's queue, shared by
+        Resume and by an idle release that finishes with a wake. ``queue`` is
+        the caller's ``run_queue`` row, already locked ``FOR UPDATE`` in the
+        caller's transaction (None when the Session has none). The input the
+        Session's delivery ledger still owes becomes the queue's input; the
+        row is ``queued`` when anything is pending and stays ``done``
+        otherwise. A missing row is created only for owed input. False when
+        the row is not a Session's ``done`` queue or another writer won.
+        """
+        pending_delivery_seq = await conn.fetchval(
+            "SELECT max(message.seq) "
+            "FROM thread_input_deliveries AS delivery "
+            "JOIN thread_messages AS message "
+            "  ON message.id = delivery.message_id "
+            "WHERE delivery.thread_id = $1::uuid "
+            "AND delivery.execution_lane = 'stateless' "
+            "AND delivery.state IN "
+            "('persisted', 'owned', 'queued', 'deferred') "
+            "AND message.rewound_at IS NULL",
+            thread_id,
+        )
+        if queue is not None:
+            if str(queue["unit_kind"] or "") != "session_turn":
+                return False
+            revived = await conn.fetchval(
+                "UPDATE run_queue SET "
+                "input_seq = CASE WHEN $2::bigint IS NULL "
+                "THEN input_seq ELSE GREATEST(input_seq, $2::bigint) END, "
+                "state = CASE WHEN $2::bigint IS NOT NULL "
+                "OR (input_seq IS NOT NULL "
+                "AND input_seq > COALESCE(consumed_seq, -1)) "
+                "OR control_input_seq > control_consumed_seq "
+                "THEN 'queued' ELSE 'done' END, "
+                "attempts_since_completion = 0, leased_by = NULL, "
+                "last_leased_by = NULL, leased_until = NULL, "
+                "interrupt_admission_lease_token = NULL, "
+                "interrupt_admission_turn_id = NULL, queued_at = now(), "
+                "run_after = now() WHERE unit_id = $1::uuid "
+                "AND unit_kind = 'session_turn' AND state = 'done' "
+                "RETURNING unit_id",
+                thread_id,
+                pending_delivery_seq,
+            )
+            return revived is not None
+        if pending_delivery_seq is not None:
+            created_queue = await conn.fetchval(
+                "INSERT INTO run_queue "
+                "(unit_id, unit_kind, state, input_seq, consumed_seq) "
+                "VALUES ($1::uuid, 'session_turn', 'queued', "
+                "$2::bigint, $2::bigint - 1) "
+                "ON CONFLICT (unit_id) DO NOTHING RETURNING unit_id",
+                thread_id,
+                pending_delivery_seq,
+            )
+            return created_queue is not None
+        return True
+
     async def resume_thread(self, thread_id: str) -> bool:
         """Resume a thread and revive only its durably pending session work."""
         async with self.acquire() as conn:
@@ -50336,6 +52268,7 @@ class PostgresDB:
                     await predecessor_on_conn(conn, thread) if not stateless else None
                 )
                 resume_creation_mode: str | None = None
+                resume_replaces_uid: str | None = None
                 if stateless:
                     from shared.session_retirement import (
                         STATELESS_STOP_KEYS,
@@ -50411,7 +52344,40 @@ class PostgresDB:
                             settled["snapshot_restore_required"]
                         ):
                             return False
+                        if (
+                            restore_required
+                            and str(settled_backing or "").startswith("k8s-pod:")
+                            and settled["runtime_incarnation"] is not None
+                        ):
+                            # End captured this Pod's strict snapshot and
+                            # settled its deletion. Name the Pod, so that the
+                            # restore takes only that settled deletion as the
+                            # proof the Pod is gone.
+                            try:
+                                resume_replaces_uid = _canonical_uuid_text(
+                                    settled["runtime_incarnation"],
+                                    label="settled runtime incarnation",
+                                )
+                            except RuntimeError:
+                                return False
+                        unpublished = settled.get("unpublished_creation")
+                        restored = (
+                            unpublished.get("restored")
+                            if isinstance(unpublished, dict)
+                            else None
+                        )
+                        if restored is not None:
+                            # End settled a woken Session's refused restore
+                            # without a Pod; the files wait in the snapshot of
+                            # the released Pod A the restore was to replace.
+                            # Name A, so that the restore takes the clear D
+                            # the wake wrote for A as the proof A is gone.
+                            resume_replaces_uid = restored["replaces_uid"]
                         next_workspace = dict(workspace)
+                        if restored is not None:
+                            # The refusals counted for A were the wake's; this
+                            # restore of A starts its pause again.
+                            next_workspace.pop(_RESTORE_REFUSALS_KEY, None)
                         resume_creation_mode = (
                             "restore" if restore_required else "create"
                         )
@@ -50430,54 +52396,10 @@ class PostgresDB:
                         "WHERE unit_id = $1::uuid FOR UPDATE",
                         thread_id,
                     )
-                    pending_delivery_seq = await conn.fetchval(
-                        "SELECT max(message.seq) "
-                        "FROM thread_input_deliveries AS delivery "
-                        "JOIN thread_messages AS message "
-                        "  ON message.id = delivery.message_id "
-                        "WHERE delivery.thread_id = $1::uuid "
-                        "AND delivery.execution_lane = 'stateless' "
-                        "AND delivery.state IN "
-                        "('persisted', 'owned', 'queued', 'deferred') "
-                        "AND message.rewound_at IS NULL",
-                        thread_id,
-                    )
-                    if queue is not None:
-                        if str(queue["unit_kind"] or "") != "session_turn":
-                            return False
-                        revived = await conn.fetchval(
-                            "UPDATE run_queue SET "
-                            "input_seq = CASE WHEN $2::bigint IS NULL "
-                            "THEN input_seq ELSE GREATEST(input_seq, $2::bigint) END, "
-                            "state = CASE WHEN $2::bigint IS NOT NULL "
-                            "OR (input_seq IS NOT NULL "
-                            "AND input_seq > COALESCE(consumed_seq, -1)) "
-                            "OR control_input_seq > control_consumed_seq "
-                            "THEN 'queued' ELSE 'done' END, "
-                            "attempts_since_completion = 0, leased_by = NULL, "
-                            "last_leased_by = NULL, leased_until = NULL, "
-                            "interrupt_admission_lease_token = NULL, "
-                            "interrupt_admission_turn_id = NULL, queued_at = now(), "
-                            "run_after = now() WHERE unit_id = $1::uuid "
-                            "AND unit_kind = 'session_turn' AND state = 'done' "
-                            "RETURNING unit_id",
-                            thread_id,
-                            pending_delivery_seq,
-                        )
-                        if revived is None:
-                            return False
-                    elif pending_delivery_seq is not None:
-                        created_queue = await conn.fetchval(
-                            "INSERT INTO run_queue "
-                            "(unit_id, unit_kind, state, input_seq, consumed_seq) "
-                            "VALUES ($1::uuid, 'session_turn', 'queued', "
-                            "$2::bigint, $2::bigint - 1) "
-                            "ON CONFLICT (unit_id) DO NOTHING RETURNING unit_id",
-                            thread_id,
-                            pending_delivery_seq,
-                        )
-                        if created_queue is None:
-                            return False
+                    if not await self._revive_stateless_session_queue_on_conn(
+                        conn, thread_id, queue=queue
+                    ):
+                        return False
                 if stateless:
                     row = await conn.fetchval(
                         """
@@ -50512,7 +52434,7 @@ class PostgresDB:
                             "generation": str(row),
                             "mode": resume_creation_mode,
                             "attempted": False,
-                            "replaces_uid": None,
+                            "replaces_uid": resume_replaces_uid,
                         }
                         next_metadata["workspace_container"] = next_workspace
                         marker_bound = await conn.fetchval(

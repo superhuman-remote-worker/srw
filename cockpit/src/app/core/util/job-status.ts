@@ -1,4 +1,5 @@
 import {BadgeTone} from '../../ui/badge/badge.component';
+import type {WorkspaceCreationView} from '../models/api.model';
 
 /**
  * Shared job-status vocabulary.
@@ -62,7 +63,7 @@ export function isRunningJobStatus(status: string | null | undefined): boolean {
  *
  * So: `pending_review` (the frozen-for-review case this exists for), plus
  * `failed` and `cancelled` (retry with guidance) — the same set the Jobs list
- * offers plain Resume on, minus `paused` and `created`.
+ * offers plain Resume on, minus `paused` ({@link canResumeFromJobsList}).
  */
 export function canResumeJobStatus(status: string | null | undefined): boolean {
     return status === 'pending_review' || status === 'failed' || status === 'cancelled';
@@ -97,6 +98,53 @@ export function canResumeJob(job: JobOutcomeView | null | undefined): boolean {
     }
     return job?.completion_outcome_kind !== 'blocked_undelivered'
         && canResumeJobStatus(job?.status);
+}
+
+/**
+ * Startup attention a Resume can repair: the workspace ran out of time, and
+ * the server retires exactly that Pod and lets the dispatcher start a new one
+ * on the same storage. Mirrors `RETIRABLE_STARTUP_ATTENTION_REASONS` in
+ * `src/orchestrator/services/job_controls.py`; any other attention (a bad
+ * image, a bad configuration) answers 409 to a Resume.
+ */
+const RETIRABLE_STARTUP_ATTENTION_REASONS: ReadonlySet<string> = new Set([
+    'pull_deadline',
+    'readiness_deadline',
+    'ssh_deadline',
+]);
+
+export interface JobsListResumeView extends JobOutcomeView {
+    workspace_creation?: Pick<WorkspaceCreationView, 'state' | 'reason_code'> | null;
+}
+
+/**
+ * Whether the Jobs list offers Resume (its button and its row menu): a job
+ * that stopped (`failed`, `cancelled`), a `paused` one (only Resume lifts an
+ * operator pause hold, and a paused job's starting workspace is kept), a VM
+ * creation that asks for a retry, and a `created` job whose workspace ran out
+ * of time starting.
+ *
+ * Any other `created` job is being started by the dispatcher: Resume there
+ * did nothing useful. While its workspace was starting the server answered
+ * 409, and before that it parked the job as `paused`
+ * (knowledge-base/knowledge/issues/created_job_offers_resume_while_its_workspace_starts.md).
+ * The caller still checks that the user may change the job.
+ */
+export function canResumeFromJobsList(job: JobsListResumeView | null | undefined): boolean {
+    if (!job || job.workspace_recovery || job.completion_outcome_kind === 'blocked_undelivered') {
+        return false;
+    }
+    const status = job.status ?? '';
+    if (job.vm_creation) {
+        return job.vm_creation.resumable === true
+            && ['created', 'paused', 'failed', 'cancelled'].includes(status);
+    }
+    if (status === 'created') {
+        const creation = job.workspace_creation;
+        return creation?.state === 'attention'
+            && RETIRABLE_STARTUP_ATTENTION_REASONS.has(creation.reason_code);
+    }
+    return status === 'failed' || status === 'cancelled' || status === 'paused';
 }
 
 /**

@@ -1,5 +1,6 @@
 """Owner-seam tests for extracted job, VM, and sudo controls."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import json
@@ -41,6 +42,7 @@ def _operations(
     sudo_gate: object | None = None,
     completion_control: object | None = None,
     completion_commands_enabled: bool = False,
+    archive_and_cleanup_workspace: object | None = None,
 ) -> JobControlOperations:
     workspace = MagicMock()
     workspace.base_path = tmp_path
@@ -91,6 +93,7 @@ def _operations(
                 unresolved_participation=AsyncMock(return_value=None),
                 retry_paused=AsyncMock(),
             ),
+            archive_and_cleanup_workspace=archive_and_cleanup_workspace,
         )
     )
 
@@ -832,6 +835,161 @@ async def test_approve_phase_boundary_requeues_under_completion_claim(
     control.abort.assert_not_awaited()
 
 
+def _live_workspace(status: str = "ready") -> dict:
+    return {"provisioner": "k8s", "status": status, "pod_ip": "10.42.0.17"}
+
+
+class _Teardown:
+    """The job-end teardown Approve starts; ``release`` lets it finish."""
+
+    def __init__(self, *, wait: bool = False) -> None:
+        self.calls: list[str] = []
+        self.started = asyncio.Event()
+        self.finished = asyncio.Event()
+        self.release = asyncio.Event()
+        if not wait:
+            self.release.set()
+
+    async def __call__(self, job_id: str) -> list[str]:
+        self.calls.append(job_id)
+        self.started.set()
+        await self.release.wait()
+        self.finished.set()
+        return ["k8s workspace released"]
+
+
+async def _approve_plain(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    teardown: _Teardown,
+    workspace: dict,
+    freeze_data: dict | None = None,
+    store: object | None = None,
+    control: object | None = None,
+) -> dict:
+    """Approve a pinned job through the real operation, its writes faked."""
+    job = {
+        **_frozen_job(),
+        "status": "pending_review",
+        "context": {"workspace_container": workspace},
+        "freeze_data": freeze_data
+        or {"freeze_type": "job_complete", "summary": "done"},
+    }
+    if store is None:
+        connection = AsyncMock()
+
+        @asynccontextmanager
+        async def acquire():
+            yield connection
+
+        store = MagicMock()
+        store.acquire = acquire
+        store.get_job_deliverable_contract = AsyncMock(return_value=None)
+    operations = _operations(
+        tmp_path,
+        store=store,
+        completion_control=control,
+        archive_and_cleanup_workspace=teardown,
+    )
+    operations.dependencies.subjob_output.resolve_job_repo = AsyncMock(
+        return_value=("repo", "job/branch")
+    )
+    operations.dependencies.forge.is_initialized = False
+    monkeypatch.setattr(
+        type(operations), "_unmerged_pr_gate_reason", AsyncMock(return_value=None)
+    )
+    monkeypatch.setattr(
+        "orchestrator.services.completion.apply_terminal_job_side_effects",
+        AsyncMock(return_value={}),
+    )
+    monkeypatch.setattr(
+        "orchestrator.services.connector_credential_leases."
+        "revoke_execution_leases_with",
+        AsyncMock(),
+    )
+    return await operations.approve_job_internal(
+        JOB_ID, user={"id": "reviewer"}, job=job
+    )
+
+
+@pytest.mark.asyncio
+async def test_approve_of_a_live_job_takes_a_final_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    teardown = _Teardown()
+
+    result = await _approve_plain(
+        tmp_path, monkeypatch, teardown=teardown, workspace=_live_workspace()
+    )
+
+    assert result["status"] == "approved"
+    await asyncio.wait_for(teardown.finished.wait(), 1)
+    assert teardown.calls == [JOB_ID]
+
+
+@pytest.mark.asyncio
+async def test_approve_answers_before_the_teardown_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    teardown = _Teardown(wait=True)
+
+    result = await _approve_plain(
+        tmp_path, monkeypatch, teardown=teardown, workspace=_live_workspace()
+    )
+
+    assert result["status"] == "approved"
+    await asyncio.wait_for(teardown.started.wait(), 1)
+    assert not teardown.finished.is_set()
+    teardown.release.set()
+    await asyncio.wait_for(teardown.finished.wait(), 1)
+    assert teardown.calls == [JOB_ID]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["suspended", "deleted"])
+async def test_approve_of_a_released_job_starts_no_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    teardown = _Teardown()
+
+    result = await _approve_plain(
+        tmp_path, monkeypatch, teardown=teardown, workspace=_live_workspace(status)
+    )
+
+    assert result["status"] == "approved"
+    await asyncio.sleep(0)
+    assert teardown.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_phase_approval_starts_no_teardown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    teardown = _Teardown()
+    store = MagicMock()
+    store.queue_job_for_resume = AsyncMock(return_value=True)
+    store.get_job_deliverable_contract = AsyncMock(return_value=None)
+    control = _completion_control()
+    claim = MagicMock()
+    claim.claim_id = "claim-a"
+    control.claim = AsyncMock(return_value=claim)
+
+    result = await _approve_plain(
+        tmp_path,
+        monkeypatch,
+        teardown=teardown,
+        workspace=_live_workspace(),
+        freeze_data={"freeze_type": "phase_boundary", "phase_number": 2},
+        store=store,
+        control=control,
+    )
+
+    assert result["status"] == "approved_continue"
+    await asyncio.sleep(0)
+    assert teardown.calls == []
+
+
 @pytest.mark.asyncio
 async def test_upgrade_to_vm_commits_contract_before_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1187,3 +1345,78 @@ async def test_resume_of_a_paused_job_with_a_starting_workspace_joins_the_creati
     assert "ssh_deadline" in kwargs["retirable_attention_reasons"]
     store.prepare_stateless_job_for_workspace_resume.assert_not_awaited()
     operations.dependencies.trigger_dispatch.assert_called_once_with()
+
+
+def _created_job_with_starting_workspace(tmp_path: Path, join: AsyncMock):
+    """A created pinned Job whose first Pod is still starting (owner 2026-12-06)."""
+
+    class _Store(MagicMock):
+        join_resume_to_job_workspace_creation = join
+
+    store = _Store()
+    store.queue_job_for_resume = AsyncMock(return_value=True)
+    store.shed_workspace_context = AsyncMock(return_value=True)
+    store.prepare_pinned_job_for_workspace_resume = AsyncMock(return_value=True)
+    operations = _operations(tmp_path, store=store)
+    workspace = {
+        "provisioner": "k8s",
+        "status": "creating",
+        "_creation_reservation_id": "b8d74c39",
+    }
+    operations.dependencies.get_container_context.return_value = workspace
+    operations.dependencies.resume_missing_workspace.return_value = "sandbox"
+    job = {
+        **_frozen_job(execution_lane="pinned"),
+        "status": "created",
+        "freeze_data": None,
+        "context": {"workspace_container": workspace},
+    }
+    return store, operations, job
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_created_job_with_a_starting_workspace_changes_nothing(
+    tmp_path: Path,
+) -> None:
+    join = AsyncMock(
+        return_value={
+            "outcome": "queued",
+            "reservation_id": "b8d74c39",
+            "feedback_appended": False,
+        }
+    )
+    store, operations, job = _created_job_with_starting_workspace(tmp_path, join)
+
+    result = await operations.resume_job_internal(
+        JOB_ID, user={"id": "user-a"}, job=job
+    )
+
+    assert result["status"] == "queued"
+    assert "has not started yet" in result["message"]
+    assert join.await_args.kwargs["feedback"] is None
+    store.shed_workspace_context.assert_not_awaited()
+    store.queue_job_for_resume.assert_not_awaited()
+    store.prepare_pinned_job_for_workspace_resume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_created_job_refuses_feedback_it_could_not_deliver(
+    tmp_path: Path,
+) -> None:
+    join = AsyncMock(
+        return_value={"outcome": "not_started", "reservation_id": "b8d74c39"}
+    )
+    store, operations, job = _created_job_with_starting_workspace(tmp_path, join)
+
+    with pytest.raises(HTTPException) as refused:
+        await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=job,
+            request=job_controls_module.JobResumeRequest(feedback="Use German."),
+        )
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "job_not_started"
+    store.shed_workspace_context.assert_not_awaited()
+    store.queue_job_for_resume.assert_not_awaited()

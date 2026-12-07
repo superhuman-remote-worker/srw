@@ -1,7 +1,7 @@
 # Third-party notices for srw
 
 `srw`, the command-line client of Superhuman Remote Worker, is licensed under
-FSL-1.1-ALv2 (see `LICENSE`). The program contains the third-party components
+the Apache License 2.0 (see `LICENSE` and `NOTICE`). The program contains the third-party components
 listed here, each under its own licence. Their copyright and licence notices
 are reproduced below, as those licences require of a distribution in binary
 form.

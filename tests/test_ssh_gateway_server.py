@@ -1148,3 +1148,863 @@ async def test_a_live_connection_keeps_its_attach_slot_after_a_failed_audit_writ
 
     server.connection_lost(None)
     assert limiter._attachments == {}
+
+
+# --- a Session's workspace: the access lease, the wake, the four cases ----
+
+LEASE = "6f9619ff-8b86-4011-b42d-00cf4fc964ff"
+BINDING = "b" * 64
+
+
+class ContainerAccess:
+    """The three signed calls on a Session's workspace, recorded in order."""
+
+    def __init__(self, *answers, renewals=()):
+        self.calls: list[tuple[str, dict]] = []
+        self.answers = list(answers)
+        self.renewals = list(renewals)
+
+    async def admit(self, **kwargs):
+        self.calls.append(("admit", kwargs))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def renew(self, **kwargs):
+        self.calls.append(("renew", kwargs))
+        answer = self.renewals.pop(0) if self.renewals else True
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    async def close(self, **kwargs):
+        self.calls.append(("close", kwargs))
+        return True
+
+    def kinds(self):
+        return [kind for kind, _ in self.calls]
+
+    def context(self, **overrides):
+        base = dict(
+            limiter=_limiter(),
+            container_admit=self.admit,
+            container_renew=self.renew,
+            container_close=self.close,
+        )
+        base.update(overrides)
+        return _context(**base)
+
+
+def _ready():
+    return {"state": "ready", "lease_id": LEASE, "binding": BINDING}
+
+
+async def _signed_in(context) -> GatewaySSHServer:
+    server = _authenticated(GatewaySSHServer(context, CLIENT_IP))
+    await server.auth_completed()
+    return server
+
+
+def _resolving(*outcomes):
+    """A resolver that answers each outcome in turn (an exception is raised)."""
+    remaining = list(outcomes)
+    calls = []
+
+    async def resolve(handle, fingerprint):
+        calls.append((handle, fingerprint))
+        outcome = remaining.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    resolve.calls = calls
+    return resolve
+
+
+@pytest.mark.asyncio
+async def test_a_container_target_is_admitted_renewed_and_closed(monkeypatch):
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(_ready())
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+
+    target = await server._attached_target()
+
+    assert (target.lease_id, target.binding) == (LEASE, BINDING)
+    assert target.pod_ip == _target().pod_ip
+    [(_, admit)] = access.calls
+    assert admit == {
+        "connection_id": server._connection_id,
+        "handle": HANDLE,
+        "fingerprint": "SHA256:abc",
+    }
+    for _ in range(100):
+        if access.kinds().count("renew") >= 2:
+            break
+        await asyncio.sleep(0.01)
+    assert access.kinds()[:3] == ["admit", "renew", "renew"]
+    renewal = access.calls[1][1]
+    assert (renewal["target"].lease_id, renewal["target"].binding) == (LEASE, BINDING)
+
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    await asyncio.sleep(0.03)
+    assert access.kinds().count("close") == 1
+    closing = next(kwargs for kind, kwargs in access.calls if kind == "close")
+    assert (closing["target"].lease_id, closing["target"].binding) == (LEASE, BINDING)
+    renewals = access.kinds().count("renew")
+    await asyncio.sleep(0.03)
+    assert access.kinds().count("renew") == renewals
+
+
+@pytest.mark.asyncio
+async def test_a_connection_is_admitted_only_after_authentication():
+    access = ContainerAccess(_ready())
+    server = _authenticated(
+        GatewaySSHServer(access.context(resolve=_resolving(_target())), CLIENT_IP)
+    )
+
+    target = await server._attached_target()
+
+    assert target.lease_id is None
+    assert access.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_suspended_session_is_woken_and_told_waking():
+    access = ContainerAccess({"state": "waking"})
+    server = await _signed_in(
+        access.context(resolve=_resolving(TargetUnavailable("suspended")))
+    )
+    process = FakeProcess()
+
+    await server._session_factory(process)
+
+    message, code = REFUSAL_MESSAGES["waking"]
+    assert (message, code) == ("workspace is waking - reconnect in a moment", 75)
+    assert process.stderr_text == f"srw: {message}\n"
+    assert process.exit_code == code
+    assert access.kinds() == ["admit"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_container_admit_still_serves_the_target(caplog):
+    access = ContainerAccess(TargetUnavailable("unreachable"))
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+
+    with caplog.at_level("WARNING", logger=mod.__name__):
+        target = await server._attached_target()
+
+    assert target == _target()
+    assert target.lease_id is None
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert access.kinds() == ["admit"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_admit_after_a_refusal_keeps_the_refusal():
+    access = ContainerAccess(TargetUnavailable("unreachable"))
+    server = await _signed_in(
+        access.context(resolve=_resolving(TargetUnavailable("suspended")))
+    )
+
+    with pytest.raises(TargetUnavailable) as refused:
+        await server._attached_target()
+
+    assert refused.value.state == "suspended"
+
+
+@pytest.mark.asyncio
+async def test_an_idle_release_before_its_mark_is_cancelled_and_the_connection_served():
+    """Case 1: the target read answers ``ending`` for the pending idle
+    release; the admit cancels it and takes a lease; the gateway reads the
+    target again (now live) and serves it with that lease."""
+    resolve = _resolving(TargetUnavailable("ending"), _target())
+    access = ContainerAccess(_ready())
+    server = await _signed_in(access.context(resolve=resolve))
+
+    target = await server._attached_target()
+
+    assert len(resolve.calls) == 2
+    assert (target.thread_id, target.lease_id, target.binding) == ("t1", LEASE, BINDING)
+    assert access.kinds() == ["admit"]
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert access.kinds() == ["admit", "close"]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_release_whose_target_cannot_be_read_again_gives_its_lease_back():
+    resolve = _resolving(
+        TargetUnavailable("ending"), TargetUnavailable("stale_binding")
+    )
+    access = ContainerAccess(_ready())
+    server = await _signed_in(access.context(resolve=resolve))
+
+    with pytest.raises(TargetUnavailable) as refused:
+        await server._attached_target()
+    await _drain_background_tasks()
+
+    assert refused.value.state == "stale_binding"
+    assert access.kinds() == ["admit", "close"]
+    assert access.calls[1][1]["target"].lease_id == LEASE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first", ["ending", "suspended"])
+async def test_an_idle_release_past_its_mark_is_told_waking(first):
+    """Cases 2 and 3: past the mark, or cut off between its settle and its
+    finish, the pending marker makes the target read answer ``ending``; the
+    admit answers ``waking``."""
+    access = ContainerAccess({"state": "waking"})
+    server = await _signed_in(
+        access.context(resolve=_resolving(TargetUnavailable(first)))
+    )
+
+    with pytest.raises(TargetUnavailable) as refused:
+        await server._attached_target()
+
+    assert refused.value.state == "waking"
+    assert access.kinds() == ["admit"]
+
+
+@pytest.mark.asyncio
+async def test_an_end_is_not_told_waking():
+    """Case 4: End sets the Session ``ended`` first, so the target read
+    answers ``ended`` and no admit is made; a pending End on a Session that
+    is not ended stays ``ending``."""
+    access = ContainerAccess({"state": "ending"})
+    ended = await _signed_in(
+        access.context(resolve=_resolving(TargetUnavailable("ended")))
+    )
+    with pytest.raises(TargetUnavailable) as refused:
+        await ended._attached_target()
+    assert refused.value.state == "ended"
+    assert access.calls == []
+
+    ending = await _signed_in(
+        access.context(resolve=_resolving(TargetUnavailable("ending")))
+    )
+    with pytest.raises(TargetUnavailable) as refused:
+        await ending._attached_target()
+    assert refused.value.state == "ending"
+    assert access.kinds() == ["admit"]
+
+
+@pytest.mark.asyncio
+async def test_a_restoring_target_asks_the_container_admit():
+    """A restore that failed once leaves the target read answering
+    ``restoring`` with nothing running: the admit is asked (it has the
+    restore asked for again) and the person is told what the read said."""
+    resolve = _resolving(TargetUnavailable("restoring"))
+    access = ContainerAccess({"state": "restoring"})
+    server = await _signed_in(access.context(resolve=resolve))
+    process = FakeProcess()
+
+    await server._session_factory(process)
+
+    message, code = REFUSAL_MESSAGES["restoring"]
+    assert (message, code) == (
+        "workspace is still starting - reconnect in a moment",
+        75,
+    )
+    assert process.stderr_text == f"srw: {message}\n"
+    assert process.exit_code == code
+    assert access.kinds() == ["admit"]
+    assert len(resolve.calls) == 1
+    assert server._target is None
+
+
+@pytest.mark.asyncio
+async def test_a_restore_that_finished_between_the_reads_is_served():
+    resolve = _resolving(TargetUnavailable("restoring"), _target())
+    access = ContainerAccess(_ready())
+    server = await _signed_in(access.context(resolve=resolve))
+
+    target = await server._attached_target()
+
+    assert len(resolve.calls) == 2
+    assert (target.thread_id, target.lease_id, target.binding) == ("t1", LEASE, BINDING)
+    assert access.kinds() == ["admit"]
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert access.kinds() == ["admit", "close"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [TargetUnavailable("unreachable"), TargetDenied()],
+    ids=["unreachable", "denied-404"],
+)
+async def test_a_failing_admit_after_restoring_refuses_as_the_target_read_said(failure):
+    access = ContainerAccess(failure)
+    server = await _signed_in(
+        access.context(resolve=_resolving(TargetUnavailable("restoring")))
+    )
+
+    with pytest.raises(TargetUnavailable) as refused:
+        await server._attached_target()
+
+    assert refused.value.state == "restoring"
+    assert access.kinds() == ["admit"]
+
+
+@pytest.mark.asyncio
+async def test_an_unauthenticated_connection_does_not_ask_after_restoring():
+    access = ContainerAccess({"state": "restoring"})
+    server = _authenticated(
+        GatewaySSHServer(
+            access.context(resolve=_resolving(TargetUnavailable("restoring"))),
+            CLIENT_IP,
+        )
+    )
+
+    with pytest.raises(TargetUnavailable) as refused:
+        await server._attached_target()
+
+    assert refused.value.state == "restoring"
+    assert access.calls == []
+
+
+@pytest.mark.asyncio
+async def test_a_live_target_the_admit_refuses_is_refused():
+    """A release passed its mark between the target read and the admit."""
+    access = ContainerAccess({"state": "waking"})
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    process = FakeProcess()
+
+    await server._session_factory(process)
+
+    assert process.exit_code == 75
+    assert "waking" in process.stderr_text
+    assert server._target is None
+
+
+async def _until_calls(access, predicate):
+    async with asyncio.timeout(5):
+        while not predicate(access.kinds()):
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["ended", "ending", "waking", "stale_binding"])
+async def test_a_renew_refused_and_then_a_refusal_closes_the_connection(
+    monkeypatch, refusal
+):
+    """Ruling V62: a refused renew alone does not cut the connection; the
+    admit asked again does, when it answers a refusal state."""
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(_ready(), {"state": refusal}, renewals=[False])
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+    await server._attached_target()
+    server._upstream_conn = upstream
+
+    await _until_calls(access, lambda kinds: kinds.count("admit") == 2)
+    await _drain_background_tasks()
+    await asyncio.sleep(0.05)
+
+    # The lease that ran out is not live: nothing is given back for it.
+    assert access.kinds() == ["admit", "renew", "admit"]
+    assert upstream.closed is True
+    assert server._upstream_conn is None
+    with pytest.raises(TargetUnavailable) as refused:
+        await server._upstream()
+    assert refused.value.state == "stale_binding"
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert "close" not in access.kinds()
+
+
+@pytest.mark.asyncio
+async def test_a_renew_refused_and_then_live_keeps_the_connection_and_stops_asking(
+    monkeypatch,
+):
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(_ready(), {"state": "live"}, renewals=[False])
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+    await server._attached_target()
+    server._upstream_conn = upstream
+
+    await _until_calls(access, lambda kinds: kinds.count("admit") == 2)
+    await asyncio.sleep(0.05)
+
+    assert access.kinds() == ["admit", "renew", "admit"]
+    assert upstream.closed is False
+    assert server._container_lease is None
+    assert server._container_lease_missing is False
+    assert server._container_access_closed is False
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert "close" not in access.kinds()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [TargetUnavailable("unreachable"), TargetDenied(), {"state": "unreachable"}],
+    ids=["transport_or_5xx", "404", "unreadable_answer"],
+)
+async def test_a_renew_refused_keeps_asking_while_the_admit_fails(monkeypatch, failure):
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(_ready(), failure, failure, _ready(), renewals=[False])
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+    await server._attached_target()
+    server._upstream_conn = upstream
+
+    await _until_calls(access, lambda kinds: kinds.count("renew") >= 2)
+
+    assert access.kinds()[:6] == ["admit", "renew", "admit", "admit", "admit", "renew"]
+    assert upstream.closed is False
+    assert server._container_lease == mod._ContainerLease(LEASE, BINDING)
+    server.connection_lost(None)
+    await _drain_background_tasks()
+
+
+@pytest.mark.asyncio
+async def test_live_on_a_later_channel_clears_an_earlier_failed_admit(monkeypatch):
+    """The first channel's admit failed and its attach was refused by the
+    cap; the next channel's admit answers ``live``: nothing is asked again."""
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    limiter = _limiter(max_attachments_per_workspace=1)
+    assert limiter.try_attach("t1")
+    access = ContainerAccess(TargetUnavailable("unreachable"), {"state": "live"})
+    server = await _signed_in(
+        access.context(limiter=limiter, resolve=_resolving(_target(), _target()))
+    )
+
+    with pytest.raises(mod.AttachmentLimitReached):
+        await server._attached_target()
+    assert server._container_lease_missing is True
+    limiter.detach("t1")
+    await server._attached_target()
+    await asyncio.sleep(0.05)
+
+    assert access.kinds() == ["admit", "admit"]
+    assert server._container_lease_missing is False
+    assert server._container_renew_task is None
+    server.connection_lost(None)
+    await _drain_background_tasks()
+
+
+@pytest.mark.asyncio
+async def test_a_renew_that_cannot_reach_the_orchestrator_keeps_the_connection(
+    monkeypatch,
+):
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(
+        _ready(), renewals=[TargetUnavailable("unreachable"), True]
+    )
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+    await server._attached_target()
+    server._upstream_conn = upstream
+
+    for _ in range(100):
+        if access.kinds().count("renew") >= 3:
+            break
+        await asyncio.sleep(0.01)
+
+    assert access.kinds()[:4] == ["admit", "renew", "renew", "renew"]
+    assert "close" not in access.kinds()
+    assert upstream.closed is False
+    assert server._upstream_conn is upstream
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert access.kinds().count("close") == 1
+
+
+@pytest.mark.asyncio
+async def test_the_attachment_cap_gives_the_lease_back():
+    limiter = _limiter(max_attachments_per_workspace=1)
+    assert limiter.try_attach("t1")
+    access = ContainerAccess(_ready())
+    server = await _signed_in(
+        access.context(limiter=limiter, resolve=_resolving(_target()))
+    )
+
+    with pytest.raises(mod.AttachmentLimitReached):
+        await server._attached_target()
+    await _drain_background_tasks()
+
+    assert access.kinds() == ["admit", "close"]
+
+
+class FakeUpstream:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+    async def wait_closed(self):
+        return None
+
+
+# --- fix round 1: the lease is never left behind or lost -------------------
+
+
+@pytest.mark.asyncio
+async def test_a_peer_that_disconnects_during_the_admit_leaves_no_live_lease():
+    """The peer goes while the admit is in flight; the admit then answers
+    ``ready``. The lease it took must be given back, not left live."""
+    admitting, answer = asyncio.Event(), asyncio.Event()
+    access = ContainerAccess()
+
+    async def slow_admit(**kwargs):
+        access.calls.append(("admit", kwargs))
+        admitting.set()
+        await answer.wait()
+        return _ready()
+
+    server = await _signed_in(
+        access.context(resolve=_resolving(_target()), container_admit=slow_admit)
+    )
+    attaching = asyncio.create_task(server._attached_target())
+    await asyncio.wait_for(admitting.wait(), timeout=5)
+
+    server.connection_lost(None)
+    answer.set()
+    await attaching
+    await _drain_background_tasks()
+
+    assert access.kinds() == ["admit", "close"]
+    closing = access.calls[1][1]["target"]
+    assert (closing.lease_id, closing.binding) == (LEASE, BINDING)
+    assert server._container_renew_task is None
+
+
+@pytest.mark.asyncio
+async def test_a_readmit_waits_for_the_previous_lease_to_be_given_back():
+    """The same connection re-opens the same lease row (one holder per
+    connection). A give-back still running must not close the lease the
+    next channel's admit just took."""
+    limiter = _limiter(max_attachments_per_workspace=1)
+    assert limiter.try_attach("t1")
+    closing, closed = asyncio.Event(), asyncio.Event()
+    access = ContainerAccess(_ready(), _ready())
+
+    async def slow_close(**kwargs):
+        access.calls.append(("close", kwargs))
+        closing.set()
+        await closed.wait()
+        access.calls.append(("closed", {}))
+        return True
+
+    server = await _signed_in(
+        access.context(
+            limiter=limiter,
+            resolve=_resolving(_target(), _target()),
+            container_close=slow_close,
+        )
+    )
+    with pytest.raises(mod.AttachmentLimitReached):
+        await server._attached_target()
+    await asyncio.wait_for(closing.wait(), timeout=5)
+    limiter.detach("t1")
+
+    second = asyncio.create_task(server._attached_target())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert access.kinds() == ["admit", "close"]
+
+    closed.set()
+    target = await asyncio.wait_for(second, timeout=5)
+
+    assert access.kinds() == ["admit", "close", "closed", "admit"]
+    assert target.lease_id == LEASE
+    server.connection_lost(None)
+    await _drain_background_tasks()
+
+
+@pytest.mark.asyncio
+async def test_a_cached_target_starts_the_renewal(monkeypatch):
+    """The first pass was cancelled after the target was kept (during the
+    audit write): a later channel's cached target starts the renewal."""
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    recording = asyncio.Event()
+
+    async def record_forever(fingerprint, handle, client_ip):
+        recording.set()
+        await asyncio.Event().wait()
+
+    access = ContainerAccess(_ready())
+    server = await _signed_in(
+        access.context(resolve=_resolving(_target()), record_attach=record_forever)
+    )
+    first = asyncio.create_task(server._attached_target())
+    await asyncio.wait_for(recording.wait(), timeout=5)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert server._target is not None
+    assert server._container_renew_task is None
+
+    assert (await server._attached_target()).lease_id == LEASE
+
+    for _ in range(100):
+        if "renew" in access.kinds():
+            break
+        await asyncio.sleep(0.01)
+    assert "renew" in access.kinds()
+    server.connection_lost(None)
+    await _drain_background_tasks()
+
+
+@pytest.mark.asyncio
+async def test_a_connection_without_a_lease_asks_again_and_adopts_it(
+    monkeypatch, caplog
+):
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(
+        TargetUnavailable("unreachable"),
+        TargetUnavailable("unreachable"),
+        TargetUnavailable("unreachable"),
+        _ready(),
+    )
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+
+    with caplog.at_level("DEBUG", logger=mod.__name__):
+        target = await server._attached_target()
+        server._upstream_conn = upstream
+        assert target.lease_id is None
+        for _ in range(200):
+            if "renew" in access.kinds():
+                break
+            await asyncio.sleep(0.01)
+
+    # Three failed asks (one WARNING, for the first), then the lease, renewed.
+    assert access.kinds()[:5] == ["admit", "admit", "admit", "admit", "renew"]
+    renewal = next(kwargs for kind, kwargs in access.calls if kind == "renew")
+    assert (renewal["target"].lease_id, renewal["target"].binding) == (LEASE, BINDING)
+    assert len([r for r in caplog.records if r.levelname == "WARNING"]) == 1
+    assert upstream.closed is False
+
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert access.kinds().count("close") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "answer",
+    [{"state": "waking"}, {"state": "ended"}],
+    ids=["waking", "ended"],
+)
+async def test_a_connection_without_a_lease_is_closed_when_the_workspace_no_longer_serves(
+    monkeypatch, answer
+):
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(TargetUnavailable("unreachable"), answer)
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+    await server._attached_target()
+    server._upstream_conn = upstream
+
+    for _ in range(100):
+        if upstream.closed:
+            break
+        await asyncio.sleep(0.01)
+
+    assert access.kinds() == ["admit", "admit"]
+    assert upstream.closed is True
+    assert server._upstream_conn is None
+    with pytest.raises(TargetUnavailable) as refused:
+        await server._upstream()
+    assert refused.value.state == "stale_binding"
+    await asyncio.sleep(0.03)
+    assert access.kinds() == ["admit", "admit"]
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert "close" not in access.kinds()
+
+
+# --- fix round 2: a Session that is never released, a denied retry, a lease
+# --- granted while the peer leaves -----------------------------------------
+
+
+async def _intervals(count: int = 5) -> None:
+    await asyncio.sleep(0.01 * count)
+
+
+@pytest.mark.asyncio
+async def test_a_session_with_a_volume_is_served_without_a_lease(monkeypatch, caplog):
+    """The admit answers ``live`` (a Session the release never takes): the
+    target is served as before the stage, with no lease, no renewal and no
+    second ask."""
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess({"state": "live"})
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+
+    with caplog.at_level("DEBUG", logger=mod.__name__):
+        target = await server._attached_target()
+        server._upstream_conn = upstream
+        await _intervals()
+        assert await server._attached_target() is target
+
+    assert target == _target()
+    assert target.lease_id is None
+    assert access.kinds() == ["admit"]
+    assert server._container_renew_task is None
+    assert upstream.closed is False
+    assert [r for r in caplog.records if r.levelname == "WARNING"] == []
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert access.kinds() == ["admit"]
+
+
+@pytest.mark.asyncio
+async def test_live_after_a_refusal_is_the_refusal_the_gateway_had():
+    """After ``suspended`` the admit cannot sensibly answer ``live`` (the
+    workspace changed between the two reads): the person is told the
+    refusal the target read gave, as before the stage."""
+    access = ContainerAccess({"state": "live"})
+    server = await _signed_in(
+        access.context(resolve=_resolving(TargetUnavailable("suspended")))
+    )
+
+    with pytest.raises(TargetUnavailable) as refused:
+        await server._attached_target()
+
+    assert refused.value.state == "suspended"
+    assert access.kinds() == ["admit"]
+    assert server._container_lease is None
+
+
+@pytest.mark.asyncio
+async def test_a_retried_admit_that_answers_live_stops_asking(monkeypatch):
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(TargetUnavailable("unreachable"), {"state": "live"})
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+    await server._attached_target()
+    server._upstream_conn = upstream
+
+    for _ in range(100):
+        if len(access.kinds()) >= 2:
+            break
+        await asyncio.sleep(0.01)
+    await _intervals()
+
+    assert access.kinds() == ["admit", "admit"]
+    assert upstream.closed is False
+    assert server._container_access_closed is False
+    assert await server._upstream() is upstream
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert access.kinds() == ["admit", "admit"]
+
+
+@pytest.mark.asyncio
+async def test_a_retried_admit_that_is_denied_keeps_the_connection_and_asks_again(
+    monkeypatch,
+):
+    """A 404 (also an orchestrator older than the gateway, without the
+    route) is a failed ask, as for the first admit: never a cut."""
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    access = ContainerAccess(
+        TargetUnavailable("unreachable"), TargetDenied(), TargetDenied(), _ready()
+    )
+    server = await _signed_in(access.context(resolve=_resolving(_target())))
+    upstream = FakeUpstream()
+    await server._attached_target()
+    server._upstream_conn = upstream
+
+    for _ in range(200):
+        if "renew" in access.kinds():
+            break
+        await asyncio.sleep(0.01)
+
+    assert access.kinds()[:5] == ["admit", "admit", "admit", "admit", "renew"]
+    assert upstream.closed is False
+    assert server._container_access_closed is False
+    server.connection_lost(None)
+    await _drain_background_tasks()
+    assert access.kinds().count("close") == 1
+
+
+@pytest.mark.asyncio
+async def test_a_peer_that_leaves_during_a_retried_admit_leaves_no_live_lease(
+    monkeypatch,
+):
+    """The orchestrator grants the lease while the peer is leaving: the
+    renew task is cancelled mid-admit, and the lease is still given back."""
+    monkeypatch.setattr(mod, "VM_RENEW_INTERVAL_SECONDS", 0.01)
+    asking, answer = asyncio.Event(), asyncio.Event()
+    access = ContainerAccess(TargetUnavailable("unreachable"))
+
+    async def admit(**kwargs):
+        access.calls.append(("admit", kwargs))
+        if len(access.calls) == 1:
+            raise TargetUnavailable("unreachable")
+        asking.set()
+        await answer.wait()
+        return _ready()
+
+    server = await _signed_in(
+        access.context(resolve=_resolving(_target()), container_admit=admit)
+    )
+    await server._attached_target()
+    await asyncio.wait_for(asking.wait(), timeout=5)
+
+    server.connection_lost(None)
+    await asyncio.sleep(0)
+    assert (
+        server._container_renew_task.cancelled() or server._container_renew_task.done()
+    )
+    answer.set()
+    for _ in range(3):
+        await _drain_background_tasks()
+        await asyncio.sleep(0)
+
+    assert access.kinds() == ["admit", "admit", "close"]
+    closing = access.calls[2][1]["target"]
+    assert (closing.lease_id, closing.binding) == (LEASE, BINDING)
+
+
+@pytest.mark.asyncio
+async def test_a_first_admit_cancelled_after_the_grant_gives_the_lease_back():
+    """The channel's task is cancelled while its first admit is in flight
+    (the peer is leaving); the lease the orchestrator grants then is given
+    back, and a later admit on the connection waits for that."""
+    asking, answer = asyncio.Event(), asyncio.Event()
+    access = ContainerAccess(_ready())
+
+    async def admit(**kwargs):
+        access.calls.append(("admit", kwargs))
+        if len(access.calls) == 1:
+            asking.set()
+            await answer.wait()
+        return _ready()
+
+    server = await _signed_in(
+        access.context(resolve=_resolving(_target(), _target()), container_admit=admit)
+    )
+    first = asyncio.create_task(server._attached_target())
+    await asyncio.wait_for(asking.wait(), timeout=5)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    second = asyncio.create_task(server._attached_target())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert access.kinds() == ["admit"]
+
+    answer.set()
+    target = await asyncio.wait_for(second, timeout=5)
+
+    assert access.kinds() == ["admit", "close", "admit"]
+    closing = access.calls[1][1]["target"]
+    assert (closing.lease_id, closing.binding) == (LEASE, BINDING)
+    assert target.lease_id == LEASE
+    server.connection_lost(None)
+    await _drain_background_tasks()

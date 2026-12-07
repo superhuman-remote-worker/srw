@@ -265,12 +265,16 @@ class TestReasoningSummaryRouting:
         assert call_kwargs["use_responses_api"] is True
         assert call_kwargs["reasoning"] == {"effort": "low", "summary": "auto"}
 
-    @pytest.mark.parametrize("model", ["gpt-6.1-sol", "gpt-6.1-sol-api"])
+    @pytest.mark.parametrize(
+        "model", ["gpt-6.1-sol", "gpt-6.1-sol-api", "gpt-6.2-sol", "gpt-6.2-astra"]
+    )
     @pytest.mark.parametrize(
         "base_url", [None, "https://api.openai.com/v1", "https://sol.invalid/v1"]
     )
     @patch("shared.runtime.core.loader.ReasoningChatOpenAI")
-    def test_sol_6_1_unchanged_on_every_endpoint(self, mock_chat, model, base_url):
+    def test_responses_only_families_on_every_endpoint(
+        self, mock_chat, model, base_url
+    ):
         mock_chat.return_value = MagicMock()
         config = _make_config(
             model=model, base_url=base_url, reasoning_level="xhigh", temperature=0.2
@@ -709,15 +713,16 @@ class TestClaudeOpus5Reasoning:
 
 
 class TestClaudeOpus55Reasoning:
-    """claude-opus-5-5 splits off claude-opus-5 for its default: Anthropic
-    calibrated 5.5 to `medium` (every other effort model defaults to `high`),
-    and it thinks more per turn at a given level. Ladder and settings are
-    otherwise Opus 5's."""
+    """claude-opus-5-5 was split off claude-opus-5 for its default: Anthropic's
+    API default is `medium` on 5.5. SRW always sends a level, and the owner
+    decided on 2026-12-06 that 5.5 is marked and run at `high` like Opus 5
+    (the mark said `medium` until then, while every run got `high`). Ladder
+    and settings are Opus 5's."""
 
-    def test_capability_defaults_to_medium_on_the_full_ladder(self):
+    def test_capability_defaults_to_high_on_the_full_ladder(self):
         cap = reasoning_capability("claude-opus-5-5")
         assert cap["method"] == "effort_enum"
-        assert cap["default"] == "medium"
+        assert cap["default"] == "high"
         assert cap["options"] == ["low", "medium", "high", "xhigh", "max"]
 
     def test_openrouter_dotted_id_resolves_the_same_capability(self):
@@ -726,7 +731,6 @@ class TestClaudeOpus55Reasoning:
         )
 
     def test_opus_5_keeps_its_high_default(self):
-        # Regression guard: the split must not leak medium back onto Opus 5.
         assert reasoning_capability("claude-opus-5")["default"] == "high"
 
     def test_settings_match_opus_5(self):
@@ -1307,6 +1311,90 @@ class TestFamilyCenteredReasoning:
 
         call_kwargs = mock_chat.call_args[1]
         assert call_kwargs["extra_body"]["reasoning"] == {"effort": "xhigh"}
+
+    @pytest.mark.parametrize(
+        "level,enabled",
+        [(None, True), ("high", True), ("on", True), ("none", False), ("off", False)],
+    )
+    @pytest.mark.parametrize(
+        "model",
+        ["openrouter/google/gemma-4-26b-a4b-it", "openrouter/google/gemma-4-31b-it"],
+    )
+    @patch("shared.runtime.core.loader.ReasoningChatOpenAI")
+    def test_openrouter_gemma_sends_openrouters_own_switch(
+        self, mock_chat, model, level, enabled
+    ):
+        """OpenRouter serves Gemma 4 with thinking off and does not forward the
+        vLLM chat-template kwarg, so the family's toggle rides
+        ``reasoning.enabled`` there."""
+        mock_chat.return_value = MagicMock()
+        config = _make_config(model=model, reasoning_level=level, api_key="sk-or-test")
+
+        _create_openrouter_llm(config, limits=None)
+
+        extra_body = mock_chat.call_args[1]["extra_body"]
+        assert extra_body["reasoning"] == {"enabled": enabled}
+        assert "chat_template_kwargs" not in extra_body
+
+    @pytest.mark.parametrize("level", [None, "high", "none"])
+    @patch("shared.runtime.core.loader.ReasoningChatOpenAI")
+    def test_openrouter_toggle_family_without_a_switch_sends_nothing(
+        self, mock_chat, level
+    ):
+        """M3 names no OpenRouter switch: its toggle cannot be expressed there."""
+        mock_chat.return_value = MagicMock()
+        config = _make_config(
+            model="openrouter/minimax/minimax-m3",
+            reasoning_level=level,
+            api_key="sk-or-test",
+        )
+
+        _create_openrouter_llm(config, limits=None)
+
+        extra_body = mock_chat.call_args[1].get("extra_body") or {}
+        assert "reasoning" not in extra_body
+        assert "thinking" not in extra_body
+
+    @pytest.mark.parametrize(
+        "model",
+        ["openrouter/deepseek/deepseek-v4.1-flash", "openrouter/z-ai/glm-5.2"],
+    )
+    @patch("shared.runtime.core.loader.ReasoningChatOpenAI")
+    def test_openrouter_none_is_sent_when_the_family_ladder_has_it(
+        self, mock_chat, model
+    ):
+        """`none` is one of the family's own levels: thinking off, not "send
+        nothing", which leaves the provider's default effort on."""
+        mock_chat.return_value = MagicMock()
+        config = _make_config(model=model, reasoning_level="none", api_key="sk-or-test")
+
+        _create_openrouter_llm(config, limits=None)
+
+        assert mock_chat.call_args[1]["extra_body"]["reasoning"] == {"effort": "none"}
+
+    @pytest.mark.parametrize(
+        "model,level",
+        [
+            # Not a level of these families: nothing is sent.
+            ("openrouter/qwen/qwen3.8-27b", "none"),
+            ("openrouter/minimax/minimax-m4", "none"),
+            # OpenRouter answers HTTP 400 "Reasoning is mandatory" to
+            # `effort: none` (measured 2026-12-06).
+            ("openrouter/z-ai/glm-5.4", "none"),
+            ("openrouter/anthropic/claude-opus-5.5", "none"),
+            # An unset level stays unset, also where `none` is a level.
+            ("openrouter/deepseek/deepseek-v4.1-flash", None),
+        ],
+    )
+    @patch("shared.runtime.core.loader.ReasoningChatOpenAI")
+    def test_openrouter_none_sends_nothing_elsewhere(self, mock_chat, model, level):
+        mock_chat.return_value = MagicMock()
+        config = _make_config(model=model, reasoning_level=level, api_key="sk-or-test")
+
+        _create_openrouter_llm(config, limits=None)
+
+        extra_body = mock_chat.call_args[1].get("extra_body") or {}
+        assert "reasoning" not in extra_body
 
 
 class TestMinimaxM3ThinkingToggle:

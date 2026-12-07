@@ -535,8 +535,42 @@ class TestChatCompletionsReasoning:
                 base_url="http://deepseek-fixture.invalid/v1",
                 reasoning_level="high",
             ),
+            _config("z-ai/glm-5.3-flash", "openrouter", reasoning_level="max"),
+            _config(
+                "glm-5.3",
+                "openai",
+                base_url="http://zai-fixture.invalid/v1",
+                reasoning_level="max",
+            ),
+            _config("z-ai/glm-5.4", "openrouter", reasoning_level="max"),
+            _config("gemma-4-moe", "openai", base_url="http://vllm-fixture.invalid/v1"),
+            _config("qwen/qwen3.8-27b", "openrouter", reasoning_level="xhigh"),
+            _config(
+                "Qwen/Qwen3.8-27B",
+                "openai",
+                base_url="http://vllm-fixture.invalid/v1",
+                reasoning_level="xhigh",
+            ),
+            _config("minimax/minimax-m4", "openrouter", reasoning_level="max"),
+            _config(
+                "MiniMax-M4",
+                "openai",
+                base_url="http://minimax-fixture.invalid/v1",
+                reasoning_level="max",
+            ),
         ],
-        ids=["deepseek-openrouter", "deepseek-direct"],
+        ids=[
+            "deepseek-openrouter",
+            "deepseek-direct",
+            "glm-5.3-flash-openrouter",
+            "glm-5.3-direct",
+            "glm-5.4-openrouter",
+            "gemma-vllm",
+            "qwen3.8-27b-openrouter",
+            "qwen3.8-27b-vllm",
+            "minimax-m4-openrouter",
+            "minimax-m4-direct",
+        ],
     )
     def test_a_family_with_the_replay_sends_its_reasoning_live_and_restored(
         self, config, restore
@@ -555,8 +589,17 @@ class TestChatCompletionsReasoning:
             return payload["messages"]
 
         assert json.dumps(wire(restored)) == json.dumps(wire(live))
-        assistant = next(m for m in wire(live) if m["role"] == "assistant")
-        assert assistant["reasoning_content"] == "Open a.md first."
+        # Mid tool loop (before the next input) the turn's reasoning goes back.
+        assert json.dumps(wire(restored[:-1])) == json.dumps(wire(live[:-1]))
+        loop = next(m for m in wire(live[:-1]) if m["role"] == "assistant")
+        assert loop["reasoning_content"] == "Open a.md first."
+        # After it, a family whose replay stops at the last user message (Gemma:
+        # its template drops the thought there) sends "".
+        after = next(m for m in wire(live) if m["role"] == "assistant")
+        current_turn_only = loader.replays_current_turn_reasoning_only(config.model)
+        assert after["reasoning_content"] == (
+            "" if current_turn_only else "Open a.md first."
+        )
         ai_row = rows[1]
         assert ai_row["thinking"] == "Open a.md first."
         assert ai_row["provider_raw"]["additional_kwargs"] == {

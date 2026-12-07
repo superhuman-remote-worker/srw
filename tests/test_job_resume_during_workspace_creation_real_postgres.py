@@ -94,6 +94,30 @@ async def _paused_with_creation_in_flight(db, monkeypatch):
     return job_id, owner, cluster, provider, receipt
 
 
+async def _created_with_creation_in_flight(db, monkeypatch):
+    """A created Job whose first Pod is still starting: the rows the owner saw
+    with a Resume button on 2026-12-06."""
+    monkeypatch.setenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", "true")
+    job_id = await fixtures._job(db)
+    cluster = fixtures.NeverPullingCluster()
+    provider = fixtures._provisioner(monkeypatch, db, cluster)
+    owner = WorkspaceOwner.job(str(job_id))
+    assert (
+        await ensure_workspace(
+            owner,
+            provisioner=provider,
+            suspension=SimpleNamespace(),
+            current_status=None,
+        )
+    ).outcome is EnsureOutcome.PENDING
+    receipt = await provider.get_current_workspace_creation_result(
+        owner, operation_kind="create"
+    )
+    assert receipt["phase"] == "runtime_bound"
+    assert str((await _job_row(db, job_id))["status"]) == "created"
+    return job_id, owner, cluster, provider, receipt
+
+
 def _ops(tmp_path, db, provider):
     base = _operations(tmp_path, store=db)
     return JobControlOperations(
@@ -510,3 +534,113 @@ async def test_kais_exact_shape_released_volume_resumed_timed_out_then_recovered
     assert (
         await db.admit_stateless_worker_job(str(job_id), fair_key=None, priority=0)
     )[0]
+
+
+# ---- a created Job (owner 2026-12-06) ---------------------------------------
+# knowledge-base/knowledge/issues/created_job_offers_resume_while_its_workspace_starts.md
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_created_job_keeps_its_first_pod_and_writes_nothing(
+    db, monkeypatch, tmp_path
+):
+    job_id, _owner, cluster, provider, receipt = await _created_with_creation_in_flight(
+        db, monkeypatch
+    )
+    ops = _ops(tmp_path, db, provider)
+    before = await _job_row(db, job_id)
+    reservation_before = await stage._reservation(db, receipt)
+
+    answer = await _resume(ops, db, job_id, None)
+
+    assert answer["status"] == "queued"
+    assert "has not started yet" in answer["message"]
+    after = await _job_row(db, job_id)
+    assert str(after["status"]) == "created"
+    assert _context(after) == _context(before)
+    assert after["assigned_agent_id"] == before["assigned_agent_id"]
+    assert await stage._reservation(db, receipt) == reservation_before
+    assert set(cluster.objects) == {"pvc", "service", "pod"}
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_created_job_refuses_feedback_without_writing(
+    db, monkeypatch, tmp_path
+):
+    (
+        job_id,
+        _owner,
+        cluster,
+        provider,
+        _receipt,
+    ) = await _created_with_creation_in_flight(db, monkeypatch)
+    ops = _ops(tmp_path, db, provider)
+    before = _context(await _job_row(db, job_id))
+
+    with pytest.raises(HTTPException) as refused:
+        await _resume(ops, db, job_id, SECOND)
+
+    assert refused.value.status_code == 409
+    assert refused.value.detail["code"] == "job_not_started"
+    assert _context(await _job_row(db, job_id)) == before
+    assert "queued_feedback" not in before
+    assert "pod" in cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_resume_retires_a_created_jobs_timed_out_first_pod_and_it_starts_again(
+    db, monkeypatch, tmp_path
+):
+    job_id, owner, cluster, provider, receipt = await _created_with_creation_in_flight(
+        db, monkeypatch
+    )
+    await _drive_to_attention(db, receipt, "ssh_deadline")
+    pvc_uid = cluster.objects["pvc"].metadata.uid
+    old_pod_uid = cluster.objects["pod"].metadata.uid
+    delete_pod = cluster.delete_namespaced_pod
+
+    def terminate_pod(**kwargs):
+        delete_pod(**kwargs)
+        if "pod" in cluster.objects:
+            status = cluster.objects["pod"].status.container_statuses[0]
+            status.ready = False
+            status.started = False
+
+    monkeypatch.setattr(cluster, "delete_namespaced_pod", terminate_pod)
+    ops = _ops(tmp_path, db, provider)
+
+    answer = await _resume(ops, db, job_id, None)
+
+    assert answer["status"] == "queued"
+    assert "start on the same storage" in answer["message"]
+    assert "pod" not in cluster.objects
+    assert cluster.objects["pvc"].metadata.uid == pvc_uid
+    job = await _job_row(db, job_id)
+    assert str(job["status"]) == "created"
+    assert _context(job)["workspace_container"]["status"] == "deleted"
+
+    # The dispatcher's container branch is the same for created and paused
+    # Jobs: a deleted workspace is created again, on the kept claim.
+    assert (
+        await ensure_workspace(
+            owner,
+            provisioner=provider,
+            suspension=SimpleNamespace(),
+            current_status="deleted",
+        )
+    ).outcome is EnsureOutcome.PENDING
+    new_pod = cluster.objects["pod"]
+    assert new_pod.metadata.uid != old_pod_uid
+    assert cluster.objects["pvc"].metadata.uid == pvc_uid
+    second = await provider.get_current_workspace_creation_result(
+        owner, operation_kind="create"
+    )
+    assert str(second["id"]) != str(receipt["id"])
+    _make_job_pod_ready(
+        monkeypatch, provider, new_pod, second, ready_at=datetime.now(timezone.utc)
+    )
+    assert await provider.continue_job_workspace_creation(
+        str(job_id), str(second["id"]), int(second["claim_token"]), new_pod.metadata.uid
+    )
+    assert (await fixtures._workspace(db, job_id))["status"] == "ready"
+    assert str((await _job_row(db, job_id))["status"]) == "created"

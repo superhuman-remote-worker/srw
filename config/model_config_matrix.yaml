@@ -176,6 +176,73 @@ minimax-m3:
     extra_body:
       reasoning_split: true
 
+# MiniMax M4 (2026-12-03; API only, no published weights): text, image and
+# video in, 1M-token window. Reached over MiniMax's own API (`MiniMax-M4`,
+# OpenAI-compatible Chat Completions) or OpenRouter `minimax/minimax-m4`.
+# Only M4 is matched. M3.1 Flash documents the same contract but stays on
+# `minimax-m3`, and a later M4.x id falls to `minimax` until it is read.
+# Verified 2026-12-06 from MiniMax's pages and by requests through OpenRouter
+# (knowledge-base/knowledge/tests/model_families_qwen_gemini_4_minimax_m4_live_check.md):
+# https://platform.minimax.io/docs/api-reference/text-chat-openai
+# https://platform.minimax.io/docs/api-reference/text-openai-api
+# https://platform.minimax.io/docs/guides/text-m3-function-call
+# https://openrouter.ai/api/v1/models
+#
+# Reasoning cannot be turned off, so this is an effort ladder and not M3's
+# toggle: `reasoning_effort` low | medium | high | xhigh | max, default max.
+# `none`, and M3's `thinking.type: disabled`, return HTTP 400; SRW sends no
+# `thinking` field. `reasoning_split: false` is refused as well; `true` (as for
+# M3) keeps thinking out of `content`.
+#
+# MiniMax asks for the whole assistant message back, `reasoning_content`
+# included ("essential for achieving the model's best performance"). It is
+# read wherever it sits in the history: a 900-token thought added 901 prompt
+# tokens, inside a tool loop and before a later user message. So
+# `replay_reasoning_content` is on.
+#
+# The API fixes temperature at 1 and top_p at 0.95; other values, penalties
+# and logit_bias have no effect, and top_k is not in the schema. Reasoning
+# counts toward the output cap: 131,072 is MiniMax's recommended value, and
+# above 262,144 the API returns HTTP 400 (OpenRouter lists 524,288).
+#
+# `response_format` is ignored: a strict json_schema request came back as
+# prose. `tool_choice` takes `auto` only, yet the model calls the one tool it
+# is given, so structured output stays on function_calling, as for M3. Several
+# tool calls in one reply are the model's own default.
+#
+# Images cost one token per 28x28 px after a downscale to 2,016 px on the long
+# side (measured: 363 / 1,371 / 5,186 tokens for 512 / 1,024 / 2,048 px squares).
+#
+# MiniMax publishes no prompting guide for M4. It runs on the default prompts,
+# like the other frontier families without one; the `minimax` prompt set was
+# written for M2.7.
+minimax-m4:
+  reasoning:
+    method: effort_enum
+    delivery: native
+    default: &minimax_m4_default_effort max
+    options: [low, medium, high, xhigh, max]
+  guardrails:
+    file: default.yaml
+  settings:
+    shell_mode: persistent  # capable family -> stateful multi-tab shell (shell_execute); human/session override wins
+    structured_output_method: function_calling  # response_format is ignored (see above)
+    temperature: 1.0  # fixed by the API
+    top_p: 0.95       # fixed by the API
+    # MiniMax's own default, in place of expert_base's fallback `high`; an
+    # expert, job, session, user or catalog value still wins.
+    reasoning_level: *minimax_m4_default_effort
+    multimodal: true
+    parallel_tool_calls: true
+    model_max_context_tokens: 1000000
+    max_output_tokens: 131072  # MiniMax's recommended value; reasoning included
+    image_tokens: { mode: openai_patches, patch_px: 28, budget: 5184, flat: 5184 }
+    # No session_max_concurrent: the 10 of `minimax` and `minimax-m3` was
+    # measured on those models, not on M4, so the code default (6) applies.
+    replay_reasoning_content: true
+    extra_body:
+      reasoning_split: true
+
 o-series:
   reasoning: { method: effort_enum, delivery: native, default: high, options: [low, medium, high] }
   settings:
@@ -354,6 +421,20 @@ glm-5.3:
     # Z.ai's documented 1M window; larger OpenRouter windows depend on provider.
     model_max_context_tokens: 1000000
     max_output_tokens: 131072  # documented 128K output, including reasoning
+    # Preserved thinking. Z.ai's thinking guide: "thinking blocks should be
+    # explicitly preserved and returned together with the tool results", and
+    # the Flash page recommends `thinking.clear_thinking: false`; without it
+    # Z.ai's standard API drops earlier reasoning for models before GLM-5.4.
+    # So every later request sends each assistant turn's reasoning_content
+    # back (attach_reasoning_content), and tells Z.ai to keep it. Measured
+    # 2026-12-06 through OpenRouter (Z.AI, Wafer and Decart serving): the sent
+    # reasoning reaches the prompt in a tool loop and after a new user message,
+    # with or without the flag, and the flag is accepted (200). Z.ai's direct
+    # API was not measured. A job or expert turns the replay off with
+    # `llm.replay_reasoning_content: false`.
+    replay_reasoning_content: true
+    extra_body:
+      thinking: { type: enabled, clear_thinking: false }
 
 glm-5.3-flash:
   reasoning: *glm53_reasoning
@@ -364,6 +445,43 @@ glm-5.3-flash:
     <<: *glm53_settings
     multimodal: true
     image_tokens: { mode: flat, flat: 1600 }  # no verified per-image formula
+
+# Z.ai GLM-5.4 (launched 2026-11-23; API and OpenRouter `z-ai/glm-5.4` since
+# 2026-12-02): the first Loop Transformer, GLM-5's base with its 28 layers run
+# twice. "Text parameters are consistent with GLM-5.3", so it shares 5.3's
+# ladder, prompts and settings: thinking cannot be turned off (`thinking.type`
+# takes `enabled` only; OpenRouter answers HTTP 400 "Reasoning is mandatory"
+# to `effort: none` and to `enabled: false`), `reasoning_effort` takes low,
+# high and max (default and recommended max; Z.ai rejects other values with
+# code 1210, OpenRouter accepted `medium`), temperature 1.0, top_p 0.95, a
+# 1M window and 128K output including reasoning (Z.ai rejects max_tokens above
+# 131,072 with code 1210). Unlike the 5.3 flagship it takes images and video
+# itself; SRW sends images.
+#
+# From 5.4 on Z.ai keeps earlier reasoning by default (`clear_thinking`
+# defaults to false). SRW still says so and sends each turn's reasoning back
+# (the 5.3 settings below). Measured 2026-12-06 through OpenRouter (Z.AI
+# serving): with the reasoning sent back the tool-result request counted 551
+# prompt tokens, without it 306, so it reaches the prompt.
+#
+# Images cost one token per 28x28 px tile plus 2, with no downscale up to
+# 2,048 px; large images stop at 89x89 tiles (measured on Z.AI, Crusoe and
+# Friendli: 363 / 786 / 1,371 / 5,478 / 7,923 tokens for 512 / 768 / 1,024 /
+# 2,048 / 4,096 px squares, 2,693 for 1920x1080). No OpenRouter provider lists
+# `parallel_tool_calls` (as for 5.3); the model wrote two files in one reply.
+# Z.ai notes the model can get caught in over-long thinking loops.
+# https://docs.z.ai/guides/llm/glm-5.4
+# https://docs.z.ai/guides/capabilities/thinking
+# https://openrouter.ai/api/v1/models/z-ai/glm-5.4/endpoints
+glm-5.4:
+  reasoning: *glm53_reasoning
+  prompts: *glm53_prompts
+  guardrails:
+    file: default.yaml
+  settings:
+    <<: *glm53_settings
+    multimodal: true
+    image_tokens: { mode: openai_patches, patch_px: 28, budget: 7921, flat: 7923 }
 
 # Meta Muse Spark 1.3, including the separately selected Contributor tier.
 # OpenRouter catalog verified 2026-09-15: required reasoning, medium default,
@@ -431,7 +549,8 @@ muse-spark-1.3:
 # Moonshot asks for the complete assistant message, `reasoning_content`
 # included, to be sent back on every turn (Preserved Thinking). SRW sends
 # reasoning back only for a family with `replay_reasoning_content: true`
-# (see `deepseek`); this one does not have it yet, so K3 loses its prior
+# (deepseek, glm-5.3, gemma, qwen3.8-27b, minimax-m4); this one does not have
+# it yet, so K3 loses its prior
 # reasoning between calls. No 400 is documented for that, but it is a quality
 # gap; the K3 prompts ask for a one-line visible intent before each tool call
 # so the thread survives. Turning the setting on here needs one live check.
@@ -472,13 +591,19 @@ kimi-k3:
 # Qwen3.8-27B (open weights 2026-08-14, Apache 2.0): dense vision-language model
 # (image + video), 262,144-token native context (1M only with YaRN, which Qwen
 # says costs quality on short inputs). Served OpenAI-compatible — self-hosted
-# vLLM/SGLang (`--reasoning-parser qwen3 --tool-call-parser qwen3_xml`),
-# OpenRouter `qwen/qwen3.8-27b`, Qwen Cloud. Only the 27B is matched: Qwen3.8
-# Max has its own family (1M window), and Flash and older Qwen rows stay on
-# `default`.
-# Verified 2026-09-29:
+# vLLM/SGLang (`--reasoning-parser qwen3 --tool-call-parser qwen3_coder`, as in
+# both recipes; vLLM's Rust frontend parsed the wrong format under the
+# `qwen3_xml` name until v0.32.0), OpenRouter `qwen/qwen3.8-27b`, Alibaba Model
+# Studio. Only the 27B is matched: Qwen3.8 Max has its own family (1M window),
+# and Flash and older Qwen rows stay on `default`.
+# Verified 2026-12-06 (first on 2026-09-29) from the pages below and by
+# requests through OpenRouter
+# (knowledge-base/knowledge/tests/model_families_qwen_gemini_4_minimax_m4_live_check.md).
+# The chat template is unchanged since release but for a 2026-11-07 commit
+# that renders the same text:
 # https://huggingface.co/Qwen/Qwen3.8-27B (model card + chat_template.jinja)
 # https://recipes.vllm.ai/Qwen/Qwen3.8-27B
+# https://docs.sglang.io/cookbook/autoregressive/Qwen/Qwen3.8-27B
 # https://openrouter.ai/api/v1/models
 #
 # Reasoning: thinking is on by default; `reasoning_effort` takes exactly
@@ -491,6 +616,15 @@ kimi-k3:
 # family). vLLM's recipe passes effort in chat_template_kwargs, while the
 # model card shows the top-level field on "most frameworks" — if a vLLM build
 # ignores the top-level field, the template default (xhigh) applies.
+# OpenRouter and Alibaba do not raise: they map `high` and `max` to a level
+# the model has, and `none` turns thinking off.
+#
+# Earlier reasoning: the template renders every assistant turn's
+# `reasoning_content` back into the prompt (`preserve_thinking`, "enabled by
+# default for all workloads"), and a turn sent without it becomes an empty
+# think block. Measured on OpenRouter: a 1,000-token thought added 1,031
+# prompt tokens, inside a tool loop and before a later user message. So
+# `replay_reasoning_content` is on. vLLM takes the field under this name too.
 #
 # The template also RAISES on a system message that is not first ("System
 # message must be at the beginning."). SRW sends one; only a checkpoint from
@@ -499,7 +633,16 @@ kimi-k3:
 # (later system messages become user turns).
 #
 # Sampling is the model card's thinking-mode set (temperature 1.0, top_p 0.95,
-# top_k 20; min_p / penalties at their defaults, so not sent).
+# top_k 20; min_p / penalties at their defaults, so not sent). Do not run it
+# at temperature 0: users report empty answers on every call (QwenLM/Qwen3.8
+# issue 216).
+#
+# Known to happen, with no fix in the engines yet: at xhigh the model can end
+# its turn inside the think block, which arrives as HTTP 200 with empty content
+# and `finish_reason: stop` (same issue; vllm#55420). On OpenRouter the
+# providers differ: most serve the 262,144 window at fp8 (three serve 1M), five
+# have no structured output, four refuse a forced tool choice, and the answer
+# text starts with the blank lines that follow the think block.
 qwen3.8-27b:
   reasoning:
     method: effort_enum
@@ -528,7 +671,10 @@ qwen3.8-27b:
     max_output_tokens: 65536  # reasoning headroom (resolver clamps to ctx backstop)
     # 16px patches merged 2x2 -> one token per 32x32 px, at most 16,777,216 px
     # (16,384 tokens) per image (preprocessor_config.json). ceil() biases high.
+    # Measured on OpenRouter: 258 / 1,026 / 4,098 tokens for 512 / 1,024 /
+    # 2,048 px squares.
     image_tokens: { mode: openai_patches, patch_px: 32, budget: 16384, flat: 16384 }
+    replay_reasoning_content: true
 
 # Qwen3.8 Max (2.4T MoE; text, image and video in) and Max Prime (the same
 # model on a higher-throughput SKU). API only: Alibaba Model Studio (DashScope,
@@ -552,7 +698,8 @@ qwen3.8-27b:
 # for system messages after the first; the open variant's template raises on
 # them, so fold them (see qwen3.8-27b). `preserve_thinking` is on and asks for
 # prior reasoning_content, which SRW does not send back for this family
-# (`replay_reasoning_content`, on for `deepseek` only). Very verbose:
+# (`replay_reasoning_content`, on for deepseek, glm-5.3, gemma, qwen3.8-27b
+# and minimax-m4). Very verbose:
 # Artificial Analysis measured about twice the median output tokens.
 #
 # Sampling: Alibaba publishes no thinking-mode set for Max; this is Qwen's set
@@ -607,7 +754,8 @@ qwen3.8-max:
 # stay under the tier, give the model a 250K `context_window` in Admin -> Models.
 # xAI also calls omitted reasoning_content "the top cause of cache misses";
 # SRW does not send it back for this family (`replay_reasoning_content`, on
-# for `deepseek` only), so expect fewer cache hits.
+# for deepseek, glm-5.3, gemma, qwen3.8-27b and minimax-m4), so expect fewer
+# cache hits.
 grok-4.7:
   reasoning: { method: effort_enum, delivery: native, default: high, options: [low, medium, high, xhigh] }
   settings:
@@ -645,40 +793,57 @@ gemini:
     # Vertex (which crop-tiles ~7x higher) — log the endpoint if that changes.
     image_tokens: { mode: flat, flat: 2304 }
 
-# Gemini 4 Argon (GA 2026-10-13, `gemini-4-argon`; OpenRouter `google/...`)
-# and Gemini 3.8 Flash (GA 2026-09-02, `gemini-3.8-flash`). Both were on the
-# generic `gemini` block, with no reasoning control, temperature 0.0 and the
-# top_p/top_k these models ignore. They share one API contract:
+# Gemini 4 (`gemini-4-argon` GA 2026-10-13, `-carbon` 11-10, `-hydrogen` 11-12,
+# `-neon` 11-18; OpenRouter `google/...`) and Gemini 3.8 Flash (GA 2026-09-02,
+# `gemini-3.8-flash`). One family per model, named after it. They share one
+# API contract; the two differences are the effort ladder and its default:
 #
-# - Thinking is always on. `thinking_level` takes low|medium|high, default
-#   medium. `minimal` and `thinking_budget` return HTTP 400 on Argon; 3.8 Flash
-#   rejects `minimal` and deprecates the budget. The native factory sends the
-#   level as `thinking_level`; OpenRouter and OpenAI-compatible endpoints get
-#   their own effort field.
+# - Thinking is always on. Argon, Carbon and 3.8 Flash: `thinking_level`
+#   low|medium|high, default medium. Neon and Hydrogen: low|medium|high|xhigh,
+#   default high (Google's default on both of its platforms; OpenRouter's
+#   listing says medium). `minimal` is refused or mapped to low, depending on
+#   the model and platform; SRW clamps it to low. `thinking_budget` returns
+#   HTTP 400 on Vertex and next to a level; SRW never sends one. The native
+#   factory sends the level as `thinking_level` (xhigh needs
+#   langchain-google-genai >= 4.5.1); OpenRouter and OpenAI-compatible
+#   endpoints get their own effort field. OpenRouter refuses effort `none` for
+#   these models and maps a level the model lacks to the nearest one.
 # - temperature, top_p and top_k are ignored ("as recent Gemini 3 models do"),
 #   and Google plans to reject them on later models. top_p/top_k stay unset;
 #   temperature is 1.0 because the factories always send one, and the native
 #   factory raises Gemini 3+ to 1.0 anyway (temperature-0 thinking loop:
 #   knowledge-base/knowledge/issues/gemini3_thinking_temperature_loop.md).
-#   3.8 Flash returns an error for frequency/presence penalties; SRW sends neither.
-# - 1,048,576-token window and 65,536 output tokens per synchronous request,
-#   thinking included. Argon's window is shared by input and output. A
-#   non-streaming direct HTTP request stops at 32,768 output tokens. Argon's
-#   long decode (output past 65,536 through continuation tokens) is not wired.
-# - Function calling, structured output (response_schema) and image input.
-#   Google asks for the full history, thought signatures included, on
-#   function-calling turns; the native langchain client keeps them for a live
-#   turn.
-# Verified 2026-10-14:
+#   Every Gemini 4 model and 3.8 Flash return HTTP 400 for frequency/presence
+#   penalties; SRW sends neither.
+# - 1,048,576-token window, shared by input, thinking and output, and 65,536
+#   output tokens per synchronous request, thinking included. On Argon and
+#   Carbon a non-streaming REST request above 32,768 returns HTTP 400 unless
+#   it carries a continuation token; Google's SDK continues by itself, and
+#   OpenRouter took 65,536 for all four, streamed and not. Long decode (output
+#   past 65,536 through continuation tokens) is not wired.
+# - Function calling, structured output and image input. Google returns a
+#   validation error for a function call sent back without its thought
+#   signature. The native langchain client keeps signatures for a live turn,
+#   and OpenRouter accepted tool results without them on all four. Google's
+#   own OpenAI-compatible endpoint puts the signature in
+#   `extra_content.google.thought_signature`, which the OpenAI client does not
+#   send back: do not run a Gemini 4 tool loop through that endpoint.
+# - Argon is deprecated on the Gemini API since 2026-12-01; from 12-15 Google
+#   routes `gemini-4-argon` requests there to Carbon. Vertex and OpenRouter
+#   still list it.
+# Verified 2026-12-06 (Argon and 3.8 Flash first on 2026-10-14) from Google's
+# pages and by requests through OpenRouter
+# (knowledge-base/knowledge/tests/model_families_qwen_gemini_4_minimax_m4_live_check.md):
 # https://ai.google.dev/gemini-api/docs/models
-# https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash
-# https://ai.google.dev/gemini-api/docs/generate-content/latest-model
-# https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/gemini/4-argon
+# https://ai.google.dev/gemini-api/docs/thinking
+# https://ai.google.dev/gemini-api/docs/thought-signatures
+# https://ai.google.dev/gemini-api/docs/media-resolution
+# https://ai.google.dev/gemini-api/docs/deprecations
+# https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/thinking
 #
-# 3.8 Flash shares Argon's prompts. Gemini CLI sends one system prompt to every
-# Gemini 3.x model, 3.8 Flash included, and has no Argon-specific prompt. The
-# entries expand their shared anchors independently (there is no family
-# inheritance).
+# All five share Argon's prompts. Google publishes one prompting style for the
+# Gemini 3 and 4 series and no per-model guidance. The entries expand their
+# shared anchors independently (there is no family inheritance).
 gemini-4-argon:
   reasoning: &gemini_next_reasoning
     method: effort_enum
@@ -704,9 +869,39 @@ gemini-4-argon:
     parallel_tool_calls: true
     model_max_context_tokens: 1048576
     max_output_tokens: 65536  # per synchronous request, thinking included
-    # Same estimate as the generic `gemini` block: Gemini API (not Vertex)
-    # flat per-image billing, biased high. Calibrate from usage.
+    # Flat per image, biased high: Google bills 1,120 tokens at the default
+    # media resolution (measured 1,094 on all four Gemini 4 models) and 2,240
+    # at ULTRA_HIGH, which SRW does not request.
     image_tokens: { mode: flat, flat: 2304 }
+
+gemini-4-carbon:
+  reasoning: *gemini_next_reasoning
+  prompts: *gemini_next_prompts
+  guardrails:
+    file: default.yaml
+  settings:
+    <<: *gemini_next_settings
+
+gemini-4-neon:
+  reasoning: &gemini_4_xhigh_reasoning
+    method: effort_enum
+    delivery: native
+    default: &gemini_4_xhigh_default_effort high
+    options: [low, medium, high, xhigh]
+  prompts: *gemini_next_prompts
+  guardrails:
+    file: default.yaml
+  settings: &gemini_4_xhigh_settings
+    <<: *gemini_next_settings
+    reasoning_level: *gemini_4_xhigh_default_effort
+
+gemini-4-hydrogen:
+  reasoning: *gemini_4_xhigh_reasoning
+  prompts: *gemini_next_prompts
+  guardrails:
+    file: default.yaml
+  settings:
+    <<: *gemini_4_xhigh_settings
 
 gemini-3.8-flash:
   reasoning: *gemini_next_reasoning
@@ -718,16 +913,25 @@ gemini-3.8-flash:
 
 claude-opus:
   # Anthropic moved from a raw thinking budget to *adaptive* thinking driven by
-  # an effort level, and that is what an OpenAI-shaped client can actually
-  # reach: CLIProxyAPI maps `reasoning_effort` onto `thinking` +
-  # `output_config.effort` (or a legacy budget for models without adaptive
-  # support). Sending nothing is not "provider default" — it leaves
-  # `thinking.type` unset, which stops the proxy from asking for a *visible*
-  # summary, so Claude still reasons (thinking_tokens are billed) and returns
-  # signature-only blocks. Verified end-to-end against a live Claude Code
-  # account on 2026-09-07: effort low ⇒ short summary, high ⇒ longer one.
-  # The native Anthropic factory ignores this block (it injects no reasoning
-  # control), so this changes the proxied/OpenRouter paths only.
+  # an effort level. Every Claude family's level reaches the model on one of
+  # two wires (since 2026-10-11, commit 509118a3e):
+  #   - The native Messages API (`_create_anthropic_llm`), for an Anthropic key
+  #     and for Claude behind the subscription proxy: `thinking: adaptive`
+  #     with a summarized display where the model has one, this block's level
+  #     as `output_config.effort`, no sampling parameters on a model that
+  #     thinks adaptively, and each reply's thinking blocks sent back
+  #     unchanged. Opus/Sonnet/Haiku 5.5 and Fable 5.1 and later also get
+  #     `block_binding: drop_block`, so a thinking block whose earlier history
+  #     SRW changed (compaction, restore repair) is dropped instead of
+  #     refused. Payload read in the deployed agent image 2026-12-06
+  #     (langchain-anthropic 1.7.13).
+  #   - OpenRouter's OpenAI-shaped wire: this block's level as
+  #     `reasoning.effort`, plus `cache_control` and a sticky `session_id`.
+  #     Thinking is not sent back there, and OpenRouter drops `temperature`
+  #     for the models that refuse it.
+  # `SRW_CLAUDE_NATIVE_TRANSPORT=0` puts proxied Claude back on the
+  # OpenAI-shaped wire, where CLIProxyAPI maps `reasoning_effort` onto
+  # `thinking` + `output_config.effort` (verified 2026-09-07).
   reasoning: { method: effort_enum, delivery: native, default: high, options: [low, medium, high] }
   settings:
     compaction: { strategy: native, recipe: claude }  # the model summarizes itself with Anthropic's client-side instruction (compaction WP6)
@@ -755,11 +959,7 @@ claude-opus-5:
   # repeated here or Opus 5 would silently inherit `default` (multimodal:false,
   # 128k window) — the same trap the claude-sonnet note below records.
   #
-  # Delivery is unchanged: effort rides `reasoning_effort` on the OpenAI-shaped
-  # wire (subscription proxy / OpenRouter), which CLIProxyAPI maps onto
-  # Anthropic `thinking` + `output_config.effort`. The native Anthropic factory
-  # injects no reasoning control, so a row served by a direct Anthropic key
-  # ignores this block — see the claude-opus note above.
+  # Delivery is the same as for `claude-opus`: see the two wires in its note.
   reasoning: { method: effort_enum, delivery: native, default: high, options: [low, medium, high, xhigh, max] }
   settings:
     compaction: { strategy: native, recipe: claude }  # the model summarizes itself with Anthropic's client-side instruction (compaction WP6)
@@ -774,11 +974,18 @@ claude-opus-5:
     image_tokens: { mode: anthropic_patches, patch_px: 28, max_edge: 2576, max_tokens: 4784, flat: 4784 }
 
 # Claude Opus 5.5 (released 2026-09-22). Same ladder, window, output cap and
-# vision as Opus 5, but split off because the calibrated default moved:
-# Anthropic's API default effort is `medium` on 5.5 (`high` on every other
-# effort model), and 5.5 thinks more per turn than Opus 5 at the same level —
-# carrying `high` over would silently buy a deeper, costlier default than the
-# provider tuned for. `high`/`xhigh`/`max` stay one dropdown pick away.
+# vision as Opus 5. It was split off for its default level: Anthropic's API
+# default effort is `medium` on 5.5 (`high` on every other effort model), and
+# 5.5 thinks more per turn than Opus 5 at the same level.
+#
+# Owner's decision 2026-12-06: Opus 5.5 runs at `high` when nobody picks a
+# level, and the Cockpit marks `high` as the default. SRW always sends a level,
+# so Anthropic's own default never applies. Until that day the mark said
+# `medium` while every run got expert_base's `high`. `medium` stays one
+# dropdown pick away. To make it the default, set `default` and a
+# `settings.reasoning_level` to it: the mark alone does not change what runs.
+# The block now equals Opus 5's. The family stays, because catalog rows and
+# admin overrides name it.
 #
 # 5.5 also rejects two things Opus 5 accepted, both upstream 400s — which on
 # the subscription proxy bench the whole Claude credential for ~60s:
@@ -790,7 +997,7 @@ claude-opus-5:
 # OpenRouter lists it as `anthropic/claude-opus-5.5` (dot), Anthropic and
 # CLIProxyAPI as `claude-opus-5-5` (hyphen); all three resolvers take both.
 claude-opus-5-5:
-  reasoning: { method: effort_enum, delivery: native, default: medium, options: [low, medium, high, xhigh, max] }
+  reasoning: { method: effort_enum, delivery: native, default: high, options: [low, medium, high, xhigh, max] }
   settings:
     compaction: { strategy: native, recipe: claude }  # the model summarizes itself with Anthropic's client-side instruction (compaction WP6)
     shell_mode: persistent  # capable family -> stateful multi-tab shell (shell_execute); human/session override wins
@@ -840,9 +1047,11 @@ claude-sonnet:
 #     `json_schema` (default block); never set `function_calling` here.
 # A non-default temperature/top_p/top_k is also a 400. 1.0 IS the default, and
 # the key must stay: without it the family falls through to `default`'s 0.0.
-# Unverified live: 5.5 rejects a thinking block when earlier history changed,
-# and compaction changes history. SRW's OpenAI-shaped paths never send thinking
-# back, so it should not apply there.
+# 5.5 ties a thinking block to the conversation that produced it, and SRW
+# changes earlier history in places (compaction, restore repair). The native
+# wire asks for such a block to be dropped instead of refused
+# (`block_binding`, see the claude-opus note); OpenRouter's wire never sends
+# thinking back.
 # Verified 2026-09-29:
 # https://platform.claude.com/docs/en/build-with-claude/effort
 # https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5
@@ -894,11 +1103,9 @@ claude-fable:
   settings:
     compaction: { strategy: native, recipe: claude }  # the model summarizes itself with Anthropic's client-side instruction (compaction WP6)
     shell_mode: persistent  # capable family -> stateful multi-tab shell (shell_execute); human/session override wins
-    # 1.0 mirrors the other Claude families and is accepted on the proxy path
-    # (verified 2026-09-11). Anthropic's native API rejects sampling params on
-    # Fable and on Opus 4.7+, so a direct-key row would need them dropped in the
-    # factory — out of scope here: that route injects no reasoning control
-    # either (see the claude-opus note above).
+    # 1.0 mirrors the other Claude families. Anthropic's API refuses sampling
+    # parameters on Fable and on Opus 4.7 and later; the native wire sends none
+    # to a model that thinks adaptively (see the claude-opus note above).
     temperature: 1.0
     multimodal: true
     parallel_tool_calls: true
@@ -1061,6 +1268,53 @@ gpt-6.1-sol:
     max_output_tokens: 128000
     image_tokens: { mode: openai_patches, patch_px: 32, budget: 10000, flat: 3000 }
 
+# GPT-6.2 Astra and GPT-6.2 Sol: ONE family, because OpenAI's model pages give
+# the two the same contract on everything this matrix carries (1.05M context,
+# 922K max input, 128K max output, text + image in, `none` effort rejected).
+# Only the price differs (Astra 4x Sol), and prices live in the model catalog.
+#   https://developers.openai.com/api/docs/models/gpt-6.2-astra
+#   https://developers.openai.com/api/docs/models/gpt-6.2-sol
+# The "Using GPT-6.2" guide says "tool calling requires Responses", says to
+# omit temperature / top_p, and says to "start with `medium`"; the factories
+# treat the family like gpt-6.1-sol on every endpoint (_RESPONSES_ONLY_FAMILIES
+# in loader.py).
+#   https://developers.openai.com/api/docs/guides/latest-model
+# Measured on OpenAI's API 2026-12-06, both tiers: effort low, medium, high,
+# xhigh and max accepted; `none` and `minimal` refused with "Supported values
+# are: 'low', 'medium', 'high', 'xhigh', and 'max'". Chat Completions refuses
+# function tools with or without an effort (400); `temperature: 1.0` is
+# accepted, any other value and `top_p` are refused; two independent reads
+# come back as two calls in one response. OpenRouter's Chat Completions route
+# (`openai/gpt-6.2-sol`, OpenAI serving) takes tool calls.
+# Prompts alias the 6.1 Sol set: the guide's 6.2 notes ("may propose a next
+# step and wait for confirmation"; make "reasonable, reversible assumptions")
+# are what its execution contract already says. Fork into _gpt_6_2 files only
+# when 6.2-specific drift actually shows up.
+# family_of() matches only the astra and sol tiers: any other gpt-6.2 id stays
+# on gpt-6 until its own page is read.
+gpt-6.2:
+  reasoning: { method: effort_enum, delivery: native, default: medium, options: [low, medium, high, xhigh, max] }
+  prompts:
+    systemprompt: systemprompt_gpt_6_1_sol.txt
+    systemprompt_interactive: systemprompt_interactive_gpt_6_1_sol.txt
+    persona: persona_gpt_6_1_sol.txt
+    summarization: summarization_prompt_gpt_5.txt
+    memory_extraction: memory_extraction_prompt_gpt_5.txt
+    curation: curation_prompt_gpt_5.txt
+  guardrails:
+    file: gpt_6.yaml
+  settings:
+    compaction: { strategy: native, recipe: codex }  # the model summarizes itself with Codex's prompt (compaction WP6)
+    shell_mode: persistent
+    structured_output_method: json_schema
+    reasoning_level: medium
+    temperature: 1.0  # Internal compatibility value; never sent on the wire.
+    multimodal: true
+    parallel_tool_calls: true
+    model_max_context_tokens: 1050000  # 80% compaction = 840K, below 922K max input.
+    max_output_tokens: 128000
+    image_tokens: { mode: openai_patches, patch_px: 32, budget: 10000, flat: 3000 }
+
 codex:
   reasoning: { method: effort_enum, delivery: native, default: high, options: [low, medium, high] }
   prompts:
@@ -1163,6 +1417,11 @@ gemma:
     options: ["on", "off"]
     toggle_param: chat_template_kwargs.enable_thinking
     toggle_map: { "on": true, "off": false }
+    # OpenRouter serves Gemma 4 with thinking off and does not forward the
+    # vLLM kwarg above; its own switch works. Measured 2026-12-06 on
+    # google/gemma-4-26b-a4b-it and gemma-4-31b-it: `reasoning.enabled: true`
+    # returned reasoning tokens, `false` or no field returned none.
+    openrouter_toggle_param: reasoning.enabled
   prompts:
     # Worker-path variants
     systemprompt: systemprompt_gemma.txt
@@ -1206,6 +1465,19 @@ gemma:
     # vllm#39392 (<pad> under concurrent REQUESTS) does not depend on this flag.
     parallel_tool_calls: false
     model_max_context_tokens: 131072  # Endpoint reports 131072 for current deployment
+    # Google: thoughts "must NOT be removed between the function calls" of one
+    # turn. So every later request sends each assistant turn's reasoning back
+    # (attach_reasoning_content); Google's chat template keeps the thoughts
+    # after the last user message and drops older ones itself. Measured
+    # 2026-12-06 on the Local Router (vLLM, gemma-4-26B-A4B-it-FP8): in a tool
+    # loop the sent reasoning reaches the prompt (`reasoning_content` and
+    # `reasoning` alike); before the last user message it adds nothing. A job
+    # or expert turns it off with `llm.replay_reasoning_content: false`.
+    replay_reasoning_content: true
+    # So only the turns after the last user message get it back, and only those
+    # are counted: the template never renders the rest, and counting it would
+    # compact the 131K window early and trip the request-size guard.
+    replay_reasoning_scope: current_turn
     # Flat per image (Gemma 4 default 280; pan-and-scan off in vLLM). 320 =
     # 280 x ~1.14 bias. Forward-looking — gemma is the text-only summarizer.
     image_tokens: { mode: flat, flat: 320 }

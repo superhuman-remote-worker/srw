@@ -39,12 +39,17 @@ class VMCreationView(BaseModel):
 
 
 class WorkspaceLifecycleView(BaseModel):
-    """Safe VM compute state, separate from the human wait or Job status."""
+    """Safe workspace compute state (a VM's, or a job container's), separate
+    from the human wait or Job status."""
 
     state: str
     idle_expires_at: datetime | None = None
     reason_code: str | None = None
     next_retry_at: datetime | None = None
+    since: datetime | None = Field(
+        default=None,
+        description="When a container workspace entered this state, if known.",
+    )
 
 
 class WorkspaceCreationView(BaseModel):
@@ -140,7 +145,7 @@ class PublicJobListItem(BaseModel):
         description="Safe VM creation progress and advisory Resume availability."
     )
     workspace_lifecycle: WorkspaceLifecycleView | None = Field(
-        description="Safe VM compute state; no runtime identities, coordinates or other users' leases."
+        description="Safe VM or container workspace state; no runtime identities, coordinates or other users' leases."
     )
     workspace_creation: WorkspaceCreationView | None = Field(
         description="Current container startup stage; null without an exact active receipt."

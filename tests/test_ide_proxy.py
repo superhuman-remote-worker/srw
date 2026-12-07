@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+import copy
 import gzip
 import json
 import os
@@ -888,20 +889,258 @@ class TestKubernetesIdeProxyAuthority:
         assert await service.resolve_pod_ip(self._JOB_ID) is None
         core_api.read_namespaced_pod.assert_not_called()
 
+    def _ide_and_workspace_context(
+        self, *, entity_id, ide_status=None, workspace_status="ready", marker=False
+    ) -> dict:
+        """A Kubernetes IDE record (or none) beside a Kubernetes workspace."""
+
+        ctx: dict = {}
+        if ide_status is not None:
+            ctx["ide_session"] = {
+                **self._runtime(scope="ide", entity_id=entity_id),
+                "status": ide_status,
+            }
+        if workspace_status is not None:
+            workspace = self._runtime(scope="workspace_container", entity_id=entity_id)
+            workspace["status"] = workspace_status
+            if marker:
+                workspace["_snapshot_restore_required"] = True
+            ctx["workspace_container"] = workspace
+        return ctx
+
+    @pytest.mark.parametrize(
+        "ide_status",
+        ["expired", "failed", "restoring", "cleanup_pending", "active", "idle"],
+    )
+    def test_ready_workspace_wins_over_an_ide_record(self, ide_status):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        ctx = self._ide_and_workspace_context(
+            entity_id=self._JOB_ID, ide_status=ide_status
+        )
+
+        assert IdeProxyService._classify_target(
+            ctx, ready_job_workspace_first=True
+        ) == ("k8s", "workspace_container", ctx["workspace_container"], None)
+
+    @pytest.mark.parametrize("workspace_status", ["suspended", None])
+    def test_ide_record_is_used_when_the_workspace_is_not_ready(self, workspace_status):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        ctx = self._ide_and_workspace_context(
+            entity_id=self._JOB_ID,
+            ide_status="active",
+            workspace_status=workspace_status,
+        )
+
+        assert IdeProxyService._classify_target(
+            ctx, ready_job_workspace_first=True
+        ) == ("k8s", "ide", ctx["ide_session"], None)
+
+    def test_fenced_ide_without_a_ready_workspace_stays_fenced(self):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        ctx = self._ide_and_workspace_context(
+            entity_id=self._JOB_ID,
+            ide_status="restoring",
+            workspace_status="suspended",
+        )
+
+        assert IdeProxyService._classify_target(
+            ctx, ready_job_workspace_first=True
+        ) == ("fenced", None, None, None)
+
+    @pytest.mark.parametrize(
+        ("ctx", "expected_backend", "expected_scope", "expected_coordinate"),
+        [
+            pytest.param(
+                TestResolvePodIp._ide_context("10.0.0.5"),
+                "docker",
+                "ide",
+                "10.0.0.5",
+                id="docker-ide",
+            ),
+            pytest.param(
+                TestResolvePodIp._ide_context("10.0.0.8", status="idle"),
+                "docker",
+                "ide",
+                "10.0.0.8",
+                id="docker-ide-idle",
+            ),
+            pytest.param(
+                {
+                    "ide_session": {
+                        "status": "active",
+                        "restore_type": "container",
+                        "host_port": 41234,
+                    }
+                },
+                "docker",
+                "ide",
+                "127.0.0.1:41234",
+                id="docker-ide-host-port",
+            ),
+            pytest.param(
+                {
+                    "workspace_container": {
+                        "status": "ready",
+                        "provisioner": "docker",
+                        "pod_ip": "10.0.1.3",
+                    }
+                },
+                "docker",
+                "workspace_container",
+                "10.0.1.3",
+                id="docker-workspace",
+            ),
+            pytest.param(
+                {
+                    "workspace_container": {
+                        "status": "ready",
+                        "provisioner": "docker",
+                        "ide_host": "workspace-host",
+                        "ide_port": 8443,
+                    }
+                },
+                "docker",
+                "workspace_container",
+                "workspace-host:8443",
+                id="docker-workspace-ide-host",
+            ),
+            pytest.param(
+                {
+                    "ide_session": {
+                        "status": "active",
+                        "restore_type": "container",
+                        "pod_ip": "10.0.0.1",
+                        "container_id": "a" * 64,
+                    },
+                    "workspace_container": {
+                        "status": "ready",
+                        "provisioner": "docker",
+                        "pod_ip": "10.0.0.2",
+                    },
+                    "vm": {"status": "ready", "ssh_host": "10.0.0.3"},
+                },
+                "docker",
+                "ide",
+                "10.0.0.1",
+                id="docker-ide-over-docker-workspace-and-vm",
+            ),
+            pytest.param(
+                {
+                    "vm": {
+                        "status": "ready",
+                        "ssh_host": "100.64.0.1",
+                        "pod_ip": "10.0.2.1",
+                    }
+                },
+                "vm",
+                "vm",
+                "10.0.2.1",
+                id="vm",
+            ),
+            pytest.param(
+                {"vm": {"status": "ready", "ssh_host": "100.64.0.1"}},
+                "vm",
+                "vm",
+                "100.64.0.1",
+                id="vm-ssh-host",
+            ),
+            pytest.param(
+                {
+                    "ide_session": {
+                        "status": "active",
+                        "restore_type": "vm",
+                        "pod_ip": "10.0.3.1",
+                    }
+                },
+                "vm",
+                "ide",
+                "10.0.3.1",
+                id="vm-ide",
+            ),
+            pytest.param(
+                {"ide_session": {"status": "expired"}, "vm": {"status": "deleted"}},
+                None,
+                None,
+                None,
+                id="nothing-live",
+            ),
+        ],
+    )
+    def test_docker_and_vm_classification_is_unchanged(
+        self, ctx, expected_backend, expected_scope, expected_coordinate
+    ):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        default = IdeProxyService._classify_target(ctx)
+        job_first = IdeProxyService._classify_target(
+            ctx, ready_job_workspace_first=True
+        )
+
+        assert job_first == default
+        assert (job_first[0], job_first[1], job_first[3]) == (
+            expected_backend,
+            expected_scope,
+            expected_coordinate,
+        )
+
     @pytest.mark.asyncio
-    async def test_transitioning_ide_does_not_fall_back_to_ready_workspace(self):
+    @pytest.mark.parametrize("ide_status", [None, "active"])
+    async def test_a_ready_workspace_with_the_restore_marker_is_fenced(
+        self, ide_status
+    ):
         row = {
             "id": self._JOB_ID,
             "status": "processing",
-            "context": {
-                "ide_session": {
-                    **self._runtime(scope="ide", entity_id=self._JOB_ID),
-                    "status": "creating",
-                },
-                "workspace_container": self._runtime(
-                    scope="workspace_container", entity_id=self._JOB_ID
-                ),
-            },
+            "context": self._ide_and_workspace_context(
+                entity_id=self._JOB_ID, ide_status=ide_status, marker=True
+            ),
+        }
+        # The Pod the old order would have read: the IDE's when its record is
+        # active, else the workspace's. Either would attest and be handed out.
+        service, core_api = self._service(
+            job=row,
+            pod=self._pod(
+                owner_kind="job",
+                entity_id=self._JOB_ID,
+                scope="ide" if ide_status else "workspace_container",
+            ),
+        )
+
+        assert await service.resolve_target(self._JOB_ID) is None
+        core_api.read_namespaced_pod.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_a_finished_jobs_ide_is_kept_over_a_ready_workspace(
+        self, monkeypatch
+    ):
+        service, row, _, expected_credential = self._terminal_service(monkeypatch)
+        row["context"]["workspace_container"] = self._runtime(
+            scope="workspace_container", entity_id=self._JOB_ID
+        )
+
+        target = await service.resolve_target(self._JOB_ID)
+
+        assert target is not None
+        assert target.backend == "k8s" and target.scope == "ide"
+        assert target.credential == expected_credential
+        service._container_provisioner._core_api.read_namespaced_pod.assert_called_once_with(
+            name=f"ide-{self._JOB_ID[:12]}",
+            namespace="agent-workspaces",
+            _request_timeout=(5.0, 10.0),
+        )
+        assert await service.revalidate_target(target)
+
+    @pytest.mark.asyncio
+    async def test_a_transitioning_ide_record_gives_way_to_a_ready_workspace(self):
+        row = {
+            "id": self._JOB_ID,
+            "status": "processing",
+            "context": self._ide_and_workspace_context(
+                entity_id=self._JOB_ID, ide_status="creating"
+            ),
         }
         service, core_api = self._service(
             job=row,
@@ -912,8 +1151,257 @@ class TestKubernetesIdeProxyAuthority:
             ),
         )
 
-        assert await service.resolve_pod_ip(self._JOB_ID) is None
+        target = await service.resolve_target(self._JOB_ID)
+
+        assert target is not None
+        assert target.backend == "k8s" and target.scope == "workspace_container"
+        assert target.owner_kind == "job"
+        assert target.host == self._POD_IP
+        core_api.read_namespaced_pod.assert_called_once_with(
+            name=f"workspace-{self._JOB_ID[:12]}",
+            namespace="agent-workspaces",
+            _request_timeout=(5.0, 10.0),
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("marker", [False, True])
+    @pytest.mark.parametrize("ide_status", [None, "active", "restoring"])
+    async def test_a_sessions_classification_is_unchanged(self, ide_status, marker):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        ctx = self._ide_and_workspace_context(
+            entity_id=self._THREAD_ID, ide_status=ide_status, marker=marker
+        )
+        # The order before this task: the IDE record first, and a ready
+        # workspace is handed out whatever its restore marker says.
+        expected = IdeProxyService._classify_target(copy.deepcopy(ctx))
+        row = {
+            "id": self._THREAD_ID,
+            "status": "active",
+            "execution_lane": "pinned",
+            "metadata": ctx,
+        }
+        service, core_api = self._service(
+            thread=row,
+            pod=self._pod(
+                owner_kind="thread",
+                entity_id=self._THREAD_ID,
+                scope="ide" if expected[1] == "ide" else "workspace_container",
+            ),
+        )
+
+        target = await service.resolve_target(self._THREAD_ID)
+
+        if expected[0] == "fenced":
+            assert target is None
+            core_api.read_namespaced_pod.assert_not_called()
+        else:
+            assert expected[0] == "k8s"
+            assert target is not None
+            assert (target.backend, target.scope) == ("k8s", expected[1])
+            assert target.owner_kind == "thread"
+            core_api.read_namespaced_pod.assert_called_once_with(
+                name=(
+                    f"ide-{self._THREAD_ID[:12]}"
+                    if expected[1] == "ide"
+                    else f"ws-thread-{self._THREAD_ID[:12]}"
+                ),
+                namespace="agent-workspaces",
+                _request_timeout=(5.0, 10.0),
+            )
+
+    @pytest.mark.parametrize(
+        ("ide_status", "marker", "expected_scope"),
+        [
+            ("creating", False, None),
+            ("active", False, "ide"),
+            ("active", True, "ide"),
+            (None, True, "workspace_container"),
+        ],
+    )
+    def test_the_default_keeps_the_existing_order(
+        self, ide_status, marker, expected_scope
+    ):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        ctx = self._ide_and_workspace_context(
+            entity_id=self._JOB_ID, ide_status=ide_status, marker=marker
+        )
+        if expected_scope is None:
+            expected = ("fenced", None, None, None)
+        elif expected_scope == "ide":
+            expected = ("k8s", "ide", ctx["ide_session"], None)
+        else:
+            expected = ("k8s", "workspace_container", ctx["workspace_container"], None)
+
+        assert IdeProxyService._classify_target(ctx) == expected
+
+    # A stateless Session's own workspace Pod while it is restored, released or
+    # asleep: the proxy serves it only while the Session serves that Pod.
+
+    _GENERATION = "66666666-6666-4666-8666-666666666666"
+
+    def _session(
+        self,
+        *,
+        status="awaiting_user",
+        workspace_status="ready",
+        marker=False,
+        release=None,
+    ) -> dict:
+        """A stateless Session row; ``release`` is ``"before_its_mark"`` or
+        ``"past_its_mark"`` for a pending idle release (Begin leaves the
+        Session ``suspended``)."""
+
+        workspace = self._runtime(
+            scope="workspace_container", entity_id=self._THREAD_ID
+        )
+        workspace.update(
+            {
+                "status": workspace_status,
+                "port": 30022,
+                "_canvas_workspace_generation": self._GENERATION,
+            }
+        )
+        if marker:
+            workspace["_snapshot_restore_required"] = True
+        metadata = {
+            "config_override": {"workspace": {"backend": "sandbox"}},
+            "workspace_container": workspace,
+            "_workspace_binding": {
+                "generation": self._GENERATION,
+                "kind": "remote",
+                "backing_id": f"k8s-pod:agent-workspaces:{self._RUNTIME_A}",
+                "ssh_host_key_fingerprint": "SHA256:trusted",
+            },
+        }
+        if release is not None:
+            metadata["_stateless_workspace_retirement_pending"] = True
+            metadata["_stateless_claim_retirement"] = {
+                "terminal_token": 3,
+                "disposition": "suspended",
+                "process_stage_started": release == "past_its_mark",
+                "runtime_incarnation": self._RUNTIME_A,
+            }
+        return {
+            "id": self._THREAD_ID,
+            "status": status,
+            "execution_lane": "stateless",
+            "metadata": metadata,
+        }
+
+    def _session_service(self, row):
+        return self._service(
+            thread=row,
+            pod=self._pod(
+                owner_kind="thread",
+                entity_id=self._THREAD_ID,
+                scope="workspace_container",
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_session_workspace_being_restored_is_not_served(self):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        # A restore publishes the new Pod's address with ``restoring``; its
+        # files are not there until the extract publishes ``ready``.
+        row = self._session(status="active", workspace_status="restoring", marker=True)
+        service, core_api = self._session_service(row)
+
+        assert IdeProxyService._classify_target(row["metadata"]) == (
+            "fenced",
+            None,
+            None,
+            None,
+        )
+        assert await service.resolve_target(self._THREAD_ID) is None
         core_api.read_namespaced_pod.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("workspace_status", ["retiring_process_zero", "ready"])
+    async def test_the_ide_of_a_session_whose_release_is_past_its_mark_is_not_served(
+        self, workspace_status
+    ):
+        # Past its mark the Pod's processes are stopped (or about to be) and
+        # the Pod is captured and deleted; the record says ``ready`` until the
+        # process stage records process zero.
+        row = self._session(
+            status="suspended",
+            workspace_status=workspace_status,
+            release="past_its_mark",
+        )
+        service, core_api = self._session_service(row)
+
+        assert await service.resolve_target(self._THREAD_ID) is None
+        core_api.read_namespaced_pod.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_the_ide_of_a_session_whose_release_has_not_reached_its_mark_is_not_served(
+        self,
+    ):
+        # Today's answer: the Session is ``suspended`` with a stop marker from
+        # Begin on, so the proxy does not serve its still-live Pod.
+        row = self._session(status="suspended", release="before_its_mark")
+        service, core_api = self._session_service(row)
+
+        assert await service.resolve_target(self._THREAD_ID) is None
+        core_api.read_namespaced_pod.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_an_asleep_session_workspace_is_not_served(self):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        row = self._session(
+            status="suspended", workspace_status="suspended", marker=True
+        )
+        service, core_api = self._session_service(row)
+
+        assert IdeProxyService._classify_target(row["metadata"]) == (
+            "fenced",
+            None,
+            None,
+            None,
+        )
+        assert await service.resolve_target(self._THREAD_ID) is None
+        core_api.read_namespaced_pod.assert_not_called()
+
+    async def _assert_the_session_workspace_is_served(self, row):
+        from orchestrator.services.ide_proxy import IdeProxyService
+
+        service, core_api = self._session_service(row)
+
+        assert IdeProxyService._classify_target(row["metadata"]) == (
+            "k8s",
+            "workspace_container",
+            row["metadata"]["workspace_container"],
+            None,
+        )
+        target = await service.resolve_target(self._THREAD_ID)
+        assert target is not None
+        assert (target.backend, target.scope, target.owner_kind) == (
+            "k8s",
+            "workspace_container",
+            "thread",
+        )
+        assert target.host == self._POD_IP
+        core_api.read_namespaced_pod.assert_called_once_with(
+            name=f"ws-thread-{self._THREAD_ID[:12]}",
+            namespace="agent-workspaces",
+            _request_timeout=(5.0, 10.0),
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_session_workspace_with_an_old_restore_marker_is_still_served(
+        self,
+    ):
+        # A restore before 2026-09 left ``ready`` with the marker; nothing can
+        # clear it and its Pod serves (ruling V51).
+        await self._assert_the_session_workspace_is_served(self._session(marker=True))
+
+    @pytest.mark.asyncio
+    async def test_a_ready_session_workspace_is_served(self):
+        await self._assert_the_session_workspace_is_served(self._session())
 
 
 class TestVmIdeProxyAuthority:

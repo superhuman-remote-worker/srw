@@ -128,6 +128,11 @@ class InstanceLifecycleReconciler:
                 "reap_attempts": 0,
                 "reap_forced": 0,
                 "orphans_reaped": 0,
+                "idle_entered": 0,
+                "idle_rebound": 0,
+                "idle_exited": 0,
+                "idle_release_queued": 0,
+                "restores_continued": 0,
             }
             try:
                 expected = await manager.expected_versions()
@@ -137,6 +142,24 @@ class InstanceLifecycleReconciler:
                 report[kind] = stats
                 continue
             stats["listed"] = len(instances)
+            idle_hook = getattr(manager, "reconcile_idle_waits", None)
+            if idle_hook is not None:
+                try:
+                    idle = await idle_hook(instances)
+                    stats["idle_entered"] = idle.get("entered", 0)
+                    stats["idle_rebound"] = idle.get("rebound", 0)
+                    stats["idle_exited"] = idle.get("exited", 0)
+                except Exception:
+                    logger.exception("Idle wait reconcile failed for kind=%s", kind)
+            # Restores that were started and left: the manager asks its wake
+            # for each in the background and never waits for one. Optional,
+            # like the idle-wait hook.
+            continue_restores = getattr(manager, "continue_restores", None)
+            if continue_restores is not None:
+                try:
+                    stats["restores_continued"] = await continue_restores(instances)
+                except Exception:
+                    logger.exception("Restore continuation failed for kind=%s", kind)
             cap = self._budget.cap_for(kind, len(instances))
             drained = 0
             for inst in instances:
@@ -198,7 +221,7 @@ class InstanceLifecycleReconciler:
                         # workspaces/VMs drain() is a no-snapshot delete(), so
                         # draining a dirty instance here would lose state. Fall
                         # through (no continue) to the snapshot-aware reap path
-                        # below. is_idle ⊆ is_reapable for both managers, so
+                        # below. is_idle ⊆ is_reapable except for idle-release Pods, so
                         # _reap won't early-return; it is uncapped by design
                         # (mirrors the every-tick reap of finished work), so the
                         # disruption cap correctly does not gate it.
@@ -236,6 +259,16 @@ class InstanceLifecycleReconciler:
                         await self._reap(manager, inst, stats)
                     except Exception:
                         logger.exception("Reap failed for kind=%s id=%s", kind, inst.id)
+
+            # Idle release: the manager only queues the waiting workspaces
+            # whose wait has passed; its own worker runs the releases, so the
+            # tick never waits for one. Optional, like the idle-wait hook.
+            queue_releases = getattr(manager, "queue_idle_releases", None)
+            if queue_releases is not None:
+                try:
+                    stats["idle_release_queued"] = await queue_releases(instances)
+                except Exception:
+                    logger.exception("Idle release queueing failed for kind=%s", kind)
 
             # Once-per-tick orphan sweep — optional manager capability for
             # detached resources that never surface as a live Instance (e.g. a
@@ -357,22 +390,34 @@ class InstanceLifecycleReconciler:
         read-before-I/O window rather than merely checking twice.
         """
 
-        action = getattr(manager, "lifecycle_action", None)
-        if action is None or not bool(
-            getattr(manager, "completion_lifecycle_ownership_enabled", False)
-        ):
+        # Local call provenance is independent of completion enrollment. It
+        # lets a manager require idle admission without changing the authority
+        # of unhealthy, orphan or explicitly requested cleanup.
+        missing = object()
+        previous = inst.metadata.get("_lifecycle_action_source", missing)
+        inst.metadata["_lifecycle_action_source"] = source
+        try:
+            action = getattr(manager, "lifecycle_action", None)
+            if action is None or not bool(
+                getattr(manager, "completion_lifecycle_ownership_enabled", False)
+            ):
 
-            class _LegacyPermit:
-                local = True
+                class _LegacyPermit:
+                    local = True
 
-                @staticmethod
-                def complete() -> None:
-                    return None
+                    @staticmethod
+                    def complete() -> None:
+                        return None
 
-            yield _LegacyPermit()
-            return
-        async with action(inst, source=source) as permit:
-            yield permit
+                yield _LegacyPermit()
+                return
+            async with action(inst, source=source) as permit:
+                yield permit
+        finally:
+            if previous is missing:
+                inst.metadata.pop("_lifecycle_action_source", None)
+            else:
+                inst.metadata["_lifecycle_action_source"] = previous
 
     @staticmethod
     def is_stateful(manager: InstanceLifecycleManager) -> bool:

@@ -3476,7 +3476,7 @@ class AsyncCockpitClient:
         project_id: str | None = None,
         status: str | None = None,
     ) -> dict[str, Any]:
-        """List persistent threads for the authenticated user.
+        """List the caller's sessions; an admin's answer has every user's.
 
         Returns:
             Dict with ``threads`` list.

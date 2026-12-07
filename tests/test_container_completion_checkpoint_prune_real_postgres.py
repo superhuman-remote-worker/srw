@@ -3,20 +3,28 @@
 import logging
 import json
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import asyncpg
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 
 from orchestrator.database.migrate import run_migrations
+from orchestrator.services import container_provisioner as container_provisioner_module
+from orchestrator.services import thread_retirement
 from orchestrator.services.completion_effects import (
     CompletionEffectDependencies,
     replay_cancelled_container_completion_teardown,
     run_completion_workspace_teardown,
 )
+from orchestrator.services.job_mutation_controls import JobControlOperations
 from orchestrator.services.vm_workspace_recovery_store import (
     VMWorkspaceRecoveryStore,
     cleanup_intent_digest,
@@ -29,9 +37,11 @@ from tests.test_vm_workspace_recovery_real_postgres import (
     prepare_checkpoint_rows,
     insert_recovery,
 )
+from tests.test_job_end_snapshot_hold_real_postgres import teardown_dependencies
 from tests.test_workspace_cleanup_retry_real_postgres import (
     _absent_pod_provisioner,
     _capture,
+    _lingering_claim_provisioner,
 )
 
 pg_dsn = lifecycle.pg_dsn
@@ -49,6 +59,24 @@ async def _schema_applied(pg_dsn):
 
 
 async def _stranded_completion_parent(db):
+    stranded = await _stranded_terminal_completion_parent(db, "failed")
+    assert await db.cancel_stateless_job(str(stranded[0])) == (True, False)
+    return stranded
+
+
+async def _stranded_terminal_completion_parent(
+    db, status, *, lane="stateless", pruned_at_status_change=False
+):
+    """A job that ended ``status`` and whose completion left its admission open.
+
+    The status write's trigger admits the cleanup intent, the process-zero
+    receipt and the settled projection are the production ones; only the
+    Kubernetes transport and the archive's acknowledgement are doubles. A
+    pinned job has no worker queue row. ``pruned_at_status_change`` runs the
+    best-effort prune of a terminal status write first, as on a cluster whose
+    checkpointer is PostgreSQL: its own admission is completed and the
+    checkpoint rows are gone before the completion teardown begins.
+    """
     (
         job,
         runtime,
@@ -59,15 +87,22 @@ async def _stranded_completion_parent(db):
     )
     async with db.acquire() as conn:
         await conn.execute(
-            "UPDATE jobs SET status='failed',execution_lane='stateless' WHERE id=$1",
+            "UPDATE jobs SET status=$2,execution_lane=$3 WHERE id=$1",
             job,
+            status,
+            lane,
         )
-        await conn.execute(
-            "INSERT INTO run_queue(unit_id,unit_kind,state,lease_token,max_attempts) "
-            "VALUES($1,'worker_batch','done',5,5)",
-            job,
-        )
+        if lane == "stateless":
+            await conn.execute(
+                "INSERT INTO run_queue(unit_id,unit_kind,state,lease_token,max_attempts) "
+                "VALUES($1,'worker_batch','done',5,5)",
+                job,
+            )
     await prepare_checkpoint_rows(db, job, checkpoint_count=2)
+    if pruned_at_status_change:
+        with pytest.MonkeyPatch.context() as checkpointer:
+            checkpointer.setenv("CHECKPOINTER_BACKEND", "postgres")
+            assert await db.delete_checkpoint_thread(str(job)) > 0
     assert await db.record_managed_repository_workspace_process_zero(
         str(job),
         owner_kind="job",
@@ -119,11 +154,10 @@ async def _stranded_completion_parent(db):
         provisioner._core_api.delete_namespaced_persistent_volume_claim.call_count == 1
     )
     assert provisioner._core_api.delete_namespaced_service.call_count == 1
-    assert await db.cancel_stateless_job(str(job)) == (True, False)
     async with db.acquire() as conn:
         parent = await conn.fetchrow(
             "SELECT * FROM vm_workspace_cleanup_admissions "
-            "WHERE owner_kind='job' AND owner_id=$1",
+            "WHERE owner_kind='job' AND owner_id=$1 AND completed_at IS NULL",
             job,
         )
         assert await conn.fetchval(
@@ -226,6 +260,135 @@ async def test_normal_cancel_settle_replays_exact_pending_completion_parent(db):
     assert await db.get_job(str(job)) is None
 
 
+async def _completed_job_with_live_claim(db, monkeypatch):
+    """The first half of ``_stranded_completion_parent`` for a completed job.
+
+    The job's Pod is gone and its claim is still there; the claim's delete
+    leaves it terminating for two reads, as the cluster's protection
+    finalizer does. The archive is the real
+    ``thread_retirement.archive_and_cleanup_workspace``.
+    """
+    (
+        job,
+        runtime,
+        _creation,
+        _state,
+    ) = await lifecycle._create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    async with db.acquire() as conn:
+        await conn.execute(
+            "UPDATE jobs SET status='completed',execution_lane='stateless' WHERE id=$1",
+            job,
+        )
+        await conn.execute(
+            "INSERT INTO run_queue(unit_id,unit_kind,state,lease_token,max_attempts) "
+            "VALUES($1,'worker_batch','done',5,5)",
+            job,
+        )
+    await prepare_checkpoint_rows(db, job, checkpoint_count=2)
+    assert await db.record_managed_repository_workspace_process_zero(
+        str(job),
+        owner_kind="job",
+        scope="workspace_container",
+        provisioner="k8s",
+        runtime_incarnation=runtime,
+    )
+    intent = await _capture(
+        db, job, runtime, owner_kind="job", pvc=uuid4(), service=uuid4()
+    )
+    provisioner, physical = _lingering_claim_provisioner(
+        db, WorkspaceOwner.job(str(job)), intent, terminating_reads=2
+    )
+    # No test here reaches a live Pod; the fake proves no quiesce is tried.
+    quiesce = AsyncMock()
+    monkeypatch.setattr(container_provisioner_module, "quiesce_job_workspace", quiesce)
+    sleep = AsyncMock()
+    monkeypatch.setattr(container_provisioner_module.asyncio, "sleep", sleep)
+    retirement = await teardown_dependencies(
+        db, SimpleNamespace(provisioner=provisioner)
+    )
+    dependencies = CompletionEffectDependencies(
+        store=db,
+        container_provisioner=provisioner,
+        vm_provisioner=None,
+        get_container_context=retirement.get_container_context,
+        get_vm_context=retirement.get_vm_context,
+        archive_and_cleanup_workspace=partial(
+            thread_retirement.archive_and_cleanup_workspace,
+            dependencies=retirement,
+        ),
+        s36_exact_absence_timeout_seconds=lambda: 1.0,
+        logger=logging.getLogger(__name__),
+        recovery_store=VMWorkspaceRecoveryStore(db),
+    )
+    return job, intent, dependencies, provisioner, physical, quiesce, sleep
+
+
+@pytest.mark.asyncio
+async def test_a_job_end_that_meets_its_terminating_claim_completes_its_admission_and_the_job_can_be_deleted(
+    db, monkeypatch
+):
+    (
+        job,
+        intent,
+        dependencies,
+        provisioner,
+        physical,
+        quiesce,
+        sleep,
+    ) = await _completed_job_with_live_claim(db, monkeypatch)
+    async with db.acquire() as conn:
+        admitted = json.loads(
+            await conn.fetchval(
+                "SELECT lifecycle_fingerprint FROM "
+                "managed_repository_workspace_cleanup_intents WHERE id=$1",
+                intent["id"],
+            )
+        )
+    # The status write's trigger admitted the intent the teardown settles.
+    assert admitted["admitted_by"] == "terminal_owner_transition"
+
+    result = await run_completion_workspace_teardown(
+        str(job), None, dependencies=dependencies
+    )
+
+    assert result["teardown_disposition"] == "completed"
+    assert result["actions"] == ["k8s workspace released"]
+    assert physical == {}
+    assert (
+        provisioner._core_api.delete_namespaced_persistent_volume_claim.call_count == 1
+    )
+    assert provisioner._core_api.delete_namespaced_service.call_count == 1
+    quiesce.assert_not_awaited()
+    # The claim was read terminating twice after its delete: two polls.
+    assert sleep.await_args_list == [((0.5,),)] * 2
+    async with db.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT result_kind FROM managed_repository_workspace_cleanup_intents "
+                "WHERE id=$1",
+                intent["id"],
+            )
+            == "settled"
+        )
+        legacy = await conn.fetchrow(
+            "SELECT * FROM vm_workspace_cleanup_admissions "
+            "WHERE owner_kind='job' AND owner_id=$1",
+            job,
+        )
+    assert legacy["source"] == "completion_workspace_teardown"
+    assert legacy["pvc_uid"] is None
+    assert legacy["parent_admission_id"] is None
+    assert legacy["completed_at"] is not None
+    assert legacy["outcome"] == "completed"
+
+    assert await db.prepare_stateless_job_for_delete(str(job)) is True
+    assert await checkpoint_row_counts(db, job) == (0, 0, 0)
+    assert await db.delete_job(str(job), prepared_stateless=True) is True
+    assert await db.get_job(str(job)) is None
+
+
 @pytest.mark.asyncio
 async def test_completion_replay_refuses_changed_terminal_queue_token(db):
     (
@@ -297,6 +460,10 @@ async def _change_proof(db, job, parent, change):
             context["_stateless_resume_pending"] = False
         elif change == "control_claim":
             context["_completion_control_claim"] = None
+        elif change == "snapshot_capturing":
+            # snapshot_service writes this first; a request still reads or
+            # uploads the workspace's snapshot.
+            context["snapshot"] = {"status": "capturing"}
         else:
             context = None
         if context is not None:
@@ -309,9 +476,10 @@ async def _change_proof(db, job, parent, change):
                 json.dumps(context),
             )
             return
-        if change in {"status", "lane", "assignment", "parent"}:
+        if change in {"status", "unfinished", "lane", "assignment", "parent"}:
             clause, value = {
                 "status": ("status", "completed"),
+                "unfinished": ("status", "processing"),
                 "lane": ("execution_lane", "pinned"),
                 "assignment": ("assigned_agent_id", uuid4()),
                 "parent": ("parent_job_id", uuid4()),
@@ -618,3 +786,475 @@ async def test_interrupted_archive_preserves_original_authority_for_restart(db):
         replay, dependencies=dependencies
     )
     assert calls == [str(job), str(job)]
+
+
+async def _admissions(db, job):
+    async with db.acquire() as conn:
+        return await conn.fetch(
+            "SELECT * FROM vm_workspace_cleanup_admissions "
+            "WHERE owner_kind='job' AND owner_id=$1 ORDER BY admitted_at,id",
+            job,
+        )
+
+
+@asynccontextmanager
+async def _vector_connection():
+    yield SimpleNamespace(execute=AsyncMock())
+
+
+def _delete_control(db, dependencies):
+    return JobControlOperations(
+        SimpleNamespace(
+            store=db,
+            logger=logging.getLogger(__name__),
+            archive_and_cleanup_workspace=dependencies.archive_and_cleanup_workspace,
+            snapshot_service=SimpleNamespace(is_available=False),
+            vector_db=SimpleNamespace(acquire=_vector_connection),
+            resolve_job_notifications=AsyncMock(),
+        )
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["completed", "failed"])
+async def test_a_released_jobs_leftover_completion_admission_no_longer_blocks_its_delete_prune(
+    db, caplog, status
+):
+    (
+        job,
+        parent,
+        _dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, status)
+    caplog.set_level(
+        logging.INFO, logger="orchestrator.services.vm_workspace_recovery_store"
+    )
+
+    assert await db.prepare_stateless_job_for_delete(str(job)) is True
+
+    admissions = await _admissions(db, job)
+    repaired = [row for row in admissions if row["id"] == parent["id"]]
+    assert len(repaired) == 1
+    assert repaired[0]["completed_at"] is not None
+    assert repaired[0]["outcome"] == "completed"
+    assert repaired[0]["request_id"] == parent["request_id"]
+    assert repaired[0]["intent_digest"] == parent["intent_digest"]
+    prunes = [row for row in admissions if row["id"] != parent["id"]]
+    assert len(prunes) == 1
+    assert prunes[0]["source"] == "terminal_checkpoint_prune"
+    assert prunes[0]["completed_at"] is not None
+    assert prunes[0]["outcome"] == "completed"
+    assert (
+        f"Job {job}: the cleanup admission {parent['id']} of its completion "
+        "teardown stayed open after its workspace was released; it is completed now"
+    ) in caplog.messages
+    assert await checkpoint_row_counts(db, job) == (0, 0, 0)
+    assert await db.delete_job(str(job), prepared_stateless=True) is True
+
+
+@pytest.mark.asyncio
+async def test_delete_of_a_finished_job_with_a_leftover_completion_admission_answers_deleted(
+    db,
+):
+    (
+        job,
+        _parent,
+        dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, "completed")
+
+    result = await _delete_control(db, dependencies).delete(
+        str(job),
+        caller={"id": str(uuid4()), "is_admin": True},
+        job=await db.get_job(str(job)),
+    )
+
+    assert result["status"] == "deleted"
+    assert await db.get_job(str(job)) is None
+
+
+@pytest.mark.asyncio
+async def test_a_finished_job_whose_delete_was_refused_before_the_repair_is_deleted_by_its_next_delete(
+    db, monkeypatch
+):
+    """The shape of the jobs on installed clusters: Delete was tried and refused.
+
+    The first Delete is the real one with the repair answering False, which
+    is the code before the repair existed; the marks it leaves are its own.
+    """
+    (
+        job,
+        parent,
+        dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(
+        db, "completed", pruned_at_status_change=True
+    )
+    # The real rows' snapshot is available (production writer).
+    assert await db.merge_snapshot_context(str(job), {"status": "available"})
+    status_change_prune = [
+        row for row in await _admissions(db, job) if row["id"] != parent["id"]
+    ]
+    assert len(status_change_prune) == 1
+    assert status_change_prune[0]["source"] == "terminal_checkpoint_prune"
+    assert status_change_prune[0]["outcome"] == "completed"
+    control = _delete_control(db, dependencies)
+    caller = {"id": str(uuid4()), "is_admin": True}
+
+    with monkeypatch.context() as before_the_repair:
+        before_the_repair.setattr(
+            VMWorkspaceRecoveryStore,
+            "complete_settled_container_completion_leftover",
+            AsyncMock(return_value=False),
+        )
+        with pytest.raises(HTTPException) as refused:
+            await control.delete(
+                str(job), caller=caller, job=await db.get_job(str(job))
+            )
+    assert refused.value.status_code == 500
+    assert (
+        refused.value.detail
+        == "strict checkpoint prune blocked by workspace recovery authority"
+    )
+    async with db.acquire() as conn:
+        marks = await conn.fetchrow(
+            "SELECT j.status::text AS status, j.assigned_agent_id,"
+            " j.context->'_stateless_delete_pending' AS delete_pending,"
+            " j.context #>> '{snapshot,status}' AS snapshot,"
+            " q.state, q.leased_by, q.leased_until, q.lease_token"
+            " FROM jobs j JOIN run_queue q ON q.unit_id=j.id WHERE j.id=$1",
+            job,
+        )
+        still_open = await conn.fetchrow(
+            "SELECT * FROM vm_workspace_cleanup_admissions WHERE id=$1", parent["id"]
+        )
+    assert marks["status"] == "completed"
+    assert marks["assigned_agent_id"] is None
+    assert json.loads(marks["delete_pending"]) is True
+    assert marks["snapshot"] == "available"
+    assert marks["state"] == "done"
+    assert marks["leased_by"] is None and marks["leased_until"] is None
+    assert marks["lease_token"] == 5
+    assert still_open == parent
+    assert await checkpoint_row_counts(db, job) == (0, 0, 0)
+
+    result = await control.delete(
+        str(job), caller=caller, job=await db.get_job(str(job))
+    )
+
+    assert result["status"] == "deleted"
+    assert await db.get_job(str(job)) is None
+
+
+@pytest.mark.asyncio
+async def test_delete_of_a_finished_pinned_job_with_a_leftover_completion_admission_answers_deleted(
+    db,
+):
+    (
+        job,
+        parent,
+        dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, "completed", lane="pinned")
+    async with db.acquire() as conn:
+        assert (
+            await conn.fetchval("SELECT count(*) FROM run_queue WHERE unit_id=$1", job)
+            == 0
+        )
+
+    result = await _delete_control(db, dependencies).delete(
+        str(job),
+        caller={"id": str(uuid4()), "is_admin": True},
+        job=await db.get_job(str(job)),
+    )
+
+    assert result["status"] == "deleted"
+    assert await db.get_job(str(job)) is None
+    async with db.acquire() as conn:
+        repaired = await conn.fetchrow(
+            "SELECT completed_at,outcome FROM vm_workspace_cleanup_admissions "
+            "WHERE id=$1",
+            parent["id"],
+        )
+    assert repaired["completed_at"] is not None
+    assert repaired["outcome"] == "completed"
+
+
+_CLEARED_BY_THE_STATELESS_DELETE_FENCE = {
+    "assignment",
+    "queue_leased",
+    "queue_leftover_holder",
+    # Delete's fence writes ``cancelled`` over a status that is not finished.
+    "unfinished",
+}
+_BLOCKED = "blocked by workspace recovery authority"
+# An inherited workspace makes the admission itself refuse, before the repair
+# is asked (``acquire_cleanup_permit_on_conn``'s canonical owner check).
+_REFUSAL = {"inherited": "Canonical workspace ownership changed"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    [
+        "cleanup_open",
+        "creation_open",
+        "cleanup_superseded",
+        "wrong_runtime",
+        "vm_nonempty",
+        "inherited",
+        "control_claim",
+        "worker_hold",
+        "resume_pending",
+        "assignment",
+        "queue_leased",
+        "queue_leftover_holder",
+        "source",
+        "request",
+        "digest",
+        "pvc",
+        "extra_admission",
+        "access",
+        "recovery",
+        "receipt_missing",
+        "snapshot_capturing",
+        "unfinished",
+        "vm_null",
+    ],
+)
+async def test_a_leftover_completion_admission_stays_while_the_workspace_is_not_proven_released(
+    db, change
+):
+    (
+        job,
+        parent,
+        _dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, "completed")
+    await _change_proof(db, job, parent, change)
+    async with db.acquire() as conn:
+        before = await conn.fetchrow(
+            "SELECT * FROM vm_workspace_cleanup_admissions WHERE id=$1", parent["id"]
+        )
+
+    # The proof itself, before any Delete fence changes the rows.
+    store = VMWorkspaceRecoveryStore(db)
+    assert (
+        await store.complete_settled_container_completion_leftover(job, parent["id"])
+        is False
+    )
+
+    if change in _CLEARED_BY_THE_STATELESS_DELETE_FENCE:
+        # Delete's own fence closes the queue row and clears the assignment
+        # before its prune asks; the pinned lane's Delete has no such fence
+        # and runs this prune as it is.
+        prune = partial(db.delete_checkpoint_thread, str(job), strict=True)
+    else:
+        prune = partial(db.prepare_stateless_job_for_delete, str(job))
+    with pytest.raises(RuntimeError, match=_REFUSAL.get(change, _BLOCKED)):
+        await prune()
+
+    async with db.acquire() as conn:
+        assert (
+            await conn.fetchrow(
+                "SELECT * FROM vm_workspace_cleanup_admissions WHERE id=$1",
+                parent["id"],
+            )
+            == before
+        )
+    assert await checkpoint_row_counts(db, job) == (2, 2, 2)
+
+
+@pytest.mark.asyncio
+async def test_completing_a_leftover_completion_admission_twice_changes_nothing_the_second_time(
+    db,
+):
+    (
+        job,
+        parent,
+        _dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, "completed")
+    store = VMWorkspaceRecoveryStore(db)
+
+    assert (
+        await store.complete_settled_container_completion_leftover(job, parent["id"])
+        is True
+    )
+    first = await _admissions(db, job)
+    assert (
+        await store.complete_settled_container_completion_leftover(job, parent["id"])
+        is False
+    )
+
+    assert await _admissions(db, job) == first
+    assert len(first) == 1
+    assert first[0]["id"] == parent["id"]
+    assert first[0]["completed_at"] is not None
+    assert first[0]["outcome"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_a_repair_that_cannot_be_read_leaves_the_delete_prune_refused_as_before(
+    db, caplog, monkeypatch
+):
+    (
+        job,
+        parent,
+        _dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, "completed")
+    monkeypatch.setattr(
+        VMWorkspaceRecoveryStore,
+        "complete_settled_container_completion_leftover",
+        AsyncMock(side_effect=ConnectionError("database unavailable")),
+    )
+    caplog.set_level(logging.WARNING, logger="orchestrator.database.postgres")
+
+    with pytest.raises(RuntimeError, match=_BLOCKED):
+        await db.prepare_stateless_job_for_delete(str(job))
+
+    assert (
+        f"terminal_checkpoint_prune: whether the leftover completion admission of "
+        f"{job} may be completed could not be read "
+        "(ConnectionError: database unavailable)"
+    ) in caplog.messages
+    assert await _admissions(db, job) == [parent]
+    assert await checkpoint_row_counts(db, job) == (2, 2, 2)
+
+
+class _RecordingConnection:
+    """The real connection; records each statement sent while the repair runs."""
+
+    def __init__(self, conn, recorder):
+        self._conn = conn
+        self._recorder = recorder
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def _record(self, query):
+        if self._recorder.active:
+            self._recorder.statements.append(query)
+
+    async def execute(self, query, *args, **kwargs):
+        self._record(query)
+        return await self._conn.execute(query, *args, **kwargs)
+
+    async def fetch(self, query, *args, **kwargs):
+        self._record(query)
+        return await self._conn.fetch(query, *args, **kwargs)
+
+    async def fetchrow(self, query, *args, **kwargs):
+        self._record(query)
+        return await self._conn.fetchrow(query, *args, **kwargs)
+
+    async def fetchval(self, query, *args, **kwargs):
+        self._record(query)
+        return await self._conn.fetchval(query, *args, **kwargs)
+
+
+def _record_the_repair(db, monkeypatch):
+    """Record what the leftover repair sends and answers, called by the real hook."""
+    recorder = SimpleNamespace(active=False, statements=[], answers=[])
+    acquire = db.acquire
+    repair = VMWorkspaceRecoveryStore.complete_settled_container_completion_leftover
+
+    @asynccontextmanager
+    async def recording_acquire():
+        async with acquire() as conn:
+            yield _RecordingConnection(conn, recorder)
+
+    async def recorded_repair(self, *args, **kwargs):
+        recorder.active = True
+        try:
+            answer = await repair(self, *args, **kwargs)
+        finally:
+            recorder.active = False
+        recorder.answers.append(answer)
+        return answer
+
+    monkeypatch.setattr(db, "acquire", recording_acquire)
+    monkeypatch.setattr(
+        VMWorkspaceRecoveryStore,
+        "complete_settled_container_completion_leftover",
+        recorded_repair,
+    )
+    return recorder
+
+
+def _locks(statements):
+    return [
+        statement
+        for statement in statements
+        if "FOR UPDATE" in statement or "pg_advisory" in statement
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["vm_job", "cancel_replay_pending"])
+async def test_the_repair_takes_no_lock_when_the_refusing_admission_cannot_be_the_leftover(
+    db, monkeypatch, case
+):
+    if case == "vm_job":
+        # A VM Delete: the refusing admission is the legacy row, the job a VM.
+        (
+            job,
+            parent,
+            _dependencies,
+            _calls,
+            _provisioner,
+        ) = await _stranded_terminal_completion_parent(db, "completed")
+        await _change_proof(db, job, parent, "vm_nonempty")
+        prune = partial(db.prepare_stateless_job_for_delete, str(job))
+    else:
+        # The cancel settle loop's prune while the cancel replay owns the row.
+        (
+            job,
+            parent,
+            _dependencies,
+            _calls,
+            _provisioner,
+        ) = await _stranded_completion_parent(db)
+        prune = partial(db.finalize_cancelled_stateless_job, str(job))
+    repair = _record_the_repair(db, monkeypatch)
+
+    with pytest.raises(RuntimeError, match=_BLOCKED):
+        await prune()
+
+    assert repair.answers == [False]
+    assert repair.statements  # the lock-free read ran
+    assert _locks(repair.statements) == []
+    assert await _admissions(db, job) == [parent]
+    assert await checkpoint_row_counts(db, job) == (2, 2, 2)
+
+
+@pytest.mark.asyncio
+async def test_the_repair_locks_in_the_admission_order_when_the_refusing_admission_can_be_the_leftover(
+    db, monkeypatch
+):
+    (
+        job,
+        _parent,
+        _dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, "completed")
+    repair = _record_the_repair(db, monkeypatch)
+
+    assert await db.prepare_stateless_job_for_delete(str(job)) is True
+
+    assert repair.answers == [True]
+    locks = _locks(repair.statements)
+    assert len(locks) == 3
+    assert "pg_advisory_xact_lock" in locks[0]
+    assert "FROM run_queue" in locks[1] and "FOR UPDATE" in locks[1]
+    assert "FROM jobs" in locks[2] and "FOR UPDATE" in locks[2]
+    assert _locks(repair.statements[:1]) == []

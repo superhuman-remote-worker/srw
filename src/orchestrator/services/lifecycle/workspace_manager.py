@@ -23,8 +23,23 @@ import socket
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator
+from typing import TYPE_CHECKING, Any, AsyncIterator
+from uuid import UUID
 
+import asyncpg
+
+from orchestrator.services.container_idle_release_store import (
+    due_idle_release_job_ids,
+)
+from orchestrator.services.container_idle_settings import (
+    container_idle_release_enabled,
+    container_idle_release_max_per_tick,
+    container_idle_wait_seconds,
+)
+from orchestrator.services.container_idle_source_events import (
+    reconcile_container_job_wait_on_conn,
+)
+from orchestrator.services.job_workspace_wake import WakeState, wake_job_workspace
 from orchestrator.services.lifecycle.types import Instance
 from orchestrator.services.container_provisioner import (
     WorkspaceCleanupOutcome,
@@ -40,11 +55,27 @@ from orchestrator.services.workspace_lifecycle import (
     SessionWorkspaceObservationYielded,
     WorkspaceOwner,
 )
+from orchestrator.services.workspace_suspension import (
+    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+)
+
+if TYPE_CHECKING:
+    from orchestrator.services.container_idle_release import (
+        ContainerIdleReleaseService,
+    )
 
 logger = logging.getLogger(__name__)
 
 
 _LABEL_SELECTOR = "srw.io/component=agent-workspace"
+
+# Jobs that hold an open container idle episode, whether or not their Pod is
+# still listed.
+_CONTAINER_EPISODE_HOLDERS = (
+    "SELECT id FROM jobs WHERE workspace_idle_episode IS NOT NULL "
+    "AND workspace_idle_episode#>>'{runtime_identity,backend}'='kubernetes' "
+    "ORDER BY id"
+)
 
 # Sentinel distinguishing "the bound-row lookup failed" (DB error / no DB) from
 # "the lookup succeeded and found no row". The distinction matters: a missing
@@ -91,6 +122,8 @@ _REAPABLE_JOB_STATUSES = _IDLE_JOB_STATUSES | _TERMINAL_JOB_STATUSES
 _REAPABLE_THREAD_STATUSES = _IDLE_THREAD_STATUSES | _TERMINAL_THREAD_STATUSES
 # Job workspace projections whose Pod has not been published Ready yet.
 _CREATING_WORKSPACE_STATUSES = frozenset({"created", "creating", "pending"})
+#: Restores one tick continues at most (``continue_restores``).
+RESTORES_CONTINUED_PER_TICK = 3
 
 
 def _creation_owns_runtime(inst: Instance) -> bool:
@@ -106,6 +139,12 @@ def _creation_owns_runtime(inst: Instance) -> bool:
 # Job statuses whose workspace Pod may be released while its PVC keeps the
 # work. 'reviewing' stays out: its critic rides the parent's Pod (see above).
 _IDLE_POD_RELEASE_JOB_STATUSES = frozenset(
+    {"paused", "pending_review", "waiting_for_reply"}
+)
+# Job statuses the tick offers to the container idle release (a workspace
+# without a volume): a job waiting for a review, a reply or a public Pause.
+# 'reviewing' stays out here too: its critic rides the parent's Pod.
+_IDLE_RELEASE_JOB_STATUSES = frozenset(
     {"paused", "pending_review", "waiting_for_reply"}
 )
 # IDE projections with no live IDE. Any other value (active, ready, restoring,
@@ -328,6 +367,8 @@ class WorkspaceInstanceManager:
         *,
         completion_commands_enabled: bool = False,
         completion_router: Any | None = None,
+        idle_release: ContainerIdleReleaseService | None = None,
+        wake_dependencies: Any | None = None,
     ):
         # Loose typing matches the agent manager — production passes the
         # singleton modules; tests pass mocks. Only the methods used here
@@ -337,6 +378,14 @@ class WorkspaceInstanceManager:
         self._snapshot = snapshot_service
         self._db = db
         self._label_selector = label_selector
+        # The release of waiting job workspaces without a volume. Without it,
+        # or with CONTAINER_IDLE_RELEASE_ENABLED off, the tick queues nothing
+        # and the reap predicates answer as they always did.
+        self._idle_release = idle_release
+        # What the tick wakes an interrupted restore with (``WakeDependencies``:
+        # the dispatcher's store and suspension service, and its preflight
+        # timeout). Without it the tick continues no restore.
+        self._wake_dependencies = wake_dependencies
         # Constructor-gated so flag-off callers preserve the exact legacy path,
         # including zero reads of Gate-3 relations and zero reserved metadata.
         self._completion_commands_enabled = completion_commands_enabled
@@ -361,6 +410,228 @@ class WorkspaceInstanceManager:
 
     async def expected_versions(self) -> set[str]:
         return expected_workspace_shas()
+
+    async def reconcile_idle_waits(self, instances: list[Instance]) -> dict[str, int]:
+        """Keep the idle episode of each waiting container job current.
+
+        Called once per tick with the full instance list. The jobs reconciled
+        are, with the switch on, the listed bound job workspaces without a
+        volume (a workspace with a volume gets no episode), and, switch on or
+        off, every job that holds a ``kubernetes`` episode, found with one
+        query: that ends the episode of a job whose Pod is gone, and after the
+        switch is turned off ends them all. With the switch off and no such
+        job, that query is all this does.
+
+        Each job is reconciled once, in its own transaction with a 2 s lock
+        timeout; a job whose row stays locked is left for the next tick, and
+        one failure does not stop the rest.
+        """
+        counts = {"entered": 0, "rebound": 0, "exited": 0}
+        if self._db is None:
+            return counts
+        job_ids: dict[UUID, None] = {}
+        if container_idle_release_enabled():
+            for inst in instances:
+                labels = inst.metadata.get("labels")
+                if (
+                    not isinstance(labels, dict)
+                    or not labels.get("srw/job-id")
+                    or "srw/thread-id" in labels
+                    or _is_stateless_thread_instance(inst)
+                    or not inst.bound_to
+                    or inst.metadata.get("bound_row_missing")
+                    or not inst.metadata.get("volume_ephemeral", True)
+                ):
+                    continue
+                try:
+                    job_ids[UUID(str(inst.bound_to))] = None
+                except ValueError:
+                    logger.debug("Idle wait: bound id %r is not a UUID", inst.bound_to)
+        try:
+            async with self._db.acquire() as conn:
+                holders = await conn.fetch(_CONTAINER_EPISODE_HOLDERS)
+        except Exception:
+            logger.exception("Idle wait: could not list the jobs with an episode")
+            holders = []
+        for row in holders:
+            job_ids.setdefault(UUID(str(row["id"])), None)
+        for job_id in job_ids:
+            try:
+                async with self._db.acquire() as conn:
+                    async with conn.transaction():
+                        await conn.execute("SET LOCAL lock_timeout = '2s'")
+                        outcome = await reconcile_container_job_wait_on_conn(
+                            conn, job_id=job_id
+                        )
+            except asyncpg.exceptions.LockNotAvailableError:
+                logger.info(
+                    "Idle wait: job %s stayed locked; left for the next tick", job_id
+                )
+                continue
+            except Exception:
+                logger.exception("Idle wait reconcile failed for job %s", job_id)
+                continue
+            if outcome in counts:
+                counts[outcome] += 1
+        return counts
+
+    async def continue_restores(self, instances: list[Instance]) -> int:
+        """Continue the restores nobody is waiting for.
+
+        Called once per tick, after ``reconcile_idle_waits``. A restore that
+        was started and then left (the person went away, the orchestrator
+        restarted) leaves the new Pod of an unfinished job with its restore
+        marker (``restore_required``) and a workspace status other than
+        ``suspended``: the wake continues ``ready``, ``restoring``,
+        ``created``, ``creating`` and ``pending``, and answers any other
+        status without a restore. Each such job is asked of the wake once, in
+        the background (``inline=False``): the tick never waits for a
+        restore. It stops after :data:`RESTORES_CONTINUED_PER_TICK`
+        ``WAKING`` answers; any other answer (``HELD``, ``RELEASING``, ...)
+        costs one row read and does not count.
+
+        Left alone: a ``suspended`` workspace (it stays asleep until someone
+        asks for the job), a finished job, a Session's or an unbound
+        workspace, and an unhealthy Pod. With automatic cleanup on
+        (``WORKSPACE_CLEANUP_RECONCILIATION_ENABLED``) the tick's unhealthy
+        delete takes that Pod back to sleep; with it off nothing deletes it,
+        and its restore is continued only when someone asks for the job.
+        Does not read ``CONTAINER_IDLE_RELEASE_ENABLED``. Without wake
+        dependencies it returns 0 before it reads anything. A failing wake is
+        logged and the next job is asked; nothing raises into the tick.
+        """
+        if self._wake_dependencies is None:
+            return 0
+        job_ids: dict[str, None] = {}
+        for inst in instances:
+            labels = inst.metadata.get("labels")
+            if (
+                not isinstance(labels, dict)
+                or not labels.get("srw/job-id")
+                or "srw/thread-id" in labels
+                or not inst.bound_to
+                or inst.metadata.get("bound_row_missing")
+                or inst.metadata.get("restore_required") is not True
+                or inst.metadata.get("workspace_status") == "suspended"
+                or inst.metadata.get("job_status") in _TERMINAL_JOB_STATUSES
+                or not await self.is_healthy(inst)
+            ):
+                continue
+            job_ids.setdefault(str(inst.bound_to), None)
+        continued = 0
+        for job_id in job_ids:
+            if continued >= RESTORES_CONTINUED_PER_TICK:
+                break
+            try:
+                result = await wake_job_workspace(
+                    job_id, dependencies=self._wake_dependencies, inline=False
+                )
+            except Exception:
+                logger.exception("Restore: the wake of job %s failed", job_id)
+                continue
+            if result.state is WakeState.WAKING:
+                continued += 1
+        return continued
+
+    def _idle_release_owns(self, inst: Instance) -> bool:
+        """Whether the container idle release, not the reaper, decides this Pod.
+
+        True with the switch on and a release service given, for a bound job
+        workspace (not a Session's) without a volume whose job has not ended
+        and whose row still exists. False before anything is read when the
+        switch is off or no service was given. A release record left on an
+        ended job makes no instance owned.
+        """
+        if self._idle_release is None or not container_idle_release_enabled():
+            return False
+        labels = inst.metadata.get("labels")
+        return bool(
+            isinstance(labels, dict)
+            and labels.get("srw/job-id")
+            and "srw/thread-id" not in labels
+            and inst.metadata.get("thread_status") is None
+            and not _is_stateless_thread_instance(inst)
+            and inst.bound_to
+            and inst.metadata.get("volume_ephemeral", True)
+            and inst.metadata.get("job_status") not in _TERMINAL_JOB_STATUSES
+            and not inst.metadata.get("bound_row_missing")
+        )
+
+    async def queue_idle_releases(self, instances: list[Instance]) -> int:
+        """Hand the waiting jobs whose wait has passed to the idle release.
+
+        Called once per tick after the per-instance loop. The candidates are
+        the owned instances of jobs in ``pending_review``,
+        ``waiting_for_reply`` or ``paused`` whose Pod is ``Running`` and has
+        an address, with no live shared child and no deferred completion
+        command (a Pod in any other phase is the unhealthy path's, or not up
+        yet). A Pod whose restore has not finished (``restore_required``) is
+        never a candidate; its restore is :meth:`continue_restores`' work.
+        One read-only query (:func:`due_idle_release_job_ids`) says
+        which of them get a turn and in which order; their ids are submitted
+        in that order until ``container_idle_release_max_per_tick()`` were
+        accepted. A refused submission (already queued, queue full) does not
+        count.
+
+        Returns how many were queued. With the switch off, no service or no
+        snapshot store it returns 0 before it reads anything; without a
+        candidate there is no query. A failing query or a raising submission
+        is logged once and ends the turn for this tick; nothing raises into
+        the tick. Only the queue is touched here: the worker runs the
+        releases.
+        """
+        if (
+            self._idle_release is None
+            or self._db is None
+            or not container_idle_release_enabled()
+            or self._snapshot is None
+            or not getattr(self._snapshot, "is_available", False)
+        ):
+            return 0
+        candidates: dict[str, None] = {}
+        for inst in instances:
+            if not self._idle_release_owns(inst):
+                continue
+            if (
+                inst.metadata.get("job_status") not in _IDLE_RELEASE_JOB_STATUSES
+                or inst.metadata.get("pod_phase") != "Running"
+                or not inst.metadata.get("pod_ip")
+                or inst.metadata.get("has_live_shared_child")
+                or inst.metadata.get("completion_lifecycle_deferred")
+                or inst.metadata.get("restore_required") is True
+            ):
+                continue
+            candidates.setdefault(str(inst.bound_to), None)
+        if not candidates:
+            return 0
+        try:
+            due = await due_idle_release_job_ids(
+                self._db,
+                job_ids=list(candidates),
+                wait_seconds=container_idle_wait_seconds(),
+            )
+        except Exception:
+            logger.exception(
+                "Idle release: could not read which waiting jobs are due; "
+                "nothing queued this tick"
+            )
+            return 0
+        limit = container_idle_release_max_per_tick()
+        queued = 0
+        for job_id in due:
+            if queued >= limit:
+                break
+            try:
+                accepted = self._idle_release.submit(job_id)
+            except Exception:
+                logger.exception(
+                    "Idle release: job %s could not be queued; no more this tick",
+                    job_id,
+                )
+                break
+            if accepted:
+                queued += 1
+        return queued
 
     async def list_instances(self) -> list[Instance]:
         if not self._provisioner_ready():
@@ -429,6 +700,11 @@ class WorkspaceInstanceManager:
                             ctx = {}
                     ws_ctx = ctx.get("workspace_container") or {}
                     metadata["workspace_status"] = ws_ctx.get("status")
+                    # A Pod whose restore marker is set is being restored (or
+                    # its restore failed): it holds only part of the home.
+                    metadata["restore_required"] = (
+                        ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+                    )
                     metadata["pod_ip"] = ws_ctx.get("pod_ip")
                     metadata["snapshot_attempts"] = ws_ctx.get("snapshot_attempts") or 0
                     snap = ctx.get("snapshot") or {}
@@ -563,8 +839,24 @@ class WorkspaceInstanceManager:
         parent's pod) is never reapable, regardless of the parent's own status —
         reaping would strand the child. See ``_live_shared_child_exists`` and
         knowledge-base/knowledge/issues/reviewing_parent_pod_reaped_under_critic.md.
+
+        A workspace the container idle release owns (``_idle_release_owns``)
+        is never reapable: the release saves it and lets its Pod go.
+
+        The Pod of an unfinished job whose restore marker is set
+        (``restore_required``) is never reapable, whatever the release
+        switch: it holds only part of the home, and the restore (or a
+        Resume after a held one) continues into it. A finished job's Pod is
+        reapable as before.
         """
         if _is_stateless_thread_instance(inst):
+            return False
+        if (
+            inst.metadata.get("restore_required") is True
+            and inst.metadata.get("job_status") not in _TERMINAL_JOB_STATUSES
+        ):
+            return False
+        if self._idle_release_owns(inst):
             return False
         if inst.metadata.get("completion_lifecycle_deferred"):
             return False
@@ -1060,14 +1352,28 @@ class WorkspaceInstanceManager:
         if isinstance(permit, LifecycleActionPermit):
             permit.complete()
 
-    async def give_up(self, inst: Instance, grace_s: int) -> bool | None:
+    def _unfinished_without_volume(self, inst: Instance) -> bool:
+        """The pod holds the only copy of work that is not finished.
+
+        True when the owner is not terminal, the pod's storage is ephemeral
+        (``emptyDir``) and the owner's row still exists. Deleting such a pod
+        destroys unsaved work, so ``give_up`` refuses it."""
+        return (
+            not self._is_terminal(inst)
+            and bool(inst.metadata.get("volume_ephemeral", True))
+            and not inst.metadata.get("bound_row_missing")
+        )
+
+    async def give_up(self, inst: Instance, grace_s: int) -> bool:
         """Escape hatch: dirty + unreachable + attempts exhausted.
 
         Returns False when nothing was deleted (no claim, refused admission, an
-        unsettled cleanup), True once the exact runtime was deleted, and None
-        on the flag-off legacy path, which does not report.
+        unsettled cleanup, or an unfinished workspace without a volume) and
+        True once the exact runtime was deleted.
 
-        Ephemeral storage → delete the pod (state already unrecoverable).
+        Ephemeral storage → delete the pod only when its owner is finished or
+        gone. An unfinished owner on ephemeral storage is kept: the pod is the
+        only copy of the work, so nothing is deleted and False is returned.
         PVC-backed + non-terminal → recreate the pod against the same PVC so the
         volume reattaches; the PVC is NOT deleted. PVC-backed + terminal → do
         NOT recreate: for a finished job the ``delete`` call below reclaimed the
@@ -1082,17 +1388,25 @@ class WorkspaceInstanceManager:
         """
         if self._completion_lifecycle is None:
             if _is_stateless_thread_instance(inst):
-                return None
+                return False
             bound = inst.bound_to
             if not bound:
-                return None
+                return False
             labels = inst.metadata.get("labels") or {}
             owner = (
                 WorkspaceOwner.session(bound)
                 if "srw/thread-id" in labels
                 else WorkspaceOwner.job(bound)
             )
-            await self.delete(inst, grace_s)
+            if self._unfinished_without_volume(inst):
+                logger.info(
+                    "give_up for %s: unfinished workspace without a volume; "
+                    "nothing deleted",
+                    inst.id,
+                )
+                return False
+            if not await self._delete_owned(inst, grace_s):
+                return False
             if not self._is_terminal(inst) and not inst.metadata.get(
                 "volume_ephemeral", True
             ):
@@ -1102,10 +1416,10 @@ class WorkspaceInstanceManager:
                     else:
                         await self._provisioner.create_workspace(owner)
                 except SessionWorkspaceObservationYielded:
-                    return None
+                    return True
                 except Exception:
                     logger.exception("PVC give_up recreate failed for %s", inst.id)
-            return None
+            return True
 
         async with self._action_scope(inst, source="give_up") as (permit, _owns):
             if not permit.local or _is_stateless_thread_instance(inst):
@@ -1119,6 +1433,17 @@ class WorkspaceInstanceManager:
                 if "srw/thread-id" in labels
                 else WorkspaceOwner.job(bound)
             )
+            if self._unfinished_without_volume(inst):
+                logger.info(
+                    "give_up for %s: unfinished workspace without a volume; "
+                    "nothing deleted",
+                    inst.id,
+                )
+                # No I/O ran and the decision came from the listing's metadata,
+                # so the claim is settled: release it rather than hold the job's
+                # controls until the lease expires.
+                permit.complete()
+                return False
             if not await self._permit_external(permit):
                 return False
             if not await self._delete_owned(inst, grace_s):
@@ -1342,12 +1667,20 @@ class WorkspaceInstanceManager:
             return False
 
         runtime_incarnation = str(listed_runtime)
+        unfinished = not self._is_terminal(inst)
+        # The Pod of a restore was never worked in: what a restore needs is
+        # the archive its marker stands for, whatever the snapshot record
+        # says (a stopped capture leaves it `capturing`). It goes back to
+        # sleep with the marker; `deleted` with the marker could not be woken.
         target_disposition = (
             "suspended"
-            if (
-                not self._is_terminal(inst)
-                and inst.metadata.get("volume_ephemeral", True)
-                and inst.metadata.get("snapshot_status") == "available"
+            if unfinished
+            and (
+                inst.metadata.get("restore_required") is True
+                or (
+                    inst.metadata.get("volume_ephemeral", True)
+                    and inst.metadata.get("snapshot_status") == "available"
+                )
             )
             else "deleted"
         )
@@ -1366,6 +1699,12 @@ class WorkspaceInstanceManager:
                 snapshot_restore_required=(target_disposition == "suspended"),
                 allow_orphan=bool(inst.metadata.get("bound_row_missing")),
                 admission_source="automatic",
+                **(
+                    {"require_idle_owner": True}
+                    if owner.kind == "job"
+                    and inst.metadata.get("_lifecycle_action_source") == "reap"
+                    else {}
+                ),
             )
             if not isinstance(intent, dict):
                 logger.info(
@@ -1386,6 +1725,7 @@ class WorkspaceInstanceManager:
                     owner,
                     expected_runtime_incarnation=runtime_incarnation,
                     intent_generation=int(intent["intent_generation"]),
+                    respect_job_end_hold=True,
                 )
             if isinstance(
                 permit, LifecycleActionPermit
@@ -1480,6 +1820,7 @@ class WorkspaceInstanceManager:
                 owner,
                 expected_runtime_incarnation=runtime,
                 intent_generation=int(intent["intent_generation"]),
+                respect_job_end_hold=True,
             )
             if permit is not None and not await self._permit_external(permit):
                 return False
@@ -1809,19 +2150,21 @@ class WorkspaceInstanceManager:
     ) -> bool:
         """True if a non-terminal child job shares this parent's workspace pod.
 
-        A critic verification subjob inherits the parent's ``workspace_container``
-        at spawn (``_trigger_verification_on_complete`` copies it) and SSHes into
-        the *parent's* pod instead of getting its own. While such a child is
-        alive, reaping the parent pod strands it (headless Service with zero
-        endpoints → NXDOMAIN), which is the P0 bug. Match on the inherited
-        ``pod_name`` — stable (unlike ``pod_ip``, which churns on restore) and
-        exact: the critic's copy equals this pod's name, whereas a delegation
-        child (which gets its own pod) does not, so the guard stays narrow.
+        Scholars and critics carry ``inherits_parent_workspace`` and no
+        ``workspace_container`` of their own: the dispatch resolves the
+        parent's workspace for them, and they SSH into the *parent's* pod
+        instead of getting their own. While such a child is alive, reaping the
+        parent pod strands it (headless Service with zero endpoints →
+        NXDOMAIN), which is the P0 bug. A child is matched by that flag, which
+        needs no pod name, or by its own workspace record naming this pod
+        (``pod_name`` — stable, unlike ``pod_ip``, which churns on restore, and
+        exact). A delegation child gets its own pod and its record names that
+        one, so the guard stays narrow.
 
         Fail-safe: on a DB error, assume a child is present (do not reap) —
         mirrors ``reap_orphans``' "DB error → don't delete" stance.
         """
-        if self._db is None or not pod_name:
+        if self._db is None:
             return False
         try:
             async with self._db.acquire() as conn:
@@ -1832,11 +2175,15 @@ class WorkspaceInstanceManager:
                             SELECT 1 FROM jobs
                             WHERE parent_job_id = $1::uuid
                               AND status NOT IN ('completed', 'failed', 'cancelled')
-                              AND context->'workspace_container'->>'pod_name' = $2
+                              AND (
+                                context->>'inherits_parent_workspace' = 'true'
+                                OR context->'workspace_container'->>'pod_name'
+                                   = $2::text
+                              )
                         )
                         """,
                         parent_job_id,
-                        pod_name,
+                        pod_name or None,
                     )
                 )
         except Exception:

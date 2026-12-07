@@ -218,6 +218,43 @@ async def test_a_schema_error_names_its_json_path_and_writes_nothing(root, sent)
 
 
 @pytest.mark.asyncio
+async def test_one_value_where_the_schema_lists_them_is_written_as_a_list(root, sent):
+    """Demo take 4: Opus sent ``highlight_x: "Jun 26"`` and was refused on
+    camera; the chart page now draws it."""
+    data = {**DATA, "highlight_x": "Jun"}
+
+    result = await _fill(_context(root), template=TEMPLATE, data=data)
+
+    assert result["page_written"] == PAGE
+    assert _slot_json((root / PAGE).read_text())["highlight_x"] == ["Jun"]
+    assert data["highlight_x"] == "Jun"  # the caller's data is not changed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [{"at": "Jun"}, None])
+async def test_a_value_that_is_no_item_of_the_list_is_still_refused(root, sent, value):
+    result = await _fill(
+        _context(root), template=TEMPLATE, data={**DATA, "highlight_x": value}
+    )
+
+    assert result.startswith("Error:")
+    assert "data.highlight_x" in result
+    assert not (root / PAGE).exists() and sent == []
+
+
+def test_wrapping_follows_the_schema_into_a_single_series():
+    schema = json.loads((CHARTS / "templates" / "chart.schema.json").read_text())
+    data = {**DATA, "x": "Jun", "series": {"name": "Lunch", "values": 27.9}}
+
+    wrapped = data_slot.wrap_single_values(data, schema)
+
+    assert wrapped["x"] == ["Jun"]
+    assert wrapped["series"] == [{"name": "Lunch", "values": [27.9]}]
+    assert data_slot.validate_data(wrapped, schema) == []
+    assert data["series"] == {"name": "Lunch", "values": 27.9}
+
+
+@pytest.mark.asyncio
 async def test_unequal_lengths_are_reported_with_both_paths(root, sent):
     bad = {**DATA, "series": [{"name": "Lunch", "values": [1, 2, 3]}]}
 

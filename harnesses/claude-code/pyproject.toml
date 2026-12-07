@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "srw-claude-code-harness"
 description = "SRW Claude Code harness: runs Claude Code against an SRW workspace over SSH"
-license = "FSL-1.1-ALv2"
+license = "Apache-2.0"
 requires-python = ">=3.12"
 dynamic = ["version"]
 # The image installs the pinned requirements.txt first and this package with

@@ -31,6 +31,7 @@ import hashlib
 import logging
 import os
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -54,6 +55,11 @@ LOCK_ID = 0x5352575F4D4947  # "SRW_MIG" packed into int64.
 # this one serializes each non-transactional operation through its ledger write.
 NOTX_LOCK_ID = 0x5352575F4E5458  # "SRW_NOTX" packed into int64.
 NOTX_SUFFIX = ".notx.sql"
+# Client timeout of each statement (the clean-up and the build) of a concurrent
+# index recovery that is not required. Such a build waits for every transaction
+# that was already open; past this limit the orchestrator starts without the
+# index and builds it at its next start.
+OPTIONAL_INDEX_STATEMENT_TIMEOUT_S = 20.0
 MAINTENANCE_GATES_ENV = "MIGRATION_MAINTENANCE_GATES"
 _MAINTENANCE_GATE_RE = re.compile(
     r"^--[ \t]*maintenance-gate:[ \t]*([a-z0-9][a-z0-9-]*)[ \t]*$",
@@ -109,6 +115,11 @@ class DryRunRollback(Exception):
 
 def _checksum(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _failure_text(exc: BaseException) -> str:
+    """Return the error for a failed ledger row; a client timeout has no text."""
+    return str(exc) or type(exc).__name__
 
 
 def _is_notx(path: Path) -> bool:
@@ -727,7 +738,7 @@ def _is_expected_concurrent_index(
     if state is None:
         return False
     return (
-        state["indisunique"]
+        state["indisunique"] == recovery.unique
         and state["indisvalid"]
         and state["indisready"]
         and state["indislive"]
@@ -773,15 +784,27 @@ async def _run_concurrent_index_recovery(
     recovery: ConcurrentIndexRecovery,
 ) -> None:
     """Converge one explicitly reviewed concurrent-index migration."""
-    cleanup_path = await _require_applied_recovery_dependency(
-        conn,
-        path.parent,
-        recovery.cleanup_filename,
+    cleanup_path = (
+        await _require_applied_recovery_dependency(
+            conn,
+            path.parent,
+            recovery.cleanup_filename,
+        )
+        if recovery.cleanup_filename is not None
+        else None
     )
-    replay_path = await _require_applied_recovery_dependency(
-        conn,
-        path.parent,
-        recovery.replay_filename,
+    replay_path = (
+        await _require_applied_recovery_dependency(
+            conn,
+            path.parent,
+            recovery.replay_filename,
+        )
+        if recovery.replay_filename is not None
+        else None
+    )
+    # None keeps the connection's own command timeout for a required index.
+    statement_timeout = (
+        None if recovery.required else OPTIONAL_INDEX_STATEMENT_TIMEOUT_S
     )
 
     state = await _concurrent_index_state(conn, recovery)
@@ -791,26 +814,36 @@ async def _run_concurrent_index_recovery(
             recovery.index_name,
             path.name,
         )
-        await conn.execute(cleanup_path.read_text())
-        if await _concurrent_index_state(conn, recovery) is not None:
-            raise RuntimeError(
-                f"{cleanup_path.name} did not remove {recovery.index_name}"
+        if cleanup_path is not None:
+            cleanup_name = cleanup_path.name
+            cleanup_sql = cleanup_path.read_text()
+        else:
+            # Built from the registry's validated plain identifier only,
+            # never from the migration's SQL text.
+            cleanup_name = "DROP INDEX CONCURRENTLY"
+            cleanup_sql = (
+                f"DROP INDEX CONCURRENTLY IF EXISTS public.{recovery.index_name}"
             )
+        await conn.execute(cleanup_sql, timeout=statement_timeout)
+        if await _concurrent_index_state(conn, recovery) is not None:
+            raise RuntimeError(f"{cleanup_name} did not remove {recovery.index_name}")
 
-    # Re-run the reviewed, replay-safe dedupe immediately before the build.
-    # This closes the ordinary retry gap where new duplicates appeared after
-    # 0130 was ledgered but before a prior concurrent build completed.
-    await conn.execute(replay_path.read_text())
+    if replay_path is not None:
+        # Re-run the reviewed, replay-safe dedupe immediately before the build.
+        # This closes the ordinary retry gap where new duplicates appeared
+        # after 0130 was ledgered but before a prior concurrent build completed.
+        await conn.execute(replay_path.read_text())
 
     state = await _concurrent_index_state(conn, recovery)
     if state is None:
         # Execute the immutable migration bytes, not reconstructed DDL.
-        await conn.execute(path.read_text())
+        await conn.execute(path.read_text(), timeout=statement_timeout)
         state = await _concurrent_index_state(conn, recovery)
 
     if not _is_expected_concurrent_index(state, recovery):
+        uniqueness = "unique, " if recovery.unique else "non-unique, "
         raise RuntimeError(
-            f"{path.name} did not produce a unique, valid, ready, live "
+            f"{path.name} did not produce a {uniqueness}valid, ready, live "
             f"{recovery.index_name} with the reviewed shape"
         )
 
@@ -827,7 +860,9 @@ async def run_migrations(
         RuntimeError: dirty row, checksum drift, missing applied file, or
             duplicate prefixes on disk.
         Exception: re-raised from the failing migration after recording the
-            failure on the dirty row.
+            failure on the dirty row. A registered index that is not required
+            is the exception: its failure is recorded, logged as a warning and
+            skipped, and the next run tries it again.
     """
     files = discover(migrations_dir)
     if not files:
@@ -1025,7 +1060,7 @@ async def run_migrations(
                             path.name,
                             _checksum(sql),
                             ms,
-                            str(exc),
+                            _failure_text(exc),
                         )
                         raise
                     ms = int((time.monotonic() - t0) * 1000)
@@ -1099,14 +1134,25 @@ async def run_migrations(
                         await _run_concurrent_index_recovery(conn, path, recovery)
                 except Exception as exc:
                     ms = int((time.monotonic() - t0) * 1000)
+                    error = _failure_text(exc)
                     await _record_failure_on_connection(
                         conn,
                         path.name,
                         checksum,
                         ms,
-                        str(exc),
+                        error,
                     )
-                    raise
+                    if recovery is None or recovery.required:
+                        raise
+                    # The index only makes a query faster. Its failed row is
+                    # an explicit recovery contract: the next run retries it.
+                    log.warning(
+                        "Index %s could not be built now (%s). The orchestrator "
+                        "starts without it and tries again at its next start.",
+                        recovery.index_name,
+                        error,
+                    )
+                    continue
                 ms = int((time.monotonic() - t0) * 1000)
                 await _record_success_on_connection(
                     conn,
@@ -1121,11 +1167,28 @@ async def run_migrations(
                 )
 
 
+async def _failed_migration_rows(pool: asyncpg.Pool) -> list[asyncpg.Record]:
+    """Return the ledger rows that are still recorded as failed."""
+    async with pool.acquire() as conn:
+        if await conn.fetchval(
+            "SELECT pg_catalog.to_regclass('public.schema_migrations') IS NULL"
+        ):
+            return []
+        return await conn.fetch(
+            "SELECT filename, error FROM public.schema_migrations "
+            "WHERE success = FALSE ORDER BY filename"
+        )
+
+
 async def _main() -> int:
     """Entrypoint for ``python -m orchestrator.database.migrate``.
 
-    Used by CI for the dry-run gate and for ad-hoc local runs against a
-    DATABASE_URL. The orchestrator itself drives the runner via lifespan.
+    Used by CI for the dry-run gate and the real apply, by
+    ``scripts/schema-snapshot.sh`` and for ad-hoc local runs against a
+    DATABASE_URL. The orchestrator itself drives the runner via lifespan and
+    starts past a failed index that is not required; this command exits 1
+    after a real run while any migration is still recorded as failed, so that
+    CI and the schema snapshot do not pass a broken migration.
     """
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -1161,9 +1224,15 @@ async def _main() -> int:
     pool = await asyncpg.create_pool(args.database_url, min_size=1, max_size=2)
     try:
         await run_migrations(pool, Path(args.dir), dry_run=args.dry_run)
+        failed = [] if args.dry_run else await _failed_migration_rows(pool)
     finally:
         await pool.close()
-    return 0
+    for row in failed:
+        print(
+            f"migration {row['filename']} is recorded as failed: {row['error']}",
+            file=sys.stderr,
+        )
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

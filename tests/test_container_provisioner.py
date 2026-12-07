@@ -16,11 +16,40 @@ import pytest
 from kubernetes.client.exceptions import ApiException
 from urllib3.exceptions import ProtocolError
 
+from orchestrator.services.job_workspace_quiesce import QuiesceResult
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
 
 _TEST_POD_UID = "11111111-1111-4111-8111-111111111111"
 _TEST_RESOURCE_UID = "22222222-2222-4222-8222-222222222222"
+
+
+class _QuiesceRecorder:
+    """The job-end quiesce as the teardown sees it; no SSH."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+        self.result = QuiesceResult(True, "ok", 0)
+        # Shared with other recorders when a test pins an order.
+        self.events: list[str] = []
+
+    async def __call__(self, *, host, port, host_key_fingerprint, **_kwargs):
+        self.calls.append(
+            {"host": host, "port": port, "host_key_fingerprint": host_key_fingerprint}
+        )
+        self.events.append("quiesce")
+        return self.result
+
+
+@pytest.fixture(autouse=True)
+def job_end_quiesce(monkeypatch):
+    """No test here runs the real quiesce, its program or its remote command."""
+    recorder = _QuiesceRecorder()
+    monkeypatch.setattr(
+        "orchestrator.services.container_provisioner.quiesce_job_workspace",
+        recorder,
+    )
+    yield recorder
 
 
 @pytest.mark.asyncio
@@ -1452,6 +1481,74 @@ class TestWorkspacePodAuthority:
         )
 
 
+class TestReadWorkspacePod:
+    """``read_workspace_pod`` reads the owner's Pod by name, as the
+    attestation does, and reports its UID, phase and deletion; a missing Pod
+    is None and every other failure of the read is raised."""
+
+    RUNTIME = "22222222-2222-4222-8222-222222222222"
+
+    @staticmethod
+    def _provisioner():
+        from orchestrator.services.container_provisioner import ContainerProvisioner
+
+        provisioner = ContainerProvisioner()
+        provisioner._k8s_available = True
+        provisioner._core_api = MagicMock()
+        provisioner._namespace = "srw"
+        return provisioner
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("phase", "deleted"), [("Pending", None), ("Failed", "2026-12-02T10:00:00Z")]
+    )
+    async def test_the_pod_is_described(self, phase, deleted):
+        from orchestrator.services.container_provisioner import (
+            WorkspacePodObservation,
+        )
+
+        provisioner = self._provisioner()
+        provisioner._core_api.read_namespaced_pod.return_value = SimpleNamespace(
+            metadata=SimpleNamespace(uid=self.RUNTIME, deletion_timestamp=deleted),
+            status=SimpleNamespace(phase=phase),
+        )
+        owner = WorkspaceOwner.job("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+
+        assert await provisioner.read_workspace_pod(owner) == (
+            WorkspacePodObservation(
+                runtime_incarnation=self.RUNTIME,
+                phase=phase,
+                terminating=deleted is not None,
+            )
+        )
+        provisioner._core_api.read_namespaced_pod.assert_called_once_with(
+            name=owner.pod_name, namespace="srw", _request_timeout=(5, 30)
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_missing_pod_is_none(self):
+        provisioner = self._provisioner()
+        provisioner._core_api.read_namespaced_pod.side_effect = ApiException(status=404)
+
+        assert (
+            await provisioner.read_workspace_pod(WorkspaceOwner.job(str(uuid4())))
+            is None
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [ApiException(status=500), ProtocolError("connection aborted"), TimeoutError()],
+        ids=["api", "transport", "time-out"],
+    )
+    async def test_a_failed_read_is_raised(self, failure):
+        provisioner = self._provisioner()
+        provisioner._core_api.read_namespaced_pod.side_effect = failure
+
+        with pytest.raises(type(failure)):
+            await provisioner.read_workspace_pod(WorkspaceOwner.job(str(uuid4())))
+
+
 class TestReleaseWorkspace:
     """Owner-keyed release_workspace: snapshot (if ready) then delete pod, and —
     only when the caller says the work is truly over — its PVC."""
@@ -2812,6 +2909,95 @@ async def test_automatic_cleanup_inventory_failure_precedes_cancellation():
     provisioner.request_workspace_creation_cancellation.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_refused_idle_cleanup_does_not_request_earlier_creation_cancellation():
+    from orchestrator.services.container_provisioner import ContainerProvisioner
+
+    class IdleRefusalDB:
+        idle_precondition = False
+
+        async def managed_repository_workspace_cleanup_activation_inventory(self):
+            return {"safe": True}
+
+        async def prepare_managed_repository_workspace_cleanup_intent(
+            self, _owner, **kwargs
+        ):
+            self.idle_precondition = kwargs.get("require_idle_owner", False)
+            return None
+
+    provisioner = ContainerProvisioner()
+    provisioner._db = IdleRefusalDB()
+    provisioner._k8s_available = True
+    provisioner._workspace_cleanup_reconciliation_enabled = True
+    provisioner.request_workspace_creation_cancellation = AsyncMock(return_value=None)
+    assert (
+        await provisioner.prepare_workspace_cleanup_intent(
+            WorkspaceOwner.job("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+            expected_runtime_incarnation="11111111-1111-4111-8111-111111111111",
+            target_disposition="deleted",
+            reclaim_shared_resources=False,
+            admission_source="automatic",
+            require_idle_owner=True,
+        )
+        is None
+    )
+    assert provisioner._db.idle_precondition is True
+    provisioner.request_workspace_creation_cancellation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_idle_release_settle_is_answered_only_by_the_database_fence():
+    from orchestrator.services.container_provisioner import ContainerProvisioner
+
+    release = ("33333333-3333-4333-8333-333333333333", 4)
+
+    class FencedDB:
+        fence = "not asked"
+
+        async def get_managed_repository_workspace_cleanup_intent(
+            self, _owner, **_kwargs
+        ):
+            # An earlier captured intent for the same Pod and disposition.
+            return {
+                "id": "earlier",
+                "resources_captured_at": "2026-12-02T00:00:00+00:00",
+                "target_disposition": "suspended",
+                "reclaim_shared_resources": False,
+            }
+
+        async def prepare_managed_repository_workspace_cleanup_intent(
+            self, _owner, **kwargs
+        ):
+            self.fence = kwargs.get("expected_idle_release")
+            return None
+
+    provisioner = ContainerProvisioner()
+    provisioner._db = FencedDB()
+    provisioner._k8s_available = True
+    provisioner.request_workspace_creation_cancellation = AsyncMock(return_value=None)
+    arguments = {
+        "expected_runtime_incarnation": _TEST_POD_UID,
+        "target_disposition": "suspended",
+        "reclaim_shared_resources": False,
+    }
+    owner = WorkspaceOwner.job("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+
+    # Without the fence the earlier intent is answered at once.
+    earlier = await provisioner.prepare_workspace_cleanup_intent(owner, **arguments)
+    assert earlier["id"] == "earlier"
+    assert provisioner._db.fence == "not asked"
+
+    # With it, the database decides, and no creation is cancelled before.
+    assert (
+        await provisioner.prepare_workspace_cleanup_intent(
+            owner, **arguments, expected_idle_release=release
+        )
+        is None
+    )
+    assert provisioner._db.fence == release
+    provisioner.request_workspace_creation_cancellation.assert_not_awaited()
+
+
 class _PerOwnerInventoryDB:
     """Inventory with legacy rows elsewhere plus the per-owner query."""
 
@@ -2971,6 +3157,7 @@ async def test_dark_reconciler_finishes_every_committed_generation():
     assert cleanup_call.kwargs == {
         "expected_runtime_incarnation": runtime,
         "intent_generation": 1,
+        "respect_job_end_hold": True,
     }
 
 
@@ -3175,6 +3362,533 @@ class TestCreateWorkspace:
             call.args[1].get("status") == "failed"
             for call in provisioner._db.merge_workspace_container_context.call_args_list
         )
+
+
+_SAVED_THREAD = "66666666-7777-4888-8999-aaaaaaaaaaaa"
+_SAVED_GENERATION = "11111111-2222-4333-8444-555555555555"
+_SAVED_RESERVATION = "33333333-3333-4333-8333-333333333333"
+
+
+class _SavedWorkspaceDB:
+    """The three records a Session's saved workspace is read from."""
+
+    def __init__(self, *, predecessor=None, metadata=None, retained=None):
+        self.predecessor = predecessor
+        self.thread = {"metadata": metadata or {}}
+        self.retained = retained
+        self.reads = []
+
+    async def get_stateless_thread_workspace_restore_predecessor(
+        self, thread_id, *, generation
+    ):
+        self.reads.append(("predecessor", thread_id, generation))
+        return self.predecessor
+
+    async def get_thread(self, thread_id):
+        self.reads.append(("thread", thread_id))
+        return self.thread
+
+    async def get_retained_initial_workspace_storage(self, thread_id):
+        self.reads.append(("retained", thread_id))
+        return self.retained
+
+
+_SAVED_JOB = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+_SAVED_RUNTIME = "44444444-5555-4666-8777-888888888888"
+_SAVED_SUSPENSION = "55555555-6666-4777-8888-999999999999"
+_HELD_JOB_WORKSPACE = {
+    "status": "deleted",
+    "provisioner": "k8s",
+    "_runtime_incarnation": _SAVED_RUNTIME,
+    "recovery_cleanup": {"phase": "settled"},
+}
+_LET_GO_JOB_WORKSPACE = {
+    "status": "deleted",
+    "provisioner": "k8s",
+    "_runtime_incarnation": _SAVED_RUNTIME,
+}
+_SUSPENSION_READ = (
+    "intent_by_id",
+    _SAVED_SUSPENSION,
+    _SAVED_JOB,
+    "job",
+    "workspace_container",
+)
+_JOB_READ = ("job", _SAVED_JOB)
+_RECOVERY_STORAGE_READ = ("recovery_storage", _SAVED_JOB)
+_LET_GO_INTENT_READ = (
+    "intent",
+    _SAVED_JOB,
+    "job",
+    "workspace_container",
+    _SAVED_RUNTIME,
+)
+
+
+def _cleanup_intent(*, pvc_uid, policy="preserve", settled=True):
+    """A cleanup intent's fields that say whether it counts."""
+    return {
+        "resource_policy": policy,
+        "result_kind": "settled" if settled else None,
+        "settled_at": "2026-12-07T00:00:00+00:00" if settled else None,
+        "pvc_uid": pvc_uid,
+    }
+
+
+class _SavedJobWorkspaceDB:
+    """The records a job's saved workspace is read from."""
+
+    def __init__(
+        self, *, intent=None, workspace=None, storage=None, context_as_text=False
+    ):
+        context = {} if workspace is None else {"workspace_container": workspace}
+        self.job = {
+            "id": _SAVED_JOB,
+            "status": "paused",
+            "context": json.dumps(context) if context_as_text else context,
+        }
+        self.intent = intent
+        self.storage = storage
+        self.reads = []
+
+    async def get_managed_repository_workspace_cleanup_intent_by_id(
+        self, intent_id, *, owner_id, owner_kind, scope
+    ):
+        self.reads.append(("intent_by_id", intent_id, owner_id, owner_kind, scope))
+        return self.intent
+
+    async def get_job(self, job_id):
+        self.reads.append(("job", job_id))
+        return self.job
+
+    async def get_workspace_recovery_storage(self, job_id):
+        self.reads.append(("recovery_storage", job_id))
+        return self.storage
+
+    async def get_managed_repository_workspace_cleanup_intent(
+        self,
+        owner_id,
+        *,
+        owner_kind,
+        scope,
+        runtime_incarnation,
+        intent_generation=None,
+    ):
+        self.reads.append(("intent", owner_id, owner_kind, scope, runtime_incarnation))
+        return self.intent
+
+
+class TestRecreatedWorkspaceVolume:
+    """A workspace that is brought back gets the kind of storage it was saved
+    with; workspace.pvcEnabled decides only for a new workspace."""
+
+    @staticmethod
+    def _provisioner(monkeypatch, *, pvc_enabled, db=None):
+        from orchestrator.services.container_provisioner import ContainerProvisioner
+        from tests.test_sandbox_workspace_provisioner import stub_plan_inputs
+
+        provisioner = ContainerProvisioner()
+        provisioner._pvc_enabled = pvc_enabled
+        provisioner._storage_class = "test-storage"
+        provisioner._pvc_size = "10Gi"
+        provisioner._db = db
+        stub_plan_inputs(monkeypatch, provisioner)
+        return provisioner
+
+    @staticmethod
+    def _profile():
+        from orchestrator.services.sandbox_workspace_settings import (
+            SandboxPodProfile,
+        )
+
+        return SandboxPodProfile(
+            image="registry.example/team/workspace:1",
+            cpu="500m",
+            memory="1Gi",
+            cpu_limit="2000m",
+            memory_limit="4Gi",
+            pull_policy=None,
+            storage=None,
+            fuse_enabled=False,
+            fuse_privileged=False,
+            templated=False,
+        )
+
+    @pytest.mark.asyncio
+    async def test_creation_plan_takes_the_given_volume_over_the_setting(
+        self, monkeypatch
+    ):
+        owner = WorkspaceOwner.session(_SAVED_THREAD)
+
+        async def plan(*, setting, pvc_enabled):
+            provisioner = self._provisioner(monkeypatch, pvc_enabled=setting)
+            return await provisioner._workspace_creation_plan(
+                owner,
+                profile=self._profile(),
+                stateless_creation_generation=_SAVED_GENERATION,
+                pvc_enabled=pvc_enabled,
+            )
+
+        volume_with_setting_off = await plan(setting=False, pvc_enabled=True)
+        no_volume_with_setting_on = await plan(setting=True, pvc_enabled=False)
+        assert volume_with_setting_off["pvc"] == {
+            "enabled": True,
+            "size": "10Gi",
+            "storage_class": "test-storage",
+        }
+        assert no_volume_with_setting_on["pvc"] == {
+            "enabled": False,
+            "size": None,
+            "storage_class": None,
+        }
+        # A workspace's plan is the same under either setting, so a creation
+        # continued after the setting changed keeps its reservation's digest.
+        assert (
+            volume_with_setting_off["digest"]
+            == (await plan(setting=True, pvc_enabled=None))["digest"]
+        )
+        assert (
+            no_volume_with_setting_on["digest"]
+            == (await plan(setting=False, pvc_enabled=None))["digest"]
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("owner_kind", "operation_kind", "generation", "db", "expected"),
+        [
+            pytest.param(
+                "session",
+                "restore",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(predecessor={"pvc_uid": _TEST_RESOURCE_UID}),
+                True,
+                id="restore-predecessor-with-a-volume",
+            ),
+            pytest.param(
+                "session",
+                "restore",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(predecessor={"pvc_uid": None}),
+                False,
+                id="restore-predecessor-without-a-volume",
+            ),
+            pytest.param(
+                "session",
+                "restore",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(predecessor=None),
+                None,
+                id="restore-without-a-predecessor",
+            ),
+            pytest.param(
+                "session",
+                "create",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(
+                    metadata={
+                        "_workspace_binding": {
+                            "backing_id": (
+                                f"k8s-pvc:agent-workspaces:{_TEST_RESOURCE_UID}"
+                            )
+                        }
+                    }
+                ),
+                True,
+                id="create-bound-to-a-claim",
+            ),
+            pytest.param(
+                "session",
+                "create",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(
+                    metadata={
+                        "_workspace_binding": {
+                            "backing_id": (f"k8s-pod:agent-workspaces:{_TEST_POD_UID}")
+                        }
+                    }
+                ),
+                False,
+                id="create-bound-to-a-pod",
+            ),
+            pytest.param(
+                "session",
+                "create",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(
+                    metadata={
+                        "workspace_container": {
+                            "status": "deleted",
+                            "_creation_reservation_id": _SAVED_RESERVATION,
+                        }
+                    },
+                    retained={"pvc_uid": _TEST_RESOURCE_UID},
+                ),
+                True,
+                id="create-retained-initial-with-a-volume",
+            ),
+            pytest.param(
+                "session",
+                "create",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(
+                    metadata={
+                        "workspace_container": {
+                            "status": "deleted",
+                            "_creation_reservation_id": _SAVED_RESERVATION,
+                        }
+                    },
+                    retained={"pvc_uid": None},
+                ),
+                False,
+                id="create-retained-initial-without-a-volume",
+            ),
+            pytest.param(
+                "session",
+                "create",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(
+                    metadata={"workspace_container": {"status": "pending"}},
+                    retained={"pvc_uid": _TEST_RESOURCE_UID},
+                ),
+                None,
+                id="create-new-session",
+            ),
+            pytest.param(
+                "session",
+                "restore",
+                None,
+                lambda: _SavedWorkspaceDB(predecessor={"pvc_uid": _TEST_RESOURCE_UID}),
+                None,
+                id="no-generation",
+            ),
+            pytest.param(
+                "session",
+                "restore",
+                _SAVED_GENERATION,
+                SimpleNamespace,
+                None,
+                id="a-store-without-these-reads",
+            ),
+            pytest.param(
+                "job",
+                "restore",
+                _SAVED_GENERATION,
+                lambda: _SavedWorkspaceDB(predecessor={"pvc_uid": _TEST_RESOURCE_UID}),
+                None,
+                id="a-job",
+            ),
+        ],
+    )
+    async def test_a_session_re_creation_follows_its_saved_workspace(
+        self, monkeypatch, owner_kind, operation_kind, generation, db, expected
+    ):
+        store = db()
+        provisioner = self._provisioner(monkeypatch, pvc_enabled=False, db=store)
+        owner = (
+            WorkspaceOwner.session(_SAVED_THREAD)
+            if owner_kind == "session"
+            else WorkspaceOwner.job(_SAVED_THREAD)
+        )
+        answer = await provisioner._recreated_workspace_volume(
+            owner,
+            operation_kind=operation_kind,
+            stateless_creation_generation=generation,
+            operation_id=generation,
+        )
+        assert answer is expected
+        if expected is not None and operation_kind == "restore":
+            assert store.reads == [("predecessor", _SAVED_THREAD, _SAVED_GENERATION)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("operation_kind", "operation_id", "db", "expected", "reads"),
+        [
+            pytest.param(
+                "restore",
+                _SAVED_SUSPENSION,
+                lambda: _SavedJobWorkspaceDB(
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID)
+                ),
+                True,
+                [_SUSPENSION_READ],
+                id="restore-suspension-with-a-volume",
+            ),
+            pytest.param(
+                "restore",
+                _SAVED_SUSPENSION,
+                lambda: _SavedJobWorkspaceDB(intent=_cleanup_intent(pvc_uid=None)),
+                False,
+                [_SUSPENSION_READ],
+                id="restore-suspension-without-a-volume",
+            ),
+            pytest.param(
+                "restore",
+                _SAVED_SUSPENSION,
+                lambda: _SavedJobWorkspaceDB(
+                    intent=_cleanup_intent(
+                        pvc_uid=_TEST_RESOURCE_UID, policy="terminal_reclaim"
+                    )
+                ),
+                None,
+                [_SUSPENSION_READ],
+                id="restore-terminal-reclaim",
+            ),
+            pytest.param(
+                "restore",
+                _SAVED_SUSPENSION,
+                lambda: _SavedJobWorkspaceDB(
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID, settled=False)
+                ),
+                None,
+                [_SUSPENSION_READ],
+                id="restore-unsettled",
+            ),
+            pytest.param(
+                "restore",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID)
+                ),
+                None,
+                [],
+                id="restore-without-an-operation",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_HELD_JOB_WORKSPACE,
+                    storage={"pvc_uid": _TEST_RESOURCE_UID},
+                ),
+                True,
+                [_JOB_READ, _RECOVERY_STORAGE_READ],
+                id="recovery-with-a-volume",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_HELD_JOB_WORKSPACE, storage={"pvc_uid": None}
+                ),
+                False,
+                [_JOB_READ, _RECOVERY_STORAGE_READ],
+                id="recovery-without-a-volume",
+            ),
+            pytest.param(
+                "create",
+                None,
+                # The held runtime's own cleanup counts, but a recovery
+                # follows its retained storage only.
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_HELD_JOB_WORKSPACE,
+                    storage=None,
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID),
+                ),
+                None,
+                [_JOB_READ, _RECOVERY_STORAGE_READ],
+                id="recovery-without-retained-storage",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_LET_GO_JOB_WORKSPACE,
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID),
+                    context_as_text=True,
+                ),
+                True,
+                [_JOB_READ, _LET_GO_INTENT_READ],
+                id="let-go-with-a-volume",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_LET_GO_JOB_WORKSPACE,
+                    intent=_cleanup_intent(pvc_uid=None),
+                ),
+                False,
+                [_JOB_READ, _LET_GO_INTENT_READ],
+                id="let-go-without-a-volume",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_LET_GO_JOB_WORKSPACE,
+                    intent=_cleanup_intent(
+                        pvc_uid=_TEST_RESOURCE_UID, policy="terminal_reclaim"
+                    ),
+                ),
+                None,
+                [_JOB_READ, _LET_GO_INTENT_READ],
+                id="let-go-terminal-reclaim",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace={"status": "deleted", "provisioner": "k8s"},
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID),
+                ),
+                None,
+                [_JOB_READ],
+                id="no-runtime",
+            ),
+            pytest.param(
+                "create",
+                None,
+                SimpleNamespace,
+                None,
+                None,
+                id="a-store-without-these-reads",
+            ),
+        ],
+    )
+    async def test_a_job_re_creation_follows_its_saved_workspace(
+        self, monkeypatch, operation_kind, operation_id, db, expected, reads
+    ):
+        store = db()
+        provisioner = self._provisioner(monkeypatch, pvc_enabled=False, db=store)
+        answer = await provisioner._recreated_workspace_volume(
+            WorkspaceOwner.job(_SAVED_JOB),
+            operation_kind=operation_kind,
+            stateless_creation_generation=None,
+            operation_id=operation_id,
+        )
+        assert answer is expected
+        if reads is not None:
+            assert store.reads == reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pvc_enabled", [False, True], ids=["volumes_off", "volumes_on"]
+)
+async def test_a_recovery_source_without_a_claim_is_valid_whatever_the_setting(
+    pvc_enabled,
+):
+    """A held job whose last Pod had no claim is resumed onto a Pod without
+    one (the creation follows its retained storage), so the setting does not
+    refuse its Resume."""
+    from orchestrator.services.container_provisioner import ContainerProvisioner
+
+    p = ContainerProvisioner()
+    p._k8s_available = True
+    p._pvc_enabled = pvc_enabled
+    p._core_api = MagicMock()
+    p._db = SimpleNamespace(
+        get_workspace_recovery_storage=AsyncMock(
+            return_value={
+                "pvc_uid": None,
+                "resource_location": {"namespace": p._namespace},
+            }
+        )
+    )
+
+    assert await p.validate_workspace_recovery_storage(_SAVED_JOB) is True
+    p._db.get_workspace_recovery_storage.assert_awaited_once_with(_SAVED_JOB)
+    p._core_api.read_namespaced_persistent_volume_claim.assert_not_called()
 
 
 class _StrictCreationDB(_CreationReservationDBDouble):
@@ -3694,11 +4408,14 @@ class TestStrictStatelessWorkspaceCreation:
         deleting=False,
         access_modes=None,
         uid="77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+        owner=None,
     ):
-        owner = cls._owner()
+        from orchestrator.services.container_provisioner import _pvc_name_for
+
+        owner = owner or cls._owner()
         return SimpleNamespace(
             metadata=SimpleNamespace(
-                name=f"pvc-ws-thread-{owner.id[:12]}",
+                name=_pvc_name_for(owner),
                 namespace=provisioner._namespace,
                 uid=uid,
                 labels={
@@ -5679,6 +6396,131 @@ class TestCreateWorkspacePvc:
             == "pvc-workspace-abcdef123456"
         )
         assert "emptyDir" not in vols["workspace-data"]
+
+    @staticmethod
+    def _released_job_db():
+        """A job whose idle Pod was released with its claim kept: its record
+        names the let-go Pod, whose settled preserve cleanup captured the
+        claim."""
+
+        class _ReleasedJobDB(_PinnedSessionContainerDB):
+            def __init__(self):
+                super().__init__()
+                self.intent_reads = []
+
+            async def get_job(self, job_id):
+                return {
+                    "id": job_id,
+                    "status": "pending_review",
+                    "context": {
+                        "workspace_container": {
+                            "status": "deleted",
+                            "provisioner": "k8s",
+                            "_runtime_incarnation": _SAVED_RUNTIME,
+                        }
+                    },
+                }
+
+            async def get_managed_repository_workspace_cleanup_intent(
+                self,
+                owner_id,
+                *,
+                owner_kind,
+                scope,
+                runtime_incarnation,
+                intent_generation=None,
+            ):
+                self.intent_reads.append(
+                    (owner_id, owner_kind, scope, runtime_incarnation)
+                )
+                return _cleanup_intent(pvc_uid=_TEST_RESOURCE_UID)
+
+        return _ReleasedJobDB()
+
+    @staticmethod
+    def _new_claim_warnings(caplog):
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "orchestrator.services.container_provisioner"
+            and record.levelname == "WARNING"
+            and "a new, empty claim was made" in record.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_job_whose_idle_pod_was_released_gets_its_claim_back_when_volumes_are_off(
+        self, caplog
+    ):
+        owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
+        p = self._provisioner(pvc_enabled=False)
+        p._db = self._released_job_db()
+        pod_body = {}
+        pvc_body = {
+            "metadata": {
+                "name": "pvc-workspace-abcdef123456",
+                "namespace": p._namespace,
+                "labels": {
+                    "app": "srw-workspace",
+                    "srw/component": "workspace-pvc",
+                    "srw.io/component": "agent-workspace",
+                    owner.label_key: owner.id,
+                },
+            },
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": p._storage_class,
+            },
+        }
+        core = self._capture_core(pod_body, pvc_body)
+        core.create_namespaced_persistent_volume_claim = MagicMock(
+            side_effect=ApiException(status=409, reason="AlreadyExists")
+        )
+        p._core_api = core
+        caplog.set_level(
+            "WARNING", logger="orchestrator.services.container_provisioner"
+        )
+
+        with patch.object(p, "_wait_for_ready", new_callable=AsyncMock) as w:
+            w.return_value = "10.42.0.100"
+            assert await p.create_workspace(owner) is True
+
+        assert p._db.intent_reads == [
+            (owner.id, "job", "workspace_container", _SAVED_RUNTIME)
+        ]
+        core.create_namespaced_persistent_volume_claim.assert_called_once()
+        vols = {v["name"]: v for v in pod_body["spec"]["volumes"]}
+        assert (
+            vols["workspace-data"]["persistentVolumeClaim"]["claimName"]
+            == "pvc-workspace-abcdef123456"
+        )
+        assert self._new_claim_warnings(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_a_job_whose_claim_is_gone_gets_a_new_empty_one_and_a_warning(
+        self, caplog
+    ):
+        owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
+        p = self._provisioner(pvc_enabled=False)
+        p._db = self._released_job_db()
+        pod_body, pvc_body = {}, {}
+        p._core_api = self._capture_core(pod_body, pvc_body)
+        caplog.set_level(
+            "WARNING", logger="orchestrator.services.container_provisioner"
+        )
+
+        with patch.object(p, "_wait_for_ready", new_callable=AsyncMock) as w:
+            w.return_value = "10.42.0.100"
+            assert await p.create_workspace(owner) is True
+
+        assert pvc_body["metadata"]["name"] == "pvc-workspace-abcdef123456"
+        vols = {v["name"]: v for v in pod_body["spec"]["volumes"]}
+        assert (
+            vols["workspace-data"]["persistentVolumeClaim"]["claimName"]
+            == "pvc-workspace-abcdef123456"
+        )
+        (warning,) = self._new_claim_warnings(caplog)
+        assert "pvc-workspace-abcdef123456" in warning
+        assert f"job {owner.id}" in warning
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -7784,6 +8626,301 @@ class TestWorkspaceNamedResourceAuthority:
             expected_runtime_incarnation=self.POD_UID,
         )
 
+    JOB_OWNER = WorkspaceOwner.job("bbbbbbbb-cccc-4ddd-8eee-ffffffffffff")
+    FINGERPRINT = "SHA256:" + ("A" * 43)
+
+    def _live_release(self, *, capture=None, events=None):
+        """A provisioner over one live, ready Pod whose teardown succeeds."""
+        from orchestrator.services.container_provisioner import (
+            WorkspaceCleanupOutcome,
+            WorkspaceTeardownIdentity,
+        )
+
+        p = self._provisioner()
+        p._snapshot_service = MagicMock(is_available=True)
+        p._snapshot_service.reconcile_terminal_snapshot_generation = AsyncMock(
+            return_value=(False, "missing")
+        )
+        if capture is None:
+
+            async def capture(**_kwargs):
+                if events is not None:
+                    events.append("capture")
+                return True
+
+        p._snapshot_service.capture_vm_snapshot = AsyncMock(side_effect=capture)
+        p.workspace_pod_authority = AsyncMock(
+            side_effect=["exact_live", "exact_terminal", "exact_terminal"]
+        )
+        p.get_workspace_status = AsyncMock(
+            return_value={
+                "runtime_incarnation": self.POD_UID,
+                "pod_ip": "10.0.0.8",
+                "ready": True,
+            }
+        )
+        p.reconcile_workspace_cleanup_intent = AsyncMock(
+            return_value=WorkspaceCleanupOutcome("settled", 1)
+        )
+        p.delete_workspace_pvc = AsyncMock(return_value=True)
+        p._delete_service = AsyncMock(return_value=True)
+        identity = WorkspaceTeardownIdentity(
+            pod_uid=self.POD_UID,
+            pvc_uid=self.RESOURCE_UID,
+            service_uid=self.RESOURCE_UID,
+            pod_ip="10.0.0.8",
+            ssh_host_key_fingerprint=self.FINGERPRINT,
+        )
+        return p, identity
+
+    def _job_end_capture_kwargs(self, **extra):
+        return {
+            "job_id": self.JOB_OWNER.id,
+            "ssh_host": "10.0.0.8",
+            "ssh_port": 30022,
+            "source_type": "pod",
+            "entity_type": "jobs",
+            "expected_host_key_fingerprint": self.FINGERPRINT,
+            **extra,
+        }
+
+    @pytest.mark.asyncio
+    async def test_job_capture_is_quiesced_before_a_strict_snapshot(
+        self, job_end_quiesce
+    ):
+        p, identity = self._live_release(events=job_end_quiesce.events)
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+        )
+
+        assert job_end_quiesce.events == ["quiesce", "capture"]
+        assert job_end_quiesce.calls == [
+            {
+                "host": "10.0.0.8",
+                "port": 30022,
+                "host_key_fingerprint": self.FINGERPRINT,
+            }
+        ]
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(
+            **self._job_end_capture_kwargs(strict_terminal=True)
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_job_end_hold_is_taken_before_the_quiesce(self, job_end_quiesce):
+        """The quiesce talks to the Pod: the background clean-up must already
+        be held off when it starts, and the one hold covers the capture."""
+        from datetime import datetime, timedelta, timezone
+
+        from orchestrator.database.job_end_snapshot_hold import (
+            JobEndCleanupHoldWrite,
+        )
+        from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
+
+        events = job_end_quiesce.events
+
+        class _LeaseDB:
+            async def hold_job_end_workspace_cleanup(self, job_id, **_kwargs):
+                events.append("hold")
+                return JobEndCleanupHoldWrite(
+                    held_until=datetime.now(timezone.utc) + timedelta(seconds=60),
+                    was_held=True,
+                )
+
+            async def release_job_end_workspace_cleanup_hold(self, job_id, **_kw):
+                events.append("put_back")
+
+        p, identity = self._live_release(events=events)
+        p._job_end_snapshot_hold = MagicMock(
+            side_effect=lambda owner, captured: JobEndSnapshotHold(
+                _LeaseDB(), job_id=owner.id, runtime_incarnation=captured.pod_uid
+            )
+        )
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+        )
+
+        assert events == ["hold", "quiesce", "capture", "put_back"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("reason", ["ssh_failed", "credentials"])
+    async def test_a_failed_quiesce_does_not_block_job_end(
+        self, job_end_quiesce, caplog, reason
+    ):
+        import logging
+
+        job_end_quiesce.result = QuiesceResult(False, reason, 0)
+        p, identity = self._live_release(capture=AsyncMock(return_value=False))
+
+        with caplog.at_level(
+            logging.WARNING, logger="orchestrator.services.container_provisioner"
+        ):
+            released = await p.release_workspace(
+                self.JOB_OWNER,
+                teardown_identity=identity,
+                strict=True,
+                strict_terminal_snapshot=True,
+                non_strict_retry=True,
+            )
+
+        assert released is True
+        warnings = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "orchestrator.services.container_provisioner"
+            and record.levelno == logging.WARNING
+            and "quiesce" in record.getMessage()
+        ]
+        assert warnings == [
+            f"Job-end quiesce of job {self.JOB_OWNER.id} did not finish "
+            f"({reason}); the snapshot is taken without the repositories"
+        ]
+        # Ruling X5: without a finished quiesce the capture is taken once in
+        # the non-strict mode, with no second try.
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(
+            **self._job_end_capture_kwargs()
+        )
+        assert len(job_end_quiesce.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_session_capture_is_not_quiesced_here(self, job_end_quiesce):
+        p, identity = self._live_release()
+
+        assert await p.release_workspace(
+            self.OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+        )
+
+        assert job_end_quiesce.calls == []
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once()
+        assert (
+            p._snapshot_service.capture_vm_snapshot.await_args.kwargs["entity_type"]
+            == "threads"
+        )
+
+    @pytest.mark.asyncio
+    async def test_s36_capture_is_not_quiesced_here(self, job_end_quiesce):
+        generation = "12345678-1234-4678-9abc-123456789abc"
+        created_at = "2026-08-13T01:02:03+00:00"
+        p, identity = self._live_release()
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            require_snapshot=True,
+            expected_runtime_incarnation=self.POD_UID,
+            expected_host_key_fingerprint=self.FINGERPRINT,
+            strict_terminal_snapshot=True,
+            terminal_snapshot_generation=generation,
+            terminal_snapshot_created_at=created_at,
+            strict=True,
+        )
+
+        assert job_end_quiesce.calls == []
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(
+            **self._job_end_capture_kwargs(
+                strict_terminal=True,
+                terminal_generation=generation,
+                terminal_created_at=created_at,
+                expected_runtime_incarnation=self.POD_UID,
+            )
+        )
+
+    async def _second_try(self, job_end_quiesce, first):
+        p, identity = self._live_release(capture=AsyncMock(side_effect=[first, True]))
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+        )
+
+        capture = p._snapshot_service.capture_vm_snapshot
+        assert [call.kwargs for call in capture.await_args_list] == [
+            self._job_end_capture_kwargs(strict_terminal=True),
+            self._job_end_capture_kwargs(),
+        ]
+        assert len(job_end_quiesce.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_strict_job_end_capture_is_tried_once_non_strict(
+        self, job_end_quiesce
+    ):
+        await self._second_try(job_end_quiesce, False)
+
+    @pytest.mark.asyncio
+    async def test_a_raising_strict_capture_is_tried_once_non_strict(
+        self, job_end_quiesce
+    ):
+        await self._second_try(job_end_quiesce, RuntimeError("x"))
+
+    @pytest.mark.asyncio
+    async def test_a_non_strict_second_try_that_fails_still_releases(
+        self, job_end_quiesce
+    ):
+        """Two tries at most; the Pod is then deleted as it is today."""
+        p, identity = self._live_release(capture=AsyncMock(side_effect=[False, False]))
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+            non_strict_retry=True,
+        )
+
+        assert p._snapshot_service.capture_vm_snapshot.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_required_strict_capture_is_not_retried(self, job_end_quiesce):
+        p, identity = self._live_release(capture=AsyncMock(return_value=False))
+
+        assert not await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            require_snapshot=True,
+            expected_runtime_incarnation=self.POD_UID,
+            expected_host_key_fingerprint=self.FINGERPRINT,
+            strict_terminal_snapshot=True,
+            terminal_snapshot_generation="12345678-1234-4678-9abc-123456789abc",
+            terminal_snapshot_created_at="2026-08-13T01:02:03+00:00",
+            non_strict_retry=True,
+            strict=True,
+        )
+
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once()
+        assert job_end_quiesce.calls == []
+
+    @pytest.mark.asyncio
+    async def test_no_retry_without_the_flag(self, job_end_quiesce):
+        p, identity = self._live_release(capture=AsyncMock(side_effect=[False, True]))
+
+        assert await p.release_workspace(
+            self.JOB_OWNER,
+            teardown_identity=identity,
+            strict=True,
+            strict_terminal_snapshot=True,
+        )
+
+        p._snapshot_service.capture_vm_snapshot.assert_awaited_once_with(
+            **self._job_end_capture_kwargs(strict_terminal=True)
+        )
+        assert len(job_end_quiesce.calls) == 1
+
     @pytest.mark.asyncio
     async def test_s36_replay_uses_proven_snapshot_after_pod_disappears(self):
         from orchestrator.services.container_provisioner import (
@@ -7859,6 +8996,346 @@ class TestWorkspaceNamedResourceAuthority:
         assert outcome.state == "replacement_present"
         assert outcome.captured_absent is False
         p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_terminal_pvc_delete_waits_for_its_own_terminating_claim(self):
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = [
+            claim(p),
+            claim(p, deleting=True),
+            claim(p, deleting=True),
+            ApiException(status=404),
+        ]
+        sleep = AsyncMock()
+
+        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "captured_absent"
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_called_once()
+        assert p._core_api.delete_namespaced_persistent_volume_claim.call_args.kwargs[
+            "body"
+        ] == {"preconditions": {"uid": self.RESOURCE_UID}}
+        assert sleep.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_terminal_pvc_delete_gives_up_after_the_bound(self, caplog):
+        import logging
+
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        reads = [claim(p)]
+
+        def read(**_kwargs):
+            # The first read proves the claim; every later one sees it
+            # still being deleted.
+            return reads.pop() if reads else claim(p, deleting=True)
+
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = read
+        sleep = AsyncMock()
+
+        with (
+            patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep),
+            caplog.at_level(
+                logging.WARNING, logger="orchestrator.services.container_provisioner"
+            ),
+        ):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "refused"
+        assert sleep.await_count == 20
+        assert sleep.await_args_list == [((0.5,),)] * 20
+        assert p._core_api.read_namespaced_persistent_volume_claim.call_count == 22
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        ] == [
+            f"Workspace PVC pvc-ws-thread-{self.OWNER.id[:12]} (UID "
+            f"{self.RESOURCE_UID}) is still being deleted 10 seconds after its "
+            "delete; its clean-up finishes later"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_successor_claim_after_the_delete_is_not_waited_for(self):
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = [
+            claim(p),
+            claim(p, uid="88888888-9999-4aaa-8bbb-cccccccccccc"),
+        ]
+        sleep = AsyncMock()
+
+        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "replacement_present"
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_called_once()
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_terminal_pvc_delete_without_a_wait_keeps_todays_answer(self):
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        reads = p._core_api.read_namespaced_persistent_volume_claim
+        reads.side_effect = [claim(p), claim(p, deleting=True)]
+        sleep = AsyncMock()
+
+        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+            )
+            assert outcome.state == "replacement_present"
+            assert reads.call_count == 2
+
+            # The pinned lane's wrapper still counts its own terminating
+            # claim as done (pinned Session permanent End).
+            reads.side_effect = [claim(p), claim(p, deleting=True)]
+            assert await p.delete_workspace_pvc(
+                self.OWNER,
+                require_exact_owner=True,
+                expected_uid=self.RESOURCE_UID,
+            )
+
+        sleep.assert_not_awaited()
+        assert p._core_api.delete_namespaced_persistent_volume_claim.call_count == 2
+
+    @pytest.mark.asyncio
+    async def test_a_claim_already_being_deleted_is_logged_as_info_not_error(
+        self, caplog
+    ):
+        import logging
+
+        p = self._provisioner()
+        p._core_api.read_namespaced_persistent_volume_claim.return_value = (
+            TestStrictStatelessWorkspaceCreation._claim(p, deleting=True)
+        )
+        sleep = AsyncMock()
+
+        with (
+            patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep),
+            caplog.at_level(
+                logging.INFO, logger="orchestrator.services.container_provisioner"
+            ),
+        ):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "refused"
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        sleep.assert_not_awaited()
+        assert not [
+            record
+            for record in caplog.records
+            if record.levelno == logging.ERROR
+            and "Refusing stateless PVC cleanup" in record.getMessage()
+        ]
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.INFO
+            and "is already being deleted" in record.getMessage()
+        ] == [
+            f"Workspace PVC pvc-ws-thread-{self.OWNER.id[:12]} (UID "
+            f"{self.RESOURCE_UID}) is already being deleted; its clean-up is "
+            "checked again later"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_terminating_claim_of_another_uid_is_still_refused_as_an_authority_change(
+        self, caplog
+    ):
+        import logging
+
+        p = self._provisioner()
+        p._core_api.read_namespaced_persistent_volume_claim.return_value = (
+            TestStrictStatelessWorkspaceCreation._claim(
+                p, deleting=True, uid="88888888-9999-4aaa-8bbb-cccccccccccc"
+            )
+        )
+
+        with caplog.at_level(
+            logging.INFO, logger="orchestrator.services.container_provisioner"
+        ):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+            )
+
+        assert outcome.state == "refused"
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.ERROR
+        ] == [
+            f"Refusing stateless PVC cleanup for session {self.OWNER.id}: "
+            "workspace PVC owner authority changed"
+        ]
+        assert not [
+            record
+            for record in caplog.records
+            if "is already being deleted" in record.getMessage()
+        ]
+
+    @staticmethod
+    def _pvc_reads(*answers):
+        """A claim read side effect; the last answer repeats.
+
+        A wrong extra poll then reads the last answer again instead of
+        exhausting a list (a ``StopIteration`` from a worker thread never
+        reaches the waiting coroutine).
+        """
+        pending = list(answers)
+
+        def read(**_kwargs):
+            answer = pending.pop(0) if len(pending) > 1 else pending[0]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        return read
+
+    @pytest.mark.asyncio
+    async def test_terminal_pvc_delete_stops_at_its_deadline_when_reads_are_slow(
+        self, caplog
+    ):
+        import logging
+
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        loop = asyncio.get_running_loop()
+        clock = {"now": loop.time()}
+        answers = [claim(p)]
+
+        def slow_read(**_kwargs):
+            # Every read succeeds, after 31 s: inside the client's timeout.
+            clock["now"] += 31.0
+            return answers.pop() if answers else claim(p, deleting=True)
+
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = slow_read
+        sleep = AsyncMock()
+
+        with (
+            patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep),
+            patch.object(loop, "time", lambda: clock["now"]),
+            caplog.at_level(
+                logging.WARNING, logger="orchestrator.services.container_provisioner"
+            ),
+        ):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "refused"
+        # The first read, the read after the delete, and one poll.
+        assert p._core_api.read_namespaced_persistent_volume_claim.call_count == 3
+        assert sleep.await_count == 1
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        ] == [
+            f"Workspace PVC pvc-ws-thread-{self.OWNER.id[:12]} (UID "
+            f"{self.RESOURCE_UID}) is still being deleted 10 seconds after its "
+            "delete; its clean-up finishes later"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_terminating_successor_after_the_delete_is_not_waited_for(self):
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            self._pvc_reads(
+                claim(p),
+                claim(p, deleting=True, uid="88888888-9999-4aaa-8bbb-cccccccccccc"),
+            )
+        )
+        sleep = AsyncMock()
+
+        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "replacement_present"
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_called_once()
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_read_error_during_the_wait_is_not_taken_for_gone(self):
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            self._pvc_reads(claim(p), claim(p, deleting=True), ApiException(status=500))
+        )
+        sleep = AsyncMock()
+
+        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "refused"
+        assert sleep.await_count == 1
+        assert p._core_api.read_namespaced_persistent_volume_claim.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_a_successor_that_appears_during_the_wait_is_reported_as_one(self):
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            self._pvc_reads(
+                claim(p),
+                claim(p, deleting=True),
+                claim(p, uid="88888888-9999-4aaa-8bbb-cccccccccccc"),
+            )
+        )
+        sleep = AsyncMock()
+
+        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "replacement_present"
+        assert sleep.await_count == 1
+        assert p._core_api.read_namespaced_persistent_volume_claim.call_count == 3
 
     @pytest.mark.asyncio
     async def test_terminal_service_delete_reports_post_delete_replacement(self):
@@ -8423,6 +9900,238 @@ class TestWorkspaceNamedResourceAuthority:
         assert p._core_api.delete_namespaced_service.call_args.kwargs["body"] == {
             "preconditions": {"uid": self.RESOURCE_UID}
         }
+
+
+_LEFTOVER_CLAIM_OWNERS = [
+    pytest.param(WorkspaceOwner.job("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"), id="job"),
+    pytest.param(
+        WorkspaceOwner.session("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"), id="session"
+    ),
+]
+
+
+class TestLeftoverWorkspaceClaim:
+    """A terminal reclaim whose last Pod ran without a claim (an older version
+    resumed the workspace without its volume) finds the claim an earlier Pod
+    left behind. Only a claim an earlier Pod of the same workspace recorded is
+    deleted, by its UID; any other claim is kept and blocks."""
+
+    RECORDED = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+    UNRECORDED = "88888888-9999-4aaa-8bbb-cccccccccccc"
+    LOGGER = "orchestrator.services.container_provisioner"
+
+    @staticmethod
+    def _provisioner(db):
+        from orchestrator.services.container_provisioner import ContainerProvisioner
+
+        p = ContainerProvisioner()
+        p._k8s_available = True
+        p._namespace = "agent-workspaces"
+        p._storage_class = "test-storage"
+        p._core_api = MagicMock()
+        p._db = db
+        return p
+
+    @staticmethod
+    def _db(*recorded):
+        return SimpleNamespace(
+            get_preserved_workspace_pvc_uids=AsyncMock(return_value=frozenset(recorded))
+        )
+
+    @classmethod
+    def _claim(cls, p, owner, *, deleting=False):
+        return TestStrictStatelessWorkspaceCreation._claim(
+            p, owner=owner, uid=cls.RECORDED, deleting=deleting
+        )
+
+    @staticmethod
+    def _messages(caplog, *, at_least):
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno >= at_least
+        ]
+
+    @classmethod
+    def _deleted_warning(cls, owner):
+        from orchestrator.services.container_provisioner import _pvc_name_for
+
+        return (
+            f"Deleted the volume claim {_pvc_name_for(owner)} (UID {cls.RECORDED}) "
+            f"of {owner.kind} {owner.id} with its workspace: an earlier Pod of this "
+            "workspace used it, and the last Pod ran without it."
+        )
+
+    @classmethod
+    def _kept_warning(cls, owner):
+        from orchestrator.services.container_provisioner import _pvc_name_for
+
+        return (
+            f"The workspace of {owner.kind} {owner.id} is not removed yet: a volume "
+            f"claim {_pvc_name_for(owner)} (UID {cls.RECORDED}) exists that no "
+            "recorded Pod of this workspace used. Check what it holds and delete it "
+            "by hand."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_a_claim_an_earlier_pod_recorded_is_deleted_by_its_uid(
+        self, owner, caplog
+    ):
+        import logging
+
+        db = self._db(self.RECORDED)
+        p = self._provisioner(db)
+        claim = self._claim(p, owner)
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            TestWorkspaceNamedResourceAuthority._pvc_reads(
+                claim, claim, ApiException(status=404)
+            )
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is True
+
+        db.get_preserved_workspace_pvc_uids.assert_awaited_once_with(
+            owner.id,
+            owner_kind="thread" if owner.kind == "session" else "job",
+            namespace="agent-workspaces",
+        )
+        delete = p._core_api.delete_namespaced_persistent_volume_claim
+        delete.assert_called_once()
+        assert delete.call_args.kwargs["body"] == {
+            "preconditions": {"uid": self.RECORDED}
+        }
+        assert self._messages(caplog, at_least=logging.WARNING) == [
+            self._deleted_warning(owner)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_a_claim_no_earlier_pod_recorded_is_kept(self, owner, caplog):
+        import logging
+
+        p = self._provisioner(self._db(self.UNRECORDED))
+        p._core_api.read_namespaced_persistent_volume_claim.return_value = self._claim(
+            p, owner
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is False
+
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert self._messages(caplog, at_least=logging.WARNING) == [
+            self._kept_warning(owner)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_no_claim_is_absent_without_the_read(self, owner, caplog):
+        import logging
+
+        db = self._db(self.RECORDED)
+        p = self._provisioner(db)
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = ApiException(
+            status=404
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is True
+
+        db.get_preserved_workspace_pvc_uids.assert_not_awaited()
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert self._messages(caplog, at_least=logging.WARNING) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_an_unreadable_claim_is_not_absent(self, owner, caplog):
+        import logging
+
+        p = self._provisioner(self._db(self.RECORDED))
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = ApiException(
+            status=500
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is False
+
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert self._messages(caplog, at_least=logging.WARNING) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_a_database_without_the_read_keeps_the_claim(self, owner, caplog):
+        import logging
+
+        p = self._provisioner(SimpleNamespace())
+        p._core_api.read_namespaced_persistent_volume_claim.return_value = self._claim(
+            p, owner
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is False
+
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert self._messages(caplog, at_least=logging.WARNING) == [
+            self._kept_warning(owner)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_the_delete_of_a_recorded_claim_waits_until_it_is_gone(
+        self, owner, caplog
+    ):
+        import logging
+
+        p = self._provisioner(self._db(self.RECORDED))
+        claim = self._claim(p, owner)
+        deleting = self._claim(p, owner, deleting=True)
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            TestWorkspaceNamedResourceAuthority._pvc_reads(
+                claim, claim, deleting, deleting, ApiException(status=404)
+            )
+        )
+        sleep = AsyncMock()
+
+        with (
+            patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep),
+            caplog.at_level(logging.INFO, logger=self.LOGGER),
+        ):
+            assert await p._earlier_runtime_claim_is_absent(owner) is True
+
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_called_once()
+        assert sleep.await_args_list == [((0.5,),)] * 2
+        assert self._messages(caplog, at_least=logging.WARNING) == [
+            self._deleted_warning(owner)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_a_recorded_claim_that_is_already_being_deleted_is_not_reported_for_hand_deletion(
+        self, owner, caplog
+    ):
+        import logging
+
+        from orchestrator.services.container_provisioner import _pvc_name_for
+
+        p = self._provisioner(self._db(self.RECORDED))
+        p._core_api.read_namespaced_persistent_volume_claim.return_value = self._claim(
+            p, owner, deleting=True
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is False
+
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert self._messages(caplog, at_least=logging.WARNING) == []
+        assert [
+            message
+            for message in self._messages(caplog, at_least=logging.INFO)
+            if "is already being deleted" in message
+        ] == [
+            f"Workspace PVC {_pvc_name_for(owner)} (UID {self.RECORDED}) is already "
+            "being deleted; its clean-up is checked again later"
+        ]
 
 
 class TestIdePodResourceAuthority:

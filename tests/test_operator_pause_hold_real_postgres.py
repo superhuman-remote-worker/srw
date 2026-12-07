@@ -41,6 +41,7 @@ from shared.operator_pause_hold import (
     HELD_FEEDBACK_REASON,
     OPERATOR_PAUSE_HOLD_CONTEXT_KEY,
     operator_pause_lift_token,
+    public_pause_hold_current,
 )
 from shared.worker_queue import (
     claim_worker_batch,
@@ -876,3 +877,59 @@ async def test_operator_pause_holds_a_job_a_system_pause_already_parked(db, lane
         assert not await _admittable(db, job_id, commands_enabled=True)
         assert (await _queue_row(db, job_id))["state"] != "queued"
         assert await _claim(db, commands_enabled=True, pod="worker-b") is None
+
+
+_PUBLIC_PAUSE = {"version": 1, "source": "public_pause", "hold_id": "h1"}
+
+
+@pytest.mark.parametrize(
+    ("context", "current"),
+    [
+        ({OPERATOR_PAUSE_HOLD_CONTEXT_KEY: _PUBLIC_PAUSE}, True),
+        (
+            {
+                OPERATOR_PAUSE_HOLD_CONTEXT_KEY: _PUBLIC_PAUSE,
+                "_worker_execution_hold": {"reason": "unknown"},
+            },
+            False,
+        ),
+        (
+            {
+                OPERATOR_PAUSE_HOLD_CONTEXT_KEY: {
+                    **_PUBLIC_PAUSE,
+                    "source": "workspace_recovery_exhausted",
+                }
+            },
+            False,
+        ),
+        ({OPERATOR_PAUSE_HOLD_CONTEXT_KEY: {**_PUBLIC_PAUSE, "version": 2}}, False),
+        (
+            {OPERATOR_PAUSE_HOLD_CONTEXT_KEY: {**_PUBLIC_PAUSE, "version": True}},
+            False,
+        ),
+        ({OPERATOR_PAUSE_HOLD_CONTEXT_KEY: {**_PUBLIC_PAUSE, "hold_id": ""}}, False),
+        (
+            {OPERATOR_PAUSE_HOLD_CONTEXT_KEY: {"version": 1, "source": "public_pause"}},
+            False,
+        ),
+        ({OPERATOR_PAUSE_HOLD_CONTEXT_KEY: "public_pause"}, False),
+        ({}, False),
+        ("not a context", False),
+    ],
+)
+def test_public_pause_hold_current_is_only_a_well_formed_public_pause(context, current):
+    assert public_pause_hold_current(context) is current
+
+
+@pytest.mark.asyncio
+async def test_the_public_pause_writes_a_current_public_pause_hold(db):
+    """The writer and the reader agree; a system pause is no such hold."""
+    paused, _agent_id = await _dispatched_job(db)
+    await _public_pause(db, paused, commands_enabled=True)
+    assert public_pause_hold_current((await _row(db, paused))["context"])
+
+    released, released_agent = await _dispatched_job(db)
+    assert await db.pause_job(
+        released, completion_commands_enabled=True, expected_agent_id=released_agent
+    )
+    assert not public_pause_hold_current((await _row(db, released))["context"])

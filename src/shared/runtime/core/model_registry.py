@@ -282,6 +282,11 @@ def register_catalog_lookup(fn: Optional[CatalogLookup]) -> None:
 _DEEPSEEK_V4_1_FLASH = (
     r"(?:^|/)deepseek-(?:flash|v4\.1-flash|v4-flash-vision-exp)(?![\w.])"
 )
+# The four Gemini 4 text models; group 1 names the family. gemini-4-live and
+# gemini-4-live-translate (Live API only) are not matched.
+_GEMINI_4 = r"(?:^|/)gemini-4-(argon|carbon|neon|hydrogen)(?![\w.])"
+# MiniMax-M4, minimax/minimax-m4 and dated or batch ids; not M4.x or m40.
+_MINIMAX_M4 = r"minimax[-_]?m4(?![\w.])"
 
 
 def family_of(model_id: str, default: str = "default") -> str:
@@ -344,6 +349,10 @@ def family_of(model_id: str, default: str = "default") -> str:
     # batch IDs, while rejecting near-matches such as gpt-6.1-solstice.
     if re.match(r"gpt-6\.1-sol(?:$|[-:])", name):
         return "gpt-6.1-sol"
+    # 6.2 Astra and Sol share one family (identical model-page contract).
+    # Only those two tiers: another 6.2 id stays on gpt-6 until it is read.
+    if re.match(r"gpt-6\.2-(?:astra|sol)(?:$|[-:])", name):
+        return "gpt-6.2"
     # GPT-6 (Astra) — a single flagship row today, no tier suffixes. Must sit
     # below the codex checks (which now also cover a future gpt-6 codex
     # variant) so the two resolvers agree; family_matcher.detect_family orders
@@ -367,6 +376,10 @@ def family_of(model_id: str, default: str = "default") -> str:
         return "deepseek-v4.1-flash"
     if "deepseek" in name:
         return "deepseek"
+    # GLM-5.4 takes images itself and keeps 5.3's ladder. The guard keeps a
+    # later glm-5.40 off it.
+    if re.search(r"glm-5\.4(?!\d)", name):
+        return "glm-5.4"
     # Flash has vision; the flagship is text-only. Both have a narrower
     # reasoning ladder than older GLM models, so match before generic glm.
     if "glm-5.3-flash" in name:
@@ -413,12 +426,16 @@ def family_of(model_id: str, default: str = "default") -> str:
         return "qwen"
     if "llama" in name:
         return "llama"
-    # Argon (and its -cyber-permissive variant) and 3.8 Flash take the
-    # low|medium|high thinking ladder; older Gemini rows stay on `gemini`.
-    # The 3.8 guard leaves Flash-Lite, TTS, image and Live ids on `gemini`
-    # and accepts google/, models/ and dated or preview suffixes.
-    if re.search(r"(?:^|/)gemini-4-argon(?![\w.])", name):
-        return "gemini-4-argon"
+    # Gemini 4 Argon, Carbon, Neon and Hydrogen (and their -cyber-permissive
+    # variants) each have a family named after the model: Argon and Carbon
+    # take low|medium|high, Neon and Hydrogen add xhigh and default to high.
+    # 3.8 Flash takes the Argon ladder. Older Gemini rows and gemini-4-live
+    # stay on `gemini`. The 3.8 guard leaves Flash-Lite, TTS, image and Live
+    # ids on `gemini` and accepts google/, models/ and dated or preview
+    # suffixes.
+    gemini_4 = re.search(_GEMINI_4, name)
+    if gemini_4:
+        return f"gemini-4-{gemini_4.group(1)}"
     if re.search(
         r"(?:^|/)gemini-3\.8-flash(?![\w.])(?!-(?:lite|image|tts|live))", name
     ):
@@ -430,6 +447,11 @@ def family_of(model_id: str, default: str = "default") -> str:
     if "gemma" in name:
         return "gemma"
     if "minimax" in name:
+        # M4 always thinks and takes an effort ladder; M3 takes a thinking
+        # toggle. The guard keeps a later M4.x id off the M4 family until its
+        # contract is read. M3.1 Flash still lands on minimax-m3.
+        if re.search(_MINIMAX_M4, name):
+            return "minimax-m4"
         # M3 (MSA architecture, 1M context, native multimodal) ships its own
         # prompt/settings family and must win over the generic minimax match.
         if "m3" in name:

@@ -70,9 +70,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-# The chart refuses to render without these two regardless of this component
-# (license-gate.yaml and services/opencloud.yaml). Nothing here is about the
-# ssh-gateway; they are just the price of a render.
+# The chart refuses to render without a domain regardless of this component
+# (services/opencloud.yaml). ``license.acceptTerms`` is no longer read; it
+# stays here as a values key from older installations that must keep rendering.
 CHART_BASE = [
     "--set",
     "global.domain=example.com",

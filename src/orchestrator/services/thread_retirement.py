@@ -28,6 +28,7 @@ from orchestrator.services.cloud_stage_authority import (
     _capture_cloud_stage_authority,
     _retirement_stage_event_from_receipt as retirement_stage_event_from_receipt,
 )
+from orchestrator.services.container_idle_settings import container_idle_wait_seconds
 from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
     WorkspaceCleanupOutcome,
@@ -46,6 +47,9 @@ from orchestrator.services.stateless_workspace_gate import (
     thread_metadata_object,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+from orchestrator.services.workspace_suspension import (
+    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+)
 from orchestrator.services.vm_thread_legacy_absence import (
     settle_legacy_failed_vm_absence,
 )
@@ -322,12 +326,206 @@ def stateless_retirement_marker(thread: dict[str, Any]) -> dict[str, Any]:
     return marker
 
 
+def idle_release_stop_reason(thread: Mapping[str, Any] | None) -> str:
+    """Why a pending idle release of ``thread`` is no longer its own to go on.
+
+    ``taken_over`` once End or Delete owns the Session: the thread is gone or
+    ``ended``, or its pending marker says ``ended``. Otherwise
+    ``person_acted``: the release was cancelled before its mark and the
+    Session is as it was.
+    """
+
+    from shared.session_retirement import stateless_retirement_authority
+
+    if thread is None or thread.get("status") == "ended":
+        return "taken_over"
+    try:
+        marker = stateless_retirement_authority(thread_metadata_object(dict(thread)))
+    except RuntimeError:
+        marker = None
+    if marker is not None and (marker.get("disposition") or "ended") != "suspended":
+        return "taken_over"
+    return "person_acted"
+
+
+def session_workspace_lifecycle_busy() -> HTTPException:
+    """End's retryable refusal while other work owns the Session's workspace.
+
+    End answers it when the workspace lifecycle lock stays held past End's
+    wait, and while an idle release is settling its Pod. Nothing was
+    written; the same End can be sent again.
+    """
+    return HTTPException(
+        503,
+        detail={
+            "code": "session_workspace_lifecycle_busy",
+            "message": "Workspace work is still owned; End was not accepted. Retry End.",
+        },
+        headers={"Retry-After": "1"},
+    )
+
+
+async def stateless_workspace_asleep_for(
+    thread_id: str,
+    workspace: Any,
+    runtime_incarnation: Any,
+    *,
+    container_provisioner: Any,
+) -> bool:
+    """The Session's workspace is asleep for exactly ``runtime_incarnation``.
+
+    An idle release's settle left it so: the record is ``suspended`` for that
+    Pod with the restore marker, and the cleanup protocol settled that Pod's
+    suspension. A provisioner that cannot read a settled suspension proves
+    nothing asleep.
+    """
+
+    if not isinstance(runtime_incarnation, str) or not runtime_incarnation:
+        return False
+    if not (
+        isinstance(workspace, Mapping)
+        and workspace.get("status") == "suspended"
+        and workspace.get("_snapshot_restore_required") is True
+        and workspace.get("_runtime_incarnation") == runtime_incarnation
+    ):
+        return False
+    read_settled = getattr(
+        type(container_provisioner), "get_settled_workspace_suspension", None
+    )
+    if not callable(read_settled):
+        return False
+    settled = await read_settled(
+        container_provisioner,
+        WorkspaceOwner.session(thread_id),
+        expected_runtime_incarnation=runtime_incarnation,
+    )
+    return isinstance(settled, dict)
+
+
+async def _idle_release_is_settling(
+    postgres_db: Any, thread_id: str, metadata: Mapping[str, Any]
+) -> bool:
+    """An idle release is settling its Pod: the pending marker is the
+    release's, and the latest cleanup intent for the marker's Pod is its
+    ``suspended`` intent, admitted but not settled (the Pod's delete is still
+    running, or the settle stopped before it). Read under the workspace
+    lifecycle lock, under which the release admits that intent."""
+
+    from shared.session_retirement import stateless_retirement_authority
+
+    try:
+        marker = stateless_retirement_authority(metadata)
+    except RuntimeError:
+        return False
+    if marker is None or marker.get("disposition") != "suspended":
+        return False
+    runtime = marker.get("runtime_incarnation")
+    if not isinstance(runtime, str) or not runtime:
+        return False
+    read_intent = getattr(
+        type(postgres_db), "get_managed_repository_workspace_cleanup_intent", None
+    )
+    if not callable(read_intent):
+        return False
+    intent = await read_intent(
+        postgres_db,
+        thread_id,
+        owner_kind="thread",
+        scope="workspace_container",
+        runtime_incarnation=runtime,
+    )
+    return bool(
+        isinstance(intent, Mapping)
+        and intent.get("target_disposition") == "suspended"
+        and intent.get("settled_at") is None
+    )
+
+
+async def _restore_need_not_finish_before_end(
+    thread_id: str,
+    *,
+    workspace: Mapping[str, Any],
+    binding: Any,
+    pending_authority: Any,
+    permanent: bool,
+    container_provisioner: Any,
+) -> bool:
+    """A Session whose files wait in its snapshot that End need not restore.
+
+    Two shapes, both with the restore marker, no creation armed, and any
+    pending retirement marker naming the same Pod:
+
+    - asleep (:func:`stateless_workspace_asleep_for`): End and Delete retire
+      the Pod as an absent Pod; its snapshot is the release's.
+    - a permanent Delete of a Session without a volume (``k8s-pod:``
+      backing) whose restore into a new Pod has not finished: ``restoring``
+      (the Pod is published, its files are not extracted), or ``ready`` with
+      the marker, which a restore published before 2026-09-26 could leave and
+      nothing now completes. The Delete gives the snapshot up and retires
+      that Pod as any other live Pod. The caller holds the lifecycle lock, so
+      no restore is running beside it.
+
+    Every other shape with the marker is restored first, as before.
+    """
+
+    runtime = workspace.get("_runtime_incarnation")
+    if not isinstance(runtime, str) or not runtime:
+        return False
+    if isinstance(pending_authority, Mapping) and (
+        pending_authority.get("runtime_incarnation") != runtime
+    ):
+        return False
+    if permanent and workspace.get("status") in {"restoring", "ready"}:
+        backing = binding.get("backing_id") if isinstance(binding, Mapping) else None
+        return isinstance(backing, str) and backing.startswith("k8s-pod:")
+    return await stateless_workspace_asleep_for(
+        thread_id, workspace, runtime, container_provisioner=container_provisioner
+    )
+
+
+def _ends_a_refused_restore(metadata: Mapping[str, Any]) -> bool:
+    """A soft End of the Session, settled or still pending, names a refused restore.
+
+    Such an End settled the restore creation the cluster refused, without a
+    Pod; the Pod it replaced (``unpublished_creation.restored``) is not yet
+    retired for a permanent Delete, and no ensure pass is left to ask for
+    the restore again.
+    """
+
+    for key in (
+        "_stateless_claim_retirement",
+        "_stateless_workspace_retirement_settled",
+    ):
+        marker = metadata.get(key)
+        unpublished = (
+            marker.get("unpublished_creation") if isinstance(marker, Mapping) else None
+        )
+        if isinstance(unpublished, Mapping) and "restored" in unpublished:
+            return True
+    return False
+
+
+def _restore_not_ready_for_retirement() -> HTTPException:
+    """End's retryable refusal while a creation or restore is not exactly Ready."""
+    return HTTPException(
+        status_code=503,
+        detail=(
+            "Stateless workspace creation and restore must reach "
+            "exact Ready authority before retirement"
+        ),
+    )
+
+
 async def reconcile_stateless_thread_retirement(
     thread_id: str,
     *,
     force: bool,
     permanent: bool,
     dependencies: ThreadRetirementDependencies,
+    ahead_of_permanent_delete: bool = False,
+    disposition: Literal["ended", "suspended"] = "ended",
+    store_answers: Callable[[], Awaitable[bool]] | None = None,
+    pod_attests: Callable[[], Awaitable[bool]] | None = None,
 ) -> dict[str, Any]:
     """Converge one already-serialized stateless terminal lifecycle.
 
@@ -336,7 +534,39 @@ async def reconcile_stateless_thread_retirement(
     The retained-attention variant leaves marker clearance to the full End
     funnel after its business stand-down. Every ambiguous boundary keeps the
     ended thread + closed queue marker for the same-token retry.
+
+    ``disposition="suspended"`` runs an idle release of a waiting Session's
+    Pod (never forced, never permanent) up to the point where its processes
+    are stopped: Begin answers ``busy`` with a reason instead of raising; the
+    preflight drives no creation or restore; before the resident stage the
+    release asks ``store_answers`` whether the snapshot store answers and
+    ``pod_attests`` whether the Pod is the exact live one the marker names,
+    and goes on only through
+    :meth:`~orchestrator.database.postgres.PostgresDB.mark_stateless_thread_idle_release_process_stage`
+    (a no from either cancels the release, which leaves the Session as it
+    was; a refused cancel ends the pass without the mark). A retry past the
+    mark asks neither. After the shell stage it returns ``quiesced`` with the marker's
+    token, Pod UID and host key; the caller captures, verifies, settles and
+    finishes. The release block and End's finish never run for it.
+
+    Only a soft End a person asked for ends a woken Session whose restore
+    Pod the cluster refused through that refusal, keeping its snapshot. A
+    permanent Delete, and a soft End ``ahead_of_permanent_delete`` (account
+    retirement's), keep asking for the restore through the ensure pass, so
+    they never leave the Session ended in a shape no Delete can remove yet.
     """
+
+    if disposition not in ("ended", "suspended"):
+        raise ValueError("stateless retirement disposition is unknown")
+    idle_release = disposition == "suspended"
+    if idle_release and (
+        force or permanent or store_answers is None or pod_attests is None
+    ):
+        raise ValueError(
+            "an idle release is neither forced nor permanent, and asks the "
+            "snapshot store and the Pod first"
+        )
+    idle_wait_seconds = container_idle_wait_seconds() if idle_release else None
 
     postgres_db = dependencies.store
     agent_provisioner = dependencies.agent_provisioner
@@ -392,6 +622,31 @@ async def reconcile_stateless_thread_retirement(
     if preflight_thread is None:
         return {"state": "missing"}
     preflight_metadata = thread_metadata_object(preflight_thread)
+    if permanent and _ends_a_refused_restore(preflight_metadata):
+        # A soft End already ended the refused restore without a Pod. The Pod
+        # it replaced cannot yet be retired for a permanent Delete (its
+        # terminal reclaim needs a runtime the End's marker does not name),
+        # and no ensure path is left: waiting does not help, only a Resume
+        # does. Refuse before Begin writes anything.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This Session was ended while the cluster refused its "
+                "workspace. Resume it, and delete it once its workspace runs "
+                "again."
+            ),
+        )
+    if (
+        not idle_release
+        and not permanent
+        and await _idle_release_is_settling(postgres_db, thread_id, preflight_metadata)
+    ):
+        # The release captured the Pod's files and began retiring it, but the
+        # Pod is not yet proven asleep. Taking it over now would leave End
+        # without the snapshot proof only the release's settle writes. Once
+        # settled, the Session is asleep and End ends it from the snapshot.
+        # A permanent Delete gives the snapshot up and goes on.
+        raise session_workspace_lifecycle_busy()
     preflight_workspace = preflight_metadata.get("workspace_container") or {}
     preflight_binding = preflight_metadata.get("_workspace_binding") or {}
     if isinstance(preflight_workspace, dict) and isinstance(preflight_binding, dict):
@@ -420,6 +675,25 @@ async def reconcile_stateless_thread_retirement(
         restore_pending = (
             preflight_thread.get("status") != "ended" and restore_required is True
         )
+        if idle_release and (creation_pending or restore_pending):
+            # An idle release never drives a creation or a restore: a Session
+            # whose workspace is not exactly Ready is left as it is.
+            return {"state": "busy", "reason": "not_releasable"}
+        if (
+            restore_pending
+            and not creation_pending
+            and await _restore_need_not_finish_before_end(
+                thread_id,
+                workspace=preflight_workspace,
+                binding=preflight_binding,
+                pending_authority=pending_authority,
+                permanent=permanent,
+                container_provisioner=container_provisioner,
+            )
+        ):
+            # An asleep Session ends from its snapshot, and a Delete gives the
+            # snapshot up: neither waits for a restore into a new Pod.
+            restore_pending = False
         # The durable creation marker is the only authority that may bridge a
         # committed Kubernetes create and its exact UID publication. Markerless
         # historical rows remain fail-closed.
@@ -497,6 +771,28 @@ async def reconcile_stateless_thread_retirement(
                 unpublished_creation = await capture_unpublished(
                     container_provisioner, WorkspaceOwner.session(thread_id)
                 )
+        elif (
+            creation_pending
+            and restore_pending
+            and not preflight_runtime
+            and not permanent
+            and not ahead_of_permanent_delete
+        ):
+            # A woken Session whose one restore create the cluster refused: no
+            # Pod or UID exists, and its files wait in the snapshot. A soft End
+            # settles that creation instead of an ensure pass, which could
+            # give the creation back and create a Pod inside End. A permanent
+            # Delete, or an End on the way to one, keeps the ensure path: its
+            # restore is asked for again until the cluster accepts the Pod.
+            capture_unpublished = getattr(
+                type(container_provisioner),
+                "capture_unpublished_stateless_creation_retirement",
+                None,
+            )
+            if callable(capture_unpublished):
+                unpublished_creation = await capture_unpublished(
+                    container_provisioner, WorkspaceOwner.session(thread_id)
+                )
         if (creation_pending or restore_pending) and (
             initial_creation is None
             and retained_startup_attention is None
@@ -506,9 +802,10 @@ async def reconcile_stateless_thread_retirement(
             # UID but no Ready binding/fingerprint. Terminal retirement cannot
             # infer those fields or mutate the thread to ended first: doing so
             # would make exact continuation reject the lifecycle forever.
-            # A restore retry has a second edge: exact UID continuation can
-            # publish Ready while deliberately leaving the snapshot debt for a
-            # later extraction pass. Under the already-held distributed
+            # A restore retry has a second edge: exact UID continuation
+            # publishes the restored Pod as ``restoring`` and leaves the
+            # snapshot debt to a later extraction pass, which publishes Ready
+            # and clears the debt together. Under the already-held distributed
             # lifecycle lock, drive one exact reconciliation pass and then
             # require *both* creation and restore authority to be clear before
             # Begin. If another pass is needed, leave thread and queue lifecycle
@@ -551,13 +848,7 @@ async def reconcile_stateless_thread_retirement(
                 or post_restore_malformed
                 or post_restore_pending
             ):
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        "Stateless workspace creation and restore must reach "
-                        "exact Ready authority before retirement"
-                    ),
-                )
+                raise _restore_not_ready_for_retirement()
 
     if retained_startup_attention is not None and permanent:
         raise HTTPException(
@@ -567,6 +858,14 @@ async def reconcile_stateless_thread_retirement(
 
     async def _begin_retirement(*, requested_force: bool) -> dict[str, Any]:
         try:
+            if idle_release:
+                # An idle release re-enters its own pending marker; it is
+                # never forced.
+                return await postgres_db.begin_stateless_thread_workspace_retirement(
+                    thread_id,
+                    disposition="suspended",
+                    idle_wait_seconds=idle_wait_seconds,
+                )
             return await postgres_db.begin_stateless_thread_workspace_retirement(
                 thread_id,
                 force=requested_force,
@@ -598,6 +897,8 @@ async def reconcile_stateless_thread_retirement(
     state = str(closure.get("state") or "")
     if state == "missing":
         return {"state": "missing"}
+    if state == "busy" and idle_release:
+        return {"state": "busy", "reason": str(closure.get("reason") or "busy")}
     if state == "busy":
         raise HTTPException(
             status_code=409,
@@ -906,6 +1207,61 @@ async def reconcile_stateless_thread_retirement(
             )
         await asyncio.sleep(0.25)
 
+    if idle_release:
+        # The release's point of no return. Every path to the process stages
+        # passes the mark, which also revokes the Session's execution leases;
+        # its acknowledgements require it. Until it is set, a store that does
+        # not answer cancels the release and the Pod serves on.
+        from shared.session_retirement import stateless_retirement_authority
+
+        current = await postgres_db.get_thread(thread_id)
+        try:
+            pending = (
+                stateless_retirement_authority(thread_metadata_object(current))
+                if current is not None
+                else None
+            )
+        except RuntimeError:
+            pending = None
+        if not (
+            current is not None
+            and current.get("status") == "suspended"
+            and pending is not None
+            and pending.get("disposition") == "suspended"
+            and pending.get("terminal_token") == terminal_token
+        ):
+            return {"state": "cancelled", "reason": idle_release_stop_reason(current)}
+        if pending.get("process_stage_started") is not True:
+            # Before the mark: the snapshot store must answer, and the Pod
+            # must be the exact live one the marker names. Otherwise the
+            # release gives itself back; a refused cancel (End or Delete took
+            # the release over) ends the pass too. Neither reaches the mark.
+            give_back = None
+            if not await store_answers():
+                give_back = "store_unreachable"
+            elif not await pod_attests():
+                give_back = "pod_not_live"
+            if give_back is not None:
+                if await postgres_db.cancel_stateless_thread_idle_release(
+                    thread_id, terminal_token=terminal_token, reason=give_back
+                ):
+                    return {"state": "cancelled", "reason": give_back}
+                return {
+                    "state": "cancelled",
+                    "reason": idle_release_stop_reason(
+                        await postgres_db.get_thread(thread_id)
+                    ),
+                }
+            if not await postgres_db.mark_stateless_thread_idle_release_process_stage(
+                thread_id, terminal_token=terminal_token
+            ):
+                return {
+                    "state": "cancelled",
+                    "reason": idle_release_stop_reason(
+                        await postgres_db.get_thread(thread_id)
+                    ),
+                }
+
     terminal_cloud_mount_cfg: dict[str, Any] | None = None
     if closure.get("resident_cleanup_required") and not closure.get(
         "resident_acknowledged"
@@ -1158,6 +1514,15 @@ async def reconcile_stateless_thread_retirement(
             status_code=503,
             detail="Stateless retirement token changed before workspace release",
         )
+    if idle_release:
+        # The processes are stopped and acknowledged. The release service
+        # captures, verifies and settles the Pod itself, then finishes.
+        return {
+            "state": "quiesced",
+            "terminal_token": terminal_token,
+            "runtime_incarnation": release_authority.get("runtime_incarnation"),
+            "host_key_fingerprint": release_authority.get("host_key_fingerprint"),
+        }
     workspace = metadata.get("workspace_container") or {}
     marker = _stateless_retirement_marker(current)
     binding = metadata.get("_workspace_binding") or {}
@@ -1562,9 +1927,15 @@ async def end_thread_flow(
     local_runtime_quiesced: bool = False,
     retiring_agent_response_pending: bool = False,
     require_physical_agent_stop: bool = False,
+    ahead_of_permanent_delete: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> dict[str, Any]:
-    """Join an active Session creator before admitting a fresh physical End."""
+    """Join an active Session creator before admitting a fresh physical End.
+
+    ``ahead_of_permanent_delete`` marks a soft End a permanent Delete will
+    follow (account retirement): it never ends a refused restore through the
+    refusal (see :func:`reconcile_stateless_thread_retirement`).
+    """
     options = dict(
         permanent=permanent,
         force=force,
@@ -1582,6 +1953,7 @@ async def end_thread_flow(
         local_runtime_quiesced=local_runtime_quiesced,
         retiring_agent_response_pending=retiring_agent_response_pending,
         require_physical_agent_stop=require_physical_agent_stop,
+        ahead_of_permanent_delete=ahead_of_permanent_delete,
         dependencies=dependencies,
     )
     store = dependencies.store
@@ -1668,14 +2040,7 @@ async def end_thread_flow(
         if admission_started:
             # A cleanup timeout after durable Begin is not a rejected End.
             raise
-        raise HTTPException(
-            503,
-            detail={
-                "code": "session_workspace_lifecycle_busy",
-                "message": "Workspace work is still owned; End was not accepted. Retry End.",
-            },
-            headers={"Retry-After": "1"},
-        ) from exc
+        raise session_workspace_lifecycle_busy() from exc
 
 
 async def _end_thread_flow_owned(
@@ -1698,6 +2063,7 @@ async def _end_thread_flow_owned(
     local_runtime_quiesced: bool = False,
     retiring_agent_response_pending: bool = False,
     require_physical_agent_stop: bool = False,
+    ahead_of_permanent_delete: bool = False,
     dependencies: ThreadRetirementDependencies,
     _workspace_lock_held: bool = False,
 ) -> dict[str, Any]:
@@ -2786,6 +3152,7 @@ async def _end_thread_flow_owned(
                 thread_id,
                 force=force,
                 permanent=permanent,
+                ahead_of_permanent_delete=ahead_of_permanent_delete,
             )
             if result.get("state") == "missing":
                 return {"status": "deleted"}
@@ -3400,10 +3767,26 @@ async def archive_and_cleanup_workspace(
                             owner
                         )
                     )
+                    # ``ws_ctx`` is the job's row as this teardown read it.
+                    restore_pending = (
+                        ws_ctx.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+                    )
                     released = await container_provisioner.release_workspace(
                         owner,
                         teardown_identity=teardown_identity,
                         strict=True,
+                        # The idle snapshot is the last whole copy; this Pod is
+                        # only partly restored. Otherwise the job's processes
+                        # are stopped and the snapshot is strict, with one
+                        # non-strict second try.
+                        **(
+                            {"capture_snapshot": False, "require_snapshot": False}
+                            if restore_pending
+                            else {
+                                "strict_terminal_snapshot": True,
+                                "non_strict_retry": True,
+                            }
+                        ),
                     )
                 if not released:
                     raise RuntimeError(
@@ -3764,6 +4147,7 @@ __all__ = [
     "archive_and_cleanup_workspace",
     "detach_agent_session",
     "end_thread_flow",
+    "idle_release_stop_reason",
     "release_thread_resources",
     "reconcile_stateless_thread_retirement",
     "stateless_retirement_marker",

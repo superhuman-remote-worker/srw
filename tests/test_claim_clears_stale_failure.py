@@ -68,6 +68,9 @@ async def db(pg_dsn):
                 description text,
                 status text NOT NULL,
                 execution_lane text NOT NULL DEFAULT 'pinned',
+                -- The claim's locked read asks whether the job's own
+                -- workspace needs the wake; see tests/test_job_claim.py.
+                parent_job_id uuid,
                 context jsonb,
                 config_override jsonb,
                 assigned_agent_id uuid,

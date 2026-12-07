@@ -327,13 +327,25 @@ def _runtime_supports_terminal_rclone_retirement(
     is an absorbing no-new-work projection.  Terminal cleanup nevertheless
     needs the byte-identical non-secret mount specification so it can adopt
     and remove an already-resident rclone process.  Bind that exception to the
-    same ended thread, pending token, workspace generation, Pod UID, and SSH
-    fingerprint that the terminal shell protocol accepts.
+    same retiring thread, pending token, workspace generation, Pod UID, and
+    SSH fingerprint that the terminal shell protocol accepts. The thread's
+    status is the pending marker's disposition: ``ended`` for End, and
+    ``suspended`` for an idle release, whose process stage stops the same
+    residents before the Pod is captured and deleted.
     """
 
+    from orchestrator.services.stateless_session_retirement import (
+        resolve_shell_retirement_authority,
+    )
+    from shared.session_retirement import stateless_retirement_authority
+
+    try:
+        retirement = stateless_retirement_authority(metadata)
+    except (RuntimeError, TypeError, ValueError):
+        return False
     if (
         dependencies.cloud_workspace_driver() != "rclone_mount"
-        or thread.get("status") != "ended"
+        or thread.get("status") != ((retirement or {}).get("disposition") or "ended")
         or thread.get("execution_lane") != "stateless"
         or thread_metadata_object(thread) != metadata
     ):
@@ -348,13 +360,7 @@ def _runtime_supports_terminal_rclone_retirement(
     }:
         return False
 
-    from orchestrator.services.stateless_session_retirement import (
-        resolve_shell_retirement_authority,
-    )
-    from shared.session_retirement import stateless_retirement_authority
-
     try:
-        retirement = stateless_retirement_authority(metadata)
         authority = resolve_shell_retirement_authority(
             thread, terminal_token=terminal_token
         )

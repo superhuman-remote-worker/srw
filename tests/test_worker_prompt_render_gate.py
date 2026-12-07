@@ -66,6 +66,7 @@ _FAMILY_MODELS = {
     "glm": "glm-5.1",
     "glm-5.3": "glm-5.3",
     "glm-5.3-flash": "glm-5.3-flash",
+    "glm-5.4": "z-ai/glm-5.4",  # -> the shared GLM-5.3 template
     "muse-spark-1.3": "meta/muse-spark-1.3",
     "kimi-k3": "moonshotai/kimi-k3",
     "qwen3.8-27b": "Qwen/Qwen3.8-27B",  # -> the base systemprompt.txt
@@ -78,9 +79,13 @@ _FAMILY_MODELS = {
     "gpt-oss": "gpt-oss-120b",
     "gemma": "gemma-4-moe",
     "gemini-4-argon": "gemini-4-argon",
+    "gemini-4-carbon": "google/gemini-4-carbon",  # -> the shared Argon template
+    "gemini-4-neon": "google/gemini-4-neon",  # -> the shared Argon template
+    "gemini-4-hydrogen": "google/gemini-4-hydrogen",  # -> the shared Argon template
     "gemini-3.8-flash": "google/gemini-3.8-flash",  # -> the shared Argon template
     "minimax": "minimax-m2.5",
     "minimax-m3": "minimax-m3",
+    "minimax-m4": "minimax/minimax-m4",  # -> the base systemprompt.txt
 }
 #: Either spelling of the block, per template style (XML vs markdown headings).
 _PHASE_MODEL_MARKERS = ("<phase_model>", "# Phase Model")

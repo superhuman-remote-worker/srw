@@ -160,7 +160,8 @@ def _bounded_extract_command(*, scoped_home: bool) -> str:
         "set -o pipefail; zstd -dc | python3 -c "
         + shlex.quote(limiter)
         + " | tar --no-same-owner --no-same-permissions --no-overwrite-dir "
-        '--xattrs --xattrs-include="*" --acls -xf - -C /' + members
+        '--xattrs --xattrs-include="*" --xattrs-exclude="security.*" '
+        "--acls -xf - -C /" + members
     )
     return "bash -c " + shlex.quote(pipeline)
 
@@ -168,10 +169,12 @@ def _bounded_extract_command(*, scoped_home: bool) -> str:
 EXTRACT_REMOTE_CMD = _bounded_extract_command(scoped_home=False)
 
 # Scoped variant for in-cluster IDE pods: extract only the agent-host home.
-# Snapshots also carry /usr/local (VM restores need it), but in a
-# workspace-image pod those files are root-owned and image-provided —
-# extracting them as agent-host yields per-file "Cannot open: File exists"
-# noise and tar rc=2 while the home content extracts fine. Members are
+# A Pod's archive holds the home folder only. Archives taken from a Pod
+# before that rule, and every VM archive, also carry /usr/local (VM restores
+# need it), but in a workspace-image pod those files are root-owned and
+# image-provided: extracting them as agent-host yields per-file "Cannot
+# open: File exists" noise and tar rc=2 while the home content extracts
+# fine. Members are
 # archived without a leading slash (tar strips it at capture), so the
 # member pattern is ``home/agent-host``. Same `pipefail` wrapper as
 # EXTRACT_REMOTE_CMD above, for the same masked-zstd-failure reason. Retain

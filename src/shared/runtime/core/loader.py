@@ -1109,6 +1109,25 @@ def replays_reasoning_content(model: str) -> bool:
         return False
 
 
+def replays_current_turn_reasoning_only(model: str) -> bool:
+    """Whether ``model``'s replay stops at the last user message.
+
+    The family setting ``replay_reasoning_scope: current_turn``, for a chat
+    template that renders a model turn's thought only after the latest user
+    message (Gemma 4). The reasoning of earlier turns is then sent as ``""``
+    and not counted: the model never sees it, and counting it would make the
+    request look larger than it is.
+    """
+    if not replays_reasoning_content(model):
+        return False
+    try:
+        return resolve_model_settings(model).get("replay_reasoning_scope") == (
+            "current_turn"
+        )
+    except Exception:  # an unreadable matrix must not fail a client or a count
+        return False
+
+
 def bundled_settings_for_family(family: str, name: str) -> Any:
     """File-resolved settings leaf for <family> (default ⊕ family), ignoring DB
     overrides. ``name`` may be a dotted path into limits (e.g.
@@ -3068,6 +3087,21 @@ class SubagentsConfig:
 
 
 @dataclass
+class KnowledgeInjectionConfig:
+    """The knowledge-base feed: before a job's model call or a Session's turn,
+    up to five notes of the attached knowledge bases go into the context
+    (``agent.core.knowledge_injection.retrieve_bound_knowledge``).
+
+    ``config/expert_base.yaml`` turns it on and ``config/overlays/worker.yaml``
+    off (owner decision 2026-12-07: jobs get nothing fed, like memory; they
+    search with the ``kb_*`` tools). The default stays True so a config frozen
+    before the key existed keeps the feed it ran with.
+    """
+
+    enabled: bool = True
+
+
+@dataclass
 class AgentConfig:
     """Complete agent configuration.
 
@@ -3087,6 +3121,9 @@ class AgentConfig:
     )
     phase_settings: PhaseSettings = field(default_factory=PhaseSettings)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    knowledge_injection: KnowledgeInjectionConfig = field(
+        default_factory=KnowledgeInjectionConfig
+    )
     auxiliary: AuxiliaryConfig = field(default_factory=AuxiliaryConfig)
     instruction_files: List[InstructionFileEntry] = field(default_factory=list)
     delegation: DelegationConfig = field(default_factory=DelegationConfig)
@@ -3361,6 +3398,14 @@ def _parse_memory_retrieval(value: Any) -> MemoryRetrievalConfig:
             f"{', '.join(SAME_CONVERSATION_MODES)}, got {mode!r}"
         )
     return MemoryRetrievalConfig(same_conversation=mode)
+
+
+def _parse_knowledge_injection_config(data: Any) -> KnowledgeInjectionConfig:
+    """Parse ``knowledge_injection``. Only an explicit ``enabled: false`` turns
+    the feed off; a missing or malformed section keeps the default."""
+    if not isinstance(data, dict):
+        return KnowledgeInjectionConfig()
+    return KnowledgeInjectionConfig(enabled=data.get("enabled", True) is not False)
 
 
 def _parse_memory_config(data: Dict[str, Any]) -> MemoryConfig:
@@ -3764,6 +3809,9 @@ def load_agent_config(
 
     memory_data = data.get("memory", {})
     memory_config = _parse_memory_config(memory_data)
+    knowledge_injection_config = _parse_knowledge_injection_config(
+        data.get("knowledge_injection")
+    )
 
     auxiliary_data = data.get("auxiliary", {})
     auxiliary_config = _parse_auxiliary_config(auxiliary_data)
@@ -3816,6 +3864,7 @@ def load_agent_config(
         "context_management",
         "phase_settings",
         "memory",
+        "knowledge_injection",
         "auxiliary",
         "instruction_files",
         "delegation",
@@ -3867,6 +3916,7 @@ def load_agent_config(
         context_management=context_config,
         phase_settings=phase_config,
         memory=memory_config,
+        knowledge_injection=knowledge_injection_config,
         auxiliary=auxiliary_config,
         instruction_files=instruction_files,
         delegation=delegation_config,
@@ -4050,6 +4100,9 @@ def load_agent_config_from_dict(
 
     memory_data = data.get("memory", {})
     memory_config = _parse_memory_config(memory_data)
+    knowledge_injection_config = _parse_knowledge_injection_config(
+        data.get("knowledge_injection")
+    )
 
     auxiliary_data = data.get("auxiliary", {})
     auxiliary_config = _parse_auxiliary_config(auxiliary_data)
@@ -4102,6 +4155,7 @@ def load_agent_config_from_dict(
         "context_management",
         "phase_settings",
         "memory",
+        "knowledge_injection",
         "auxiliary",
         "instruction_files",
         "delegation",
@@ -4172,6 +4226,7 @@ def load_agent_config_from_dict(
         context_management=context_config,
         phase_settings=phase_config,
         memory=memory_config,
+        knowledge_injection=knowledge_injection_config,
         auxiliary=auxiliary_config,
         instruction_files=instruction_files,
         delegation=delegation_config,
@@ -4313,6 +4368,17 @@ def _should_use_reasoning_summary(model: str) -> bool:
     # dropping the reasoning summary and silently degrading `max`.
     reasoning_prefixes = ("o1", "o3", "o4", "gpt-5", "gpt-6")
     return any(model_lower.startswith(p) for p in reasoning_prefixes)
+
+
+# Families whose model pages say tool calling requires the Responses API and
+# whose sampling controls must be omitted, on EVERY endpoint rather than only
+# on OpenAI's own. The openai and codex factories run them on Responses; no
+# factory sends them temperature, top_p or top_k, even from a session override.
+_RESPONSES_ONLY_FAMILIES = frozenset({"gpt-6.1-sol", "gpt-6.2"})
+
+
+def _is_responses_only(model: str) -> bool:
+    return family_of(model) in _RESPONSES_ONLY_FAMILIES
 
 
 # Reasoning levels assumed for the OpenAI wire when a family declares no usable
@@ -4972,8 +5038,9 @@ def _create_openai_llm(
     extra_body: dict = {}
     wire_model = wire_model_name(config)
     # Which wire API this client speaks. Chat Completions everywhere except:
-    #  - Sol 6.1, on any endpoint: it needs Responses for tool calls, including
-    #    when no effort is injected and the provider's default reasoning applies.
+    #  - GPT-6.1 Sol and GPT-6.2 (_RESPONSES_ONLY_FAMILIES), on any endpoint:
+    #    they need Responses for tool calls, including when no effort is
+    #    injected and the provider's default reasoning applies.
     #  - OpenAI's own reasoning models (o-series, gpt-5*, gpt-6*) on OpenAI's
     #    own endpoint, ALWAYS — not only when an effort is sent. OpenAI rejects
     #    function tools with any reasoning effort on /v1/chat/completions for
@@ -4991,8 +5058,7 @@ def _create_openai_llm(
     # with tools daily (model_config_matrix.yaml, `gpt-5` block).
     from shared.runtime.core.transport_resolution import is_openai_default_endpoint
 
-    sol_6_1 = family_of(config.model) == "gpt-6.1-sol"
-    responses_api = sol_6_1 or (
+    responses_api = _is_responses_only(config.model) or (
         is_openai_default_endpoint(base_url)
         and _should_use_reasoning_summary(wire_model)
     )
@@ -5141,6 +5207,8 @@ def _create_openai_llm(
         config.model
     ):
         llm_kwargs["replay_reasoning_content"] = True
+        if replays_current_turn_reasoning_only(config.model):
+            llm_kwargs["replay_current_turn_only"] = True
 
     # Claude through the subscription proxy: without explicit breakpoints the
     # proxy marks the last message, which is the per-turn injection tail, and
@@ -5378,13 +5446,15 @@ def _create_anthropic_llm(
 # "high" raises latency and loop risk) and do NOT inflate ``max_output_tokens`` (a
 # loop just fills whatever cap it's given — more tokens wasted before the guard
 # fires, not fewer). A family that declares Google's thinking ladder in the
-# matrix (Argon, 3.8 Flash) defaults to the provider's own "medium" and sends
-# the level as ``thinking_level``, so a higher level is the user's explicit pick.
+# matrix (the Gemini 4 models, 3.8 Flash) defaults to the provider's own level
+# ("medium", or "high" on Neon and Hydrogen) and sends it as ``thinking_level``,
+# so a higher level is the user's explicit pick.
 _GEMINI_THINKING_MIN_TEMPERATURE = 1.0
 
 #: Google's ``ThinkingLevel`` enum. A family ladder value outside it never
-#: reaches the wire.
-_GEMINI_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high"})
+#: reaches the wire. ``xhigh`` exists on Gemini 4 Neon and Hydrogen only and
+#: reaches the wire only through their ladders (langchain-google-genai >= 4.5.1).
+_GEMINI_THINKING_LEVELS = frozenset({"minimal", "low", "medium", "high", "xhigh"})
 
 
 def _is_gemini_3_or_later(model: str) -> bool:
@@ -5456,7 +5526,7 @@ def _create_google_llm(
                 thinking_mode += f" temp={_GEMINI_THINKING_MIN_TEMPERATURE}"
 
     # Thinking depth rides `thinking_level` only when the model's own matrix
-    # family declares an effort ladder (Argon, 3.8 Flash). The generic `gemini`
+    # family declares an effort ladder (Gemini 4, 3.8 Flash). The generic `gemini`
     # block declares none, so older rows keep the model's default (2.5 takes a
     # token budget instead), and a Gemini id that fell through to `default`
     # never inherits that block's ladder.
@@ -5473,7 +5543,20 @@ def _create_google_llm(
             llm_kwargs["thinking_level"] = level
             thinking_mode += f" level={level}"
 
-    llm = ChatGoogleGenerativeAI(**llm_kwargs)
+    try:
+        llm = ChatGoogleGenerativeAI(**llm_kwargs)
+    except ValueError:
+        # langchain-google-genai before 4.5.1 types thinking_level without
+        # xhigh (Gemini 4 Neon and Hydrogen) and refuses to build the client.
+        # Run one level lower rather than fail the job; any other refusal
+        # is not ours to hide.
+        if llm_kwargs.get("thinking_level") != "xhigh":
+            raise
+        llm_kwargs["thinking_level"] = "high"
+        thinking_mode = thinking_mode.replace(
+            "level=xhigh", "level=high (client has no xhigh)"
+        )
+        llm = ChatGoogleGenerativeAI(**llm_kwargs)
 
     logger.info(
         f"Created Google LLM: model={config.model}, "
@@ -5627,10 +5710,30 @@ def _create_openrouter_llm(
             _rplan["value"], _supported_efforts(_rplan["cap"])
         )
         extra_body["reasoning"] = {"effort": level}
+    elif (
+        _rplan["method"] == "effort_enum"
+        and isinstance(config.reasoning_level, str)
+        and config.reasoning_level.lower() == "none"
+        and "none" in _supported_efforts(_rplan["cap"])
+    ):
+        # `none` sends nothing, and the provider's default effort applies. A
+        # family whose own ladder has a level of that name (DeepSeek, GLM-5.2)
+        # means OpenRouter's thinking-off by it. Measured 2026-12-06 on
+        # deepseek-v4.1-flash: 41 reasoning tokens with no field, 0 with
+        # effort `none`.
+        extra_body["reasoning"] = {"effort": "none"}
+    elif _rplan["method"] == "binary_toggle" and _rplan.get("value"):
+        # A family's own toggle (gemma's vLLM chat-template kwarg, M3's
+        # `thinking.type`) does not reach an OpenRouter provider. A family
+        # whose OpenRouter providers take OpenRouter's switch names it in
+        # `openrouter_toggle_param`; without it nothing is sent.
+        _toggle = _rplan["cap"].get("openrouter_toggle_param")
+        if _toggle:
+            _set_nested(extra_body, _toggle, _rplan["value"] == "on")
 
     # top_k is likewise non-standard for the typed Chat Completions signature.
-    sol_6_1 = family_of(config.model) == "gpt-6.1-sol"
-    if config.top_k is not None and not sol_6_1:
+    responses_only = _is_responses_only(config.model)
+    if config.top_k is not None and not responses_only:
         extra_body["top_k"] = config.top_k
 
     # Declared provider params (family settings-matrix `extra_body`) — same
@@ -5657,7 +5760,7 @@ def _create_openrouter_llm(
     # Build kwargs for ReasoningChatOpenAI
     llm_kwargs = {
         "model": model,
-        "temperature": None if sol_6_1 else config.temperature,
+        "temperature": None if responses_only else config.temperature,
         "api_key": api_key,
         "base_url": base_url,
         "max_retries": config.max_retries,
@@ -5666,7 +5769,7 @@ def _create_openrouter_llm(
         # which is not compatible with all OpenRouter-routed models.
         "use_responses_api": False,
     }
-    if config.top_p is not None and not sol_6_1:
+    if config.top_p is not None and not responses_only:
         llm_kwargs["top_p"] = config.top_p
 
     # Add optional OpenRouter headers for leaderboard identification
@@ -5730,6 +5833,8 @@ def _create_openrouter_llm(
         config.model
     ):
         llm_kwargs["replay_reasoning_content"] = True
+        if replays_current_turn_reasoning_only(config.model):
+            llm_kwargs["replay_current_turn_only"] = True
 
     if tls_pin is not None:
         llm_kwargs["tls_pin"] = tls_pin
@@ -5924,17 +6029,17 @@ def _create_codex_llm(
     # We must use the Responses API here. LangChain's Responses API streaming
     # has a known bug with tool call args (langchain-ai/langchain#34660),
     # but the ainvoke workaround in persistent_graph.py handles this.
-    sol_6_1 = family_of(config.model) == "gpt-6.1-sol"
+    responses_only = _is_responses_only(config.model)
     llm_kwargs = {
         "model": model,
-        "temperature": None if sol_6_1 else config.temperature,
+        "temperature": None if responses_only else config.temperature,
         "api_key": api_key,
         "base_url": base_url,
         "max_retries": config.max_retries,
     }
-    if sol_6_1:
+    if responses_only:
         llm_kwargs["use_responses_api"] = True
-    if config.top_p is not None and not sol_6_1:
+    if config.top_p is not None and not responses_only:
         llm_kwargs["top_p"] = config.top_p
 
     # Reasoning via Responses API (required by Codex proxy). Codex models are
@@ -7000,6 +7105,14 @@ def _render_worker_prompt(
         base_template = render_instruction_content(
             base_template,
             tool_names,
+            # The scaffolds mention the knowledge-base feed only while it runs
+            # (knowledge_injection.enabled: off for jobs, owner 2026-12-07).
+            extra_context={
+                "knowledge_injection": getattr(
+                    getattr(config, "knowledge_injection", None), "enabled", True
+                )
+                is not False
+            },
             origin=_prompt_origin(config, "systemprompt"),
         )
 
@@ -7687,15 +7800,18 @@ def authored_llm_keys(config_path: str) -> Set[str]:
     """``llm`` keys the named config authored itself — the keys the settings
     matrix must not clobber (``_apply_settings_matrix``'s ``expert_llm_keys``).
 
-    For an expert that is the leaf's own ``llm`` block, exactly as before. For
-    a role root the named config is the overlay *and* ``expert_base`` together
-    (one framework base authored in two files), so the union of both counts:
-    a base loaded directly, or the base layer under a bundled expert in the
-    orchestrator resolver, keeps its ``temperature`` against a family default
-    exactly as the single-file base did. Legacy tier blocks are lifted first so
-    a lifted key is explicit too. Unreadable input -> empty set.
+    For an expert that is the leaf's own ``llm`` block; for a role root, the
+    overlay's own block. The shared root (``expert_base``) authors nothing in
+    this sense. Its ``llm`` values are the fallback below the model family:
+    an expert, job or session value wins, then the family's, then the base's
+    (owner's rule, 2026-12-06). Until then the base's keys counted for a role
+    root, and its ``temperature`` and ``reasoning_level`` shadowed every
+    family's values on a dispatched run. Legacy tier blocks are lifted first
+    so a lifted key is explicit too. Unreadable input -> empty set.
     """
     path = canonical_config_name(str(config_path))
+    if _root_name_for_path(path) == EXPERT_BASE:
+        return set()
     try:
         from shared.runtime.core.srw_manifest_config import read_srw_config
 
@@ -7705,11 +7821,7 @@ def authored_llm_keys(config_path: str) -> Set[str]:
     if not isinstance(raw, dict):
         return set()
     raw = normalize_llm_tiers(raw, source=str(path))
-    keys = set((raw.get("llm") or {}).keys())
-    if role_of_root(_root_name_for_path(path)) is not None and raw.get("$extends"):
-        parent_path, _ = resolve_config_path(str(raw["$extends"]))
-        keys |= authored_llm_keys(parent_path)
-    return keys
+    return set((raw.get("llm") or {}).keys())
 
 
 # =============================================================================

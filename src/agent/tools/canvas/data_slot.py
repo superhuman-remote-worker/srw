@@ -20,6 +20,7 @@ These limits are what keep the fill ``bookkeeping`` in every permission mode
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -40,6 +41,9 @@ SLOT_ATTRIBUTE = "data-srw-data"
 # Schema itself cannot say: ``[["x"], ["series", "*", "values"]]``.
 EQUAL_LENGTHS_KEYWORD = "x-srw-equal-lengths"
 MAX_REPORTED_ERRORS = 8
+# How deep and how often wrap_single_values looks: deeper than any template.
+_MAX_WRAP_DEPTH = 8
+_MAX_WRAP_PASSES = 4
 
 _TEMPLATE_PATH_CHARS = re.compile(r"[A-Za-z0-9._/-]+")
 _STAMP_RE = re.compile(
@@ -257,6 +261,58 @@ def _select(value: Any, pointer: list[Any]) -> list[tuple[list[Any], Any]]:
     return found
 
 
+def _replace_at(value: Any, path: list[Any], new: Any) -> Any:
+    if not path:
+        return new
+    head, rest = path[0], path[1:]
+    value[head] = _replace_at(value[head], rest, new)
+    return value
+
+
+def _wrap_in(validator: Any, value: Any, depth: int) -> Any:
+    if depth > _MAX_WRAP_DEPTH:
+        return value
+    for _ in range(_MAX_WRAP_PASSES):
+        fixes: list[tuple[list[Any], Any]] = []
+        for error in validator.iter_errors(value):
+            if error.validator != "type" or not error.absolute_path:
+                continue
+            expected = error.validator_value
+            if "array" not in (expected if isinstance(expected, list) else [expected]):
+                continue
+            items = error.schema.get("items")
+            if (
+                error.instance is None
+                or isinstance(error.instance, list)
+                or not isinstance(items, dict)
+            ):
+                continue
+            item_validator = validator.evolve(schema=items)
+            item = _wrap_in(item_validator, copy.deepcopy(error.instance), depth + 1)
+            if item_validator.is_valid(item):
+                fixes.append((list(error.absolute_path), [item]))
+        if not fixes:
+            break
+        # Deepest first: a list that wraps a fixed value replaces it whole.
+        for path, wrapped in sorted(fixes, key=lambda fix: -len(fix[0])):
+            value = _replace_at(value, path, wrapped)
+    return value
+
+
+def wrap_single_values(data: Any, schema: dict[str, Any]) -> Any:
+    """``data`` with one value put in a list wherever the schema asks for a
+    list of such values, so ``highlight_x: "Jun 26"`` fills the page as
+    ``["Jun 26"]`` instead of being refused (seen on camera, demo take 4).
+
+    Works from the schema, for every template. A value that would not be a
+    valid item (an object where strings are listed), and ``null``, stay as
+    they are for :func:`validate_data` to report. ``data`` is not changed.
+    """
+    from jsonschema import Draft202012Validator
+
+    return _wrap_in(Draft202012Validator(schema), copy.deepcopy(data), 0)
+
+
 def validate_data(data: Any, schema: dict[str, Any]) -> list[str]:
     """Errors in ``data`` against the template's schema, each with its JSON
     path, at most ``MAX_REPORTED_ERRORS``; empty when it is valid."""
@@ -318,4 +374,5 @@ __all__ = [
     "stamp_is_intact",
     "stamp_page",
     "validate_data",
+    "wrap_single_values",
 ]

@@ -109,6 +109,6 @@ croniter>=2.0.0
 # tiktoken, httpx, psycopg2-binary, docx2txt, pydantic) are already pinned
 # above. PDF text extraction deliberately uses pypdf (line 1, BSD-3-Clause),
 # NOT PyMuPDF/fitz: PyMuPDF is AGPL-3.0-or-Artifex-commercial and must never
-# re-enter the bundled set of an FSL-1.1-ALv2 product — scripts/check_licenses.py
+# re-enter the bundled set of an Apache-2.0 product — scripts/check_licenses.py
 # denies it.
 requests>=2.31.0

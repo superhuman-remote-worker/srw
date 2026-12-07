@@ -2079,3 +2079,86 @@ generates once and keeps (templates/connector-driver-ca.yaml).
 {{- define "srw.connectorDriverCaSecretName" -}}
 {{- .Values.connectors.drivers.ca.secretName | default (printf "%s-connector-driver-ca" (include "srw.fullname" . | trunc 42 | trimSuffix "-")) -}}
 {{- end }}
+
+{{/*
+One number of an orchestrator probe. Call with a dict: "given" is the
+operator's value, "default" the chart's. A whole number from 1 to
+2147483647 (the largest the API server accepts) is used, given as an
+integer, a number without a fraction, or a string of digits; anything else
+(unset, null, zero, a negative number, a fraction, a word, a larger number)
+renders the default, so a typo in a values file cannot produce a Pod the
+API server refuses.
+*/}}
+{{- define "srw.orchestratorProbeNumber" -}}
+{{- $given := .given -}}
+{{- $number := 0 -}}
+{{- if or (kindIs "int64" $given) (kindIs "int" $given) -}}
+{{- $number = int64 $given -}}
+{{- else if and (kindIs "float64" $given) (eq (floor $given) (float64 $given)) -}}
+{{- $number = int64 $given -}}
+{{- else if and (kindIs "string" $given) (regexMatch "^[0-9]+$" $given) -}}
+{{- $number = int64 (float64 $given) -}}
+{{- end -}}
+{{- if and (gt (int64 $number) 0) (le (int64 $number) 2147483647) -}}
+{{- printf "%d" (int64 $number) -}}
+{{- else -}}
+{{- printf "%d" (int64 .default) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The three numbers of one orchestrator probe. Call with a dict: "values" is
+the operator's block for this probe (orchestrator.probes.startup, .liveness
+or .readiness; may be missing or not a map), and "period", "timeout" and
+"failures" are the chart's defaults.
+*/}}
+{{- define "srw.orchestratorProbeNumbers" -}}
+{{- $values := .values -}}
+{{- if not (kindIs "map" $values) -}}{{- $values = dict -}}{{- end -}}
+periodSeconds: {{ include "srw.orchestratorProbeNumber" (dict "given" (get $values "periodSeconds") "default" .period) }}
+timeoutSeconds: {{ include "srw.orchestratorProbeNumber" (dict "given" (get $values "timeoutSeconds") "default" .timeout) }}
+failureThreshold: {{ include "srw.orchestratorProbeNumber" (dict "given" (get $values "failureThreshold") "default" .failures) }}
+{{- end }}
+
+{{/*
+s3.snapshotMaxSizeGb as the whole number of GiB that the orchestrator reads
+from SNAPSHOT_MAX_SIZE_GB with int(). Empty or unset, it is the orchestrator's
+own default of 10. An integer (--set), a number without a fraction (a values
+file hands 20 and 20.0 over as floats) or a string of digits is that number,
+printed without an exponent; a string goes through float64 because int64
+would read a leading 0 as octal. Anything else (a fraction, a unit, a sign,
+a word) fails the render: the orchestrator could not read it.
+*/}}
+{{- define "srw.snapshotMaxSizeGb" -}}
+{{- $given := (.Values.s3 | default dict).snapshotMaxSizeGb -}}
+{{- $gib := -1 -}}
+{{- if or (kindIs "invalid" $given) (eq (toString $given) "") -}}
+{{- $gib = 10 -}}
+{{- else if or (kindIs "int64" $given) (kindIs "int" $given) -}}
+{{- $gib = int64 $given -}}
+{{- else if and (kindIs "float64" $given) (eq (floor $given) (float64 $given)) -}}
+{{- $gib = int64 $given -}}
+{{- else if and (kindIs "string" $given) (regexMatch "^[0-9]+$" (toString $given)) -}}
+{{- $gib = int64 (float64 $given) -}}
+{{- end -}}
+{{- if lt (int64 $gib) 0 -}}
+{{- fail (printf "s3.snapshotMaxSizeGb must be a whole number of GiB, got %q" (toString $given)) -}}
+{{- end -}}
+{{- printf "%d" (int64 $gib) -}}
+{{- end }}
+
+{{/*
+Size limit of the orchestrator's snapshot temp volume (snapshot-tmp). An
+explicit orchestrator.snapshotTmp.sizeLimit is used as given. Empty or null,
+it is the larger of 32 and three times s3.snapshotMaxSizeGb, in Gi. The
+value of s3.snapshotMaxSizeGb is checked (srw.snapshotMaxSizeGb) either way.
+*/}}
+{{- define "srw.snapshotTmpSizeLimit" -}}
+{{- $maxGib := include "srw.snapshotMaxSizeGb" . | atoi -}}
+{{- $explicit := (.Values.orchestrator.snapshotTmp | default dict).sizeLimit -}}
+{{- if $explicit -}}
+{{- $explicit -}}
+{{- else -}}
+{{- printf "%dGi" (max 32 (mul 3 $maxGib)) -}}
+{{- end -}}
+{{- end }}

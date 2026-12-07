@@ -59,3 +59,37 @@ async def test_the_sweep_loop_waits_for_shutdown():
     stop.set()
     await asyncio.wait_for(task, 1)
     assert store.due_user_retirements.await_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_account_retirement_ends_sessions_ahead_of_their_permanent_delete():
+    thread = {"id": "t1", "status": "awaiting_user"}
+    store = SimpleNamespace(
+        retiring_user_thread_ids=AsyncMock(side_effect=[["t1"], []]),
+        get_thread=AsyncMock(return_value=thread),
+        retiring_user_active_jobs=AsyncMock(return_value=[]),
+    )
+    end_thread_flow = AsyncMock(return_value={"status": "ended"})
+    deps = ar.RetirementDependencies(
+        store=store,
+        forge=None,
+        end_thread_flow=end_thread_flow,
+        cancel_job=AsyncMock(),
+        prepare_cloud_revoke=AsyncMock(),
+        project_dependencies=MagicMock(),
+    )
+
+    await ar._end_work({"user_id": "u1"}, deps)
+
+    # The End knows the permanent Delete follows, so a Session whose restore
+    # Pod the cluster refused is not ended through the refusal.
+    end_thread_flow.assert_awaited_once_with(
+        "t1", thread, permanent=False, force=True, ahead_of_permanent_delete=True
+    )
+
+    end_thread_flow.reset_mock()
+    store.retiring_user_thread_ids = AsyncMock(side_effect=[["t1"], []])
+
+    await ar._delete_sessions({"user_id": "u1"}, deps)
+
+    end_thread_flow.assert_awaited_once_with("t1", thread, permanent=True, force=True)

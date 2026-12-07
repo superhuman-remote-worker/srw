@@ -29,6 +29,22 @@ Before 1.0, the version follows two rules:
 Every merge to `main` is a release, so releases are frequent and most of them
 are patches.
 
+### Release names
+
+From 0.6.0 on, the title of a release also carries a name of two words, such
+as `v0.6.1 “staid Damales”`. Both words are drawn at random from a full
+English dictionary: an adjective for each release, and a noun that is drawn
+once for a minor line (`0.6`, `0.7`, later `1.0`, `1.1`) and stays for its
+patch releases. A noun is used only once within a major version; a later
+major version may draw it again. Before 1.0 a new noun therefore means "read
+the notes first", and the same noun with a new adjective is a drop-in
+upgrade.
+
+Nobody chooses the words and nothing is filtered, so a name can be odd,
+obscure or rude. It says nothing about the release. The name is only in the
+title: the version, the tag, the chart and the images never carry it, and
+nothing reads it.
+
 ## Pinning a version
 
 The chart is `oci://ghcr.io/superhuman-remote-worker/charts/superhuman-remote-worker`.
@@ -148,6 +164,20 @@ release, in one of two ways:
   full pipeline on the current `main` head and takes precedence over any
   footer. A dispatch on any other branch is a validation run and releases
   nothing.
+
+The release run draws the release's name (`--draw-name` of
+`scripts/release/next_version.py`). The dice are commit hashes: the adjective
+comes from the commit that is released, and the noun from the commit of the
+line's first release. A line that draws a noun which an earlier line of the
+same major version holds draws again; the earlier lines' nouns are drawn again
+from their tags each time, in order. A re-run therefore gives the same name,
+and nothing is stored. The preview on the pull request shows no name, because
+the commit that will be released does not exist before the merge. There is no
+way to choose a name or to refuse one. The dictionary is Moby Part-of-Speech
+II (public domain), kept as published in `scripts/release/mobypos.txt.gz`:
+50,187 adjectives and 111,302 nouns, with only the entries that contain a
+space left out. If the dictionary cannot be read, the release goes out without
+a name and the run logs a warning.
 
 Never push a `v*` tag by hand. A hand-pushed tag has no chart and no GitHub
 Release, and counting from it would skip a version, so the next release run

@@ -19,7 +19,7 @@ import os
 import re
 import shlex
 from datetime import datetime, timezone, timedelta
-from typing import Any, Awaitable, Callable, Optional
+from typing import Any, Awaitable, Callable, Literal, Mapping, Optional
 from uuid import UUID, uuid4
 
 from orchestrator.services.managed_repository_authority import (
@@ -28,6 +28,15 @@ from orchestrator.services.managed_repository_authority import (
 )
 
 from orchestrator.services import resolve_ssh_key_path
+from orchestrator.services.container_idle_release_store import (
+    open_release_of_current_pod,
+)
+from orchestrator.services.container_idle_settings import (
+    container_restore_max_attempts,
+)
+from orchestrator.services.container_lifecycle_view import (
+    container_job_lifecycle_view,
+)
 from orchestrator.services.container_provisioner import (
     WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
     WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
@@ -36,6 +45,20 @@ from orchestrator.services.container_provisioner import (
     WorkspaceRuntimeAuthorityError,
 )
 from orchestrator.services.ide_proxy import contain_ide_status_for, contained_ide_status
+from orchestrator.services.job_workspace_restore_record import (
+    IDE_RESTORE_KEY,
+    WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY,
+    read_restore_record,
+    record_restore_attempt,
+    reset_restore_hold,
+)
+from orchestrator.services.job_workspace_wake import (
+    RESTORE_KEY,
+    WakeDependencies,
+    WakeState,
+    job_workspace_needs_wake,
+    wake_job_workspace,
+)
 from orchestrator.services.ssh_helpers import (
     EXTRACT_HOME_REMOTE_CMD,
     SSHHostKeyVerificationError,
@@ -59,6 +82,10 @@ from orchestrator.services.vm_workspace_recovery_store import (
     vm_cleanup_kwargs,
     completed_cleanup_outcome,
     complete_vm_cleanup_permit,
+)
+from orchestrator.services.workspace_access_leases import (
+    acquire_access_lease,
+    read_access_state_on_conn,
 )
 from shared.runtime.core.managed_repository import (
     managed_repository_agent_launch_command,
@@ -170,6 +197,201 @@ def _build_code_server_url(
     return f"{proxy_base}/api/ide/{job_id}/proxy/?folder={folder}"
 
 
+_FINISHED_JOB_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+#: The holder of the access lease the IDE takes on a job whose workspace it
+#: wakes; an open IDE socket holds its own (``ws:…``) beside it.
+IDE_WAKE_LEASE_HOLDER = "wake"
+
+#: Why a held restore keeps the IDE of a job closed.
+IDE_WORKSPACE_HELD_ERROR = (
+    "The saved workspace could not be restored. Open the IDE again to retry."
+)
+
+
+#: ``last_error`` of a failed pass of the IDE's own restore (never exception
+#: text).
+IDE_RESTORE_FAILED = "IDE restore failed"
+
+#: Why the IDE's own Pod is not prepared any more: its restore failed at the
+#: attempt limit (``container_restore_max_attempts``).
+IDE_RESTORE_HELD_ERROR = (
+    "The IDE could not be prepared from the saved workspace. Open it again to retry."
+)
+
+
+def git_objects_repair_fragment(workspace_dir: str, branch: str) -> str:
+    """Shell text that gives ``<workspace_dir>/.git`` back its ``objects/``,
+    drops what named the objects it lost and puts ``HEAD`` on ``branch``.
+
+    A strict job-end snapshot keeps ``.git/objects``. A non-strict one leaves
+    it out (``snapshot_service``'s exclude list) but keeps the rest of
+    ``.git``: every job-end snapshot taken before the job-end capture became
+    strict, the one taken after a stop of the job's processes that did not
+    finish, and the non-strict second try after a failed strict capture. Git
+    does not take a ``.git`` folder without ``objects/`` for a repository:
+    every Git command in it fails until the folder exists again. The refs,
+    the packed refs and the reflogs all name objects of the store the
+    snapshot left out, and the next ``git fetch`` of the job's branch brings
+    only that branch's objects: a ref outside it (the agent's frozen-phase
+    tag, another local branch, the stash) would still name a missing object
+    and fail the fetch's connectivity check, and a reflog would fail
+    ``git gc``. So the repair also removes ``refs/``, ``packed-refs`` and
+    ``logs/``, leaves empty ``refs/heads`` and ``refs/tags``, and points
+    ``HEAD`` at the job's branch, also where it was detached or on another
+    branch (a Cancel in the middle of a rebase or of a checkout of a tag): a
+    detached ``HEAD`` would name a lost commit too.
+    ``git_fetch_and_repoint_fragment`` then fills the store and creates the
+    branch at the fetched tip.
+
+    What the person loses: local tags, other local branches and the stash.
+    Their objects were not in the archive, so they were unusable anyway;
+    unpushed commits were already lost with the store (their files stay in
+    the working tree).
+
+    A whole repository (with ``objects/``) and a folder without ``.git`` are
+    left exactly as they are: the refs and ``HEAD`` of a repository that has
+    its objects are never touched.
+    """
+    quoted = shlex.quote(workspace_dir)
+    return (
+        f"if test -d {quoted}/.git && ! test -d {quoted}/.git/objects; "
+        f"then mkdir -p {quoted}/.git/objects; "
+        f"rm -rf {quoted}/.git/refs {quoted}/.git/packed-refs {quoted}/.git/logs; "
+        f"mkdir -p {quoted}/.git/refs/heads {quoted}/.git/refs/tags; "
+        f"git -C {quoted} symbolic-ref HEAD {shlex.quote('refs/heads/' + branch)}; "
+        "fi; "
+    )
+
+
+def git_fetch_and_repoint_fragment(workspace_dir: str, branch: str) -> str:
+    """Shell text that fetches ``branch`` from ``origin`` into
+    ``<workspace_dir>`` and, when ``HEAD`` does not resolve, creates
+    ``HEAD``'s branch at the fetched commit and rebuilds the index from it.
+
+    ``HEAD`` resolves in a whole repository, and the second command then does
+    nothing. It does not resolve after ``git_objects_repair_fragment``
+    dropped the refs. The index the snapshot kept names objects of the lost
+    store (an unpushed commit's files, staged files), and Git would refuse to
+    commit from it; ``git reset -q`` rebuilds it from the fetched tip and
+    leaves the working tree alone, so those files come back as untracked or
+    changed files that can be committed.
+
+    The condition is "``HEAD`` does not resolve", not "the repair ran in
+    this pass": a pass whose fetch fails after the repair leaves
+    ``objects/`` in place, so the next pass skips the repair, and this text
+    still finishes the work then. The accepted cost: a whole repository whose
+    ``HEAD`` is unborn (an orphan branch) gets that branch at the fetched
+    tip and its index rebuilt; its files are untouched, and its staged
+    files become untracked.
+    """
+    quoted = shlex.quote(workspace_dir)
+    return (
+        f"git -C {quoted} fetch origin {shlex.quote(branch)}; "
+        f"git -C {quoted} rev-parse -q --verify HEAD >/dev/null "
+        f"|| {{ git -C {quoted} update-ref HEAD FETCH_HEAD; "
+        f"git -C {quoted} reset -q; }}; "
+    )
+
+
+def _ide_workspace_restoring() -> dict[str, Any]:
+    """The IDE's answer while the job's own workspace is being woken."""
+    return {
+        "status": "restoring",
+        "code_server_url": None,
+        "restore_type": "workspace",
+        "estimated_seconds": 30,
+    }
+
+
+def _ide_workspace_held() -> dict[str, Any]:
+    return {
+        "status": "failed",
+        "code_server_url": None,
+        "error": IDE_WORKSPACE_HELD_ERROR,
+    }
+
+
+def ide_workspace_wake_state(
+    job: Mapping[str, Any],
+) -> Literal["asleep", "starting", "held"] | None:
+    """What the job's own workspace means for its IDE, or None.
+
+    Built from the wake's predicate (``job_workspace_needs_wake``), the job
+    API's view (``container_job_lifecycle_view``), the hold flag the view
+    reads and, for a Pod being retired, the restore marker and the open
+    release record the predicate reads; the first rule that matches answers:
+
+    1. A finished job: None; its IDE prepares its own Pod, as before.
+    2. The predicate says the workspace needs no wake: None (the VM tier, a
+       subjob that rides its parent's workspace, no Kubernetes workspace, a
+       live workspace).
+    3. A held restore on a Kubernetes workspace record (any status, also
+       ``deleted``): ``held``. A hold without one (no record, a docker
+       workspace) falls through and ends in None: the wake answers "no
+       Kubernetes workspace" before it could reset that hold, so showing it
+       would block the IDE's own Pod for good. The job view still shows
+       such a hold.
+    4. The view's ``suspended``: ``asleep``; ``waking``: ``starting``;
+       ``releasing`` of a ``retiring_process_zero`` workspace that is asleep
+       once its Pod is gone: ``starting``. That is a record with the marker
+       (a restore's lost Pod being retired, or a settle that already wrote
+       it) or with an open release record of that Pod
+       (``open_release_of_current_pod``: a release's admitted settle, which
+       writes the marker only once the Pod is gone).
+    5. Anything else: None. A Pod retired for another reason (the older
+       automatic cleanup, the idle Pod release of an installation that keeps
+       the switch off) is not put to sleep, so the IDE answers as it did
+       before it woke the job's workspace. One such removal does end asleep:
+       the automatic cleanup of a crashed Pod of an unfinished job that has a
+       snapshot. While that Pod terminates its record looks like any other
+       removal, so the IDE answers as before (it builds its own Pod), and the
+       status poll answers ``available`` once the workspace is asleep; a
+       second click wakes the workspace. A ``ready`` Pod without the marker
+       under an open release record is live (the IDE socket's lease keeps
+       it), and the wake cannot restore a row the view holds without a hold.
+    """
+    if job.get("status") in _FINISHED_JOB_STATUSES:
+        return None
+    if not job_workspace_needs_wake(job):
+        return None
+    context = _job_context(job)
+    workspace = context.get("workspace_container")
+    restore = context.get(RESTORE_KEY)
+    # Mirrors wake_job_workspace's test before its hold reset: a hold the
+    # wake can never retry must not block the IDE.
+    kubernetes = isinstance(workspace, dict) and workspace.get("provisioner") == "k8s"
+    if kubernetes and isinstance(restore, dict) and restore.get("held") is True:
+        return "held"
+    view = container_job_lifecycle_view(dict(job))
+    state = view.get("state") if view else None
+    if state == "suspended":
+        return "asleep"
+    if state == "waking":
+        return "starting"
+    if (
+        state == "releasing"
+        and isinstance(workspace, dict)
+        and workspace.get("status") == "retiring_process_zero"
+        and (
+            workspace.get(WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY) is True
+            or open_release_of_current_pod(context) is not None
+        )
+    ):
+        return "starting"
+    return None
+
+
+def _job_context(job: Mapping[str, Any]) -> dict:
+    context = job.get("context") or {}
+    if isinstance(context, str):
+        try:
+            context = json.loads(context)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+    return context if isinstance(context, dict) else {}
+
+
 class IdeSessionService:
     """Manages on-demand IDE sessions backed by S3 environment snapshots.
 
@@ -184,6 +406,7 @@ class IdeSessionService:
         self._workspace_recovery_store: Any = None
         self._container_provisioner: Any = None
         self._gitea_client: Any = None
+        self._wake_dependencies: WakeDependencies | None = None
         # Background restores are process-local, but their runtime identity is
         # durable.  The map prevents duplicate work from concurrent requests
         # handled by this process; after a process restart, start_session()
@@ -213,6 +436,7 @@ class IdeSessionService:
         vm_provisioner: Any,
         gitea_client: Any = None,
         container_provisioner: Any = None,
+        wake_dependencies: WakeDependencies | None = None,
     ) -> None:
         """Initialize with dependencies.
 
@@ -222,6 +446,10 @@ class IdeSessionService:
             vm_provisioner: VMProvisioner singleton.
             gitea_client: GiteaClient (optional, for Gitea fallback).
             container_provisioner: ContainerProvisioner (optional, for K8s IDE pods).
+            wake_dependencies: What the job's wake uses (optional). With them
+                the IDE of an unfinished job wakes the job's own workspace
+                (``ide_workspace_wake_state``); without them it answers as
+                before.
         """
         self._db = db
         self._workspace_recovery_store = VMWorkspaceRecoveryStore(db)
@@ -229,6 +457,7 @@ class IdeSessionService:
         self._vm_provisioner = vm_provisioner
         self._container_provisioner = container_provisioner
         self._gitea_client = gitea_client
+        self._wake_dependencies = wake_dependencies
         logger.info("IDE session service initialized")
 
     # =========================================================================
@@ -299,9 +528,47 @@ class IdeSessionService:
                     "error": "IDE is not yet available for VM-backed workspaces.",
                 }
 
-        # 1b. Check for live workspace container (job processing on container)
+        # 1a'. The job's own workspace is asleep, being started or held: the
+        # IDE shows it and wakes it, and never builds its own Pod for it. The
+        # Cockpit polls without POSTing, so a poll wakes a workspace that fell
+        # asleep again while someone has the IDE open (a live lease). Where
+        # the browser IDE is contained, start_session refuses at once on the
+        # same test: the poll consults none of this, takes no lease and wakes
+        # nothing, and answers as it did before the IDE woke the workspace.
+        if self._wake_dependencies is not None and contained_ide_status() is None:
+            wake_state = ide_workspace_wake_state(job)
+            if wake_state == "held":
+                return _ide_workspace_held()
+            if wake_state == "asleep" and not await self._job_access_lease_live(job_id):
+                return {
+                    "status": "available",
+                    "code_server_url": None,
+                    "snapshot_type": "workspace",
+                }
+            if wake_state is not None:
+                await self._take_ide_wake_lease(job_id)
+                try:
+                    await wake_job_workspace(
+                        job_id, dependencies=self._wake_dependencies, inline=False
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "IDE status of job %s could not wake its workspace; "
+                        "the IDE goes on: %s",
+                        job_id,
+                        exc,
+                    )
+                return _ide_workspace_restoring()
+
+        # 1b. Check for live workspace container (job processing on container).
+        # A Pod whose restore marker is set is being restored, or its restore
+        # failed: it is not live (the proxy refuses it too).
         ws_ctx = ctx.get("workspace_container", {})
-        if ws_ctx.get("status") == "ready" and ws_ctx.get("pod_ip"):
+        if (
+            ws_ctx.get("status") == "ready"
+            and ws_ctx.get("pod_ip")
+            and ws_ctx.get("_snapshot_restore_required") is not True
+        ):
             return {
                 "status": "active",
                 "code_server_url": _build_code_server_url(job_id),
@@ -323,6 +590,15 @@ class IdeSessionService:
             }
 
         if session_status == "restoring":
+            # The IDE's own restore stopped at the attempt limit: say so from
+            # the durable record, also when the held text's write did not land.
+            ide_restore = ctx.get(IDE_RESTORE_KEY)
+            if isinstance(ide_restore, dict) and ide_restore.get("held") is True:
+                return {
+                    "status": "failed",
+                    "code_server_url": None,
+                    "error": IDE_RESTORE_HELD_ERROR,
+                }
             return {
                 "status": "restoring",
                 "code_server_url": None,
@@ -403,22 +679,46 @@ class IdeSessionService:
 
         # Check current state first (idempotent)
         current = await self.get_session_status(job_id)
-        if current["status"] in ("active", "idle"):
-            return current
-        if current["status"] == "unavailable":
-            return {
-                "status": "unavailable",
-                "error": current.get("error") or "No snapshot or repo available",
-            }
+        answered = self._start_answer_before_restore(current)
+        if answered is not None:
+            return answered
 
         job = await self._get_job(job_id)
         if not job:
             return {"status": "unavailable", "error": "Job not found"}
 
+        # The job's own workspace is asleep, being started or held: open it by
+        # waking it, before the IDE's own restoring branch could answer for a
+        # starting workspace and a held one could fall through to the IDE's
+        # own Pod. Never resumes the agent or changes the job's status.
+        if (
+            self._wake_dependencies is not None
+            and ide_workspace_wake_state(job) is not None
+        ):
+            woken = await self._wake_workspace_to_open_ide(job_id)
+            if woken is not None:
+                return woken
+            # The wake cannot restore it, and it may have reset a hold: today's
+            # path starts from the IDE's status and the job as they are now.
+            current = await self.get_session_status(job_id)
+            answered = self._start_answer_before_restore(current)
+            if answered is not None:
+                return answered
+            job = await self._get_job(job_id)
+            if not job:
+                return {"status": "unavailable", "error": "Job not found"}
+
         ctx = self._parse_context(job)
         snapshot_ctx = ctx.get("snapshot", {})
         session_ctx = ctx.get("ide_session", {})
         snapshot_type = snapshot_ctx.get("source_type", "vm")
+
+        # Opening the IDE again retries a restore of its own Pod that stopped
+        # at the attempt limit (``_restore_session``). Before the restoring
+        # branch: a pass it replays must not stop on the hold.
+        ide_restore = ctx.get(IDE_RESTORE_KEY)
+        if isinstance(ide_restore, dict) and ide_restore.get("held") is True:
+            await reset_restore_hold(self._db, job_id=job_id, key=IDE_RESTORE_KEY)
 
         if current["status"] == "restoring":
             if self._restore_task_is_active(job_id):
@@ -599,6 +899,102 @@ class IdeSessionService:
             "snapshot_type": snapshot_type if source == "snapshot" else "gitea",
             "estimated_seconds": estimated_seconds,
         }
+
+    @staticmethod
+    def _start_answer_before_restore(current: dict[str, Any]) -> dict[str, Any] | None:
+        """A start's answer from the IDE's status alone: an open session as it
+        is, an unavailable one with its reason; None when a restore may
+        follow."""
+        if current["status"] in ("active", "idle"):
+            return current
+        if current["status"] == "unavailable":
+            return {
+                "status": "unavailable",
+                "error": current.get("error") or "No snapshot or repo available",
+            }
+        return None
+
+    async def _wake_workspace_to_open_ide(self, job_id: str) -> dict[str, Any] | None:
+        """Open the IDE of a job whose own workspace needs the wake.
+
+        Takes the wake lease, then asks the wake with ``retry_held``: opening
+        the IDE again retries a held restore. None when the wake answers
+        ``UNAVAILABLE`` (it cannot restore the workspace): the caller reads
+        the IDE's status again and goes on as before this wake, which may
+        prepare the IDE's own Pod. A wake that fails is logged and
+        answered as one that is under way; the next status poll shows where
+        the workspace is.
+        """
+        await self._take_ide_wake_lease(job_id)
+        try:
+            woken = await wake_job_workspace(
+                job_id, dependencies=self._wake_dependencies, retry_held=True
+            )
+        except Exception as exc:
+            logger.warning(
+                "Opening the IDE of job %s could not wake its workspace; "
+                "the IDE goes on: %s",
+                job_id,
+                exc,
+            )
+            return _ide_workspace_restoring()
+        if woken.state in (WakeState.WAKING, WakeState.RELEASING):
+            return _ide_workspace_restoring()
+        if woken.state is WakeState.READY:
+            # Through the live-workspace check and the advertisement check,
+            # like every other status answer.
+            return await self.get_session_status(job_id)
+        if woken.state is WakeState.HELD:
+            return _ide_workspace_held()
+        logger.info(
+            "Opening the IDE of job %s did not wake its workspace (%s); "
+            "the IDE goes on from its own status",
+            job_id,
+            woken.reason,
+        )
+        return None
+
+    async def _take_ide_wake_lease(self, job_id: str) -> None:
+        """Open or extend the IDE's wake lease on the job's workspace.
+
+        It keeps the workspace while the IDE waits for it, and runs out by
+        itself (``ACCESS_LEASE_TTL_SECONDS``) when nobody polls. A lease that
+        cannot be written never breaks the IDE: one WARNING.
+        """
+        try:
+            await acquire_access_lease(
+                self._db,
+                owner_kind="job",
+                owner_id=job_id,
+                access_kind="ide",
+                holder=IDE_WAKE_LEASE_HOLDER,
+                runtime_incarnation=None,
+            )
+        except Exception as exc:
+            logger.warning(
+                "IDE wake lease of job %s could not be written; the IDE goes on: %s",
+                job_id,
+                exc,
+            )
+
+    async def _job_access_lease_live(self, job_id: str) -> bool:
+        """Whether a lease of the job is live: someone has its IDE open, or
+        opened it within the lease lifetime. A read that fails counts as no
+        live lease: one WARNING."""
+        try:
+            async with self._db.acquire() as conn:
+                access = await read_access_state_on_conn(
+                    conn, owner_kind="job", owner_id=job_id
+                )
+        except Exception as exc:
+            logger.warning(
+                "IDE status of job %s could not read its access leases; "
+                "the IDE goes on: %s",
+                job_id,
+                exc,
+            )
+            return False
+        return access.live
 
     def _restore_task_is_active(self, job_id: str) -> bool:
         task = self._restore_tasks.get(job_id)
@@ -810,7 +1206,13 @@ class IdeSessionService:
             job = await self._get_job(job_id)
             if not isinstance(job, dict):
                 continue
-            ide = self._parse_context(job).get("ide_session")
+            context = self._parse_context(job)
+            ide_restore = context.get(IDE_RESTORE_KEY)
+            if isinstance(ide_restore, dict) and ide_restore.get("held") is True:
+                # The IDE's own restore stopped at the attempt limit; only
+                # opening the IDE again retries it.
+                continue
+            ide = context.get("ide_session")
             fingerprint = row.get("lifecycle_fingerprint")
             if isinstance(fingerprint, str):
                 try:
@@ -1426,10 +1828,22 @@ class IdeSessionService:
         - gitea: Spin up lightweight code-server container → git clone
 
         Updates context.ide_session as the restore progresses.
+
+        A pass that claimed the restore work of the IDE's Pod and did not
+        publish a success is counted on the job's ``ide_restore`` record after
+        its last step; at the attempt limit the IDE says so
+        (:data:`IDE_RESTORE_HELD_ERROR`) and no pass runs until opening the
+        IDE again resets the hold. A pass that starts on a held record writes
+        nothing. A Pod that is not ready yet, and work another replica holds,
+        are not failures.
         """
+        if await self._ide_restore_held(job_id):
+            return
         k8s_restore_kwargs: dict[str, Any] = {}
         managed_restore_claim: tuple[str, dict[str, Any]] | None = None
         managed_restore_finished = False
+        managed_restore_runtime: str | None = None
+        managed_restore_failed = False
         snapshot_type = str(
             (restore_context or {}).get("snapshot_type")
             or self._parse_context(job).get("snapshot", {}).get("source_type", "vm")
@@ -1473,6 +1887,7 @@ class IdeSessionService:
                     # Another replica owns the exact-B work lease. This local
                     # task exits; retry/restart observes the same durable B.
                     return
+                managed_restore_runtime = runtime
                 k8s_restore_kwargs = {
                     "restore_operation_id": restore_operation_id,
                     "restore_context": restore_context,
@@ -1539,6 +1954,12 @@ class IdeSessionService:
                         claimant=claimant,
                         success=True,
                     )
+                if managed_restore_finished:
+                    await self._start_ide_restore_count_again(job_id)
+                else:
+                    # Claimed the work and published no success, also when
+                    # the restore itself went through: counted.
+                    managed_restore_failed = True
 
         except Exception as e:
             logger.exception("IDE session restore failed for job %s", job_id)
@@ -1546,6 +1967,7 @@ class IdeSessionService:
                 # Leave B in restoring and release its lease in ``finally``.
                 # The durable receipt plus current-runtime markers let a
                 # process restart retry without rebuilding or mutating A/C.
+                managed_restore_failed = True
                 return
             current_runtime = None
             if k8s_restore_kwargs:
@@ -1568,13 +1990,95 @@ class IdeSessionService:
                     expected_runtime_incarnation=runtime,
                 )
         finally:
-            if managed_restore_claim is not None and not managed_restore_finished:
-                claimant, restore_work = managed_restore_claim
-                await self._release_ide_restore_work(
-                    job_id,
-                    restore_work=restore_work,
-                    claimant=claimant,
-                )
+            try:
+                if managed_restore_failed and managed_restore_runtime is not None:
+                    # Counted after the pass's last step (the Gitea fallback),
+                    # while its work lease is still held: nothing writes
+                    # ``restoring`` over the held text.
+                    await self._count_failed_ide_restore(
+                        job_id, runtime=managed_restore_runtime
+                    )
+            finally:
+                if managed_restore_claim is not None and not managed_restore_finished:
+                    claimant, restore_work = managed_restore_claim
+                    await self._release_ide_restore_work(
+                        job_id,
+                        restore_work=restore_work,
+                        claimant=claimant,
+                    )
+
+    async def _ide_restore_held(self, job_id: str) -> bool:
+        """Whether the IDE's own restore stopped at the attempt limit.
+
+        Read from the row each pass: opening the IDE again resets the hold
+        after the pass was scheduled. A read that fails counts as no hold:
+        one WARNING, and the pass goes on.
+        """
+        try:
+            record = await read_restore_record(
+                self._db, job_id=job_id, key=IDE_RESTORE_KEY
+            )
+        except Exception as exc:
+            logger.warning(
+                "IDE restore record of job %s could not be read; the restore "
+                "goes on: %s",
+                job_id,
+                exc,
+            )
+            return False
+        return isinstance(record, dict) and record.get("held") is True
+
+    async def _count_failed_ide_restore(self, job_id: str, *, runtime: str) -> None:
+        """Count one failed pass; at the attempt limit the IDE says it gave up.
+
+        The held text is written only while ``runtime`` is the IDE's current
+        Pod. A count that cannot be written never breaks the pass: one
+        WARNING, and the work lease is released as before.
+        """
+        try:
+            record = await record_restore_attempt(
+                self._db,
+                job_id=job_id,
+                error=IDE_RESTORE_FAILED,
+                max_attempts=container_restore_max_attempts(),
+                key=IDE_RESTORE_KEY,
+            )
+        except Exception as exc:
+            logger.warning(
+                "The failed IDE restore of job %s could not be counted: %s",
+                job_id,
+                exc,
+            )
+            return
+        if record.get("held") is not True:
+            return
+        logger.warning(
+            "The IDE restore of job %s stopped after %s failed attempts; "
+            "opening the IDE again retries it",
+            job_id,
+            record.get("attempts"),
+        )
+        await self._set_session_context_if_runtime(
+            job_id,
+            {"status": "failed", "error": IDE_RESTORE_HELD_ERROR},
+            expected_runtime_incarnation=runtime,
+        )
+
+    async def _start_ide_restore_count_again(self, job_id: str) -> None:
+        """After a published restore, failed passes are counted from zero.
+
+        Never ``record_restore_success``: that arms the agent's notice and
+        removes a released release record. A reset that cannot be written
+        never breaks the IDE: one WARNING.
+        """
+        try:
+            await reset_restore_hold(self._db, job_id=job_id, key=IDE_RESTORE_KEY)
+        except Exception as exc:
+            logger.warning(
+                "IDE restore record of job %s could not be reset after its restore: %s",
+                job_id,
+                exc,
+            )
 
     async def _restore_vm_session(
         self,
@@ -1804,11 +2308,11 @@ class IdeSessionService:
         clone_clause = (
             f"if test -d {quoted_workspace}/.git; then "
             f"git -C {quoted_workspace} remote set-url origin {quoted_url}; "
-            f"git -C {quoted_workspace} fetch origin {quoted_branch}; "
-            "else "
-            f'test -z "$(ls -A {quoted_workspace} 2>/dev/null)"; '
-            f"git clone --branch {quoted_branch} {quoted_url} {quoted_workspace}; "
-            "fi"
+            + git_fetch_and_repoint_fragment(workspace_path, branch)
+            + "else "
+            + f'test -z "$(ls -A {quoted_workspace} 2>/dev/null)"; '
+            + f"git clone --branch {quoted_branch} {quoted_url} {quoted_workspace}; "
+            + "fi"
         )
         command = (
             "set -eu; umask 077; "
@@ -1822,6 +2326,7 @@ class IdeSessionService:
             + "; "
             + f"mkdir -p {quoted_workspace}; "
             + existing_clause
+            + git_objects_repair_fragment(workspace_path, branch)
             + clone_clause
             + "; "
             + f'case "$(git -C {quoted_workspace} remote get-url origin)" '
@@ -2483,6 +2988,8 @@ class IdeSessionService:
         """Download S3 snapshot and extract into the IDE pod via SSH."""
         import tempfile
 
+        from orchestrator.services.snapshot_service import snapshot_tmp_dir
+
         async def fail(error: str) -> None:
             updates = {"status": "failed", "error": error}
             if expected_runtime_incarnation is None:
@@ -2503,7 +3010,10 @@ class IdeSessionService:
             return False
 
         with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst", delete=True, prefix=f"restore_{job_id[:8]}_"
+            suffix=".tar.zst",
+            delete=True,
+            prefix=f"restore_{job_id[:8]}_",
+            dir=snapshot_tmp_dir(),
         ) as tmp:
             tar_path = tmp.name
 
@@ -2774,6 +3284,8 @@ class IdeSessionService:
         """
         import tempfile
 
+        from orchestrator.services.snapshot_service import snapshot_tmp_dir
+
         if not self._snapshot_service:
             return False
         if expected_host_key_fingerprint is None or mutation_authority is None:
@@ -2795,7 +3307,10 @@ class IdeSessionService:
             return False
 
         with tempfile.NamedTemporaryFile(
-            suffix=".tar.zst", delete=True, prefix=f"restore_{job_id[:8]}_"
+            suffix=".tar.zst",
+            delete=True,
+            prefix=f"restore_{job_id[:8]}_",
+            dir=snapshot_tmp_dir(),
         ) as tmp:
             tar_path = tmp.name
 

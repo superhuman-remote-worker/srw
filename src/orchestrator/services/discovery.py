@@ -83,6 +83,12 @@ _MULTIMODAL_PATTERNS = (
     "deepseek-v4.1-flash",
     "deepseek-v4-flash-vision-exp",
     "qwen2.5-vl",
+    # The 27B is the open vision-language model; the 2.4T-A95B is text-only.
+    "qwen3.8-27b",
+    # M4 takes image and video; older MiniMax rows are set by hand.
+    "minimax-m4",
+    # GLM-5.4 takes image and video; the GLM-5.3 flagship is text-only.
+    "glm-5.4",
     # Mistral 3 multimodal generalists (Large 3 / Medium 3.5 / Small 4) + Pixtral.
     # Codestral / Ministral stay text-only, so no entry for them.
     "mistral-large",

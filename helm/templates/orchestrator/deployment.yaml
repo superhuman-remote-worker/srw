@@ -55,6 +55,9 @@ spec:
         # exact ConfigMap inputs so mode and finalizer changes replace every
         # orchestrator replica without relying on the optional Reloader.
         checksum/completion-control-settings: {{ dict "commandsEnabled" (.Values.orchestrator.completionCommandsEnabled | default false) "statusReorderEnabled" (.Values.orchestrator.completionStatusReorderEnabled | default false) "finalizerInlineDelaySeconds" (.Values.orchestrator.completionFinalizerInlineDelaySeconds | default 0) | toJson | sha256sum | quote }}
+        # Container idle release settings are read per call but a change should
+        # still replace the orchestrator Pod.
+        checksum/container-idle-release: {{ toJson (.Values.orchestrator.containerIdleRelease | default dict) | sha256sum | quote }}
         # Stateless session/worker admission is also read once at startup.
         # Keep the authority that admits work synchronized with executor
         # topology after any source-controlled pool-mode change.
@@ -172,12 +175,6 @@ spec:
                   key: PINNED_LEGACY_AGENT_NAMESPACES
             - name: PORT
               value: "8085"
-            # License acceptance — orchestrator refuses to start if not "true"
-            - name: LICENSE_TERMS_ACCEPTED
-              valueFrom:
-                configMapKeyRef:
-                  name: {{ include "srw.configMapName" . }}
-                  key: LICENSE_TERMS_ACCEPTED
             # Encryption key for API keys stored at rest (system_api_keys,
             # llm_endpoints.api_key). Must be present
             # before the orchestrator starts — see NOTES.txt for the
@@ -703,6 +700,26 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: WORKSPACE_IDLE_POD_RELEASE_SECONDS
+            - name: CONTAINER_IDLE_RELEASE_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CONTAINER_IDLE_RELEASE_ENABLED
+            - name: CONTAINER_IDLE_RELEASE_WAIT_MINUTES
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CONTAINER_IDLE_RELEASE_WAIT_MINUTES
+            - name: CONTAINER_IDLE_RELEASE_MAX_FAILURES
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CONTAINER_IDLE_RELEASE_MAX_FAILURES
+            - name: SNAPSHOT_TMPDIR
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: SNAPSHOT_TMPDIR
             # Gitea
             - name: GITEA_URL
               valueFrom:
@@ -2376,6 +2393,8 @@ spec:
           volumeMounts:
             - name: workspace
               mountPath: /workspace
+            - name: snapshot-tmp
+              mountPath: /var/lib/srw-snapshot-tmp
             - name: vm-ssh-key
               mountPath: /run/secrets/vm-ssh-key
               subPath: ssh-privatekey
@@ -2399,33 +2418,32 @@ spec:
             preStop:
               exec:
                 command: ["sh", "-c", "sleep {{ .Values.orchestrator.preStopDrainSeconds }}"]
+          {{- $probes := .Values.orchestrator.probes }}
+          {{- if not (kindIs "map" $probes) }}{{ $probes = dict }}{{ end }}
           startupProbe:
             httpGet:
               path: /api/health
               port: 8085
-            periodSeconds: 5
-            failureThreshold: 30
-            timeoutSeconds: 3
+            {{- include "srw.orchestratorProbeNumbers" (dict "values" (get $probes "startup") "period" 5 "timeout" 3 "failures" 30) | nindent 12 }}
           livenessProbe:
             httpGet:
               path: /api/health
               port: 8085
-            periodSeconds: 10
-            timeoutSeconds: 3
-            failureThreshold: 3
+            {{- include "srw.orchestratorProbeNumbers" (dict "values" (get $probes "liveness") "period" 10 "timeout" 5 "failures" 6) | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /api/health
               port: 8085
-            periodSeconds: 5
-            timeoutSeconds: 3
-            failureThreshold: 2
+            {{- include "srw.orchestratorProbeNumbers" (dict "values" (get $probes "readiness") "period" 5 "timeout" 3 "failures" 2) | nindent 12 }}
           resources:
             {{- toYaml .Values.orchestrator.resources | nindent 12 }}
       volumes:
         - name: workspace
           persistentVolumeClaim:
             claimName: {{ include "srw.fullname" . }}-workspace
+        - name: snapshot-tmp
+          emptyDir:
+            sizeLimit: {{ include "srw.snapshotTmpSizeLimit" . | quote }}
         - name: vm-ssh-key
           secret:
             secretName: {{ include "srw.vmSshKeySecretName" . }}

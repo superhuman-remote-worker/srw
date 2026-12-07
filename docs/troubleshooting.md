@@ -165,6 +165,27 @@ NetworkPolicy is in force (see
 
 New workspaces start once the cause is fixed.
 
+## A workspace pod is evicted: "usage exceeds the total limit of containers 32Mi"
+
+**Symptom.** On 0.5.0, a job fails or a session loses its workspace in the
+middle of its work, and the pod's events say
+`Pod ephemeral local storage usage exceeds the total limit of containers 32Mi`:
+
+```bash
+kubectl -n srw get events --field-selector reason=Evicted
+```
+
+**Cause.** The start-up check of 0.5.0 gave its `canary-wait` init container a
+32 MiB limit on local disk, and Kubernetes applies an init container's limit to
+the whole pod when the workspace container sets none. The pod is evicted once
+it has written more than 32 MiB outside a volume: into `/tmp`, through a
+`pip`, `npm` or `apt` install outside the home folder, or into the home folder
+itself when the workspace has no volume (`workspace.pvcEnabled: false`, the
+default).
+
+**Fix.** Upgrade to 0.6.0 or later, where the init container has no such
+limit. Workspaces created after the upgrade are not affected.
+
 ## Work is refused: "This installation has no `no-internet` network policy."
 
 **Symptom.** Creating a job or session, or saving a project's default
@@ -518,6 +539,29 @@ engine, open the cluster's primary Pod instead
 (`kubectl -n srw get pods -l cnpg.io/instanceRole=primary`). If the error does
 not say what went wrong, open an issue with the log before you delete the
 record.
+
+## The log says an index "could not be built now"
+
+**Symptom.** The orchestrator starts, and its log has the warning
+`Index <name> could not be built now (...)`.
+
+**Cause.** SRW builds some indexes without blocking writes. Such a build
+waits for every transaction that was already open, and SRW gives it 20
+seconds while it starts. The index only makes a query faster: SRW works
+without it and tries again at its next start.
+
+**Fix.** Usually none. If the warning comes back at every start, a
+transaction stays open for a long time. Find it in the database the
+orchestrator uses:
+
+```sql
+SELECT pid, state, xact_start, left(query, 80)
+  FROM pg_stat_activity
+ WHERE xact_start < now() - interval '1 minute';
+```
+
+End what holds it open, then restart the orchestrator:
+`kubectl -n srw rollout restart deploy/srw-orchestrator`.
 
 ## Still stuck
 

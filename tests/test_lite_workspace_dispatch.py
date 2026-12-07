@@ -8,7 +8,7 @@ exactly what the agent-side factory (``create_lite_backend``) consumes. That
 roundtrip is what proves S1 and S2 agree on the contract without a cluster.
 
 Import pattern mirrors test_dispatch_phase_credentials.py: ``orchestrator/`` on
-``sys.path`` so ``import main`` resolves; conftest handles the license gate.
+``sys.path`` so ``import main`` resolves.
 """
 
 from __future__ import annotations

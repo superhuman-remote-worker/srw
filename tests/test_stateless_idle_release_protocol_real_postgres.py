@@ -1,0 +1,1485 @@
+"""The stateless retirement protocol's second outcome: an idle release.
+
+An idle Session's release reuses End's protocol (the queue fence, the process
+stages with their acknowledgements, a capture, a settle) but ends in
+``suspended``: the Session stays resumable, its queue stays fenced while the
+release is pending, and a message, a cancel or a real End or Delete decides
+what happens next. Only the database side runs here; the SSH-bearing stages
+are patched exactly as End's own tests patch them, and nothing calls a quiesce.
+"""
+
+import json
+from dataclasses import replace
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
+
+import pytest
+from fastapi import HTTPException
+
+from orchestrator.services import connector_credential_leases as leases
+from orchestrator.services import stateless_session_retirement as protocol
+from orchestrator.services.thread_retirement import end_thread_flow
+from orchestrator.services.workspace_access_leases import (
+    acquire_access_lease,
+    close_access_lease,
+)
+from shared.run_queue.queries import record_input_seq
+from tests import test_stateless_end_resume_restore_real_postgres as end_resume
+from tests import test_stateless_failed_start_end_real_postgres as initial
+from tests import test_stateless_workspace_continuation_real_postgres as continuation
+
+actor = continuation.actor
+database = continuation.database
+postgres_url = continuation.postgres_url
+metadata = continuation.metadata
+
+IDLE_KEYS = ("idle_release", "last_idle_release")
+PENDING_KEYS = (
+    "_stateless_workspace_retirement_pending",
+    "_stateless_claim_retirement",
+    "_stateless_resident_retirement_ack",
+    "_stateless_shell_retirement_ack",
+)
+
+
+async def wait_for_person(database, case):
+    """The Session's last turn ended an hour ago; it waits for its owner."""
+    await database.execute(
+        "UPDATE threads SET status='awaiting_user', "
+        "awaiting_user_since=now() - interval '1 hour' WHERE id=$1::uuid",
+        case.thread_id,
+    )
+    case.awaiting_user_since = await database.fetchval(
+        "SELECT awaiting_user_since FROM threads WHERE id=$1::uuid", case.thread_id
+    )
+    return case
+
+
+async def idle_session(database, actor, monkeypatch):
+    case = await end_resume.ready_session_without_volume(database, actor, monkeypatch)
+    return await wait_for_person(database, case)
+
+
+async def begin_idle(database, case, *, wait=60):
+    return await database.begin_stateless_thread_workspace_retirement(
+        case.thread_id, disposition="suspended", idle_wait_seconds=wait
+    )
+
+
+async def rows(database, case):
+    thread = dict(
+        await database.fetchrow(
+            "SELECT * FROM threads WHERE id=$1::uuid", case.thread_id
+        )
+    )
+    queue = await database.fetchrow(
+        "SELECT * FROM run_queue WHERE unit_id=$1::uuid", case.thread_id
+    )
+    return thread, None if queue is None else dict(queue)
+
+
+async def current(database, case):
+    return metadata(await database.get_thread(case.thread_id))
+
+
+async def marker(database, case):
+    return (await current(database, case))["_stateless_claim_retirement"]
+
+
+async def stop_processes(database, case, token):
+    """The release's process stage: mark it, record process zero, then ack.
+
+    The same order as the protocol's resident stage; the SSH proofs are what
+    the patched stages would return.
+    """
+    assert await database.mark_stateless_thread_idle_release_process_stage(
+        case.thread_id, terminal_token=token
+    )
+    assert await database.record_managed_repository_workspace_process_zero(
+        case.thread_id,
+        owner_kind="thread",
+        scope="workspace_container",
+        provisioner="k8s",
+        runtime_incarnation=case.pod_uid,
+    )
+    authority = await marker(database, case)
+    fields = dict(
+        terminal_token=token,
+        workspace_generation=authority["workspace_generation"],
+        endpoint_generation=authority["endpoint_generation"],
+        runtime_incarnation=authority["runtime_incarnation"],
+        host_key_fingerprint=authority["host_key_fingerprint"],
+    )
+    assert await database.acknowledge_stateless_thread_resident_retirement(
+        case.thread_id, proof={"residents": 0}, **fields
+    )
+    assert await database.acknowledge_stateless_thread_shell_retirement(
+        case.thread_id, **fields
+    )
+
+
+async def settle_asleep(case, *, snapshot_restore_required=True):
+    """The release's settle: the production suspension writer deletes the Pod."""
+    return await case.suspension.settle_container_suspension(
+        case.owner,
+        runtime_incarnation=case.pod_uid,
+        suspended_at=datetime.now(timezone.utc).isoformat(),
+        snapshot_restore_required=snapshot_restore_required,
+    )
+
+
+async def queue_input_behind_the_release(database, case):
+    """A message kept behind a release advances only the input counter."""
+    await database.execute(
+        "UPDATE run_queue SET input_seq = COALESCE(input_seq, 0) + 1 "
+        "WHERE unit_id=$1::uuid",
+        case.thread_id,
+    )
+
+
+def with_deletable_snapshots(case):
+    case.dependencies = replace(
+        case.dependencies,
+        snapshot_service=SimpleNamespace(
+            is_available=True, delete_snapshot=AsyncMock(return_value=True)
+        ),
+    )
+
+
+def watch_begin(database, monkeypatch):
+    """Record the pending marker each Begin leaves behind."""
+    begin = type(database).begin_stateless_thread_workspace_retirement
+    seen = []
+
+    async def recording(store, thread_id, **kwargs):
+        result = await begin(store, thread_id, **kwargs)
+        row = await store.get_thread(thread_id)
+        seen.append(
+            (
+                kwargs,
+                result,
+                row["status"],
+                metadata(row).get("_stateless_claim_retirement"),
+                {key: metadata(row).get(key) for key in IDLE_KEYS},
+            )
+        )
+        return result
+
+    monkeypatch.setattr(
+        type(database), "begin_stateless_thread_workspace_retirement", recording
+    )
+    return seen
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_fences_the_queue_and_keeps_the_session_resumable(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    for wrong in (
+        dict(force=True),
+        dict(permanent=True),
+        dict(idle_wait_seconds=None),
+        dict(idle_wait_seconds=True),
+    ):
+        arguments = dict(disposition="suspended", idle_wait_seconds=60)
+        arguments.update(wrong)
+        with pytest.raises(ValueError):
+            await database.begin_stateless_thread_workspace_retirement(
+                case.thread_id, **arguments
+            )
+
+    result = await begin_idle(database, case)
+
+    assert result["state"] == "closed"
+    assert result["terminal_token"] == 3
+    assert result["permanent"] is False
+    assert result["retry"] is False
+    thread, queue = await rows(database, case)
+    assert thread["status"] == "suspended"
+    assert thread["ended_at"] is None
+    assert thread["awaiting_user_since"] == case.awaiting_user_since
+    assert queue["state"] == "done"
+    assert queue["lease_token"] == 3
+    state = await current(database, case)
+    assert state["_stateless_workspace_retirement_pending"] is True
+    authority = state["_stateless_claim_retirement"]
+    assert authority["disposition"] == "suspended"
+    assert authority["process_stage_started"] is False
+    assert authority["permanent"] is False
+    assert authority["runtime_incarnation"] == case.pod_uid
+    record = state["idle_release"]
+    assert record["phase"] == "recorded"
+    assert record["terminal_token"] == 3
+    assert record["runtime_incarnation"] == case.pod_uid
+    assert record["ssh_host_key_fingerprint"] == continuation.FINGERPRINT
+    UUID(record["release_id"])
+    datetime.fromisoformat(record["recorded_at"])
+    # The workspace is untouched: the Pod still serves until the process stage.
+    assert state["workspace_container"]["status"] == "ready"
+
+    # A retry of the same release reuses its token and changes nothing.
+    before = await rows(database, case)
+    again = await begin_idle(database, case)
+    assert again["state"] == "closed"
+    assert again["terminal_token"] == 3
+    assert again["retry"] is True
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_refuses_a_session_that_has_not_waited_long_enough(
+    database, actor, monkeypatch
+):
+    """The wait is checked when the release decides, under the row lock and
+    by the database's clock, not only when the due list selected it: a turn
+    that finished in between restarts the wait."""
+    case = await idle_session(database, actor, monkeypatch)
+    before = await rows(database, case)
+
+    # Waited an hour; the wait is two hours.
+    assert await begin_idle(database, case, wait=7200) == {
+        "state": "busy",
+        "reason": "warm",
+    }
+    assert await rows(database, case) == before
+
+    # A turn just finished: the wait starts again.
+    await database.execute(
+        "UPDATE threads SET awaiting_user_since = clock_timestamp() WHERE id=$1::uuid",
+        case.thread_id,
+    )
+    before = await rows(database, case)
+    assert await begin_idle(database, case, wait=60) == {
+        "state": "busy",
+        "reason": "warm",
+    }
+    assert await rows(database, case) == before
+
+    # No recorded start of the wait: nothing proves the Session waited.
+    await database.execute(
+        "UPDATE threads SET awaiting_user_since = NULL WHERE id=$1::uuid",
+        case.thread_id,
+    )
+    before = await rows(database, case)
+    assert await begin_idle(database, case, wait=60) == {
+        "state": "busy",
+        "reason": "warm",
+    }
+    assert await rows(database, case) == before
+    thread, queue = before
+    assert thread["status"] == "awaiting_user"
+    assert queue["state"] == "done"
+    assert (await current(database, case))["workspace_container"]["status"] == "ready"
+
+
+@pytest.mark.asyncio
+async def test_a_retry_of_a_pending_release_is_not_refused_as_warm(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    first = await begin_idle(database, case, wait=60)
+    assert first["state"] == "closed" and first["retry"] is False
+
+    # The retry pass runs with a longer wait than the Session has waited: the
+    # release it re-enters already decided.
+    before = await rows(database, case)
+    again = await begin_idle(database, case, wait=7200)
+
+    assert again["state"] == "closed"
+    assert again["retry"] is True
+    assert again["terminal_token"] == first["terminal_token"]
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_begin_refuses_with_live_subagents(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    child = uuid4()
+    await database.execute(
+        "INSERT INTO threads (id, user_id, title, status, kind, parent_thread_id) "
+        "VALUES ($1, $2, 'child', 'active', 'subagent', $3::uuid)",
+        child,
+        actor["id"],
+        case.thread_id,
+    )
+    child_before = dict(
+        await database.fetchrow("SELECT * FROM threads WHERE id=$1", child)
+    )
+    before = await rows(database, case)
+
+    assert await begin_idle(database, case) == {"state": "busy", "reason": "subagents"}
+
+    assert await rows(database, case) == before
+    assert (
+        dict(await database.fetchrow("SELECT * FROM threads WHERE id=$1", child))
+        == child_before
+    )
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_is_busy_with_pending_input(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    await database.execute(
+        "UPDATE run_queue SET state='leased', leased_by='executor-a', "
+        "leased_until=now() + interval '1 minute' WHERE unit_id=$1::uuid",
+        case.thread_id,
+    )
+    before = await rows(database, case)
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "pending_work",
+    }
+    assert await rows(database, case) == before
+
+    await database.execute(
+        "UPDATE run_queue SET state='done', leased_by=NULL, leased_until=NULL "
+        "WHERE unit_id=$1::uuid",
+        case.thread_id,
+    )
+    async with database.acquire() as conn:
+        assert (
+            await record_input_seq(
+                conn, unit_id=case.thread_id, unit_kind="session_turn", input_seq=1
+            )
+            == "queued"
+        )
+    before = await rows(database, case)
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "pending_work",
+    }
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_refuses_a_live_or_recent_access(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    lease = await acquire_access_lease(
+        database,
+        owner_kind="thread",
+        owner_id=case.thread_id,
+        access_kind="ssh",
+        holder="h",
+        runtime_incarnation=None,
+    )
+    before = await rows(database, case)
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "access_lease",
+    }
+    await close_access_lease(database, lease)
+    assert await begin_idle(database, case, wait=60) == {
+        "state": "busy",
+        "reason": "warm",
+    }
+    assert await rows(database, case) == before
+
+    await database.execute(
+        "UPDATE workspace_access_leases "
+        "SET closed_at = clock_timestamp() - interval '2 minutes' WHERE id=$1::uuid",
+        lease,
+    )
+    assert (await begin_idle(database, case, wait=60))["state"] == "closed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["restoring", "volume"])
+async def test_begin_suspended_refuses_a_workspace_that_is_not_ready(
+    database, actor, monkeypatch, shape
+):
+    # The schema refuses a raw write of the workspace's status or restore
+    # marker (managed_repository_workspace_authority_envelope_immutable), so
+    # each shape is built by the production writers that leave it.
+    if shape == "volume":
+        case = await continuation.workspace_attempt(
+            database, actor, monkeypatch, first_wait="ready", pvc_enabled=True
+        )
+        assert metadata(case.before)["_workspace_binding"]["backing_id"].startswith(
+            "k8s-pvc:"
+        )
+        case = await wait_for_person(database, case)
+    else:
+        # End, Resume, and a restore whose extraction keeps failing: the new
+        # Pod stays `restoring` with the restore marker.
+        case = await end_resume.ready_session_without_volume(
+            database, actor, monkeypatch
+        )
+        assert await end_resume.end(case, database) == {"status": "ended"}
+        assert await initial.resume_case(database, case, actor)
+        case.suspension._extract_snapshot = AsyncMock(return_value=False)
+        await end_resume.ensure_passes(case, database, limit=2)
+        workspace = (await current(database, case))["workspace_container"]
+        assert workspace["status"] == "restoring"
+        assert workspace["_snapshot_restore_required"] is True
+        assert workspace["_runtime_incarnation"]
+        case = await wait_for_person(database, case)
+    before = await rows(database, case)
+
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "not_releasable",
+    }
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_refuses_a_ready_workspace_with_the_restore_marker(
+    database, actor, monkeypatch
+):
+    # A `ready` Pod whose files were not yet extracted. No production writer
+    # this test can drive leaves that shape, and the schema refuses a raw
+    # write of the marker, so the decision is asked about the real row with
+    # the marker added in memory only.
+    case = await idle_session(database, actor, monkeypatch)
+    state = await current(database, case)
+    assert state["workspace_container"]["status"] == "ready"
+    queue_token = (await rows(database, case))[1]["lease_token"]
+    work = {
+        "queue_state": "done",
+        "pending_input": False,
+        "pending_control": False,
+        "pending_interrupt": False,
+        "pending_permission": False,
+        "held_tool_input": False,
+    }
+
+    async with database.acquire() as conn:
+        refusal = database._stateless_idle_release_refusal_on_conn
+
+        async def ask(metadata_):
+            return await refusal(
+                conn,
+                case.thread_id,
+                status="awaiting_user",
+                metadata=metadata_,
+                work=work,
+                claim_debt=False,
+                idle_wait_seconds=60,
+                queue_lease_token=queue_token,
+            )
+
+        assert await ask(state) is None
+        marked = {
+            **state,
+            "workspace_container": {
+                **state["workspace_container"],
+                "_snapshot_restore_required": True,
+            },
+        }
+        assert await ask(marked) == "not_releasable"
+        # An old executor's unresolved claim keeps the release away too.
+        assert (
+            await refusal(
+                conn,
+                case.thread_id,
+                status="awaiting_user",
+                metadata=state,
+                work=work,
+                claim_debt=True,
+                idle_wait_seconds=60,
+                queue_lease_token=queue_token,
+            )
+            == "pending_work"
+        )
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_refuses_a_session_that_is_not_waiting(
+    database, actor, monkeypatch
+):
+    case = await end_resume.ready_session_without_volume(database, actor, monkeypatch)
+    assert (await database.get_thread(case.thread_id))["status"] != "awaiting_user"
+    before = await rows(database, case)
+
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "not_waiting",
+    }
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_refuses_a_session_without_a_queue_row(
+    database, actor, monkeypatch
+):
+    # A release needs a queue token above zero: without one it could never be
+    # cancelled, marked or finished.
+    case = await idle_session(database, actor, monkeypatch)
+    await database.execute(
+        "DELETE FROM run_queue WHERE unit_id=$1::uuid", case.thread_id
+    )
+    before = await rows(database, case)
+    assert before[1] is None
+
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "not_releasable",
+    }
+
+    assert await rows(database, case) == before
+    state = await current(database, case)
+    assert state["workspace_container"]["status"] == "ready"
+    for key in PENDING_KEYS + IDLE_KEYS:
+        assert key not in state
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ack", ["protocol", "shell_absent", "process_zero", "claim"])
+async def test_acks_accept_the_suspended_disposition(database, actor, monkeypatch, ack):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+
+    if ack == "protocol":
+        await stop_processes(database, case, token)
+        thread = await database.get_thread(case.thread_id)
+        assert metadata(thread)["workspace_container"]["status"] == (
+            "retiring_process_zero"
+        )
+        authority = protocol.resolve_shell_retirement_authority(
+            thread, terminal_token=token
+        )
+        assert authority.runtime_incarnation == case.pod_uid
+        assert protocol.shell_retirement_ack_matches(thread, terminal_token=token)
+    elif ack == "shell_absent":
+        assert await database.mark_stateless_thread_idle_release_process_stage(
+            case.thread_id, terminal_token=token
+        )
+        assert await database.acknowledge_stateless_thread_shell_absent(
+            case.thread_id, terminal_token=token, runtime_incarnation=case.pod_uid
+        )
+    elif ack == "process_zero":
+        assert await database.mark_stateless_thread_idle_release_process_stage(
+            case.thread_id, terminal_token=token
+        )
+        assert await database.record_stateless_thread_workspace_process_zero(
+            case.thread_id, runtime_incarnation=case.pod_uid
+        )
+        assert await database.acknowledge_stateless_thread_runtime_process_zero(
+            case.thread_id, terminal_token=token, runtime_incarnation=case.pod_uid
+        )
+    else:
+        # An old executor's claim the release found unresolved: the claimant
+        # stage acknowledges it once Kubernetes shows its Pod gone.
+        await database.execute(
+            "UPDATE threads SET metadata = jsonb_set(jsonb_set(metadata, "
+            "'{_stateless_claim_losses}', $2::jsonb), "
+            "'{_stateless_claim_retirement,claimant_quiesced}', 'false') "
+            "WHERE id=$1::uuid",
+            case.thread_id,
+            '{"2": {"pod": "executor-a", "pod_uid": "executor-a-uid", '
+            '"quiesced": false}}',
+        )
+        assert await database.acknowledge_stateless_thread_claimant_absent(
+            case.thread_id,
+            terminal_token=token,
+            previous_lease_token=2,
+            previous_leased_by="executor-a",
+            previous_pod_uid="executor-a-uid",
+        )
+        assert "_stateless_claim_losses" not in await current(database, case)
+        assert (await marker(database, case))["claimant_quiesced"] is True
+        return
+    authority = await marker(database, case)
+    assert authority["residents_retired"] is True
+    assert authority["remote_retired"] is True
+    assert (await database.get_thread(case.thread_id))["status"] == "suspended"
+
+
+@pytest.mark.asyncio
+async def test_acks_still_refuse_a_mismatch(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    authority = await marker(database, case)
+    assert await database.record_stateless_thread_workspace_process_zero(
+        case.thread_id, runtime_incarnation=case.pod_uid
+    )
+    # An End's marker on a Session that is not ended.
+    await database.execute(
+        "UPDATE threads SET metadata = jsonb_set(metadata, "
+        "'{_stateless_claim_retirement,disposition}', '\"ended\"') "
+        "WHERE id=$1::uuid",
+        case.thread_id,
+    )
+    assert (await database.get_thread(case.thread_id))["status"] == "suspended"
+    before = await rows(database, case)
+    fields = dict(
+        terminal_token=token,
+        workspace_generation=authority["workspace_generation"],
+        endpoint_generation=authority["endpoint_generation"],
+        runtime_incarnation=authority["runtime_incarnation"],
+        host_key_fingerprint=authority["host_key_fingerprint"],
+    )
+
+    assert not await database.acknowledge_stateless_thread_resident_retirement(
+        case.thread_id, proof={"residents": 0}, **fields
+    )
+    assert not await database.acknowledge_stateless_thread_shell_retirement(
+        case.thread_id, **fields
+    )
+    assert not await database.acknowledge_stateless_thread_shell_absent(
+        case.thread_id, terminal_token=token, runtime_incarnation=case.pod_uid
+    )
+    assert not await database.acknowledge_stateless_thread_runtime_process_zero(
+        case.thread_id, terminal_token=token, runtime_incarnation=case.pod_uid
+    )
+    assert await rows(database, case) == before
+    thread = await database.get_thread(case.thread_id)
+    with pytest.raises(protocol.ShellRetirementUnavailable):
+        protocol.resolve_shell_retirement_authority(thread, terminal_token=token)
+    assert not protocol.shell_retirement_ack_matches(thread, terminal_token=token)
+
+
+@pytest.mark.asyncio
+async def test_acks_before_the_mark_are_refused_for_an_idle_release(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    authority = await marker(database, case)
+    # Every other condition of the four holds: the Pod's process-zero receipt
+    # exists (the finalizer path writes it without looking at the release).
+    assert await database.record_stateless_thread_workspace_process_zero(
+        case.thread_id, runtime_incarnation=case.pod_uid
+    )
+    # The claimant stage runs before the mark and is acknowledged as before.
+    await database.execute(
+        "UPDATE threads SET metadata = jsonb_set(jsonb_set(metadata, "
+        "'{_stateless_claim_losses}', $2::jsonb), "
+        "'{_stateless_claim_retirement,claimant_quiesced}', 'false') "
+        "WHERE id=$1::uuid",
+        case.thread_id,
+        '{"2": {"pod": "executor-a", "pod_uid": "executor-a-uid", "quiesced": false}}',
+    )
+    assert await database.acknowledge_stateless_thread_claimant_absent(
+        case.thread_id,
+        terminal_token=token,
+        previous_lease_token=2,
+        previous_leased_by="executor-a",
+        previous_pod_uid="executor-a-uid",
+    )
+    assert (await marker(database, case))["process_stage_started"] is False
+    fields = dict(
+        terminal_token=token,
+        workspace_generation=authority["workspace_generation"],
+        endpoint_generation=authority["endpoint_generation"],
+        runtime_incarnation=authority["runtime_incarnation"],
+        host_key_fingerprint=authority["host_key_fingerprint"],
+    )
+    before = await rows(database, case)
+
+    assert not await database.acknowledge_stateless_thread_resident_retirement(
+        case.thread_id, proof={"residents": 0}, **fields
+    )
+    assert not await database.acknowledge_stateless_thread_shell_absent(
+        case.thread_id, terminal_token=token, runtime_incarnation=case.pod_uid
+    )
+    assert not await database.acknowledge_stateless_thread_runtime_process_zero(
+        case.thread_id, terminal_token=token, runtime_incarnation=case.pod_uid
+    )
+    assert await rows(database, case) == before
+
+    # The shell stage's own precondition, residents retired by the protocol,
+    # built as a fixture: the resident acknowledgement is refused above.
+    await database.execute(
+        "UPDATE threads SET metadata = jsonb_set(jsonb_set(metadata, "
+        "'{_stateless_resident_retirement_ack}', $2::jsonb), "
+        "'{_stateless_claim_retirement,residents_retired}', 'true') "
+        "WHERE id=$1::uuid",
+        case.thread_id,
+        json.dumps({"kind": "protocol", "proof": {"residents": 0}, **fields}),
+    )
+    before = await rows(database, case)
+    assert not await database.acknowledge_stateless_thread_shell_retirement(
+        case.thread_id, **fields
+    )
+    assert await rows(database, case) == before
+    assert not protocol.shell_retirement_ack_matches(
+        await database.get_thread(case.thread_id), terminal_token=token
+    )
+
+    # With the mark, the same acknowledgement is accepted.
+    assert await database.mark_stateless_thread_idle_release_process_stage(
+        case.thread_id, terminal_token=token
+    )
+    assert await database.acknowledge_stateless_thread_shell_retirement(
+        case.thread_id, **fields
+    )
+
+
+@pytest.mark.asyncio
+async def test_finish_idle_release_leaves_no_tombstone(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    release_id = (await current(database, case))["idle_release"]["release_id"]
+    await stop_processes(database, case, token)
+    assert await settle_asleep(case)
+    asleep = (await current(database, case))["workspace_container"]
+    assert asleep["status"] == "suspended"
+    assert asleep["_snapshot_restore_required"] is True
+    assert asleep["_runtime_incarnation"] == case.pod_uid
+    assert "pod" not in case.cluster.objects
+
+    assert await database.finish_stateless_thread_idle_release(
+        case.thread_id,
+        terminal_token=token,
+        durations_ms={"capture": 1200, "settle": 300},
+    )
+
+    thread, queue = await rows(database, case)
+    assert thread["status"] == "suspended"
+    assert thread["ended_at"] is None
+    assert thread["awaiting_user_since"] == case.awaiting_user_since
+    assert queue["state"] == "done" and queue["lease_token"] == token
+    state = await current(database, case)
+    for key in PENDING_KEYS + (
+        "idle_release",
+        "_stateless_workspace_retirement_settled",
+    ):
+        assert key not in state
+    record = state["last_idle_release"]
+    assert record["release_id"] == release_id
+    assert record["outcome"] == "released"
+    assert record["reason"] == "ok"
+    assert record["durations_ms"] == {"capture": 1200, "settle": 300}
+    datetime.fromisoformat(record["finished_at"])
+    assert state["workspace_container"] == asleep
+    # Settled once; a second finish has no pending release to finish.
+    assert not await database.finish_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token, durations_ms={}
+    )
+
+
+@pytest.mark.asyncio
+async def test_finish_refuses_without_the_restore_marker(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    await stop_processes(database, case, token)
+    assert await settle_asleep(case, snapshot_restore_required=False)
+    assert (await current(database, case))["workspace_container"].get(
+        "_snapshot_restore_required"
+    ) is not True
+    before = await rows(database, case)
+
+    assert not await database.finish_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token, durations_ms={}
+    )
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_finish_refuses_another_runtime(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    await stop_processes(database, case, token)
+    assert await settle_asleep(case)
+    # The pending release names a Pod other than the one that was settled.
+    await database.execute(
+        "UPDATE threads SET metadata = jsonb_set(metadata, "
+        "'{_stateless_claim_retirement,runtime_incarnation}', to_jsonb($2::text)) "
+        "WHERE id=$1::uuid",
+        case.thread_id,
+        str(uuid4()),
+    )
+    before = await rows(database, case)
+
+    assert not await database.finish_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token, durations_ms={}
+    )
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_finish_with_a_wake_reopens_the_queue(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    async with database.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "SELECT id FROM threads WHERE id=$1::uuid FOR UPDATE", case.thread_id
+        )
+        # No wake before the process stage: a message then cancels instead.
+        assert not await database.set_stateless_thread_idle_release_wake(
+            conn, case.thread_id, terminal_token=token
+        )
+    await stop_processes(database, case, token)
+    async with database.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "SELECT id FROM threads WHERE id=$1::uuid FOR UPDATE", case.thread_id
+        )
+        assert not await database.set_stateless_thread_idle_release_wake(
+            conn, case.thread_id, terminal_token=token + 1
+        )
+        assert await database.set_stateless_thread_idle_release_wake(
+            conn, case.thread_id, terminal_token=token
+        )
+    assert (await marker(database, case))["wake_after_release"] is True
+    await queue_input_behind_the_release(database, case)
+    assert (await rows(database, case))[1]["state"] == "done"
+    assert await settle_asleep(case)
+
+    assert await database.finish_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token, durations_ms={"capture": 1}
+    )
+
+    thread, queue = await rows(database, case)
+    assert thread["status"] == "created"
+    assert thread["awaiting_user_since"] is None
+    assert thread["agent_id"] is None
+    assert thread["control_admission_agent_id"] is None
+    assert thread["ended_at"] is None
+    assert queue["state"] == "queued"
+    state = await current(database, case)
+    assert state["last_idle_release"]["outcome"] == "released"
+    for key in PENDING_KEYS + (
+        "idle_release",
+        "_stateless_workspace_retirement_settled",
+    ):
+        assert key not in state
+    # The wake leaves the asleep workspace for the ensure to restore.
+    assert state["workspace_container"]["status"] == "suspended"
+    assert state["workspace_container"]["_snapshot_restore_required"] is True
+
+
+@pytest.mark.asyncio
+async def test_cancel_before_the_process_stage_reopens_the_session(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    release_id = (await current(database, case))["idle_release"]["release_id"]
+    assert not await database.cancel_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token + 1, reason="person_message"
+    )
+
+    assert await database.cancel_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token, reason="person_message"
+    )
+
+    thread, queue = await rows(database, case)
+    assert thread["status"] == "awaiting_user"
+    assert thread["awaiting_user_since"] == case.awaiting_user_since
+    assert thread["ended_at"] is None
+    assert queue["state"] == "done" and queue["lease_token"] == token
+    state = await current(database, case)
+    for key in PENDING_KEYS + ("idle_release",):
+        assert key not in state
+    assert state["last_idle_release"] == {
+        "release_id": release_id,
+        "outcome": "cancelled",
+        "reason": "person_message",
+        "finished_at": state["last_idle_release"]["finished_at"],
+        "durations_ms": {},
+    }
+    assert state["workspace_container"]["status"] == "ready"
+    # A message admitted next revives the queue as for any idle Session.
+    async with database.acquire() as conn:
+        assert (
+            await record_input_seq(
+                conn, unit_id=case.thread_id, unit_kind="session_turn", input_seq=1
+            )
+            == "queued"
+        )
+    # Nothing is pending any more: a second cancel finds no release.
+    assert not await database.cancel_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token, reason="person_message"
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_the_process_stage_is_refused(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    assert await database.mark_stateless_thread_idle_release_process_stage(
+        case.thread_id, terminal_token=token
+    )
+    # The mark is idempotent for its own token and refuses another one.
+    assert await database.mark_stateless_thread_idle_release_process_stage(
+        case.thread_id, terminal_token=token
+    )
+    assert not await database.mark_stateless_thread_idle_release_process_stage(
+        case.thread_id, terminal_token=token + 1
+    )
+    before = await rows(database, case)
+
+    assert not await database.cancel_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token, reason="person_message"
+    )
+    async with database.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "SELECT id FROM threads WHERE id=$1::uuid FOR UPDATE", case.thread_id
+        )
+        assert not await database.cancel_stateless_thread_idle_release(
+            case.thread_id, terminal_token=token, reason="person_message", conn=conn
+        )
+    assert await rows(database, case) == before
+    assert (await marker(database, case))["process_stage_started"] is True
+
+
+@pytest.mark.asyncio
+async def test_record_outcome_changes_only_the_record(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    release_id = (await current(database, case))["idle_release"]["release_id"]
+    thread_before, queue_before = await rows(database, case)
+    state_before = await current(database, case)
+
+    assert await database.record_stateless_thread_idle_release_outcome(
+        case.thread_id,
+        terminal_token=token,
+        outcome="abandoned",
+        reason="capture_failed",
+        durations_ms={"capture": 40},
+    )
+    assert not await database.record_stateless_thread_idle_release_outcome(
+        case.thread_id,
+        terminal_token=token + 1,
+        outcome="abandoned",
+        reason="capture_failed",
+        durations_ms={},
+    )
+
+    thread, queue = await rows(database, case)
+    assert queue == queue_before
+    assert thread["status"] == thread_before["status"]
+    state = await current(database, case)
+    record = state.pop("last_idle_release")
+    assert record["release_id"] == release_id
+    assert record["outcome"] == "abandoned"
+    assert record["reason"] == "capture_failed"
+    assert record["durations_ms"] == {"capture": 40}
+    assert state == state_before
+
+
+@pytest.mark.asyncio
+async def test_end_takes_over_a_pending_idle_release(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    seen = watch_begin(database, monkeypatch)
+
+    assert await end_resume.end(case, database) == {"status": "ended"}
+
+    kwargs, closure, status, authority, records = seen[0]
+    assert closure["state"] == "closed" and closure["terminal_token"] == token
+    assert status == "ended"
+    assert authority["disposition"] == "ended"
+    assert authority["permanent"] is False
+    assert "process_stage_started" not in authority
+    assert records["idle_release"] is None
+    assert records["last_idle_release"]["outcome"] == "ended"
+    ended = await database.get_thread(case.thread_id)
+    assert ended["status"] == "ended"
+    assert ended["ended_at"] is not None
+    state = metadata(ended)
+    tombstone = state["_stateless_workspace_retirement_settled"]
+    assert tombstone["terminal_token"] == token
+    assert tombstone["runtime_incarnation"] == case.pod_uid
+    assert tombstone["snapshot_restore_required"] is True
+    assert "idle_release" not in state
+    assert state["last_idle_release"]["outcome"] == "ended"
+    case.snapshots.capture_vm_snapshot.assert_awaited_once()
+    assert "pod" not in case.cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_delete_takes_over_a_pending_idle_release(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    with_deletable_snapshots(case)
+    seen = watch_begin(database, monkeypatch)
+
+    result = await end_thread_flow(
+        case.thread_id,
+        await database.get_thread(case.thread_id),
+        permanent=True,
+        force=False,
+        dependencies=case.dependencies,
+    )
+
+    assert result == {"status": "deleted"}
+    kwargs, closure, status, authority, records = seen[0]
+    assert kwargs["permanent"] is True
+    assert closure["terminal_token"] == token and closure["permanent"] is True
+    assert status == "ended"
+    assert authority["permanent"] is True and authority["disposition"] == "ended"
+    assert records["idle_release"] is None
+    assert records["last_idle_release"]["outcome"] == "ended"
+    assert await database.get_thread(case.thread_id) is None
+    assert "pod" not in case.cluster.objects
+    case.dependencies.snapshot_service.delete_snapshot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_on_a_pending_soft_end_is_still_refused(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    residents = protocol.retire_stateless_workspace_residents
+
+    async def unavailable(*args, **kwargs):
+        raise protocol.ShellRetirementUnavailable("the Pod does not answer")
+
+    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", unavailable)
+    with pytest.raises(HTTPException) as soft:
+        await end_resume.end(case, database)
+    assert soft.value.status_code == 503
+    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", residents)
+    before = await rows(database, case)
+    assert before[0]["status"] == "ended"
+    assert "disposition" not in (await marker(database, case))
+    # An idle release does not start beside a pending End.
+    assert await begin_idle(database, case) == {"state": "busy", "reason": "ending"}
+    with_deletable_snapshots(case)
+
+    with pytest.raises(HTTPException) as delete:
+        await end_thread_flow(
+            case.thread_id,
+            await database.get_thread(case.thread_id),
+            permanent=True,
+            force=False,
+            dependencies=case.dependencies,
+        )
+
+    assert delete.value.status_code == 409
+    assert delete.value.detail == (
+        "A different stateless retirement intent is still pending"
+    )
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_delete_takes_over_after_the_process_stage(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    await stop_processes(database, case, token)
+    async with database.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "SELECT id FROM threads WHERE id=$1::uuid FOR UPDATE", case.thread_id
+        )
+        assert await database.set_stateless_thread_idle_release_wake(
+            conn, case.thread_id, terminal_token=token
+        )
+    with_deletable_snapshots(case)
+    seen = watch_begin(database, monkeypatch)
+    resident_stage = AsyncMock(side_effect=AssertionError("residents re-retired"))
+    monkeypatch.setattr(
+        protocol, "retire_stateless_workspace_residents", resident_stage
+    )
+
+    result = await end_thread_flow(
+        case.thread_id,
+        await database.get_thread(case.thread_id),
+        permanent=True,
+        force=False,
+        dependencies=case.dependencies,
+    )
+
+    assert result == {"status": "deleted"}
+    kwargs, closure, status, authority, records = seen[0]
+    assert closure["permanent"] is True and closure["retry"] is True
+    assert closure["resident_acknowledged"] is True
+    assert closure["remote_acknowledged"] is True
+    assert status == "ended"
+    assert authority["permanent"] is True
+    assert authority["disposition"] == "ended"
+    assert "process_stage_started" not in authority
+    assert "wake_after_release" not in authority
+    assert records["idle_release"] is None
+    resident_stage.assert_not_awaited()
+    assert await database.get_thread(case.thread_id) is None
+    assert "pod" not in case.cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_end_does_not_take_over_while_input_is_pending(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    await queue_input_behind_the_release(database, case)
+    before = await rows(database, case)
+
+    busy = await database.begin_stateless_thread_workspace_retirement(
+        case.thread_id, force=False
+    )
+
+    assert busy["state"] == "busy"
+    assert busy["pending_input"] is True
+    assert busy["queue_state"] == "done"
+    assert busy["lease_token"] == token
+    assert await rows(database, case) == before
+    assert (await marker(database, case))["disposition"] == "suspended"
+
+    forced = await database.begin_stateless_thread_workspace_retirement(
+        case.thread_id, force=True
+    )
+
+    assert forced["state"] == "closed"
+    assert forced["terminal_token"] == token
+    assert (await database.get_thread(case.thread_id))["status"] == "ended"
+    authority = await marker(database, case)
+    assert authority["disposition"] == "ended"
+    assert authority["permanent"] is False
+    state = await current(database, case)
+    assert "idle_release" not in state
+    assert state["last_idle_release"]["outcome"] == "ended"
+    # The input stays pending for the queue a Resume revives.
+    assert (await rows(database, case))[1]["input_seq"] == before[1]["input_seq"]
+
+
+@pytest.mark.asyncio
+async def test_delete_does_not_take_over_without_force_while_input_is_pending(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    await queue_input_behind_the_release(database, case)
+    before = await rows(database, case)
+
+    busy = await database.begin_stateless_thread_workspace_retirement(
+        case.thread_id, permanent=True, force=False
+    )
+
+    assert busy["state"] == "busy"
+    assert busy["pending_input"] is True
+    assert busy["lease_token"] == token
+    assert await rows(database, case) == before
+    authority = await marker(database, case)
+    assert authority["disposition"] == "suspended"
+    assert authority["permanent"] is False
+
+    forced = await database.begin_stateless_thread_workspace_retirement(
+        case.thread_id, permanent=True, force=True
+    )
+
+    assert forced["state"] == "closed"
+    assert forced["terminal_token"] == token
+    assert forced["permanent"] is True
+    assert (await database.get_thread(case.thread_id))["status"] == "ended"
+    authority = await marker(database, case)
+    assert authority["disposition"] == "ended"
+    assert authority["permanent"] is True
+    assert (await current(database, case))["last_idle_release"]["reason"] == "delete"
+
+
+async def issue_connector_lease(database, case):
+    """One live connector lease of the Session, issued by the production path."""
+    connector_id = uuid4()
+    async with database.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO datasources (id, name, type, scope_mode, policy_revision, "
+            "config) VALUES ($1, $2, 'lease_probe', 'all', 1, '{}'::jsonb)",
+            connector_id,
+            f"probe-{str(connector_id)[:8]}",
+        )
+        lease = await leases.issue_or_redeliver(
+            conn,
+            owner=leases.LeaseOwner.thread(case.thread_id),
+            connector_id=str(connector_id),
+            driver="srw.lease-probe/v1",
+            access="ReadWrite",
+        )
+    return lease.id
+
+
+async def lease_state(database, lease_id):
+    row = await database.fetchrow(
+        "SELECT revoked_at, revoke_reason FROM connector_credential_leases "
+        "WHERE id=$1::uuid",
+        lease_id,
+    )
+    return row["revoked_at"] is None, row["revoke_reason"]
+
+
+@pytest.mark.asyncio
+async def test_an_idle_release_revokes_execution_leases_only_at_its_process_stage(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    lease_id = await issue_connector_lease(database, case)
+    assert await lease_state(database, lease_id) == (True, None)
+
+    token = (await begin_idle(database, case))["terminal_token"]
+    # Before the process stage the release can still be cancelled, and the
+    # Pod then serves on with what it had.
+    assert await lease_state(database, lease_id) == (True, None)
+    assert await database.cancel_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token, reason="person_message"
+    )
+    assert await lease_state(database, lease_id) == (True, None)
+
+    token = (await begin_idle(database, case))["terminal_token"]
+    assert await lease_state(database, lease_id) == (True, None)
+    assert await database.mark_stateless_thread_idle_release_process_stage(
+        case.thread_id, terminal_token=token
+    )
+
+    assert await lease_state(database, lease_id) == (False, "session_suspended")
+
+
+@pytest.mark.asyncio
+async def test_a_cancel_before_the_mark_does_not_read_the_workspace_record(
+    database, actor, monkeypatch
+):
+    """Before the mark the release has touched nothing of the workspace, so a
+    cancel gives back the state the Session would have without a release,
+    whatever the workspace record says by then."""
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    # The provisioner's finalizer path records process zero on its own,
+    # without looking at the release.
+    assert await database.record_stateless_thread_workspace_process_zero(
+        case.thread_id, runtime_incarnation=case.pod_uid
+    )
+    assert (await current(database, case))["workspace_container"]["status"] == (
+        "retiring_process_zero"
+    )
+
+    assert await database.cancel_stateless_thread_idle_release(
+        case.thread_id, terminal_token=token, reason="pod_not_live"
+    )
+
+    thread, queue = await rows(database, case)
+    assert thread["status"] == "awaiting_user"
+    assert thread["awaiting_user_since"] == case.awaiting_user_since
+    assert queue["state"] == "done"
+    state = await current(database, case)
+    for key in PENDING_KEYS + ("idle_release",):
+        assert key not in state
+    assert state["last_idle_release"]["outcome"] == "cancelled"
+    assert state["last_idle_release"]["reason"] == "pod_not_live"
+    # The record is left as the finalizer path wrote it (the state the
+    # Session has without a release).
+    assert state["workspace_container"]["status"] == "retiring_process_zero"
+    assert state["workspace_container"]["_runtime_incarnation"] == case.pod_uid
+
+
+class _TakenOverBetween:
+    """A connection that lets End take the release over after each read."""
+
+    def __init__(self, conn, between):
+        self._conn = conn
+        self._between = between
+
+    async def fetchrow(self, *args, **kwargs):
+        row = await self._conn.fetchrow(*args, **kwargs)
+        await self._between()
+        return row
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+@pytest.mark.asyncio
+async def test_the_wake_flag_is_not_written_on_a_release_that_end_took_over(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    await stop_processes(database, case, token)
+    taken_over = []
+
+    async def end_takes_over():
+        taken_over.append(
+            await database.begin_stateless_thread_workspace_retirement(
+                case.thread_id, force=False
+            )
+        )
+
+    # Outside a transaction the wake's row lock ends with its read, so End
+    # can take the release over before the wake writes.
+    async with database.acquire() as conn:
+        assert not await database.set_stateless_thread_idle_release_wake(
+            _TakenOverBetween(conn, end_takes_over),
+            case.thread_id,
+            terminal_token=token,
+        )
+
+    assert taken_over[0]["state"] == "closed"
+    assert (await database.get_thread(case.thread_id))["status"] == "ended"
+    authority = await marker(database, case)
+    assert authority["disposition"] == "ended"
+    assert "wake_after_release" not in authority
+
+
+@pytest.mark.asyncio
+async def test_end_takes_over_after_the_process_stage(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    await stop_processes(database, case, token)
+    seen = watch_begin(database, monkeypatch)
+    resident_stage = AsyncMock(side_effect=AssertionError("residents re-retired"))
+    monkeypatch.setattr(
+        protocol, "retire_stateless_workspace_residents", resident_stage
+    )
+
+    assert await end_resume.end(case, database) == {"status": "ended"}
+
+    kwargs, closure, status, authority, records = seen[0]
+    assert kwargs["permanent"] is False
+    assert closure["state"] == "closed" and closure["retry"] is True
+    assert closure["terminal_token"] == token and closure["permanent"] is False
+    assert closure["resident_acknowledged"] is True
+    assert closure["remote_acknowledged"] is True
+    assert status == "ended"
+    assert authority["disposition"] == "ended"
+    assert "process_stage_started" not in authority
+    assert records["idle_release"] is None
+    assert records["last_idle_release"]["outcome"] == "ended"
+    assert records["last_idle_release"]["reason"] == "end"
+    resident_stage.assert_not_awaited()
+    ended = await database.get_thread(case.thread_id)
+    assert ended["status"] == "ended"
+    assert ended["ended_at"] is not None
+    state = metadata(ended)
+    for key in PENDING_KEYS + ("idle_release",):
+        assert key not in state
+    tombstone = state["_stateless_workspace_retirement_settled"]
+    assert tombstone["terminal_token"] == token
+    assert tombstone["permanent"] is False
+    assert tombstone["runtime_incarnation"] == case.pod_uid
+    assert "pod" not in case.cluster.objects
+
+
+async def park_on_an_unresolved_tool(database, case):
+    """The exact park End lets through: an unknown tool result, not input.
+
+    The successor-admission park's queue state and its ``turn.parked`` frame,
+    as the executor writes them, for the queue's current token.
+    """
+    thread = await database.fetchrow(
+        "SELECT events_epoch FROM threads WHERE id=$1::uuid", case.thread_id
+    )
+    queue = await database.fetchrow(
+        "SELECT lease_token FROM run_queue WHERE unit_id=$1::uuid", case.thread_id
+    )
+    await database.execute(
+        "UPDATE run_queue SET state='parked', "
+        "park_reason='loop_died_after_tool_effect', leased_by=NULL, "
+        "leased_until=NULL, input_seq=COALESCE(consumed_seq, 0) + 1 "
+        "WHERE unit_id=$1::uuid",
+        case.thread_id,
+    )
+    await database.execute(
+        "INSERT INTO thread_events (id, thread_id, epoch, seq, kind, payload) "
+        "VALUES ((SELECT COALESCE(max(id), 0) + 1 FROM thread_events), "
+        "$1::uuid, $2::integer, "
+        "(SELECT COALESCE(max(seq), 0) + 1 FROM thread_events "
+        " WHERE thread_id=$1::uuid), 'turn.parked', $3::jsonb)",
+        case.thread_id,
+        thread["events_epoch"],
+        json.dumps(
+            {
+                "lease_token": queue["lease_token"],
+                "reason": "loop_died_after_tool_effect",
+                "release_reason": "unresolved_predecessor_tool",
+                "retryable": False,
+            }
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_counts_a_held_tool_park_as_pending_work(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    await park_on_an_unresolved_tool(database, case)
+    before = await rows(database, case)
+
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "pending_work",
+    }
+    assert await rows(database, case) == before
+
+    # The same park is the one a non-forced End retires (V20's contrast).
+    ended = await database.begin_stateless_thread_workspace_retirement(
+        case.thread_id, force=False
+    )
+    assert ended["state"] == "closed"
+
+
+def test_the_pending_keys_are_the_protocols():
+    from shared.session_retirement import (
+        CLAIM_RETIREMENT_KEY,
+        RESIDENT_RETIREMENT_ACK_KEY,
+        SHELL_RETIREMENT_ACK_KEY,
+        WORKSPACE_RETIREMENT_PENDING_KEY,
+    )
+
+    assert PENDING_KEYS == (
+        WORKSPACE_RETIREMENT_PENDING_KEY,
+        CLAIM_RETIREMENT_KEY,
+        RESIDENT_RETIREMENT_ACK_KEY,
+        SHELL_RETIREMENT_ACK_KEY,
+    )
+
+
+# Begin refuses the Session classes the due list never offers for a new
+# release, whoever asks (ruling V65), by the columns the due list reads.
+
+
+async def set_officer_flag(database, case, flag):
+    await database.execute(
+        "UPDATE threads SET metadata = jsonb_set(metadata, "
+        "ARRAY['config_override', 'officer'], jsonb_build_object($2::text, true), "
+        "true) WHERE id=$1::uuid",
+        case.thread_id,
+        flag,
+    )
+    assert metadata(await database.get_thread(case.thread_id))["config_override"][
+        "officer"
+    ] == {flag: True}
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_refuses_an_officer_session(database, actor, monkeypatch):
+    case = await idle_session(database, actor, monkeypatch)
+    await set_officer_flag(database, case, "enabled")
+    before = await rows(database, case)
+
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "not_releasable",
+    }
+
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_begin_suspended_refuses_a_conference_session(
+    database, actor, monkeypatch
+):
+    case = await idle_session(database, actor, monkeypatch)
+    await set_officer_flag(database, case, "conference")
+    before = await rows(database, case)
+
+    assert await begin_idle(database, case) == {
+        "state": "busy",
+        "reason": "not_releasable",
+    }
+
+    assert await rows(database, case) == before
+
+
+@pytest.mark.asyncio
+async def test_a_release_in_flight_is_not_refused_for_the_class_the_session_has_now(
+    database, actor, monkeypatch
+):
+    """Ruling V48: a release that has begun is finished or given back
+    whatever the Session's settings say now."""
+    case = await idle_session(database, actor, monkeypatch)
+    token = (await begin_idle(database, case))["terminal_token"]
+    await set_officer_flag(database, case, "enabled")
+
+    again = await begin_idle(database, case)
+
+    assert (again["state"], again["terminal_token"], again["retry"]) == (
+        "closed",
+        token,
+        True,
+    )

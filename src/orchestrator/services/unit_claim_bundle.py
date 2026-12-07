@@ -64,6 +64,8 @@ from orchestrator.services.job_workspace_runtime import (
     inject_vm_workspace_config,
     stateless_worker_workspace_owner,
 )
+from orchestrator.services.job_workspace_restore_record import pending_notice_fields
+from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
 from orchestrator.services.model_availability import WHERE_SESSION, ModelUnavailable
 from orchestrator.services import stateless_claimant_attestation
 from orchestrator.services.session_class_policy import require_stateless_workspace
@@ -766,6 +768,14 @@ async def _assemble_claim_bundle(
             ):
                 raise _WorkspaceRecoveryRefusal("Job workspace authority is not ready")
             raise HTTPException(409, "Job workspace authority is not ready")
+        if job_workspace_needs_wake(job):
+            # The last fence: the job's own workspace is asleep, not restored
+            # (a failed restore leaves a ready Pod with an address), held, or
+            # under a release whose quiesce may still be stopping processes.
+            # Every control queues such a job for the dispatcher's wake with
+            # its worker batch closed; a unit that is runnable anyway gets no
+            # bundle.
+            raise HTTPException(409, "Job workspace authority is not ready")
         workspace_decision = resolve_workspace_runtime(job, vm_mode=vm_provisioner.mode)
         assigned_backend = (
             workspace_decision.contract.assigned_backend
@@ -952,6 +962,17 @@ async def _assemble_claim_bundle(
                 "workspace_owner_id": workspace_owner.id,
             }
         )
+        # The workspace notice rides in ``context`` beside the queued
+        # feedback; the worker merges ``context`` into the agent's metadata.
+        # Every claim carries it while it is pending: it is cleared only when
+        # the worker acknowledges the checkpoint that took it in
+        # (job_guidance), and the agent's delivery key keeps a second claim
+        # from adding it twice.
+        notice_fields = pending_notice_fields(raw_context)
+        if notice_fields:
+            job_start = job_start.model_copy(
+                update={"context": {**(job_start.context or {}), **notice_fields}}
+            )
 
         # Credential/config assembly above can take seconds, and the final
         # claimant observation below is itself a slow external wait. Run that
@@ -1023,6 +1044,7 @@ async def _assemble_claim_bundle(
             final_job is None
             or final_action != "proceed"
             or final_job.get("execution_lane") != LANE_STATELESS
+            or job_workspace_needs_wake(final_job)
             or final_contract != workspace_decision.contract
             or final_contract.assigned_backend != assigned_backend
             or workspace_runtime_authority_digest(

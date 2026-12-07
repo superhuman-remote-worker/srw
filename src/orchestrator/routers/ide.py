@@ -56,7 +56,16 @@ from orchestrator.security.access import (
     user_can_access_ide_entity,
 )
 from orchestrator.security.auth import require_approved_user, resolve_ws_user
+from orchestrator.services.ide_access_lease import (
+    IdeAccessLease,
+    ide_target_runtime_incarnation,
+    ide_target_takes_lease,
+)
 from orchestrator.services.ide_proxy import IdeProxyUnavailable
+from orchestrator.services.session_workspace_access import (
+    STATE_READY,
+    confirm_session_access_lease,
+)
 from orchestrator.services.ide_credentials import ide_credential_cookie_header
 from orchestrator.services.ide_proxy_gateway import (
     _IDE_PROXY_REQUEST_ALLOW_HEADERS,
@@ -691,6 +700,35 @@ async def shared_browser_stream_ws(
     await relay_browser_stream(ws, thread_id, db=dependencies.store)
 
 
+async def _session_ide_lease_stands(
+    target: Any, access_lease: IdeAccessLease, *, store: Any
+) -> bool:
+    """A Session's IDE lease, once taken, still serves the same live Pod.
+
+    An idle release can Begin between the target's resolution and the lease;
+    :func:`confirm_session_access_lease` cancels one that has not reached its
+    mark and gives the lease back otherwise. A job's lease, and a lease that
+    could not be written, stand as they are: a lease never breaks the IDE.
+    """
+    if target.owner_kind != "thread" or access_lease.lease_id is None:
+        return True
+    try:
+        state = await confirm_session_access_lease(
+            store,
+            target.entity_id,
+            access_lease.lease_id,
+            runtime_incarnation=ide_target_runtime_incarnation(target),
+        )
+    except Exception as exc:
+        logger.warning(
+            "IDE access lease check failed for thread %s; the IDE goes on: %s",
+            target.entity_id,
+            exc,
+        )
+        return True
+    return state == STATE_READY
+
+
 @router.websocket("/api/ide/{job_id}/proxy/{path:path}")
 async def ide_proxy_ws(
     ws: WebSocket,
@@ -888,8 +926,25 @@ async def ide_proxy_ws(
     if credential:
         upstream_headers["Cookie"] = ide_credential_cookie_header(credential)
 
+    # An open IDE on a job's or a Session's own workspace Pod keeps that Pod:
+    # the lease is renewed by the supervisor below and closed when the socket
+    # ends; a socket that drops without the close lets it run out by itself.
+    access_lease = None
     try:
         await ws.accept()
+        if ide_target_takes_lease(target):
+            access_lease = IdeAccessLease(
+                dependencies.store,
+                owner_id=target.entity_id,
+                owner_kind=target.owner_kind,
+                runtime_incarnation=ide_target_runtime_incarnation(target),
+            )
+            await access_lease.open()
+            if not await _session_ide_lease_stands(
+                target, access_lease, store=dependencies.store
+            ):
+                await ws.close(code=4409, reason="Workspace lifecycle fenced")
+                return
         async with websockets.connect(
             upstream_url,
             additional_headers=upstream_headers,
@@ -922,6 +977,8 @@ async def ide_proxy_ws(
                 """Close the stream once its runtime stops admitting traffic."""
                 while True:
                     await asyncio.sleep(_IDE_WS_LIFECYCLE_RECHECK_S)
+                    if access_lease is not None:
+                        await access_lease.beat()
                     if not await _ide_ws_runtime_is_current(
                         job_id,
                         target,
@@ -954,5 +1011,7 @@ async def ide_proxy_ws(
     except websockets.ConnectionClosed:
         pass
     finally:
+        if access_lease is not None:
+            await access_lease.close()
         with contextlib.suppress(Exception):
             await ws.close()

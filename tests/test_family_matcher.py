@@ -25,7 +25,8 @@ from orchestrator.services.family_matcher import detect_family
         ("claude-opus-5", "claude-opus-5"),
         ("openrouter/anthropic/claude-opus-5", "claude-opus-5"),
         ("claude-opus-4-5", "claude-opus"),
-        # Opus 5.5 splits off Opus 5 (default effort moved to medium). Anthropic
+        # Opus 5.5 splits off Opus 5 (Anthropic's API default moved to medium;
+        # SRW marks and runs it at high). Anthropic
         # and CLIProxyAPI spell it with a hyphen, OpenRouter with a dot; a dated
         # Opus 5 snapshot must not be mistaken for it.
         ("claude-opus-5-5", "claude-opus-5-5"),

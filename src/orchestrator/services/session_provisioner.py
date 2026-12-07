@@ -276,6 +276,7 @@ async def ensure_session_workspace(
             workspace_context=workspace_context,
             requires_runtime_attestation=requires_runtime_attestation,
             lifecycle_lock_held=_workspace_lifecycle_lock_held,
+            provisioner=provisioner,
         ),
         pinned_runtime_lock_held=_pinned_runtime_lock_held,
     )
@@ -323,6 +324,7 @@ async def _stateless_creation_arguments(
     workspace_context: dict,
     requires_runtime_attestation: bool,
     lifecycle_lock_held: bool,
+    provisioner=None,
 ) -> dict:
     """Recover or claim the one-shot Pod-create authority for one ensure.
 
@@ -331,7 +333,9 @@ async def _stateless_creation_arguments(
     persisted before Kubernetes actuation.  This helper reports whether it is
     still unattempted; the provisioner performs the durable false-to-true CAS
     immediately before the sole Pod-create call.  An attempted marker is
-    read/adopt-only on every later retry.
+    read/adopt-only on every later retry, with one exception: a restore
+    whose Pod the cluster definitely refused is given back by the
+    provisioner once the refusal's pause has passed, and is created again.
     """
 
     if not requires_runtime_attestation:
@@ -389,6 +393,26 @@ async def _stateless_creation_arguments(
     attempted = marker.get("attempted")
     if not isinstance(generation, str) or type(attempted) is not bool:
         return {"stateless_creation_refused": True}
+    if (
+        marker.get("mode") == "restore"
+        and plan.get("state") == "pending"
+        and attempted is True
+    ):
+        give_back = getattr(provisioner, "give_back_refused_stateless_restore", None)
+        if callable(give_back):
+            answer = await give_back(
+                WorkspaceOwner.session(thread_id), generation=generation
+            )
+            if answer == "given_back":
+                # The refused restore was given back: this pass creates again.
+                return {
+                    "stateless_creation_generation": generation,
+                    "allow_stateless_create": True,
+                }
+            if answer == "waiting":
+                # The cluster refused this restore's Pod: wait out the
+                # refusal's pause without creating or logging on each poll.
+                return {"stateless_creation_refused": True}
     return {
         "stateless_creation_generation": generation,
         # This is only candidacy. ContainerProvisioner performs the durable

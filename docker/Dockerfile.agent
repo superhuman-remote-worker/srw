@@ -28,8 +28,11 @@ FROM python:3.11-slim AS builder
 
 WORKDIR /app
 
-# Install build dependencies (git needed for pip install from git URLs)
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# Install build dependencies (git needed for pip install from git URLs).
+# apt's default of 3 retries gives up within seconds; 10 rides out a mirror
+# outage of a minute or two on a CI runner.
+RUN echo 'Acquire::Retries "10";' > /etc/apt/apt.conf.d/80-retries \
+    && apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     libpq-dev \
     git \
@@ -90,9 +93,17 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 
-# Install curl first (needed for NodeSource setup), then add Node.js 22 repo
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+# Install curl first (needed for NodeSource setup), then add Node.js 22 repo.
+# The retries setting covers every apt step of this stage (see the builder).
+# NodeSource's script exits 0 when its own apt steps fail (and the pipe hides a
+# failed download), leaving no repository: the next step would then install
+# Debian's nodejs, which has no npx. The candidate check stops the build here.
+RUN echo 'Acquire::Retries "10";' > /etc/apt/apt.conf.d/80-retries \
+    && apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && if ! apt-cache policy nodejs | grep -q 'Candidate: .*nodesource'; then \
+           echo 'NodeSource setup did not add its repository (see its output above)' >&2; exit 1; \
+       fi \
     && rm -rf /var/lib/apt/lists/*
 
 # Install runtime dependencies. Document/media processing runs in-process;

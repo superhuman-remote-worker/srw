@@ -14,6 +14,17 @@ from typing import Any, Callable, Mapping, Protocol
 from uuid import UUID
 
 from orchestrator.services.cloud.handles import SessionFolderHandle
+from orchestrator.services.container_idle_release_store import (
+    IDLE_RELEASE_KEY,
+    LAST_IDLE_RELEASE_KEY,
+)
+from orchestrator.services.container_lifecycle_view import (
+    container_job_lifecycle_view,
+)
+from orchestrator.services.job_workspace_restore_record import (
+    IDE_RESTORE_KEY,
+    RESTORE_KEY,
+)
 from orchestrator.services.vm_creation_progress import vm_creation_projection
 from shared.workspace_contract import (
     WORKSPACE_CONTRACT_CONTEXT_KEY,
@@ -199,6 +210,15 @@ def redact_job_config_override(
     """Strip credentials and private workspace lease identity from a job."""
 
     job = dict(job)
+    # Read before anything is stripped: the view compares the Pod a release
+    # record names with the workspace's, both of which go below. It holds
+    # only its state, a time and a fixed reason code. A list row carries no
+    # context: query_jobs computed its view before it dropped the context.
+    lifecycle = (
+        container_job_lifecycle_view(job)
+        if "context" in job
+        else job.get("workspace_lifecycle")
+    )
     # get_job loads native idle authority for approval's route-load fence; it
     # is not part of the public Job projection.
     job.pop("workspace_idle_episode", None)
@@ -216,6 +236,7 @@ def redact_job_config_override(
     creation = vm_creation_projection(job)
     job.pop("_vm_creation", None)
     job["vm_creation"] = creation
+    job["workspace_lifecycle"] = lifecycle
     job = redact_nested_workspace_state(
         job, field="context", runtime_incarnation_key=runtime_incarnation_key
     )
@@ -239,7 +260,10 @@ def redact_job_config_override(
         # The coordinate-free workspace_contract projection above is the
         # public contract. Provisioner branches contain SSH hosts, pod/service
         # coordinates and generation authority needed only by server and
-        # worker paths; never return them from the user-facing job API.
+        # worker paths; never return them from the user-facing job API. The
+        # idle release records carry the Pod UID and its host key; the
+        # restore record is shown as workspace_lifecycle, and the IDE's own
+        # restore record is internal (the IDE status says when it gave up).
         public_context = dict(context)
         for key in (
             "vm",
@@ -251,6 +275,10 @@ def redact_job_config_override(
             WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
             WORKSPACE_RUNTIME_CONTEXT_KEY,
             "workspace_backend",
+            IDLE_RELEASE_KEY,
+            LAST_IDLE_RELEASE_KEY,
+            RESTORE_KEY,
+            IDE_RESTORE_KEY,
         ):
             public_context.pop(key, None)
         job["context"] = (

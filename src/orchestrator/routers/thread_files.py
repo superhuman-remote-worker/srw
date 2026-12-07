@@ -46,6 +46,7 @@ from orchestrator.services.canvas_files import (
 )
 from orchestrator.services.gitea import GiteaPathError, validate_gitea_name
 from orchestrator.services.ide_proxy import contain_ide_status_for
+from orchestrator.services.ssh_gateway_targets import workspace_restore_on_its_way
 from orchestrator.services.stateless_workspace_gate import thread_metadata_object
 from orchestrator.services.stateless_workspace_upgrade import (
     WORKSPACE_UPGRADE_UPLOAD_REFUSED,
@@ -88,6 +89,15 @@ def _vm_thread(thread: dict[str, Any]) -> bool:
         and isinstance(metadata.get("vm"), dict)
         and bool(metadata["vm"])
     )
+
+
+def _stateless_stop_marked(metadata: Any) -> bool:
+    """A stop marker (End's or an idle release's retirement, a claim loss) is
+    present; a malformed metadata root counts as one."""
+    try:
+        return bool(stateless_stop_markers(metadata))
+    except RuntimeError:
+        return True
 
 
 def _vm_thread_ide_url(thread_id: str, lease_id: str) -> str:
@@ -448,6 +458,18 @@ async def get_thread_ide_status(
     if ws_ctx.get("status") in ("provisioning", "pending") or vm_ctx.get("status") in (
         "provisioning",
         "pending",
+    ):
+        return {"status": "restoring", "code_server_url": None, "gitea_url": gitea_url}
+
+    # A stateless Session's files are being brought back into a new Pod (a
+    # wake or a Resume), from the restore's arming until the extract publishes
+    # the record ready. The IDE does not wait for it or start it, and a
+    # Session that is ended or stopped is not being restored for anyone.
+    if (
+        thread.get("execution_lane") == "stateless"
+        and workspace_restore_on_its_way(ws_ctx)
+        and thread.get("status") != "ended"
+        and not _stateless_stop_marked(metadata)
     ):
         return {"status": "restoring", "code_server_url": None, "gitea_url": gitea_url}
 

@@ -147,10 +147,28 @@ then moves to `processing` and ends as `completed`, `failed`, `cancelled`, or
 | `GET /api/jobs/{id}/progress` | Returns the job's progress and `status`. `held_by` is `null` unless the job waits for an explicit resume (for example after a pause); a `paused` job without it is picked up again by itself. |
 | `PATCH /api/jobs/{id}` | Renames the job. Body: `{"title": "…"}`, at most 200 characters; `{"title": null}` removes the name. The task text (`description`) does not change. |
 | `PUT /api/jobs/{id}/pause` | Pauses the job. It stays paused until you resume it. |
-| `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. |
+| `POST /api/jobs/{id}/resume` | Resumes a paused or failed job. Optional body: `{"feedback": "…"}`. A job that has not started yet (`created`) while its workspace is still starting is left as it is (`200`, the message says it has not started), and with `feedback` the answer is `409` `job_not_started`. If that workspace ran out of time starting, the call replaces it and the job starts on the same storage. |
 | `POST /api/jobs/{id}/approve` | Approves a job in `pending_review`. Optional body: `{"notes": "…"}`. |
 | `PUT /api/jobs/{id}/cancel` | Cancels the job. |
 | `DELETE /api/jobs/{id}` | Deletes the job. Only its creator, the project owner or an admin can delete it. A job that still keeps its workspace, such as one in `pending_review`, answers `409` with the code `job_workspace_kept` and deletes nothing: cancel it first. For about a minute after the cancel, while its workspace is released, a delete answers `503` with `job_workspace_releasing`; send it again then. |
+
+`GET /api/jobs/{id}` and the job list also carry `workspace_lifecycle`, the
+state of the job's own workspace apart from the job's status. For a job on a
+container it is `null` for a finished job, for a sub-job that works in its
+parent's workspace, and while the workspace simply runs. With
+[idle release](../helm/README.md#idle-release-for-container-workspaces-preview)
+on, a container workspace reports `{"state": …, "since": …, "reason_code": …}`
+(a VM workspace reports its own states in the same field):
+
+| `state` | Means |
+|---|---|
+| `releasing` | The workspace is being saved and its pod released. |
+| `suspended` | The workspace is asleep. A resume or a reply brings it back. |
+| `waking` | The workspace is starting again from its saved files. |
+| `wake_held` | Bringing it back failed several times and waits for a resume. `reason_code` is `restore_failed`, `workspace_start_failed` or `snapshot_store_unavailable`. |
+
+The job keeps its own status in each of these states: a job in
+`pending_review` whose workspace is asleep is still in `pending_review`.
 
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.

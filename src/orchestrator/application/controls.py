@@ -58,6 +58,7 @@ from orchestrator.services import (
     job_mutation_controls,
     job_start_bundle,
     job_workspace_authority,
+    job_workspace_history_cleanup,
     job_workspace_runtime,
     managed_repository_authority,
     officer_conference as officer_conference_service,
@@ -303,6 +304,9 @@ def job_control_operations(
                 resources.postgres_db
             ),
             job_mint_gate=connector_minted_credentials.job_mint_gate,
+            archive_and_cleanup_workspace=(
+                thread_retirement_operations(resources).archive_and_cleanup_workspace
+            ),
         )
     )
 
@@ -523,6 +527,13 @@ def job_mutation_operations(
                     dependencies=completion_composition.completion_effect_dependencies(
                         resources
                     ),
+                )
+            ),
+            reclaim_job_workspace_history=lambda job_id: (
+                job_workspace_history_cleanup.reclaim_job_workspace_history(
+                    resources.postgres_db,
+                    container_provisioner_module.container_provisioner,
+                    job_id,
                 )
             ),
         )

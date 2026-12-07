@@ -25,7 +25,11 @@ import json
 import logging
 import os
 import shlex
+import tempfile
+import unicodedata
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable, Optional
 
@@ -45,9 +49,51 @@ logger = logging.getLogger(__name__)
 
 SnapshotCaptureAuthority = Callable[[], Awaitable[bool]]
 
+
+async def _may_record_failure(
+    authority: SnapshotCaptureAuthority | None,
+    *,
+    entity_type: str,
+    entity_id: str,
+) -> bool:
+    """Whether a capture or upload may still write its failure.
+
+    A capture that lost its authority (a cancel's teardown took over, for
+    example) must not write its failure over the record of the one that took
+    over. Without an authority the answer is True. An authority that answers
+    False answers False (one INFO line); one that raises answers False too
+    (one WARNING with the exception); a cancellation propagates.
+    """
+    if authority is None:
+        return True
+    try:
+        still_authority = bool(await authority())
+    except Exception:
+        logger.warning(
+            "Snapshot failure for %s %s not recorded: its capture's authority "
+            "could not be asked",
+            entity_type.rstrip("s"),
+            entity_id,
+            exc_info=True,
+        )
+        return False
+    if not still_authority:
+        logger.info(
+            "Snapshot failure of %s %s not recorded: the capture is no longer "
+            "the authority",
+            entity_type.rstrip("s"),
+            entity_id,
+        )
+    return still_authority
+
+
 # Waits between re-probes of a store that failed its startup probe; the last
 # one repeats until the store answers.
 SNAPSHOT_REPROBE_DELAYS_S = (5, 10, 20, 40, 60)
+
+# The object the write probe (``SnapshotService.store_accepts_writes``) puts
+# and deletes again. No sweep lists this prefix.
+STORE_WRITE_PROBE_KEY = "probes/idle-release-write-check"
 
 DEFAULT_BLOB_READ_MAX_BYTES = 64 * 1024 * 1024
 MAX_SNAPSHOT_MANIFEST_BYTES = 16 * 1024 * 1024
@@ -158,13 +204,61 @@ CREDENTIAL_EXCLUDE_PATTERNS = (
 )
 
 
-def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) -> str:
-    """Build the remote archive pipeline used by workspace snapshots.
+_warned_tmp_dirs: set[str] = set()
 
-    Terminal stateless snapshots are the only copy of an emptyDir workspace.
-    They therefore retain Git object databases/repositories and run the whole
-    tar-to-zstd pipeline under ``pipefail`` so a truncated producer can never
-    be mistaken for a valid archive merely because zstd emitted some bytes.
+
+def snapshot_tmp_dir() -> str | None:
+    """The directory for archive temp files: ``SNAPSHOT_TMPDIR`` when it names
+    a writable directory, else ``None`` (the system default, with no bound).
+
+    A set but unusable value logs one warning per process and value.
+    """
+
+    path = os.environ.get("SNAPSHOT_TMPDIR", "").strip()
+    if not path:
+        return None
+    if os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK):
+        return path
+    if path not in _warned_tmp_dirs:
+        _warned_tmp_dirs.add(path)
+        logger.warning(
+            "SNAPSHOT_TMPDIR %r is not a writable directory; snapshot archives "
+            "use the system temp directory, which has no size bound",
+            path,
+        )
+    return None
+
+
+def _tool_error_lines(stderr_tail: bytes, *, limit: int = 2048) -> str:
+    """The lines of an SSH stderr tail that tar or zstd wrote, last ``limit`` bytes.
+
+    ssh's own lines (hosts, addresses, host-key warnings) are dropped: the
+    result is stored where job members can read it.
+    """
+
+    lines = [
+        line
+        for line in stderr_tail.decode(errors="replace").splitlines()
+        if line.lstrip().startswith(("tar:", "zstd:"))
+    ]
+    joined = "\n".join(lines).encode()[-limit:]
+    return joined.decode(errors="replace").replace("\x00", "")
+
+
+# What a capture of a Pod archives, in every mode: its home folder only.
+# A Pod's image provides /usr/local as root-owned content, and no restore
+# into a Pod can write it, so archiving it only costs time and space. The
+# home folder holds all the state a shell, files, tasks, Git/undo and caches
+# need. A VM's snapshot and a Docker capture keep /usr/local.
+POD_CAPTURE_DIRS = ("/home/agent-host/",)
+
+
+def _snapshot_exclude_patterns(*, strict_terminal: bool) -> list[str]:
+    """The paths a snapshot's ``tar`` leaves out, as its ``--exclude`` options.
+
+    One list for the archive pipeline and for the measurement of what a
+    strict capture would archive (:func:`snapshot_home_size_command`). A
+    strict capture keeps Git object databases and repositories.
     """
 
     exclude_patterns = [
@@ -184,11 +278,343 @@ def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) ->
                 "--exclude=*/repos/*",
             ]
         )
+    return exclude_patterns
+
+
+# The line of a home measurement's output that ends the size and begins the
+# unreadable-entry section.
+UNREADABLE_SECTION_MARKER = "--srw-unreadable--"
+# The most characters of an unreadable entry's path a measurement keeps.
+_UNREADABLE_EXAMPLE_MAX_CHARS = 200
+
+
+@dataclass(frozen=True, slots=True)
+class HomeMeasurement:
+    """What a strict capture of a Pod's home folder would archive."""
+
+    size_bytes: int
+    unreadable_example: str | None  # the first entry find flagged; None: none
+
+
+def home_unreadable_check_command(include_dirs: Sequence[str]) -> str:
+    """A read-only ``find`` that prints the first entry a strict capture's
+    ``tar`` could not read under ``include_dirs``, and prints nothing when
+    there is none.
+
+    The capture runs as the Pod's unprivileged user, as this check does. It
+    fails on a file it cannot open and on a directory it cannot list or
+    enter. The prune before the test drops what the capture's exact-name
+    excludes drop with everything under them (``__pycache__``,
+    ``lost+found``, ``.srw-credentials``, ``.ssh/srw-managed``); the prune
+    after it drops only the contents of ``node_modules`` (the capture
+    excludes ``*/node_modules/*`` but opens the directory itself). A
+    symbolic link is never tested: the capture archives the link and does
+    not follow it. The capture's other excludes are globs and are not
+    pruned, so an unreadable entry one of them drops is still named.
+    """
+
+    return shlex.join(
+        [
+            "find",
+            *include_dirs,
+            "(",
+            "-name",
+            "__pycache__",
+            "-o",
+            "-name",
+            "lost+found",
+            "-o",
+            "-name",
+            ".srw-credentials",
+            "-o",
+            "-path",
+            "*/.ssh/srw-managed",
+            ")",
+            "-prune",
+            "-o",
+            "!",
+            "-type",
+            "l",
+            "(",
+            "!",
+            "-readable",
+            "-o",
+            "-type",
+            "d",
+            "!",
+            "-executable",
+            ")",
+            "-print",
+            "-quit",
+            "-o",
+            "-name",
+            "node_modules",
+            "-prune",
+        ]
+    )
+
+
+def snapshot_home_size_command() -> str:
+    """A read-only command that prints the uncompressed size of exactly what
+    a strict capture of a stateless Pod archives, in bytes, then
+    :data:`UNREADABLE_SECTION_MARKER`, then the first entry the capture could
+    not read (:func:`home_unreadable_check_command`), if there is one.
+
+    ``du -sb`` over the capture's include directory with the capture's own
+    exclude patterns (GNU ``du`` matches ``--exclude`` as GNU ``tar`` does:
+    unanchored, ``*`` also matching ``/``). Each pattern is quoted so no
+    shell expands it. The archive is compressed, so a size above the
+    archive limit is a conservative refusal. The Pod's own ``timeout`` stops
+    both after 50 seconds (exit 124), also when the caller stopped waiting
+    first: a walk nobody reads does not go on in the Pod.
+    """
+
+    return "LC_ALL=C timeout 50 sh -c " + shlex.quote(
+        _home_measurement_script(POD_CAPTURE_DIRS)
+    )
+
+
+def _home_measurement_script(include_dirs: Sequence[str]) -> str:
+    """The shell script of :func:`snapshot_home_size_command` over
+    ``include_dirs``: ``du``, the marker, then ``find``.
+
+    Both tools' error text is thrown away: ``du`` writes one line for every
+    entry it cannot read, and a home with hundreds of them would pass the
+    caller's bound on the error output, so the measurement would answer
+    None and the release would go on. The script's status stays ``find``'s.
+    """
+
+    excludes = _snapshot_exclude_patterns(strict_terminal=True)
+    du = "du -sb " + " ".join(shlex.quote(part) for part in (*excludes, *include_dirs))
+    find = home_unreadable_check_command(include_dirs)
+    return f"{du} 2>/dev/null; echo {UNREADABLE_SECTION_MARKER}; {find} 2>/dev/null"
+
+
+def parse_home_size(output: bytes) -> int | None:
+    """The byte count ``du -sb`` printed last, or None when there is none.
+
+    ``du`` prints its total even when it could not read some entry (its
+    status is then 1); such a total is a lower bound, which is enough for a
+    refusal above a limit.
+    """
+
+    for line in reversed(output.decode(errors="replace").splitlines()):
+        first = line.split("\t", 1)[0].strip()
+        if first.isdigit():
+            return int(first)
+        if line.strip():
+            return None
+    return None
+
+
+def parse_home_measurement(output: bytes) -> HomeMeasurement | None:
+    """The size and the first unreadable entry that
+    :func:`snapshot_home_size_command` printed, or None when it printed no
+    marker line or no size before it.
+
+    The entry is the first line after the marker that is not empty, without
+    control characters and cut to 200 characters (it is logged); None when
+    there is no such line.
+    """
+
+    lines = output.split(b"\n")
+    marker = UNREADABLE_SECTION_MARKER.encode()
+    if marker not in lines:
+        return None
+    index = lines.index(marker)
+    size = parse_home_size(b"\n".join(lines[:index]))
+    if size is None:
+        return None
+    for line in lines[index + 1 :]:
+        example = "".join(
+            ch
+            for ch in line.decode(errors="replace")
+            if unicodedata.category(ch) != "Cc"
+        )
+        if example:
+            return HomeMeasurement(size, example[:_UNREADABLE_EXAMPLE_MAX_CHARS])
+    return HomeMeasurement(size, None)
+
+
+# The capture's own files. Creating, writing and removing a file can block
+# for as long as the disk is busy, so each of these runs in a worker thread
+# (``_joined_blocking_call``) and never on the event loop.
+
+
+def _create_archive_file(created: list[str], job_id: str) -> str:
+    """Create the capture's empty archive file; its path is also appended to
+    ``created``."""
+
+    with tempfile.NamedTemporaryFile(
+        suffix=".tar.zst",
+        delete=False,
+        prefix=f"snapshot_{job_id[:8]}_",
+        dir=snapshot_tmp_dir(),
+    ) as tmp:
+        created.append(tmp.name)
+        return tmp.name
+
+
+def _write_known_hosts_file(created: list[str], lines: list[bytes]) -> str:
+    """Write a known_hosts file of ``lines``; its path is also appended to
+    ``created``."""
+
+    with tempfile.NamedTemporaryFile(
+        mode="wb",
+        delete=False,
+        prefix="snapshot_known_hosts_",
+        dir=snapshot_tmp_dir(),
+    ) as known_hosts:
+        created.append(known_hosts.name)
+        known_hosts.write(b"\n".join(lines) + b"\n")
+        return known_hosts.name
+
+
+def _remove_files(paths: tuple[str | None, ...]) -> None:
+    """Remove each named file that exists."""
+
+    for path in paths:
+        if not path:
+            continue
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+async def _new_capture_file(creator: Callable[..., str], *args: Any) -> str:
+    """Create one of the capture's files in a worker thread and return its
+    path. A cancellation that arrives meanwhile, or a creation that fails
+    after it made the file, removes the file again: the caller never learns
+    its path, so nobody else could."""
+
+    created: list[str] = []
+    try:
+        return await _joined_blocking_call(creator, created, *args)
+    except BaseException:
+        await _joined_blocking_call(_remove_files, tuple(created))
+        raise
+
+
+async def _open_capture_file(path: str) -> Any:
+    """Open one of the capture's files for writing, without truncating it, in
+    a worker thread. A cancellation that arrives meanwhile closes the file
+    again: the caller never gets the handle."""
+
+    handles: list[Any] = []
+
+    def _open() -> Any:
+        handle = open(path, "r+b")
+        handles.append(handle)
+        return handle
+
+    try:
+        return await _joined_blocking_call(_open)
+    except BaseException:
+        for handle in handles:
+            await _joined_blocking_call(handle.close)
+        raise
+
+
+async def _pinned_known_hosts(
+    ssh_host: str, ssh_port: int, expected_host_key_fingerprint: str
+) -> str:
+    """A known_hosts file holding only the scanned host keys that match the
+    expected fingerprint; the caller removes it. Raises ``RuntimeError`` when
+    no scanned key matches (the host's identity changed)."""
+
+    scan_process = await create_owned_subprocess_exec(
+        "ssh-keyscan",
+        "-T",
+        "10",
+        "-p",
+        str(ssh_port),
+        ssh_host,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        scanned, _ = await communicate_bounded(
+            scan_process,
+            timeout=15,
+            stdout_limit=1024 * 1024,
+            stderr_limit=64 * 1024,
+        )
+    except SubprocessOutputLimit as exc:
+        raise RuntimeError("workspace SSH host-key scan exceeded output limit") from exc
+    finally:
+        if scan_process.returncode is None:
+            await joined_async_call(stop_and_reap(scan_process))
+    matching_lines: list[bytes] = []
+    for line in scanned.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or line.lstrip().startswith(b"#"):
+            continue
+        try:
+            key_bytes = base64.b64decode(fields[2], validate=True)
+        except (ValueError, TypeError):
+            continue
+        observed = "SHA256:" + base64.b64encode(
+            hashlib.sha256(key_bytes).digest()
+        ).decode("ascii").rstrip("=")
+        if observed == expected_host_key_fingerprint:
+            matching_lines.append(line)
+    if not matching_lines:
+        raise RuntimeError("workspace SSH host identity changed before snapshot")
+    return await _new_capture_file(_write_known_hosts_file, matching_lines)
+
+
+def _workspace_ssh_command(
+    *,
+    key_path: str | None,
+    host_key_options: list[str],
+    ssh_host: str,
+    ssh_port: int,
+    remote_command: str,
+) -> list[str]:
+    """The capture's SSH command to the workspace's ``agent-host`` user."""
+
+    return [
+        "ssh",
+        *(["-i", key_path] if key_path else []),
+        *host_key_options,
+        "-o",
+        "ConnectTimeout=10",
+        "-p",
+        str(ssh_port),
+        f"agent-host@{ssh_host}",
+        remote_command,
+    ]
+
+
+def _snapshot_tar_command(include_dirs: list[str], *, strict_terminal: bool) -> str:
+    """The ``tar`` of a workspace snapshot, writing its archive to stdout.
+
+    A strict capture sorts by name; both keep extended attributes and ACLs.
+    """
+
+    exclude_patterns = _snapshot_exclude_patterns(strict_terminal=strict_terminal)
     stable_order = "--sort=name " if strict_terminal else ""
-    pipeline = (
+    return (
         f"tar {stable_order}--xattrs --xattrs-include='*' --acls -cf - "
-        f"{' '.join(exclude_patterns)} {' '.join(shlex.quote(path) for path in include_dirs)} "
-        "2>/dev/null | zstd -1 -T0"
+        f"{' '.join(exclude_patterns)} {' '.join(shlex.quote(path) for path in include_dirs)}"
+    )
+
+
+def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) -> str:
+    """Build the remote archive pipeline used by workspace snapshots.
+
+    Terminal stateless snapshots are the only copy of an emptyDir workspace.
+    They therefore retain Git object databases/repositories and run the whole
+    tar-to-zstd pipeline under ``pipefail`` so a truncated producer can never
+    be mistaken for a valid archive merely because zstd emitted some bytes.
+    """
+
+    # Strict capture keeps tar's own error text: the capture stores its tail.
+    stderr_sink = "" if strict_terminal else "2>/dev/null "
+    pipeline = (
+        f"{_snapshot_tar_command(include_dirs, strict_terminal=strict_terminal)} "
+        f"{stderr_sink}| zstd -1 -T0"
     )
     return (
         f"bash -o pipefail -c {shlex.quote(pipeline)}" if strict_terminal else pipeline
@@ -198,14 +624,57 @@ def _snapshot_tar_pipeline(include_dirs: list[str], *, strict_terminal: bool) ->
 try:
     import boto3
     from botocore.config import Config as BotoConfig
+    from botocore import exceptions as _botocore_errors
     from botocore.exceptions import ClientError
 
     BOTO3_AVAILABLE = True
+    # The S3 client's connection and time-out errors, one by one: a base class
+    # such as HTTPClientError would also name a malformed request unreachable.
+    _BOTO_STORE_UNREACHABLE: tuple[type[BaseException], ...] = (
+        _botocore_errors.EndpointConnectionError,
+        _botocore_errors.ConnectTimeoutError,
+        _botocore_errors.ProxyConnectionError,
+        _botocore_errors.ReadTimeoutError,
+        _botocore_errors.ConnectionClosedError,
+        _botocore_errors.ResponseStreamingError,
+        _botocore_errors.IncompleteReadError,
+        _botocore_errors.SSLError,
+    )
 except ImportError:
     BOTO3_AVAILABLE = False
     boto3 = None  # type: ignore[assignment]
     BotoConfig = None  # type: ignore[misc,assignment]
     ClientError = Exception  # type: ignore[misc,assignment]
+    _BOTO_STORE_UNREACHABLE = ()
+
+
+class SnapshotStoreUnreachable(RuntimeError):
+    """The snapshot store could not be reached.
+
+    Raised only to a caller that asks for it (``raise_unreachable=True``);
+    the S3 client's own exception is its ``__cause__``.
+    """
+
+
+def snapshot_store_unreachable(exc: BaseException) -> bool:
+    """Whether ``exc`` says the snapshot store could not be reached.
+
+    True for the S3 client's connection and time-out errors, named one by
+    one: botocore's ``EndpointConnectionError``, ``ConnectTimeoutError``,
+    ``ProxyConnectionError``, ``ReadTimeoutError``, ``ConnectionClosedError``,
+    ``ResponseStreamingError``, ``IncompleteReadError`` (a body cut short) and
+    ``SSLError`` (the store cannot be used); Python's ``ConnectionError`` (a
+    reset or a refused connection) and ``TimeoutError``; and
+    :class:`SnapshotStoreUnreachable`. An answer of the store
+    (``ClientError``: access denied, no such bucket or key, a 5xx) is not one,
+    nor is any other client error (``HTTPClientError`` itself, a malformed
+    request).
+    """
+    return isinstance(
+        exc,
+        (SnapshotStoreUnreachable, ConnectionError, TimeoutError)
+        + _BOTO_STORE_UNREACHABLE,
+    )
 
 
 class SnapshotService:
@@ -485,17 +954,23 @@ class SnapshotService:
                             actual_size,
                             expected_size,
                         )
-                        await self._set_snapshot_context(
-                            job_id,
-                            {
-                                "status": "capture_failed",
-                                "error": (
-                                    f"post-upload size mismatch (s3={actual_size} "
-                                    f"manifest={expected_size})"
-                                ),
-                            },
+                        if await _may_record_failure(
+                            publication_authority,
                             entity_type=entity_type,
-                        )
+                            entity_id=job_id,
+                        ):
+                            await self._set_snapshot_context(
+                                job_id,
+                                {
+                                    "status": "capture_failed",
+                                    "error": (
+                                        "post-upload size mismatch "
+                                        f"(s3={actual_size} "
+                                        f"manifest={expected_size})"
+                                    ),
+                                },
+                                entity_type=entity_type,
+                            )
                         # Canonical is untouched — nothing above this
                         # point ever wrote to it. `finally` below deletes
                         # the bad staging object.
@@ -628,14 +1103,17 @@ class SnapshotService:
                 job_id,
                 e,
             )
-            await self._set_snapshot_context(
-                job_id,
-                {
-                    "status": "capture_failed",
-                    "error": str(e),
-                },
-                entity_type=entity_type,
-            )
+            if await _may_record_failure(
+                publication_authority, entity_type=entity_type, entity_id=job_id
+            ):
+                await self._set_snapshot_context(
+                    job_id,
+                    {
+                        "status": "capture_failed",
+                        "error": str(e),
+                    },
+                    entity_type=entity_type,
+                )
             return False
 
     # =========================================================================
@@ -716,9 +1194,18 @@ class SnapshotService:
             return False
 
     async def get_blob(
-        self, key: str, *, max_bytes: int = DEFAULT_BLOB_READ_MAX_BYTES
+        self,
+        key: str,
+        *,
+        max_bytes: int = DEFAULT_BLOB_READ_MAX_BYTES,
+        raise_unreachable: bool = False,
     ) -> Optional[bytes]:
-        """Fetch the raw bytes for a blob ``key``; ``None`` if missing/unavailable."""
+        """Fetch the raw bytes for a blob ``key``; ``None`` if missing/unavailable.
+
+        With ``raise_unreachable`` a store that cannot be reached
+        (:func:`snapshot_store_unreachable`) raises
+        :class:`SnapshotStoreUnreachable` instead.
+        """
         if not self._available or not key:
             return None
         try:
@@ -744,6 +1231,10 @@ class SnapshotService:
 
             return await _joined_blocking_call(_read)
         except Exception as e:
+            if raise_unreachable and snapshot_store_unreachable(e):
+                raise SnapshotStoreUnreachable(
+                    f"snapshot store unreachable reading {key}"
+                ) from e
             logger.debug("get_blob miss (key=%s): %s", key, e)
             return None
 
@@ -766,9 +1257,20 @@ class SnapshotService:
             return False
 
     async def download_blob_file(
-        self, key: str, local_path: str, *, max_bytes: int
+        self,
+        key: str,
+        local_path: str,
+        *,
+        max_bytes: int,
+        raise_unreachable: bool = False,
     ) -> bool:
-        """Stream one S3 object to disk with a hard cap and owned cleanup."""
+        """Stream one S3 object to disk with a hard cap and owned cleanup.
+
+        With ``raise_unreachable`` a store that cannot be reached
+        (:func:`snapshot_store_unreachable`) raises
+        :class:`SnapshotStoreUnreachable` instead of returning False; the
+        partial file is removed either way.
+        """
 
         if not self._available or not key or max_bytes <= 0:
             return False
@@ -806,6 +1308,10 @@ class SnapshotService:
                 pass
             if isinstance(exc, asyncio.CancelledError):
                 raise
+            if raise_unreachable and snapshot_store_unreachable(exc):
+                raise SnapshotStoreUnreachable(
+                    f"snapshot store unreachable reading {key}"
+                ) from exc
             return False
 
     async def delete_blob(self, key: str) -> bool:
@@ -820,6 +1326,33 @@ class SnapshotService:
         except Exception as e:
             logger.error(f"S3 delete_blob failed for {key}: {e}")
             return False
+
+    async def store_accepts_writes(self) -> bool:
+        """Whether the store accepts a write: one small object is put at
+        :data:`STORE_WRITE_PROBE_KEY` and deleted again.
+
+        False when the store is not available, and on any error of either
+        call (a store that answers reads but refuses writes, one that cannot
+        be reached); a cancellation is raised. Logs nothing: the caller says
+        what it means.
+        """
+        if not self._available:
+            return False
+        try:
+            await _joined_blocking_call(
+                self._s3.put_object,
+                Bucket=self._bucket,
+                Key=STORE_WRITE_PROBE_KEY,
+                Body=b"srw",
+            )
+            await _joined_blocking_call(
+                self._s3.delete_object, Bucket=self._bucket, Key=STORE_WRITE_PROBE_KEY
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        return True
 
     async def capture_vm_snapshot(
         self,
@@ -900,14 +1433,17 @@ class SnapshotService:
                 entity_type.rstrip("s"),
                 job_id,
             )
-            await self._set_snapshot_context(
-                job_id,
-                {
-                    "status": "capture_failed",
-                    "error": "strict snapshot host identity is unavailable",
-                },
-                entity_type=entity_type,
-            )
+            if await _may_record_failure(
+                capture_authority, entity_type=entity_type, entity_id=job_id
+            ):
+                await self._set_snapshot_context(
+                    job_id,
+                    {
+                        "status": "capture_failed",
+                        "error": "strict snapshot host identity is unavailable",
+                    },
+                    entity_type=entity_type,
+                )
             return False
 
         from orchestrator.services.ssh_helpers import orchestrator_can_reach
@@ -935,10 +1471,10 @@ class SnapshotService:
             )
             return False
 
-        import tempfile
-
         # Remembered before "capturing" overwrites it: a failed re-capture must
-        # hand an existing snapshot back rather than bury it under an error.
+        # hand an existing snapshot back rather than bury it under an error,
+        # unless the capture lost its authority; then nothing is written and
+        # the record stays "capturing" (see _may_record_failure).
         had_available_snapshot = await self._snapshot_is_available(job_id, entity_type)
         if capture_authority is not None and not await capture_authority():
             return False
@@ -949,28 +1485,20 @@ class SnapshotService:
         tar_path = None
         known_hosts_path = None
         process: asyncio.subprocess.Process | None = None
-        scan_process: asyncio.subprocess.Process | None = None
         verify_process: asyncio.subprocess.Process | None = None
         stderr_task: asyncio.Task[bytes] | None = None
         verify_stderr_task: asyncio.Task[bytes] | None = None
         try:
             # Create temp file for the tarball
-            with tempfile.NamedTemporaryFile(
-                suffix=".tar.zst", delete=False, prefix=f"snapshot_{job_id[:8]}_"
-            ) as tmp:
-                tar_path = tmp.name
+            tar_path = await _new_capture_file(_create_archive_file, job_id)
 
             # Directories to capture (exclude patterns handled by tar)
             include_dirs = [
                 "/home/agent-host/",
                 "/usr/local/",
             ]
-            if strict_terminal and source_type == "pod":
-                # Workspace images provide /usr/local as immutable root-owned
-                # image content, and the stateless restore principal cannot
-                # overwrite it. The only mutable authority required for shell,
-                # files, tasks, Git/undo, and caches is agent-host's home.
-                include_dirs = ["/home/agent-host/"]
+            if source_type == "pod":
+                include_dirs = list(POD_CAPTURE_DIRS)
             exclude_patterns = [
                 # System/build caches
                 "--exclude=/var/cache/*",
@@ -1059,67 +1587,22 @@ class SnapshotService:
                 "UserKnownHostsFile=/dev/null",
             ]
             if expected_host_key_fingerprint is not None:
-                scan_process = await create_owned_subprocess_exec(
-                    "ssh-keyscan",
-                    "-T",
-                    "10",
-                    "-p",
-                    str(ssh_port),
-                    ssh_host,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
+                known_hosts_path = await _pinned_known_hosts(
+                    ssh_host, ssh_port, expected_host_key_fingerprint
                 )
-                try:
-                    scanned, _ = await communicate_bounded(
-                        scan_process,
-                        timeout=15,
-                        stdout_limit=1024 * 1024,
-                        stderr_limit=64 * 1024,
-                    )
-                except SubprocessOutputLimit as exc:
-                    raise RuntimeError(
-                        "workspace SSH host-key scan exceeded output limit"
-                    ) from exc
-                matching_lines: list[bytes] = []
-                for line in scanned.splitlines():
-                    fields = line.split()
-                    if len(fields) < 3 or line.lstrip().startswith(b"#"):
-                        continue
-                    try:
-                        key_bytes = base64.b64decode(fields[2], validate=True)
-                    except (ValueError, TypeError):
-                        continue
-                    observed = "SHA256:" + base64.b64encode(
-                        hashlib.sha256(key_bytes).digest()
-                    ).decode("ascii").rstrip("=")
-                    if observed == expected_host_key_fingerprint:
-                        matching_lines.append(line)
-                if not matching_lines:
-                    raise RuntimeError(
-                        "workspace SSH host identity changed before snapshot"
-                    )
-                with tempfile.NamedTemporaryFile(
-                    mode="wb", delete=False, prefix="snapshot_known_hosts_"
-                ) as known_hosts:
-                    known_hosts.write(b"\n".join(matching_lines) + b"\n")
-                    known_hosts_path = known_hosts.name
                 host_key_options = [
                     "-o",
                     "StrictHostKeyChecking=yes",
                     "-o",
                     f"UserKnownHostsFile={known_hosts_path}",
                 ]
-            ssh_cmd = [
-                "ssh",
-                *(["-i", key_path] if key_path else []),
-                *host_key_options,
-                "-o",
-                "ConnectTimeout=10",
-                "-p",
-                str(ssh_port),
-                f"agent-host@{ssh_host}",
-                tar_cmd,
-            ]
+            ssh_cmd = _workspace_ssh_command(
+                key_path=key_path,
+                host_key_options=host_key_options,
+                ssh_host=ssh_host,
+                ssh_port=ssh_port,
+                remote_command=tar_cmd,
+            )
 
             # Run SSH tar → local file
             max_size = _snapshot_archive_max_bytes()
@@ -1146,7 +1629,12 @@ class SnapshotService:
             capture_deadline = asyncio.get_running_loop().time() + capture_timeout_s
 
             total_bytes = 0
-            with open(tar_path, "wb") as f:
+            # The archive file is opened, written, flushed and closed in
+            # worker threads. It is opened without truncating: on ext4 the
+            # close of a file that was truncated on open starts the writeback
+            # of its pages in the closing thread.
+            f = await _open_capture_file(tar_path)
+            try:
                 while True:
                     read = process.stdout.read(1024 * 1024)  # 1 MB chunks
                     remaining = capture_deadline - asyncio.get_running_loop().time()
@@ -1163,16 +1651,29 @@ class SnapshotService:
                             job_id,
                             os.environ.get("SNAPSHOT_MAX_SIZE_GB", "10"),
                         )
-                        await self._set_snapshot_context(
-                            job_id,
-                            {
-                                "status": "capture_failed",
-                                "error": "Snapshot exceeds size limit",
-                            },
+                        if await _may_record_failure(
+                            capture_authority,
                             entity_type=entity_type,
-                        )
+                            entity_id=job_id,
+                        ):
+                            await self._set_snapshot_context(
+                                job_id,
+                                {
+                                    "status": "capture_failed",
+                                    "error": "Snapshot exceeds size limit",
+                                },
+                                entity_type=entity_type,
+                            )
                         return False
-                    f.write(chunk)
+                    # In a worker thread: a write to a busy disk can block for
+                    # seconds, and on the event loop that would stop every
+                    # request, the health probe included. A cancellation is
+                    # let through only once the write has returned, so the
+                    # file is never closed or removed under it.
+                    await _joined_blocking_call(f.write, chunk)
+                await _joined_blocking_call(f.flush)
+            finally:
+                await _joined_blocking_call(f.close)
 
             remaining = capture_deadline - asyncio.get_running_loop().time()
             if remaining <= 0:
@@ -1202,12 +1703,20 @@ class SnapshotService:
                     total_bytes,
                     stderr[:500],
                 )
-                await self._record_capture_failure(
-                    job_id,
-                    f"SSH tar/zstd failed (rc={process.returncode})",
-                    entity_type=entity_type,
-                    previously_available=had_available_snapshot,
-                )
+                failure = f"SSH tar/zstd failed (rc={process.returncode})"
+                # Strict mode only: tar's and zstd's own lines, never ssh's.
+                tool_text = _tool_error_lines(stderr_tail) if strict_terminal else ""
+                if tool_text:
+                    failure = f"{failure}: {tool_text}"
+                if await _may_record_failure(
+                    capture_authority, entity_type=entity_type, entity_id=job_id
+                ):
+                    await self._record_capture_failure(
+                        job_id,
+                        failure,
+                        entity_type=entity_type,
+                        previously_available=had_available_snapshot,
+                    )
                 return False
             if strict_terminal:
                 if total_bytes == 0:
@@ -1325,14 +1834,17 @@ class SnapshotService:
                 e,
                 exc_info=True,
             )
-            await self._set_snapshot_context(
-                job_id,
-                {
-                    "status": "capture_failed",
-                    "error": str(e),
-                },
-                entity_type=entity_type,
-            )
+            if await _may_record_failure(
+                capture_authority, entity_type=entity_type, entity_id=job_id
+            ):
+                await self._set_snapshot_context(
+                    job_id,
+                    {
+                        "status": "capture_failed",
+                        "error": str(e),
+                    },
+                    entity_type=entity_type,
+                )
             return False
         finally:
 
@@ -1340,7 +1852,7 @@ class SnapshotService:
                 # Readers stay active until their producers are terminal so a
                 # full pipe cannot deadlock cleanup. Reap every started child
                 # before the lifecycle owner can release its authority lock.
-                for child in (scan_process, process, verify_process):
+                for child in (process, verify_process):
                     if child is not None and child.returncode is None:
                         await stop_and_reap(child)
                 tasks = tuple(
@@ -1353,18 +1865,93 @@ class SnapshotService:
                 if tasks:
                     await asyncio.gather(*tasks, return_exceptions=True)
 
-            await joined_async_call(_cleanup_processes())
-            # Clean up temp file
-            if tar_path:
-                try:
-                    os.unlink(tar_path)
-                except OSError:
-                    pass
+            try:
+                await joined_async_call(_cleanup_processes())
+            finally:
+                # Remove the temp files after the children are reaped, also
+                # when a second cancellation ended the reaping, and in one
+                # worker call so that neither file is left behind.
+                await _joined_blocking_call(_remove_files, (tar_path, known_hosts_path))
+
+    async def measure_strict_home(
+        self,
+        ssh_host: str,
+        ssh_port: int,
+        *,
+        expected_host_key_fingerprint: Optional[str],
+        timeout_s: float = 60.0,
+    ) -> HomeMeasurement | None:
+        """The uncompressed size of what a strict capture of this Pod would
+        archive and the first entry it could not read, or None when it could
+        not be measured.
+
+        Read-only: ``du`` and ``find`` (:func:`snapshot_home_size_command`)
+        over the strict capture's own channel, with its key, its connection
+        options and its pinned host key (a measurement without an exact
+        expected fingerprint is not made). Bounded by ``timeout_s`` in all,
+        and in the Pod by its own ``timeout``. Any failure, a timeout
+        included, answers None: a caller must not read it as "too large" or
+        "unreadable".
+        """
+        if not _valid_ssh_sha256_fingerprint(expected_host_key_fingerprint):
+            return None
+        from orchestrator.services.ssh_helpers import orchestrator_can_reach
+
+        if not orchestrator_can_reach(ssh_host):
+            return None
+        known_hosts_path: str | None = None
+        process: asyncio.subprocess.Process | None = None
+        try:
+            async with asyncio.timeout(timeout_s):
+                known_hosts_path = await _pinned_known_hosts(
+                    ssh_host, ssh_port, str(expected_host_key_fingerprint)
+                )
+                process = await create_owned_subprocess_exec(
+                    *_workspace_ssh_command(
+                        key_path=resolve_ssh_key_path(),
+                        host_key_options=[
+                            "-o",
+                            "StrictHostKeyChecking=yes",
+                            "-o",
+                            f"UserKnownHostsFile={known_hosts_path}",
+                        ],
+                        ssh_host=ssh_host,
+                        ssh_port=ssh_port,
+                        remote_command=snapshot_home_size_command(),
+                    ),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                stdout, _ = await communicate_bounded(
+                    process,
+                    timeout=timeout_s,
+                    stdout_limit=64 * 1024,
+                    stderr_limit=64 * 1024,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.info(
+                "Workspace at %s:%d could not be measured: %s",
+                ssh_host,
+                ssh_port,
+                type(exc).__name__,
+            )
+            return None
+        finally:
+            if process is not None and process.returncode is None:
+                await joined_async_call(stop_and_reap(process))
             if known_hosts_path:
                 try:
                     os.unlink(known_hosts_path)
                 except OSError:
                     pass
+        # The status is find's: 0, or 1 when the walk met an error (an entry
+        # that vanished, for one; du's total is then a lower bound); 124 is
+        # the Pod's timeout, and anything else is ssh's or a shell's failure.
+        if process.returncode not in (0, 1):
+            return None
+        return parse_home_measurement(stdout)
 
     async def _collect_environment_info(
         self,
@@ -1454,6 +2041,8 @@ class SnapshotService:
         job_id: str,
         phase_number: Optional[int] = None,
         entity_type: str = "jobs",
+        *,
+        raise_unreachable: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Retrieve the manifest for a snapshot.
 
@@ -1461,6 +2050,8 @@ class SnapshotService:
             job_id: Job or thread UUID.
             phase_number: If set, get the phase-specific manifest.
             entity_type: S3 prefix namespace ("jobs" or "threads").
+            raise_unreachable: A store that cannot be reached raises
+                :class:`SnapshotStoreUnreachable` instead of giving None.
 
         Returns:
             Parsed manifest dict, or None if not found.
@@ -1474,7 +2065,11 @@ class SnapshotService:
             key = f"{entity_type}/{job_id}/manifest.json"
 
         try:
-            body = await self.get_blob(key, max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES)
+            body = await self.get_blob(
+                key,
+                max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES,
+                raise_unreachable=raise_unreachable,
+            )
             if body is None:
                 return None
             parsed = json.loads(body)
@@ -1623,6 +2218,8 @@ class SnapshotService:
         phase_number: Optional[int] = None,
         entity_type: str = "jobs",
         require_strict_terminal: bool = False,
+        *,
+        raise_unreachable: bool = False,
     ) -> bool:
         """Download a snapshot tarball from S3.
 
@@ -1631,6 +2228,9 @@ class SnapshotService:
             dest_path: Local path to write the tarball.
             phase_number: If set, download the phase-specific snapshot.
             entity_type: S3 prefix namespace ("jobs" or "threads").
+            raise_unreachable: A store that cannot be reached, for the
+                manifest or the archive, raises
+                :class:`SnapshotStoreUnreachable` instead of giving False.
 
         Returns:
             True if download succeeded.
@@ -1649,6 +2249,7 @@ class SnapshotService:
                 job_id,
                 phase_number=phase_number,
                 entity_type=entity_type,
+                raise_unreachable=raise_unreachable,
             )
             archive_cap = _snapshot_archive_max_bytes()
             expected_size = (
@@ -1667,7 +2268,12 @@ class SnapshotService:
                     job_id,
                 )
                 return False
-            if not await self.download_blob_file(key, dest_path, max_bytes=archive_cap):
+            if not await self.download_blob_file(
+                key,
+                dest_path,
+                max_bytes=archive_cap,
+                raise_unreachable=raise_unreachable,
+            ):
                 return False
             actual_size = await _joined_blocking_call(os.path.getsize, dest_path)
             if expected_size is not None and actual_size != expected_size:
@@ -1772,6 +2378,7 @@ class SnapshotService:
         *,
         entity_type: str = "jobs",
         deep: Optional[bool] = None,
+        expected_checksum_sha256: Optional[str] = None,
     ) -> tuple[bool, str]:
         """Confirm a snapshot is durably and correctly stored in S3.
 
@@ -1799,6 +2406,12 @@ class SnapshotService:
             entity_type: S3 prefix namespace ("jobs" or "threads").
             deep: Force the hash re-check on/off. ``None`` (default) reads
                 ``SNAPSHOT_VERIFY_DEEP`` (default ``"true"``).
+            expected_checksum_sha256: The checksum the caller is about to
+                record for this snapshot. When given, a manifest that names
+                no checksum or another one is refused (``"checksum
+                mismatch"``) before the object is read, so a ``True`` is
+                about the archive with that checksum. ``None`` (default)
+                checks only the archive against its own manifest.
 
         Returns:
             ``(ok, reason)`` — ``reason`` is always a short human-readable
@@ -1823,6 +2436,11 @@ class SnapshotService:
             return False, "no manifest"
 
         want_sha = manifest.get("checksum_sha256")
+        if expected_checksum_sha256 is not None:
+            if not want_sha:
+                return False, "checksum mismatch (no checksum in manifest)"
+            if want_sha != expected_checksum_sha256:
+                return False, "checksum mismatch (manifest names another checksum)"
         want_size = manifest.get("size_compressed_bytes")
         key = f"{entity_type}/{job_id}/env.tar.zst"
 
@@ -2109,6 +2727,14 @@ class SnapshotService:
                                 ctx = json.loads(ctx)
                             if ctx.get("snapshot", {}).get("pinned", False):
                                 continue
+                            # D5 (2026-12-01): an unfinished job's snapshot may be its
+                            # only copy. A real retention policy is a follow-up.
+                            if str(job.get("status") or "") not in (
+                                "completed",
+                                "failed",
+                                "cancelled",
+                            ):
+                                continue
 
                         # Check age from manifest
                         manifest = await self.get_manifest(job_id)
@@ -2311,6 +2937,11 @@ class SnapshotService:
         ``previously_available`` is the state observed before this capture
         wrote ``capturing`` over it; the manifest fields survive the merge, so
         restoring ``available`` hands the earlier snapshot back intact.
+
+        A capture that lost its authority does not call this: nothing is
+        written and the record stays ``capturing``. Writing ``available`` over
+        the record of whoever took over could claim an archive that a delete
+        removed.
         """
         if previously_available:
             logger.warning(

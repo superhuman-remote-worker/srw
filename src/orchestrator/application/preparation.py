@@ -503,6 +503,11 @@ def job_workspace_authority_dependencies(
                 resources,
             )
         ),
+        # A subjob's wake of its parent's workspace bounds a restore it starts
+        # in the background like the dispatcher's own wake does.
+        preflight_timeout_seconds=lambda: (
+            resources.settings.dispatch_preflight_timeout_seconds
+        ),
     )
 
 

@@ -361,12 +361,34 @@ class TestBackstopDefersToTheStatelessRetirementOwner:
 
     @pytest.mark.asyncio
     async def test_deferral_is_bounded_to_the_marker_runtime_and_lane(self, db):
-        """Job and ownerless intents keep their existing backstop behaviour."""
+        """Job and ownerless intents keep their existing backstop behaviour.
+
+        A job intent keeps the backstop's behaviour once the job-end hold has
+        passed: its workspace was ``ready`` when the job failed, so the
+        request that ends the job holds it first.
+        """
 
         thread = await _live_stateless_thread(db)
         await _begin(db, thread, permanent=True)
         deferred = await _terminal_intent(db, thread)
         job_intent = await _terminal_job_intent(db)
+        listed = _backstop_ids(
+            await db.list_pending_managed_repository_workspace_cleanup_intents(
+                limit=500
+            )
+        )
+
+        assert str(deferred["id"]) not in listed
+        assert str(job_intent["id"]) not in listed
+
+        async with db.acquire() as conn:
+            await conn.execute(
+                "UPDATE managed_repository_workspace_cleanup_intents "
+                "SET next_attempt_at = next_attempt_at - make_interval(secs => 601), "
+                "eligible_after = eligible_after - make_interval(secs => 601) "
+                "WHERE id = $1",
+                job_intent["id"],
+            )
         listed = _backstop_ids(
             await db.list_pending_managed_repository_workspace_cleanup_intents(
                 limit=500

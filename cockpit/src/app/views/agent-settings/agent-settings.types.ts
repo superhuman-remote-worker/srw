@@ -237,6 +237,8 @@ export function detectModelFamily(model: string): string {
   if (name.includes('codex-spark')) return 'codex-spark';
   if (name.includes('codex') && (name.startsWith('gpt-5') || name.startsWith('gpt-6'))) return 'codex';
   if (/^gpt-6\.1-sol(?:$|[-:])/.test(name)) return 'gpt-6.1-sol';
+  // GPT-6.2 Astra and Sol share one family; only those two tiers, as on the server.
+  if (/^gpt-6\.2-(?:astra|sol)(?:$|[-:])/.test(name)) return 'gpt-6.2';
   // GPT-6 (Astra). Mirrors family_of() in src/shared/runtime/core/model_registry.py:
   // below the codex checks, above the gpt-5 prefixes.
   if (name.startsWith('gpt-6')) return 'gpt-6';
@@ -247,6 +249,8 @@ export function detectModelFamily(model: string): string {
   // V4.1 Flash takes images; V4 Pro and older V4 Flash ids stay text-only — mirrors family_of().
   if (/(?:^|\/)deepseek-(?:flash|v4\.1-flash|v4-flash-vision-exp)(?![\w.])/.test(name)) return 'deepseek-v4.1-flash';
   if (name.includes('deepseek')) return 'deepseek';
+  // GLM-5.4 takes images and keeps 5.3's ladder; not glm-5.40 — mirrors family_of().
+  if (/glm-5\.4(?!\d)/.test(name)) return 'glm-5.4';
   if (name.includes('glm-5.3-flash')) return 'glm-5.3-flash';
   if (name.includes('glm-5.3')) return 'glm-5.3';
   if (name.includes('glm')) return 'glm';
@@ -266,12 +270,16 @@ export function detectModelFamily(model: string): string {
   if (/(?:^|\/)qwen3\.8-max(?![\w.])/.test(name)) return 'qwen3.8-max';
   if (name.includes('qwen') || name.includes('qwq')) return 'qwen';
   if (name.includes('llama')) return 'llama';
-  // Argon and 3.8 Flash before the generic gemini rule — mirrors family_of().
-  if (/(?:^|\/)gemini-4-argon(?![\w.])/.test(name)) return 'gemini-4-argon';
+  // Gemini 4 (one family per model) and 3.8 Flash before the generic gemini
+  // rule — mirrors family_of().
+  const gemini4 = /(?:^|\/)gemini-4-(argon|carbon|neon|hydrogen)(?![\w.])/.exec(name);
+  if (gemini4) return `gemini-4-${gemini4[1]}`;
   if (/(?:^|\/)gemini-3\.8-flash(?![\w.])(?!-(?:lite|image|tts|live))/.test(name)) return 'gemini-3.8-flash';
   if (name.startsWith('gemini')) return 'gemini';
   if (name.startsWith('gpt-oss')) return 'gpt-oss';
   if (name.includes('gemma')) return 'gemma';
+  // M4 before M3; the guard keeps a later M4.x id off it — mirrors family_of().
+  if (/minimax[-_]?m4(?![\w.])/.test(name)) return 'minimax-m4';
   if (name.includes('minimax') && name.includes('m3')) return 'minimax-m3';
   if (name.includes('minimax')) return 'minimax';
 

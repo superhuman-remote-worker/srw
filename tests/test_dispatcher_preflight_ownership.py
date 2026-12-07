@@ -281,10 +281,12 @@ async def test_suspended_restore_is_owned_and_awaited():
         finally:
             stopped.set()
 
+    # A suspension always leaves the restore marker; without it the wake
+    # has nothing to restore.
+    job = sandbox("suspended", "suspended")
+    job["context"]["workspace_container"]["_snapshot_restore_required"] = True
     deps = dataclasses.replace(
-        dependencies(
-            SnapshotStore(pinned=[sandbox("suspended", "suspended")]), AsyncMock()
-        ),
+        dependencies(SnapshotStore(pinned=[job]), AsyncMock()),
         workspace_suspension=SimpleNamespace(restore=restore),
     )
     await scheduler.dispatch_pending_jobs(dependencies=deps)

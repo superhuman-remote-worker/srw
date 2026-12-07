@@ -1,6 +1,6 @@
 # Third-Party Licenses
 
-This product (the "Software", licensed under FSL-1.1-ALv2 — see `LICENSE`) bundles third-party
+This product (the "Software", licensed under Apache-2.0 — see `LICENSE`) bundles third-party
 open-source components. Their licenses are permissive or weak-copyleft and require
 that we **reproduce their copyright and license notices** when we distribute the
 Software. This file discharges that obligation for every bundled dependency.
@@ -65,7 +65,7 @@ At the current pins, nine bundled packages actually ship a `NOTICE`: `aiofiles`,
 
 ## Weak-copyleft dependencies — know these
 
-These are **not** permissive. They are fine to bundle in a source-available/proprietary
+These are **not** permissive. They are fine to bundle in an Apache-2.0
 product **because we use them as unmodified, dynamically-importable libraries** (the
 LGPL's relink/replace condition is satisfied by Python's import model; MPL-2.0 and
 EPL-2.0 are file-level and only reach files we would have modified). Do **not** vendor a
@@ -866,5 +866,5 @@ Copyright 2016-2021, Andrew Svetlov and aio-libs team
 
 ## This project's own license
 
-The Software itself is licensed under the **Functional Source License v1.1 (FSL-1.1-ALv2)** — see `LICENSE`.
+The Software itself is licensed under the **Apache License 2.0** — see `LICENSE` and `NOTICE`.
 This file concerns only the third-party components distributed alongside it.

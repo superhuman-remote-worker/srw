@@ -529,6 +529,88 @@ async def _lock_stateless_runtime_authority(
     return _dict(thread), _dict(queue)
 
 
+# ``deferred_reason`` of a server event kept behind an idle release past its
+# point of no return. The release's finish wakes the Session and revives its
+# queue; the executor serves the event like any pending one, and the outbox's
+# stable retry, which treats a deferred delivery as persisted (no attempt is
+# spent), then admits it to the revived queue.
+IDLE_RELEASE_DEFERRED_REASON = "idle_release"
+# The status an event sees on a Session whose input waits behind its release.
+_KEPT_BEHIND_IDLE_RELEASE = "kept_behind_idle_release"
+
+
+async def _admit_event_to_suspended_session(conn: Any, thread_uuid: UUID) -> str:
+    """Decide a server event for a ``suspended`` stateless Session.
+
+    The caller holds the thread's row lock. Decided by the pending marker
+    (``classify_pending_retirement``), with the same statements message
+    admission runs:
+
+    * no pending marker: the Session wakes (``created``), as before; the
+      wake's guard makes a marker written since the read lose;
+    * an idle release before its mark: the release is cancelled with the
+      reason ``event_arrived`` and the event is admitted as for a waiting
+      Session (``awaiting_user``, what the cancel leaves);
+    * an idle release past its mark: the release is asked to wake the
+      Session when it finishes and the event is kept behind it
+      (:data:`_KEPT_BEHIND_IDLE_RELEASE`); nothing is woken or revived now;
+    * any other pending marker: :class:`InputDeliveryAuthorityLost`.
+
+    Returns the status the event is admitted under.
+    """
+    from shared.session_retirement import (
+        PENDING_IDLE_RELEASE,
+        PENDING_RETIREMENT_NONE,
+        cancel_idle_release_on_conn,
+        classify_pending_retirement,
+        set_idle_release_wake_on_conn,
+    )
+
+    metadata = await conn.fetchval(
+        "SELECT metadata FROM threads WHERE id = $1", thread_uuid
+    )
+    kind, release = classify_pending_retirement({} if metadata is None else metadata)
+    if kind == PENDING_RETIREMENT_NONE:
+        woke = await conn.fetchval(
+            "UPDATE threads SET status = 'created', agent_id = NULL, "
+            "control_admission_agent_id = NULL, awaiting_user_since = NULL, "
+            "extend_count = 0 WHERE id = $1 AND execution_lane = 'stateless' "
+            "AND status = 'suspended' "
+            "AND NOT (COALESCE(metadata, '{}'::jsonb) "
+            "? '_stateless_workspace_retirement_pending') RETURNING id",
+            thread_uuid,
+        )
+        if woke is None:
+            raise InputDeliveryAuthorityLost(
+                "stateless suspended-input wake lost thread authority"
+            )
+        return "created"
+    if kind != PENDING_IDLE_RELEASE or release is None:
+        raise InputDeliveryAuthorityLost(
+            "stateless thread retirement owns suspended input"
+        )
+    if release["process_stage_started"] is False:
+        # Before its point of no return the release has touched nothing:
+        # give it back, then admit as for a waiting Session.
+        if not await cancel_idle_release_on_conn(
+            conn,
+            thread_uuid,
+            terminal_token=release["terminal_token"],
+            reason="event_arrived",
+        ):
+            raise InputDeliveryAuthorityLost(
+                "stateless idle release cancel lost thread authority"
+            )
+        return "awaiting_user"
+    if not await set_idle_release_wake_on_conn(
+        conn, thread_uuid, terminal_token=release["terminal_token"]
+    ):
+        raise InputDeliveryAuthorityLost(
+            "stateless idle release wake lost thread authority"
+        )
+    return _KEPT_BEHIND_IDLE_RELEASE
+
+
 async def persist_input_delivery(
     conn: Any,
     *,
@@ -827,19 +909,30 @@ async def persist_input_delivery(
     ):
         status = str(thread.get("status") or "")
         if status == "suspended":
-            woke = await conn.fetchval(
-                "UPDATE threads SET status = 'created', agent_id = NULL, "
-                "control_admission_agent_id = NULL, awaiting_user_since = NULL, "
-                "extend_count = 0 WHERE id = $1 AND execution_lane = 'stateless' "
-                "AND status = 'suspended' RETURNING id",
-                thread_uuid,
+            # A suspended Session with a pending idle release is decided by
+            # the release's marker, exactly as a person's message is
+            # (``orchestrator.services.stateless_input_admission``), under the
+            # row lock taken above.
+            status = await _admit_event_to_suspended_session(conn, thread_uuid)
+        if status == _KEPT_BEHIND_IDLE_RELEASE:
+            from shared.session_retirement import (
+                keep_input_behind_idle_release_on_conn,
             )
-            if woke is None:
+
+            # Stored, the fenced queue's input counter advanced and the
+            # release asked to wake the Session when it finishes; nothing is
+            # revived now. The delivery waits (``deferred``): the outbox
+            # treats it as persisted, as for a Session whose turn is queued,
+            # and its retry admits it once the release has woken the Session.
+            queue_state = await keep_input_behind_idle_release_on_conn(
+                conn, thread_uuid, int(message["seq"])
+            )
+            if queue_state is None:
                 raise InputDeliveryAuthorityLost(
-                    "stateless suspended-input wake lost thread authority"
+                    "stateless idle release lost its fenced session queue"
                 )
-            status = "created"
-        if status in {"created", "active", "awaiting_user"}:
+            queue_deferred_reason = IDLE_RELEASE_DEFERRED_REASON
+        elif status in {"created", "active", "awaiting_user"}:
             queue = await conn.fetchrow(
                 "SELECT unit_kind, state, lease_token, "
                 "input_delivery_capable_lease_token FROM run_queue "

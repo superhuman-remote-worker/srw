@@ -124,8 +124,8 @@ def resolve_shell_retirement_authority(
         except RuntimeError:
             retirement = None
         endpoint_available = bool(
-            thread.get("status") == "ended"
-            and retirement is not None
+            retirement is not None
+            and thread.get("status") == (retirement.get("disposition") or "ended")
             and retirement.get("terminal_token") == token
             and retirement.get("workspace_generation") == binding.get("generation")
             and retirement.get("endpoint_generation")
@@ -203,7 +203,7 @@ def shell_retirement_ack_matches(
     workspace = _json_object(metadata.get("workspace_container"))
     try:
         return (
-            thread.get("status") == "ended"
+            thread.get("status") == (marker.get("disposition") or "ended")
             and metadata.get("_stateless_workspace_retirement_pending") is True
             and ack.get("kind") == "protocol"
             and int(ack.get("terminal_token")) == int(terminal_token)

@@ -7,11 +7,15 @@ job and thread workspace deletion.
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import UUID
 
+import asyncpg
 import pytest
 
+from orchestrator.services.completion_lifecycle import LifecycleActionPermit
 from orchestrator.services.lifecycle import (
     Instance,
     InstanceLifecycleReconciler,
@@ -23,6 +27,11 @@ from orchestrator.services.container_provisioner import (
     WorkspaceCleanupOutcome,
     WorkspaceRuntimeAttestation,
     WorkspaceTeardownIdentity,
+)
+from orchestrator.services.job_workspace_wake import (
+    WakeDependencies,
+    WakeResult,
+    WakeState,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
 
@@ -198,6 +207,7 @@ def _assert_exact_workspace_delete(
         owner,
         expected_runtime_incarnation=runtime_uid,
         intent_generation=7,
+        respect_job_end_hold=True,
     )
     container.delete_workspace.assert_not_awaited()
     container.delete_workspace_with_outcome.assert_not_awaited()
@@ -580,11 +590,17 @@ class TestLiveSharedChildGuard:
         assert args[2] == "workspace-parent1"
 
     @pytest.mark.asyncio
-    async def test_query_false_without_pod_name(self):
-        # No pod name → nothing to match on; don't even hit the DB.
+    @pytest.mark.parametrize("pod_name", [None, ""])
+    async def test_query_runs_without_pod_name(self, pod_name):
+        # A child that inherits the workspace is matched by its flag, which
+        # needs no pod name: the query still runs, with no name to match.
         mgr, _, _, _, db = _make_manager(shared_child_exists=True)
-        assert await mgr._live_shared_child_exists("parent1", None) is False
-        self._conn(db).fetchval.assert_not_called()
+        assert await mgr._live_shared_child_exists("parent1", pod_name) is True
+        conn = self._conn(db)
+        conn.fetchval.assert_awaited_once()
+        args = conn.fetchval.await_args.args
+        assert args[1] == "parent1"
+        assert args[2] is None
 
     @pytest.mark.asyncio
     async def test_query_fails_safe_on_db_error(self):
@@ -712,6 +728,35 @@ class TestIsHealthy:
 
 class TestCompletionFinalizerTeardownOwnership:
     """Gate-3 S36 and the generic lifecycle reaper must never act in parallel."""
+
+    @pytest.mark.asyncio
+    async def test_enabled_unhealthy_processing_job_keeps_non_idle_cleanup_authority(
+        self,
+    ):
+        mgr, container, _, _, _ = _make_manager()
+        instance = Instance(
+            kind="workspace",
+            id="workspace-failed-current",
+            bound_to="failed-current",
+            metadata={
+                "job_status": "processing",
+                "execution_lane": "stateless",
+                "pod_phase": "Failed",
+                "pod_uid": "11111111-1111-4111-8111-111111111111",
+                "labels": {"srw/job-id": "failed-current"},
+            },
+        )
+        mgr.list_instances = AsyncMock(return_value=[instance])
+        mgr.reap_orphans = AsyncMock(return_value=0)
+        result = await InstanceLifecycleReconciler([mgr]).tick()
+        assert result["workspace"]["unhealthy"] == 1
+        _assert_exact_workspace_delete(container, WorkspaceOwner.job("failed-current"))
+        assert (
+            container.prepare_workspace_cleanup_intent.await_args.kwargs.get(
+                "require_idle_owner", False
+            )
+            is False
+        )
 
     @pytest.mark.asyncio
     async def test_flag_off_preserves_terminal_reap_without_command_table_read(self):
@@ -1564,6 +1609,7 @@ class TestIdlePodRelease:
         assert prepare.kwargs["target_disposition"] == "deleted"
         assert prepare.kwargs["reclaim_shared_resources"] is False
         assert prepare.kwargs["admission_source"] == "automatic"
+        assert prepare.kwargs.get("require_idle_owner", False) is True
         container.delete_workspace_pvc.assert_not_awaited()
         container.attest_workspace_runtime.assert_not_awaited()
         snapshot.capture_vm_snapshot.assert_not_awaited()
@@ -1966,6 +2012,133 @@ class TestAttemptCounter:
         assert await mgr.attempts_exhausted(inst) is False
 
 
+_GIVE_UP_MODES = pytest.mark.parametrize(
+    "completion_lifecycle", [False, True], ids=["legacy", "completion_lifecycle"]
+)
+
+
+def _give_up_manager(completion_lifecycle: bool, status: str):
+    mgr, container, *_ = _make_manager(
+        job_rows={"j1": {"status": status, "context": {}}},
+        completion_commands_enabled=completion_lifecycle,
+    )
+    assert (mgr._completion_lifecycle is not None) is completion_lifecycle
+    container.create_workspace = AsyncMock(return_value=True)
+    return mgr, container
+
+
+def _give_up_inst(status: str, **metadata) -> Instance:
+    return Instance(
+        kind="workspace",
+        id="workspace-j1",
+        bound_to="j1",
+        metadata={
+            "labels": {"srw/job-id": "j1"},
+            "job_status": status,
+            "pod_uid": "11111111-1111-4111-8111-111111111111",
+            **metadata,
+        },
+    )
+
+
+class TestGiveUpUnfinishedWithoutVolume:
+    @_GIVE_UP_MODES
+    @pytest.mark.asyncio
+    async def test_give_up_keeps_an_unfinished_pod_without_a_volume(
+        self, completion_lifecycle
+    ):
+        mgr, container = _give_up_manager(completion_lifecycle, "pending_review")
+        inst = _give_up_inst("pending_review", volume_ephemeral=True)
+
+        assert await mgr.give_up(inst, grace_s=0) is False
+
+        container.prepare_workspace_cleanup_intent.assert_not_awaited()
+        container.reconcile_workspace_cleanup_intent.assert_not_awaited()
+        container.delete_workspace.assert_not_awaited()
+        container.delete_workspace_with_outcome.assert_not_awaited()
+        container.create_workspace.assert_not_awaited()
+
+    @_GIVE_UP_MODES
+    @pytest.mark.asyncio
+    async def test_give_up_deletes_a_finished_pod_without_a_volume(
+        self, completion_lifecycle
+    ):
+        mgr, container = _give_up_manager(completion_lifecycle, "failed")
+        inst = _give_up_inst("failed", volume_ephemeral=True)
+
+        assert await mgr.give_up(inst, grace_s=0) is True
+
+        _assert_exact_workspace_delete(container, WorkspaceOwner.job("j1"))
+        container.create_workspace.assert_not_awaited()
+
+    @_GIVE_UP_MODES
+    @pytest.mark.asyncio
+    async def test_give_up_recreates_an_unfinished_pod_on_its_volume(
+        self, completion_lifecycle
+    ):
+        mgr, container = _give_up_manager(completion_lifecycle, "paused")
+        inst = _give_up_inst("paused", volume_ephemeral=False)
+
+        assert await mgr.give_up(inst, grace_s=0) is True
+
+        _assert_exact_workspace_delete(container, WorkspaceOwner.job("j1"))
+        container.create_workspace.assert_awaited_once_with(WorkspaceOwner.job("j1"))
+
+    @_GIVE_UP_MODES
+    @pytest.mark.asyncio
+    async def test_give_up_deletes_an_orphan_without_a_volume(
+        self, completion_lifecycle
+    ):
+        mgr, container = _give_up_manager(completion_lifecycle, "pending_review")
+        inst = _give_up_inst(
+            "pending_review", volume_ephemeral=True, bound_row_missing=True
+        )
+
+        assert await mgr.give_up(inst, grace_s=0) is True
+
+        _assert_exact_workspace_delete(container, WorkspaceOwner.job("j1"))
+        container.create_workspace.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_refused_give_up_leaves_no_claim_behind(self, caplog):
+        mgr, container = _give_up_manager(True, "pending_review")
+        inst = _give_up_inst("pending_review", volume_ephemeral=True)
+
+        with caplog.at_level("WARNING"):
+            assert await mgr.give_up(inst, grace_s=0) is False
+
+        assert "retaining bounded claim" not in caplog.text
+        assert "did not settle conclusively" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_refused_give_up_completes_the_reapers_own_permit(self):
+        mgr, container = _give_up_manager(True, "pending_review")
+        permit = LifecycleActionPermit(MagicMock(local=True))
+        inst = _give_up_inst(
+            "pending_review",
+            volume_ephemeral=True,
+            _completion_lifecycle_permit=permit,
+        )
+
+        assert await mgr.give_up(inst, grace_s=0) is False
+
+        assert permit.completed is True
+        # Still local, so the reaper logs "deleted nothing" and counts no force.
+        assert permit.local is True
+        container.prepare_workspace_cleanup_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_legacy_give_up_returns_false_when_the_delete_is_refused(self):
+        mgr, container = _give_up_manager(False, "paused")
+        container.prepare_workspace_cleanup_intent = AsyncMock(
+            side_effect=RuntimeError("admission refused")
+        )
+        inst = _give_up_inst("paused", volume_ephemeral=False)
+
+        assert await mgr.give_up(inst, grace_s=0) is False
+        container.create_workspace.assert_not_awaited()
+
+
 class TestGiveUp:
     @pytest.mark.asyncio
     async def test_ephemeral_give_up_deletes(self):
@@ -1976,6 +2149,7 @@ class TestGiveUp:
             bound_to="j1",
             metadata={
                 "labels": {"srw/job-id": "j1"},
+                "job_status": "failed",  # finished: nothing left to lose
                 "pod_uid": "11111111-1111-4111-8111-111111111111",
                 "volume_ephemeral": True,
             },
@@ -2458,6 +2632,7 @@ class TestReapOrphans:
             WorkspaceOwner.job("jdone"),
             expected_runtime_incarnation=("11111111-1111-4111-8111-111111111111"),
             intent_generation=7,
+            respect_job_end_hold=True,
         )
         container._delete_pvc.assert_not_awaited()
         container._delete_service.assert_not_awaited()
@@ -2951,6 +3126,25 @@ class TestSnapshot:
         db.merge_workspace_container_context.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_reaper_snapshot_still_refuses_with_the_switch_on(self, monkeypatch):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        service = _release_service()
+        _, container, suspension, snapshot, db = _make_manager()
+        mgr = WorkspaceInstanceManager(
+            container_provisioner=container,
+            suspension_service=suspension,
+            snapshot_service=snapshot,
+            db=db,
+            idle_release=service,
+        )
+        inst = _waiting_job(_job_id(1))
+        ref = await mgr.snapshot(inst)
+        assert ref is None
+        snapshot.capture_vm_snapshot.assert_not_awaited()
+        db.merge_workspace_container_context.assert_not_awaited()
+        service.submit.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_returns_none_without_pod_ip(self):
         mgr, _, _, snapshot, _ = _make_manager()
         inst = Instance(kind="workspace", id="x", bound_to="job1", metadata={})
@@ -3124,3 +3318,997 @@ class TestDeleteNoopWhenK8sUnavailable:
         )
         await mgr.delete(inst, grace_s=10)
         container.delete_workspace_with_outcome.assert_not_called()
+
+
+class TestReconcileIdleWaits:
+    _JOB_A = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    _JOB_B = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    _TARGET = (
+        "orchestrator.services.lifecycle.workspace_manager."
+        "reconcile_container_job_wait_on_conn"
+    )
+    _LOGGER = "orchestrator.services.lifecycle.workspace_manager"
+
+    @staticmethod
+    def _inst(bound_to, labels, **metadata):
+        return Instance(
+            kind="workspace",
+            id=f"pod-{bound_to}",
+            bound_to=bound_to,
+            metadata={"labels": labels, **metadata},
+        )
+
+    @staticmethod
+    def _holders(mgr, *job_ids):
+        """The jobs the episode-holder query returns; returns the connection."""
+        conn = mgr._db.acquire.return_value.__aenter__.return_value
+        conn.fetch = AsyncMock(return_value=[{"id": UUID(j)} for j in job_ids])
+        return conn
+
+    @pytest.mark.asyncio
+    async def test_switch_off_touches_no_row(self, monkeypatch):
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        mgr, *_ = _make_manager()
+        conn = self._holders(mgr)
+        recorder = AsyncMock(return_value="entered")
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [self._inst(self._JOB_A, {"srw/job-id": self._JOB_A})]
+            )
+        # One query for the jobs that hold an episode, and nothing else.
+        assert conn.fetch.await_count == 1
+        assert "workspace_idle_episode" in conn.fetch.await_args.args[0]
+        mgr._db.acquire.assert_called_once()
+        conn.transaction.assert_not_called()
+        recorder.assert_not_called()
+        assert result == {"entered": 0, "rebound": 0, "exited": 0}
+
+    @pytest.mark.asyncio
+    async def test_switch_off_ends_the_episodes_of_unlisted_jobs(self, monkeypatch):
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        mgr, *_ = _make_manager()
+        self._holders(mgr, self._JOB_B)
+        recorder = AsyncMock(return_value="exited")
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [self._inst(self._JOB_A, {"srw/job-id": self._JOB_A})]
+            )
+        assert [str(c.kwargs["job_id"]) for c in recorder.await_args_list] == [
+            self._JOB_B
+        ]
+        assert result == {"entered": 0, "rebound": 0, "exited": 1}
+
+    @pytest.mark.asyncio
+    async def test_each_job_is_reconciled_once_under_a_lock_timeout(self, monkeypatch):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        mgr, *_ = _make_manager()
+        conn = self._holders(mgr, self._JOB_A, self._JOB_B)
+        steps = []
+        conn.execute = AsyncMock(side_effect=lambda sql: steps.append(sql))
+        recorder = AsyncMock(
+            side_effect=lambda _conn, *, job_id: steps.append(str(job_id)) or "kept"
+        )
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [self._inst(self._JOB_A, {"srw/job-id": self._JOB_A})]
+            )
+        timeout = "SET LOCAL lock_timeout = '2s'"
+        assert steps == [timeout, self._JOB_A, timeout, self._JOB_B]
+        assert result == {"entered": 0, "rebound": 0, "exited": 0}
+
+    @pytest.mark.asyncio
+    async def test_a_workspace_with_a_volume_gets_no_episode(self, monkeypatch):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        mgr, *_ = _make_manager()
+        self._holders(mgr)
+        recorder = AsyncMock(return_value="entered")
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [
+                    self._inst(
+                        self._JOB_A,
+                        {"srw/job-id": self._JOB_A},
+                        volume_ephemeral=False,
+                    ),
+                    self._inst(
+                        self._JOB_B,
+                        {"srw/job-id": self._JOB_B},
+                        volume_ephemeral=True,
+                    ),
+                ]
+            )
+        assert [str(c.kwargs["job_id"]) for c in recorder.await_args_list] == [
+            self._JOB_B
+        ]
+        assert result == {"entered": 1, "rebound": 0, "exited": 0}
+
+    @pytest.mark.asyncio
+    async def test_only_bound_job_workspaces_are_considered(self, monkeypatch):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        mgr, *_ = _make_manager()
+        self._holders(mgr)
+        recorder = AsyncMock(return_value="kept")
+        instances = [
+            self._inst(self._JOB_A, {"srw/job-id": self._JOB_A}),
+            self._inst(
+                self._JOB_B,
+                {"srw/thread-id": self._JOB_B},
+                execution_lane="stateless",
+            ),
+            self._inst(
+                "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+                {"srw/job-id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc"},
+                bound_row_missing=True,
+            ),
+            self._inst(
+                "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+                {"srw/thread-id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd"},
+                execution_lane="pinned",
+            ),
+            self._inst("not-a-uuid", {"srw/job-id": "not-a-uuid"}),
+        ]
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(instances)
+        assert recorder.await_count == 1
+        assert str(recorder.await_args.kwargs["job_id"]) == self._JOB_A
+        assert result == {"entered": 0, "rebound": 0, "exited": 0}
+
+    @pytest.mark.asyncio
+    async def test_one_failure_does_not_stop_the_rest(self, monkeypatch):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        mgr, *_ = _make_manager()
+        self._holders(mgr)
+        recorder = AsyncMock(side_effect=[RuntimeError("boom"), "entered"])
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [
+                    self._inst(self._JOB_A, {"srw/job-id": self._JOB_A}),
+                    self._inst(self._JOB_B, {"srw/job-id": self._JOB_B}),
+                ]
+            )
+        assert recorder.await_count == 2
+        assert result == {"entered": 1, "rebound": 0, "exited": 0}
+
+    @pytest.mark.asyncio
+    async def test_a_locked_job_is_left_for_the_next_tick(self, monkeypatch, caplog):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        mgr, *_ = _make_manager()
+        self._holders(mgr)
+        recorder = AsyncMock(
+            side_effect=[
+                asyncpg.exceptions.LockNotAvailableError("lock timeout"),
+                "entered",
+            ]
+        )
+        caplog.set_level(logging.INFO, logger=self._LOGGER)
+        with patch(self._TARGET, recorder):
+            result = await mgr.reconcile_idle_waits(
+                [
+                    self._inst(self._JOB_A, {"srw/job-id": self._JOB_A}),
+                    self._inst(self._JOB_B, {"srw/job-id": self._JOB_B}),
+                ]
+            )
+        assert recorder.await_count == 2
+        assert result == {"entered": 1, "rebound": 0, "exited": 0}
+        records = [r for r in caplog.records if r.name == self._LOGGER]
+        assert [(r.levelno, r.exc_info) for r in records] == [(logging.INFO, None)]
+        assert self._JOB_A in records[0].getMessage()
+
+
+# =============================================================================
+# The lifecycle tick feeds the container idle release
+# =============================================================================
+
+
+def _job_id(n: int) -> str:
+    return f"{n:08x}-0000-4000-8000-000000000000"
+
+
+def _waiting_job(job_id: str, **overrides) -> Instance:
+    """A job workspace on an emptyDir as ``list_instances`` reports it."""
+
+    metadata = {
+        "pod_phase": "Running",
+        "labels": {"srw/job-id": job_id},
+        "volume_ephemeral": True,
+        "pod_age_s": 7200.0,
+        "pod_uid": "11111111-1111-4111-8111-111111111111",
+        "job_status": "pending_review",
+        "job_updated_at": datetime.now(timezone.utc) - timedelta(hours=2),
+        "workspace_status": "ready",
+        "pod_ip": "10.0.0.7",
+        "snapshot_attempts": 0,
+        "snapshot_status": None,
+        "job_assigned_agent": False,
+        "creation_unsettled": False,
+        "ide_status": None,
+        "has_live_shared_child": False,
+    }
+    metadata.update(overrides)
+    return Instance(
+        kind="workspace",
+        id=f"workspace-{job_id[:12]}",
+        bound_to=job_id,
+        metadata=metadata,
+    )
+
+
+def _release_service(accepted=True) -> MagicMock:
+    from orchestrator.services.container_idle_release import (
+        ContainerIdleReleaseService,
+    )
+
+    service = MagicMock(spec=ContainerIdleReleaseService)
+    if isinstance(accepted, list):
+        service.submit = MagicMock(side_effect=accepted)
+    else:
+        service.submit = MagicMock(return_value=accepted)
+    return service
+
+
+def _manager_with(service, *, snapshot_available: bool = True, **kwargs):
+    """A manager over ``_make_manager``'s fakes, built with ``idle_release``."""
+
+    _, container, suspension, snapshot, db = _make_manager(
+        snapshot_available=snapshot_available
+    )
+    return (
+        WorkspaceInstanceManager(
+            container_provisioner=container,
+            suspension_service=suspension,
+            snapshot_service=snapshot,
+            db=db,
+            idle_release=service,
+            **kwargs,
+        ),
+        db,
+    )
+
+
+def _reap_table() -> list[tuple[str, Instance, bool]]:
+    """Job workspaces waiting, running and finished, with and without a volume,
+    dirty and clean, plus a Session's workspace and an orphan.
+
+    Each row carries the answer ``is_reapable`` gave before Task 7 (the code at
+    104e01161), with ``WORKSPACE_IDLE_POD_RELEASE_SECONDS=60``, the default
+    paused grace and an orphan grace of 900 s. "Address" is the job row's
+    ``pod_ip``; a job without a volume and with an address is always dirty.
+    """
+
+    rows: list[tuple[str, Instance, bool]] = []
+
+    def job(label: str, expected: bool, **overrides) -> None:
+        rows.append(
+            (label, _waiting_job(_job_id(len(rows) + 1), **overrides), expected)
+        )
+
+    for status in ("pending_review", "waiting_for_reply", "paused"):
+        job(f"{status}, no volume, address (dirty)", False, job_status=status)
+        job(f"{status}, no volume, no address", True, job_status=status, pod_ip=None)
+        job(
+            f"{status}, volume, address (clean: its Pod is released)",
+            True,
+            job_status=status,
+            volume_ephemeral=False,
+        )
+    job(
+        "paused within the grace",
+        False,
+        job_status="paused",
+        pod_ip=None,
+        job_updated_at=datetime.now(timezone.utc),
+    )
+    job("reviewing, no volume, address (dirty)", False, job_status="reviewing")
+    job("reviewing, no volume, no address", True, job_status="reviewing", pod_ip=None)
+    job(
+        "reviewing, volume, address (dirty)",
+        False,
+        job_status="reviewing",
+        volume_ephemeral=False,
+    )
+    job(
+        "processing, no volume, no address", False, job_status="processing", pod_ip=None
+    )
+    job("processing, volume", False, job_status="processing", volume_ephemeral=False)
+    job(
+        "completed, no volume, address, snapshot (clean)",
+        True,
+        job_status="completed",
+        snapshot_status="available",
+    )
+    job("completed, no volume, address (dirty)", False, job_status="completed")
+    job("completed, no volume, no address", True, job_status="completed", pod_ip=None)
+    job(
+        "completed, volume, address (dirty)",
+        False,
+        job_status="completed",
+        volume_ephemeral=False,
+    )
+    job(
+        "cancelled, no volume, address, snapshot (clean)",
+        True,
+        job_status="cancelled",
+        snapshot_status="available",
+    )
+    job(
+        "waiting with a live shared child",
+        False,
+        pod_ip=None,
+        has_live_shared_child=True,
+    )
+    job("aged orphan", True, bound_row_missing=True, pod_age_s=86400.0)
+    thread_id = _job_id(len(rows) + 1)
+    rows.append(
+        (
+            "ended Session",
+            Instance(
+                kind="workspace",
+                id=f"workspace-{thread_id[:12]}",
+                bound_to=thread_id,
+                metadata={
+                    "labels": {"srw/thread-id": thread_id},
+                    "thread_status": "ended",
+                    "execution_lane": "pinned",
+                    "volume_ephemeral": True,
+                    "total_turns": 0,
+                },
+            ),
+            True,
+        )
+    )
+    return rows
+
+
+class TestIdleReleaseQueue:
+    _PREFILTER = (
+        "orchestrator.services.lifecycle.workspace_manager.due_idle_release_job_ids"
+    )
+    _LOGGER = "orchestrator.services.lifecycle.workspace_manager"
+
+    @pytest.fixture(autouse=True)
+    def _settings(self, monkeypatch):
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", "3")
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", "7")
+
+    @staticmethod
+    def _submitted(service) -> list[str]:
+        return [c.args[0] for c in service.submit.call_args_list]
+
+    @pytest.mark.asyncio
+    async def test_switch_off_starts_no_release(self, monkeypatch):
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+        service = _release_service()
+        mgr, db = _manager_with(service)
+        base, _ = _manager_with(None)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 4)]
+        instances.append(_waiting_job(_job_id(4), pod_ip=None))
+        prefilter = AsyncMock(return_value=[i.bound_to for i in instances])
+        with patch(self._PREFILTER, prefilter):
+            assert await mgr.queue_idle_releases(instances) == 0
+        prefilter.assert_not_awaited()
+        db.acquire.assert_not_called()
+        service.submit.assert_not_called()
+        answers = [await mgr.is_reapable(i) for i in instances]
+        assert answers == [await base.is_reapable(i) for i in instances]
+        assert answers == [False, False, False, True]
+
+    @pytest.mark.asyncio
+    async def test_tick_queues_at_most_the_per_tick_bound(self):
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 11)]
+        ids = [i.bound_to for i in instances]
+        with patch(self._PREFILTER, AsyncMock(return_value=ids)):
+            assert await mgr.queue_idle_releases(instances) == 3
+        assert self._submitted(service) == ids[:3]
+
+    @pytest.mark.asyncio
+    async def test_only_due_jobs_get_a_turn(self):
+        service = _release_service()
+        mgr, db = _manager_with(service)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 11)]
+        ids = [i.bound_to for i in instances]
+        prefilter = AsyncMock(return_value=[ids[9], ids[8]])
+        with patch(self._PREFILTER, prefilter):
+            assert await mgr.queue_idle_releases(instances) == 2
+        assert self._submitted(service) == [ids[9], ids[8]]
+        prefilter.assert_awaited_once_with(db, job_ids=ids, wait_seconds=7 * 60)
+
+    @pytest.mark.asyncio
+    async def test_a_failing_pre_filter_queues_nothing(self, caplog):
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 4)]
+        caplog.set_level(logging.WARNING, logger=self._LOGGER)
+        with patch(self._PREFILTER, AsyncMock(side_effect=RuntimeError("db away"))):
+            assert await mgr.queue_idle_releases(instances) == 0
+        service.submit.assert_not_called()
+        records = [r for r in caplog.records if r.name == self._LOGGER]
+        assert len(records) == 1 and records[0].exc_info is not None
+
+    @pytest.mark.asyncio
+    async def test_a_refused_submission_does_not_use_up_the_bound(self):
+        service = _release_service([False, False, True, True, True, True])
+        mgr, _ = _manager_with(service)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 11)]
+        ids = [i.bound_to for i in instances]
+        with patch(self._PREFILTER, AsyncMock(return_value=ids)):
+            assert await mgr.queue_idle_releases(instances) == 3
+        assert self._submitted(service) == ids[:5]
+
+    @pytest.mark.asyncio
+    async def test_a_raising_submission_is_logged_once_and_never_raises(self, caplog):
+        service = _release_service()
+        service.submit = MagicMock(side_effect=[True, RuntimeError("broken")])
+        mgr, _ = _manager_with(service)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 6)]
+        ids = [i.bound_to for i in instances]
+        caplog.set_level(logging.WARNING, logger=self._LOGGER)
+        with patch(self._PREFILTER, AsyncMock(return_value=ids)):
+            assert await mgr.queue_idle_releases(instances) == 1
+        assert self._submitted(service) == ids[:2]
+        records = [r for r in caplog.records if r.name == self._LOGGER]
+        assert len(records) == 1 and records[0].exc_info is not None
+
+    @pytest.mark.asyncio
+    async def test_what_is_not_a_candidate(self):
+        service = _release_service()
+        mgr, db = _manager_with(service)
+        thread_id = _job_id(1)
+        excluded = [
+            Instance(
+                kind="workspace",
+                id=f"workspace-{thread_id[:12]}",
+                bound_to=thread_id,
+                metadata={
+                    "labels": {"srw/thread-id": thread_id},
+                    "thread_status": "ended",
+                    "execution_lane": "pinned",
+                    "volume_ephemeral": True,
+                    "pod_ip": "10.0.0.7",
+                },
+            ),
+            _waiting_job(_job_id(2), volume_ephemeral=False),
+            _waiting_job(_job_id(3), job_status="reviewing"),
+            _waiting_job(_job_id(4), has_live_shared_child=True),
+            _waiting_job(_job_id(5), pod_ip=None),
+            _waiting_job(_job_id(6), job_status="completed"),
+            # A release record left on an ended job is not a pending release.
+            _waiting_job(_job_id(7), job_status="cancelled"),
+            _waiting_job(_job_id(8), job_status="processing"),
+            _waiting_job(_job_id(9), completion_lifecycle_deferred=True),
+            _waiting_job(_job_id(10), bound_row_missing=True),
+        ]
+        prefilter = AsyncMock(side_effect=lambda _db, *, job_ids, **_: job_ids)
+        with patch(self._PREFILTER, prefilter):
+            # No candidate: no query.
+            assert await mgr.queue_idle_releases(excluded) == 0
+            prefilter.assert_not_awaited()
+            db.acquire.assert_not_called()
+            service.submit.assert_not_called()
+
+            waiting = [
+                _waiting_job(_job_id(11), job_status="pending_review"),
+                _waiting_job(_job_id(12), job_status="waiting_for_reply"),
+                _waiting_job(_job_id(13), job_status="paused"),
+            ]
+            assert await mgr.queue_idle_releases([*excluded, *waiting]) == 3
+        assert prefilter.await_args.kwargs["job_ids"] == [i.bound_to for i in waiting]
+        assert self._submitted(service) == [i.bound_to for i in waiting]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "phase", ["Failed", "Unknown", "Succeeded", "Pending", None]
+    )
+    async def test_a_pod_that_is_not_running_is_not_a_candidate(self, phase):
+        service = _release_service()
+        mgr, db = _manager_with(service)
+        prefilter = AsyncMock(side_effect=lambda _db, *, job_ids, **_: job_ids)
+        not_running = _waiting_job(_job_id(1), pod_phase=phase)
+        with patch(self._PREFILTER, prefilter):
+            assert await mgr.queue_idle_releases([not_running]) == 0
+            prefilter.assert_not_awaited()
+            db.acquire.assert_not_called()
+            running = _waiting_job(_job_id(2))
+            assert await mgr.queue_idle_releases([not_running, running]) == 1
+        assert prefilter.await_args.kwargs["job_ids"] == [running.bound_to]
+        assert self._submitted(service) == [running.bound_to]
+
+    @pytest.mark.asyncio
+    async def test_a_pod_under_restore_is_not_offered_to_the_idle_release(self):
+        service = _release_service()
+        mgr, db = _manager_with(service)
+        prefilter = AsyncMock(side_effect=lambda _db, *, job_ids, **_: job_ids)
+        under_restore = _waiting_job(_job_id(1), restore_required=True)
+        with patch(self._PREFILTER, prefilter):
+            queued = await mgr.queue_idle_releases([under_restore])
+        prefilter.assert_not_awaited()
+        db.acquire.assert_not_called()
+        service.submit.assert_not_called()
+        assert queued == 0
+
+    @pytest.mark.asyncio
+    async def test_pods_under_restore_do_not_take_the_ticks_slots(self):
+        service = _release_service()
+        mgr, _ = _manager_with(service)
+        prefilter = AsyncMock(side_effect=lambda _db, *, job_ids, **_: job_ids)
+        under_restore = [
+            _waiting_job(_job_id(n), restore_required=True) for n in range(1, 4)
+        ]
+        restored = _waiting_job(_job_id(4))
+        with patch(self._PREFILTER, prefilter):
+            queued = await mgr.queue_idle_releases([*under_restore, restored])
+        assert prefilter.await_args.kwargs["job_ids"] == [restored.bound_to]
+        assert self._submitted(service) == [restored.bound_to]
+        assert queued == 1
+
+    @pytest.mark.asyncio
+    async def test_no_snapshot_store_queues_nothing(self):
+        service = _release_service()
+        mgr, db = _manager_with(service, snapshot_available=False)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 4)]
+        prefilter = AsyncMock(return_value=[i.bound_to for i in instances])
+        with patch(self._PREFILTER, prefilter):
+            assert await mgr.queue_idle_releases(instances) == 0
+        prefilter.assert_not_awaited()
+        db.acquire.assert_not_called()
+        service.submit.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_no_service_queues_nothing_with_the_switch_on(self):
+        mgr, db = _manager_with(None)
+        instances = [_waiting_job(_job_id(n)) for n in range(1, 4)]
+        prefilter = AsyncMock(return_value=[i.bound_to for i in instances])
+        with patch(self._PREFILTER, prefilter):
+            assert await mgr.queue_idle_releases(instances) == 0
+        prefilter.assert_not_awaited()
+        db.acquire.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["pending_review", "waiting_for_reply"])
+    async def test_the_old_reap_leaves_owned_instances_alone(self, monkeypatch, status):
+        # Without an address the reaper does not ask whether the workspace is
+        # dirty: before the release it took this one (and then only counted
+        # snapshot attempts, as it cannot save it).
+        mgr, _ = _manager_with(_release_service())
+        inst = _waiting_job(_job_id(1), job_status=status, pod_ip=None)
+        assert await mgr.is_reapable(inst) is False
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+        assert await mgr.is_reapable(inst) is True
+
+    @pytest.mark.asyncio
+    async def test_an_owned_waiting_job_without_an_address_is_no_longer_reaped(
+        self, monkeypatch
+    ):
+        inst = _waiting_job(
+            _job_id(1),
+            job_status="paused",
+            pod_ip=None,
+            job_updated_at=datetime.now(timezone.utc) - timedelta(hours=2),
+        )
+        with_service, _ = _manager_with(_release_service())
+        without, _ = _manager_with(None)
+        assert await without.is_reapable(inst) is True
+        assert await with_service.is_reapable(inst) is False
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+        assert await without.is_reapable(inst) is True
+        assert await with_service.is_reapable(inst) is True
+
+    @pytest.mark.asyncio
+    async def test_finished_and_volume_backed_instances_are_still_reaped(
+        self, monkeypatch
+    ):
+        monkeypatch.setenv("WORKSPACE_IDLE_POD_RELEASE_SECONDS", "60")
+        mgr, _ = _manager_with(_release_service())
+        base, _ = _manager_with(None)
+        finished = _waiting_job(
+            _job_id(1), job_status="completed", snapshot_status="available"
+        )
+        with_volume = _waiting_job(
+            _job_id(2), job_status="pending_review", volume_ephemeral=False
+        )
+        for inst in (finished, with_volume):
+            assert await base.is_reapable(inst) is True
+            assert await mgr.is_reapable(inst) is True
+
+    @pytest.mark.asyncio
+    async def test_switch_off_changes_no_reap_answer(self, monkeypatch):
+        """Without a service, or with the switch off, every answer is the one
+        ``is_reapable`` gave before Task 7 (the literals in ``_reap_table``)."""
+        monkeypatch.setenv("WORKSPACE_IDLE_POD_RELEASE_SECONDS", "60")
+        monkeypatch.setenv("WORKSPACE_ORPHAN_GRACE_SECONDS", "900")
+        monkeypatch.delenv("WORKSPACE_PAUSED_REAP_GRACE_S", raising=False)
+        monkeypatch.delenv("WORKSPACE_IDLE_TIMEOUT", raising=False)
+        rows = _reap_table()
+        expected = [(label, answer) for label, _, answer in rows]
+        _, container, suspension, snapshot, db = _make_manager()
+        constructed_without_the_keyword = WorkspaceInstanceManager(
+            container_provisioner=container,
+            suspension_service=suspension,
+            snapshot_service=snapshot,
+            db=db,
+        )
+        without, _ = _manager_with(None)
+        with_service, _ = _manager_with(_release_service())
+
+        async def answers(mgr):
+            return [(label, await mgr.is_reapable(inst)) for label, inst, _ in rows]
+
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED")
+        assert await answers(constructed_without_the_keyword) == expected
+        assert await answers(without) == expected
+        assert await answers(with_service) == expected
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        assert await answers(constructed_without_the_keyword) == expected
+        assert await answers(without) == expected
+        # With the switch on and a service, only the unfinished workspaces
+        # without a volume that the reaper took for lack of an address change.
+        changed = [
+            label
+            for (label, answer), (_, now) in zip(expected, await answers(with_service))
+            if answer != now
+        ]
+        assert changed == [
+            "pending_review, no volume, no address",
+            "waiting_for_reply, no volume, no address",
+            "paused, no volume, no address",
+            "reviewing, no volume, no address",
+        ]
+
+
+# =============================================================================
+# A Pod whose restore marker is set holds only part of the home
+# =============================================================================
+
+
+class TestRestoringWorkspace:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("switch", ["off", "on"])
+    @pytest.mark.parametrize("status", ["paused", "pending_review", "processing"])
+    async def test_a_restoring_workspace_is_not_reapable(
+        self, monkeypatch, switch, status
+    ):
+        if switch == "on":
+            monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+        else:
+            monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        # Without an address the reaper never asks whether the Pod is dirty:
+        # only the marker keeps this one.
+        restoring = _waiting_job(
+            _job_id(1),
+            job_status=status,
+            workspace_status="ready",
+            restore_required=True,
+            pod_ip=None,
+        )
+        restored = _waiting_job(
+            _job_id(2),
+            job_status=status,
+            workspace_status="ready",
+            restore_required=False,
+            pod_ip=None,
+        )
+        for mgr, _ in (_manager_with(None), _manager_with(_release_service())):
+            assert await mgr.is_reapable(restoring) is False
+            if status != "processing" and not (
+                switch == "on" and mgr._idle_release is not None
+            ):
+                assert await mgr.is_reapable(restored) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+    async def test_a_finished_jobs_pod_with_the_marker_is_still_reaped(
+        self, monkeypatch, status
+    ):
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        mgr, _ = _manager_with(None)
+        inst = _waiting_job(
+            _job_id(1), job_status=status, restore_required=True, pod_ip=None
+        )
+        assert await mgr.is_reapable(inst) is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("workspace", "expected"),
+        [
+            ({"status": "ready", "_snapshot_restore_required": True}, True),
+            ({"status": "suspended", "_snapshot_restore_required": True}, True),
+            ({"status": "ready", "_snapshot_restore_required": False}, False),
+            ({"status": "ready"}, False),
+            ({"status": "ready", "_snapshot_restore_required": "true"}, False),
+        ],
+    )
+    async def test_list_instances_reports_the_restore_marker(self, workspace, expected):
+        pod = _make_pod(
+            "workspace-abc",
+            labels={"srw/job-id": "job-uuid-1", "srw.io/component": "agent-workspace"},
+        )
+        job = {
+            "id": "job-uuid-1",
+            "status": "paused",
+            "context": {"workspace_container": {**workspace, "pod_ip": "10.0.0.7"}},
+        }
+        mgr, *_ = _make_manager(pods=[pod], job_rows={"job-uuid-1": job})
+        with patch(
+            "orchestrator.services.lifecycle.workspace_manager.asyncio.to_thread",
+            side_effect=_fake_to_thread,
+        ):
+            [inst] = await mgr.list_instances()
+        assert inst.metadata["workspace_status"] == workspace["status"]
+        assert inst.metadata["restore_required"] is expected
+
+
+# =============================================================================
+# The tick continues a restore nobody is waiting for
+# =============================================================================
+
+_WAKE = "orchestrator.services.lifecycle.workspace_manager.wake_job_workspace"
+
+
+def _restoring(n: int, **overrides) -> Instance:
+    """The Pod of a restore that was started and left: ``ready`` with the
+    marker, its job paused."""
+
+    return _waiting_job(
+        _job_id(n),
+        **{
+            "job_status": "paused",
+            "workspace_status": "ready",
+            "restore_required": True,
+            **overrides,
+        },
+    )
+
+
+def _waking_manager(*, wake: bool = True):
+    _, container, suspension, snapshot, db = _make_manager()
+    dependencies = (
+        WakeDependencies(
+            store=db, workspace_suspension=suspension, preflight_timeout_seconds=1800.0
+        )
+        if wake
+        else None
+    )
+    manager = WorkspaceInstanceManager(
+        container_provisioner=container,
+        suspension_service=suspension,
+        snapshot_service=snapshot,
+        db=db,
+        **({"wake_dependencies": dependencies} if wake else {}),
+    )
+    return manager, dependencies
+
+
+def _woken(wake: AsyncMock) -> list[str]:
+    for call in wake.await_args_list:
+        assert call.kwargs["inline"] is False
+    return [call.args[0] for call in wake.await_args_list]
+
+
+class TestContinueRestores:
+    @pytest.mark.asyncio
+    async def test_continue_restores_wakes_interrupted_restores(self):
+        mgr, dependencies = _waking_manager()
+        instances = [
+            _restoring(1),
+            _restoring(2),
+            _restoring(3, restore_required=False),
+            _restoring(4, job_status="completed"),
+        ]
+        wake = AsyncMock(return_value=WakeResult(WakeState.WAKING))
+        with patch(_WAKE, wake):
+            assert await mgr.continue_restores(instances) == 2
+        assert _woken(wake) == [_job_id(1), _job_id(2)]
+        for call in wake.await_args_list:
+            assert call.kwargs["dependencies"] is dependencies
+
+    @pytest.mark.asyncio
+    async def test_continue_restores_is_bounded(self):
+        mgr, _ = _waking_manager()
+        instances = [_restoring(n) for n in range(1, 6)]
+        wake = AsyncMock(return_value=WakeResult(WakeState.WAKING))
+        with patch(_WAKE, wake):
+            assert await mgr.continue_restores(instances) == 3
+        assert _woken(wake) == [_job_id(1), _job_id(2), _job_id(3)]
+
+    @pytest.mark.asyncio
+    async def test_answers_other_than_waking_do_not_count(self):
+        mgr, _ = _waking_manager()
+        instances = [_restoring(n) for n in range(1, 8)]
+        wake = AsyncMock(
+            side_effect=[
+                WakeResult(WakeState.HELD, "snapshot extraction failed on restore"),
+                WakeResult(WakeState.WAKING),
+                RuntimeError("database gone"),
+                WakeResult(WakeState.UNAVAILABLE, "failed"),
+                WakeResult(WakeState.WAKING),
+                WakeResult(WakeState.READY),
+                WakeResult(WakeState.WAKING),
+            ]
+        )
+        with patch(_WAKE, wake):
+            assert await mgr.continue_restores(instances) == 3
+        # A raising wake is logged and the next job is asked.
+        assert _woken(wake) == [_job_id(n) for n in range(1, 8)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("switch", [None, "true", "false"])
+    async def test_continue_restores_needs_no_switch(self, monkeypatch, switch):
+        if switch is None:
+            monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        else:
+            monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", switch)
+
+        def unread() -> bool:
+            raise AssertionError("continue_restores read the release switch")
+
+        monkeypatch.setattr(
+            "orchestrator.services.lifecycle.workspace_manager."
+            "container_idle_release_enabled",
+            unread,
+        )
+        mgr, _ = _waking_manager()
+        wake = AsyncMock(return_value=WakeResult(WakeState.WAKING))
+        with patch(_WAKE, wake):
+            assert await mgr.continue_restores([_restoring(1)]) == 1
+        assert _woken(wake) == [_job_id(1)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "status", ["ready", "restoring", "created", "creating", "pending"]
+    )
+    async def test_every_status_a_restore_continues_is_woken(self, status):
+        mgr, _ = _waking_manager()
+        wake = AsyncMock(return_value=WakeResult(WakeState.WAKING))
+        with patch(_WAKE, wake):
+            assert (
+                await mgr.continue_restores([_restoring(1, workspace_status=status)])
+                == 1
+            )
+        assert _woken(wake) == [_job_id(1)]
+
+    @pytest.mark.asyncio
+    async def test_what_continue_restores_leaves_alone(self):
+        mgr, _ = _waking_manager()
+        session = _restoring(5)
+        session.metadata["labels"] = {"srw/thread-id": _job_id(5)}
+        instances = [
+            # Asleep: it stays asleep until someone asks for the job.
+            _restoring(1, workspace_status="suspended"),
+            *(
+                _restoring(2 + n, job_status=status)
+                for n, status in enumerate(["completed", "failed", "cancelled"])
+            ),
+            session,
+            _restoring(6, bound_row_missing=True),
+            # Unhealthy: the tick's unhealthy delete takes it back to sleep.
+            _restoring(7, pod_phase="Failed"),
+            _restoring(8, pod_phase="Unknown"),
+        ]
+        unbound = _restoring(9)
+        unbound.bound_to = None
+        instances.append(unbound)
+        wake = AsyncMock(return_value=WakeResult(WakeState.WAKING))
+        with patch(_WAKE, wake):
+            assert await mgr.continue_restores(instances) == 0
+        wake.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_each_job_is_woken_once(self):
+        mgr, _ = _waking_manager()
+        old, new = (
+            _restoring(1),
+            _restoring(1, pod_uid="99999999-9999-4999-8999-999999999999"),
+        )
+        wake = AsyncMock(return_value=WakeResult(WakeState.WAKING))
+        with patch(_WAKE, wake):
+            assert await mgr.continue_restores([old, new]) == 1
+        assert _woken(wake) == [_job_id(1)]
+
+    @pytest.mark.asyncio
+    async def test_without_wake_dependencies_nothing_is_woken(self):
+        mgr, _ = _waking_manager(wake=False)
+        wake = AsyncMock(return_value=WakeResult(WakeState.WAKING))
+        with patch(_WAKE, wake):
+            assert await mgr.continue_restores([_restoring(1)]) == 0
+        wake.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_the_tick_continues_restores_after_the_idle_waits(self, monkeypatch):
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_ENABLED", raising=False)
+        mgr, _ = _waking_manager()
+        inst = _restoring(1)
+        order: list[str] = []
+        mgr.list_instances = AsyncMock(return_value=[inst])
+        real_idle = mgr.reconcile_idle_waits
+
+        async def idle(instances):
+            order.append("idle")
+            return await real_idle(instances)
+
+        async def wake(job_id, **_kwargs):
+            order.append("wake")
+            return WakeResult(WakeState.WAKING)
+
+        async def orphans():
+            order.append("orphans")
+            return 0
+
+        mgr.reconcile_idle_waits = idle
+        mgr.reap_orphans = orphans
+        with patch(_WAKE, AsyncMock(side_effect=wake)):
+            report = await InstanceLifecycleReconciler([mgr]).tick()
+        assert report["workspace"]["restores_continued"] == 1
+        assert order == ["idle", "wake", "orphans"]
+
+    @pytest.mark.asyncio
+    async def test_a_failing_continue_does_not_stop_the_tick(self):
+        mgr, _ = _waking_manager()
+        mgr.list_instances = AsyncMock(return_value=[_restoring(1)])
+        mgr.continue_restores = AsyncMock(side_effect=RuntimeError("boom"))
+        mgr.reap_orphans = AsyncMock(return_value=2)
+        report = await InstanceLifecycleReconciler([mgr]).tick()
+        assert report["workspace"]["restores_continued"] == 0
+        assert report["workspace"]["orphans_reaped"] == 2
+
+
+class TestUnhealthyPodUnderRestore:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("snapshot_status", ["capturing", "capture_failed", None])
+    @pytest.mark.parametrize("volume_ephemeral", [True, False])
+    async def test_an_unhealthy_pod_under_restore_goes_back_to_suspended(
+        self, snapshot_status, volume_ephemeral
+    ):
+        mgr, container, _suspension, snapshot, _db = _make_manager()
+        inst = _restoring(
+            1,
+            pod_phase="Failed",
+            snapshot_status=snapshot_status,
+            volume_ephemeral=volume_ephemeral,
+        )
+        mgr.list_instances = AsyncMock(return_value=[inst])
+        mgr.reap_orphans = AsyncMock(return_value=0)
+
+        report = await InstanceLifecycleReconciler([mgr]).tick()
+
+        assert report["workspace"]["unhealthy"] == 1
+        _assert_exact_workspace_delete(container, WorkspaceOwner.job(_job_id(1)))
+        prepare = container.prepare_workspace_cleanup_intent.await_args.kwargs
+        assert prepare["target_disposition"] == "suspended"
+        assert prepare["snapshot_restore_required"] is True
+        assert prepare["suspended_at"]
+        assert prepare["reclaim_shared_resources"] is False
+        snapshot.capture_vm_snapshot.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("overrides", "expected"),
+        [
+            ({"restore_required": False, "snapshot_status": "capturing"}, "deleted"),
+            ({"restore_required": False, "snapshot_status": None}, "deleted"),
+            ({"restore_required": False, "snapshot_status": "available"}, "suspended"),
+            (
+                {
+                    "restore_required": False,
+                    "snapshot_status": "available",
+                    "volume_ephemeral": False,
+                },
+                "deleted",
+            ),
+            ({"job_status": "completed", "snapshot_status": "capturing"}, "deleted"),
+            ({"job_status": "cancelled", "snapshot_status": "available"}, "deleted"),
+        ],
+    )
+    async def test_other_unhealthy_pods_settle_as_before(self, overrides, expected):
+        mgr, container, _suspension, snapshot, _db = _make_manager()
+        inst = _restoring(1, pod_phase="Failed", **overrides)
+        mgr.list_instances = AsyncMock(return_value=[inst])
+        mgr.reap_orphans = AsyncMock(return_value=0)
+
+        await InstanceLifecycleReconciler([mgr]).tick()
+
+        prepare = container.prepare_workspace_cleanup_intent.await_args.kwargs
+        assert prepare["target_disposition"] == expected
+        assert prepare["snapshot_restore_required"] is (expected == "suspended")
+        snapshot.capture_vm_snapshot.assert_not_awaited()

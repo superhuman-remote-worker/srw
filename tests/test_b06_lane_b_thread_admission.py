@@ -1478,3 +1478,38 @@ class TestListThreads:
         with pytest.raises(HTTPException) as exc:
             await ta.list_threads(MagicMock(), dependencies=deps)
         assert exc.value.status_code == 500
+
+    @pytest.mark.parametrize(
+        ("user", "everyone"),
+        [
+            # An admin sees every user's sessions, like the jobs list.
+            ({"id": "admin-1", "is_admin": True}, True),
+            # A regular user, or an admin on "Only my data" (the view-as
+            # header turns is_admin off), sees their own.
+            ({"id": "user-1", "is_admin": False}, False),
+            ({"id": "user-1"}, False),
+            # A project-scoped token reaches no other user's session.
+            (
+                {
+                    "id": "admin-1",
+                    "is_admin": True,
+                    "scopes": ["project:11111111-1111-4111-8111-111111111111"],
+                },
+                False,
+            ),
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_only_an_unscoped_admin_gets_other_users_sessions(
+        self, user, everyone
+    ):
+        deps = _deps()
+        await ta.list_threads(
+            MagicMock(), "proj-1", "active", dependencies=deps, user=user
+        )
+        deps.store.list_threads.assert_awaited_once_with(
+            user_id=user["id"],
+            project_id="proj-1",
+            status="active",
+            include_other_users=everyone,
+        )

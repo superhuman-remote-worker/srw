@@ -88,6 +88,9 @@ class JobDiffReviewDependencies:
     claim_completion_control: Callable[..., Awaitable[Any]]
     abort_completion_control_claim: Callable[[Any], Awaitable[None]]
     advance_project_loop: Callable[..., Awaitable[Any]]
+    #: The job-end teardown (snapshot, then delete the Pod) that accept and
+    #: reject start in the background.
+    archive_and_cleanup_workspace: Callable[[str], Awaitable[list[str]]] | None = None
 
 
 #: The project roles whose members decide a job's write-back diff.
@@ -487,6 +490,14 @@ async def accept_job_diff(
             job_id, {"loop_cloud_delivery": delivery}
         )
     job["status"] = "completed"
+    from orchestrator.services.job_end_teardown import start_job_end_teardown
+
+    start_job_end_teardown(
+        job_id,
+        job,
+        getattr(dependencies, "archive_and_cleanup_workspace", None),
+        source="diff_accept",
+    )
     job["diff_status"] = "accepted"
     job["merge_status"] = "cloud-applied"
     _accept_ctx = job.get("context") or {}
@@ -631,6 +642,14 @@ async def reject_job_diff(
             job_id, {"loop_cloud_delivery": delivery}
         )
     job["status"] = "completed"
+    from orchestrator.services.job_end_teardown import start_job_end_teardown
+
+    start_job_end_teardown(
+        job_id,
+        job,
+        getattr(dependencies, "archive_and_cleanup_workspace", None),
+        source="diff_reject",
+    )
     job["diff_status"] = "rejected"
     job["merge_status"] = "cloud-rejected"
     _reject_ctx = job.get("context") or {}

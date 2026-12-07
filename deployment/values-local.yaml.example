@@ -25,9 +25,6 @@
 #   - Database storage trimmed for a single-dev cluster
 # =============================================================================
 
-license:
-  acceptTerms: true
-
 fullnameOverride: srw
 
 global:

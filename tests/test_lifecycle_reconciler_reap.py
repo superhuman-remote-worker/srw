@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock, MagicMock
 
@@ -404,3 +405,108 @@ async def test_give_up_that_deleted_is_still_reported(caplog, result):
         report = await rec.tick()
     assert report["workspace"]["reap_forced"] == 1
     assert "force-deleted" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", [False, True])
+async def test_action_source_is_restored_after_nested_failures(existing):
+    instance = _inst()
+    original = dict(instance.metadata)
+    if existing:
+        original["_lifecycle_action_source"] = "prior-source"
+    instance.metadata = dict(original)
+    manager = object()  # No completion hook: the default-off path is still scoped.
+    with pytest.raises(RuntimeError, match="outer failure"):
+        async with InstanceLifecycleReconciler._lifecycle_action(
+            manager, instance, source="reap"
+        ):
+            with pytest.raises(ValueError, match="inner failure"):
+                async with InstanceLifecycleReconciler._lifecycle_action(
+                    manager, instance, source="unhealthy_delete"
+                ):
+                    assert (
+                        instance.metadata["_lifecycle_action_source"]
+                        == "unhealthy_delete"
+                    )
+                    raise ValueError("inner failure")
+            assert instance.metadata["_lifecycle_action_source"] == "reap"
+            raise RuntimeError("outer failure")
+    assert instance.metadata == original
+
+
+@pytest.mark.asyncio
+async def test_tick_reconciles_idle_waits_before_reaping():
+    mgr = _stateful_mgr(_inst(), dirty=False)
+    order = []
+    mgr.reconcile_idle_waits = AsyncMock(
+        side_effect=lambda _i: order.append("idle")
+        or {"entered": 2, "rebound": 0, "exited": 1}
+    )
+    mgr.is_healthy = AsyncMock(side_effect=lambda _i: order.append("healthy") or True)
+    report = await InstanceLifecycleReconciler([mgr]).tick()
+    assert order[0] == "idle"
+    assert report["workspace"]["idle_entered"] == 2
+    assert report["workspace"]["idle_rebound"] == 0
+    assert report["workspace"]["idle_exited"] == 1
+
+
+@pytest.mark.asyncio
+async def test_tick_survives_a_manager_without_the_hook():
+    mgr = _stateful_mgr(_inst(), dirty=False)
+    assert not hasattr(mgr, "reconcile_idle_waits")
+    report = await InstanceLifecycleReconciler([mgr]).tick()
+    assert report["workspace"]["idle_entered"] == 0
+    assert report["workspace"]["idle_rebound"] == 0
+    assert report["workspace"]["idle_exited"] == 0
+    assert report["workspace"]["reaped"] == 1
+
+
+@pytest.mark.asyncio
+async def test_tick_does_not_wait_for_a_release(monkeypatch):
+    from orchestrator.services.container_idle_release import (
+        ContainerIdleReleaseService,
+    )
+
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "true")
+    service = ContainerIdleReleaseService(
+        db=MagicMock(),
+        provisioner=MagicMock(),
+        snapshot_service=MagicMock(),
+        suspension=MagicMock(),
+    )
+    service.release_job = AsyncMock()
+    inst = _inst()
+    mgr = _stateful_mgr(inst, dirty=False)
+    order = []
+    mgr.is_healthy = AsyncMock(side_effect=lambda _i: order.append("healthy") or True)
+
+    async def queue(instances):
+        order.append("queue")
+        return sum(service.submit(i.bound_to) for i in instances)
+
+    mgr.queue_idle_releases = AsyncMock(side_effect=queue)
+    mgr.reap_orphans = AsyncMock(side_effect=lambda: order.append("orphans") or 0)
+    report = await asyncio.wait_for(InstanceLifecycleReconciler([mgr]).tick(), 5)
+    assert report["workspace"]["idle_release_queued"] == 1
+    mgr.queue_idle_releases.assert_awaited_once_with([inst])
+    assert order == ["healthy", "queue", "orphans"]
+    service.release_job.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_queue_hook_does_not_stop_the_tick():
+    mgr = _stateful_mgr(_inst(), dirty=False)
+    mgr.queue_idle_releases = AsyncMock(side_effect=RuntimeError("boom"))
+    mgr.reap_orphans = AsyncMock(return_value=2)
+    report = await InstanceLifecycleReconciler([mgr]).tick()
+    assert report["workspace"]["idle_release_queued"] == 0
+    assert report["workspace"]["reaped"] == 1
+    assert report["workspace"]["orphans_reaped"] == 2
+
+
+@pytest.mark.asyncio
+async def test_a_manager_without_the_queue_hook_reports_zero():
+    mgr = _stateful_mgr(_inst(), dirty=False)
+    assert not hasattr(mgr, "queue_idle_releases")
+    report = await InstanceLifecycleReconciler([mgr]).tick()
+    assert report["workspace"]["idle_release_queued"] == 0

@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -229,6 +230,150 @@ def test_release_title(version, title):
     assert nv.release_title(version) == title
 
 
+@pytest.mark.parametrize(
+    ("version", "title"),
+    [
+        (V(0, 6, 0), "v0.6.0 “staid Damales” — public beta"),
+        (V(1, 0, 0), "v1.0.0 “staid Damales”"),
+    ],
+)
+def test_release_title_with_a_name(version, title):
+    assert nv.release_title(version, "staid Damales") == title
+
+
+# --- names --------------------------------------------------------------------
+
+A, B, C, D = "a" * 40, "b" * 40, "c" * 40, "d" * 40  # stand-ins for commits
+
+
+@pytest.fixture(scope="module")
+def dictionary():
+    return nv.read_dictionary()
+
+
+def test_the_dictionary_is_the_whole_file_with_nothing_filtered(dictionary):
+    adjectives, nouns = dictionary
+    assert (len(adjectives), len(nouns)) == (50187, 111302)
+    assert list(adjectives) == sorted(set(adjectives))
+    assert list(nouns) == sorted(set(nouns))
+    # Names, hyphens and accents are in. Only phrases are out: a name is two words.
+    assert "Piraeus" in nouns and "diesel-hydraulic" in adjectives
+    assert "façade" in nouns
+    assert not any(" " in word or not word for word in adjectives + nouns)
+    assert not any("\n" in word or "\r" in word for word in adjectives + nouns)
+    # A word the dictionary marks as both is in both lists.
+    assert "uneven" in adjectives and "orange" in adjectives and "orange" in nouns
+
+
+def released_at(version, commit: str) -> nv.Tag:
+    return nv.Tag(version.tag, "tag", f"Release {version.tag}", commit)
+
+
+def test_release_names_along_a_history(dictionary):
+    # The same dice give the same words on every Python and every run. A
+    # change to the dictionary or to the draw fails here.
+    history = [
+        (V(0, 6, 0), A, "matelass Damales"),
+        (V(0, 6, 1), B, "staid Damales"),
+        (V(0, 7, 0), C, "unsarcastic Piraeus"),
+        (V(0, 7, 1), D, "choleraic Piraeus"),
+        (V(1, 0, 0), A, "diesel-hydraulic Hadhramautian"),
+        (V(1, 0, 1), B, "subemarginated Hadhramautian"),
+        (V(1, 1, 0), C, "subfractional Drinkability"),
+    ]
+    tags: list[nv.Tag] = []
+    for version, commit, name in history:
+        assert nv.release_name(version, commit, tags, *dictionary) == name
+        tags.append(released_at(version, commit))
+
+
+def test_the_noun_belongs_to_the_minor_line_and_the_adjective_to_the_release(
+    dictionary,
+):
+    def words(version, commit, tags):
+        return nv.release_name(version, commit, tags, *dictionary).split(" ")
+
+    first = words(V(0, 6, 0), A, [])
+    tags = [released_at(V(0, 6, 0), A)]
+    patch = words(V(0, 6, 1), B, tags)
+    assert first[1] == patch[1] and first[0] != patch[0]
+    # Another commit released as the same version is another adjective.
+    assert words(V(0, 6, 1), C, tags)[0] != patch[0]
+    # The noun still stands when the line and its neighbours have grown.
+    tags += [released_at(V(0, 6, 1), B), released_at(V(0, 7, 0), C)]
+    assert words(V(0, 6, 2), D, tags)[1] == first[1]
+    # From 1.0 on a minor line has its noun too.
+    tags = [released_at(V(1, 0, 0), A), released_at(V(1, 0, 4), B)]
+    assert words(V(1, 0, 5), C, tags)[1] == words(V(1, 0, 0), A, [])[1]
+    assert words(V(1, 1, 0), C, tags)[1] != words(V(1, 0, 0), A, [])[1]
+
+
+def test_a_noun_is_used_once_within_a_major_version():
+    nouns = ("ape", "otter", "yak")
+    for commit in (A, B, C, D):  # whatever the dice say first
+        tags: list[nv.Tag] = []
+        drawn = []
+        for minor in (6, 7, 8):
+            version = V(0, minor, 0)
+            drawn.append(nv.line_noun(version, commit, tags, nouns))
+            tags.append(released_at(version, commit))
+        assert sorted(drawn) == ["Ape", "Otter", "Yak"]
+        # A patch of an earlier line keeps the noun the line drew.
+        assert nv.line_noun(V(0, 7, 1), D, tags, nouns) == drawn[1]
+        # The major has used every noun: one comes a second time.
+        assert nv.line_noun(V(0, 9, 0), commit, tags, nouns) in drawn
+
+
+def test_a_line_draws_again_when_an_earlier_line_holds_its_noun():
+    nouns = ("ape", "otter")
+    first = nv.line_noun(V(0, 6, 0), A, [], nouns)
+    tags = [released_at(V(0, 6, 0), A)]
+    other = ({"Ape", "Otter"} - {first}).pop()
+    # Fifty second lines, about half of which draw the taken noun first.
+    for n in range(50):
+        assert nv.line_noun(V(0, 7, 0), f"{n:040x}", tags, nouns) == other
+
+
+def test_another_major_may_draw_a_noun_again():
+    nouns = ("ape", "otter")
+    tags = [released_at(V(0, 6, 0), A), released_at(V(0, 7, 0), B)]
+    for n in range(20):
+        commit = f"{n:040x}"
+        # Major 0 holds both nouns; major 1 draws as if it held none.
+        assert nv.line_noun(V(1, 0, 0), commit, tags, nouns) == nv.line_noun(
+            V(1, 0, 0), commit, [], nouns
+        )
+    assert nv.line_noun(V(1, 0, 0), A, tags, ("ape",)) == "Ape"
+
+
+def test_two_spellings_of_one_noun_count_as_one():
+    nouns = ("Orange", "orange", "yak")
+    first = nv.line_noun(V(0, 6, 0), A, [], nouns)
+    second = nv.line_noun(V(0, 7, 0), B, [released_at(V(0, 6, 0), A)], nouns)
+    assert {first, second} == {"Orange", "Yak"}
+
+
+def test_only_named_releases_of_the_same_major_take_part(dictionary):
+    _, nouns = dictionary
+    alone = nv.line_noun(V(0, 7, 0), B, [], nouns)
+    ignored = [
+        released_at(V(0, 5, 0), A),  # before the first named release
+        nv.Tag("v0.6.0", "commit", "hand-pushed", A),  # not a release
+        nv.Tag("v0.6.0-rc.1", "commit", "x", A),
+        nv.Tag("v0.6.1", "tag", "Release v0.6.1"),  # no commit known
+        released_at(V(1, 0, 0), A),  # another major
+    ]
+    assert nv.line_noun(V(0, 7, 0), B, ignored, nouns) == alone
+
+
+@pytest.mark.parametrize(
+    ("version", "line"),
+    [(V(0, 6, 0), (0, 6)), (V(0, 6, 9), (0, 6)), (V(1, 4, 2), (1, 4))],
+)
+def test_release_line(version, line):
+    assert nv.release_line(version) == line
+
+
 # --- against a real repository ------------------------------------------------
 
 
@@ -297,6 +442,85 @@ def run_cli(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def outputs(text: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+
+@pytest.fixture
+def beta_line(tmp_path):
+    """A clone whose last release is v0.5.0, with an operator-action commit
+    on top: the next release is v0.6.0, the first one that gets a name."""
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    (work / "f.txt").write_text("0")
+    git(work, "add", "f.txt")
+    git(work, "commit", "-q", "-m", "feat: first")
+    git(work, "tag", "-a", "v0.5.0", "-m", "Release v0.5.0")
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(origin))
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", "-q", str(origin), str(clone))
+    add_commits(clone, "feat!: an operator action")
+    return clone
+
+
+NAMED_TITLE = r"v0\.6\.(\d+) “(\S+) (\S+)” — public beta"
+
+
+def drawn(repo: Path) -> tuple[str, str, str]:
+    """(version, adjective, noun) of the release the CLI would cut with a name."""
+    result = run_cli(repo, "--draw-name")
+    assert result.returncode == 0, result.stderr
+    out = outputs(result.stdout)
+    match = re.fullmatch(NAMED_TITLE, out["title"])
+    assert match, out["title"]
+    assert f"Name: {match.group(2)} {match.group(3)}" in result.stderr
+    return out["version"], match.group(2), match.group(3)
+
+
+def test_cli_draws_a_name_only_when_asked(beta_line):
+    result = run_cli(beta_line)
+    assert result.returncode == 0, result.stderr
+    assert outputs(result.stdout)["title"] == "v0.6.0 — public beta"
+    assert "Name:" not in result.stderr
+    assert drawn(beta_line)[0] == "0.6.0"
+
+
+def test_cli_draws_the_same_name_on_every_run(beta_line):
+    assert drawn(beta_line) == drawn(beta_line)
+
+
+def test_cli_keeps_the_noun_for_the_line(beta_line):
+    version, first_adjective, noun = drawn(beta_line)
+    assert version == "0.6.0"
+    git(beta_line, "tag", "-a", "v0.6.0", "-m", "Release v0.6.0")
+    add_commits(beta_line, "fix: a")
+    assert drawn(beta_line)[::2] == ("0.6.1", noun)
+    git(beta_line, "tag", "-a", "v0.6.1", "-m", "Release v0.6.1")
+    add_commits(beta_line, "fix: b")
+    assert drawn(beta_line)[::2] == ("0.6.2", noun)
+
+
+def test_read_tags_reports_the_commit_a_tag_points_to(beta_line, monkeypatch):
+    git(beta_line, "tag", "light")
+    git(beta_line, "tag", "v-light")
+    monkeypatch.chdir(beta_line)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    tags = {tag.name: tag for tag in nv.read_tags()}
+    assert tags["v0.5.0"].object_type == "tag"
+    assert (
+        tags["v0.5.0"].commit == git(beta_line, "rev-parse", "v0.5.0^{commit}").strip()
+    )
+    # A lightweight tag is the commit itself.
+    assert tags["v-light"].object_type == "commit"
+    assert tags["v-light"].commit == git(beta_line, "rev-parse", "HEAD").strip()
+    assert set(tags) == {"v0.5.0", "v-light"}  # refs/tags/v* only
+
+
+def test_cli_draws_no_name_before_0_6_0(released):
+    add_commits(released, "fix: third")
+    result = run_cli(released, "--draw-name")
+    assert result.returncode == 0, result.stderr
+    assert outputs(result.stdout)["title"] == "v0.0.31"
 
 
 def test_cli_ignores_a_later_rc_tag(released):
@@ -380,6 +604,34 @@ def test_the_workflow_step_end_to_end(
     assert out["version"] == version and out["tag"] == f"v{version}"
     assert out["previous_tag"] == "v0.0.30" and out["bump"] == bump
     assert "Last release: v0.0.30" in result.stderr
+
+
+def test_the_workflow_step_releases_without_a_name_when_the_dictionary_is_gone(
+    beta_line, tmp_path
+):
+    # run_resolve_version copies the script alone, so its dictionary is missing.
+    result, out = run_resolve_version(beta_line, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert out["version"] == "0.6.0" and out["title"] == "v0.6.0 — public beta"
+    assert "::warning title=Release name::" in result.stderr
+
+
+def test_the_workflow_step_draws_the_name(beta_line, tmp_path):
+    scripts = beta_line / "scripts" / "release"
+    scripts.mkdir(parents=True)
+    shutil.copy(nv.DICTIONARY, scripts / nv.DICTIONARY.name)
+    result, out = run_resolve_version(beta_line, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert re.fullmatch(NAMED_TITLE, out["title"]), out["title"]
+
+
+def test_only_the_release_run_draws_the_name():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/main.yml").read_text())
+    assert "--draw-name" in resolve_version_script()
+    preview = "\n".join(
+        step.get("run", "") for step in workflow["jobs"]["release-preview"]["steps"]
+    )
+    assert "next_version.py" in preview and "--draw-name" not in preview
 
 
 @pytest.mark.parametrize("release_as", ["0.0.30", "v0.1.0"])

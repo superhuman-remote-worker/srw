@@ -389,6 +389,7 @@ async def test_permanent_end_retry_accepts_exact_process_zero_authority() -> Non
         dependencies=ANY,
         force=True,
         permanent=True,
+        ahead_of_permanent_delete=False,
     )
 
 

@@ -71,6 +71,15 @@ sources, questions, state, and retrospectives. Project loops use these notes as
 a coordination surface, but only work that actually writes notes appears
 there.
 
+A session also gets up to five notes of its attached knowledge bases that
+match the user's message put into its context on each turn, without asking
+for them. Jobs do not: a job reaches the knowledge base only through its
+Knowledge tools, unless its config override sets
+`knowledge_injection.enabled: true`, or its project has **Feed
+knowledge-base notes to jobs** turned on (Project → Settings, under Memory).
+That project setting covers the project's jobs only. This feed is separate
+from memory and does not follow the memory setting.
+
 Open **Projects → choose a project → Knowledge** to:
 
 - see summary counts, search, and page through notes;

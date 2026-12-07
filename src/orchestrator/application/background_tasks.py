@@ -82,7 +82,9 @@ from orchestrator.services import (
 )
 from orchestrator.services.application_tasks import ApplicationTaskSet
 from orchestrator.services.cloud import folder_grants, instance_registry, reload
+from orchestrator.services.container_idle_release import ContainerIdleReleaseService
 from orchestrator.services.infrastructure_metering import bootstrap, ingestion
+from orchestrator.services.job_workspace_wake import WakeDependencies
 from orchestrator.services.lifecycle import (
     AgentInstanceManager,
     PersistentAgentInstanceManager,
@@ -151,6 +153,7 @@ BACKGROUND_TASK_SHUTDOWN_ORDER: tuple[str, ...] = (
     "ro_reader_reconciler",
     "cloud_folder_grant_sweep",
     "lifecycle_reconciler",
+    "container_idle_release",
     "main_cloud_authority_retry",
     "main_cloud_listen",
     "automation_cron",
@@ -1126,6 +1129,24 @@ async def start_background_tasks(
             automatic_enabled=resources.settings.persistent_agent_reconciliation_enabled,
         )
     )
+    # Releases the workspaces of waiting jobs and stateless Sessions without
+    # a volume, one at a time: the workspace manager's tick queues the jobs,
+    # the attention sleeper the Sessions, this service's worker runs them.
+    # All read CONTAINER_IDLE_RELEASE_ENABLED each time, so the worker starts
+    # whatever the switch says. The switch means "begin no new release":
+    # while it is off no job is queued, and only Sessions with a release in
+    # flight are, which the worker finishes (past its mark) or gives back.
+    container_idle_release = ContainerIdleReleaseService(
+        db=resources.postgres_db,
+        provisioner=container_provisioner_module.container_provisioner,
+        snapshot_service=snapshot_service_module.snapshot_service,
+        suspension=workspace_suspension.workspace_suspension_service,
+        session_retirement=functools.partial(
+            controls_composition.thread_retirement_operations, resources
+        ),
+    )
+    # The attention sleeper (started above) reads it through its provider.
+    resources.container_idle_release = container_idle_release
     lifecycle_reconciler.register(
         WorkspaceInstanceManager(
             container_provisioner=container_provisioner_module.container_provisioner,
@@ -1137,6 +1158,17 @@ async def start_background_tasks(
                 resources.completion_runtime.sweep_router()
                 if resources.settings.completion_commands_enabled
                 else None
+            ),
+            idle_release=container_idle_release,
+            # The tick continues restores that were started and left, through
+            # the wake the dispatcher uses, with the dispatcher's store,
+            # suspension service and preflight timeout.
+            wake_dependencies=WakeDependencies(
+                store=resources.postgres_db,
+                workspace_suspension=workspace_suspension.workspace_suspension_service,
+                preflight_timeout_seconds=(
+                    resources.settings.dispatch_preflight_timeout_seconds
+                ),
             ),
         )
     )
@@ -1170,6 +1202,10 @@ async def start_background_tasks(
         "lifecycle_reconciler",
         lambda se: reconciler.lifecycle_reconciler_loop(se, lifecycle_reconciler),
     )
+    # Same leadership as the tick that feeds it. On leader loss or shutdown a
+    # running release is cancelled and its record stays for the next one; the
+    # next term reuses this service and its queue.
+    tasks.start_leader_gated("container_idle_release", container_idle_release.run)
 
     # Main-cloud LISTEN task — reacts to pg_notify when another replica
     # activated the installation Helm describes at its startup

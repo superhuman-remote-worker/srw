@@ -260,6 +260,12 @@ describe('JobReviewComponent delivery section', () => {
           of([repository('widget-shop', 'https://github.com/Acme/WidgetShop.git')]),
         ),
       ensureWorkspaceAccess: vi.fn().mockReturnValue(of({ status: 'ready' })),
+      getIdeSession: vi.fn().mockReturnValue(of({ status: 'unavailable', error: 'No workspace to open' })),
+      startIdeSession: vi.fn().mockReturnValue(of({
+        status: 'active',
+        access_lease_id: 'lease-1',
+        code_server_url: 'https://example.test/api/ide/vm/proxy/_vm/lease-1/',
+      })),
       getProjects: vi.fn().mockReturnValue(of(memberships)),
     };
     router = {navigate: vi.fn().mockResolvedValue(true)};
@@ -515,5 +521,93 @@ describe('JobReviewComponent delivery section', () => {
     expect(root.querySelector('.not-review-state')).not.toBeNull();
     expect(root.querySelector('.review-content')).toBeNull();
     expect(root.querySelector('.workspace-contract')).toBeNull();
+  });
+
+  describe('Open IDE takes the path of the tier the contract assigns', () => {
+    const CONTAINER = {requested_backend: 'sandbox', assigned_backend: 'sandbox', effective_backend: null,
+      state: 'waiting', failure: 'sandbox_runtime_not_ready'} as Job['workspace_contract'];
+    const VM = {requested_backend: 'vm', assigned_backend: 'vm', effective_backend: null,
+      state: 'waiting', failure: 'vm_runtime_not_ready'} as Job['workspace_contract'];
+
+    function tab() {
+      return {
+        opener: null, document: {title: '', body: {textContent: ''}},
+        location: {href: ''}, close: vi.fn(), closed: false,
+      };
+    }
+
+    it('a container job whose workspace is asleep takes the container path, not the VM start', async () => {
+      await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: {state: 'suspended'}});
+      const opened = vi.spyOn(window, 'open').mockReturnValue(tab() as unknown as Window);
+      try {
+        fixture.componentInstance.openIde();
+        expect(api['getIdeSession']).toHaveBeenCalledWith(JOB_ID);
+        expect(api['startIdeSession']).not.toHaveBeenCalled();
+        expect(opened).not.toHaveBeenCalled();
+        expect(fixture.componentInstance.resultMessage()).toBe('No workspace to open');
+      } finally {
+        opened.mockRestore();
+      }
+    });
+
+    it.each(['waking', 'releasing', 'wake_held'] as const)(
+      'a container job in state %s takes the container path too',
+      async state => {
+        await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: {state}});
+        const opened = vi.spyOn(window, 'open').mockReturnValue(tab() as unknown as Window);
+        try {
+          fixture.componentInstance.openIde();
+          expect(api['getIdeSession']).toHaveBeenCalledWith(JOB_ID);
+          expect(opened).not.toHaveBeenCalled();
+        } finally {
+          opened.mockRestore();
+        }
+      },
+    );
+
+    it('a VM job with a lifecycle state still takes the VM path', async () => {
+      await render(undefined, OPEN_STATUS, VM, {workspace_lifecycle: {state: 'suspended'}});
+      const vmTab = tab();
+      const opened = vi.spyOn(window, 'open').mockReturnValue(vmTab as unknown as Window);
+      try {
+        expect(fixture.componentInstance.hasSnapshot()).toBe(true);
+        fixture.componentInstance.openIde();
+        expect(opened).toHaveBeenCalledWith('', '_blank');
+        expect(api['startIdeSession']).toHaveBeenCalledWith(JOB_ID);
+        expect(api['getIdeSession']).not.toHaveBeenCalled();
+        expect(vmTab.location.href).toContain('/api/ide/vm/proxy/_vm/lease-1/');
+      } finally {
+        opened.mockRestore();
+      }
+    });
+
+    it('a container job without a lifecycle state behaves as before', async () => {
+      await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
+      const opened = vi.spyOn(window, 'open').mockReturnValue(tab() as unknown as Window);
+      try {
+        fixture.componentInstance.openIde();
+        expect(api['getIdeSession']).toHaveBeenCalledWith(JOB_ID);
+        expect(api['startIdeSession']).not.toHaveBeenCalled();
+        expect(opened).not.toHaveBeenCalled();
+      } finally {
+        opened.mockRestore();
+      }
+    });
+
+    it('shows the IDE action for an asleep container job exactly when it would without the state', async () => {
+      // No repository and no available snapshot: before this stage a container
+      // job had no lifecycle state, so nothing offered the IDE here.
+      await render(undefined, OPEN_STATUS, CONTAINER,
+        {repo_name: null, workspace_lifecycle: {state: 'suspended'}});
+      expect(fixture.componentInstance.hasSnapshot()).toBe(false);
+      TestBed.resetTestingModule();
+      await render({snapshot: {status: 'available'}}, OPEN_STATUS, CONTAINER,
+        {repo_name: null, workspace_lifecycle: {state: 'suspended'}});
+      expect(fixture.componentInstance.hasSnapshot()).toBe(true);
+      TestBed.resetTestingModule();
+      await render(undefined, OPEN_STATUS, VM,
+        {repo_name: null, workspace_lifecycle: {state: 'suspended'}});
+      expect(fixture.componentInstance.hasSnapshot()).toBe(true);
+    });
   });
 });

@@ -81,6 +81,15 @@ blind if its embedding-backed stores (memory or knowledge base) are
 unavailable. Use memory only for a job whose value depends on recalling prior
 work; the knowledge base works without it.
 
+**Knowledge feed** — `{"knowledge_injection": {"enabled": true}}`
+
+Jobs get no knowledge-base notes put into their context by default; they
+search the knowledge base with their Knowledge tools. `enabled: true` turns
+the feed on for this job: before each model call, up to five notes of its
+attached knowledge bases that match its current to-do are added. Leave it off
+unless the job cannot be trusted to search; the read runs before every model
+call.
+
 **Tools** — `{"tools": {"<category>": [...]}}`
 
 Adds or replaces a tool category. `shell`, `delegation`, and the connector

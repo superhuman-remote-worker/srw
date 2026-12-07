@@ -62,7 +62,8 @@ class StepPending(Exception):
 class RetirementDependencies:
     store: Any
     forge: Any
-    #: ``(thread_id, thread, *, permanent, force)``: the thread End flow.
+    #: ``(thread_id, thread, *, permanent, force, ahead_of_permanent_delete)``:
+    #: the thread End flow.
     end_thread_flow: Callable[..., Awaitable[Any]]
     #: ``(job_id, *, job)``: the job cancel operation.
     cancel_job: Callable[..., Awaitable[Any]]
@@ -144,7 +145,16 @@ async def _end_work(row: dict[str, Any], deps: RetirementDependencies) -> None:
         if thread is None:
             continue
         try:
-            await deps.end_thread_flow(thread_id, thread, permanent=False, force=True)
+            # The permanent Delete follows: a Session whose restore Pod the
+            # cluster refused is not ended through the refusal, which no
+            # Delete can remove yet; its End waits for the Pod as before.
+            await deps.end_thread_flow(
+                thread_id,
+                thread,
+                permanent=False,
+                force=True,
+                ahead_of_permanent_delete=True,
+            )
         except Exception as exc:  # noqa: BLE001 - checked again below
             deps.log.info("retirement: ending session %s: %s", thread_id, exc)
     for job in await store.retiring_user_active_jobs(user_id):

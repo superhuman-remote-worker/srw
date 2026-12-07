@@ -195,15 +195,47 @@ describe('AdminUsageComponent refresh shell', () => {
     expect(c.modelRows()[0].label).toBe('gemma');
   });
 
-  it('dailyBars scales bar height to the busiest day', () => {
-    const c = TestBed.inject(AdminUsageComponent);
-    (c as any).daily.set([
-      {date: '2026-06-24', jobs_created: 0, jobs_completed: 5, jobs_failed: 0, jobs_cancelled: 0},
-      {date: '2026-06-25', jobs_created: 0, jobs_completed: 10, jobs_failed: 0, jobs_cancelled: 0},
-    ]);
-    const bars = c.dailyBars();
-    expect(bars[1].height).toBe(100);
-    expect(bars[0].height).toBe(50);
+  describe('dailyBars', () => {
+    const day = (date: string, completed: number) =>
+      ({date, jobs_created: completed, jobs_completed: completed, jobs_failed: 0, jobs_cancelled: 0});
+
+    beforeEach(() => {
+      vi.useFakeTimers({toFake: ['Date']});
+      vi.setSystemTime(new Date('2026-06-25T10:00:00Z'));
+    });
+    afterEach(() => vi.useRealTimers());
+
+    it('is null when the window has no jobs', () => {
+      const c = TestBed.inject(AdminUsageComponent);
+      expect(c.dailyBars()).toBeNull();
+    });
+
+    it('scales bar height to the busiest day', () => {
+      const c = TestBed.inject(AdminUsageComponent);
+      c.windowHours.set(24 * 7);
+      (c as any).daily.set([day('2026-06-25', 10), day('2026-06-24', 5)]);
+      const bars = c.dailyBars()!.bars;
+      expect(bars.at(-1)).toMatchObject({date: '2026-06-25', height: 100});
+      expect(bars.at(-2)).toMatchObject({date: '2026-06-24', height: 50});
+    });
+
+    it('spans every day of a 90-day window oldest first, with few labels', () => {
+      const c = TestBed.inject(AdminUsageComponent);
+      c.windowHours.set(24 * 90);
+      // Newest first and only the days that had jobs, as the API sends them;
+      // 03-27 is the partial day at the window's far edge.
+      (c as any).daily.set([day('2026-06-25', 2), day('2026-06-20', 4), day('2026-03-27', 1)]);
+      const d = c.dailyBars()!;
+      expect(d.bars).toHaveLength(91);
+      expect(d.bars[0]).toMatchObject({date: '2026-03-27', completed: 1});
+      expect(d.bars.at(-1)).toMatchObject({date: '2026-06-25', completed: 2});
+      expect(d.bars.find((b) => b.date === '2026-06-21')).toMatchObject({completed: 0, height: 0});
+      expect(d.bars.filter((b) => b.completed > 0)).toHaveLength(3);
+      expect(d.labels).toHaveLength(7);
+      expect(d.labels[0].text).toBe('03-27');
+      expect(d.labels.at(-1)!.text).toBe('06-25');
+      expect(d.gap).toBe(1);
+    });
   });
 
   it('chart() builds stacked columns, legend and grand total for the active dim+metric', () => {
