@@ -1193,6 +1193,8 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         serveThreadLists(mocks.mockHttp, [
             makeThread({id: 't-asleep', status: 'suspended', container_lifecycle: containerView({state: 'suspended'})}),
             makeThread({id: 't-active', status: 'active'}),
+            // A VM Session or an orchestrator without the field.
+            makeThread({id: 't-no-view', status: 'suspended', container_lifecycle: null}),
         ]);
         const fixture = TestBed.createComponent(SessionsPageComponent);
         fixture.detectChanges();
@@ -1206,6 +1208,9 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(card(host, 't-asleep').querySelector('[data-testid="session-ended-tag"]')).toBeNull();
         // The tag says it; no card line repeats it.
         expect(card(host, 't-asleep').querySelector('[data-testid="session-container-lifecycle"]')).toBeNull();
+        // Asleep without a container view: no tag, no line.
+        expect(card(host, 't-no-view').querySelector('[data-testid="session-asleep-tag"]')).toBeNull();
+        expect(card(host, 't-no-view').querySelector('[data-testid="session-container-lifecycle"]')).toBeNull();
     });
 
     it("shows a waking or held session's state under its card", async () => {
@@ -1214,6 +1219,10 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
                 container_lifecycle: containerView({state: 'waking', reason_code: 'cluster_refused'})}),
             makeThread({id: 't-held', status: 'suspended',
                 container_lifecycle: containerView({state: 'release_held', reason_code: 'release_failed'})}),
+            makeThread({id: 't-waking-creating', status: 'created',
+                container_lifecycle: containerView({state: 'waking', reason_code: null}),
+                workspace_creation: {stage: 'scheduling', state: 'waiting_capacity',
+                    reason_code: 'scheduler_unschedulable', readiness_deadline_at: null, exit_code: null}}),
         ]);
         const fixture = TestBed.createComponent(SessionsPageComponent);
         fixture.detectChanges();
@@ -1231,6 +1240,14 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(held.textContent).toContain('jobs.lifecycle.state.release_held');
         expect(held.textContent).toContain('jobs.lifecycle.reason.releaseFailed');
         expect(held.classList.contains('attention')).toBe(true);
+
+        // The creation line wins: one line, and it is the creation's.
+        const creating = card(host, 't-waking-creating');
+        expect(creating.querySelector('[data-testid="session-container-lifecycle"]')).toBeNull();
+        const lines = creating.querySelectorAll('.session-workspace-creation');
+        expect(lines).toHaveLength(1);
+        expect(lines[0].textContent).toContain('Waiting for scheduling');
+        expect(creating.textContent).not.toContain('jobs.lifecycle.state.waking');
     });
 
     it('shows the reworded readiness deadline copy on a Session', async () => {

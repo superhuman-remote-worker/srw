@@ -1271,7 +1271,8 @@ export function clearDraft(threadId: string | null): void {
 
       <!-- A VM Session's lifecycle, else a container Session's (asleep,
            waking, release held). Only the container line says since when
-           and, while asleep, how to bring it back; the VM line is as it was. -->
+           and, while asleep with no message waiting, how to bring it back;
+           the VM line is as it was. -->
       @if (statusLifecycle(); as lifecycle) {
         <div class="vm-lifecycle" role="status">
           {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
@@ -1289,7 +1290,7 @@ export function clearDraft(threadId: string | null): void {
           @if (lifecycle.next_retry_at) {
             · {{ 'jobs.lifecycle.nextRetry' | transloco }} {{ lifecycle.next_retry_at | date:'shortTime' }}
           }
-          @if (!chat.workspaceLifecycle() && lifecycle.state === 'suspended') {
+          @if (!chat.workspaceLifecycle() && lifecycle.state === 'suspended' && !chat.isAwaitingTurn()) {
             · {{ 'chat.workspace.asleepHint' | transloco }}
           }
         </div>
@@ -2824,8 +2825,13 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     /** 1s tick driving the elapsed timer; interval runs only mid-compaction. */
     /** Escalation tier + m:ss label for the queued-turn bubble. */
     readonly queuedTier = computed(() => queueWaitTier(this.chat.awaitingElapsedMs()));
-    readonly queuedNoticeKind = computed(() =>
-        queuedNotice(this.queuedTier(), this.chat.queueState()?.pool_stalled === true, this.containerWaking()));
+    readonly queuedNoticeKind = computed(() => {
+        const poolStalled = this.chat.queueState()?.pool_stalled === true;
+        // Held: the message waits for the release, not for an agent, and the
+        // status line says why; "busy" would be false. A stalled pool still says so.
+        if (this.containerHeld() && !poolStalled) return null;
+        return queuedNotice(this.queuedTier(), poolStalled, this.containerWaking());
+    });
     readonly queuedWaitLabel = computed(() => formatQueueWait(this.chat.awaitingElapsedMs()));
     /** Reason line under the parked bubble, keyed by run_queue.park_reason. */
     readonly parkedReasonKey = computed(() => queueParkReasonKey(this.chat.queueState()?.park_reason));
@@ -3226,6 +3232,10 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
      *  message waits for it rather than for an agent. */
     readonly containerWaking = computed(() => !this.chat.workspaceLifecycle() &&
         ['suspended', 'waking'].includes(this.chat.containerLifecycle()?.state ?? ''));
+    /** A container Session's idle release is held: a message waits until the
+     *  release works, and the status line gives the reason. */
+    readonly containerHeld = computed(() => !this.chat.workspaceLifecycle() &&
+        this.chat.containerLifecycle()?.state === 'release_held');
     readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
     readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
     private idePollingTimer: ReturnType<typeof setInterval> | null = null;

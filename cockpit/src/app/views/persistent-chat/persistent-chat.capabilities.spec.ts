@@ -856,6 +856,52 @@ describe('container session workspace state', () => {
     }
   });
 
+  it('shows an asleep container session without a time while its release still runs, with the hint', async () => {
+    // The server gives no since until the release has finished.
+    const chat = sessionState() as any;
+    chat.threadStatus.set('suspended');
+    chat.isConnected.set(false);
+    chat.connectionState.set('disconnected');
+    chat.containerLifecycle.set(view({state: 'suspended', since: null}));
+    const fixture = await mountChat(chat, api, false);
+    try {
+      const lines = statusLines(fixture.nativeElement as HTMLElement);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('jobs.lifecycle.state.suspended');
+      expect(lines[0]).not.toContain('jobs.lifecycle.since');
+      expect(lines[0]).toContain('chat.workspace.asleepHint');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('drops the asleep hint from the status line while a message waits', async () => {
+    // The message is what brings it back; the bubble says it is coming back.
+    const chat = sessionState() as any;
+    chat.threadStatus.set('suspended');
+    chat.isConnected.set(false);
+    chat.connectionState.set('disconnected');
+    chat.containerLifecycle.set(view({state: 'suspended', since: '2026-12-06T10:12:00+00:00'}));
+    const fixture = await mountChat(chat, api, false);
+    const host = fixture.nativeElement as HTMLElement;
+    try {
+      expect(statusLines(host)[0]).toContain('chat.workspace.asleepHint');
+
+      chat.isAwaitingTurn.set(true);
+      fixture.detectChanges();
+      const lines = statusLines(host);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('jobs.lifecycle.state.suspended');
+      expect(lines[0]).toContain('jobs.lifecycle.since');
+      expect(lines[0]).not.toContain('chat.workspace.asleepHint');
+      expect(host.querySelector('.queued-line')?.textContent?.trim()).toBe('chat.queue.waking');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
   it('shows a refused wake with its reason and a held release with its reason', async () => {
     const chat = sessionState() as any;
     chat.containerLifecycle.set(view({state: 'waking', reason_code: 'cluster_refused'}));
@@ -938,6 +984,38 @@ describe('container session workspace state', () => {
       expect(text('.queued-busy')).toBe('chat.queue.busy');
 
       chat.containerLifecycle.set(view({state: 'suspended'}));
+      chat.queueState.set({state: 'queued', park_reason: null, parked_at: null, retryable: false,
+        attempts: 0, pending_input: true, pool_stalled: true});
+      fixture.detectChanges();
+      expect(host.querySelector('[data-testid="queued-unavailable"]')).not.toBeNull();
+      expect(text('.queued-busy')).toBe('chat.queue.unavailable');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('shows no busy or waking notice in the queued bubble while a release is held, unless the pool is stalled', async () => {
+    // The message waits for the held release, not for an agent; the status
+    // line says why. "Busier than usual" would be false.
+    const chat = sessionState() as any;
+    chat.threadStatus.set('suspended');
+    chat.isAwaitingTurn.set(true);
+    chat.awaitingElapsedMs.set(15_000);
+    chat.containerLifecycle.set(view({
+      state: 'release_held', reason_code: 'store_unreachable', since: '2026-12-06T10:12:00+00:00',
+    }));
+    const fixture = await mountChat(chat, api, false);
+    const host = fixture.nativeElement as HTMLElement;
+    const text = (selector: string) => host.querySelector(selector)?.textContent?.trim();
+    try {
+      expect(host.querySelector('.queued-turn')).not.toBeNull();
+      // The first line stays; new wording for it is the owner's call.
+      expect(text('.queued-line')).toBe('chat.queue.waiting');
+      expect(host.querySelector('.queued-busy')).toBeNull();
+      expect(host.textContent).not.toContain('chat.queue.busy');
+      expect(host.textContent).not.toContain('chat.queue.wakingHint');
+
       chat.queueState.set({state: 'queued', park_reason: null, parked_at: null, retryable: false,
         attempts: 0, pending_input: true, pool_stalled: true});
       fixture.detectChanges();
