@@ -195,6 +195,7 @@ source_modules = [
     "orchestrator.routers.job_inspection",
     "orchestrator.routers.job_audit",
     "orchestrator.routers.job_artifacts",
+    "orchestrator.routers.me_legion",
 ]
 forbidden_modules = ["orchestrator.main"]
 
@@ -205,6 +206,7 @@ source_modules = [
     "orchestrator.services.job_queries",
     "orchestrator.services.job_projection",
     "orchestrator.services.job_reads",
+    "orchestrator.services.legion",
 ]
 forbidden_modules = ["orchestrator.main"]
 

@@ -233,6 +233,32 @@ def stable_color_key(model_id: str) -> str:
     return STABLE_PICK_KEYS[int(digest[:8], 16) % len(STABLE_PICK_KEYS)]
 
 
+def maker_and_default_key(
+    model_id: str | None,
+    family: str | None,
+    served_model_id: str | None = None,
+    *,
+    known: bool = True,
+) -> tuple[str | None, str]:
+    """The maker code and the default key of a model, in one answer.
+
+    * no model (``model_id`` empty or ``None``): no maker, ``none``;
+    * a model the catalogue does not know (``known=False``: deleted, or its
+      id renamed since the reference was stored): no maker, and the stable
+      pick by the stored id, without the name fallback, since it has no
+      family;
+    * otherwise :func:`maker_of`, and the maker's key, or the stable pick by
+      ``model_id`` when the maker is unknown or has no colour of its own.
+    """
+    if not model_id:
+        return None, COLOR_NONE
+    if not known:
+        return None, stable_color_key(model_id)
+    maker = maker_of(model_id, family, served_model_id)
+    key = MAKER_COLOR_KEY.get(maker or "")
+    return maker, key if key is not None else stable_color_key(model_id)
+
+
 def default_color_key(
     model_id: str | None,
     family: str | None,
@@ -240,19 +266,6 @@ def default_color_key(
     *,
     known: bool = True,
 ) -> str:
-    """The key that applies when a model has no colour of its own.
-
-    * no model (``model_id`` empty or ``None``): ``none``;
-    * a model the catalogue does not know (``known=False``: deleted, or its
-      id renamed since the reference was stored): the stable pick by the
-      stored id, without the name fallback, since it has no family;
-    * otherwise the maker's key, or the stable pick by ``model_id`` when the
-      maker is unknown or has no colour of its own.
-    """
-    if not model_id:
-        return COLOR_NONE
-    if not known:
-        return stable_color_key(model_id)
-    maker = maker_of(model_id, family, served_model_id)
-    key = MAKER_COLOR_KEY.get(maker or "")
-    return key if key is not None else stable_color_key(model_id)
+    """The key that applies when a model has no colour of its own: the key
+    half of :func:`maker_and_default_key`."""
+    return maker_and_default_key(model_id, family, served_model_id, known=known)[1]

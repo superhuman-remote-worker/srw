@@ -63519,6 +63519,11 @@ class PostgresDB:
     ) -> list[legion_session_store.LegionOfficer]:
         return await legion_session_store.fetch_officers(conn, viewer)
 
+    async def get_legion_models(
+        self, conn: Any, model_ids: Sequence[str]
+    ) -> list[legion_store.LegionModel]:
+        return await legion_store.fetch_models(conn, model_ids)
+
     # -- Personal memory review (features/personal_memory.md §4.6) --
 
     async def request_memory_review(self, **request: Any) -> Dict[str, Any]:

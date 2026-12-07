@@ -25,6 +25,7 @@ from shared.model_makers import (
     MODEL_COLOR_PATTERN,
     STABLE_PICK_KEYS,
     default_color_key,
+    maker_and_default_key,
     maker_of,
     stable_color_key,
 )
@@ -187,3 +188,31 @@ def test_a_catalogue_miss_takes_the_stable_pick_without_the_name_fallback():
 def test_no_model_is_none(model_id):
     assert default_color_key(model_id, None, None) == COLOR_NONE
     assert default_color_key(model_id, None, None, known=False) == COLOR_NONE
+
+
+def test_one_answer_gives_the_maker_and_its_key_for_known_missing_and_none():
+    # The legion's models map needs both halves; a catalogue miss has no
+    # maker however its id reads, and no model has neither.
+    assert maker_and_default_key("claude-opus-5-5", "claude-opus-5-5") == (
+        "anthropic",
+        "copper",
+    )
+    assert maker_and_default_key("gpt-4.1-mini", "default") == ("openai", "grey")
+    assert maker_and_default_key("muse-spark-1.3", "muse-spark-1.3") == (
+        "meta",
+        stable_color_key("muse-spark-1.3"),
+    )
+    assert maker_and_default_key("house-model-7", "default") == (
+        None,
+        stable_color_key("house-model-7"),
+    )
+    assert maker_and_default_key("claude-opus-4", None, known=False) == (
+        None,
+        "mauve",
+    )
+    assert maker_and_default_key(None, None) == (None, COLOR_NONE)
+    for model_id, family in (("claude-opus-5-5", "claude-opus-5-5"), ("x", None)):
+        for known in (True, False):
+            assert maker_and_default_key(model_id, family, known=known)[1] == (
+                default_color_key(model_id, family, known=known)
+            )

@@ -386,6 +386,7 @@ DELETE /api/me/cloud-root                                                       
 GET    /api/me/cloud-root                                                               pat=admin           gated:require_approved_user
 DELETE /api/me/cloud-root/connect                                                       pat=admin           gated:require_approved_user
 POST   /api/me/cloud-root/connect                                                       pat=admin           gated:require_approved_user
+GET    /api/me/legion                                                                   pat=jobs:read       gated:require_approved_user
 DELETE /api/me/memory                                                                   pat=memory:write    gated:require_approved_user
 GET    /api/me/memory                                                                   pat=memory:read     gated:require_approved_user
 POST   /api/me/memory/edits                                                             pat=memory:write    gated:require_approved_user

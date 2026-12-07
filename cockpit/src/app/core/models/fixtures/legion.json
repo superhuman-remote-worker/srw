@@ -1,0 +1,474 @@
+{
+  "generated_at": "2026-12-03T08:00:00Z",
+  "view": "all",
+  "totals": {
+    "units": 39,
+    "officers": 3,
+    "working": 7,
+    "waiting": 8,
+    "standing_by": 20,
+    "paused": 4
+  },
+  "projects_total": 6,
+  "models": {
+    "claude-opus-4-1": {
+      "label": "claude-opus-4-1",
+      "maker": null,
+      "color": {
+        "custom": null,
+        "default": "lapis"
+      }
+    },
+    "claude-opus-5-5": {
+      "label": "Claude Opus 5.5",
+      "maker": "anthropic",
+      "color": {
+        "custom": null,
+        "default": "copper"
+      }
+    },
+    "deepseek-v4.1-flash": {
+      "label": "DeepSeek V4.1 Flash",
+      "maker": "deepseek",
+      "color": {
+        "custom": "#3b82f6",
+        "default": "lapis"
+      }
+    },
+    "gpt-6.2": {
+      "label": "GPT-6.2",
+      "maker": "openai",
+      "color": {
+        "custom": null,
+        "default": "teal"
+      }
+    },
+    "muse-spark-1.3": {
+      "label": "Muse Spark 1.3",
+      "maker": "meta",
+      "color": {
+        "custom": null,
+        "default": "lapis"
+      }
+    }
+  },
+  "centuries": [
+    {
+      "project_id": "22222222-2222-4222-8222-000000000002",
+      "project_name": "Research",
+      "owner_name": null,
+      "officer": {
+        "thread_id": "00000006-0000-4000-8000-000000000002",
+        "state": "standing_by",
+        "detail": "asleep",
+        "model": "claude-opus-5-5",
+        "since": null,
+        "next_wake_at": "2026-12-03T14:00:00Z",
+        "can_open_session": true
+      },
+      "units": [
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000010",
+          "title": "Survey reranker papers",
+          "state": "waiting",
+          "detail": "waiting_for_reply",
+          "model": "claude-opus-5-5",
+          "since": "2026-12-03T07:48:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000011",
+          "title": "Install the benchmark tools",
+          "state": "waiting",
+          "detail": "sudo",
+          "model": "deepseek-v4.1-flash",
+          "since": "2026-12-03T04:00:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "session",
+          "id": "00000005-0000-4000-8000-000000000002",
+          "title": "Long literature run",
+          "state": "waiting",
+          "detail": "parked",
+          "model": "claude-opus-5-5",
+          "since": "2026-12-02T06:00:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000013",
+          "title": "Draft the related-work section",
+          "state": "working",
+          "detail": "reviewing",
+          "model": "claude-opus-5-5",
+          "since": "2026-12-03T07:30:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "session",
+          "id": "00000005-0000-4000-8000-000000000003",
+          "title": "Follow-up on the survey",
+          "state": "working",
+          "detail": "queued_input",
+          "model": "claude-opus-5-5",
+          "since": null,
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000012",
+          "title": "Re-run the ablation",
+          "state": "standing_by",
+          "detail": "system_pause",
+          "model": "claude-opus-4-1",
+          "since": "2026-12-03T03:00:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "automation",
+          "id": "00000004-0000-4000-8000-000000000002",
+          "title": "Weekly arXiv digest",
+          "state": "standing_by",
+          "detail": "scheduled",
+          "model": "claude-opus-5-5",
+          "since": null,
+          "next_run_at": "2026-12-07T06:00:00Z",
+          "last_status": null,
+          "job_id": null,
+          "workspace": null
+        },
+        {
+          "kind": "automation",
+          "id": "00000004-0000-4000-8000-000000000003",
+          "title": "Phone line",
+          "state": "standing_by",
+          "detail": "listening",
+          "model": "gpt-6.2",
+          "since": null,
+          "next_run_at": null,
+          "last_status": null,
+          "job_id": null,
+          "workspace": null
+        }
+      ],
+      "more": {
+        "count": 0,
+        "by_state": {}
+      }
+    },
+    {
+      "project_id": "22222222-2222-4222-8222-000000000003",
+      "project_name": "Ops",
+      "owner_name": null,
+      "officer": {
+        "thread_id": "00000006-0000-4000-8000-000000000003",
+        "state": "paused",
+        "detail": "held",
+        "model": "gpt-6.2",
+        "since": null,
+        "next_wake_at": null,
+        "can_open_session": false
+      },
+      "units": [
+        {
+          "kind": "session",
+          "id": "00000005-0000-4000-8000-000000000006",
+          "title": "Grant the deploy key",
+          "state": "waiting",
+          "detail": "sudo_approval",
+          "model": "gpt-6.2",
+          "since": "2026-12-03T07:59:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "session",
+          "id": "00000005-0000-4000-8000-000000000005",
+          "title": "Disk usage questions",
+          "state": "waiting",
+          "detail": "question",
+          "model": "gpt-6.2",
+          "since": "2026-12-03T07:58:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000022",
+          "title": "Restore the staging database",
+          "state": "working",
+          "detail": "processing",
+          "model": "deepseek-v4.1-flash",
+          "since": "2026-12-03T07:57:00Z",
+          "workspace": "waking"
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000020",
+          "title": "Migrate the backups",
+          "state": "working",
+          "detail": "waiting_subjob",
+          "model": "gpt-6.2",
+          "since": "2026-12-03T07:45:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "session",
+          "id": "00000005-0000-4000-8000-000000000004",
+          "title": "Cluster capacity check",
+          "state": "standing_by",
+          "detail": "approval_expired",
+          "model": "gpt-6.2",
+          "since": "2026-12-03T07:00:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000021",
+          "title": "Rotate the TLS certificates",
+          "state": "standing_by",
+          "detail": "queued",
+          "model": "deepseek-v4.1-flash",
+          "since": "2026-12-03T02:00:00Z",
+          "workspace": "asleep"
+        },
+        {
+          "kind": "automation",
+          "id": "00000004-0000-4000-8000-000000000004",
+          "title": "Legacy webhook",
+          "state": "standing_by",
+          "detail": "event",
+          "model": null,
+          "since": null,
+          "next_run_at": null,
+          "last_status": "Refused: the expert no longer exists",
+          "job_id": null,
+          "workspace": null
+        }
+      ],
+      "more": {
+        "count": 0,
+        "by_state": {}
+      }
+    },
+    {
+      "project_id": "22222222-2222-4222-8222-000000000001",
+      "project_name": "Platform",
+      "owner_name": null,
+      "officer": {
+        "thread_id": "00000006-0000-4000-8000-000000000001",
+        "state": "working",
+        "detail": "awake",
+        "model": "claude-opus-5-5",
+        "since": "2026-12-03T07:58:00Z",
+        "next_wake_at": null,
+        "can_open_session": true
+      },
+      "units": [
+        {
+          "kind": "session",
+          "id": "00000005-0000-4000-8000-000000000001",
+          "title": "Reranker comparison",
+          "state": "waiting",
+          "detail": "approval",
+          "model": "deepseek-v4.1-flash",
+          "since": "2026-12-03T07:55:00Z",
+          "workspace": "waking"
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000002",
+          "title": "Upgrade the ingress chart",
+          "state": "waiting",
+          "detail": "pending_review",
+          "model": "claude-opus-5-5",
+          "since": "2026-12-03T07:20:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000003",
+          "title": "Rebuild the search index",
+          "state": "waiting",
+          "detail": "workspace_held",
+          "model": "gpt-6.2",
+          "since": "2026-12-03T07:10:00Z",
+          "workspace": "held"
+        },
+        {
+          "kind": "automation",
+          "id": "00000004-0000-4000-8000-000000000001",
+          "title": "Nightly dependency audit",
+          "state": "working",
+          "detail": "processing",
+          "model": "deepseek-v4.1-flash",
+          "since": "2026-12-03T07:51:00Z",
+          "next_run_at": "2026-12-04T02:00:00Z",
+          "last_status": null,
+          "job_id": "00000003-0000-4000-8000-000000000090",
+          "workspace": "releasing"
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000001",
+          "title": "Fix flaky shard timing",
+          "state": "working",
+          "detail": "processing",
+          "model": "deepseek-v4.1-flash",
+          "since": "2026-12-03T07:38:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "33333333-0000-4000-8000-000000000000",
+          "title": "Queued 1",
+          "state": "standing_by",
+          "detail": "queued",
+          "model": "gpt-6.2",
+          "since": "2026-12-03T06:00:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "33333333-0000-4000-8000-000000000001",
+          "title": "Queued 2",
+          "state": "standing_by",
+          "detail": "queued",
+          "model": "gpt-6.2",
+          "since": "2026-12-03T05:59:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "33333333-0000-4000-8000-000000000002",
+          "title": "Queued 3",
+          "state": "standing_by",
+          "detail": "queued",
+          "model": "gpt-6.2",
+          "since": "2026-12-03T05:58:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "33333333-0000-4000-8000-000000000003",
+          "title": "Queued 4",
+          "state": "standing_by",
+          "detail": "queued",
+          "model": "gpt-6.2",
+          "since": "2026-12-03T05:57:00Z",
+          "workspace": null
+        }
+      ],
+      "more": {
+        "count": 9,
+        "by_state": {
+          "standing_by": 8,
+          "paused": 1
+        }
+      }
+    },
+    {
+      "project_id": "22222222-2222-4222-8222-000000000005",
+      "project_name": "Ada's Project",
+      "owner_name": null,
+      "officer": null,
+      "units": [
+        {
+          "kind": "session",
+          "id": "00000005-0000-4000-8000-000000000008",
+          "title": "Plan the week",
+          "state": "working",
+          "detail": "working",
+          "model": "claude-opus-5-5",
+          "since": "2026-12-03T07:52:00Z",
+          "workspace": "held"
+        }
+      ],
+      "more": {
+        "count": 0,
+        "by_state": {}
+      }
+    },
+    {
+      "project_id": null,
+      "project_name": null,
+      "owner_name": null,
+      "officer": null,
+      "units": [
+        {
+          "kind": "session",
+          "id": "00000005-0000-4000-8000-000000000007",
+          "title": "Scratch notes",
+          "state": "standing_by",
+          "detail": "resting",
+          "model": null,
+          "since": "2026-12-02T12:00:00Z",
+          "workspace": "asleep"
+        },
+        {
+          "kind": "automation",
+          "id": "00000004-0000-4000-8000-000000000005",
+          "title": "Morning brief",
+          "state": "paused",
+          "detail": "off",
+          "model": null,
+          "since": null,
+          "next_run_at": "2026-12-04T07:00:00Z",
+          "last_status": null,
+          "job_id": null,
+          "workspace": null
+        }
+      ],
+      "more": {
+        "count": 0,
+        "by_state": {}
+      }
+    },
+    {
+      "project_id": "22222222-2222-4222-8222-000000000004",
+      "project_name": "Bob's Project",
+      "owner_name": "Bob",
+      "officer": null,
+      "units": [
+        {
+          "kind": "automation",
+          "id": "00000004-0000-4000-8000-000000000006",
+          "title": "Bob's link checker",
+          "state": "standing_by",
+          "detail": "scheduled",
+          "model": "muse-spark-1.3",
+          "since": null,
+          "next_run_at": "2026-12-03T09:00:00Z",
+          "last_status": null,
+          "job_id": null,
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000030",
+          "title": "Bob's paused crawl",
+          "state": "paused",
+          "detail": "held",
+          "model": "muse-spark-1.3",
+          "since": "2026-12-02T08:00:00Z",
+          "workspace": null
+        },
+        {
+          "kind": "job",
+          "id": "00000003-0000-4000-8000-000000000031",
+          "title": "Bob's archived import",
+          "state": "paused",
+          "detail": "archived",
+          "model": null,
+          "since": "2026-12-01T08:00:00Z",
+          "workspace": null
+        }
+      ],
+      "more": {
+        "count": 0,
+        "by_state": {}
+      }
+    }
+  ]
+}

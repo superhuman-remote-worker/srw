@@ -1,4 +1,5 @@
-"""The legion read's store, part 1: jobs and automations.
+"""The legion read's store, part 1: jobs and automations, and the names of
+the frames' projects and of the models the answer shows.
 
 Part 2, sessions and officers, is :mod:`.legion_sessions`; it shares this
 module's snapshot, statement helpers and row decoding.
@@ -326,6 +327,20 @@ class LegionProject:
     is_default: bool
     owner_user_id: str | None
     owner_name: str | None
+
+
+@dataclass(frozen=True)
+class LegionModel:
+    """A catalogue row the read names: its label, what decides its maker, and
+    the admin's colour (``#rrggbb``, a default key, or None for the maker's
+    default). Disabled and restricted rows are read too: the read names only
+    models of units the caller can already open."""
+
+    model_id: str
+    display_label: str
+    family: str | None
+    served_model_id: str | None
+    color: str | None
 
 
 # --------------------------------------------------------------------------
@@ -738,6 +753,15 @@ _PROJECTS_SQL = """
      ORDER BY proj.name, proj.id
 """
 
+#: One batched read of the catalogue rows the response names (``model_id`` is
+#: unique), whatever their ``enabled`` and ``access``.
+_MODELS_SQL = """
+    SELECT m.model_id, m.display_label, m.family, m.served_model_id, m.color
+      FROM models m
+     WHERE m.model_id = ANY($1::text[])
+     ORDER BY m.model_id
+"""
+
 
 # --------------------------------------------------------------------------
 # Reads
@@ -836,6 +860,26 @@ async def fetch_projects(conn: Any, project_ids: Sequence[str]) -> list[LegionPr
     ]
 
 
+async def fetch_models(conn: Any, model_ids: Sequence[str]) -> list[LegionModel]:
+    """The catalogue rows of the given model ids; an id the catalogue does
+    not know (deleted, or renamed since a unit stored it) has no row."""
+    require_snapshot(conn)
+    ids = list(dict.fromkeys(str(model_id) for model_id in model_ids if model_id))
+    if not ids:
+        return []
+    rows = await conn.fetch(_MODELS_SQL, ids)
+    return [
+        LegionModel(
+            model_id=row["model_id"],
+            display_label=row["display_label"],
+            family=row["family"],
+            served_model_id=row["served_model_id"],
+            color=row["color"],
+        )
+        for row in rows
+    ]
+
+
 # --------------------------------------------------------------------------
 # Row decoding
 # --------------------------------------------------------------------------
@@ -896,6 +940,7 @@ __all__ = [
     "LegionAutomation",
     "LegionJobCount",
     "LegionJobUnit",
+    "LegionModel",
     "LegionProject",
     "LegionViewer",
     "PAUSED_ARCHIVED",
@@ -910,6 +955,7 @@ __all__ = [
     "fetch_automations",
     "fetch_job_counts",
     "fetch_job_units",
+    "fetch_models",
     "fetch_projects",
     "frozen_model_sql",
     "job_counts_statement",
