@@ -1077,11 +1077,24 @@ def next_pod_stops_in_its_network_gate(case, monkeypatch):
         pod.spec.node_name = measured.spec.node_name
         pod.status = measured.status
 
+    delete = case.cluster.delete_namespaced_pod
+
+    def delete_namespaced_pod(*, name, body=None, **kwargs):
+        delete(name=name, body=body, **kwargs)
+        # The fake's delete reports every container terminated. On k3s the
+        # Pod stopped by its gate reads the same before and after its
+        # deletion (``measured(..., deleting=True)``), so it keeps its proof
+        # while its finalizer holds it.
+        pod = case.cluster.objects.get("pod")
+        if pod is not None and pod.metadata.uid in stopped:
+            pod.status = gate_tests.measured("exit-1", deleting=True).status
+
     monkeypatch.setattr(
         case.cluster, "read_namespaced_service", read_namespaced_service
     )
     monkeypatch.setattr(case.cluster, "create_namespaced_pod", create_namespaced_pod)
     monkeypatch.setattr(case.cluster, "become_ready", become_ready_unless_stopped)
+    monkeypatch.setattr(case.cluster, "delete_namespaced_pod", delete_namespaced_pod)
     return stopped
 
 
