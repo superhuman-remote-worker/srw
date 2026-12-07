@@ -49442,13 +49442,27 @@ class PostgresDB:
         ):
             return None
         if restored is not None:
-            # The clear the wake wrote for A is still the owner's latest
-            # cleanup, and no cleanup of the owner is open.
+            # S is A's settled suspension by an idle release, not D; the clear
+            # the wake wrote for A is still the owner's latest cleanup, and no
+            # cleanup of the owner is open.
             latest = await self._latest_workspace_cleanup_intent_on_conn(
                 conn, thread["id"]
             )
             if (
-                latest is None
+                restored["suspension_intent_id"] == restored["clear_intent_id"]
+                or not await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM "
+                    "managed_repository_workspace_cleanup_intents "
+                    "WHERE id=$1::uuid AND owner_kind='thread' "
+                    "AND owner_id=$2::uuid AND scope='workspace_container' "
+                    "AND runtime_incarnation=$3::uuid "
+                    "AND target_disposition='suspended' "
+                    "AND result_kind='settled' AND settled_at IS NOT NULL)",
+                    restored["suspension_intent_id"],
+                    thread["id"],
+                    restored["replaces_uid"],
+                )
+                or latest is None
                 or str(latest["id"]) != restored["clear_intent_id"]
                 or await conn.fetchval(
                     "SELECT EXISTS (SELECT 1 FROM "
@@ -49644,6 +49658,15 @@ class PostgresDB:
                     if proof is None or proof[1] is None:
                         return None
                     suspension, clear = proof
+                    # Only a Session woken from an idle release's sleep: S is
+                    # A's settled suspension and D the wake's clear of it. A
+                    # Session Resumed after an End names End's deletion as
+                    # both, and keeps the ensure path.
+                    if (
+                        suspension["id"] == clear["id"]
+                        or suspension["target_disposition"] != "suspended"
+                    ):
+                        return None
                     unpublished["restored"] = {
                         "replaces_uid": marker["replaces_uid"],
                         "suspension_intent_id": str(suspension["id"]),

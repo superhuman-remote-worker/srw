@@ -484,11 +484,12 @@ async def _restore_need_not_finish_before_end(
 
 
 def _ends_a_refused_restore(metadata: Mapping[str, Any]) -> bool:
-    """A pending or settled End of the Session names a refused restore.
+    """A soft End of the Session, settled or still pending, names a refused restore.
 
     Such an End settled the restore creation the cluster refused, without a
     Pod; the Pod it replaced (``unpublished_creation.restored``) is not yet
-    retired for a permanent Delete.
+    retired for a permanent Delete, and no ensure pass is left to ask for
+    the restore again.
     """
 
     for key in (
@@ -521,6 +522,7 @@ async def reconcile_stateless_thread_retirement(
     force: bool,
     permanent: bool,
     dependencies: ThreadRetirementDependencies,
+    ahead_of_permanent_delete: bool = False,
     disposition: Literal["ended", "suspended"] = "ended",
     store_answers: Callable[[], Awaitable[bool]] | None = None,
     pod_attests: Callable[[], Awaitable[bool]] | None = None,
@@ -546,6 +548,12 @@ async def reconcile_stateless_thread_retirement(
     mark asks neither. After the shell stage it returns ``quiesced`` with the marker's
     token, Pod UID and host key; the caller captures, verifies, settles and
     finishes. The release block and End's finish never run for it.
+
+    Only a soft End a person asked for ends a woken Session whose restore
+    Pod the cluster refused through that refusal, keeping its snapshot. A
+    permanent Delete, and a soft End ``ahead_of_permanent_delete`` (account
+    retirement's), keep asking for the restore through the ensure pass, so
+    they never leave the Session ended in a shape no Delete can remove yet.
     """
 
     if disposition not in ("ended", "suspended"):
@@ -615,9 +623,10 @@ async def reconcile_stateless_thread_retirement(
         return {"state": "missing"}
     preflight_metadata = thread_metadata_object(preflight_thread)
     if permanent and _ends_a_refused_restore(preflight_metadata):
-        # The Pod a refused restore replaced cannot yet be retired for a
-        # permanent Delete (its terminal reclaim needs a runtime the End's
-        # marker does not name). Refuse before Begin writes anything.
+        # A soft End already ended the refused restore without a Pod. The Pod
+        # it replaced cannot yet be retired for a permanent Delete (its
+        # terminal reclaim needs a runtime the End's marker does not name),
+        # and no ensure path is left. Refuse before Begin writes anything.
         raise _restore_not_ready_for_retirement()
     if (
         not idle_release
@@ -754,11 +763,19 @@ async def reconcile_stateless_thread_retirement(
                 unpublished_creation = await capture_unpublished(
                     container_provisioner, WorkspaceOwner.session(thread_id)
                 )
-        elif creation_pending and restore_pending and not preflight_runtime:
+        elif (
+            creation_pending
+            and restore_pending
+            and not preflight_runtime
+            and not permanent
+            and not ahead_of_permanent_delete
+        ):
             # A woken Session whose one restore create the cluster refused: no
-            # Pod or UID exists, and its files wait in the snapshot. End
+            # Pod or UID exists, and its files wait in the snapshot. A soft End
             # settles that creation instead of an ensure pass, which could
-            # give the creation back and create a Pod inside End.
+            # give the creation back and create a Pod inside End. A permanent
+            # Delete, or an End on the way to one, keeps the ensure path: its
+            # restore is asked for again until the cluster accepts the Pod.
             capture_unpublished = getattr(
                 type(container_provisioner),
                 "capture_unpublished_stateless_creation_retirement",
@@ -768,14 +785,6 @@ async def reconcile_stateless_thread_retirement(
                 unpublished_creation = await capture_unpublished(
                     container_provisioner, WorkspaceOwner.session(thread_id)
                 )
-            if (
-                permanent
-                and isinstance(unpublished_creation, dict)
-                and "restored" in unpublished_creation
-            ):
-                # A permanent Delete cannot yet retire the Pod the restore
-                # replaced: refuse before Begin, with nothing written.
-                raise _restore_not_ready_for_retirement()
         if (creation_pending or restore_pending) and (
             initial_creation is None
             and retained_startup_attention is None
@@ -1910,9 +1919,15 @@ async def end_thread_flow(
     local_runtime_quiesced: bool = False,
     retiring_agent_response_pending: bool = False,
     require_physical_agent_stop: bool = False,
+    ahead_of_permanent_delete: bool = False,
     dependencies: ThreadRetirementDependencies,
 ) -> dict[str, Any]:
-    """Join an active Session creator before admitting a fresh physical End."""
+    """Join an active Session creator before admitting a fresh physical End.
+
+    ``ahead_of_permanent_delete`` marks a soft End a permanent Delete will
+    follow (account retirement): it never ends a refused restore through the
+    refusal (see :func:`reconcile_stateless_thread_retirement`).
+    """
     options = dict(
         permanent=permanent,
         force=force,
@@ -1930,6 +1945,7 @@ async def end_thread_flow(
         local_runtime_quiesced=local_runtime_quiesced,
         retiring_agent_response_pending=retiring_agent_response_pending,
         require_physical_agent_stop=require_physical_agent_stop,
+        ahead_of_permanent_delete=ahead_of_permanent_delete,
         dependencies=dependencies,
     )
     store = dependencies.store
@@ -2039,6 +2055,7 @@ async def _end_thread_flow_owned(
     local_runtime_quiesced: bool = False,
     retiring_agent_response_pending: bool = False,
     require_physical_agent_stop: bool = False,
+    ahead_of_permanent_delete: bool = False,
     dependencies: ThreadRetirementDependencies,
     _workspace_lock_held: bool = False,
 ) -> dict[str, Any]:
@@ -3127,6 +3144,7 @@ async def _end_thread_flow_owned(
                 thread_id,
                 force=force,
                 permanent=permanent,
+                ahead_of_permanent_delete=ahead_of_permanent_delete,
             )
             if result.get("state") == "missing":
                 return {"status": "deleted"}

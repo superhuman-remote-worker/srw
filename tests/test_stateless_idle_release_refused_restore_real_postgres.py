@@ -7,11 +7,15 @@ quota answering 403). An attempted creation only adopts, never creates
 again, so the workspace record stays ``deleted`` with the restore marker and
 the creation armed. Once the refusal's pause has passed (15 s, doubling to
 5 minutes), the next ensure pass gives the creation back and asks for the Pod
-again; until then every pass waits quietly. End settles the refused creation
-without a Pod, during the pause and after it, and keeps the snapshot. A
-permanent Delete, of the live Session or after that End, answers 503 before
-anything is written: it would first have to retire the Pod the restore
-replaced, which End's markers do not name. A restore failure that is not a
+again; until then every pass waits quietly. A person's soft End settles the
+refused creation without a Pod, during the pause and after it, and keeps the
+snapshot; after that End a permanent Delete answers 503 before anything is
+written: it would first have to retire the Pod the restore replaced, which
+End's markers do not name. A permanent Delete of the live Session, and an End
+ahead of one (account retirement's), keep asking for the restore through the
+ensure pass as before, and the Delete is done once the cluster accepts the
+Pod. Only a Session woken from an idle release's sleep is ended through the
+refusal; one Resumed after an End is not. A restore failure that is not a
 recorded refusal still holds End with a 503.
 
 The protocol, the restore and the database run their production code; only
@@ -30,6 +34,7 @@ from orchestrator.services.session_provisioner import ensure_session_workspace
 from orchestrator.services.ssh_gateway_targets import workspace_restore_on_its_way
 from orchestrator.services.workspace_lifecycle import EnsureOutcome, WorkspaceOwner
 from tests import test_stateless_end_resume_restore_real_postgres as end_resume
+from tests import test_stateless_failed_start_end_real_postgres as initial
 from tests import test_stateless_idle_release_protocol_real_postgres as idle_protocol
 from tests import test_stateless_idle_release_real_postgres as idle
 from tests import test_stateless_refused_creation_end_real_postgres as refused
@@ -122,8 +127,9 @@ async def assert_ended_keeping_the_snapshot(database, case, *, creates, restored
     case.dependencies.snapshot_service.delete_snapshot.assert_not_awaited()
 
 
-# A permanent Delete must first retire the Pod the restore replaced (A) with
-# a terminal reclaim; End's markers name no runtime for it.
+# End's retryable answer while a creation or restore is not exactly Ready; also
+# a permanent Delete's after a soft End of a refused restore, which would first
+# have to retire the Pod the restore replaced (A) with a terminal reclaim.
 NOT_READY = (
     "Stateless workspace creation and restore must reach "
     "exact Ready authority before retirement"
@@ -166,22 +172,42 @@ async def test_a_forced_permanent_delete_gets_a_session_out_whose_restore_pod_wa
     case.dependencies.snapshot_service.delete_snapshot.assert_awaited_once()
 
 
-async def assert_delete_refused_before_anything_is_written(
-    database, case, monkeypatch, *, force
+async def end_thread(
+    database, case, *, permanent, force, ahead_of_permanent_delete=False
 ):
-    """A permanent Delete answers 503 before Begin: the thread, its markers,
-    the restore creation and its refusal count are as they were, and neither
-    a Pod nor the snapshot was touched."""
+    return await thread_retirement.end_thread_flow(
+        case.thread_id,
+        await database.get_thread(case.thread_id),
+        permanent=permanent,
+        force=force,
+        ahead_of_permanent_delete=ahead_of_permanent_delete,
+        dependencies=case.dependencies,
+    )
+
+
+async def assert_refused_before_anything_is_written(
+    database, case, monkeypatch, *, permanent, force, ahead_of_permanent_delete=False
+):
+    """End or Delete answers 503 before Begin: the thread, its markers, the
+    restore creation and its refusal count are as they were, and neither a
+    Pod nor the snapshot was touched. Returns the thread and the ensure
+    passes that ran inside the request."""
     before = await database.get_thread(case.thread_id)
     reservations = await give_back().restore_reservations(database, case.thread_id)
     creates = case.cluster.pod_create_calls
     ensures = idle.counting(monkeypatch, thread_retirement, "ensure_session_workspace")
 
-    with pytest.raises(HTTPException) as refused_delete:
-        await idle.end_or_delete(database, case, permanent=True, force=force)
+    with pytest.raises(HTTPException) as refused_request:
+        await end_thread(
+            database,
+            case,
+            permanent=permanent,
+            force=force,
+            ahead_of_permanent_delete=ahead_of_permanent_delete,
+        )
 
-    assert refused_delete.value.status_code == 503
-    assert refused_delete.value.detail == NOT_READY
+    assert refused_request.value.status_code == 503
+    assert refused_request.value.detail == NOT_READY
     thread = await database.get_thread(case.thread_id)
     assert thread["status"] == before["status"]
     assert thread["runtime_generation"] == before["runtime_generation"]
@@ -189,12 +215,20 @@ async def assert_delete_refused_before_anything_is_written(
     assert (
         await give_back().restore_reservations(database, case.thread_id) == reservations
     )
-    assert ensures == []
     assert case.cluster.pod_create_calls == creates
     assert "pod" not in case.cluster.objects
     case.suspension._extract_snapshot.assert_not_awaited()
     case.dependencies.snapshot_service.delete_snapshot.assert_not_awaited()
-    return thread
+    return thread, ensures
+
+
+def assert_live_and_unended(thread):
+    state = metadata(thread)
+    assert thread["status"] != "ended"
+    assert "_stateless_claim_retirement" not in state
+    assert "_stateless_workspace_retirement_pending" not in state
+    assert "_stateless_workspace_retirement_settled" not in state
+    assert state["workspace_container"]["_runtime_creation"]["mode"] == "restore"
 
 
 @pytest.mark.asyncio
@@ -204,15 +238,99 @@ async def test_a_forced_permanent_delete_during_a_refusal_is_refused_before_anyt
     case = await restore_pod_refused(database, actor, monkeypatch)
     idle_protocol.with_deletable_snapshots(case)
 
-    thread = await assert_delete_refused_before_anything_is_written(
-        database, case, monkeypatch, force=True
+    thread, ensures = await assert_refused_before_anything_is_written(
+        database, case, monkeypatch, permanent=True, force=True
     )
 
-    state = metadata(thread)
-    assert "_stateless_claim_retirement" not in state
-    assert "_stateless_workspace_retirement_pending" not in state
-    assert "_stateless_workspace_retirement_settled" not in state
-    assert state["workspace_container"]["_runtime_creation"]["mode"] == "restore"
+    # The Delete asked for the restore through the ensure pass, as before;
+    # during the pause that pass waits, and nothing of End is written.
+    assert ensures
+    assert_live_and_unended(thread)
+
+
+@pytest.mark.asyncio
+async def test_a_forced_permanent_delete_is_done_once_the_cluster_accepts_the_pod_again(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    idle_protocol.with_deletable_snapshots(case)
+    await give_back().age_refusal(database, case.thread_id, 16)
+    accept_again(case, monkeypatch)
+    creates = case.cluster.pod_create_calls
+
+    assert await end_thread(database, case, permanent=True, force=True) == {
+        "status": "deleted"
+    }
+
+    assert await database.get_thread(case.thread_id) is None
+    # The Delete's ensure gave the creation back and the cluster accepted the
+    # Pod; the restored Session was then deleted with its snapshot.
+    assert case.cluster.pod_create_calls == creates + 1
+    case.suspension._extract_snapshot.assert_awaited_once()
+    case.dependencies.snapshot_service.delete_snapshot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_an_end_ahead_of_a_permanent_delete_does_not_take_the_refused_restore_capture(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    idle_protocol.with_deletable_snapshots(case)
+
+    thread, ensures = await assert_refused_before_anything_is_written(
+        database,
+        case,
+        monkeypatch,
+        permanent=False,
+        force=True,
+        ahead_of_permanent_delete=True,
+    )
+
+    assert ensures
+    assert_live_and_unended(thread)
+
+
+@pytest.mark.asyncio
+async def test_a_session_resumed_after_a_normal_end_whose_restore_pod_was_refused_is_not_ended_through_the_capture(
+    database, actor, monkeypatch
+):
+    case = await end_resume.ready_session_without_volume(database, actor, monkeypatch)
+    idle_protocol.with_deletable_snapshots(case)
+    assert await end_resume.end(case, database) == {"status": "ended"}
+    assert await initial.resume_case(database, case, actor)
+
+    def refuse(*, body, **_):
+        case.cluster.pod_create_calls += 1
+        raise refused._refusal()
+
+    monkeypatch.setattr(case.cluster, "create_namespaced_pod", refuse)
+    creates = case.cluster.pod_create_calls
+    await end_resume.ensure_passes(case, database, limit=3)
+    # The Resume's restore: one create, refused (a 403 Status, recorded).
+    assert case.cluster.pod_create_calls == creates + 1
+    workspace = metadata(await database.get_thread(case.thread_id))[
+        "workspace_container"
+    ]
+    assert workspace["_runtime_creation"]["mode"] == "restore"
+    (reservation,) = await give_back().restore_reservations(database, case.thread_id)
+    effects = reservation["external_effects"]
+    effects = json.loads(effects) if isinstance(effects, str) else effects
+    assert effects["pod"]["refused"] is not None
+    # Its restore's predecessor is End's deletion, not an idle release's
+    # suspension: the capture names nothing.
+    assert (
+        await database.get_stateless_unpublished_creation_candidate(
+            case.thread_id, namespace=workspace["namespace"]
+        )
+        is None
+    )
+
+    thread, ensures = await assert_refused_before_anything_is_written(
+        database, case, monkeypatch, permanent=False, force=True
+    )
+
+    assert ensures
+    assert_live_and_unended(thread)
 
 
 @pytest.mark.asyncio
@@ -249,9 +367,11 @@ async def test_a_permanent_delete_after_that_soft_end_is_refused_before_anything
     )
 
     for force in (False, True):
-        thread = await assert_delete_refused_before_anything_is_written(
-            database, case, monkeypatch, force=force
+        thread, ensures = await assert_refused_before_anything_is_written(
+            database, case, monkeypatch, permanent=True, force=force
         )
+        # No ensure path is left after that End: the guard answers first.
+        assert ensures == []
 
     # The settled marker was not made permanent: the Session stays ended,
     # its files waiting in the snapshot.
