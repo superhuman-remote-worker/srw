@@ -1176,6 +1176,106 @@ workspace:
 
 ---
 
+## Idle release for container workspaces (preview)
+
+A container workspace keeps its Pod for as long as its Job or Session lives,
+also while it only waits for a person. With idle release on, SRW saves such a
+workspace to the snapshot store, releases its Pod, and brings the workspace
+back when the work goes on. It is off by default and it is a preview: run it
+on a test installation before you turn it on where people work.
+
+```yaml
+orchestrator:
+  containerIdleRelease:
+    enabled: true
+    waitMinutes: 15
+```
+
+| Key | Shipped value | Meaning |
+|---|---|---|
+| `orchestrator.containerIdleRelease.enabled` | `false` | Release container workspaces that wait for a person |
+| `orchestrator.containerIdleRelease.waitMinutes` | `15` | Minutes a workspace stays warm after the wait starts, or after the last IDE or SSH connection ends, whichever is later |
+| `orchestrator.containerIdleRelease.maxFailuresPastMark` | `5` | How many passes of a Session's release may fail after its processes were stopped before the release is held |
+
+A change of these values replaces the orchestrator Pods.
+
+**What is released.**
+
+- A Job's workspace, when the Job has waited for a person (a review, a reply
+  or a Pause) longer than `waitMinutes`.
+- A chat Session's workspace on the stateless lane, when the Session has
+  waited for its person that long.
+
+**What is never released.**
+
+- A workspace with a volume (`workspace.pvcEnabled`), and a VM workspace.
+- A pinned Session, and an officer or conference Session.
+- A workspace with an open IDE or SSH connection, and a Job's workspace while
+  a sub-job that shares its Pod runs.
+- A workspace whose home folder is larger than `s3.snapshotMaxSizeGb`, and a
+  Session whose home folder holds an entry the snapshot cannot read.
+- Any workspace while the snapshot store does not answer or refuses writes.
+
+**What a release keeps.** SRW stops the workspace's processes, saves the home
+folder (`/home/agent-host`) to the snapshot store, checks the archive, and
+only then removes the Pod. The archive holds the home folder and nothing
+else. Running processes are not kept, and neither are packages installed
+outside the home folder. The contents of `node_modules` folders and Python
+bytecode caches are left out, as are the credential files SRW manages itself.
+
+**What brings a workspace back.**
+
+- A Job: Resume, with or without feedback, or a reply to the agent. The Job
+  stays queued while its workspace starts. Opening the IDE on a waiting Job
+  also starts the workspace, and does not resume the agent.
+- A Session: a message, an SSH connection, the end of a Job it started, or a
+  scheduled wake. The IDE of a Session opens once one of these has brought
+  the workspace back.
+
+Approve, Cancel and Delete work on a Job whose workspace is asleep, and End
+and Delete on such a Session, without starting the workspace first.
+The agent is told once that its workspace was restored, or that its processes
+were stopped while its files were kept.
+
+**What people see.** A Job's panel in the Cockpit shows **Pausing
+workspace…**, **Workspace asleep** or **Starting workspace…**, and since
+when. `GET /api/jobs/{id}` and the Job list carry the same state in
+`workspace_lifecycle`. A restore that keeps failing never fails the Job: it is
+held, shown as **Workspace start needs attention**, and tried again on Resume.
+A sleeping Session is shown as asleep.
+
+**When the cluster refuses the Pod of a Session that is being woken** (for
+example because a ResourceQuota is used up), the Session stays awake and is
+shown as starting. SRW asks for the Pod again after a pause that grows from
+15 seconds to 5 minutes, until the cluster accepts it. Such a Session can be
+ended, which keeps its saved files. It can be deleted permanently only after a
+Resume, once the cluster accepts its Pod again. A Session resumed while the
+cluster still refuses its Pod can be neither ended nor deleted until the
+cluster accepts the Pod.
+
+**When a Session's release keeps failing** after its processes were stopped,
+it is held after `maxFailuresPastMark` passes: SRW tries it once per wait
+period instead of every minute, logs one WARNING, and shows the Session as
+needing attention. The Pod keeps its files and the Session's messages wait
+until a try works. A permanent Delete with force ends the Session.
+
+**Before you turn it on.**
+
+- The snapshot store must work: the bundled Garage, or your own store in
+  `s3.endpoint`. `s3.snapshotMaxSizeGb` (10 by default) is the largest
+  archive SRW stores; a home folder larger than that is not released.
+- Leave `orchestrator.completionCommandsEnabled` off. A completion command
+  does not yet wait for, or wake, a workspace that is being released.
+- With `workspace.pvcEnabled: true` new workspaces get a volume, and idle
+  release never releases those. A workspace released without a volume comes
+  back without one, also after `workspace.pvcEnabled` was turned on.
+
+**Switching it off.** No new release begins. A release that has begun is
+finished, or cancelled if it had not stopped anything yet. Workspaces that
+are asleep still come back.
+
+---
+
 ## VM workspaces on your cluster
 
 Agent workspaces run as containers by default. Enabling the VM tier gives an agent a full

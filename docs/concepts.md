@@ -53,6 +53,14 @@ process: pods and VMs are separate from the control plane, and the agent
 reaches them through a narrow interface. [Build your own workspace
 image](workspace-images.md) shows how to add your tools.
 
+A container workspace keeps its pod for as long as its job or session lives.
+An operator can turn on **idle release** (a preview, off by default): a
+workspace that only waits for a person is then saved and its pod released,
+and it comes back when the work goes on. The files in its home folder are
+kept; running processes and packages installed outside the home folder are
+not. The [chart guide](../helm/README.md#idle-release-for-container-workspaces-preview)
+says what is released and what brings it back.
+
 Each job and session also has a **Network**, fixed when it is created:
 
 | Network | What the workspace reaches |

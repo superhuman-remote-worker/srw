@@ -165,6 +165,27 @@ NetworkPolicy is in force (see
 
 New workspaces start once the cause is fixed.
 
+## A workspace pod is evicted: "usage exceeds the total limit of containers 32Mi"
+
+**Symptom.** On 0.5.0, a job fails or a session loses its workspace in the
+middle of its work, and the pod's events say
+`Pod ephemeral local storage usage exceeds the total limit of containers 32Mi`:
+
+```bash
+kubectl -n srw get events --field-selector reason=Evicted
+```
+
+**Cause.** The start-up check of 0.5.0 gave its `canary-wait` init container a
+32 MiB limit on local disk, and Kubernetes applies an init container's limit to
+the whole pod when the workspace container sets none. The pod is evicted once
+it has written more than 32 MiB outside a volume: into `/tmp`, through a
+`pip`, `npm` or `apt` install outside the home folder, or into the home folder
+itself when the workspace has no volume (`workspace.pvcEnabled: false`, the
+default).
+
+**Fix.** Upgrade to 0.6.0 or later, where the init container has no such
+limit. Workspaces created after the upgrade are not affected.
+
 ## Work is refused: "This installation has no `no-internet` network policy."
 
 **Symptom.** Creating a job or session, or saving a project's default
