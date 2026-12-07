@@ -719,6 +719,12 @@ async def _concurrent_index_state(
                 FROM pg_catalog.generate_series(1, i.indnkeyatts) AS position
                 ORDER BY position
             ) AS key_definitions,
+            ARRAY(
+                SELECT pg_catalog.pg_get_indexdef(i.indexrelid, position, TRUE)
+                FROM pg_catalog.generate_series(i.indnkeyatts + 1, i.indnatts)
+                    AS position
+                ORDER BY position
+            ) AS include_columns,
             pg_catalog.pg_get_expr(i.indpred, i.indrelid) AS predicate
         FROM pg_catalog.pg_index AS i
         JOIN pg_catalog.pg_class AS index_class ON index_class.oid = i.indexrelid
@@ -743,10 +749,12 @@ def _is_expected_concurrent_index(
         and state["indisready"]
         and state["indislive"]
         and state["indnkeyatts"] == len(recovery.key_definitions)
-        and state["indnatts"] == len(recovery.key_definitions)
+        and state["indnatts"]
+        == len(recovery.key_definitions) + len(recovery.include_columns)
         and state["access_method"] == recovery.access_method
         and state["expected_table"]
         and tuple(state["key_definitions"]) == recovery.key_definitions
+        and tuple(state["include_columns"]) == recovery.include_columns
         and state["predicate"] == recovery.predicate
     )
 

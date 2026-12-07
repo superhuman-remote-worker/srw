@@ -160,6 +160,10 @@ class ConcurrentIndexRecovery:
     the next run drops what is left of it and builds it again. A unique index
     enforces a rule, so it is always required and names its reviewed clean-up
     and replay files.
+
+    ``key_definitions`` and ``include_columns`` are what
+    ``pg_get_indexdef(index, position, true)`` prints for each key column and
+    each ``INCLUDE`` column, in order.
     """
 
     index_name: str
@@ -171,6 +175,7 @@ class ConcurrentIndexRecovery:
     replay_filename: str | None = None
     unique: bool = True
     required: bool = True
+    include_columns: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if _PLAIN_INDEX_NAME_RE.fullmatch(self.index_name) is None:
@@ -223,6 +228,43 @@ NOTX_RECOVERIES: dict[str, ConcurrentIndexRecovery] = {
         access_method="btree",
         key_definitions=("id",),
         predicate="(workspace_idle_episode IS NOT NULL)",
+        unique=False,
+        required=False,
+    ),
+    # The legion read's live top-level jobs (GET /api/me/legion): its counts
+    # and its per-project units fall back to slower plans without it. The
+    # texts are the catalog's for the index the migration builds; a database
+    # loaded from a schema dump prints the array casts per element instead,
+    # but such a database has the migration's ledger row and is never checked.
+    "0597_jobs_live_top_level_idx.notx.sql": ConcurrentIndexRecovery(
+        index_name="idx_jobs_live_top_level",
+        table_name="jobs",
+        access_method="btree",
+        key_definitions=(
+            "project_id",
+            "(\nCASE\n"
+            "    WHEN status::text = ANY (ARRAY['pending_review'::character varying, "
+            "'waiting_for_reply'::character varying]::text[]) THEN 0\n"
+            "    WHEN status::text = ANY (ARRAY['processing'::character varying, "
+            "'reviewing'::character varying, "
+            "'waiting'::character varying]::text[]) THEN 1\n"
+            "    WHEN status::text = 'created'::text THEN 2\n"
+            "    ELSE 3\n"
+            "END)",
+            "created_at",
+            "id",
+        ),
+        include_columns=("status", "user_id", "origin"),
+        predicate=(
+            "((parent_job_id IS NULL) AND ((status)::text = ANY ((ARRAY["
+            "'created'::character varying, "
+            "'processing'::character varying, "
+            "'paused'::character varying, "
+            "'pending_review'::character varying, "
+            "'reviewing'::character varying, "
+            "'waiting'::character varying, "
+            "'waiting_for_reply'::character varying])::text[])))"
+        ),
         unique=False,
         required=False,
     ),

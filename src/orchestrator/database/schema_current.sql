@@ -39954,6 +39954,19 @@ CREATE INDEX idx_jobs_dispatchable ON public.jobs USING btree (priority DESC, cr
 
 
 --
+-- Name: idx_jobs_live_top_level; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_jobs_live_top_level ON public.jobs USING btree (project_id, (
+CASE
+    WHEN ((status)::text = ANY ((ARRAY['pending_review'::character varying, 'waiting_for_reply'::character varying])::text[])) THEN 0
+    WHEN ((status)::text = ANY ((ARRAY['processing'::character varying, 'reviewing'::character varying, 'waiting'::character varying])::text[])) THEN 1
+    WHEN ((status)::text = 'created'::text) THEN 2
+    ELSE 3
+END), created_at DESC, id DESC) INCLUDE (status, user_id, origin) WHERE ((parent_job_id IS NULL) AND ((status)::text = ANY ((ARRAY['created'::character varying, 'processing'::character varying, 'paused'::character varying, 'pending_review'::character varying, 'reviewing'::character varying, 'waiting'::character varying, 'waiting_for_reply'::character varying])::text[])));
+
+
+--
 -- Name: idx_jobs_origin_created; Type: INDEX; Schema: public; Owner: -
 --
 
