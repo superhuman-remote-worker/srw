@@ -4863,9 +4863,9 @@ export class PersistentChatService {
     this._dispatchCompaction(deferred.focus, deferred.boundaryMessageId);
   }
 
-  /** `/done` on a session without an `archive` socket: the owner End path the
-   *  End button uses, which works on both lanes (and asks before stopping a
-   *  busy stateless turn). Stays on the page, like the socket `/done`. */
+  /** `/done`: the owner End path the End button uses, on every session
+   *  (socket or not, both lanes; it asks before stopping a turn in flight).
+   *  Stays on the page. */
   private async _endFromSlashCommand(): Promise<void> {
     try {
       const outcome = await this.endSession();
@@ -4889,25 +4889,13 @@ export class PersistentChatService {
     const queued = this.controlOutbox.filter((item) => item.threadId === threadId);
     if (queued.length === 0) return;
     this.controlOutbox = this.controlOutbox.filter((item) => item.threadId !== threadId);
-    let failed = false;
     for (const item of queued) {
       let requestId: string | undefined;
-      let method: unknown;
       try {
-        const parsed = JSON.parse(item.frame);
-        requestId = parsed?.request_id;
-        method = parsed?.method;
+        requestId = JSON.parse(item.frame)?.request_id;
       } catch {
         requestId = undefined;
       }
-      if (method === 'archive') {
-        // A /done typed before /connection answered: it already said
-        // "Ending session...", so finish it on the End path instead of
-        // contradicting that line.
-        void this._endFromSlashCommand();
-        continue;
-      }
-      failed = true;
       if (requestId) {
         this._settlePendingConfigUpdate(requestId, {
           ok: false,
@@ -4917,7 +4905,7 @@ export class PersistentChatService {
         });
       }
     }
-    if (failed) this.error.set(this.transloco.translate('chat.control.unavailable'));
+    this.error.set(this.transloco.translate('chat.control.unavailable'));
   }
 
   private _settlePendingConfigUpdate(requestId: string, outcome: ConfigUpdateOutcome): boolean {
@@ -7156,14 +7144,12 @@ export class PersistentChatService {
         this.requestCompaction(arg);
         return true;
       case '/done':
-        // The socket verb where one exists (it also syncs the cloud folder
-        // and titles the session); otherwise the owner End path. Announce
-        // only what was actually dispatched.
-        if (this.controlTransport('archive') === 'websocket') {
-          if (this._sendControl({ method: 'archive' })) {
-            this._systemMessage('Ending session...');
-          }
-        } else if (this.threadId() && this._controlPlaneAllowed(this.threadId()!)) {
+        // Always the owner End path, also on a session with an open socket:
+        // `/done` is the user's End, exactly like the End button, and only
+        // the End route records it as one (the legion hides a session its
+        // owner ended, and keeps one the idle timeout ended for a day). The
+        // agent's `archive` socket verb stays for other callers.
+        if (this.threadId() && this._controlPlaneAllowed(this.threadId()!)) {
           this._systemMessage('Ending session...');
           void this._endFromSlashCommand();
         }

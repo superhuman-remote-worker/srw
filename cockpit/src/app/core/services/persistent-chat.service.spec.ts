@@ -5258,11 +5258,23 @@ describe('PersistentChatService — control commands', () => {
     expect(ctx.service.outbox()).toEqual([]);
   });
 
-  it('/done sends archive', async () => {
+  it('/done on an open socket ends through the owner End path, never the archive verb', async () => {
+    // The End route is what records the user's End (the legion hides a
+    // session its owner ended): /done and the End button must do the same.
     const ctx = await readySession();
+    expect(ctx.service.controlTransport('archive')).toBe('websocket');
+    ctx.mockHttp.delete.mockReturnValue(of({ status: 'ending', retirement_disposition: 'ended' }));
+    const stamps = vi.spyOn(ctx.service as any, '_systemMessage');
+
     await ctx.service.sendMessage('/done');
+    await Promise.resolve();
+
+    expect(stamps).toHaveBeenCalledWith('Ending session...');
+    expect(ctx.mockHttp.delete).toHaveBeenCalledTimes(1);
+    expect(ctx.mockHttp.delete.mock.calls[0][0]).toMatch(/\/persistent\/threads\/thread-c$/);
     const sent = ctx.wsInstances[0].send.mock.calls.map((c: any) => JSON.parse(c[0]));
-    expect(sent).toContainEqual({ method: 'archive' });
+    expect(sent.some((frame: any) => frame.method === 'archive')).toBe(false);
+    expect(ctx.service.error()).toBeNull();
   });
 
   it('/undo preserves the pinned legacy WebSocket transport exactly', async () => {
