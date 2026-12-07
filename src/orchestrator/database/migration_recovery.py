@@ -268,4 +268,24 @@ NOTX_RECOVERIES: dict[str, ConcurrentIndexRecovery] = {
         unique=False,
         required=False,
     ),
+    # The session journal's turn-lifecycle frames (the legion read's session
+    # and officer probes, and the chat's snapshot): without it each probe
+    # walks back through an open turn's token frames. The texts are the
+    # catalog's for the index the migration builds. The key texts carry no
+    # sort order, so a same-name ascending index passes; a backward scan of
+    # it serves the same probes.
+    "0598_thread_events_turn_lifecycle_idx.notx.sql": ConcurrentIndexRecovery(
+        index_name="idx_thread_events_turn_lifecycle",
+        table_name="thread_events",
+        access_method="btree",
+        key_definitions=("thread_id", "epoch", "seq"),
+        include_columns=("kind", "created_at"),
+        predicate=(
+            "(kind = ANY (ARRAY['turn.started'::text, 'turn.completed'::text, "
+            "'turn.error'::text, 'turn.interrupted'::text, 'turn.parked'::text, "
+            "'ready'::text]))"
+        ),
+        unique=False,
+        required=False,
+    ),
 }

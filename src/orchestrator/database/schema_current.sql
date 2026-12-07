@@ -40611,6 +40611,13 @@ CREATE UNIQUE INDEX idx_thread_events_thread_epoch_seq ON public.thread_events U
 
 
 --
+-- Name: idx_thread_events_turn_lifecycle; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_thread_events_turn_lifecycle ON public.thread_events USING btree (thread_id, epoch DESC, seq DESC) INCLUDE (kind, created_at) WHERE (kind = ANY (ARRAY['turn.started'::text, 'turn.completed'::text, 'turn.error'::text, 'turn.interrupted'::text, 'turn.parked'::text, 'ready'::text]));
+
+
+--
 -- Name: idx_thread_input_deliveries_reclaim; Type: INDEX; Schema: public; Owner: -
 --
 
