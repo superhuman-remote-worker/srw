@@ -3950,7 +3950,7 @@ describe('PersistentChatService — REST sends', () => {
         since: '2026-12-06T10:12:00+00:00',
         reason_code: 'store_unreachable',
         idle_expires_at: null,
-        next_retry_at: '2026-12-06T10:17:00+00:00',
+        next_retry_at: null,
       };
       const waking = {
         state: 'waking',
@@ -4135,10 +4135,12 @@ describe('PersistentChatService — REST sends', () => {
 
   it('a plain asleep read starts no follower', async () => {
     // Plain asleep changes only on a message or an SSH connection; the send
-    // path already covers the message.
+    // path already covers the message. Asleep since a time: the release has
+    // finished.
     vi.useFakeTimers();
     try {
       const asleep = lifecycleView('suspended');
+      expect(asleep.since).not.toBeNull();
       const ctx = await readAsleepSession('thread-plain-asleep', () => ({
         status: 'suspended',
         container_lifecycle: asleep,
@@ -4147,6 +4149,31 @@ describe('PersistentChatService — REST sends', () => {
       expect(ctx.service.containerLifecycle()).toEqual(asleep);
       await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
       expect(ctx.reads()).toBe(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a read that finds the session falling asleep keeps reading until the release has finished', async () => {
+    // A page left open while the Session falls asleep: the first read that
+    // says suspended lands while the release still runs, and the server
+    // gives no since then. The release's finish, a hold or a give-back
+    // follows without a frame.
+    vi.useFakeTimers();
+    try {
+      const falling = { ...lifecycleView('suspended'), since: null };
+      const asleep = lifecycleView('suspended');
+      let answer: Record<string, unknown> = { status: 'suspended', container_lifecycle: falling };
+      const ctx = await readAsleepSession('thread-falling-asleep', () => answer);
+      expect(ctx.reads()).toBe(1);
+      expect(ctx.service.containerLifecycle()).toEqual(falling);
+
+      answer = { status: 'suspended', container_lifecycle: asleep };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
+      expect(ctx.service.containerLifecycle()).toEqual(asleep);
+      await vi.advanceTimersByTimeAsync(3 * WATCHDOG_INTERVAL_MS);
+      expect(ctx.reads()).toBe(2);
     } finally {
       vi.useRealTimers();
     }
