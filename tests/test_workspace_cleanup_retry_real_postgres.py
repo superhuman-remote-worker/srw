@@ -9,7 +9,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -207,6 +207,39 @@ def _absent_pod_provisioner(db, owner, intent):
     p._core_api.delete_namespaced_service.side_effect = lambda **kwargs: delete(
         "service", **kwargs
     )
+    return p, resources
+
+
+def _lingering_claim_provisioner(db, owner, intent, *, terminating_reads):
+    """``_absent_pod_provisioner`` whose claim outlives its delete.
+
+    As the cluster's protection finalizer does, the deleted claim stays
+    readable with its deletion timestamp set for ``terminating_reads`` more
+    reads, then is gone (the idea of ``LingeringPvcCluster`` in
+    ``tests/test_job_pod_admission_refusal_real_postgres.py``).
+    """
+    p, resources = _absent_pod_provisioner(db, owner, intent)
+    remaining = {"reads": terminating_reads}
+
+    def read(**_kwargs):
+        claim = resources.get("pvc")
+        if claim is None:
+            raise ApiException(status=404)
+        if claim.metadata.deletion_timestamp is not None:
+            if remaining["reads"] == 0:
+                del resources["pvc"]
+                raise ApiException(status=404)
+            remaining["reads"] -= 1
+        return claim
+
+    def delete(**kwargs):
+        claim = resources.get("pvc")
+        assert claim is not None
+        assert kwargs["body"]["preconditions"]["uid"] == claim.metadata.uid
+        claim.metadata.deletion_timestamp = "now"
+
+    p._core_api.read_namespaced_persistent_volume_claim.side_effect = read
+    p._core_api.delete_namespaced_persistent_volume_claim.side_effect = delete
     return p, resources
 
 
@@ -539,6 +572,98 @@ async def test_completed_job_cleanup_replays_captured_generation_after_pod_loss(
     assert saved["result_kind"] == ("settled" if failure is None else None)
     p._core_api.delete_namespaced_pod.assert_not_called()
     p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+
+
+async def _job_end_with_lingering_claim(db, monkeypatch, *, terminating_reads):
+    """A completed job whose Pod is gone and whose claim is still there.
+
+    The setup of ``test_completed_job_cleanup_replays_captured_generation_after_pod_loss``
+    without a failure, except that the claim is kept, and its delete leaves
+    it terminating for ``terminating_reads`` reads.
+    """
+    import orchestrator.main as main
+
+    job, runtime, _reservation, _state = await _create_settled_authoritative_runtime(
+        db,
+        owner_kind="job",
+        scope="workspace_container",
+    )
+    async with db.acquire() as conn:
+        await conn.execute("UPDATE jobs SET status='completed' WHERE id=$1", job)
+    assert await db.record_managed_repository_workspace_process_zero(
+        str(job),
+        owner_kind="job",
+        scope="workspace_container",
+        provisioner="k8s",
+        runtime_incarnation=runtime,
+    )
+    intent = await _capture(
+        db, job, runtime, owner_kind="job", pvc=uuid4(), service=uuid4()
+    )
+    p, resources = _lingering_claim_provisioner(
+        db,
+        WorkspaceOwner.job(str(job)),
+        intent,
+        terminating_reads=terminating_reads,
+    )
+    sleep = AsyncMock()
+    monkeypatch.setattr(container_provisioner_module.asyncio, "sleep", sleep)
+    # The Pod is gone, so no quiesce may be tried; the fake proves it.
+    quiesce = AsyncMock()
+    monkeypatch.setattr(container_provisioner_module, "quiesce_job_workspace", quiesce)
+    monkeypatch.setattr(main.app.state.resources, "postgres_db", db)
+    monkeypatch.setattr(container_provisioner_module, "container_provisioner", p)
+    return job, intent, p, resources, sleep, quiesce
+
+
+async def _intent_result(db, job):
+    async with db.acquire() as conn:
+        return await conn.fetchrow(
+            "SELECT id,result_kind FROM managed_repository_workspace_cleanup_intents WHERE owner_id=$1",
+            job,
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_job_end_waits_out_the_claim_it_just_deleted(db, monkeypatch):
+    job, intent, p, resources, sleep, quiesce = await _job_end_with_lingering_claim(
+        db, monkeypatch, terminating_reads=2
+    )
+
+    actions = await control_seams.archive_and_cleanup_workspace(str(job))
+
+    assert actions == ["k8s workspace released"]
+    assert resources == {}
+    saved = await _intent_result(db, job)
+    assert saved["id"] == intent["id"]
+    assert saved["result_kind"] == "settled"
+    p._core_api.delete_namespaced_persistent_volume_claim.assert_called_once()
+    p._core_api.delete_namespaced_service.assert_called_once()
+    assert sleep.await_args_list == [((0.5,),)] * 2
+    quiesce.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_a_claim_still_terminating_after_the_wait_leaves_the_cleanup_retryable(
+    db, monkeypatch
+):
+    job, intent, p, resources, sleep, quiesce = await _job_end_with_lingering_claim(
+        db, monkeypatch, terminating_reads=1000
+    )
+
+    with pytest.raises(RuntimeError, match="exact teardown is incomplete"):
+        await control_seams.archive_and_cleanup_workspace(str(job))
+
+    saved = await _intent_result(db, job)
+    assert saved["id"] == intent["id"]
+    assert saved["result_kind"] is None
+    assert resources["pvc"].metadata.deletion_timestamp is not None
+    assert "service" in resources
+    p._core_api.delete_namespaced_persistent_volume_claim.assert_called_once()
+    p._core_api.delete_namespaced_service.assert_not_called()
+    assert sleep.await_count == 20
+    assert sleep.await_args_list == [((0.5,),)] * 20
+    quiesce.assert_not_awaited()
 
 
 @pytest.mark.asyncio

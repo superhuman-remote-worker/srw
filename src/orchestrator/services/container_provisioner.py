@@ -20,6 +20,7 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 from collections.abc import Mapping
@@ -360,6 +361,12 @@ class SharedResourceDeletionOutcome:
 _SHARED_RESOURCE_ABSENT = SharedResourceDeletionOutcome("captured_absent")
 _SHARED_RESOURCE_REPLACED = SharedResourceDeletionOutcome("replacement_present")
 _SHARED_RESOURCE_REFUSED = SharedResourceDeletionOutcome("refused")
+
+# A terminal reclaim waits this long for the claim it has just deleted to be
+# gone; the cluster's protection finalizer keeps it a moment after its delete.
+# Owner decision; k3d: claim gone < 1 s after its delete.
+_TERMINAL_PVC_ABSENCE_WAIT_SECONDS: float = 10.0
+_TERMINAL_PVC_ABSENCE_POLL_SECONDS: float = 0.5
 
 
 @dataclass(frozen=True)
@@ -9751,6 +9758,7 @@ class ContainerProvisioner:
                     _pvc_name_for(owner),
                     expected_owner=owner,
                     expected_uid=str(pvc_uid),
+                    wait_for_absence_seconds=_TERMINAL_PVC_ABSENCE_WAIT_SECONDS,
                 )
                 pvc_absent = pvc_outcome.captured_absent
             if not pvc_absent or not await self._cleanup_claim_is_current(
@@ -15883,13 +15891,22 @@ class ContainerProvisioner:
         *,
         expected_owner: WorkspaceOwner | None = None,
         expected_uid: str | None = None,
+        wait_for_absence_seconds: float = 0.0,
     ) -> SharedResourceDeletionOutcome:
-        """Delete an exact PVC without equating replacement with absence."""
+        """Delete an exact PVC without equating replacement with absence.
+
+        With ``wait_for_absence_seconds`` and an owner, a claim this call has
+        just deleted that is still terminating (the same UID with a deletion
+        timestamp) is read again every ``_TERMINAL_PVC_ABSENCE_POLL_SECONDS``,
+        a counted number of times, until it is gone. Only a 404 counts as
+        absent: a terminating claim may still be mounted.
+        """
         if not self._k8s_available:
             return _SHARED_RESOURCE_REFUSED
 
         claim_uid: str | None = None
         if expected_owner is not None:
+            claim = None
             try:
                 claim = await self._bounded_kubernetes_call(
                     self._core_api.read_namespaced_persistent_volume_claim,
@@ -15912,6 +15929,19 @@ class ContainerProvisioner:
             except Exception as error:
                 if getattr(error, "status", None) == 404:
                     return _SHARED_RESOURCE_ABSENT
+                metadata = getattr(claim, "metadata", None)
+                if (
+                    expected_uid is not None
+                    and getattr(metadata, "uid", None) == expected_uid
+                    and getattr(metadata, "deletion_timestamp", None) is not None
+                ):
+                    logger.info(
+                        "Workspace PVC %s (UID %s) is already being deleted; "
+                        "its clean-up is checked again later",
+                        pvc_name,
+                        expected_uid,
+                    )
+                    return _SHARED_RESOURCE_REFUSED
                 logger.error(
                     "Refusing stateless PVC cleanup for %s %s: %s",
                     expected_owner.kind,
@@ -15943,6 +15973,48 @@ class ContainerProvisioner:
                         logger.info("PVC deleted: %s", pvc_name)
                         return _SHARED_RESOURCE_ABSENT
                 else:
+                    current = getattr(current_claim, "metadata", None)
+                    if (
+                        wait_for_absence_seconds > 0
+                        and getattr(current, "uid", None) == claim_uid
+                        and getattr(current, "deletion_timestamp", None) is not None
+                    ):
+                        # Counted polls, never a clock: the caller holds the
+                        # owner's guard and a DB connection meanwhile.
+                        polls = math.ceil(
+                            wait_for_absence_seconds
+                            / _TERMINAL_PVC_ABSENCE_POLL_SECONDS
+                        )
+                        for _poll in range(polls):
+                            await asyncio.sleep(_TERMINAL_PVC_ABSENCE_POLL_SECONDS)
+                            try:
+                                current = getattr(
+                                    await self._bounded_kubernetes_call(
+                                        self._core_api.read_namespaced_persistent_volume_claim,
+                                        name=pvc_name,
+                                        namespace=self._namespace,
+                                    ),
+                                    "metadata",
+                                    None,
+                                )
+                            except Exception as error:
+                                if getattr(error, "status", None) == 404:
+                                    logger.info("PVC deleted: %s", pvc_name)
+                                    return _SHARED_RESOURCE_ABSENT
+                                return _SHARED_RESOURCE_REFUSED
+                            if getattr(current, "uid", None) != claim_uid:
+                                return _SHARED_RESOURCE_REPLACED
+                            if getattr(current, "deletion_timestamp", None) is None:
+                                return _SHARED_RESOURCE_REFUSED
+                        logger.warning(
+                            "Workspace PVC %s (UID %s) is still being deleted "
+                            "%.0f seconds after its delete; its clean-up "
+                            "finishes later",
+                            pvc_name,
+                            claim_uid,
+                            wait_for_absence_seconds,
+                        )
+                        return _SHARED_RESOURCE_REFUSED
                     try:
                         current_uid = self._require_stateless_pvc_identity(
                             current_claim,

@@ -4,7 +4,10 @@ import logging
 import json
 import asyncio
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import asyncpg
@@ -12,6 +15,8 @@ import pytest
 import pytest_asyncio
 
 from orchestrator.database.migrate import run_migrations
+from orchestrator.services import container_provisioner as container_provisioner_module
+from orchestrator.services import thread_retirement
 from orchestrator.services.completion_effects import (
     CompletionEffectDependencies,
     replay_cancelled_container_completion_teardown,
@@ -29,9 +34,11 @@ from tests.test_vm_workspace_recovery_real_postgres import (
     prepare_checkpoint_rows,
     insert_recovery,
 )
+from tests.test_job_end_snapshot_hold_real_postgres import teardown_dependencies
 from tests.test_workspace_cleanup_retry_real_postgres import (
     _absent_pod_provisioner,
     _capture,
+    _lingering_claim_provisioner,
 )
 
 pg_dsn = lifecycle.pg_dsn
@@ -222,6 +229,132 @@ async def test_normal_cancel_settle_replays_exact_pending_completion_parent(db):
     assert await db.stateless_cancel_cleanup_pending(str(job)) is False
 
     assert await db.prepare_stateless_job_for_delete(str(job)) is True
+    assert await db.delete_job(str(job), prepared_stateless=True) is True
+    assert await db.get_job(str(job)) is None
+
+
+async def _completed_job_with_live_claim(db, monkeypatch):
+    """The first half of ``_stranded_completion_parent`` for a completed job.
+
+    The job's Pod is gone and its claim is still there; the claim's delete
+    leaves it terminating for two reads, as the cluster's protection
+    finalizer does. The archive is the real
+    ``thread_retirement.archive_and_cleanup_workspace``.
+    """
+    (
+        job,
+        runtime,
+        _creation,
+        _state,
+    ) = await lifecycle._create_settled_authoritative_runtime(
+        db, owner_kind="job", scope="workspace_container"
+    )
+    async with db.acquire() as conn:
+        await conn.execute(
+            "UPDATE jobs SET status='completed',execution_lane='stateless' WHERE id=$1",
+            job,
+        )
+        await conn.execute(
+            "INSERT INTO run_queue(unit_id,unit_kind,state,lease_token,max_attempts) "
+            "VALUES($1,'worker_batch','done',5,5)",
+            job,
+        )
+    await prepare_checkpoint_rows(db, job, checkpoint_count=2)
+    assert await db.record_managed_repository_workspace_process_zero(
+        str(job),
+        owner_kind="job",
+        scope="workspace_container",
+        provisioner="k8s",
+        runtime_incarnation=runtime,
+    )
+    intent = await _capture(
+        db, job, runtime, owner_kind="job", pvc=uuid4(), service=uuid4()
+    )
+    provisioner, physical = _lingering_claim_provisioner(
+        db, WorkspaceOwner.job(str(job)), intent, terminating_reads=2
+    )
+    # No test here reaches a live Pod; the fake proves no quiesce is tried.
+    quiesce = AsyncMock()
+    monkeypatch.setattr(container_provisioner_module, "quiesce_job_workspace", quiesce)
+    sleep = AsyncMock()
+    monkeypatch.setattr(container_provisioner_module.asyncio, "sleep", sleep)
+    retirement = await teardown_dependencies(
+        db, SimpleNamespace(provisioner=provisioner)
+    )
+    dependencies = CompletionEffectDependencies(
+        store=db,
+        container_provisioner=provisioner,
+        vm_provisioner=None,
+        get_container_context=retirement.get_container_context,
+        get_vm_context=retirement.get_vm_context,
+        archive_and_cleanup_workspace=partial(
+            thread_retirement.archive_and_cleanup_workspace,
+            dependencies=retirement,
+        ),
+        s36_exact_absence_timeout_seconds=lambda: 1.0,
+        logger=logging.getLogger(__name__),
+        recovery_store=VMWorkspaceRecoveryStore(db),
+    )
+    return job, intent, dependencies, provisioner, physical, quiesce
+
+
+@pytest.mark.asyncio
+async def test_a_job_end_that_meets_its_terminating_claim_completes_its_admission_and_the_job_can_be_deleted(
+    db, monkeypatch
+):
+    (
+        job,
+        intent,
+        dependencies,
+        provisioner,
+        physical,
+        quiesce,
+    ) = await _completed_job_with_live_claim(db, monkeypatch)
+    async with db.acquire() as conn:
+        admitted = json.loads(
+            await conn.fetchval(
+                "SELECT lifecycle_fingerprint FROM "
+                "managed_repository_workspace_cleanup_intents WHERE id=$1",
+                intent["id"],
+            )
+        )
+    # The status write's trigger admitted the intent the teardown settles.
+    assert admitted["admitted_by"] == "terminal_owner_transition"
+
+    result = await run_completion_workspace_teardown(
+        str(job), None, dependencies=dependencies
+    )
+
+    assert result["teardown_disposition"] == "completed"
+    assert result["actions"] == ["k8s workspace released"]
+    assert physical == {}
+    assert (
+        provisioner._core_api.delete_namespaced_persistent_volume_claim.call_count == 1
+    )
+    assert provisioner._core_api.delete_namespaced_service.call_count == 1
+    quiesce.assert_not_awaited()
+    async with db.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT result_kind FROM managed_repository_workspace_cleanup_intents "
+                "WHERE id=$1",
+                intent["id"],
+            )
+            == "settled"
+        )
+        legacy = await conn.fetchrow(
+            "SELECT * FROM vm_workspace_cleanup_admissions "
+            "WHERE owner_kind='job' AND owner_id=$1",
+            job,
+        )
+    assert legacy["source"] == "completion_workspace_teardown"
+    assert legacy["pvc_uid"] is None
+    assert legacy["parent_admission_id"] is None
+    assert legacy["completed_at"] is not None
+    assert legacy["outcome"] == "completed"
+
+    assert await db.prepare_stateless_job_for_delete(str(job)) is True
+    assert await checkpoint_row_counts(db, job) == (0, 0, 0)
     assert await db.delete_job(str(job), prepared_stateless=True) is True
     assert await db.get_job(str(job)) is None
 
