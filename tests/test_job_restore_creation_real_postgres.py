@@ -446,11 +446,12 @@ async def cut_off(db, w, extract, *, after):
     return created, cut_off
 
 
-async def cut_off_and_continue(db, w, *, after, lease):
+async def cut_off_and_continue(db, w, *, after, lease, between=None):
     """Cut the first restore's creation at ``after``, then continue it on a
     second service, as a restarted orchestrator would. ``lease`` says whether
     the cut-off reservation's lease is still running or ran out before the
-    continuation."""
+    continuation. ``between`` is called after the cut, before the
+    continuation (what changed while the orchestrator was down)."""
     extract = FakeExtract(db)
     created, cut_off_reservation = await cut_off(db, w, extract, after=after)
     if lease == "expired":
@@ -462,6 +463,8 @@ async def cut_off_and_continue(db, w, *, after, lease):
             "expires_at=now() - interval '1 second' WHERE id=$1",
             cut_off_reservation["id"],
         )
+    if between is not None:
+        between()
 
     # The restarted orchestrator's restore continues the same reservation and
     # takes over the Pod the cut-off creation had made.
@@ -515,6 +518,25 @@ async def test_a_creation_cut_off_after_the_bind_is_continued(db, monkeypatch):
     # re-enters it.
     w = await released_job(db, monkeypatch)
     await cut_off_and_continue(db, w, after="bound", lease="running")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after", ["created", "bound"])
+async def test_a_job_restore_creation_cut_off_keeps_its_plan_after_the_setting_changed(
+    db, monkeypatch, after
+):
+    """Volumes were turned on while the orchestrator was down. The restore
+    that continues the cut-off creation plans it as before, without a volume
+    as the released Pod had none, so its reservation takes it back."""
+    w = await released_job(db, monkeypatch)
+
+    def volumes_on():
+        w.provisioner._pvc_enabled = True
+
+    await cut_off_and_continue(db, w, after=after, lease="running", between=volumes_on)
+
+    assert "pvc" not in w.cluster.resources
+    w.provisioner._core_api.create_namespaced_persistent_volume_claim.assert_not_called()
 
 
 @pytest.mark.asyncio

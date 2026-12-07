@@ -797,6 +797,130 @@ async def test_a_job_that_got_a_new_pod_after_its_pod_was_let_go_is_kept_before_
 
 
 @pytest.mark.asyncio
+async def test_a_cleanup_intent_is_read_by_its_id_only_for_its_owner(db):
+    owner, runtime, _successor, _p, intent = await let_go_then_new_pod(
+        db, "deleted", new_pod=False
+    )
+    let_go_intent = await db.get_managed_repository_workspace_cleanup_intent(
+        owner.id,
+        owner_kind="job",
+        scope="workspace_container",
+        runtime_incarnation=runtime,
+    )
+    assert let_go_intent["id"] == intent["id"]
+    read = db.get_managed_repository_workspace_cleanup_intent_by_id
+    intent_id = str(intent["id"])
+
+    assert (
+        await read(
+            intent_id, owner_id=owner.id, owner_kind="job", scope="workspace_container"
+        )
+        == let_go_intent
+    )
+    assert (
+        await read(
+            intent_id,
+            owner_id=str(uuid4()),
+            owner_kind="job",
+            scope="workspace_container",
+        )
+        is None
+    )
+    assert (
+        await read(
+            intent_id,
+            owner_id=owner.id,
+            owner_kind="thread",
+            scope="workspace_container",
+        )
+        is None
+    )
+    assert (
+        await read(intent_id, owner_id=owner.id, owner_kind="job", scope="ide") is None
+    )
+    assert (
+        await read(
+            "not-a-uuid",
+            owner_id=owner.id,
+            owner_kind="job",
+            scope="workspace_container",
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_let_go_job_with_a_volume_is_re_created_on_it(db):
+    """The idle Pod release kept the job's claim; volumes are off. The next
+    creation's plan takes the claim back: the setting does not decide for a
+    workspace that comes back."""
+    owner, runtime, _successor, p, _intent = await let_go_then_new_pod(
+        db, "deleted", new_pod=False
+    )
+    let_go_intent = await db.get_managed_repository_workspace_cleanup_intent(
+        owner.id,
+        owner_kind="job",
+        scope="workspace_container",
+        runtime_incarnation=runtime,
+    )
+    assert let_go_intent["resource_policy"] == "preserve"
+    assert let_go_intent["result_kind"] == "settled"
+    assert let_go_intent["pvc_uid"] is not None
+    workspace = (await recovery.current_job(db, owner.id))["context"][
+        "workspace_container"
+    ]
+    assert workspace["status"] == "deleted"
+    assert workspace["_runtime_incarnation"] == runtime
+    p._pvc_enabled = False
+
+    assert (
+        await p._recreated_workspace_volume(
+            owner,
+            operation_kind="create",
+            stateless_creation_generation=None,
+            operation_id=None,
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_job_whose_workspace_was_reclaimed_follows_the_setting(db):
+    """Cancel reclaimed the job's workspace: what comes after is new, so the
+    setting decides."""
+    _original, owner, runtime = await recovery.cleanup_job(db)
+    p, _ = recovery.terminal_pod_api(db, owner, runtime)
+    await end_job(db, owner, "cancelled")
+    await settle_terminal(
+        db, UUID(owner.id), runtime, p.workspace_cleanup_location(owner)
+    )
+    reclaimed = await db.get_managed_repository_workspace_cleanup_intent(
+        owner.id,
+        owner_kind="job",
+        scope="workspace_container",
+        runtime_incarnation=runtime,
+    )
+    assert reclaimed["resource_policy"] == "terminal_reclaim"
+    assert reclaimed["result_kind"] == "settled"
+    # The record still names the reclaimed Pod: its terminal reclaim is
+    # what answers.
+    workspace = (await recovery.current_job(db, owner.id))["context"][
+        "workspace_container"
+    ]
+    assert workspace["_runtime_incarnation"] == runtime
+
+    assert (
+        await p._recreated_workspace_volume(
+            owner,
+            operation_kind="create",
+            stateless_creation_generation=None,
+            operation_id=None,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
 async def test_an_unfinished_job_whose_new_pod_is_being_created_is_kept(db):
     # The guard's last clause answers here: the creation in flight hides the
     # workspace projection from the current-runtime read, and the let-go

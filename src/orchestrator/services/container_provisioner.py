@@ -1061,31 +1061,53 @@ def _log_session_restore_refused_for_volume_kind(
         )
 
 
-def _log_recovery_refused_for_volume_setting(
+def _log_recovery_refused_for_volume_kind(
     owner: WorkspaceOwner, *, volumes_on: bool
 ) -> None:
-    """Say why a held workspace's recovery creation is refused: the
-    installation's volume setting is not the one its dead runtime had.
+    """Say why a held workspace's recovery creation is refused: its last
+    Pod's kind of storage is not the one the creation was planned with.
 
-    ``volumes_on`` is the creation plan's ``pvc.enabled``; the dead runtime
-    had the other shape.
+    The plan takes the retained storage's kind, so this happens only when
+    the saved workspace changed while the creation was being planned.
+    ``volumes_on`` is the creation plan's ``pvc.enabled``; the last Pod had
+    the other kind.
     """
     if volumes_on:
         logger.error(
             "Recovery of the workspace of %s %s refused before anything was "
-            "created: it had no volume and workspace.pvcEnabled is now true. "
-            "Set workspace.pvcEnabled back to false, or cancel it.",
+            "created: its last Pod had no volume, but this creation was "
+            "planned with one. The saved workspace changed while the creation "
+            "was being planned.",
             owner.kind,
             owner.id,
         )
     else:
         logger.error(
             "Recovery of the workspace of %s %s refused before anything was "
-            "created: it had a volume and workspace.pvcEnabled is now false. "
-            "Set workspace.pvcEnabled back to true, or cancel it.",
+            "created: its last Pod had a volume, but this creation was "
+            "planned without one. The saved workspace changed while the "
+            "creation was being planned.",
             owner.kind,
             owner.id,
         )
+
+
+def _saved_volume_of_cleanup(intent: Any) -> bool | None:
+    """Whether the Pod a cleanup let go had a volume claim, or None.
+
+    Only a cleanup that counts answers: a settled ``preserve``, which kept
+    the workspace for its next Pod. A ``terminal_reclaim`` (the workspace is
+    gone, so what comes next is new), an unsettled or a superseded cleanup,
+    or none at all answers None.
+    """
+    if (
+        not isinstance(intent, Mapping)
+        or intent.get("resource_policy") != "preserve"
+        or intent.get("result_kind") != "settled"
+        or intent.get("settled_at") is None
+    ):
+        return None
+    return intent.get("pvc_uid") is not None
 
 
 # A workspace PVC grown because its disk was full records the size it had. A
@@ -1801,10 +1823,27 @@ class ContainerProvisioner:
         creation is open, so a re-entry computes the same plan digest.
 
         A Session's restore reads its predecessor; a Session's create reads
-        its binding, or without one its retained initial creation. Every
-        other creation answers None (jobs follow the setting). A read that
-        raises is not caught: nothing is reserved yet.
+        its binding, or without one its retained initial creation.
+
+        A job's restore reads the settled suspension its ``operation_id``
+        names. A job's create reads, for a held job (``recovery_cleanup``),
+        the retained storage its Resume checked, and otherwise the cleanup
+        of the Pod its record still names (an idle release, the 24-hour Pod
+        release, a lifecycle give-up). Only a cleanup that counts (a settled
+        ``preserve``) answers: after a ``terminal_reclaim`` the workspace is
+        gone and what comes next is new. A job's record names a new Pod from
+        the creation's ``created`` write on, so its own cleanup no longer
+        answers there; nothing re-enters a job's create in that window (the
+        dispatcher waits on ``created``; a v1 startup is continued by
+        :meth:`continue_job_workspace_creation` from its receipt).
+
+        Every other creation answers None. A read that raises is not caught:
+        nothing is reserved yet.
         """
+        if owner.kind == "job":
+            return await self._recreated_job_workspace_volume(
+                owner, operation_kind=operation_kind, operation_id=operation_id
+            )
         del operation_id  # A Session's generation names what it brings back.
         if owner.kind != "session" or stateless_creation_generation is None:
             return None
@@ -1854,6 +1893,68 @@ class ContainerProvisioner:
         if retained is None:
             return None
         return retained["pvc_uid"] is not None
+
+    async def _recreated_job_workspace_volume(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        operation_kind: str,
+        operation_id: str | None,
+    ) -> bool | None:
+        """The job rules of :meth:`_recreated_workspace_volume`."""
+        if operation_kind == "restore":
+            if operation_id is None:
+                return None
+            read_intent = getattr(
+                self._db, "get_managed_repository_workspace_cleanup_intent_by_id", None
+            )
+            if not callable(read_intent):
+                return None
+            return _saved_volume_of_cleanup(
+                await read_intent(
+                    operation_id,
+                    owner_id=owner.id,
+                    owner_kind="job",
+                    scope="workspace_container",
+                )
+            )
+        if operation_kind != "create":
+            return None
+        read_job = getattr(self._db, "get_job", None)
+        if not callable(read_job):
+            return None
+        context = (await read_job(owner.id) or {}).get("context") or {}
+        if isinstance(context, str):
+            context = json.loads(context)
+        workspace = (
+            context.get("workspace_container") if isinstance(context, Mapping) else None
+        )
+        if not isinstance(workspace, Mapping):
+            return None
+        if "recovery_cleanup" in workspace:
+            read_storage = getattr(self._db, "get_workspace_recovery_storage", None)
+            if not callable(read_storage):
+                return None
+            storage = await read_storage(owner.id)
+            if storage is None:
+                return None
+            return storage["pvc_uid"] is not None
+        runtime = workspace.get(WORKSPACE_RUNTIME_INCARNATION_KEY)
+        if not runtime:
+            return None
+        read_intent = getattr(
+            self._db, "get_managed_repository_workspace_cleanup_intent", None
+        )
+        if not callable(read_intent):
+            return None
+        return _saved_volume_of_cleanup(
+            await read_intent(
+                owner.id,
+                owner_kind="job",
+                scope="workspace_container",
+                runtime_incarnation=str(runtime),
+            )
+        )
 
     async def _ide_creation_plan(
         self,
@@ -3671,8 +3772,14 @@ class ContainerProvisioner:
                     memory_limit="4Gi",
                     image=None,
                 )
+                # The claim is recorded before the Pod is created, so the
+                # receipt says whether the plan had one, whatever
+                # workspace.pvcEnabled says now.
                 plan = await self._workspace_creation_plan(
-                    owner, profile=profile, stateless_creation_generation=None
+                    owner,
+                    profile=profile,
+                    stateless_creation_generation=None,
+                    pvc_enabled=receipt.get("pvc_uid") is not None,
                 )
                 if plan["digest"] != receipt["desired_manifest_digest"]:
                     return False
@@ -3783,14 +3890,17 @@ class ContainerProvisioner:
             if "recovery_cleanup" in previous_workspace:
                 retained = await self._db.get_workspace_recovery_storage(owner.id)
                 # A runtime with a claim gets it back exactly; one that never
-                # had a claim (an emptyDir home) gets a new Pod without one.
+                # had a claim (an emptyDir home) gets a new Pod without one,
+                # whatever workspace.pvcEnabled says now.
                 if retained is None or "_operator_pause_hold" in previous_context:
                     return False
+                # The plan took the retained storage's kind
+                # (_recreated_workspace_volume), so this comparison is a race
+                # check: it fails only when the retained storage changed
+                # between the plan and this guarded re-read.
                 volumes_on = bool((_creation_plan.get("pvc") or {}).get("enabled"))
                 if volumes_on != (retained["pvc_uid"] is not None):
-                    _log_recovery_refused_for_volume_setting(
-                        owner, volumes_on=volumes_on
-                    )
+                    _log_recovery_refused_for_volume_kind(owner, volumes_on=volumes_on)
                     return False
                 if not await self.validate_workspace_recovery_storage(owner.id):
                     return False
@@ -3952,7 +4062,7 @@ class ContainerProvisioner:
 
         # Workspace storage (Branch a): PVC-backed for BOTH owner kinds when
         # the plan says so (WORKSPACE_PVC_ENABLED for a new workspace; a
-        # Session brought back keeps the kind it was saved with) — the volume
+        # Session or job brought back keeps the kind it was saved with) — the volume
         # is named by the owner UUID, survives pod crashes, and reattaches by
         # that deterministic name on recreate
         # (drift recovery, suspend/restore, give_up all funnel back through
@@ -9452,10 +9562,11 @@ class ContainerProvisioner:
         if location.get("namespace") != self._namespace:
             return False
         if source["pvc_uid"] is None:
-            # The runtime never had a claim: its home went with its Pod, and
-            # so does the next one's. An install that now creates claims would
-            # hand this job a volume it never had, so it stays refused.
-            return not self._pvc_enabled
+            # The runtime never had a claim: its home went with its Pod. The
+            # recovery creation follows it (_recreated_workspace_volume): the
+            # next Pod has no claim either, whatever workspace.pvcEnabled
+            # says now, so there is nothing more to check.
+            return True
         owner = WorkspaceOwner.job(job_id)
         try:
             pvc = await self._bounded_kubernetes_call(

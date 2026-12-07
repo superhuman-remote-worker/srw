@@ -23471,6 +23471,33 @@ class PostgresDB:
             )
         return dict(row) if row is not None else None
 
+    async def get_managed_repository_workspace_cleanup_intent_by_id(
+        self, intent_id: str, *, owner_id: str, owner_kind: str, scope: str
+    ) -> dict[str, Any] | None:
+        """One cleanup intent by its id, only when it is this owner's in
+        ``scope``; another owner's intent, or one of another scope, is None."""
+        if owner_kind not in {"job", "thread"} or scope not in {
+            "workspace_container",
+            "ide",
+        }:
+            return None
+        try:
+            intent_uuid = UUID(str(intent_id))
+            owner_uuid = UUID(str(owner_id))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM managed_repository_workspace_cleanup_intents "
+                "WHERE id = $1 AND owner_kind = $2 AND owner_id = $3 "
+                "AND scope = $4",
+                intent_uuid,
+                owner_kind,
+                owner_uuid,
+                scope,
+            )
+        return dict(row) if row is not None else None
+
     async def list_pending_managed_repository_workspace_cleanup_intents(
         self,
         *,

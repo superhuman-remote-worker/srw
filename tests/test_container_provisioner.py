@@ -3393,6 +3393,91 @@ class _SavedWorkspaceDB:
         return self.retained
 
 
+_SAVED_JOB = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+_SAVED_RUNTIME = "44444444-5555-4666-8777-888888888888"
+_SAVED_SUSPENSION = "55555555-6666-4777-8888-999999999999"
+_HELD_JOB_WORKSPACE = {
+    "status": "deleted",
+    "provisioner": "k8s",
+    "_runtime_incarnation": _SAVED_RUNTIME,
+    "recovery_cleanup": {"phase": "settled"},
+}
+_LET_GO_JOB_WORKSPACE = {
+    "status": "deleted",
+    "provisioner": "k8s",
+    "_runtime_incarnation": _SAVED_RUNTIME,
+}
+_SUSPENSION_READ = (
+    "intent_by_id",
+    _SAVED_SUSPENSION,
+    _SAVED_JOB,
+    "job",
+    "workspace_container",
+)
+_JOB_READ = ("job", _SAVED_JOB)
+_RECOVERY_STORAGE_READ = ("recovery_storage", _SAVED_JOB)
+_LET_GO_INTENT_READ = (
+    "intent",
+    _SAVED_JOB,
+    "job",
+    "workspace_container",
+    _SAVED_RUNTIME,
+)
+
+
+def _cleanup_intent(*, pvc_uid, policy="preserve", settled=True):
+    """A cleanup intent's fields that say whether it counts."""
+    return {
+        "resource_policy": policy,
+        "result_kind": "settled" if settled else None,
+        "settled_at": "2026-12-07T00:00:00+00:00" if settled else None,
+        "pvc_uid": pvc_uid,
+    }
+
+
+class _SavedJobWorkspaceDB:
+    """The records a job's saved workspace is read from."""
+
+    def __init__(
+        self, *, intent=None, workspace=None, storage=None, context_as_text=False
+    ):
+        context = {} if workspace is None else {"workspace_container": workspace}
+        self.job = {
+            "id": _SAVED_JOB,
+            "status": "paused",
+            "context": json.dumps(context) if context_as_text else context,
+        }
+        self.intent = intent
+        self.storage = storage
+        self.reads = []
+
+    async def get_managed_repository_workspace_cleanup_intent_by_id(
+        self, intent_id, *, owner_id, owner_kind, scope
+    ):
+        self.reads.append(("intent_by_id", intent_id, owner_id, owner_kind, scope))
+        return self.intent
+
+    async def get_job(self, job_id):
+        self.reads.append(("job", job_id))
+        return self.job
+
+    async def get_workspace_recovery_storage(self, job_id):
+        self.reads.append(("recovery_storage", job_id))
+        return self.storage
+
+    async def get_managed_repository_workspace_cleanup_intent(
+        self,
+        owner_id,
+        *,
+        owner_kind,
+        scope,
+        runtime_incarnation,
+        intent_generation=None,
+    ):
+        self.reads.append(("intent", owner_id, owner_kind, scope, runtime_incarnation))
+        return self.intent
+
+
 class TestRecreatedWorkspaceVolume:
     """A workspace that is brought back gets the kind of storage it was saved
     with; workspace.pvcEnabled decides only for a new workspace."""
@@ -3613,6 +3698,197 @@ class TestRecreatedWorkspaceVolume:
         assert answer is expected
         if expected is not None and operation_kind == "restore":
             assert store.reads == [("predecessor", _SAVED_THREAD, _SAVED_GENERATION)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("operation_kind", "operation_id", "db", "expected", "reads"),
+        [
+            pytest.param(
+                "restore",
+                _SAVED_SUSPENSION,
+                lambda: _SavedJobWorkspaceDB(
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID)
+                ),
+                True,
+                [_SUSPENSION_READ],
+                id="restore-suspension-with-a-volume",
+            ),
+            pytest.param(
+                "restore",
+                _SAVED_SUSPENSION,
+                lambda: _SavedJobWorkspaceDB(intent=_cleanup_intent(pvc_uid=None)),
+                False,
+                [_SUSPENSION_READ],
+                id="restore-suspension-without-a-volume",
+            ),
+            pytest.param(
+                "restore",
+                _SAVED_SUSPENSION,
+                lambda: _SavedJobWorkspaceDB(
+                    intent=_cleanup_intent(
+                        pvc_uid=_TEST_RESOURCE_UID, policy="terminal_reclaim"
+                    )
+                ),
+                None,
+                [_SUSPENSION_READ],
+                id="restore-terminal-reclaim",
+            ),
+            pytest.param(
+                "restore",
+                _SAVED_SUSPENSION,
+                lambda: _SavedJobWorkspaceDB(
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID, settled=False)
+                ),
+                None,
+                [_SUSPENSION_READ],
+                id="restore-unsettled",
+            ),
+            pytest.param(
+                "restore",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID)
+                ),
+                None,
+                [],
+                id="restore-without-an-operation",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_HELD_JOB_WORKSPACE,
+                    storage={"pvc_uid": _TEST_RESOURCE_UID},
+                ),
+                True,
+                [_JOB_READ, _RECOVERY_STORAGE_READ],
+                id="recovery-with-a-volume",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_HELD_JOB_WORKSPACE, storage={"pvc_uid": None}
+                ),
+                False,
+                [_JOB_READ, _RECOVERY_STORAGE_READ],
+                id="recovery-without-a-volume",
+            ),
+            pytest.param(
+                "create",
+                None,
+                # The held runtime's own cleanup counts, but a recovery
+                # follows its retained storage only.
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_HELD_JOB_WORKSPACE,
+                    storage=None,
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID),
+                ),
+                None,
+                [_JOB_READ, _RECOVERY_STORAGE_READ],
+                id="recovery-without-retained-storage",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_LET_GO_JOB_WORKSPACE,
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID),
+                    context_as_text=True,
+                ),
+                True,
+                [_JOB_READ, _LET_GO_INTENT_READ],
+                id="let-go-with-a-volume",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_LET_GO_JOB_WORKSPACE,
+                    intent=_cleanup_intent(pvc_uid=None),
+                ),
+                False,
+                [_JOB_READ, _LET_GO_INTENT_READ],
+                id="let-go-without-a-volume",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace=_LET_GO_JOB_WORKSPACE,
+                    intent=_cleanup_intent(
+                        pvc_uid=_TEST_RESOURCE_UID, policy="terminal_reclaim"
+                    ),
+                ),
+                None,
+                [_JOB_READ, _LET_GO_INTENT_READ],
+                id="let-go-terminal-reclaim",
+            ),
+            pytest.param(
+                "create",
+                None,
+                lambda: _SavedJobWorkspaceDB(
+                    workspace={"status": "deleted", "provisioner": "k8s"},
+                    intent=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID),
+                ),
+                None,
+                [_JOB_READ],
+                id="no-runtime",
+            ),
+            pytest.param(
+                "create",
+                None,
+                SimpleNamespace,
+                None,
+                None,
+                id="a-store-without-these-reads",
+            ),
+        ],
+    )
+    async def test_a_job_re_creation_follows_its_saved_workspace(
+        self, monkeypatch, operation_kind, operation_id, db, expected, reads
+    ):
+        store = db()
+        provisioner = self._provisioner(monkeypatch, pvc_enabled=False, db=store)
+        answer = await provisioner._recreated_workspace_volume(
+            WorkspaceOwner.job(_SAVED_JOB),
+            operation_kind=operation_kind,
+            stateless_creation_generation=None,
+            operation_id=operation_id,
+        )
+        assert answer is expected
+        if reads is not None:
+            assert store.reads == reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "pvc_enabled", [False, True], ids=["volumes_off", "volumes_on"]
+)
+async def test_a_recovery_source_without_a_claim_is_valid_whatever_the_setting(
+    pvc_enabled,
+):
+    """A held job whose last Pod had no claim is resumed onto a Pod without
+    one (the creation follows its retained storage), so the setting does not
+    refuse its Resume."""
+    from orchestrator.services.container_provisioner import ContainerProvisioner
+
+    p = ContainerProvisioner()
+    p._k8s_available = True
+    p._pvc_enabled = pvc_enabled
+    p._core_api = MagicMock()
+    p._db = SimpleNamespace(
+        get_workspace_recovery_storage=AsyncMock(
+            return_value={
+                "pvc_uid": None,
+                "resource_location": {"namespace": p._namespace},
+            }
+        )
+    )
+
+    assert await p.validate_workspace_recovery_storage(_SAVED_JOB) is True
+    p._db.get_workspace_recovery_storage.assert_awaited_once_with(_SAVED_JOB)
+    p._core_api.read_namespaced_persistent_volume_claim.assert_not_called()
 
 
 class _StrictCreationDB(_CreationReservationDBDouble):
@@ -6117,6 +6393,131 @@ class TestCreateWorkspacePvc:
             == "pvc-workspace-abcdef123456"
         )
         assert "emptyDir" not in vols["workspace-data"]
+
+    @staticmethod
+    def _released_job_db():
+        """A job whose idle Pod was released with its claim kept: its record
+        names the let-go Pod, whose settled preserve cleanup captured the
+        claim."""
+
+        class _ReleasedJobDB(_PinnedSessionContainerDB):
+            def __init__(self):
+                super().__init__()
+                self.intent_reads = []
+
+            async def get_job(self, job_id):
+                return {
+                    "id": job_id,
+                    "status": "pending_review",
+                    "context": {
+                        "workspace_container": {
+                            "status": "deleted",
+                            "provisioner": "k8s",
+                            "_runtime_incarnation": _SAVED_RUNTIME,
+                        }
+                    },
+                }
+
+            async def get_managed_repository_workspace_cleanup_intent(
+                self,
+                owner_id,
+                *,
+                owner_kind,
+                scope,
+                runtime_incarnation,
+                intent_generation=None,
+            ):
+                self.intent_reads.append(
+                    (owner_id, owner_kind, scope, runtime_incarnation)
+                )
+                return _cleanup_intent(pvc_uid=_TEST_RESOURCE_UID)
+
+        return _ReleasedJobDB()
+
+    @staticmethod
+    def _new_claim_warnings(caplog):
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "orchestrator.services.container_provisioner"
+            and record.levelname == "WARNING"
+            and "a new, empty claim was made" in record.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_job_whose_idle_pod_was_released_gets_its_claim_back_when_volumes_are_off(
+        self, caplog
+    ):
+        owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
+        p = self._provisioner(pvc_enabled=False)
+        p._db = self._released_job_db()
+        pod_body = {}
+        pvc_body = {
+            "metadata": {
+                "name": "pvc-workspace-abcdef123456",
+                "namespace": p._namespace,
+                "labels": {
+                    "app": "srw-workspace",
+                    "srw/component": "workspace-pvc",
+                    "srw.io/component": "agent-workspace",
+                    owner.label_key: owner.id,
+                },
+            },
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": p._storage_class,
+            },
+        }
+        core = self._capture_core(pod_body, pvc_body)
+        core.create_namespaced_persistent_volume_claim = MagicMock(
+            side_effect=ApiException(status=409, reason="AlreadyExists")
+        )
+        p._core_api = core
+        caplog.set_level(
+            "WARNING", logger="orchestrator.services.container_provisioner"
+        )
+
+        with patch.object(p, "_wait_for_ready", new_callable=AsyncMock) as w:
+            w.return_value = "10.42.0.100"
+            assert await p.create_workspace(owner) is True
+
+        assert p._db.intent_reads == [
+            (owner.id, "job", "workspace_container", _SAVED_RUNTIME)
+        ]
+        core.create_namespaced_persistent_volume_claim.assert_called_once()
+        vols = {v["name"]: v for v in pod_body["spec"]["volumes"]}
+        assert (
+            vols["workspace-data"]["persistentVolumeClaim"]["claimName"]
+            == "pvc-workspace-abcdef123456"
+        )
+        assert self._new_claim_warnings(caplog) == []
+
+    @pytest.mark.asyncio
+    async def test_a_job_whose_claim_is_gone_gets_a_new_empty_one_and_a_warning(
+        self, caplog
+    ):
+        owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
+        p = self._provisioner(pvc_enabled=False)
+        p._db = self._released_job_db()
+        pod_body, pvc_body = {}, {}
+        p._core_api = self._capture_core(pod_body, pvc_body)
+        caplog.set_level(
+            "WARNING", logger="orchestrator.services.container_provisioner"
+        )
+
+        with patch.object(p, "_wait_for_ready", new_callable=AsyncMock) as w:
+            w.return_value = "10.42.0.100"
+            assert await p.create_workspace(owner) is True
+
+        assert pvc_body["metadata"]["name"] == "pvc-workspace-abcdef123456"
+        vols = {v["name"]: v for v in pod_body["spec"]["volumes"]}
+        assert (
+            vols["workspace-data"]["persistentVolumeClaim"]["claimName"]
+            == "pvc-workspace-abcdef123456"
+        )
+        (warning,) = self._new_claim_warnings(caplog)
+        assert "pvc-workspace-abcdef123456" in warning
+        assert f"job {owner.id}" in warning
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

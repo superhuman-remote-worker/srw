@@ -96,6 +96,54 @@ async def test_new_job_waiting_for_schedule_remains_pending_on_same_pod(
     assert (await stage._reservation(db, current))["settled_at"] is None
 
 
+class _Reached(Exception):
+    """The continuation got past its plan to the observation of its Pod."""
+
+
+@pytest.mark.asyncio
+async def test_a_job_startup_continuation_keeps_its_plan_when_the_setting_changed(
+    db, monkeypatch
+):
+    """Volumes were turned off while a new job's Pod waited to be scheduled.
+    The continuation plans the creation as it was made (with the claim it
+    recorded), so its digest still matches and it goes on observing the
+    Pod."""
+    monkeypatch.setenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", "true")
+    job_id = await fixtures._job(db)
+    cluster = fixtures.NeverPullingCluster()
+    provisioner = fixtures._provisioner(monkeypatch, db, cluster)
+    result = await ensure_workspace(
+        WorkspaceOwner.job(str(job_id)),
+        provisioner=provisioner,
+        suspension=SimpleNamespace(),
+        current_status=None,
+    )
+    assert result.outcome is EnsureOutcome.PENDING
+    pod = cluster.objects["pod"]
+    assert "pvc" in cluster.objects
+    current = await provisioner.get_current_workspace_creation_result(
+        WorkspaceOwner.job(str(job_id)), operation_kind="create"
+    )
+    assert current["phase"] == "runtime_bound"
+    assert current["scheduled_at"] is None
+    assert str(current["pvc_uid"]) == cluster.objects["pvc"].metadata.uid
+
+    provisioner._pvc_enabled = False
+    provisioner._observe_prepared_workspace = AsyncMock(side_effect=_Reached)
+    with pytest.raises(_Reached):
+        await provisioner.continue_job_workspace_creation(
+            str(job_id),
+            str(current["id"]),
+            int(current["claim_token"]),
+            pod.metadata.uid,
+        )
+
+    (observed,) = provisioner._observe_prepared_workspace.await_args_list
+    prepared = observed.args[0]
+    assert prepared.pvc_name == f"pvc-workspace-{str(job_id)[:12]}"
+    assert prepared.runtime_incarnation == pod.metadata.uid
+
+
 @pytest.mark.asyncio
 async def test_job_ready_cas_refuses_expired_frozen_execution(db):
     job_id, receipt, pod_uid, _ = await stage._bound_job(db)

@@ -270,6 +270,35 @@ async def test_wake_restores_when_the_snapshot_record_is_not_available(db, monke
 
 
 @pytest.mark.asyncio
+async def test_a_released_job_is_restored_without_a_volume_when_volumes_are_on(
+    db, monkeypatch
+):
+    """Volumes were turned on while a job whose Pod had no volume slept: its
+    restore Pod has no claim either, and its home comes back from the
+    snapshot, as it was saved."""
+    w = await released_job(db, monkeypatch)
+    w.provisioner._pvc_enabled = True
+    claim_creates = []
+
+    def create_claim(**kwargs):
+        claim_creates.append(kwargs)
+        raise ApiException(status=500, reason="no claim may be created here")
+
+    w.provisioner._core_api.create_namespaced_persistent_volume_claim.side_effect = (
+        create_claim
+    )
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+
+    assert_restored(await context_of(db, w), w)
+    assert claim_creates == []
+    assert "pvc" not in w.cluster.resources
+    assert len(extract.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_failed_extract_leaves_a_ready_pod_with_the_marker_and_the_wake_continues(
     db, monkeypatch
 ):
