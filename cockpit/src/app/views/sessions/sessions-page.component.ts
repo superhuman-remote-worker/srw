@@ -17,6 +17,7 @@ import {Thread} from '../../core/models/api.model';
 import {DEFAULT_PERMISSION_MODE} from '../../core/models/permission-mode';
 import {VMCreationWaitComponent} from '../../core/components/vm-creation-wait.component';
 import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../../core/util/workspace-creation';
+import {workspaceLifecycleReasonKey} from '../../core/util/vm-lifecycle';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {AppBadgeComponent} from '../../ui/badge';
@@ -207,6 +208,10 @@ const ENDING_POLL_MAX_MS = 15_000;
                   <app-badge tone="neutral" size="xs" [uppercase]="true" data-testid="session-ended-tag">
                     {{ 'sessions.endedTag' | transloco }}
                   </app-badge>
+                } @else if (thread.container_lifecycle?.state === 'suspended') {
+                  <app-badge tone="neutral" size="xs" [uppercase]="true" data-testid="session-asleep-tag">
+                    {{ 'sessions.asleepTag' | transloco }}
+                  </app-badge>
                 }
                 @if (ownerOf(thread); as owner) {
                   <span class="session-owner" data-testid="session-owner"
@@ -232,6 +237,17 @@ const ENDING_POLL_MAX_MS = 15_000;
                 <div class="session-workspace-creation" [class.attention]="creation.state === 'attention'" role="status">
                   {{ workspaceCreationMessageKey(creation) | transloco: workspaceCreationMessageParams(creation) }}
                 </div>
+              } @else if (thread.container_lifecycle; as lifecycle) {
+                <!-- Asleep is the tag above; a wake or a held release is a line. -->
+                @if (lifecycle.state === 'waking' || lifecycle.state === 'release_held') {
+                  <div class="session-workspace-creation" data-testid="session-container-lifecycle" role="status"
+                       [class.attention]="lifecycle.state === 'release_held'">
+                    {{ ('jobs.lifecycle.state.' + lifecycle.state) | transloco }}
+                    @if (lifecycle.reason_code) {
+                      · {{ workspaceLifecycleReasonKey(lifecycle.reason_code) | transloco }}
+                    }
+                  </div>
+                }
               }
               <div class="session-actions">
                 @if (canTalk(thread)) {
@@ -627,6 +643,7 @@ const ENDING_POLL_MAX_MS = 15_000;
 export class SessionsPageComponent implements OnInit {
     readonly workspaceCreationMessageKey = workspaceCreationMessageKey;
     readonly workspaceCreationMessageParams = workspaceCreationMessageParams;
+    readonly workspaceLifecycleReasonKey = workspaceLifecycleReasonKey;
     private readonly http = inject(HttpClient);
     private readonly router = inject(Router);
     private readonly toast = inject(AppToastService);

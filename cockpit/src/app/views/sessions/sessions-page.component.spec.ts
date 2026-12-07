@@ -1184,6 +1184,55 @@ describe('SessionsPageComponent (rendered): a fenced permanent delete', () => {
         expect(card(host, 't-active').querySelector('[data-testid="session-ended-tag"]')).toBeNull();
     });
 
+    function containerView(overrides: Record<string, unknown>) {
+        return {state: 'suspended', since: '2026-12-06T10:12:00+00:00', idle_expires_at: null,
+            reason_code: null, next_retry_at: null, ...overrides};
+    }
+
+    it('says an asleep session is asleep with a tag', async () => {
+        serveThreadLists(mocks.mockHttp, [
+            makeThread({id: 't-asleep', status: 'suspended', container_lifecycle: containerView({state: 'suspended'})}),
+            makeThread({id: 't-active', status: 'active'}),
+        ]);
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        fixture.detectChanges();
+        await settle(fixture);
+        const host = fixture.nativeElement as HTMLElement;
+
+        const tag = card(host, 't-asleep').querySelector('[data-testid="session-asleep-tag"]');
+        expect(tag).not.toBeNull();
+        expect(tag!.textContent!.trim()).toBe('sessions.asleepTag');
+        expect(card(host, 't-active').querySelector('[data-testid="session-asleep-tag"]')).toBeNull();
+        expect(card(host, 't-asleep').querySelector('[data-testid="session-ended-tag"]')).toBeNull();
+        // The tag says it; no card line repeats it.
+        expect(card(host, 't-asleep').querySelector('[data-testid="session-container-lifecycle"]')).toBeNull();
+    });
+
+    it("shows a waking or held session's state under its card", async () => {
+        serveThreadLists(mocks.mockHttp, [
+            makeThread({id: 't-waking', status: 'created',
+                container_lifecycle: containerView({state: 'waking', reason_code: 'cluster_refused'})}),
+            makeThread({id: 't-held', status: 'suspended',
+                container_lifecycle: containerView({state: 'release_held', reason_code: 'release_failed'})}),
+        ]);
+        const fixture = TestBed.createComponent(SessionsPageComponent);
+        fixture.detectChanges();
+        await settle(fixture);
+        const host = fixture.nativeElement as HTMLElement;
+
+        const waking = card(host, 't-waking').querySelector('[data-testid="session-container-lifecycle"]')!;
+        expect(waking).not.toBeNull();
+        expect(waking.textContent).toContain('jobs.lifecycle.state.waking');
+        expect(waking.textContent).toContain('jobs.lifecycle.reason.clusterRefused');
+        expect(waking.classList.contains('attention')).toBe(false);
+
+        const held = card(host, 't-held').querySelector('[data-testid="session-container-lifecycle"]')!;
+        expect(held).not.toBeNull();
+        expect(held.textContent).toContain('jobs.lifecycle.state.release_held');
+        expect(held.textContent).toContain('jobs.lifecycle.reason.releaseFailed');
+        expect(held.classList.contains('attention')).toBe(true);
+    });
+
     it('shows the reworded readiness deadline copy on a Session', async () => {
         serveThreadLists(mocks.mockHttp, [makeThread({
             id: 't-deadline', status: 'created',

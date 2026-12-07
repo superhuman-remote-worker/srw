@@ -163,6 +163,14 @@ describe('queuedNotice', () => {
         expect(queuedNotice('busy', false)).toBe('busy');
         expect(queuedNotice('long', false)).toBe('busy');
     });
+
+    it('says the workspace is coming back instead of busy while it wakes, and a stalled pool still wins', () => {
+        expect(queuedNotice('fresh', false, true)).toBeNull();
+        expect(queuedNotice('busy', false, true)).toBe('waking');
+        expect(queuedNotice('long', false, true)).toBe('waking');
+        expect(queuedNotice('busy', true, true)).toBe('unavailable');
+        expect(queuedNotice('busy', false, false)).toBe('busy');
+    });
 });
 
 describe('formatQueueWait', () => {

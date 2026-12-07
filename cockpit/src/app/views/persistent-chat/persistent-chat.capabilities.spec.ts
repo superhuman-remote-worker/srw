@@ -49,7 +49,7 @@ function sessionState() {
   for (const key of ['compaction', 'rewindPrefill', 'rewindPreview', 'pendingWorkspaceOffer',
     'currentUsage', 'queueState', 'verifiedProjectFolder', 'cloudSessionUrl', 'ncSessionFolder',
     'cloudDiffProbe', 'cloudStagedAt', 'attachmentError', 'error', 'endedAt', 'draftDefaultsError',
-    'workspaceCreation', 'workspaceUpgradeProgress']) state[key] = signal(null);
+    'workspaceCreation', 'workspaceUpgradeProgress', 'containerLifecycle']) state[key] = signal(null);
   return {...state, isConnected: signal(true), sessionReady: signal(true), threadId: signal('test-thread'),
     threadStatus: signal('active'), sessionTitle: signal('Test session'), connectionState: signal('connected'),
     modelName: signal('Test model'), permissionMode: signal('read_only'), narrationMode: signal('off'),
@@ -795,6 +795,154 @@ describe('header End on a pending stateless retirement', () => {
         await fixture.whenStable();
         expect(chat.endSession).toHaveBeenCalledTimes(1);
       }
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+});
+
+// A container Session's workspace is put to sleep when idle and comes back on a
+// message or an SSH connection. The line under the header says which, since
+// when and how to bring it back; the queued bubble says the workspace is being
+// brought back instead of "busy". A VM lifecycle keeps its own line and IDE path.
+describe('container session workspace state', () => {
+  beforeAll(async () => {
+    HTMLElement.prototype.scrollTo = vi.fn();
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  const api = {
+    getThreadIdeStatus: () => of({status: 'unavailable'}),
+    getMyCapabilities: () => of(null),
+    getSshHostKeys: () => of({hostname: 'ssh.example.test', host_keys: []}),
+  };
+
+  function view(overrides: Partial<WorkspaceLifecycleView>): WorkspaceLifecycleView {
+    return {state: 'suspended', since: null, idle_expires_at: null, reason_code: null, next_retry_at: null, ...overrides};
+  }
+
+  function statusLines(host: HTMLElement): string[] {
+    return [...host.querySelectorAll<HTMLElement>('.vm-lifecycle')].map(node => node.textContent ?? '');
+  }
+
+  /** The header menu's items, opened the way the first test of this file does. */
+  function headerMenuItems(fixture: Awaited<ReturnType<typeof mountChat>>): string[] {
+    const menuDebug = fixture.debugElement.query(By.directive(AppMenuComponent));
+    const menu = menuDebug.componentInstance as AppMenuComponent;
+    const panel = menuDebug.nativeElement.querySelector('.app-menu__panel') as HTMLElement;
+    Object.defineProperty(menu, 'panelRef', {value: () => ({nativeElement: panel})});
+    menu.open(document.createElement('button'));
+    fixture.detectChanges();
+    return [...panel.querySelectorAll('app-menu-item')].map((node: any) => node.textContent.trim());
+  }
+
+  it("shows an asleep container session's state, since when and the hint under the header", async () => {
+    const chat = sessionState() as any;
+    chat.threadStatus.set('suspended');
+    chat.isConnected.set(false);
+    chat.connectionState.set('disconnected');
+    chat.containerLifecycle.set(view({state: 'suspended', since: '2026-12-06T10:12:00+00:00'}));
+    const fixture = await mountChat(chat, api, false);
+    try {
+      const lines = statusLines(fixture.nativeElement as HTMLElement);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('jobs.lifecycle.state.suspended');
+      expect(lines[0]).toContain('jobs.lifecycle.since');
+      expect(lines[0]).toContain('chat.workspace.asleepHint');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('shows a refused wake with its reason and a held release with its reason', async () => {
+    const chat = sessionState() as any;
+    chat.containerLifecycle.set(view({state: 'waking', reason_code: 'cluster_refused'}));
+    const fixture = await mountChat(chat, api, false);
+    const host = fixture.nativeElement as HTMLElement;
+    try {
+      let lines = statusLines(host);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('jobs.lifecycle.state.waking');
+      expect(lines[0]).toContain('jobs.lifecycle.reason.clusterRefused');
+      expect(lines[0]).not.toContain('chat.workspace.asleepHint');
+      // No time, no "since" item.
+      expect(lines[0]).not.toContain('jobs.lifecycle.since');
+
+      chat.containerLifecycle.set(view({
+        state: 'release_held', reason_code: 'release_failed', since: '2026-12-06T10:12:00+00:00',
+      }));
+      fixture.detectChanges();
+      lines = statusLines(host);
+      expect(lines[0]).toContain('jobs.lifecycle.state.release_held');
+      expect(lines[0]).toContain('jobs.lifecycle.reason.releaseFailed');
+      expect(lines[0]).not.toContain('chat.workspace.asleepHint');
+
+      chat.containerLifecycle.set(view({
+        state: 'release_held', reason_code: 'store_unreachable', since: '2026-12-06T10:12:00+00:00',
+      }));
+      fixture.detectChanges();
+      lines = statusLines(host);
+      expect(lines[0]).toContain('jobs.lifecycle.state.release_held');
+      expect(lines[0]).toContain('jobs.lifecycle.reason.storeUnreachable');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('keeps the VM line and the VM IDE item when a VM lifecycle is present', async () => {
+    const vmChat = sessionState() as any;
+    vmChat.workspaceLifecycle.set(view({state: 'suspended', since: '2026-12-06T10:12:00+00:00'}));
+    vmChat.containerLifecycle.set(view({state: 'waking'}));
+    const vmFixture = await mountChat(vmChat, api);
+    try {
+      const lines = statusLines(vmFixture.nativeElement as HTMLElement);
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('jobs.lifecycle.state.suspended');
+      expect(lines[0]).not.toContain('jobs.lifecycle.since');
+      expect(lines[0]).not.toContain('chat.workspace.asleepHint');
+      expect(headerMenuItems(vmFixture)).toContain('chat.header.ideButton');
+    } finally {
+      vmFixture.destroy();
+      TestBed.resetTestingModule();
+    }
+
+    const containerChat = sessionState() as any;
+    containerChat.containerLifecycle.set(view({state: 'suspended'}));
+    const containerFixture = await mountChat(containerChat, api);
+    try {
+      expect(headerMenuItems(containerFixture)).not.toContain('chat.header.ideButton');
+    } finally {
+      containerFixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('says the workspace is being brought back in the queued bubble while it wakes', async () => {
+    const chat = sessionState() as any;
+    chat.isAwaitingTurn.set(true);
+    chat.awaitingElapsedMs.set(15_000);
+    chat.containerLifecycle.set(view({state: 'suspended'}));
+    const fixture = await mountChat(chat, api, false);
+    const host = fixture.nativeElement as HTMLElement;
+    const text = (selector: string) => host.querySelector(selector)?.textContent?.trim();
+    try {
+      expect(text('.queued-line')).toBe('chat.queue.waking');
+      expect(text('.queued-busy')).toBe('chat.queue.wakingHint');
+
+      chat.containerLifecycle.set(null);
+      fixture.detectChanges();
+      expect(text('.queued-line')).toBe('chat.queue.waiting');
+      expect(text('.queued-busy')).toBe('chat.queue.busy');
+
+      chat.containerLifecycle.set(view({state: 'suspended'}));
+      chat.queueState.set({state: 'queued', park_reason: null, parked_at: null, retryable: false,
+        attempts: 0, pending_input: true, pool_stalled: true});
+      fixture.detectChanges();
+      expect(host.querySelector('[data-testid="queued-unavailable"]')).not.toBeNull();
+      expect(text('.queued-busy')).toBe('chat.queue.unavailable');
     } finally {
       fixture.destroy();
       TestBed.resetTestingModule();
