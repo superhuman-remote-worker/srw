@@ -3487,17 +3487,19 @@ def create_kb_tools(
 
     @tool
     def kb_related(note: str, max_hops: int = 2, kb: Optional[str] = None) -> str:
-        """Find notes related to a given note via graph traversal.
+        """Find notes linked to a given note.
 
-        Traverses all relationship types up to max_hops edges away.
+        With the Graph tier (Neo4j), follows all relationship types up to
+        max_hops links away. Without it, and for datasource knowledge bases,
+        returns direct links only (1 hop) and max_hops has no effect.
 
         Args:
             note: Note slug or qualified ``alias:slug`` handle
-            max_hops: Maximum relationship hops (1-3, default 2)
+            max_hops: Maximum hops, 1-3 (default 2); Graph tier only
             kb: Optional selected knowledge-base alias or UUID
 
         Returns:
-            List of related notes with relationship types and distance
+            List of linked notes with distance and link types
         """
         bindings, note_slug, _scoped, error = _resolve_note_scope(context, note, kb)
         if error:
@@ -3516,6 +3518,7 @@ def create_kb_tools(
                 target_bindings = bindings
 
             results: List[tuple[KnowledgeBinding, Dict[str, Any]]] = []
+            one_hop_only = False
             for binding in target_bindings:
                 if binding.is_native and kg is not None:
                     found = kg.get_related(
@@ -3525,14 +3528,26 @@ def create_kb_tools(
                     )
                 else:
                     # Datasource KBs and graph-less native KBs use the indexed
-                    # body-link table. It deliberately provides one hop only.
+                    # body-link table, which answers one hop only. Multi-hop on it:
+                    # knowledge-base/knowledge/features/kb_related_multi_hop_on_postgres.md
                     found = _run_async(
                         ks.get_related_notes(kb_id=binding.kb_id, note_id=note_slug)
                     )
+                    one_hop_only = True
                 results.extend((binding, item) for item in found)
 
+            # Say when the depth asked for was not walked, or a "(1 hop)" list
+            # reads as "nothing further away is linked".
+            depth_notice = (
+                "Direct links only: without the Graph tier (Neo4j) "
+                "max_hops was not applied."
+                if one_hop_only and max_hops > 1
+                else ""
+            )
+
             if not results:
-                return f"No related notes found for '{note}'."
+                empty = f"No related notes found for '{note}'."
+                return f"{empty}\n{depth_notice}" if depth_notice else empty
 
             display_note = _qualified(target_bindings[0], note_slug)
             lines = [
@@ -3552,6 +3567,9 @@ def create_kb_tools(
                     f"({r.get('type', '?')}{status}) via {rel_str}"
                 )
 
+            if depth_notice:
+                lines.extend(["", depth_notice])
+
             snapshot_marker = _external_snapshot_marker(target_bindings)
             if snapshot_marker:
                 lines.extend(["", snapshot_marker])
@@ -3569,6 +3587,8 @@ def create_kb_tools(
         Returns notes connected by CONTRADICTS relationships where both
         notes are still active. Use this to identify conflicting knowledge
         that needs resolution.
+        Requires the Graph tier (Neo4j); without it this tool only reports
+        that.
 
         Returns:
             List of contradiction pairs
@@ -3611,6 +3631,8 @@ def create_kb_tools(
 
         Follows DERIVED_FROM relationships backwards to find the original
         sources that a note was derived from.
+        Requires the Graph tier (Neo4j); without it this tool only reports
+        that.
 
         Args:
             note: Note slug ID to trace
@@ -3667,6 +3689,8 @@ def create_kb_tools(
 
         Returns question notes (type="question", status="active") that
         have no ANSWERS relationship pointing to or from them.
+        Requires the Graph tier (Neo4j); without it this tool only reports
+        that.
 
         Returns:
             List of unanswered questions
