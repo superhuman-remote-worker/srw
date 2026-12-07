@@ -2250,6 +2250,59 @@ After the upgrade:
   on a single-node K3s, 3 to 4 seconds for the check itself on each node of a
   five-node K3s cluster.
 
+### Changed defaults and the snapshot scratch volume (0.6.0)
+
+0.6.0 needs no new value and no new Secret key. It changes what work gets
+when nobody set a value, and it gives the orchestrator a bounded scratch
+volume for snapshot archives.
+
+Before upgrading:
+
+- **Back up the databases.** Migrations 0592 to 0595 run at orchestrator
+  start; an older orchestrator does not start on a database that has them.
+- **Write `s3.snapshotMaxSizeGb` as a whole number of GiB.** The chart now
+  refuses a fraction, a unit or a word (`"2.5"`, `"10Gi"`), which the
+  orchestrator could not read before either. The shipped `"10"` is fine.
+- **`license.acceptTerms` is no longer read.** SRW is Apache-2.0 and installs
+  without an acceptance step. A values file that still sets the key keeps
+  working.
+
+After the upgrade:
+
+- **Jobs no longer get knowledge-base notes put into their context.** They
+  still reach the knowledge base with their Knowledge tools, and Sessions
+  still get up to five notes each turn. To give a Project's Jobs the notes
+  again, turn on **Feed knowledge-base notes to jobs** in Project → Settings,
+  or set `knowledge_injection.enabled: true` in a Job's or an Expert's
+  configuration.
+- **Temperature and thinking level follow the model family** where no Job,
+  Session or Expert sets them. Before, such a run got temperature 0.0 and the
+  level `high`. To keep those, set `llm.temperature` and
+  `llm.reasoning_level` in the Expert.
+  [Model Config Matrix](../config/README.md#model-config-matrix) lists what
+  each family sets.
+- **A Job's snapshot holds its home folder only.** The archive taken at the
+  end of a Job no longer carries the image's `/usr/local`. Packages a Job
+  installed outside its home folder are not in it.
+- **The orchestrator mounts a scratch volume for snapshot archives**
+  (`orchestrator.snapshotTmp.sizeLimit`), an `emptyDir` on the node's disk.
+  Its limit is the larger of 32Gi and three times `s3.snapshotMaxSizeGb`.
+  Every capture and restore that runs at the same time shares it, and the
+  kubelet evicts the orchestrator Pod when the volume grows past the limit.
+  Raise the limit if you raised `s3.snapshotMaxSizeGb` and many Jobs end
+  together.
+- **The liveness probe waits about a minute** (six failures, 10 seconds
+  apart, 5 seconds each) before it restarts the orchestrator, instead of
+  about 30 seconds. The three probes are values now
+  (`orchestrator.probes`).
+- **`workspace.pvcEnabled` decides for new workspaces only.** A workspace
+  that comes back keeps the storage it was saved with. Pinned Sessions are
+  the exception: the value decides for them each time a Pod is made. The
+  comment at the value in `values.yaml` says what turning it on or off does
+  to the workspaces that exist.
+- **Idle release is off.** See
+  [Idle release for container workspaces](#idle-release-for-container-workspaces-preview).
+
 ### What an upgrade leaves alone in the bundled Keycloak realm
 
 Keycloak imports the `srw` realm once, on the first install. Some realm
