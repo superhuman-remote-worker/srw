@@ -903,7 +903,9 @@ jobs:
           RELEASE_AS: ${{ inputs.release_as }}
         run: |
           git fetch --tags --force
-          python3 scripts/release/next_version.py --release-as "$RELEASE_AS" >> "$GITHUB_OUTPUT"
+          # --draw-name: only this run draws the release's name, from the commit
+          # it releases. The pull request's preview cannot know that commit.
+          python3 scripts/release/next_version.py --release-as "$RELEASE_AS" --draw-name >> "$GITHUB_OUTPUT"
       - name: Render the release notes
         env:
           TAG: ${{ steps.bump.outputs.tag }}
