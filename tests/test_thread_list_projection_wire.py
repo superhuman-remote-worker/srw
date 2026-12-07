@@ -123,3 +123,69 @@ def test_list_carries_the_container_lifecycle_of_each_session(monkeypatch) -> No
     first, second = response.json()["threads"]
     assert first["container_lifecycle"]["state"] == "suspended"
     assert second["container_lifecycle"] is None
+
+
+def test_list_answers_when_a_workspace_record_status_is_not_text(monkeypatch) -> None:
+    asleep = {
+        "id": THREAD_ID,
+        "status": "suspended",
+        "execution_lane": "stateless",
+        "metadata": json.dumps(
+            {
+                "workspace_container": {
+                    "status": "suspended",
+                    "provisioner": "k8s",
+                    "_snapshot_restore_required": True,
+                    "suspended_at": "2026-12-06T10:12:00+00:00",
+                }
+            }
+        ),
+    }
+
+    def awake(thread_id: str, record_status: object) -> dict:
+        return {
+            "id": thread_id,
+            "status": "active",
+            "execution_lane": "stateless",
+            "metadata": json.dumps(
+                {
+                    "workspace_container": {
+                        "status": record_status,
+                        "provisioner": "k8s",
+                        "_snapshot_restore_required": True,
+                    }
+                }
+            ),
+        }
+
+    store = SimpleNamespace(
+        list_threads=AsyncMock(
+            return_value=[
+                asleep,
+                awake("22222222-3333-4444-8555-666666666666", ["x"]),
+                awake("33333333-4444-4555-8666-777777777777", {"a": 1}),
+            ]
+        ),
+        container_workspace_creation_views=AsyncMock(return_value={}),
+    )
+    dependencies = SimpleNamespace(
+        store=store,
+        require_approved_user=AsyncMock(return_value={"id": "owner-1"}),
+        resolve_cloud_session_url=lambda _thread: None,
+        redact_thread_metadata=redact_thread_metadata,
+    )
+    monkeypatch.setattr(
+        admission_router, "read_vm_idle_states", AsyncMock(return_value={})
+    )
+    app = mount_router(
+        admission_router.router,
+        factories={"thread_admission_dependencies_factory": lambda: dependencies},
+    )
+
+    response = TestClient(app).get("/api/persistent/threads")
+
+    assert response.status_code == 200
+    first, as_list, as_object = response.json()["threads"]
+    assert first["container_lifecycle"]["state"] == "suspended"
+    assert as_list["container_lifecycle"] is None
+    assert as_object["container_lifecycle"] is None

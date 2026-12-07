@@ -84,7 +84,8 @@ def session_container_lifecycle(thread: Mapping[str, Any]) -> dict[str, Any] | N
        remove the record, and the hold with it.
     1. None for a row that is not a stateless Session's, an ended Session,
        an authorized End (both retirement columns set), metadata that is not
-       an object, and a workspace record that is not a Kubernetes one.
+       an object, a workspace record that is not a Kubernetes one, and a
+       record whose ``status`` is not text (unreadable).
     2. A pending retirement marker: an idle release
        (:func:`projected_idle_release`) is ``waking`` when a message waits
        behind it, else ``suspended``; End's or Delete's marker: None.
@@ -94,7 +95,8 @@ def session_container_lifecycle(thread: Mapping[str, Any]) -> dict[str, Any] | N
     4. An awake Session whose restore is on its way
        (:func:`~orchestrator.services.ssh_gateway_targets.workspace_restore_on_its_way`):
        ``waking``, with the reason ``cluster_refused`` while the cluster's
-       refusal of a Pod for the same released Pod is counted; an awake Session
+       refusal of a Pod for the same released Pod is counted and no retry's
+       Pod has been accepted yet (the record is not ``created``); an awake Session
        whose record is still asleep (woken, its restore not armed yet):
        ``waking``.
     5. None for everything else: a ``ready`` record (also with a leftover
@@ -130,7 +132,11 @@ def session_container_lifecycle(thread: Mapping[str, Any]) -> dict[str, Any] | N
     ):
         return None
     workspace = metadata.get("workspace_container")
-    if not isinstance(workspace, Mapping) or workspace.get("provisioner") != "k8s":
+    if (
+        not isinstance(workspace, Mapping)
+        or workspace.get("provisioner") != "k8s"
+        or not isinstance(workspace.get("status"), str)
+    ):
         return None
 
     if WORKSPACE_RETIREMENT_PENDING_KEY in metadata or CLAIM_RETIREMENT_KEY in metadata:
@@ -183,8 +189,14 @@ def _restore_refused(workspace: Mapping[str, Any]) -> bool:
     """The cluster refused a Pod for the restore that is armed now.
 
     Counted for the released Pod this creation replaces; a count left from
-    the wake of an earlier released Pod is not this restore's.
+    the wake of an earlier released Pod is not this restore's. Once the record
+    is ``created`` the cluster has accepted a retry's Pod (``created`` is
+    written only then), so the refusal no longer holds, although the count
+    stays until the creation completes. ``attempted`` is no test: a refused
+    creation stays attempted through its pause.
     """
+    if workspace.get("status") == "created":
+        return False
     refusals = workspace.get(_RESTORE_REFUSALS_KEY)
     creation = workspace.get(_RUNTIME_CREATION_KEY)
     if not isinstance(refusals, Mapping) or not isinstance(creation, Mapping):

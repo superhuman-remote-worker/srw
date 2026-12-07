@@ -336,6 +336,8 @@ def _malformed(change):
         ),
         _row("suspended", {**ASLEEP, "suspended_at": "yesterday"}),
         _row("suspended", {**ASLEEP, "suspended_at": 42}),
+        _malformed(lambda m: m["workspace_container"].update(status=["x"])),
+        _malformed(lambda m: m["workspace_container"].update(status={"a": 1})),
     ],
     ids=[
         "metadata_not_json",
@@ -348,6 +350,8 @@ def _malformed(change):
         "refusal_count_text",
         "suspended_at_not_a_time",
         "suspended_at_a_number",
+        "workspace_status_a_list",
+        "workspace_status_an_object",
     ],
 )
 def test_a_malformed_row_does_not_raise(thread):
@@ -465,12 +469,12 @@ def test_a_held_release_needs_attention_since_it_was_held():
 # Step 6: a wake whose restore Pod the cluster refused waits for its next try.
 
 
-def _refused(**refusals):
+def _refused(*, record="deleted", **refusals):
     return _row(
         "active",
         {
             **ASLEEP,
-            "status": "deleted",
+            "status": record,
             "_runtime_creation": _restore_creation(),
             "restore_refusals": {
                 "replaces_uid": POD_A,
@@ -492,6 +496,9 @@ def test_a_refused_wake_is_waking_with_the_reason():
         "idle_expires_at": None,
         "next_retry_at": None,
     }
+    # The cluster accepted the retry's Pod (the record is ``created`` only
+    # then): the refusal no longer holds, though it is still counted.
+    assert session_container_lifecycle(_refused(record="created")) == _view("waking")
 
 
 @pytest.mark.parametrize(
