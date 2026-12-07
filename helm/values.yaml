@@ -3666,11 +3666,11 @@ workspace:
   # on this class, so all three claim kinds share one bucket.
   ephemeralStorageClass: ""
   # -- PVC-backed workspaces (Branch a). Covers BOTH jobs and sessions: every
-  # workspace pod gets a PVC named by its owner UUID (`pvc-workspace-<job>` /
-  # `pvc-ws-thread-<thread>`) so on-disk files survive pod crashes and reattach
-  # by name on recreate. A session ALSO gets a second claim for its agent pod
-  # (`pvc-agent-s-<thread>`), so one session consumes TWO claims; job agent pods
-  # stay emptyDir.
+  # workspace created while this is on gets a PVC named by its owner UUID
+  # (`pvc-workspace-<job>` / `pvc-ws-thread-<thread>`) so on-disk files survive
+  # pod crashes and reattach by name on recreate. A session ALSO gets a second
+  # claim for its agent pod (`pvc-agent-s-<thread>`), so one session consumes
+  # TWO claims; job agent pods stay emptyDir.
   #
   # Reclaim is asymmetric, and that is the part to internalize before flipping
   # this on:
@@ -3695,15 +3695,24 @@ workspace:
   #   * turning it on does not give workspaces without a volume one: they are
   #     still saved to and restored from the snapshot store.
   # A workspace with a volume that comes back while this value is false gets
-  # its claim back by name. That claim must still have the storage class in
-  # ephemeralStorageClass, or it is not reattached. If its claim is gone, a
-  # new, empty one is made with pvcSize, and the orchestrator logs a WARNING.
+  # its claim back. What happens when that claim cannot be used depends on
+  # how the workspace comes back:
+  #   * a Session resumed after an End, and a job that gets a new Pod after
+  #     its old one was released or died: the claim is taken back by name and
+  #     must still have the storage class in ephemeralStorageClass, or the
+  #     workspace is not started. If the claim is gone, a new, empty one is
+  #     made with pvcSize, and the orchestrator logs a WARNING;
+  #   * a workspace restored from a suspension, and a held job that is
+  #     recovered: the exact claim it was saved with is required, whatever
+  #     its storage class. If that claim is gone or was replaced, the
+  #     workspace stays waiting and no new claim is made.
   # Pinned Sessions are the exception for now: a pinned Session that has a
   # volume cannot get a new Pod while this value is false.
   pvcEnabled: false
   # -- Size of each new workspace PVC: used while pvcEnabled is true, and for
-  # a workspace with a volume whose claim is gone when it comes back. Applies
-  # to every claim: job workspace, session workspace, and session agent.
+  # the new, empty claim of a resumed Session or re-created job whose claim
+  # is gone (see pvcEnabled). Applies to every claim: job workspace, session
+  # workspace, and session agent.
   pvcSize: "10Gi"
   # -- Single-replica node-loss fallback (Phase 3b). Extended ready-wait (s) for a
   # PVC REATTACH: a transient node reboot (the replica's node returning) recovers
