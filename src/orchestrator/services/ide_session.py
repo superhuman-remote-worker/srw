@@ -252,15 +252,29 @@ def git_objects_repair_fragment(workspace_dir: str, branch: str) -> str:
     branch (a Cancel in the middle of a rebase or of a checkout of a tag): a
     detached ``HEAD`` would name a lost commit too.
 
-    The index names objects of the lost store as well: an unpushed commit's
-    files, staged files, and both sides of a merge that stopped on a
-    conflict (a reset keeps those as the index's undo records, and
-    ``git gc`` fails on them). A lock that a cut Git command left behind
-    (``index.lock``, ``HEAD.lock``) would fail ``symbolic-ref`` and the
-    reset. So the repair also removes the index and the two locks, before
-    ``symbolic-ref``. ``git_fetch_and_repoint_fragment`` then fills the
-    store, creates the branch at the fetched tip and builds a new index
-    from it.
+    The index that came in the archive names objects of the lost store as
+    well: an unpushed commit's files, staged files, and both sides of a
+    merge that stopped on a conflict (a reset keeps those as the index's
+    undo records, and ``git gc`` fails on them). A lock file that came in
+    the archive (``index.lock``, ``HEAD.lock``) would fail ``symbolic-ref``
+    and the reset. So the repair also removes that index and those two
+    locks, before ``symbolic-ref``. ``git_fetch_and_repoint_fragment`` then
+    fills the store, creates the branch at the fetched tip and builds a new
+    index from it.
+
+    A later pass on the same disk does not always finish three situations:
+    a pass cut inside this text, between its ``mkdir -p …/objects`` and its
+    ``symbolic-ref``; a Pod that ``_create_or_resume_k8s_ide`` resumed and
+    the archive extracted again over an earlier pass's ``objects/`` (the
+    extract does not clear the folder); and a ``git reset`` killed while it
+    holds ``index.lock``. In each, ``objects/`` exists, so the repair is
+    skipped. In the first two, the pass ends with 42 or 128 when a ref
+    still names a lost object or ``refs/`` is gone. When the archive's
+    ``HEAD`` names a commit the fetch brings back, it exits 0: the index the
+    archive brought can still name a lost object (``git write-tree`` and
+    ``git commit`` fail later), or ``HEAD`` stays detached (its index may be
+    empty). After the killed ``reset``, every later pass ends with 128: the
+    lock it left fails the next reset.
 
     What the person loses: local tags, other local branches and the stash.
     Their objects were not in the archive, so they were unusable anyway;
@@ -298,7 +312,10 @@ def git_fetch_and_repoint_fragment(workspace_dir: str, branch: str) -> str:
 
     Git writes the index before it moves the ref. A pass cut between the two
     leaves the new index and a ``HEAD`` that still does not resolve, and the
-    next pass runs the reset again and finishes the work. The condition is
+    next pass runs the reset again and finishes the work. A ``reset`` killed
+    while it still holds ``index.lock`` is not finished by a later pass (see
+    ``git_objects_repair_fragment`` for that and the other cuts a later pass
+    does not always finish). The condition is
     "``HEAD`` does not resolve", not "the repair ran in this pass": a pass
     whose fetch fails after the repair leaves ``objects/`` in place, so the
     next pass skips the repair, and this text still finishes the work then.

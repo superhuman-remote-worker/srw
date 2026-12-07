@@ -4016,6 +4016,10 @@ def test_the_step_after_the_fetch_can_be_run_again(tmp_path):
     assert _git_ok(env, ws, "rev-parse", "HEAD") == _origin_tip(env, tmp_path)
     status = _run(env, "git", "-C", str(ws), "status", "--porcelain")
     assert status.returncode == 0, status.stderr
+    # ``git status`` passes over an index that names lost objects;
+    # ``git write-tree`` does not.
+    tree = _run(env, "git", "-C", str(ws), "write-tree")
+    assert tree.returncode == 0, tree.stderr
 
 
 @pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
