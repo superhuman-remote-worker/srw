@@ -104,8 +104,9 @@ limited exposure; it does not patch tar.
   GHSA-98v3-7xjr-fg83, GHSA-wpwg-r92p-fjjh, GHSA-rgjp-p5j7-w36x,
   GHSA-qv2w-fc3h-pm27, GHSA-mpg7-vg3p-wc3m, GHSA-ffhw-4r4q-5cwv,
   GHSA-7c32-79xj-j3jp, GHSA-72fp-85cc-g945, GHSA-xm6h-2993-3ch9,
-  GHSA-9hmx-4f52-v64x, GHSA-9239-v992-p74f. A moderate one,
-  GHSA-p96f-8xj2-g85p, does not block and is not listed.
+  GHSA-9hmx-4f52-v64x, GHSA-9239-v992-p74f, GHSA-343g-5v7x-x325,
+  GHSA-5qxq-cgm8-6j7r. A moderate one, GHSA-p96f-8xj2-g85p, does not block
+  and is not listed.
 - Added on 2026-12-06: GHSA-9239-v992-p74f (published 2026-12-05), a denial
   of service in `tar.t()` and `tar.x()`: the `maxDecompressionRatio` check
   runs after zlib has already inflated a chunk, so a small archive can still
@@ -114,6 +115,17 @@ limited exposure; it does not patch tar.
   Angular CLI never does through pacote (see Exposure). Upstream re-checked
   the same day: 7.5.24 is still the newest 7.x release, and pacote 22.0.2
   and node-gyp 13.1.0 still require tar 7.
+- Added on 2026-12-07: GHSA-343g-5v7x-x325 and GHSA-5qxq-cgm8-6j7r (both
+  published 2026-12-07), denials of service in async extraction: a deep or
+  uncapped symlink linkpath drives the quadratic `getDirs` of the path
+  reservations until the process runs out of memory. The same class as
+  GHSA-xm6h-2993-3ch9, fixed only in tar 8, and reached only by extracting
+  an archive, which the Angular CLI never does through pacote (see
+  Exposure). Upstream re-checked the same day: 7.5.24 is still the newest
+  7.x release, and pacote 22.0.2 and node-gyp 13.1.0 still require tar 7.
+  The npm audit feed reported them about two hours after GitHub published
+  them, so the release pull request's audit passed and the `main` run of
+  its merge failed.
 - Effect: a crafted archive can place links or files outside the extraction
   directory, forge entry fields, or exhaust memory or CPU while it is read.
 - Upstream status at review: each is fixed only in tar 8 (8.0.0 was
