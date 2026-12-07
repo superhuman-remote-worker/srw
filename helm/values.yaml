@@ -649,11 +649,13 @@ orchestrator:
   # are never released this way. Off: no new release is begun; a release
   # that has already begun is finished, or cancelled if it had not stopped
   # anything yet, and workspaces already released still come back.
-  # Not complete in this version: when the cluster refuses the Pod of a
-  # Session's workspace that is being restored (for example because a
-  # ResourceQuota is used up), that Session can afterwards be neither
-  # restored nor ended nor deleted. Leave the switch off where a quota or
-  # an admission policy can refuse workspace Pods.
+  # When the cluster refuses the Pod of a Session that is being woken (for
+  # example because a ResourceQuota is used up), the Session stays awake and
+  # shown as starting, and the Pod is asked for again after a pause that
+  # grows from 15 seconds to 5 minutes while the Session is in use. Such a
+  # Session can be ended, which keeps its saved files for a later Resume.
+  # It cannot be deleted permanently until a wake or a Resume has brought
+  # it back.
   # A workspace released this way has no volume and comes back without one,
   # also after workspace.pvcEnabled was turned on (see the comment there).
   # Do not turn it on together with completionCommandsEnabled: a completion

@@ -547,9 +547,19 @@ async def resume_thread(
                         raise HTTPException(
                             503, "Retained initial workspace storage changed"
                         )
-                if isinstance(settled, dict) and "unpublished_creation" in settled:
+                if (
+                    isinstance(settled, dict)
+                    and "unpublished_creation" in settled
+                    and not (
+                        isinstance(settled["unpublished_creation"], dict)
+                        and "restored" in settled["unpublished_creation"]
+                    )
+                ):
                     # The cluster refused this Session's only workspace Pod, so
                     # it has no workspace to resume (as after a failed upgrade).
+                    # A woken Session ended through its refused restore Pod
+                    # (``restored``) kept its files in the snapshot: Resume
+                    # restores them, and the database checks that lineage.
                     raise HTTPException(
                         status_code=409,
                         detail=(

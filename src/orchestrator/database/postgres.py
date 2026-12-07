@@ -25135,12 +25135,14 @@ class PostgresDB:
         """Resolve the settled predecessor A a restore replaces, under owner lock.
 
         Two sources are accepted, told apart by A's latest settled cleanup:
-        suspended A, or its exact cleared projection (the derived receipt);
-        and the settled deletion a soft End left for A
-        (``_stateless_end_restore_predecessor_on_conn``), also when an idle
-        release had suspended A before that End. Returns the source and the
-        settled receipt that cleared A's runtime from the projection, or None
-        as the receipt while suspended A is still projected.
+        suspended A, or its exact cleared projection of the restore's own
+        generation (the derived receipt); and the settled deletion a soft End
+        left for A (``_stateless_end_restore_predecessor_on_conn``), also when
+        an idle release had suspended A before that End, or the clear of an
+        earlier generation that an End of the wake's refused restore left as
+        A's last record. Returns the source and the settled receipt that
+        cleared A's runtime from the projection, or None as the receipt while
+        suspended A is still projected.
 
         The creation marker's ``attempted`` must equal ``attempted``: a wake
         or Resume arms the restore unattempted; End reads the predecessor of a
@@ -25162,18 +25164,24 @@ class PostgresDB:
         ):
             return None
         # The latest settled cleanup of A decides which shape A is in: its
-        # suspension (or that suspension's cleared projection), or a soft End
-        # that retired A, also when an idle release had suspended A before.
+        # suspension (or that suspension's cleared projection, written in the
+        # restore's own generation), or a soft End that retired A, also when
+        # an idle release had suspended A before. A clear of an earlier
+        # generation is End's too: End settled the wake's refused restore
+        # without a Pod and left that clear as A's last record; only Resume
+        # starts a new generation.
         if runtime is None and not await conn.fetchval(
             "SELECT target_disposition='suspended' "
-            "OR lifecycle_fingerprint->>'admitted_by'="
+            "OR (lifecycle_fingerprint->>'admitted_by'="
             "'stateless_restore_predecessor_clear' "
+            "AND thread_runtime_generation=$3::uuid) "
             "FROM managed_repository_workspace_cleanup_intents "
             "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
             "AND runtime_incarnation=$2::uuid AND result_kind='settled' "
             "ORDER BY intent_generation DESC LIMIT 1",
             thread_uuid,
             expected_runtime,
+            generation,
         ):
             return await self._stateless_end_restore_predecessor_on_conn(
                 conn,
@@ -25303,7 +25311,10 @@ class PostgresDB:
         End of a Pod without a volume captures a strict snapshot, records the
         Pod's process zero, deletes it and settles its cleanup intent; the
         projection keeps no runtime. That settled deletion is both the source
-        the restore names and the receipt that cleared the runtime. Anything
+        the restore names and the receipt that cleared the runtime. End of a
+        woken Session whose restore Pod the cluster refused writes no deletion:
+        the clear the wake wrote for the released Pod stays its last record,
+        and serves the same way. Anything
         that does not prove that exact Pod gone answers None: a newer or
         unsettled intent, a reclaim, a volume, a missing process-zero receipt,
         or a binding that names another backing.
@@ -52252,7 +52263,24 @@ class PostgresDB:
                                 )
                             except RuntimeError:
                                 return False
+                        unpublished = settled.get("unpublished_creation")
+                        restored = (
+                            unpublished.get("restored")
+                            if isinstance(unpublished, dict)
+                            else None
+                        )
+                        if restored is not None:
+                            # End settled a woken Session's refused restore
+                            # without a Pod; the files wait in the snapshot of
+                            # the released Pod A the restore was to replace.
+                            # Name A, so that the restore takes the clear D
+                            # the wake wrote for A as the proof A is gone.
+                            resume_replaces_uid = restored["replaces_uid"]
                         next_workspace = dict(workspace)
+                        if restored is not None:
+                            # The refusals counted for A were the wake's; this
+                            # restore of A starts its pause again.
+                            next_workspace.pop(_RESTORE_REFUSALS_KEY, None)
                         resume_creation_mode = (
                             "restore" if restore_required else "create"
                         )

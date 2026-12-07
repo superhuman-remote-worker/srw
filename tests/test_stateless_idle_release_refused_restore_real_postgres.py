@@ -1,5 +1,5 @@
 """A Session whose restore Pod the cluster refused asks for it again, and can be
-ended, which keeps its snapshot.
+ended, which keeps its snapshot for a later Resume.
 
 An asleep Session is woken by a message; its restore arms a one-shot Pod
 creation, and the cluster refuses that create (an admission policy or a
@@ -16,7 +16,10 @@ ahead of one (account retirement's), keep asking for the restore through the
 ensure pass as before, and the Delete is done once the cluster accepts the
 Pod. Only a Session woken from an idle release's sleep is ended through the
 refusal; one Resumed after an End is not. A restore failure that is not a
-recorded refusal still holds End with a 503.
+recorded refusal still holds End with a 503. Resume after the End through the
+refusal restores the files into a new Pod, from the clear the wake wrote for
+the released Pod; once the cluster accepts that Pod the Session can be used or
+deleted, and while it refuses, the restore is asked for again after the pause.
 
 The protocol, the restore and the database run their production code; only
 Kubernetes, the snapshot store and the SSH-bearing stages are fakes, as in
@@ -25,7 +28,10 @@ Kubernetes, the snapshot store and the SSH-bearing stages are fakes, as in
 
 import json
 import logging
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid4
 
+import asyncpg
 import pytest
 from fastapi import HTTPException
 
@@ -694,3 +700,327 @@ async def test_a_session_waiting_out_a_refusal_says_restoring(
     assert workspace["_runtime_creation"]["attempted"] is False
     assert thread["status"] == "created"
     assert workspace_restore_on_its_way(workspace)
+
+
+# Resume after that End restores the saved files (Task 4).
+
+
+async def ended_through_the_refusal(database, actor, monkeypatch):
+    """Task 3's soft End of a woken Session whose restore Pod the cluster
+    refused: ended, its files kept in the release's snapshot. The cluster
+    still refuses. Returns the case and the lineage End named (A, S, D)."""
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    idle_protocol.with_deletable_snapshots(case)
+    restored = await restored_lineage(database, case)
+    creates = case.cluster.pod_create_calls
+    assert await idle.end_or_delete(database, case, permanent=False, force=True) == {
+        "status": "ended"
+    }
+    await assert_ended_keeping_the_snapshot(
+        database, case, creates=creates, restored=restored
+    )
+    return case, restored
+
+
+async def resume(database, case, actor):
+    assert await initial.resume_case(database, case, actor) == {
+        "status": "created",
+        "thread_id": case.thread_id,
+    }
+
+
+async def assert_resumed_into_a_restore_of(database, case, *, ended):
+    """The Resume armed one restore, in a new generation, of the Pod the
+    refused restore was to replace; End's tombstone is gone."""
+    resumed = await database.get_thread(case.thread_id)
+    assert resumed["status"] == "created"
+    assert str(resumed["runtime_generation"]) != str(ended["runtime_generation"])
+    state = metadata(resumed)
+    assert "_stateless_workspace_retirement_settled" not in state
+    workspace = state["workspace_container"]
+    assert workspace["status"] == "deleted"
+    assert workspace["_snapshot_restore_required"] is True
+    assert workspace["_runtime_creation"] == {
+        "generation": str(resumed["runtime_generation"]),
+        "mode": "restore",
+        "attempted": False,
+        "replaces_uid": case.pod_uid,
+    }
+    return resumed
+
+
+async def assert_restored_from_the_snapshot(database, case, passes, *, restored):
+    """The restore's Pod is Ready with the saved files, extracted once; its
+    predecessor is the clear D the wake wrote for A."""
+    assert passes[-1].outcome == EnsureOutcome.READY
+    case.suspension._extract_snapshot.assert_awaited_once()
+    restore = await case.provisioner.get_current_workspace_creation_result(
+        WorkspaceOwner.session(case.thread_id), operation_kind="restore"
+    )
+    assert restore["claimed_by"] == f"container-restore:{restored['clear_intent_id']}"
+    assert restore["result_kind"] == "settled"
+    workspace = await workspace_of(database, case)
+    assert workspace["status"] == "ready"
+    assert workspace["_runtime_incarnation"] == (
+        case.cluster.objects["pod"].metadata.uid
+    )
+    assert workspace["_runtime_incarnation"] != case.pod_uid
+    assert workspace.get("_snapshot_restore_required") is not True
+    assert "_runtime_creation" not in workspace
+    case.dependencies.snapshot_service.delete_snapshot.assert_not_awaited()
+    return workspace
+
+
+@pytest.mark.asyncio
+async def test_resume_after_a_soft_end_of_a_refused_wake_restores_the_files(
+    database, actor, monkeypatch
+):
+    case, restored = await ended_through_the_refusal(database, actor, monkeypatch)
+    ended = await database.get_thread(case.thread_id)
+    accept_again(case, monkeypatch)
+    creates = case.cluster.pod_create_calls
+
+    await resume(database, case, actor)
+
+    await assert_resumed_into_a_restore_of(database, case, ended=ended)
+    passes = await end_resume.ensure_passes(case, database)
+    # One Pod for the restore, Ready only after the extract.
+    assert case.cluster.pod_create_calls == creates + 1
+    assert all(entry.extracts == 1 for entry in passes if entry.status == "ready")
+    workspace = await assert_restored_from_the_snapshot(
+        database, case, passes, restored=restored
+    )
+    assert "restore_refusals" not in workspace
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_refused_wake_with_another_binding_is_not_restored(
+    database, actor, monkeypatch
+):
+    case, restored = await ended_through_the_refusal(database, actor, monkeypatch)
+    await resume(database, case, actor)
+    generation = await generation_of(database, case)
+    predecessor = await database.get_stateless_thread_workspace_restore_predecessor(
+        case.thread_id, generation=generation
+    )
+    assert str(predecessor["id"]) == restored["clear_intent_id"]
+    another_pod = f"k8s-pod:agent-workspaces:{uuid4()}"
+    before = metadata(await database.get_thread(case.thread_id))["_workspace_binding"]
+
+    # (a) The schema refuses to bind the Pod-less record to another Pod: the
+    # state cannot arise.
+    with pytest.raises(asyncpg.exceptions.CheckViolationError) as refused_write:
+        await database.execute(
+            "UPDATE threads SET metadata=jsonb_set(metadata, "
+            "'{_workspace_binding,backing_id}', to_jsonb($2::text)) "
+            "WHERE id=$1::uuid",
+            case.thread_id,
+            another_pod,
+        )
+    assert refused_write.value.constraint_name == (
+        "managed_repository_uidless_workspace_runtime_transition_forbidden"
+    )
+    after = metadata(await database.get_thread(case.thread_id))["_workspace_binding"]
+    assert after == before
+
+    # (b) The read refuses it as well. The private read is handed an
+    # in-memory row, because the schema forbids storing this shape (a).
+    thread_uuid = UUID(case.thread_id)
+    async with database.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                "SELECT status::text AS status, execution_lane, runtime_generation, "
+                "metadata FROM threads WHERE id=$1 FOR UPDATE",
+                thread_uuid,
+            )
+            stored = await database._stateless_restore_predecessor_on_conn(
+                conn,
+                thread_uuid,
+                row,
+                generation=generation,
+                expected_runtime=case.pod_uid,
+            )
+            state = dict(metadata(row))
+            state["_workspace_binding"] = {
+                **state["_workspace_binding"],
+                "backing_id": another_pod,
+            }
+            rebound = await database._stateless_restore_predecessor_on_conn(
+                conn,
+                thread_uuid,
+                {**dict(row), "metadata": json.dumps(state)},
+                generation=generation,
+                expected_runtime=case.pod_uid,
+            )
+
+    assert str(stored[0]["id"]) == restored["clear_intent_id"]
+    assert rebound is None
+    assert (
+        metadata(await database.get_thread(case.thread_id))["_workspace_binding"]
+        == before
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_permanent_delete_after_the_resume_is_done_once_the_cluster_accepts_the_pod(
+    database, actor, monkeypatch
+):
+    case, _ = await ended_through_the_refusal(database, actor, monkeypatch)
+    await resume(database, case, actor)
+    accept_again(case, monkeypatch)
+    creates = case.cluster.pod_create_calls
+
+    assert await end_thread(database, case, permanent=True, force=True) == {
+        "status": "deleted"
+    }
+
+    assert await database.get_thread(case.thread_id) is None
+    # The Delete's ensure restored the Session into a new Pod, then deleted it
+    # with its snapshot.
+    assert case.cluster.pod_create_calls == creates + 1
+    case.suspension._extract_snapshot.assert_awaited_once()
+    case.dependencies.snapshot_service.delete_snapshot.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_resume_whose_restore_pod_is_refused_again_is_asked_again_after_the_pause(
+    database, actor, monkeypatch, caplog
+):
+    caplog.set_level(logging.INFO)
+    case, restored = await ended_through_the_refusal(database, actor, monkeypatch)
+    await resume(database, case, actor)
+    creates = case.cluster.pod_create_calls
+
+    # The cluster still refuses: the Resume's restore, one create, refused.
+    await end_resume.ensure_passes(case, database, limit=3)
+    assert case.cluster.pod_create_calls == creates + 1
+    *_, refused_again = await give_back().restore_reservations(database, case.thread_id)
+    assert give_back().effects(refused_again)["pod"]["refused"]["status"] == 403
+    case.suspension._extract_snapshot.assert_not_awaited()
+    await give_back().age_refusal(database, case.thread_id, 16)
+    accept_again(case, monkeypatch)
+
+    passes = await end_resume.ensure_passes(case, database, limit=4)
+
+    assert case.cluster.pod_create_calls == creates + 2
+    workspace = await assert_restored_from_the_snapshot(
+        database, case, passes, restored=restored
+    )
+    # The first give-back for this Resume's restore: one WARNING, and the
+    # count (which stays, as after any wake) starts at one.
+    assert refusal_lines(caplog) == [(logging.WARNING, W1, 1)]
+    assert workspace["restore_refusals"]["count"] == 1
+    assert workspace["restore_refusals"]["replaces_uid"] == case.pod_uid
+
+
+@pytest.mark.asyncio
+async def test_resume_drops_the_refusal_count(database, actor, monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    idle_protocol.with_deletable_snapshots(case)
+    restored = await restored_lineage(database, case)
+    # The wake's restore was given back once and refused again.
+    await give_back().age_refusal(database, case.thread_id, 16)
+    await one_pass(case, database)
+    assert (await workspace_of(database, case))["restore_refusals"]["count"] == 1
+    creates = case.cluster.pod_create_calls
+    assert await idle.end_or_delete(database, case, permanent=False, force=True) == {
+        "status": "ended"
+    }
+    *_, given_back = await give_back().restore_reservations(database, case.thread_id)
+    assert (given_back["result_kind"], given_back["cancel_resource_policy"]) == (
+        "aborted",
+        "preserve",
+    )
+    ended = await database.get_thread(case.thread_id)
+    assert (
+        metadata(ended)["_stateless_workspace_retirement_settled"][
+            "unpublished_creation"
+        ]["restored"]
+        == restored
+    )
+    assert metadata(ended)["workspace_container"]["restore_refusals"]["count"] == 1
+    assert case.cluster.pod_create_calls == creates
+
+    await resume(database, case, actor)
+
+    await assert_resumed_into_a_restore_of(database, case, ended=ended)
+    assert "restore_refusals" not in await workspace_of(database, case)
+
+
+@pytest.mark.asyncio
+async def test_a_resume_finishes_an_end_through_the_refusal_cut_after_begin_and_restores_the_files(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_refused(database, actor, monkeypatch)
+    idle_protocol.with_deletable_snapshots(case)
+    restored = await restored_lineage(database, case)
+    # End is cut after Begin, before its finish (a restart): the Session is
+    # ended with End's pending marker naming the refused restore.
+    monkeypatch.setattr(
+        database,
+        "finish_stateless_thread_workspace_retirement",
+        AsyncMock(return_value=False),
+    )
+    with pytest.raises(HTTPException) as cut:
+        await idle.end_or_delete(database, case, permanent=False, force=True)
+    assert cut.value.status_code == 503
+    monkeypatch.delattr(database, "finish_stateless_thread_workspace_retirement")
+    ended = await database.get_thread(case.thread_id)
+    assert ended["status"] == "ended"
+    state = metadata(ended)
+    assert state["_stateless_claim_retirement"]["unpublished_creation"]["restored"] == (
+        restored
+    )
+    assert "_stateless_workspace_retirement_settled" not in state
+    assert state["workspace_container"]["_runtime_creation"]["attempted"] is True
+    accept_again(case, monkeypatch)
+    creates = case.cluster.pod_create_calls
+
+    await resume(database, case, actor)
+
+    await assert_resumed_into_a_restore_of(database, case, ended=ended)
+    passes = await end_resume.ensure_passes(case, database)
+    assert case.cluster.pod_create_calls == creates + 1
+    await assert_restored_from_the_snapshot(database, case, passes, restored=restored)
+
+
+@pytest.mark.asyncio
+async def test_after_the_resume_a_refused_restore_pod_keeps_end_and_delete_on_the_ensure_path(
+    database, actor, monkeypatch
+):
+    case, _ = await ended_through_the_refusal(database, actor, monkeypatch)
+    await resume(database, case, actor)
+    creates = case.cluster.pod_create_calls
+    ensures = idle.counting(monkeypatch, thread_retirement, "ensure_session_workspace")
+
+    # A permanent Delete right after the Resume: its ensure asks for the
+    # restore's Pod, the cluster refuses it, and nothing of End is written.
+    with pytest.raises(HTTPException) as refused_delete:
+        await end_thread(database, case, permanent=True, force=True)
+
+    assert refused_delete.value.status_code == 503
+    assert refused_delete.value.detail == NOT_READY
+    assert ensures
+    assert case.cluster.pod_create_calls == creates + 1
+    thread = await database.get_thread(case.thread_id)
+    assert_live_and_unended(thread)
+    assert metadata(thread)["workspace_container"]["_runtime_creation"]["attempted"]
+    *_, refused_again = await give_back().restore_reservations(database, case.thread_id)
+    assert give_back().effects(refused_again)["pod"]["refused"]["status"] == 403
+    case.suspension._extract_snapshot.assert_not_awaited()
+    case.dependencies.snapshot_service.delete_snapshot.assert_not_awaited()
+    # Its restore's predecessor is D read as End's deletion, not S and D: a
+    # person's soft End takes the ensure path too (Z16) and, during the
+    # pause, answers 503 with nothing written.
+    assert (
+        await database.get_stateless_unpublished_creation_candidate(
+            case.thread_id, namespace="agent-workspaces"
+        )
+        is None
+    )
+    thread, ensures = await assert_refused_before_anything_is_written(
+        database, case, monkeypatch, permanent=False, force=True
+    )
+    assert ensures
+    assert_live_and_unended(thread)
