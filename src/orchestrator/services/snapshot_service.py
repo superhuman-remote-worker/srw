@@ -365,14 +365,25 @@ def snapshot_home_size_command() -> str:
     first: a walk nobody reads does not go on in the Pod.
     """
 
-    excludes = _snapshot_exclude_patterns(strict_terminal=True)
-    du = "du -sb " + " ".join(
-        shlex.quote(part) for part in (*excludes, *POD_CAPTURE_DIRS)
-    )
-    find = home_unreadable_check_command(POD_CAPTURE_DIRS)
     return "LC_ALL=C timeout 25 sh -c " + shlex.quote(
-        du + "; echo " + UNREADABLE_SECTION_MARKER + "; " + find
+        _home_measurement_script(POD_CAPTURE_DIRS)
     )
+
+
+def _home_measurement_script(include_dirs: Sequence[str]) -> str:
+    """The shell script of :func:`snapshot_home_size_command` over
+    ``include_dirs``: ``du``, the marker, then ``find``.
+
+    Both tools' error text is thrown away: ``du`` writes one line for every
+    entry it cannot read, and a home with hundreds of them would pass the
+    caller's bound on the error output, so the measurement would answer
+    None and the release would go on. The script's status stays ``find``'s.
+    """
+
+    excludes = _snapshot_exclude_patterns(strict_terminal=True)
+    du = "du -sb " + " ".join(shlex.quote(part) for part in (*excludes, *include_dirs))
+    find = home_unreadable_check_command(include_dirs)
+    return f"{du} 2>/dev/null; echo {UNREADABLE_SECTION_MARKER}; {find} 2>/dev/null"
 
 
 def parse_home_size(output: bytes) -> int | None:

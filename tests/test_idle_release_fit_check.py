@@ -32,6 +32,7 @@ from orchestrator.services.snapshot_service import (
     UNREADABLE_SECTION_MARKER,
     HomeMeasurement,
     SnapshotService,
+    _home_measurement_script,
     _snapshot_exclude_patterns,
     _snapshot_tar_command,
     _snapshot_tar_pipeline,
@@ -72,7 +73,15 @@ def test_the_size_command_reads_exactly_what_the_strict_capture_archives():
     for pattern in excludes:
         assert pattern in tar
         assert f" {shlex.quote(pattern)} " in du_part
-    assert shlex.split(du_part) == ["du", "-sb", *excludes, *POD_CAPTURE_DIRS]
+    # Both tools' error text is thrown away: one line per entry du cannot
+    # read would pass the caller's 64 KiB bound on the error output.
+    assert shlex.split(du_part) == [
+        "du",
+        "-sb",
+        *excludes,
+        *POD_CAPTURE_DIRS,
+        "2>/dev/null",
+    ]
     assert du_part.count("--exclude=") == len(excludes)
     # The strict capture keeps the Git object store and repositories; so
     # does the measurement.
@@ -81,8 +90,11 @@ def test_the_size_command_reads_exactly_what_the_strict_capture_archives():
     assert "--exclude=.srw-credentials" in du_part
     # After the marker: the check for an entry the capture cannot read, over
     # the same include directory.
-    assert find_part == home_unreadable_check_command(POD_CAPTURE_DIRS)
-    assert shlex.split(find_part) == [
+    assert find_part == (
+        home_unreadable_check_command(POD_CAPTURE_DIRS) + " 2>/dev/null"
+    )
+    assert shlex.split(find_part)[-1] == "2>/dev/null"
+    assert shlex.split(find_part)[:-1] == [
         "find",
         *POD_CAPTURE_DIRS,
         "(",
@@ -531,6 +543,17 @@ def _gnu_tool_missing(name: str, banner: str) -> str | None:
     return None
 
 
+def _skip_unless_real_tools(*tools: tuple[str, str]) -> None:
+    """Skip, naming the reason, as root or without the GNU tools (name and
+    version banner) the workspace image ships."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads every entry: the check needs an unprivileged user")
+    for name, banner in tools:
+        missing = _gnu_tool_missing(name, banner)
+        if missing:
+            pytest.skip(missing)
+
+
 def _build_case(case_dir: Path, relative: str, kind: str, mode: int | None) -> list:
     """The case's tree under ``case_dir/home``; answers the ``(path, mode)``
     pairs to set, in order (inner entries first)."""
@@ -567,12 +590,7 @@ def test_the_unreadable_check_flags_everything_tar_fails_on(tmp_path):
     Both tools run on ``home/`` relative to the case's directory: the
     capture's own excludes drop ``/tmp/*``, and ``tmp_path`` lives there.
     """
-    if os.geteuid() == 0:
-        pytest.skip("root reads every entry: the check needs an unprivileged user")
-    for name, banner in (("tar", "GNU tar"), ("find", "GNU findutils")):
-        missing = _gnu_tool_missing(name, banner)
-        if missing:
-            pytest.skip(missing)
+    _skip_unless_real_tools(("tar", "GNU tar"), ("find", "GNU findutils"))
 
     tar = _snapshot_tar_command(["home/"], strict_terminal=True)
     check = home_unreadable_check_command(["home/"])
@@ -633,6 +651,78 @@ def test_the_unreadable_check_flags_everything_tar_fails_on(tmp_path):
         tar_exit, tar_error, flagged, _ = results[case]
         assert tar_exit == 0, (case, tar_error)
         assert flagged == "", (case, flagged)
+
+
+def test_many_unreadable_entries_still_give_a_measurement(tmp_path):
+    """A home with 1,200 entries the capture cannot read still gives a
+    measurement that names one of them.
+
+    One 0600 directory holds 1,200 files: ``du`` writes one error line for
+    each, more than the caller's 64 KiB bound on the error output. The
+    measurement's own script (``_home_measurement_script``) runs over
+    ``home/`` relative to ``tmp_path``, as the check above runs.
+    """
+    _skip_unless_real_tools(
+        ("tar", "GNU tar"), ("du", "GNU coreutils"), ("find", "GNU findutils")
+    )
+    home = tmp_path / "home"
+    listable = home / "listable"
+    listable.mkdir(parents=True)
+    (home / "readme.txt").write_text("readable\n", encoding="utf-8")
+    for index in range(1200):
+        (listable / f"entry-{index:04d}-the-capture-cannot-stat.txt").write_text(
+            "content\n", encoding="utf-8"
+        )
+    original = listable.stat().st_mode & 0o7777
+
+    def run(*argv: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            list(argv),
+            cwd=tmp_path,
+            capture_output=True,
+            env=_tool_environment(),
+            check=False,
+            timeout=60,
+        )
+
+    try:
+        listable.chmod(0o600)
+        measured = run("sh", "-c", _home_measurement_script(["home/"]))
+        du_alone = run(
+            "sh",
+            "-c",
+            shlex.join(
+                [
+                    "du",
+                    "-sb",
+                    *_snapshot_exclude_patterns(strict_terminal=True),
+                    "home/",
+                ]
+            ),
+        )
+        archive = shlex.quote(str(tmp_path / "archive.tar"))
+        archived = run(
+            "bash",
+            "-o",
+            "pipefail",
+            "-c",
+            f"{_snapshot_tar_command(['home/'], strict_terminal=True)} > {archive}",
+        )
+    finally:
+        listable.chmod(original)
+
+    # The capture fails on this home, and du alone writes more error text
+    # than the caller reads.
+    assert archived.returncode != 0
+    assert len(du_alone.stderr) > 64 * 1024
+    # The measurement's script writes none, and its output stays small.
+    assert measured.returncode in (0, 1)
+    assert measured.stderr == b""
+    assert len(measured.stdout) < 1024
+    measurement = parse_home_measurement(measured.stdout)
+    assert measurement is not None
+    assert type(measurement.size_bytes) is int
+    assert measurement.unreadable_example == "home/listable"
 
 
 # --- a release past its mark that does not finish ---------------------------
