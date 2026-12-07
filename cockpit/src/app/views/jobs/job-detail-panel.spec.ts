@@ -244,6 +244,72 @@ describe('workspace lifecycle detail', () => {
   });
 });
 
+describe('workspace rebuilt from Git', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  // The panel reads the list row, which says where the workspace came from.
+  function renderRestored(job: Partial<JobSummary>): HTMLElement {
+    TestBed.configureTestingModule({
+      imports: [JobDetailPanelComponent, TranslocoTestingModule.forRoot({
+        langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'},
+      })],
+      providers: [provideRouter([])],
+    });
+    const transloco = TestBed.inject(TranslocoService);
+    transloco.setTranslation(en, 'en');
+    transloco.setActiveLang('en');
+    const fixture = TestBed.createComponent(JobDetailPanelComponent);
+    Object.defineProperty(fixture.componentInstance, 'job', {value: signal({
+      id: 'job-rebuilt', description: 'Container job', status: 'paused',
+      created_at: '2026-12-01T09:00:00Z',
+      workspace_contract: {assigned_backend: 'sandbox', state: 'waiting'},
+      ...job,
+    } as JobSummary)});
+    Object.defineProperty(fixture.componentInstance, 'data', {value: signal(null)});
+    fixture.detectChanges();
+    return fixture.nativeElement as HTMLElement;
+  }
+
+  const textOf = (element: Element | undefined): string =>
+    (element?.textContent ?? '').replace(/\s+/g, ' ').trim();
+
+  it('shows the Git rebuild line', () => {
+    const text = textOf(renderRestored({
+      workspace_restored_from: 'git',
+      workspace_restored_at: '2026-12-07T10:00:00Z',
+    }));
+    expect(text).toContain('Workspace rebuilt from Git on');
+    expect(text).toContain('Files that were never committed were not kept.');
+    const time = formatDate('2026-12-07T10:00:00Z', 'short', 'en-US').replace(/\s+/g, ' ');
+    expect(text).toContain(`Workspace rebuilt from Git on ${time}.`);
+  });
+
+  it('shows nothing for a snapshot restore', () => {
+    const text = textOf(renderRestored({
+      workspace_restored_from: 'snapshot',
+      workspace_restored_at: '2026-12-07T10:00:00Z',
+    }));
+    expect(text).not.toContain('Workspace rebuilt from Git on');
+    expect(text).not.toContain('Files that were never committed were not kept.');
+  });
+
+  it('shows the line beside the lifecycle block, not inside it', () => {
+    const root = renderRestored({
+      workspace_restored_from: 'git',
+      workspace_restored_at: '2026-12-07T10:00:00Z',
+      workspace_lifecycle: {state: 'ready'},
+    });
+    expect(textOf(root)).toContain('Workspace rebuilt from Git on');
+    const sections = Array.from(root.querySelectorAll('section')).map(textOf);
+    const lifecycle = sections.find(section => section.includes('Workspace ready'));
+    expect(lifecycle).toBeDefined();
+    expect(lifecycle).not.toContain('Workspace rebuilt from Git on');
+  });
+});
+
 describe('typed workspace creation detail', () => {
   beforeAll(async () => {
     await ɵresolveComponentResources(() => Promise.resolve(''));

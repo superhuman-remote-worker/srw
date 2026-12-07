@@ -24,6 +24,7 @@ from orchestrator.services.container_lifecycle_view import (
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
     RESTORE_KEY,
+    workspace_restored_from,
 )
 from orchestrator.services.vm_creation_progress import vm_creation_projection
 from shared.workspace_contract import (
@@ -219,6 +220,14 @@ def redact_job_config_override(
         if "context" in job
         else job.get("workspace_lifecycle")
     )
+    # Where the workspace last came from (a snapshot or the Git repository),
+    # read from the restore record that is stripped below; a list row keeps
+    # what query_jobs read.
+    restored_from, restored_at = (
+        workspace_restored_from(job.get("context"))
+        if "context" in job
+        else (job.get("workspace_restored_from"), job.get("workspace_restored_at"))
+    )
     # get_job loads native idle authority for approval's route-load fence; it
     # is not part of the public Job projection.
     job.pop("workspace_idle_episode", None)
@@ -237,6 +246,8 @@ def redact_job_config_override(
     job.pop("_vm_creation", None)
     job["vm_creation"] = creation
     job["workspace_lifecycle"] = lifecycle
+    job["workspace_restored_from"] = restored_from
+    job["workspace_restored_at"] = restored_at
     job = redact_nested_workspace_state(
         job, field="context", runtime_incarnation_key=runtime_incarnation_key
     )

@@ -357,6 +357,24 @@ def _ide_workspace_held() -> dict[str, Any]:
     }
 
 
+def _with_git_mark(
+    k8s_restore_kwargs: dict[str, Any], *, from_git: bool
+) -> dict[str, Any]:
+    """The Kubernetes restore's arguments with ``from_git`` in its
+    ``restore_context``, which its record writes merge: the IDE's status says
+    whether it was opened from Git (``git_fallback``). Arguments without a
+    ``restore_context`` (the local path) are returned as they are."""
+    if "restore_context" not in k8s_restore_kwargs:
+        return k8s_restore_kwargs
+    return {
+        **k8s_restore_kwargs,
+        "restore_context": {
+            **(k8s_restore_kwargs["restore_context"] or {}),
+            "from_git": from_git,
+        },
+    }
+
+
 def ide_workspace_wake_state(
     job: Mapping[str, Any],
 ) -> Literal["asleep", "starting", "held"] | None:
@@ -620,8 +638,12 @@ class IdeSessionService:
                 "source": "live_workspace",
             }
 
-        # 2. Check for active IDE session
+        # 2. Check for active IDE session. An IDE opened from Git (the Gitea
+        # choice or the fallback after a Pod snapshot restore) says so.
         session_status = session_ctx.get("status")
+        git_fallback = (
+            {"git_fallback": True} if session_ctx.get("from_git") is True else {}
+        )
         if session_status in ("active", "idle"):
             url = session_ctx.get("code_server_url")
             expires_at = self._compute_expiry(session_ctx)
@@ -632,6 +654,7 @@ class IdeSessionService:
                 "started_at": session_ctx.get("started_at"),
                 "restore_type": session_ctx.get("restore_type", "vm"),
                 "source": session_ctx.get("source", "restored_snapshot"),
+                **git_fallback,
             }
 
         if session_status == "restoring":
@@ -650,6 +673,7 @@ class IdeSessionService:
                 "estimated_seconds": session_ctx.get("estimated_seconds", 30),
                 "started_at": session_ctx.get("started_at"),
                 "restore_type": session_ctx.get("restore_type", "vm"),
+                **git_fallback,
             }
 
         if session_status == "failed":
@@ -1958,7 +1982,7 @@ class IdeSessionService:
                 # Lightweight container path — no VM needed
                 log_git_restore("IdeSessionService._restore_session", owner=job_id)
                 restored_ok = await self._restore_gitea_container(
-                    job_id, job, **k8s_restore_kwargs
+                    job_id, job, **_with_git_mark(k8s_restore_kwargs, from_git=True)
                 )
             elif source == "snapshot":
                 if snapshot_type == "vm":
@@ -1974,7 +1998,9 @@ class IdeSessionService:
                     and self._container_provisioner.is_available
                 ):
                     restored_ok = await self._restore_snapshot_container(
-                        job_id, job, **k8s_restore_kwargs
+                        job_id,
+                        job,
+                        **_with_git_mark(k8s_restore_kwargs, from_git=False),
                     )
 
                 if not restored_ok:
@@ -1992,7 +2018,9 @@ class IdeSessionService:
                             "IdeSessionService._restore_session", owner=job_id
                         )
                         restored_ok = await self._restore_gitea_container(
-                            job_id, job, **k8s_restore_kwargs
+                            job_id,
+                            job,
+                            **_with_git_mark(k8s_restore_kwargs, from_git=True),
                         )
 
             else:

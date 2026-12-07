@@ -1420,3 +1420,166 @@ async def test_resume_of_a_created_job_refuses_feedback_it_could_not_deliver(
     assert refused.value.detail["code"] == "job_not_started"
     store.shed_workspace_context.assert_not_awaited()
     store.queue_job_for_resume.assert_not_awaited()
+
+
+# =============================================================================
+# A workspace the agent rebuilds from Git arms its notice
+# =============================================================================
+
+GONE_POD_UID = "11111111-1111-4111-8111-111111111111"
+GONE_POD = {
+    "provisioner": "k8s",
+    "status": "deleted",
+    "_runtime_incarnation": GONE_POD_UID,
+}
+ASLEEP_POD = {
+    "provisioner": "k8s",
+    "status": "suspended",
+    "suspended_at": "2026-12-01T10:00:00+00:00",
+    "_runtime_incarnation": GONE_POD_UID,
+    "_snapshot_restore_required": True,
+}
+
+
+def _job_whose_workspace_is_gone(
+    *, workspace=GONE_POD, backing: str = "k8s-pod", backend: str = "sandbox"
+) -> dict:
+    """A paused pinned job whose Pod was deleted, as Resume reads it."""
+    return {
+        "id": JOB_ID,
+        "status": "paused",
+        "execution_lane": "pinned",
+        "repo_name": "r",
+        "config_override": {"workspace": {"backend": backend}},
+        "context": {
+            "workspace_container": workspace,
+            "_workspace_binding": {"backing_id": f"{backing}:srw:{GONE_POD_UID}"},
+        },
+    }
+
+
+def _resume_of_a_missing_workspace(tmp_path: Path, missing: str = "container"):
+    store = MagicMock()
+    store.shed_workspace_context = AsyncMock(return_value=True)
+    store.queue_job_for_resume = AsyncMock(return_value=True)
+    operations = _operations(tmp_path, store=store)
+    operations.dependencies.resume_missing_workspace.return_value = missing
+    return store, operations
+
+
+def _git_restore_lines(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "git_restore_used" in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_job_whose_workspace_is_gone_arms_the_git_notice(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
+    store, operations = _resume_of_a_missing_workspace(tmp_path)
+    success = AsyncMock()
+
+    with (
+        patch(
+            "orchestrator.services.job_workspace_restore_record.record_restore_success",
+            success,
+        ),
+        caplog.at_level(logging.WARNING, logger="shared.git_restore_deprecation"),
+    ):
+        result = await operations.resume_job_internal(
+            JOB_ID, user={"id": "user-a"}, job=_job_whose_workspace_is_gone()
+        )
+
+    # The branch answers, sheds and queues as before.
+    assert result == {
+        "status": "queued",
+        "message": "No live container workspace — queued for re-provisioning",
+        "job_id": JOB_ID,
+    }
+    store.shed_workspace_context.assert_awaited_once_with(JOB_ID, "workspace_container")
+    store.queue_job_for_resume.assert_awaited_once()
+    success.assert_awaited_once_with(store, job_id=JOB_ID, source="git")
+    assert _git_restore_lines(caplog) == [
+        f"git_restore_used path=JobControlOperations._resume_job_internal "
+        f"owner={JOB_ID}"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_released_job_arms_no_git_notice(
+    tmp_path: Path, monkeypatch, caplog
+) -> None:
+    monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
+    store, operations = _resume_of_a_missing_workspace(tmp_path)
+    success = AsyncMock()
+
+    with (
+        patch(
+            "orchestrator.services.job_workspace_restore_record.record_restore_success",
+            success,
+        ),
+        caplog.at_level(logging.WARNING, logger="shared.git_restore_deprecation"),
+    ):
+        result = await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=_job_whose_workspace_is_gone(workspace=ASLEEP_POD),
+        )
+
+    # The wake restores its snapshot: no Git rebuild.
+    assert result["message"] == (
+        "Workspace asleep — queued; it is restored before the agent continues"
+    )
+    store.shed_workspace_context.assert_not_awaited()
+    success.assert_not_awaited()
+    assert _git_restore_lines(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_job_with_a_kept_volume_arms_no_git_notice(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
+    store, operations = _resume_of_a_missing_workspace(tmp_path)
+    success = AsyncMock()
+
+    with patch(
+        "orchestrator.services.job_workspace_restore_record.record_restore_success",
+        success,
+    ):
+        result = await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=_job_whose_workspace_is_gone(backing="k8s-pvc"),
+        )
+
+    assert result["status"] == "queued"
+    store.queue_job_for_resume.assert_awaited_once()
+    success.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_resume_of_a_vm_job_arms_no_git_notice(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("WORKSPACE_IDLE_RELEASE_ENABLED", "false")
+    store, operations = _resume_of_a_missing_workspace(tmp_path, missing="vm")
+    success = AsyncMock()
+
+    with patch(
+        "orchestrator.services.job_workspace_restore_record.record_restore_success",
+        success,
+    ):
+        result = await operations.resume_job_internal(
+            JOB_ID,
+            user={"id": "user-a"},
+            job=_job_whose_workspace_is_gone(backend="vm"),
+        )
+
+    assert result["status"] == "queued"
+    store.shed_workspace_context.assert_awaited_once_with(JOB_ID, "vm")
+    success.assert_not_awaited()

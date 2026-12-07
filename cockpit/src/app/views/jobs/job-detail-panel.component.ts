@@ -588,6 +588,11 @@ export function failureReason(
           }
         </section>
       }
+      @if (job().workspace_restored_from === 'git') {
+        <section class="recovery-detail" role="status">
+          <span>{{ 'jobs.lifecycle.rebuiltFromGit' | transloco: {time: (job().workspace_restored_at | date:'short')} }}</span>
+        </section>
+      }
       @if (workspaceCreation(); as creation) {
         <section class="recovery-detail" [class.attention]="creation.state === 'attention'" role="status">
           <strong>{{ workspaceCreationMessageKey(creation) | transloco: workspaceCreationMessageParams(creation) }}</strong>

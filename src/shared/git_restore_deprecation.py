@@ -3,8 +3,9 @@
 The S3 snapshot is the primary way a workspace is saved and restored. The
 functions that bring a workspace back from Git, choose Git or describe it stay
 until Git restore is reviewed again. Each carries
-:data:`GIT_RESTORE_DEPRECATION_MARK` in a comment above its Git lines, and the
-two that really rebuild a workspace from Git call :func:`log_git_restore`.
+:data:`GIT_RESTORE_DEPRECATION_MARK` in a comment above its Git lines; the two
+that really rebuild a workspace from Git, and the one that tells a job's agent
+its workspace was rebuilt from Git, call :func:`log_git_restore`.
 
 Standard library only: the agent and the orchestrator both import it.
 """
@@ -65,6 +66,11 @@ GIT_RESTORE_PATHS: tuple[tuple[str, str, bool], ...] = (
     ),
     (_SNAPSHOT, "SnapshotService.capture_vm_snapshot", False),
     (_SNAPSHOT, "_snapshot_exclude_patterns", False),
+    (
+        "src/orchestrator/services/job_workspace_restore_record.py",
+        "arm_git_rebuild_notice",
+        True,
+    ),
 )
 
 

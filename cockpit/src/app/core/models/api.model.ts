@@ -2792,6 +2792,11 @@ export interface Job {
   vm_creation?: VMCreationView | null;
   workspace_creation?: WorkspaceCreationView | null;
   workspace_lifecycle?: WorkspaceLifecycleView | null;
+  /** Where the job's workspace last came from: a saved snapshot, or the Git
+   *  repository after its Pod was lost with nothing saved; null when neither.
+   *  `workspace_restored_at` is when. */
+  workspace_restored_from?: 'snapshot' | 'git' | null;
+  workspace_restored_at?: string | null;
   /** Whether the job plans in phases (`core/util/phases.ts`): `true` plans,
    *  works through to-dos in phases and reviews; `false` does its task
    *  directly. `null` is unknown: a job from before the setting, or one on a

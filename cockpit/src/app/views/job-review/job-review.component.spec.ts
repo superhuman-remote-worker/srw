@@ -594,6 +594,56 @@ describe('JobReviewComponent delivery section', () => {
       }
     });
 
+    it('shows the Git note when the IDE opened from Git', async () => {
+      await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
+      api['getIdeSession'].mockReturnValue(of({status: 'active', git_fallback: true, code_server_url: 'u'}));
+      const opened = vi.spyOn(window, 'open').mockReturnValue(tab() as unknown as Window);
+      try {
+        fixture.componentInstance.openIde();
+        expect(opened).toHaveBeenCalledWith('u', '_blank');
+        expect(fixture.componentInstance.resultMessage()).toBe(en.jobs.ide.fromGit);
+        expect(fixture.componentInstance.resultMessage())
+          .toBe('Opened from the Git repository. Files that were never committed are missing.');
+        expect(fixture.componentInstance.resultIsError()).toBe(false);
+      } finally {
+        opened.mockRestore();
+      }
+    });
+
+    it('shows no Git note for an IDE opened from a snapshot', async () => {
+      await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
+      api['getIdeSession'].mockReturnValue(of({status: 'active', code_server_url: 'u'}));
+      const opened = vi.spyOn(window, 'open').mockReturnValue(tab() as unknown as Window);
+      try {
+        fixture.componentInstance.openIde();
+        expect(opened).toHaveBeenCalledWith('u', '_blank');
+        expect(fixture.componentInstance.resultMessage()).toBeNull();
+        expect(fixture.componentInstance.resultIsError()).toBe(false);
+      } finally {
+        opened.mockRestore();
+      }
+    });
+
+    it('shows the Git note when an IDE that was restoring opens from Git', async () => {
+      await render(undefined, OPEN_STATUS, CONTAINER, {workspace_lifecycle: null});
+      api['getIdeSession']
+        .mockReturnValueOnce(of({status: 'restoring', git_fallback: true}))
+        .mockReturnValue(of({status: 'idle', git_fallback: true, code_server_url: 'u'}));
+      const opened = vi.spyOn(window, 'open').mockReturnValue(tab() as unknown as Window);
+      vi.useFakeTimers();
+      try {
+        fixture.componentInstance.openIde();
+        expect(fixture.componentInstance.resultMessage()).toBeNull();
+        vi.advanceTimersByTime(3000);
+        expect(opened).toHaveBeenCalledWith('u', '_blank');
+        expect(fixture.componentInstance.resultMessage()).toBe(en.jobs.ide.fromGit);
+        expect(fixture.componentInstance.resultIsError()).toBe(false);
+      } finally {
+        vi.useRealTimers();
+        opened.mockRestore();
+      }
+    });
+
     it('shows the IDE action for an asleep container job exactly when it would without the state', async () => {
       // No repository and no available snapshot: before this stage a container
       // job had no lifecycle state, so nothing offered the IDE here.

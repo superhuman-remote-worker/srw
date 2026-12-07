@@ -18,6 +18,7 @@ from orchestrator.services.job_workspace_restore_record import (
 )
 from shared.job_steering import context_delivery_key
 from shared.workspace_restore_notice import (
+    GIT_NOTICE,
     KEPT_NOTICE,
     RESTORED_NOTICE,
     workspace_notice,
@@ -82,6 +83,30 @@ def test_a_notice_without_a_source_is_the_restored_one():
         NOTICE_ID,
         RESTORED_NOTICE,
     )
+
+
+def test_the_git_notice_text():
+    assert GIT_NOTICE == (
+        "Your workspace was rebuilt from the Git repository. Files that were "
+        "committed and pushed are back. Files that were never committed, "
+        "processes, shell tabs and installed packages are gone. Start again "
+        "what you still need."
+    )
+    assert workspace_notice(
+        {"source": "git", "notice_pending": True, "notice_id": "n"}
+    ) == ("n", GIT_NOTICE)
+    assert workspace_notice(
+        {"source": "kept", "notice_pending": True, "notice_id": "n"}
+    ) == ("n", KEPT_NOTICE)
+    assert workspace_notice(
+        {"source": "snapshot", "notice_pending": True, "notice_id": "n"}
+    ) == ("n", RESTORED_NOTICE)
+    # Delivery reads it through the same two keys as the other two.
+    restore = {"source": "git", "notice_pending": True, "notice_id": NOTICE_ID}
+    assert pending_notice_fields({"workspace_restore": restore}) == {
+        "workspace_notice": GIT_NOTICE,
+        "workspace_notice_id": NOTICE_ID,
+    }
 
 
 def test_pending_notice_fields_are_the_two_keys_an_agent_reads():

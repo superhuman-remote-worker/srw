@@ -8,6 +8,7 @@ is built, never while a restore record is written.
 
 import asyncio
 import json
+import logging
 from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -18,6 +19,7 @@ from orchestrator.services.container_idle_release_store import abandon_idle_rele
 from orchestrator.services.job_workspace_restore_record import (
     IDE_RESTORE_KEY,
     RESTORE_KEY,
+    arm_git_rebuild_notice,
     clear_restore_notice,
     read_restore_record,
     record_kept_after_release,
@@ -36,6 +38,7 @@ from tests.test_container_idle_release_store_real_postgres import (
     set_workspace,
     without,
 )
+from shared.workspace_restore_notice import GIT_NOTICE, workspace_notice
 from tests.test_container_idle_wait_real_postgres import job_row
 
 db = _db_fixture
@@ -558,3 +561,98 @@ async def test_a_refused_abandon_arms_nothing(db, monkeypatch, refusal):
     after = await job_row(db, job_id)
     assert after == before
     assert RESTORE_KEY not in after["context"]
+
+
+# --- arm_git_rebuild_notice --------------------------------------------------
+
+GONE_POD_UID = "11111111-1111-4111-8111-111111111111"
+
+
+def gone_pod_row(job_id, **context):
+    """The job row a missing-workspace branch reads for a job whose Pod is
+    gone and whose home was an ``emptyDir``: its agent rebuilds it from Git.
+
+    The predicate reads this row, not the table; the table holds the record
+    the arm writes (``plain_job``).
+    """
+    return {
+        "id": str(job_id),
+        "status": "paused",
+        "execution_lane": "pinned",
+        "repo_name": "r",
+        "config_override": {"workspace": {"backend": "sandbox"}},
+        "context": {
+            "workspace_container": {
+                "provisioner": "k8s",
+                "status": "deleted",
+                "_runtime_incarnation": GONE_POD_UID,
+            },
+            "_workspace_binding": {"backing_id": f"k8s-pod:srw:{GONE_POD_UID}"},
+            **context,
+        },
+    }
+
+
+def git_restore_lines(caplog):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "git_restore_used" in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_git_rebuild_arms_its_notice(db, caplog):
+    job_id = await plain_job(db)
+    before = await job_row(db, job_id)
+
+    with caplog.at_level(logging.WARNING, logger="shared.git_restore_deprecation"):
+        armed = await arm_git_rebuild_notice(db, job=gone_pod_row(job_id), path="X")
+
+    assert armed is True
+    after = await job_row(db, job_id)
+    restore = after["context"][RESTORE_KEY]
+    assert workspace_notice(restore) == (restore["notice_id"], GIT_NOTICE)
+    assert without(restore, "notice_id", "restored_at") == {
+        "attempts": 0,
+        "last_error": None,
+        "held": False,
+        "held_at": None,
+        "notice_pending": True,
+        "source": "git",
+    }
+    assert_utc_time(restore["restored_at"])
+    # Only its own key.
+    assert without(after["context"], RESTORE_KEY) == before["context"]
+    assert git_restore_lines(caplog) == [f"git_restore_used path=X owner={job_id}"]
+
+
+@pytest.mark.asyncio
+async def test_a_second_arm_keeps_the_pending_git_notice(db, caplog):
+    job_id = await plain_job(db)
+    assert await arm_git_rebuild_notice(db, job=gone_pod_row(job_id), path="X")
+    stored = await read_restore_record(db, job_id=str(job_id))
+    caplog.clear()
+
+    # The dispatcher's resume reads the row again after a Resume queued it.
+    with caplog.at_level(logging.WARNING, logger="shared.git_restore_deprecation"):
+        armed = await arm_git_rebuild_notice(
+            db, job=gone_pod_row(job_id, **{RESTORE_KEY: stored}), path="Y"
+        )
+
+    assert armed is False
+    assert await read_restore_record(db, job_id=str(job_id)) == stored
+    assert git_restore_lines(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_a_kept_notice_does_not_replace_a_pending_git_notice(db):
+    # The files that were never committed are gone: "Its files are
+    # unchanged" would be false.
+    job_id = await plain_job(db)
+    assert await arm_git_rebuild_notice(db, job=gone_pod_row(job_id), path="X")
+    before = await job_row(db, job_id)
+
+    await record_kept_after_release(db, job_id=str(job_id))
+
+    assert await job_row(db, job_id) == before

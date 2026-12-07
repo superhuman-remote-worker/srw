@@ -4656,6 +4656,9 @@ class PostgresDB:
         from orchestrator.services.container_lifecycle_view import (
             container_job_lifecycle_view,
         )
+        from orchestrator.services.job_workspace_restore_record import (
+            workspace_restored_from,
+        )
 
         for row in rows:
             # Decoded once; every reader below takes the dicts.
@@ -4677,6 +4680,12 @@ class PostgresDB:
                     "context": workspace_context,
                 }
             )
+            # Where the workspace last came from (a snapshot or the Git
+            # repository); the job panel reads it from this list row.
+            (
+                row["workspace_restored_from"],
+                row["workspace_restored_at"],
+            ) = workspace_restored_from(workspace_context)
             if not row.get("_vm_creation"):
                 row["_vm_creation"] = preflight_creation_progress(workspace_context)
             if row.get("status") in {"created", "paused"} and not row.get(

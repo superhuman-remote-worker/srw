@@ -568,6 +568,125 @@ async def test_a_restore_from_gitea_logs_its_use_once(caplog):
 
 
 @pytest.mark.asyncio
+async def test_restore_session_marks_a_restore_from_gitea(service_factory):
+    """On the Kubernetes path the IDE's record says whether it was opened
+    from Git: ``from_git`` is True for the Gitea choice and for the fallback
+    after a Pod snapshot restore that did not succeed, False for the
+    snapshot. The record's ``source`` stays ``snapshot`` after a fallback:
+    it chooses the path when the status is read again."""
+    svc = service_factory
+    written: list[dict] = []
+
+    async def record(_job_id, updates, *, expected_runtime_incarnation):
+        assert expected_runtime_incarnation == IDE_RUNTIME
+        written.append(dict(updates))
+        return True
+
+    svc._set_session_context_if_runtime = AsyncMock(side_effect=record)
+    svc._extract_snapshot_to_k8s_pod = AsyncMock(return_value=False)
+    svc._repair_git_after_snapshot = AsyncMock(return_value=True)
+    svc._seed_ide_profile_for_user = AsyncMock()
+    svc._install_and_sync_managed_repository_over_ssh = AsyncMock(return_value=True)
+    svc._wait_for_code_server = AsyncMock(return_value=True)
+    svc._restore_snapshot_container = AsyncMock(wraps=svc._restore_snapshot_container)
+    svc._restore_gitea_container = AsyncMock(wraps=svc._restore_gitea_container)
+    job = {
+        "id": "job-git-fallback",
+        "repo_name": "demo/repo",
+        "branch_name": "main",
+        "context": {"snapshot": {"status": "available", "source_type": "pod"}},
+    }
+    restore_context = {
+        "status": "restoring",
+        "source": "snapshot",
+        "snapshot_type": "pod",
+    }
+
+    await svc._restore_session(
+        job["id"], job, "snapshot", 8, "16Gi", restore_context=restore_context
+    )
+
+    snapshot_kwargs = svc._restore_snapshot_container.await_args.kwargs
+    gitea_kwargs = svc._restore_gitea_container.await_args.kwargs
+    assert snapshot_kwargs["restore_context"] == {**restore_context, "from_git": False}
+    assert gitea_kwargs["restore_context"] == {**restore_context, "from_git": True}
+    # The caller's context is not changed.
+    assert "from_git" not in restore_context
+    restoring = [update for update in written if update.get("status") == "restoring"]
+    assert [update["from_git"] for update in restoring] == [False, True]
+    assert all(update["source"] == "snapshot" for update in restoring)
+
+    # The Gitea choice itself.
+    svc._restore_gitea_container.reset_mock()
+    written.clear()
+    await svc._restore_session(
+        job["id"],
+        job,
+        "gitea",
+        8,
+        "16Gi",
+        restore_context={**restore_context, "source": "gitea"},
+    )
+    assert (
+        svc._restore_gitea_container.await_args.kwargs["restore_context"]["from_git"]
+        is True
+    )
+    assert [
+        update["from_git"] for update in written if update.get("status") == "restoring"
+    ] == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["active", "idle", "restoring"])
+@pytest.mark.parametrize(
+    "from_git", [True, False, None], ids=["from_git", "not_from_git", "absent"]
+)
+async def test_ide_status_flags_a_git_fallback(service_factory, status, from_git):
+    svc = service_factory
+    ide = {
+        "status": status,
+        "restore_type": "k8s_container",
+        "source": "snapshot",
+        "code_server_url": None if status == "restoring" else "https://ide.invalid",
+        "started_at": "2026-12-07T10:00:00+00:00",
+    }
+    svc._get_job = AsyncMock(
+        side_effect=lambda job_id: {"id": job_id, "context": {"ide_session": ide}}
+    )
+    plain = await svc._resolve_session_status("job-git-status")
+    if from_git is not None:
+        ide["from_git"] = from_git
+
+    result = await svc._resolve_session_status("job-git-status")
+
+    assert result["status"] == status
+    if from_git is True:
+        assert result["git_fallback"] is True
+        assert {
+            key: value for key, value in result.items() if key != "git_fallback"
+        } == plain
+    else:
+        assert "git_fallback" not in result
+        assert result == plain
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", [False, True], ids=["failed", "restore_held"])
+async def test_other_ide_answers_carry_no_git_flag(service_factory, held):
+    svc = service_factory
+    ide = {"status": "restoring" if held else "failed", "from_git": True}
+    context = {"ide_session": ide}
+    if held:
+        context["ide_restore"] = {"attempts": 5, "held": True}
+    svc._get_job = AsyncMock(return_value={"id": "job-git-held", "context": context})
+
+    result = await svc._resolve_session_status("job-git-held")
+
+    assert result["status"] == "failed"
+    assert "git_fallback" not in result
+
+
+@pytest.mark.asyncio
 async def test_restore_session_routes_vm_snapshot_to_vm(service_factory):
     """VM snapshots stay on VM restore path."""
     svc = service_factory

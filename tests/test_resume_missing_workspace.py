@@ -20,6 +20,7 @@ Mirrors the plain-unit style of tests/test_resume_stale_agent_requeue.py.
 from __future__ import annotations
 
 import json
+import logging
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -27,7 +28,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from orchestrator.services import job_control_delivery as job_control_delivery_module
-from shared.workspace_restore_notice import KEPT_NOTICE, RESTORED_NOTICE
+from shared.workspace_restore_notice import GIT_NOTICE, KEPT_NOTICE, RESTORED_NOTICE
 from tests import _b09_control_seams as control_seams
 
 # The whole successful pinned resume, as its payload tests drive it. The
@@ -226,6 +227,67 @@ class TestResumeJobOnAgentRefusesWorkspacelessJob:
             assert await control_seams.resume_job_on_agent(job, agent) is False
 
         shed.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("commands", [False, True], ids=["commands_off", "on"])
+    async def test_manual_assignment_and_the_resume_dispatch_arm_the_same_notice(
+        self, caplog, commands
+    ):
+        """The dispatcher's resume of a job whose Pod is gone and whose home
+        was an ``emptyDir``: the agent rebuilds it from Git, and is told so.
+        The manual assignment's half is in
+        tests/test_manual_assign_workspace_preflight.py."""
+        import orchestrator.main as om
+
+        pod = "00000000-0000-0000-0000-000000000903"
+        job = {
+            "id": "4435994d-b029-444d-8a3c-26c64abd456a",
+            "status": "paused",
+            "execution_lane": "pinned",
+            "repo_name": "r",
+            **SANDBOX_JOB,
+            "context": {
+                "workspace_container": {
+                    "provisioner": "k8s",
+                    "status": "deleted",
+                    "_runtime_incarnation": pod,
+                },
+                "_workspace_binding": {"backing_id": f"k8s-pod:srw:{pod}"},
+            },
+        }
+        agent = {"id": "c5651fce-c097-419c-822e-ada39c8c9d43", "pod_ip": "10.42.0.9"}
+        shed = AsyncMock(return_value=True)
+        success = AsyncMock()
+
+        with (
+            patch.object(
+                om.app.state.resources.settings, "completion_commands_enabled", commands
+            ),
+            patch.object(
+                om.app.state.resources.postgres_db, "shed_workspace_context", shed
+            ),
+            patch(
+                "orchestrator.services.job_workspace_restore_record."
+                "record_restore_success",
+                success,
+            ),
+            caplog.at_level(logging.WARNING, logger="shared.git_restore_deprecation"),
+        ):
+            assert await control_seams.resume_job_on_agent(job, agent) is False
+
+        # The branch refuses and sheds as before.
+        if commands:
+            shed.assert_not_awaited()
+        else:
+            shed.assert_awaited_once_with(job["id"], "workspace_container")
+        success.assert_awaited_once_with(
+            om.app.state.resources.postgres_db, job_id=job["id"], source="git"
+        )
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if "git_restore_used" in record.getMessage()
+        ] == [f"git_restore_used path=resume_job_on_agent owner={job['id']}"]
 
 
 # =============================================================================
@@ -910,7 +972,7 @@ class TestResumeCarriesTheWorkspaceNotice:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("source", "text"),
-        [("snapshot", RESTORED_NOTICE), ("kept", KEPT_NOTICE)],
+        [("snapshot", RESTORED_NOTICE), ("kept", KEPT_NOTICE), ("git", GIT_NOTICE)],
     )
     async def test_resume_carries_a_pending_notice(self, clear_notice, source, text):
         import orchestrator.main as om

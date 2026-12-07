@@ -38,6 +38,7 @@ from orchestrator.services.job_projection import (
 )
 from orchestrator.services.job_workspace_restore_record import (
     RESTORE_KEY,
+    arm_git_rebuild_notice,
     reset_restore_hold,
 )
 from orchestrator.services.job_workspace_wake import (
@@ -1985,7 +1986,10 @@ class JobControlOperations:
                     and released_workspace.get("status") == "suspended"
                     and released_workspace.get("_snapshot_restore_required") is True
                 )
-                return await _queue_for_dispatch(
+                # The row as this branch read it: the queue write below may
+                # replace ``job`` with the row it refreshed.
+                branch_row = {**job, "id": job_id}
+                answer = await _queue_for_dispatch(
                     WORKSPACE_ASLEEP_MESSAGE
                     if workspace_asleep
                     else f"No live {missing_workspace} workspace — queued for re-provisioning",
@@ -1993,6 +1997,14 @@ class JobControlOperations:
                     workspace_context_key=workspace_context_key,
                     control_claim=control_claim,
                 )
+                # A new empty Pod for a lost one without a volume: the agent
+                # clones its repository again, and is told so once.
+                await arm_git_rebuild_notice(
+                    self.dependencies.store,
+                    job=branch_row,
+                    path="JobControlOperations._resume_job_internal",
+                )
+                return answer
 
             # Stateless jobs never select or POST to a registered agent. A live
             # k8s workspace is already proven above; the Class-A resume write and

@@ -4,8 +4,10 @@ A job's idle workspace can be saved and its Pod deleted; when the job
 continues, the workspace is restored into a new Pod. The files come back;
 processes, shell tabs and browser sessions do not. A release that was dropped
 after it had stopped the workspace's processes keeps the files but not the
-processes. The agent's history still describes what ran before, so its first
-turn afterwards carries one of the two texts below.
+processes. A workspace whose Pod is gone with nothing saved starts empty, and
+the agent clones its repository again: only what was committed and pushed
+comes back. The agent's history still describes what ran before, so its first
+turn afterwards carries one of the three texts below.
 
 The texts are instructions to the agent's model, in English only. Pure: no
 I/O. ``restore`` is the job's ``context.workspace_restore``
@@ -40,25 +42,39 @@ KEPT_NOTICE = (
     "what you still need."
 )
 
+GIT_NOTICE = (
+    "Your workspace was rebuilt from the Git repository. Files that were "
+    "committed and pushed are back. Files that were never committed, "
+    "processes, shell tabs and installed packages are gone. Start again what "
+    "you still need."
+)
+
 
 def workspace_notice(restore: dict | None) -> tuple[str, str] | None:
     """``(notice_id, text)`` of the pending notice, or None.
 
     None unless ``restore["notice_pending"] is True`` and
     ``restore["notice_id"]`` is a non-empty string. The text is
-    :data:`KEPT_NOTICE` for ``source == "kept"``, else
-    :data:`RESTORED_NOTICE`.
+    :data:`KEPT_NOTICE` for ``source == "kept"``, :data:`GIT_NOTICE` for
+    ``source == "git"``, else :data:`RESTORED_NOTICE`.
     """
     if not isinstance(restore, dict) or restore.get("notice_pending") is not True:
         return None
     notice_id = restore.get("notice_id")
     if not isinstance(notice_id, str) or not notice_id:
         return None
-    text = KEPT_NOTICE if restore.get("source") == "kept" else RESTORED_NOTICE
+    source = restore.get("source")
+    if source == "kept":
+        text = KEPT_NOTICE
+    elif source == "git":
+        text = GIT_NOTICE
+    else:
+        text = RESTORED_NOTICE
     return notice_id, text
 
 
 __all__ = [
+    "GIT_NOTICE",
     "KEPT_NOTICE",
     "NOTICE_DELIVERY_KIND",
     "NOTICE_ID_KEY",

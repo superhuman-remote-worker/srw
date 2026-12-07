@@ -34,6 +34,7 @@ from orchestrator.services.container_idle_release_store import record_idle_relea
 from orchestrator.services.ide_access_lease import IdeAccessLease
 from orchestrator.services.ide_session import ide_workspace_wake_state
 from orchestrator.services.job_workspace_quiesce import QuiesceResult
+from orchestrator.services.job_workspace_restore_record import record_restore_success
 from orchestrator.services.job_workspace_wake import (
     WakeDependencies,
     WakeResult,
@@ -415,6 +416,22 @@ async def test_the_job_list_hands_the_view_a_decoded_row(db, monkeypatch):
     assert row["context"]["workspace_container"]["status"] == "ready"
     assert isinstance(row["config_override"], dict)
     assert set(row) == {"id", "status", "parent_job_id", "config_override", "context"}
+
+
+@pytest.mark.asyncio
+async def test_job_list_row_says_where_its_workspace_came_from(db):
+    # A workspace the agent rebuilt from Git: the job panel says so from the
+    # list row, which carries no context.
+    w = await waiting_pod_job(db)
+    await record_restore_success(db, job_id=str(w.job_id), source="git")
+    record = (await job_row(db, w.job_id))["context"]["workspace_restore"]
+
+    page = await db.query_jobs(limit=500)
+
+    [listed] = [job for job in page.jobs if str(job["id"]) == str(w.job_id)]
+    assert listed["workspace_restored_from"] == "git"
+    assert listed["workspace_restored_at"] == record["restored_at"]
+    assert "_workspace_context" not in listed and "context" not in listed
 
 
 @pytest.mark.asyncio

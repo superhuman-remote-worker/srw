@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable, Protocol
 from fastapi import HTTPException
 
 from orchestrator.services.dispatch_guards import resume_lane_applies
+from orchestrator.services.job_workspace_restore_record import arm_git_rebuild_notice
 from orchestrator.services.job_workspace_runtime import WORKSPACE_CONTEXT_KEYS
 from orchestrator.services.job_workspace_wake import (
     job_workspace_needs_wake,
@@ -193,6 +194,13 @@ class JobAssignmentOperations:
                                 "Job changed while it was being queued for provisioning"
                             ),
                         )
+                # A new empty Pod for a lost one without a volume: the agent
+                # clones its repository again, and is told so once.
+                await arm_git_rebuild_notice(
+                    store,
+                    job={**job, "id": job_id},
+                    path="JobAssignmentOperations.assign",
+                )
                 dependencies.trigger_dispatch()
                 return {
                     "status": "queued",

@@ -2,6 +2,7 @@
 
 from tests import _b09_control_seams as control_seams
 
+import logging
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 from types import SimpleNamespace
 
@@ -642,3 +643,77 @@ class TestManualAssignmentThroughTheWake:
             )
             db.prepare_pinned_job_for_workspace_resume.assert_not_awaited()
         job_dispatcher_module.trigger_dispatch.assert_called_once_with(dependencies=ANY)
+
+
+# =============================================================================
+# A workspace the agent rebuilds from Git arms its notice
+# =============================================================================
+
+#: The record a settled delete of the job's Pod leaves, and the binding its
+#: creation wrote: its home was an ``emptyDir``, so the agent clones again.
+GONE_POD = {
+    "provisioner": "k8s",
+    "status": "deleted",
+    "_runtime_incarnation": POD_UID,
+}
+EMPTY_DIR = {"backing_id": f"k8s-pod:srw:{POD_UID}"}
+
+
+def _git_restore_lines(caplog) -> list[str]:
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if "git_restore_used" in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commands", [False, True], ids=["commands_off", "on"])
+async def test_manual_assignment_and_the_resume_dispatch_arm_the_same_notice(
+    collaborators, monkeypatch, caplog, commands
+):
+    job = _assignable(
+        collaborators,
+        monkeypatch,
+        commands=commands,
+        workspace_container=GONE_POD,
+        _workspace_binding=EMPTY_DIR,
+    )
+    job["repo_name"] = "r"
+    db = main.app.state.resources.postgres_db
+    success = AsyncMock()
+
+    with (
+        patch(
+            "orchestrator.services.job_workspace_restore_record.record_restore_success",
+            success,
+        ),
+        caplog.at_level(logging.WARNING, logger="shared.git_restore_deprecation"),
+    ):
+        result = await control_seams.assign_job_to_agent(MagicMock(), JOB_ID, AGENT_ID)
+
+    # The assignment answers and queues as before.
+    assert result == {
+        "status": "queued",
+        "job_id": JOB_ID,
+        "message": (
+            "No live sandbox workspace; queued for automatic provisioning "
+            f"and assignment. {NOT_RESERVED}"
+        ),
+    }
+    db.claim_job_for_agent.assert_not_awaited()
+    if commands:
+        db.prepare_pinned_job_for_workspace_resume.assert_awaited_once()
+        db.shed_workspace_context.assert_not_awaited()
+    else:
+        db.shed_workspace_context.assert_awaited_once_with(
+            JOB_ID, "workspace_container"
+        )
+        db.queue_job_for_resume.assert_awaited_once_with(
+            JOB_ID, lift_operator_pause_hold=""
+        )
+    job_dispatcher_module.trigger_dispatch.assert_called_once_with(dependencies=ANY)
+    success.assert_awaited_once_with(db, job_id=JOB_ID, source="git")
+    assert _git_restore_lines(caplog) == [
+        f"git_restore_used path=JobAssignmentOperations.assign owner={JOB_ID}"
+    ]

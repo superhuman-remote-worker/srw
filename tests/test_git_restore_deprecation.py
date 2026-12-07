@@ -1,5 +1,5 @@
-"""The Git restore paths carry the deprecation mark, and only the two that
-really rebuild a workspace from Git log their use."""
+"""The Git restore paths carry the deprecation mark, and only the ones that
+really rebuild a workspace from Git, or tell its agent so, log their use."""
 
 from __future__ import annotations
 
@@ -30,6 +30,7 @@ _FILES = {
     "src/agent/core/workspace.py",
     "src/agent/api/persistent_session.py",
     "src/orchestrator/services/snapshot_service.py",
+    "src/orchestrator/services/job_workspace_restore_record.py",
 }
 
 

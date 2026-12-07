@@ -43,6 +43,8 @@
       "exported_folder_url": null,
       "phases": null,
       "workspace_lifecycle": null,
+      "workspace_restored_from": null,
+      "workspace_restored_at": null,
       "workspace_creation": null
     },
     {
@@ -88,6 +90,8 @@
       "exported_folder_url": null,
       "phases": null,
       "workspace_lifecycle": null,
+      "workspace_restored_from": null,
+      "workspace_restored_at": null,
       "workspace_creation": null
     }
   ],

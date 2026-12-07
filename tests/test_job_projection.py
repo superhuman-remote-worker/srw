@@ -436,6 +436,61 @@ def test_a_list_row_keeps_the_view_query_jobs_computed():
     )
 
 
+RESTORED_AT = "2026-12-02T05:00:00+00:00"
+
+
+def _restore(source):
+    return {
+        "attempts": 0,
+        "last_error": None,
+        "held": False,
+        "held_at": None,
+        "restored_at": RESTORED_AT,
+        "notice_pending": True,
+        "notice_id": "2e3f4a5b-6c7d-4e8f-9a0b-1c2d3e4f5a6b",
+        "source": source,
+    }
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+@pytest.mark.parametrize(
+    ("record", "expected"),
+    [
+        (_restore("git"), ("git", RESTORED_AT)),
+        (_restore("snapshot"), ("snapshot", RESTORED_AT)),
+        (_restore("kept"), (None, None)),
+        (None, (None, None)),
+    ],
+    ids=["git", "snapshot", "kept", "no_record"],
+)
+def test_public_job_says_where_its_workspace_came_from(as_text, record, expected):
+    source = (
+        released_job(as_text=as_text, workspace_restore=record)
+        if record is not None
+        else released_job(as_text=as_text)
+    )
+
+    result = redact(source)
+
+    assert (
+        result["workspace_restored_from"],
+        result["workspace_restored_at"],
+    ) == expected
+    public = json.loads(result["context"]) if as_text else result["context"]
+    assert "workspace_restore" not in public
+    # A list row carries no context: query_jobs read it before dropping it.
+    list_row = {
+        "id": "listed",
+        "status": "pending_review",
+        "workspace_restored_from": "git",
+        "workspace_restored_at": RESTORED_AT,
+    }
+    assert (
+        redact(list_row)["workspace_restored_from"],
+        redact(list_row)["workspace_restored_at"],
+    ) == ("git", RESTORED_AT)
+
+
 VM_STATE = {"state": "warm", "idle_expires_at": "2026-12-02T04:15:00+00:00"}
 
 

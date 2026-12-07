@@ -1174,7 +1174,11 @@
       "wakingTab": "Starting your workspace…",
       "popupBlocked": "Allow popups for this site, then open the IDE again.",
       "wakeTimedOut": "The workspace is taking longer to start. Open the IDE again to check its progress.",
-      "ideUnavailable": "The workspace IDE is unavailable. Try opening it again shortly."
+      "ideUnavailable": "The workspace IDE is unavailable. Try opening it again shortly.",
+      "rebuiltFromGit": "Workspace rebuilt from Git on {{time}}. Files that were never committed were not kept."
+    },
+    "ide": {
+      "fromGit": "Opened from the Git repository. Files that were never committed are missing."
     },
     "delegationChildren": "{{count}} children",
     "promote": {
