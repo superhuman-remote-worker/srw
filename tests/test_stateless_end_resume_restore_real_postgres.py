@@ -558,6 +558,53 @@ async def test_a_volume_session_resumed_after_volumes_were_turned_off_is_deleted
 
 
 @pytest.mark.asyncio
+async def test_a_permanent_delete_removes_the_claim_an_earlier_runtime_left_behind(
+    database, actor, monkeypatch, caplog
+):
+    """A volume Session that an older version resumed on a Pod without its
+    claim (the setting decided) is deleted permanently: the claim its earlier
+    Pod used goes with it."""
+    case = await ended_with_a_volume_then_volumes_off(database, actor, monkeypatch)
+    # The shape the old code left: no saved storage was known, so volumes
+    # being off made the resumed Pod an emptyDir one.
+    case.provisioner._recreated_workspace_volume = AsyncMock(return_value=None)
+    await resume_until_ready(case, database, actor)
+    assert claim_name_of_the_home(case.cluster.objects["pod"]) is None
+    assert case.cluster.objects["pvc"].metadata.uid == case.pvc_uid
+    del case.provisioner._recreated_workspace_volume
+    claim_deletes = []
+    delete_claim = case.cluster.delete_namespaced_persistent_volume_claim
+
+    def recording(*, name, body=None, **kwargs):
+        claim_deletes.append(_precondition(body))
+        return delete_claim(name=name, body=body, **kwargs)
+
+    monkeypatch.setattr(
+        case.cluster, "delete_namespaced_persistent_volume_claim", recording
+    )
+    caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
+    caplog.clear()
+
+    assert await delete(case, database) == {"status": "deleted"}
+
+    assert await database.get_thread(case.thread_id) is None
+    assert "pvc" not in case.cluster.objects
+    assert claim_deletes == [case.pvc_uid]
+    pvc_name = f"pvc-ws-thread-{str(case.thread_id)[:12]}"
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == PROVISIONER_LOGGER
+        and record.levelno == logging.WARNING
+        and record.getMessage().startswith("Deleted the volume claim")
+    ] == [
+        f"Deleted the volume claim {pvc_name} (UID {case.pvc_uid}) of session "
+        f"{case.thread_id} with its workspace: an earlier Pod of this workspace "
+        "used it, and the last Pod ran without it."
+    ]
+
+
+@pytest.mark.asyncio
 async def test_a_volume_session_whose_claim_is_gone_resumes_on_a_new_empty_one(
     database, actor, monkeypatch, caplog
 ):

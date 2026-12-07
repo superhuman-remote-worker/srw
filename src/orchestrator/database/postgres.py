@@ -23498,6 +23498,48 @@ class PostgresDB:
             )
         return dict(row) if row is not None else None
 
+    async def get_preserved_workspace_pvc_uids(
+        self, owner_id: str, *, owner_kind: str, namespace: str
+    ) -> frozenset[str]:
+        """The volume claims earlier Pods of this workspace recorded.
+
+        The ``pvc_uid`` of each settled ``preserve`` cleanup intent of the
+        owner's workspace in ``namespace`` whose Pod left its process-zero
+        receipt: the runtimes the history clean-up later records as preserved
+        (``stateless_workspace_history_cleanup``,
+        ``job_workspace_history_cleanup``). Another owner kind or a malformed
+        owner id is an empty set.
+        """
+        if owner_kind not in {"job", "thread"}:
+            return frozenset()
+        try:
+            owner_uuid = UUID(str(owner_id))
+        except (TypeError, ValueError):
+            return frozenset()
+        async with self.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT DISTINCT i.pvc_uid::text AS pvc_uid "
+                "FROM managed_repository_workspace_cleanup_intents i "
+                "WHERE i.owner_kind = $1 AND i.owner_id = $2 "
+                "AND i.scope = 'workspace_container' "
+                "AND i.resource_policy = 'preserve' "
+                "AND i.result_kind = 'settled' AND i.settled_at IS NOT NULL "
+                "AND i.cleanup_completed_at IS NOT NULL "
+                "AND i.capture_complete "
+                "AND i.pod_uid = i.runtime_incarnation "
+                "AND i.pvc_uid IS NOT NULL "
+                "AND i.resource_location->>'namespace' = $3 "
+                "AND EXISTS(SELECT 1 FROM "
+                "managed_repository_process_zero_receipts r "
+                "WHERE r.owner_kind = i.owner_kind AND r.owner_id = i.owner_id "
+                "AND r.scope = 'workspace_container' AND r.provisioner = 'k8s' "
+                "AND r.runtime_incarnation = i.runtime_incarnation::text)",
+                owner_kind,
+                owner_uuid,
+                namespace,
+            )
+        return frozenset(str(row["pvc_uid"]) for row in rows)
+
     async def list_pending_managed_repository_workspace_cleanup_intents(
         self,
         *,

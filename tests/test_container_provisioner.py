@@ -4408,11 +4408,14 @@ class TestStrictStatelessWorkspaceCreation:
         deleting=False,
         access_modes=None,
         uid="77777777-8888-4999-8aaa-bbbbbbbbbbbb",
+        owner=None,
     ):
-        owner = cls._owner()
+        from orchestrator.services.container_provisioner import _pvc_name_for
+
+        owner = owner or cls._owner()
         return SimpleNamespace(
             metadata=SimpleNamespace(
-                name=f"pvc-ws-thread-{owner.id[:12]}",
+                name=_pvc_name_for(owner),
                 namespace=provisioner._namespace,
                 uid=uid,
                 labels={
@@ -9897,6 +9900,238 @@ class TestWorkspaceNamedResourceAuthority:
         assert p._core_api.delete_namespaced_service.call_args.kwargs["body"] == {
             "preconditions": {"uid": self.RESOURCE_UID}
         }
+
+
+_LEFTOVER_CLAIM_OWNERS = [
+    pytest.param(WorkspaceOwner.job("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"), id="job"),
+    pytest.param(
+        WorkspaceOwner.session("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"), id="session"
+    ),
+]
+
+
+class TestLeftoverWorkspaceClaim:
+    """A terminal reclaim whose last Pod ran without a claim (an older version
+    resumed the workspace without its volume) finds the claim an earlier Pod
+    left behind. Only a claim an earlier Pod of the same workspace recorded is
+    deleted, by its UID; any other claim is kept and blocks."""
+
+    RECORDED = "77777777-8888-4999-8aaa-bbbbbbbbbbbb"
+    UNRECORDED = "88888888-9999-4aaa-8bbb-cccccccccccc"
+    LOGGER = "orchestrator.services.container_provisioner"
+
+    @staticmethod
+    def _provisioner(db):
+        from orchestrator.services.container_provisioner import ContainerProvisioner
+
+        p = ContainerProvisioner()
+        p._k8s_available = True
+        p._namespace = "agent-workspaces"
+        p._storage_class = "test-storage"
+        p._core_api = MagicMock()
+        p._db = db
+        return p
+
+    @staticmethod
+    def _db(*recorded):
+        return SimpleNamespace(
+            get_preserved_workspace_pvc_uids=AsyncMock(return_value=frozenset(recorded))
+        )
+
+    @classmethod
+    def _claim(cls, p, owner, *, deleting=False):
+        return TestStrictStatelessWorkspaceCreation._claim(
+            p, owner=owner, uid=cls.RECORDED, deleting=deleting
+        )
+
+    @staticmethod
+    def _messages(caplog, *, at_least):
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno >= at_least
+        ]
+
+    @classmethod
+    def _deleted_warning(cls, owner):
+        from orchestrator.services.container_provisioner import _pvc_name_for
+
+        return (
+            f"Deleted the volume claim {_pvc_name_for(owner)} (UID {cls.RECORDED}) "
+            f"of {owner.kind} {owner.id} with its workspace: an earlier Pod of this "
+            "workspace used it, and the last Pod ran without it."
+        )
+
+    @classmethod
+    def _kept_warning(cls, owner):
+        from orchestrator.services.container_provisioner import _pvc_name_for
+
+        return (
+            f"The workspace of {owner.kind} {owner.id} is not removed yet: a volume "
+            f"claim {_pvc_name_for(owner)} (UID {cls.RECORDED}) exists that no "
+            "recorded Pod of this workspace used. Check what it holds and delete it "
+            "by hand."
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_a_claim_an_earlier_pod_recorded_is_deleted_by_its_uid(
+        self, owner, caplog
+    ):
+        import logging
+
+        db = self._db(self.RECORDED)
+        p = self._provisioner(db)
+        claim = self._claim(p, owner)
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            TestWorkspaceNamedResourceAuthority._pvc_reads(
+                claim, claim, ApiException(status=404)
+            )
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is True
+
+        db.get_preserved_workspace_pvc_uids.assert_awaited_once_with(
+            owner.id,
+            owner_kind="thread" if owner.kind == "session" else "job",
+            namespace="agent-workspaces",
+        )
+        delete = p._core_api.delete_namespaced_persistent_volume_claim
+        delete.assert_called_once()
+        assert delete.call_args.kwargs["body"] == {
+            "preconditions": {"uid": self.RECORDED}
+        }
+        assert self._messages(caplog, at_least=logging.WARNING) == [
+            self._deleted_warning(owner)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_a_claim_no_earlier_pod_recorded_is_kept(self, owner, caplog):
+        import logging
+
+        p = self._provisioner(self._db(self.UNRECORDED))
+        p._core_api.read_namespaced_persistent_volume_claim.return_value = self._claim(
+            p, owner
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is False
+
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert self._messages(caplog, at_least=logging.WARNING) == [
+            self._kept_warning(owner)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_no_claim_is_absent_without_the_read(self, owner, caplog):
+        import logging
+
+        db = self._db(self.RECORDED)
+        p = self._provisioner(db)
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = ApiException(
+            status=404
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is True
+
+        db.get_preserved_workspace_pvc_uids.assert_not_awaited()
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert self._messages(caplog, at_least=logging.WARNING) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_an_unreadable_claim_is_not_absent(self, owner, caplog):
+        import logging
+
+        p = self._provisioner(self._db(self.RECORDED))
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = ApiException(
+            status=500
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is False
+
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert self._messages(caplog, at_least=logging.WARNING) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_a_database_without_the_read_keeps_the_claim(self, owner, caplog):
+        import logging
+
+        p = self._provisioner(SimpleNamespace())
+        p._core_api.read_namespaced_persistent_volume_claim.return_value = self._claim(
+            p, owner
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is False
+
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert self._messages(caplog, at_least=logging.WARNING) == [
+            self._kept_warning(owner)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_the_delete_of_a_recorded_claim_waits_until_it_is_gone(
+        self, owner, caplog
+    ):
+        import logging
+
+        p = self._provisioner(self._db(self.RECORDED))
+        claim = self._claim(p, owner)
+        deleting = self._claim(p, owner, deleting=True)
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            TestWorkspaceNamedResourceAuthority._pvc_reads(
+                claim, claim, deleting, deleting, ApiException(status=404)
+            )
+        )
+        sleep = AsyncMock()
+
+        with (
+            patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep),
+            caplog.at_level(logging.INFO, logger=self.LOGGER),
+        ):
+            assert await p._earlier_runtime_claim_is_absent(owner) is True
+
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_called_once()
+        assert sleep.await_args_list == [((0.5,),)] * 2
+        assert self._messages(caplog, at_least=logging.WARNING) == [
+            self._deleted_warning(owner)
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("owner", _LEFTOVER_CLAIM_OWNERS)
+    async def test_a_recorded_claim_that_is_already_being_deleted_is_not_reported_for_hand_deletion(
+        self, owner, caplog
+    ):
+        import logging
+
+        from orchestrator.services.container_provisioner import _pvc_name_for
+
+        p = self._provisioner(self._db(self.RECORDED))
+        p._core_api.read_namespaced_persistent_volume_claim.return_value = self._claim(
+            p, owner, deleting=True
+        )
+
+        with caplog.at_level(logging.INFO, logger=self.LOGGER):
+            assert await p._earlier_runtime_claim_is_absent(owner) is False
+
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_not_called()
+        assert self._messages(caplog, at_least=logging.WARNING) == []
+        assert [
+            message
+            for message in self._messages(caplog, at_least=logging.INFO)
+            if "is already being deleted" in message
+        ] == [
+            f"Workspace PVC {_pvc_name_for(owner)} (UID {self.RECORDED}) is already "
+            "being deleted; its clean-up is checked again later"
+        ]
 
 
 class TestIdePodResourceAuthority:

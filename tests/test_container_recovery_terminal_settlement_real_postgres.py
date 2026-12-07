@@ -600,6 +600,23 @@ async def settle_terminal(db, job_id, runtime, location):
     receipt and the settle go through the production authority methods.
     """
 
+    claimed = await capture_terminal(db, job_id, runtime, location)
+    assert await db.settle_managed_repository_workspace_cleanup_intent(
+        str(job_id),
+        owner_kind="job",
+        scope="workspace_container",
+        runtime_incarnation=runtime,
+        intent_generation=claimed["intent_generation"],
+        claimant=claimed["claimed_by"],
+        claim_token=claimed["claim_token"],
+    )
+
+
+async def capture_terminal(db, job_id, runtime, location):
+    """``settle_terminal`` without its settle: the job's terminal reclaim of
+    ``runtime`` is claimed, its resources are recorded without a claim, and
+    the Pod's process-zero receipt is written. Returns the claimed intent."""
+
     intent = await db.fetchrow(
         "SELECT * FROM managed_repository_workspace_cleanup_intents "
         "WHERE owner_kind='job' AND owner_id=$1 AND scope='workspace_container' "
@@ -631,15 +648,7 @@ async def settle_terminal(db, job_id, runtime, location):
         provisioner="k8s",
         runtime_incarnation=runtime,
     )
-    assert await db.settle_managed_repository_workspace_cleanup_intent(
-        str(job_id),
-        owner_kind="job",
-        scope="workspace_container",
-        runtime_incarnation=runtime,
-        intent_generation=claimed["intent_generation"],
-        claimant=claimed["claimed_by"],
-        claim_token=claimed["claim_token"],
-    )
+    return claimed
 
 
 async def let_go(db, owner, runtime, disposition):
@@ -1017,3 +1026,146 @@ async def test_job_history_logs_why_kubernetes_could_not_be_read(db, caplog):
     assert "forbidden" in warning
     assert warning.endswith(job_history.KUBERNETES_UNREADABLE.format(error="forbidden"))
     assert len(await historical_rows(db, owner)) == 0
+
+
+@pytest.mark.asyncio
+async def test_preserved_workspace_claims_are_those_of_settled_preserve_intents_with_a_receipt(
+    db,
+):
+    owner, runtime, _successor, p, intent = await let_go_then_new_pod(db, "deleted")
+    read = db.get_preserved_workspace_pvc_uids
+    claim = str(intent["pvc_uid"])
+
+    assert await read(owner.id, owner_kind="job", namespace=p._namespace) == (
+        frozenset({claim})
+    )
+    assert await read(owner.id, owner_kind="job", namespace="elsewhere") == frozenset()
+    assert (
+        await read(str(uuid4()), owner_kind="job", namespace=p._namespace)
+        == frozenset()
+    )
+    assert (
+        await read(owner.id, owner_kind="thread", namespace=p._namespace) == frozenset()
+    )
+    assert (
+        await read(owner.id, owner_kind="session", namespace=p._namespace)
+        == frozenset()
+    )
+    assert (
+        await read("not-a-uuid", owner_kind="job", namespace=p._namespace)
+        == frozenset()
+    )
+    # Without the let-go Pod's process-zero receipt, no Pod is proven to
+    # have used the claim.
+    await db.execute(
+        "DELETE FROM managed_repository_process_zero_receipts "
+        "WHERE owner_kind='job' AND owner_id=$1 AND runtime_incarnation=$2",
+        UUID(owner.id),
+        runtime,
+    )
+    assert await read(owner.id, owner_kind="job", namespace=p._namespace) == (
+        frozenset()
+    )
+
+
+PROVISIONER_LOGGER = "orchestrator.services.container_provisioner"
+
+
+def leftover_claim_warnings(caplog, beginning):
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == PROVISIONER_LOGGER
+        and record.levelno == logging.WARNING
+        and record.getMessage().startswith(beginning)
+    ]
+
+
+async def ended_on_a_pod_without_a_claim(db, claim_uid=None):
+    """A job let its Pod go (its claim P kept), got a new Pod without a claim
+    (an older version followed the setting) and was cancelled. The new Pod's
+    terminal reclaim is captured without a claim; the Pod and its Service are
+    gone, and a claim with the job's name is left: P, or ``claim_uid``."""
+
+    owner, runtime, successor, _let_go, intent = await let_go_then_new_pod(
+        db, "deleted"
+    )
+    await end_job(db, owner, "cancelled")
+    p, resources = recovery.terminal_pod_api(db, owner, successor)
+    terminal = await capture_terminal(
+        db, UUID(owner.id), successor, p.workspace_cleanup_location(owner)
+    )
+    assert terminal["pvc_uid"] is None
+    del resources["pod"]
+    del resources["service"]
+    resources["pvc"].metadata.uid = claim_uid or str(intent["pvc_uid"])
+    return owner, runtime, successor, p, resources, intent, terminal
+
+
+@pytest.mark.asyncio
+async def test_a_job_terminal_reclaim_removes_the_claim_its_let_go_pod_left_behind(
+    db, caplog
+):
+    (
+        owner,
+        runtime,
+        successor,
+        p,
+        resources,
+        intent,
+        terminal,
+    ) = await ended_on_a_pod_without_a_claim(db)
+    claim = str(intent["pvc_uid"])
+    caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
+
+    outcome = await p.reconcile_workspace_cleanup_intent(
+        owner,
+        expected_runtime_incarnation=successor,
+        intent_generation=int(terminal["intent_generation"]),
+    )
+
+    assert outcome.settled
+    assert "pvc" not in resources
+    assert leftover_claim_warnings(caplog, "Deleted the volume claim") == [
+        f"Deleted the volume claim pvc-{owner.pod_name} (UID {claim}) of job "
+        f"{owner.id} with its workspace: an earlier Pod of this workspace used "
+        "it, and the last Pod ran without it."
+    ]
+    nothing_left(p)
+    assert await reclaim_job_workspace_history(db, p, owner.id) is True
+    [historical] = await historical_rows(db, owner)
+    assert historical["runtime_incarnation"] == UUID(runtime)
+    assert str(historical["pvc_uid"]) == claim
+    assert await db.delete_job(owner.id) is True
+
+
+@pytest.mark.asyncio
+async def test_a_claim_no_pod_of_the_job_recorded_still_blocks_its_terminal_reclaim(
+    db, caplog
+):
+    unrecorded = str(uuid4())
+    (
+        owner,
+        _runtime,
+        successor,
+        p,
+        resources,
+        _intent,
+        terminal,
+    ) = await ended_on_a_pod_without_a_claim(db, unrecorded)
+    caplog.set_level(logging.WARNING, logger=PROVISIONER_LOGGER)
+
+    outcome = await p.reconcile_workspace_cleanup_intent(
+        owner,
+        expected_runtime_incarnation=successor,
+        intent_generation=int(terminal["intent_generation"]),
+    )
+
+    assert outcome.retryable
+    assert resources["pvc"].metadata.uid == unrecorded
+    assert leftover_claim_warnings(caplog, "The workspace of") == [
+        f"The workspace of job {owner.id} is not removed yet: a volume claim "
+        f"pvc-{owner.pod_name} (UID {unrecorded}) exists that no recorded Pod "
+        "of this workspace used. Check what it holds and delete it by hand."
+    ]
+    assert await db.job_workspace_delete_blocker(owner.id) == "releasing"

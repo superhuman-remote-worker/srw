@@ -9453,6 +9453,90 @@ class ContainerProvisioner:
             return getattr(error, "status", None) == 404
         return False
 
+    async def _earlier_runtime_claim_is_absent(self, owner: WorkspaceOwner) -> bool:
+        """Whether no claim with the workspace's name is left, for a terminal
+        reclaim whose Pod ran without one.
+
+        An older version resumed some workspaces on a Pod without their claim,
+        while the claim an earlier Pod used kept the workspace's name. Such a
+        claim is deleted here, by its UID, only when a settled ``preserve``
+        intent of an earlier Pod of this workspace recorded it
+        (``get_preserved_workspace_pvc_uids``); any other claim is kept, and
+        the reclaim stays retryable.
+        """
+
+        name = _pvc_name_for(owner)
+        try:
+            claim = await self._bounded_kubernetes_call(
+                self._core_api.read_namespaced_persistent_volume_claim,
+                name=name,
+                namespace=self._namespace,
+            )
+        except Exception as error:
+            return getattr(error, "status", None) == 404
+        try:
+            uid: str | None = self._require_stateless_pvc_identity(
+                claim,
+                owner=owner,
+                pvc_name=name,
+                allow_any_storage_class=True,
+            )
+        except WorkspaceRuntimeAuthorityError:
+            uid = None
+        read_recorded = getattr(self._db, "get_preserved_workspace_pvc_uids", None)
+        recorded = (
+            await read_recorded(
+                owner.id,
+                owner_kind=("thread" if owner.kind == "session" else "job"),
+                namespace=self._namespace,
+            )
+            if callable(read_recorded)
+            else frozenset()
+        )
+        metadata = getattr(claim, "metadata", None)
+        observed_uid = getattr(metadata, "uid", None)
+        if uid is None and (
+            getattr(metadata, "deletion_timestamp", None) is not None
+            and str(observed_uid) in recorded
+        ):
+            # An earlier pass deleted it and its wait ran out: it is going.
+            logger.info(
+                "Workspace PVC %s (UID %s) is already being deleted; "
+                "its clean-up is checked again later",
+                name,
+                observed_uid,
+            )
+            return False
+        if uid is None or uid not in recorded:
+            logger.warning(
+                "The workspace of %s %s is not removed yet: a volume claim %s "
+                "(UID %s) exists that no recorded Pod of this workspace used. "
+                "Check what it holds and delete it by hand.",
+                owner.kind,
+                owner.id,
+                name,
+                observed_uid,
+            )
+            return False
+        outcome = await self._delete_pvc_outcome(
+            name,
+            expected_owner=owner,
+            expected_uid=uid,
+            wait_for_absence_seconds=_TERMINAL_PVC_ABSENCE_WAIT_SECONDS,
+        )
+        if not outcome.captured_absent:
+            return False
+        logger.warning(
+            "Deleted the volume claim %s (UID %s) of %s %s with its workspace: "
+            "an earlier Pod of this workspace used it, and the last Pod ran "
+            "without it.",
+            name,
+            uid,
+            owner.kind,
+            owner.id,
+        )
+        return True
+
     async def _exact_workspace_pod_never_started(
         self,
         owner: WorkspaceOwner,
@@ -9861,9 +9945,7 @@ class ContainerProvisioner:
                 return _WORKSPACE_CLEANUP_RETRYABLE
             pvc_uid = intent.get("pvc_uid")
             if pvc_uid is None:
-                pvc_absent = await self._captured_workspace_resource_is_absent(
-                    owner, resource="pvc"
-                )
+                pvc_absent = await self._earlier_runtime_claim_is_absent(owner)
             else:
                 pvc_outcome = await self._delete_pvc_outcome(
                     _pvc_name_for(owner),
