@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from kubernetes.client.exceptions import ApiException
 
+from orchestrator.database.postgres import restore_refusal_pause_seconds
 from orchestrator.services import container_provisioner as provisioner_module
 from orchestrator.services.container_provisioner import (
     ContainerProvisioner,
@@ -21,11 +22,13 @@ from orchestrator.services.container_provisioner import (
 )
 from orchestrator.services.sandbox_workspace_settings import (
     SandboxSettings,
+    admission_refusal_reason,
     classify_image_pull,
     definite_admission_refusal_status,
     pod_admission_rejection,
 )
 from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+from tests import test_stateless_refused_creation_end_real_postgres as refused
 from tests.test_container_provisioner import (
     _TEST_POD_UID,
     _PinnedSessionContainerDB,
@@ -184,6 +187,35 @@ def test_only_a_status_refusal_counts_as_storing_nothing(status, body, expected)
     exc.body = body
     assert definite_admission_refusal_status(exc) == expected
     assert definite_admission_refusal_status(TimeoutError()) is None
+
+
+def test_the_refusal_reason_is_the_status_message():
+    assert admission_refusal_reason(refused._refusal()) == refused.REFUSAL
+
+    without_message = ApiException(status=403, reason="Forbidden")
+    without_message.body = _status_body(403, reason="Forbidden")
+    assert admission_refusal_reason(without_message) == "Forbidden"
+
+    long = ApiException(status=403, reason="Forbidden")
+    long.body = _status_body(403, message="x" * 199 + "\n" + "y" * 200)
+    reason = admission_refusal_reason(long)
+    assert len(reason) == 300
+    assert "\n" not in reason
+    assert reason == "x" * 199 + " " + "y" * 100
+
+    assert admission_refusal_reason(TimeoutError()) == ""
+
+
+def test_the_pause_doubles_to_five_minutes():
+    assert [restore_refusal_pause_seconds(n) for n in range(7)] == [
+        15,
+        30,
+        60,
+        120,
+        240,
+        300,
+        300,
+    ]
 
 
 def provisioner_reading(p):

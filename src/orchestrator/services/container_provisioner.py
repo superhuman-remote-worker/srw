@@ -127,6 +127,7 @@ from orchestrator.services.sandbox_workspace_settings import (
     SandboxImagePolicy,
     SandboxPodProfile,
     SandboxSettings,
+    admission_refusal_reason,
     apply_memory_growth,
     classify_image_pull,
     definite_admission_refusal_status,
@@ -175,6 +176,9 @@ def _isolated_pod_exec(*args: Any, **kwargs: Any) -> Any:
 # Kubernetes replaces the workspace pod.
 WORKSPACE_RUNTIME_INCARNATION_KEY = "_runtime_incarnation"
 WORKSPACE_RUNTIME_CREATION_KEY = "_runtime_creation"
+# The count of restore creations given back after the cluster refused their
+# Pod, for one released Pod (written by the database's give-back).
+WORKSPACE_RESTORE_REFUSALS_KEY = "restore_refusals"
 WORKSPACE_RUNTIME_CREATION_ANNOTATION = "srw.io/runtime-creation-generation"
 WORKSPACE_CREATION_RESERVATION_ANNOTATION = "srw.io/workspace-creation-reservation"
 WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY = "_creation_reservation_id"
@@ -19992,7 +19996,8 @@ class ContainerProvisioner:
         """End the wait for a late Pod create once the cluster refused it.
 
         A 403/422 Status answer means the create stored nothing, so cleanup
-        need not wait out the ambiguity window. Best effort: it runs inside
+        need not wait out the ambiguity window; the refusal and the cluster's
+        own reason are recorded on the Pod effect. Best effort: it runs inside
         the creation's failure handler, so it never raises there.
         """
         status = definite_admission_refusal_status(exc)
@@ -20013,6 +20018,7 @@ class ContainerProvisioner:
                 claimant=str(reservation["claimed_by"]),
                 claim_token=int(reservation["claim_token"]),
                 refused_status=status,
+                refused_reason=admission_refusal_reason(exc),
             )
         except Exception:
             logger.exception(

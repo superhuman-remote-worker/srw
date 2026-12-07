@@ -433,6 +433,27 @@ _STATELESS_RUNTIME_CREATION_FIELDS = frozenset(
 _STATELESS_PROCESS_ZERO_OBSERVATION_FIELDS = frozenset(
     {"runtime_incarnation", "observed_at"}
 )
+# How often a Session's restore creation was given back after the cluster
+# definitely refused its Pod, for one released Pod (``replaces_uid``).
+_RESTORE_REFUSALS_KEY = "restore_refusals"
+RESTORE_REFUSAL_FIRST_PAUSE_SECONDS = 15
+RESTORE_REFUSAL_MAX_PAUSE_SECONDS = 300
+
+
+def restore_refusal_pause_seconds(given_back: int) -> int:
+    """The pause after a refused restore Pod before its creation is given back.
+
+    15 s after the first refusal of a wake, doubling with every give-back, at
+    most 300 s.
+    """
+    # The cap on the exponent only keeps the number small; the minimum decides.
+    doublings = min(max(given_back, 0), 32)
+    return min(
+        RESTORE_REFUSAL_FIRST_PAUSE_SECONDS * 2**doublings,
+        RESTORE_REFUSAL_MAX_PAUSE_SECONDS,
+    )
+
+
 _DOCKER_INVENTORY_COLUMNS = (
     "host, port, status, lease_id, owner_kind, owner_id, trust_mode, "
     "host_key_fingerprint, quarantine_reason"
@@ -1149,6 +1170,39 @@ def _persisted_creation_marker(marker: dict[str, Any]) -> dict[str, Any]:
     """Only the four durable fields; ``legacy`` is a reader annotation."""
 
     return {key: value for key, value in marker.items() if key != "legacy"}
+
+
+def _recorded_pod_refusal(
+    raw_effects: Any,
+) -> tuple[int, str, str, datetime] | None:
+    """A creation's recorded definite Pod refusal: status, reason, and when.
+
+    ``pod.refused`` as ``record_refused_workspace_creation_pod_effect`` writes
+    it; anything else answers None. The time is returned as written and parsed.
+    """
+    try:
+        effects = _strict_json_object(raw_effects, label="creation effects")
+    except RuntimeError:
+        return None
+    pod = effects.get("pod")
+    refused = pod.get("refused") if isinstance(pod, dict) else None
+    if not isinstance(refused, dict) or set(refused) != {"status", "reason", "at"}:
+        return None
+    status, reason, at = refused["status"], refused["reason"], refused["at"]
+    if (
+        type(status) is not int
+        or status not in {403, 422}
+        or not isinstance(reason, str)
+        or not isinstance(at, str)
+    ):
+        return None
+    try:
+        refused_at = datetime.fromisoformat(at)
+    except ValueError:
+        return None
+    if refused_at.tzinfo is None:
+        return None
+    return status, reason, at, refused_at
 
 
 def _stateless_process_zero_observation(
@@ -20839,20 +20893,25 @@ class PostgresDB:
         claimant: str,
         claim_token: int,
         refused_status: int,
+        refused_reason: str = "",
     ) -> bool:
         """End the wait for a late Pod create after a definite refusal.
 
         The API server answered this claim's Pod create with a 403/422 Status,
         so that request persisted nothing and no later answer can land for it.
-        Cleanup still reads the Pod by name before it settles anything; only
-        the ambiguity window for an unobserved create closes now. The effect
-        gains no diagnostic keys (container startup stage design).
+        Cleanup still reads the Pod by name before it settles anything; the
+        ambiguity window for an unobserved create closes now. The refusal is
+        recorded as ``pod.refused`` (``status``, the cluster's ``reason``,
+        ``at``), nested under the Pod effect because the job terminal-cancel
+        function refuses any other top-level effect key; a refusal already
+        recorded is kept.
         """
 
         if (
             owner_kind not in {"job", "thread"}
             or scope != "workspace_container"
             or refused_status not in {403, 422}
+            or not isinstance(refused_reason, str)
             or isinstance(reservation_generation, bool)
             or not isinstance(reservation_generation, int)
             or isinstance(claim_token, bool)
@@ -20868,9 +20927,12 @@ class PostgresDB:
         async with self.acquire() as conn:
             updated = await conn.execute(
                 "UPDATE managed_repository_workspace_creation_reservations "
-                "SET external_effects = jsonb_set(external_effects, "
+                "SET external_effects = jsonb_set(jsonb_set(external_effects, "
                 "'{pod,ambiguity_until}', to_jsonb(LEAST(now(), "
-                "(external_effects #>> '{pod,ambiguity_until}')::timestamptz))) "
+                "(external_effects #>> '{pod,ambiguity_until}')::timestamptz))), "
+                "'{pod,refused}', COALESCE(external_effects #> '{pod,refused}', "
+                "jsonb_build_object('status', $7::integer, 'reason', $8::text, "
+                "'at', now()))) "
                 "WHERE owner_kind = $1 AND owner_id = $2 AND scope = $3 "
                 "AND reservation_generation = $4 AND claimed_by = $5 "
                 "AND claim_token = $6 AND settled_at IS NULL "
@@ -20884,6 +20946,8 @@ class PostgresDB:
                 reservation_generation,
                 claimant,
                 claim_token,
+                refused_status,
+                refused_reason,
             )
         return updated == "UPDATE 1"
 
@@ -25305,6 +25369,215 @@ class PostgresDB:
                     expected_runtime=marker["replaces_uid"],
                 )
                 return proof[0] if proof is not None and proof[1] is not None else None
+
+    async def _refused_stateless_restore_on_conn(
+        self,
+        conn,
+        thread_uuid: UUID,
+        *,
+        generation: str,
+    ) -> (
+        tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], bool]
+        | None
+    ):
+        """The restore creation of ``generation`` whose Pod was definitely refused.
+
+        Takes the thread row lock. The workspace has no Pod and its creation
+        was attempted for the released Pod A. The owner's latest reservation
+        is that restore, without a runtime, and carries ``pod.refused``: still
+        open with nothing that can still land, or cancelled (``aborted``,
+        target ``deleted``, storage preserved). Returns the read's answer, the
+        thread metadata, its workspace record, the parsed creation marker, and
+        whether any reservation of the owner is unsettled; else None.
+        """
+
+        row = await conn.fetchrow(
+            "SELECT status::text AS status, execution_lane, runtime_generation, "
+            "metadata FROM threads WHERE id=$1 FOR UPDATE",
+            thread_uuid,
+        )
+        if row is None:
+            return None
+        try:
+            metadata, workspace, runtime, marker = _stateless_runtime_creation_context(
+                row
+            )
+        except RuntimeError:
+            return None
+        if (
+            runtime is not None
+            or workspace.get("status") != "deleted"
+            or marker is None
+            or marker["mode"] != "restore"
+            or marker["generation"] != generation
+            or marker["attempted"] is not True
+            or marker["replaces_uid"] is None
+        ):
+            return None
+        reservation = await conn.fetchrow(
+            "SELECT r.*, now() AS database_now, "
+            "NOT EXISTS (SELECT 1 FROM jsonb_each(r.external_effects) effect "
+            "WHERE effect.value ->> 'observed_uid' IS NULL "
+            "AND (effect.value ->> 'ambiguity_until')::timestamptz > now()) "
+            "AS quiescent, "
+            "EXISTS (SELECT 1 FROM managed_repository_workspace_creation_reservations "
+            "o WHERE o.owner_kind='thread' AND o.owner_id=$1 "
+            "AND o.scope='workspace_container' AND o.settled_at IS NULL) "
+            "AS unsettled_exists "
+            "FROM managed_repository_workspace_creation_reservations r "
+            "WHERE r.owner_kind='thread' AND r.owner_id=$1 "
+            "AND r.scope='workspace_container' "
+            "ORDER BY r.reservation_generation DESC LIMIT 1",
+            thread_uuid,
+        )
+        if (
+            reservation is None
+            or reservation["operation_kind"] != "restore"
+            or str(reservation["thread_runtime_generation"]) != generation
+            or reservation["runtime_incarnation"] is not None
+            or reservation["pod_uid"] is not None
+        ):
+            return None
+        settled = reservation["settled_at"] is not None
+        if settled:
+            if (
+                reservation["phase"] != "aborted"
+                or reservation["result_kind"] != "aborted"
+                or reservation["cancel_target_disposition"] != "deleted"
+                or reservation["cancel_resource_policy"] != "preserve"
+            ):
+                return None
+        elif reservation["phase"] != "mutating" or reservation["quiescent"] is not True:
+            return None
+        refusal = _recorded_pod_refusal(reservation["external_effects"])
+        if refusal is None:
+            return None
+        status, reason, refused_at_text, refused_at = refusal
+        # Earlier give-backs count only for the same released Pod.
+        given_back = 0
+        record = workspace.get(_RESTORE_REFUSALS_KEY)
+        if record is not None:
+            if not isinstance(record, dict):
+                return None
+            if record.get("replaces_uid") == marker["replaces_uid"]:
+                count = record.get("count")
+                if type(count) is not int or count < 0:
+                    return None
+                given_back = count
+        due = reservation["database_now"] >= refused_at + timedelta(
+            seconds=restore_refusal_pause_seconds(given_back)
+        )
+        answer = {
+            "reservation_id": str(reservation["id"]),
+            "settled": settled,
+            "status": status,
+            "reason": reason,
+            "refused_at": refused_at_text,
+            "given_back": given_back,
+            "due": due,
+            "replaces_uid": marker["replaces_uid"],
+        }
+        return (
+            answer,
+            metadata,
+            workspace,
+            marker,
+            bool(reservation["unsettled_exists"]),
+        )
+
+    async def get_refused_stateless_restore_creation(
+        self,
+        thread_id: str,
+        *,
+        generation: str,
+    ) -> dict[str, Any] | None:
+        """The Session's restore creation whose Pod the cluster definitely refused.
+
+        Answers for ``generation`` only while that creation is attempted, has
+        no Pod and its latest reservation carries ``pod.refused`` (open and
+        quiescent, or cancelled). ``given_back`` counts the creations already
+        given back for the same released Pod; ``due`` says, in database time,
+        whether the refusal's pause (``restore_refusal_pause_seconds``) has
+        passed. Writes nothing.
+        """
+
+        try:
+            thread_uuid = UUID(str(thread_id))
+            generation = str(UUID(str(generation)))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                found = await self._refused_stateless_restore_on_conn(
+                    conn, thread_uuid, generation=generation
+                )
+        return None if found is None else found[0]
+
+    async def give_back_refused_stateless_restore_creation(
+        self,
+        thread_id: str,
+        *,
+        generation: str,
+        reservation_id: str,
+    ) -> dict[str, Any] | None:
+        """Give a refused restore creation back, so that it may create again.
+
+        Only the creation ``get_refused_stateless_restore_creation`` names,
+        with the named reservation cancelled (``aborted``), no reservation of
+        the owner unsettled, and the pause passed. In one UPDATE the creation's
+        ``attempted`` goes back to false (same generation, mode and released
+        Pod) and ``restore_refusals`` counts the give-back for that released
+        Pod. Returns ``{"count", "status", "reason"}``; else None, and nothing
+        changed.
+        """
+
+        try:
+            thread_uuid = UUID(str(thread_id))
+            generation = str(UUID(str(generation)))
+            reservation_id = str(UUID(str(reservation_id)))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                found = await self._refused_stateless_restore_on_conn(
+                    conn, thread_uuid, generation=generation
+                )
+                if found is None:
+                    return None
+                refused, metadata, workspace, marker, unsettled_exists = found
+                if (
+                    refused["reservation_id"] != reservation_id
+                    or refused["settled"] is not True
+                    or unsettled_exists
+                    or refused["due"] is not True
+                ):
+                    return None
+                count = refused["given_back"] + 1
+                marker["attempted"] = False
+                workspace[_STATELESS_RUNTIME_CREATION_KEY] = _persisted_creation_marker(
+                    marker
+                )
+                workspace[_RESTORE_REFUSALS_KEY] = {
+                    "replaces_uid": refused["replaces_uid"],
+                    "count": count,
+                    "last_status": refused["status"],
+                    "last_reason": refused["reason"],
+                    "last_at": refused["refused_at"],
+                }
+                metadata["workspace_container"] = workspace
+                result = await conn.execute(
+                    "UPDATE threads SET metadata = $2::jsonb, "
+                    "last_activity = CURRENT_TIMESTAMP WHERE id = $1",
+                    thread_uuid,
+                    json.dumps(metadata),
+                )
+                if result != "UPDATE 1":
+                    return None
+                return {
+                    "count": count,
+                    "status": refused["status"],
+                    "reason": refused["reason"],
+                }
 
     async def clear_stateless_thread_workspace_runtime_for_recreation(
         self,
