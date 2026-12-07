@@ -1,0 +1,408 @@
+import {afterEach, beforeAll, describe, expect, it} from 'vitest';
+import {readFileSync} from 'node:fs';
+import {signal, ɵresolveComponentResources} from '@angular/core';
+import {ComponentFixture, TestBed} from '@angular/core/testing';
+import {provideRouter} from '@angular/router';
+import {TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
+import en from '../../../assets/i18n/en.json';
+import fixture from '../../core/models/fixtures/legion.json';
+import type {LegionCentury, LegionRead} from '../../core/models/legion.model';
+import {ViewportService} from '../../core/services/viewport.service';
+import {LegionComponent} from './legion.component';
+import {LegionLegendComponent} from './legion-legend.component';
+
+const READ = fixture as unknown as LegionRead;
+const PLATFORM = '22222222-2222-4222-8222-000000000001';
+const RESEARCH = '22222222-2222-4222-8222-000000000002';
+const OPS = '22222222-2222-4222-8222-000000000003';
+
+/** Twelve projects on the wire, eight sent (the server's `frames=9`). */
+function crowded(): LegionRead {
+  const centuries: LegionCentury[] = Array.from({length: 8}, (_, i) => ({
+    project_id: `22222222-2222-4222-8222-0000000001${String(i).padStart(2, '0')}`,
+    project_name: `Project ${i + 1}`,
+    owner_name: null,
+    officer: null,
+    units: [{
+      kind: 'session', id: `00000005-0000-4000-8000-0000000001${String(i).padStart(2, '0')}`,
+      title: `Session ${i + 1}`, state: 'standing_by', detail: 'resting', model: null,
+      since: '2026-12-03T06:00:00Z', workspace: null,
+    }],
+    more: {count: 0, by_state: {}},
+  }));
+  return {...READ, projects_total: 12, centuries};
+}
+
+describe('LegionComponent', () => {
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    document.body.innerHTML = '';
+  });
+
+  async function mount(
+    inputs: Record<string, unknown>,
+    opts: {phone?: boolean; width?: number} = {},
+  ): Promise<ComponentFixture<LegionComponent>> {
+    for (const component of [LegionComponent, LegionLegendComponent]) {
+      TestBed.overrideComponent(component, {set: {styleUrl: undefined, styleUrls: []}});
+    }
+    TestBed.configureTestingModule({
+      imports: [
+        LegionComponent,
+        TranslocoTestingModule.forRoot({langs: {en}, translocoConfig: {availableLangs: ['en'], defaultLang: 'en'}}),
+      ],
+      providers: [
+        provideRouter([]),
+        {provide: ViewportService, useValue: {isMobile: signal(opts.phone ?? false)}},
+      ],
+    });
+    const transloco = TestBed.inject(TranslocoService);
+    transloco.setTranslation(en, 'en');
+    transloco.setActiveLang('en');
+    const fix = TestBed.createComponent(LegionComponent);
+    // Assigned rather than setInput(): this vitest pipeline drops signal-input
+    // metadata. A value that is already a signal stays one, so a spec can move it.
+    const inst = fix.componentInstance as unknown as Record<string, unknown>;
+    for (const [k, v] of Object.entries(inputs)) inst[k] = typeof v === 'function' ? v : () => v;
+    (fix.componentInstance as unknown as {hostWidth: ReturnType<typeof signal<number>>}).hostWidth.set(opts.width ?? 604);
+    document.body.appendChild(fix.nativeElement);
+    fix.detectChanges();
+    await fix.whenStable();
+    fix.detectChanges();
+    return fix;
+  }
+
+  const root = (fix: ComponentFixture<LegionComponent>) => fix.nativeElement as HTMLElement;
+  const text = (el: Element | null) => (el?.textContent ?? '').replace(/\s+/g, ' ').trim();
+  const frame = (fix: ComponentFixture<LegionComponent>, key: string) =>
+    root(fix).querySelector<HTMLElement>(`[data-frame="${key}"]`)!;
+  const cell = (fix: ComponentFixture<LegionComponent>, id: string) =>
+    root(fix).querySelector<HTMLElement>(`[data-cell="${id}"]`)!;
+
+  describe('the formation', () => {
+    it('draws one frame per project, placed by name, "No project" last', async () => {
+      const fix = await mount({read: READ});
+      const names = [...root(fix).querySelectorAll('.frame-name')].map((n) => text(n));
+      expect(names).toEqual(["Ada's Project", "Bob's Project", 'Ops', 'Platform', 'Research', 'No project']);
+      expect(root(fix).querySelector('.legion-field')!.getAttribute('style')).toContain('repeat(3, 148px)');
+    });
+
+    it('links a frame name to its project, and "No project" to nothing', async () => {
+      const fix = await mount({read: READ});
+      expect(frame(fix, PLATFORM).querySelector('.name-link')!.getAttribute('href')).toBe(`/projects/${PLATFORM}`);
+      expect(frame(fix, 'none').querySelector('.name-link')).toBeNull();
+      expect(text(frame(fix, 'none').querySelector('.name-text'))).toBe('No project');
+    });
+
+    it("names another user's personal project with its owner", async () => {
+      const fix = await mount({read: READ});
+      const bob = frame(fix, '22222222-2222-4222-8222-000000000004');
+      expect(bob.getAttribute('aria-label')).toBe("Bob's Project, Bob's personal project");
+      expect(frame(fix, PLATFORM).getAttribute('aria-label')).toBe('Platform');
+    });
+
+    it('puts the officer alone in the first row, and no empty slot without one', async () => {
+      const fix = await mount({read: READ});
+      const platform = frame(fix, PLATFORM);
+      expect(platform.querySelectorAll('.officer-row .dot-link')).toHaveLength(1);
+      expect(platform.querySelector('.officer-row .dot-link')!.getAttribute('aria-label')).toBe(
+        'Officer of Platform: Claude Opus 5.5, awake, working.',
+      );
+      expect(frame(fix, 'none').querySelector('.officer-row')).toBeNull();
+    });
+
+    it('draws a 14 px dot per unit in its model colour, in the server order', async () => {
+      const fix = await mount({read: READ});
+      const dots = [...frame(fix, OPS).querySelectorAll<HTMLElement>('.dots .dot-link')];
+      expect(dots.map((d) => d.getAttribute('data-cell'))).toEqual(
+        READ.centuries[1].units.map((u) => `u:${u.kind}:${u.id}`),
+      );
+      const paints = dots.map((d) => d.querySelector<HTMLElement>('.dot')!.style.background);
+      expect(paints[0]).toBe('var(--model-teal)');
+      expect(paints[2]).toBe('rgb(59, 130, 246)');
+      expect(paints[6]).toBe('var(--model-none)');
+    });
+
+    it('rings exactly the working and waiting units and officers', async () => {
+      const fix = await mount({read: READ});
+      const ringed = [...root(fix).querySelectorAll('.dot-link')]
+        .filter((d) => d.querySelector('.ring'))
+        .map((d) => d.getAttribute('data-cell'));
+      const expected = READ.centuries.flatMap((c) => [
+        ...(c.officer && ['working', 'waiting'].includes(c.officer.state) ? [`o:${c.project_id ?? 'none'}`] : []),
+        ...c.units.filter((u) => ['working', 'waiting'].includes(u.state)).map((u) => `u:${u.kind}:${u.id}`),
+      ]);
+      expect(ringed.sort()).toEqual(expected.sort());
+    });
+
+    it('opens each unit where its kind lives', async () => {
+      const fix = await mount({read: READ});
+      const job = '00000003-0000-4000-8000-000000000001';
+      expect(cell(fix, `u:job:${job}`).getAttribute('href')).toBe(`/jobs?search=${job}&origin=all&job=${job}`);
+      const automation = '00000004-0000-4000-8000-000000000001';
+      expect(cell(fix, `u:automation:${automation}`).getAttribute('href')).toBe(`/automations?automation=${automation}`);
+      const session = '00000005-0000-4000-8000-000000000001';
+      expect(cell(fix, `u:session:${session}`).getAttribute('href')).toBe(`/sessions/${session}`);
+      expect(cell(fix, `o:${PLATFORM}`).getAttribute('href')).toBe('/sessions/00000006-0000-4000-8000-000000000001');
+      // The Ops officer's session is not the caller's to open: its project is.
+      expect(cell(fix, `o:${OPS}`).getAttribute('href')).toBe(`/projects/${OPS}`);
+    });
+
+    it('names each dot as one sentence with its project', async () => {
+      const fix = await mount({read: READ});
+      expect(cell(fix, 'u:job:00000003-0000-4000-8000-000000000001').getAttribute('aria-label')).toBe(
+        'Fix flaky shard timing: Job, DeepSeek V4.1 Flash, working, started 22 min ago. In Platform.',
+      );
+    });
+
+    it('carries a visually hidden summary for screen readers', async () => {
+      const fix = await mount({read: READ});
+      const grid = root(fix).querySelector('[role="grid"]')!;
+      expect(grid.getAttribute('aria-label')).toBe('Your legion');
+      const summary = root(fix).querySelector(`#${grid.getAttribute('aria-describedby')}`);
+      expect(text(summary)).toBe('Legion: 6 projects, 39 units, 15 working or waiting for you.');
+      expect(summary!.classList).toContain('legion-summary');
+    });
+
+    it('carries its legend', async () => {
+      const fix = await mount({read: READ});
+      expect(root(fix).querySelector('app-legion-legend')).not.toBeNull();
+    });
+  });
+
+  describe('+N and the ninth frame', () => {
+    it('ends a full frame with +N, opening the full view at that project', async () => {
+      const fix = await mount({read: READ});
+      const plus = cell(fix, `p:${PLATFORM}`);
+      expect(text(plus)).toBe('+9');
+      expect(plus.getAttribute('href')).toBe(`/legion?project=${PLATFORM}`);
+      expect(plus.getAttribute('aria-label')).toBe('9 more in Platform');
+      expect(frame(fix, PLATFORM).querySelectorAll('.dots .dot-link')).toHaveLength(9);
+    });
+
+    it('draws eight frames and "All projects" from ten projects, and no ninth frame below that', async () => {
+      const many = await mount({read: crowded()});
+      expect(root(many).querySelectorAll('.frame[role="row"]')).toHaveLength(8);
+      const all = cell(many, 'all');
+      expect(text(all)).toBe('All projects');
+      expect(all.getAttribute('href')).toBe('/legion');
+      TestBed.resetTestingModule();
+
+      const few = await mount({read: READ});
+      expect(root(few).querySelector('[data-cell="all"]')).toBeNull();
+    });
+
+    it('draws every frame on the full view, with no ninth frame', async () => {
+      const fix = await mount({read: crowded(), mode: 'full', roomPx: 10});
+      expect(root(fix).querySelectorAll('.frame[role="row"]')).toHaveLength(8);
+      expect(root(fix).querySelector('[data-cell="all"]')).toBeNull();
+    });
+
+    it('asks for the frame list from +N on the full view', async () => {
+      const fix = await mount({read: READ, mode: 'full'});
+      const asked: string[] = [];
+      fix.componentInstance.frameListRequested.subscribe((key) => asked.push(key));
+      const plus = cell(fix, `p:${PLATFORM}`);
+      expect(plus.tagName).toBe('BUTTON');
+      expect(plus.getAttribute('aria-label')).toBe('9 more in Platform');
+      plus.click();
+      expect(asked).toEqual([PLATFORM]);
+    });
+
+    it('asks for the frame list when a frame is tapped on the full view', async () => {
+      const fix = await mount({read: READ, mode: 'full', touchFrames: true});
+      const asked: string[] = [];
+      fix.componentInstance.frameListRequested.subscribe((key) => asked.push(key));
+      frame(fix, 'none').querySelector<HTMLButtonElement>('.frame-target')!.click();
+      expect(asked).toEqual(['none']);
+    });
+  });
+
+  describe('the fold and the empty legion', () => {
+    it('shows the empty line with its Automations link', async () => {
+      const fix = await mount({read: {...READ, projects_total: 0, centuries: []}});
+      expect(text(root(fix).querySelector('.legion-empty'))).toBe(
+        'No one in the field yet. Your sessions, jobs and automations fall in here. Set up an automation',
+      );
+      expect(root(fix).querySelector('.legion-empty a')!.getAttribute('href')).toBe('/automations');
+      expect(root(fix).querySelector('[role="grid"]')).toBeNull();
+      expect(root(fix).querySelector('app-legion-legend')).toBeNull();
+    });
+
+    it('drops to one dot row in a short room, and hides when nothing fits', async () => {
+      const room = signal<number | null>(120);
+      const fix = await mount({read: READ, roomPx: room});
+      const shown: boolean[] = [];
+      fix.componentInstance.shownChange.subscribe((v) => shown.push(v));
+      // Two rows of frames at one dot row: 102 + 12 + 102 > 120, so one row: the
+      // first two of the wire (Research, Ops), placed by name, and the ninth frame.
+      expect(fix.componentInstance.layout().dotRowCap).toBe(1);
+      expect([...root(fix).querySelectorAll('.frame-name')].map((n) => text(n))).toEqual(['Ops', 'Research']);
+      expect(root(fix).querySelector('[data-cell="all"]')).not.toBeNull();
+      expect(frame(fix, RESEARCH).querySelectorAll('.dots .dot-link')).toHaveLength(4);
+      expect(text(cell(fix, `p:${RESEARCH}`))).toBe('+4');
+
+      room.set(40);
+      fix.detectChanges();
+      expect(root(fix).querySelector('.legion')).toBeNull();
+      expect(shown).toEqual([false]);
+    });
+
+    it('stands two fluid frames side by side on a phone', async () => {
+      const fix = await mount({read: READ}, {phone: true, width: 331});
+      expect(root(fix).querySelector('.legion-field')!.getAttribute('style')).toContain('repeat(2, 159px)');
+      expect(root(fix).querySelector('.legion')!.classList).toContain('legion--phone');
+    });
+
+    it('makes the whole frame the target on a touch screen', async () => {
+      const touch = await mount({read: READ, touchFrames: true});
+      const target = frame(touch, PLATFORM).querySelector('.frame-target')!;
+      expect(target.getAttribute('href')).toBe(`/legion?project=${PLATFORM}`);
+      expect(target.getAttribute('tabindex')).toBe('-1');
+      expect(target.getAttribute('aria-hidden')).toBe('true');
+      expect(frame(touch, 'none').querySelector('.frame-target')!.getAttribute('href')).toBe('/legion?project=none');
+      TestBed.resetTestingModule();
+
+      const mouse = await mount({read: READ, touchFrames: false});
+      expect(root(mouse).querySelector('.frame-target')).toBeNull();
+    });
+  });
+
+  describe('keyboard', () => {
+    const tabStops = (fix: ComponentFixture<LegionComponent>) =>
+      [...root(fix).querySelectorAll('[role="grid"] [tabindex="0"]')];
+
+    function press(fix: ComponentFixture<LegionComponent>, key: string, init: KeyboardEventInit = {}): void {
+      (document.activeElement ?? root(fix)).dispatchEvent(new KeyboardEvent('keydown', {key, bubbles: true, ...init}));
+      fix.detectChanges();
+    }
+
+    it('is one tab stop, on the first cell', async () => {
+      const fix = await mount({read: READ});
+      const stops = tabStops(fix);
+      expect(stops).toHaveLength(1);
+      expect(stops[0].getAttribute('data-cell')).toBe('n:22222222-2222-4222-8222-000000000005');
+    });
+
+    it('moves along a frame with the arrows and on to the next frame', async () => {
+      const fix = await mount({read: READ});
+      tabStops(fix)[0].dispatchEvent(new FocusEvent('focusin', {bubbles: true}));
+      (tabStops(fix)[0] as HTMLElement).focus();
+      fix.detectChanges();
+
+      press(fix, 'ArrowRight');
+      expect(document.activeElement?.getAttribute('data-cell')).toBe('u:session:00000005-0000-4000-8000-000000000008');
+      // Ada's Project has one dot: Right goes on to Bob's Project's name.
+      press(fix, 'ArrowRight');
+      expect(document.activeElement?.getAttribute('data-cell')).toBe('n:22222222-2222-4222-8222-000000000004');
+      press(fix, 'ArrowLeft');
+      expect(document.activeElement?.getAttribute('data-cell')).toBe('u:session:00000005-0000-4000-8000-000000000008');
+      // The focused cell is now the only tab stop.
+      expect(tabStops(fix).map((s) => s.getAttribute('data-cell'))).toEqual(['u:session:00000005-0000-4000-8000-000000000008']);
+    });
+
+    it('moves between frames with Up and Down, and to the ends with Home, End and Ctrl', async () => {
+      const fix = await mount({read: READ});
+      (tabStops(fix)[0] as HTMLElement).focus();
+      fix.detectChanges();
+
+      press(fix, 'ArrowDown');
+      expect(document.activeElement?.getAttribute('data-cell')).toBe('n:22222222-2222-4222-8222-000000000004');
+      press(fix, 'End');
+      expect(document.activeElement?.getAttribute('data-cell')).toBe('u:job:00000003-0000-4000-8000-000000000031');
+      press(fix, 'End', {ctrlKey: true});
+      expect(document.activeElement?.getAttribute('data-cell')).toBe('u:automation:00000004-0000-4000-8000-000000000005');
+      press(fix, 'Home', {ctrlKey: true});
+      expect(document.activeElement?.getAttribute('data-cell')).toBe('n:22222222-2222-4222-8222-000000000005');
+    });
+
+    it('leaves Enter to the focused link, which opens the dot', async () => {
+      const fix = await mount({read: READ});
+      (tabStops(fix)[0] as HTMLElement).focus();
+      press(fix, 'ArrowRight');
+      const focused = document.activeElement as HTMLAnchorElement;
+      expect(focused.tagName).toBe('A');
+      expect(focused.getAttribute('href')).toBe('/sessions/00000005-0000-4000-8000-000000000008');
+    });
+  });
+
+  describe('the card', () => {
+    const dotId = 'u:job:00000003-0000-4000-8000-000000000001';
+
+    it('shows three lines on focus and goes with Escape', async () => {
+      const fix = await mount({read: READ});
+      const dot = cell(fix, dotId);
+      dot.focus();
+      dot.dispatchEvent(new FocusEvent('focusin', {bubbles: true}));
+      fix.detectChanges();
+      const card = dot.parentElement!.querySelector('.card')!;
+      expect([...card.children].map((c) => text(c))).toEqual([
+        'Fix flaky shard timing',
+        'Job · DeepSeek V4.1 Flash',
+        'working, started 22 min ago',
+      ]);
+      expect(card.getAttribute('aria-hidden')).toBe('true');
+
+      dot.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      fix.detectChanges();
+      expect(root(fix).querySelector('.card')).toBeNull();
+    });
+
+    it('shows on hover, stays while the pointer is on the card, and goes when it leaves', async () => {
+      const fix = await mount({read: READ});
+      const wrapper = cell(fix, dotId).parentElement!;
+      wrapper.dispatchEvent(new MouseEvent('mouseenter'));
+      fix.detectChanges();
+      const card = wrapper.querySelector('.card')!;
+      expect(card).not.toBeNull();
+      // The card is inside the hovered cell, so moving onto it is no leave.
+      expect(wrapper.contains(card)).toBe(true);
+
+      wrapper.dispatchEvent(new MouseEvent('mouseleave'));
+      fix.detectChanges();
+      expect(wrapper.querySelector('.card')).toBeNull();
+    });
+
+    it('opens no card on a name, +N or the ninth frame', async () => {
+      const fix = await mount({read: READ});
+      const plus = cell(fix, `p:${PLATFORM}`);
+      plus.focus();
+      plus.dispatchEvent(new FocusEvent('focusin', {bubbles: true}));
+      fix.detectChanges();
+      expect(root(fix).querySelector('.card')).toBeNull();
+    });
+  });
+
+  describe('motion', () => {
+    it('breathes every ring on the first read, and later only a ring that is new', async () => {
+      const read = signal<LegionRead>(READ);
+      const fix = await mount({read});
+      const breathing = () => [...root(fix).querySelectorAll('.ring.breathe')].map((r) => r.closest('[data-cell]')!.getAttribute('data-cell'));
+      expect(breathing()).toHaveLength(root(fix).querySelectorAll('.ring').length);
+
+      // A refresh where the Research system-paused job has started work.
+      const next: LegionRead = structuredClone(READ);
+      const research = next.centuries.find((c) => c.project_id === RESEARCH)!;
+      const job = research.units.find((u) => u.id === '00000003-0000-4000-8000-000000000012')!;
+      job.state = 'working';
+      job.detail = 'processing';
+      read.set(next);
+      fix.detectChanges();
+      expect(breathing()).toEqual(['u:job:00000003-0000-4000-8000-000000000012']);
+    });
+
+    it('carries its own reduced-motion rule (the global one clamps only transitions)', () => {
+      const styles = readFileSync('src/app/views/legion/legion.component.scss', 'utf8');
+      expect(styles).toContain('@media (prefers-reduced-motion: reduce)');
+      expect(styles).toContain('animation: none !important');
+      expect(styles).toContain('transition: none !important');
+      // Two breaths of two seconds, never an endless pulse (WCAG 2.2.2).
+      expect(styles).toContain('animation: legion-breathe 2s ease-in-out 2;');
+      expect(styles).not.toContain('infinite');
+    });
+  });
+});

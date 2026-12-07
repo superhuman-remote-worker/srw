@@ -5946,5 +5946,114 @@
       "mauve": "Mauve",
       "olive": "Oliv"
     }
+  },
+  "legion": {
+    "label": "Ihre Legion",
+    "noProject": "Kein Projekt",
+    "allProjects": "Alle Projekte",
+    "moreLabel": "{{count}} weitere in {{project}}",
+    "personalOf": "{{project}}, persönliches Projekt von {{owner}}",
+    "empty": {
+      "line": "Noch niemand im Feld. Ihre Sitzungen, Aufträge und Automationen treten hier an.",
+      "link": "Automation einrichten"
+    },
+    "legend": {
+      "button": "Legende",
+      "title": "Was die Legion zeigt",
+      "ring": "Ein Ring: arbeitet oder wartet auf Sie",
+      "officer": "Der Punkt allein in der ersten Reihe eines Rahmens ist der Offizier des Projekts.",
+      "dots": "Ein Punkt ist ein Auftrag, eine Automation oder eine Sitzung. Klicken Sie auf einen Punkt, um ihn zu öffnen."
+    },
+    "summary": {
+      "text": "Legion: {{projects}}, {{units}}, {{active}} arbeiten oder warten auf Sie.",
+      "projectOne": "1 Projekt",
+      "projects": "{{n}} Projekte",
+      "unitOne": "1 Einheit",
+      "units": "{{n}} Einheiten"
+    },
+    "a11y": {
+      "unit": "{{title}}: {{kind}}, {{model}}, {{words}}. In {{project}}.",
+      "officer": "{{title}}: {{model}}, {{words}}."
+    },
+    "card": {
+      "officerOf": "Offizier von {{project}}",
+      "meta": "{{kind}} · {{model}}"
+    },
+    "kind": {
+      "job": "Auftrag",
+      "automation": "Automation",
+      "session": "Sitzung"
+    },
+    "untitled": {
+      "job": "Auftrag ohne Titel",
+      "automation": "Automation ohne Titel",
+      "session": "Sitzung ohne Titel"
+    },
+    "model": {
+      "unknown": "Modell nicht bekannt",
+      "stale": "{{id}} — nicht mehr im Katalog"
+    },
+    "state": {
+      "working": "arbeitet",
+      "waiting": "wartet auf Sie",
+      "standing_by": "in Bereitschaft",
+      "paused": "pausiert"
+    },
+    "time": {
+      "now": "gerade eben",
+      "minutes": "vor {{n}} Min.",
+      "hours": "vor {{n}} Std.",
+      "dayOne": "vor 1 Tag",
+      "days": "vor {{n}} Tagen"
+    },
+    "workspace": {
+      "asleep": "Workspace schläft",
+      "waking": "Workspace wird geweckt",
+      "releasing": "Workspace wird schlafen gelegt",
+      "held": "Workspace braucht Aufmerksamkeit"
+    },
+    "detail": {
+      "job": {
+        "processing": "arbeitet, gestartet {{ago}}",
+        "processingBare": "arbeitet",
+        "reviewing": "wird von einem Kritiker geprüft",
+        "waiting_subjob": "wartet auf einen Unterauftrag",
+        "pending_review": "wartet auf Ihre Prüfung",
+        "waiting_for_reply": "hat eine Frage an Sie",
+        "sudo": "wartet auf eine Sudo-Freigabe",
+        "queued": "eingereiht {{ago}}",
+        "queuedBare": "eingereiht",
+        "system_pause": "vom System pausiert, setzt von selbst fort",
+        "held": "pausiert",
+        "archived": "pausiert: das Projekt ist archiviert",
+        "workspace_held": "sein Workspace konnte nicht gestartet werden; setzen Sie den Auftrag fort, um es erneut zu versuchen"
+      },
+      "automation": {
+        "running": "läuft: {{words}}",
+        "scheduled": "nächster Lauf {{at}}",
+        "scheduledBare": "geplant",
+        "listening": "nimmt Anrufe entgegen",
+        "event": "wartet auf ein Ereignis",
+        "off": "ausgeschaltet"
+      },
+      "session": {
+        "approval": "wartet auf Ihre Freigabe",
+        "question": "hat eine Frage an Sie",
+        "sudo_approval": "wartet auf eine Sudo-Freigabe",
+        "parked": "angehalten: braucht Ihre Entscheidung",
+        "working": "arbeitet, gestartet {{ago}}",
+        "workingBare": "arbeitet",
+        "queued_input": "Ihre Nachricht startet gleich",
+        "resting": "ruht, letzte Runde endete {{ago}}",
+        "restingBare": "ruht",
+        "approval_expired": "angehalten: eine Freigabe wurde nicht beantwortet"
+      },
+      "officer": {
+        "awake": "wach, arbeitet",
+        "asleep": "schläft, nächstes Wecken {{at}}",
+        "asleepBare": "schläft",
+        "held": "zurückgestellt"
+      }
+    }
   }
 }

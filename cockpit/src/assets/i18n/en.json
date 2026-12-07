@@ -5946,5 +5946,114 @@
       "mauve": "Mauve",
       "olive": "Olive"
     }
+  },
+  "legion": {
+    "label": "Your legion",
+    "noProject": "No project",
+    "allProjects": "All projects",
+    "moreLabel": "{{count}} more in {{project}}",
+    "personalOf": "{{project}}, {{owner}}'s personal project",
+    "empty": {
+      "line": "No one in the field yet. Your sessions, jobs and automations fall in here.",
+      "link": "Set up an automation"
+    },
+    "legend": {
+      "button": "Legend",
+      "title": "What the legion shows",
+      "ring": "A ring: working, or waiting for you",
+      "officer": "The dot alone in a frame's first row is the project's officer.",
+      "dots": "One dot is one job, automation or session. Click a dot to open it."
+    },
+    "summary": {
+      "text": "Legion: {{projects}}, {{units}}, {{active}} working or waiting for you.",
+      "projectOne": "1 project",
+      "projects": "{{n}} projects",
+      "unitOne": "1 unit",
+      "units": "{{n}} units"
+    },
+    "a11y": {
+      "unit": "{{title}}: {{kind}}, {{model}}, {{words}}. In {{project}}.",
+      "officer": "{{title}}: {{model}}, {{words}}."
+    },
+    "card": {
+      "officerOf": "Officer of {{project}}",
+      "meta": "{{kind}} · {{model}}"
+    },
+    "kind": {
+      "job": "Job",
+      "automation": "Automation",
+      "session": "Session"
+    },
+    "untitled": {
+      "job": "Untitled job",
+      "automation": "Untitled automation",
+      "session": "Untitled session"
+    },
+    "model": {
+      "unknown": "model not known",
+      "stale": "{{id}} — no longer in the catalog"
+    },
+    "state": {
+      "working": "working",
+      "waiting": "waiting for you",
+      "standing_by": "standing by",
+      "paused": "paused"
+    },
+    "time": {
+      "now": "just now",
+      "minutes": "{{n}} min ago",
+      "hours": "{{n}} h ago",
+      "dayOne": "1 day ago",
+      "days": "{{n}} days ago"
+    },
+    "workspace": {
+      "asleep": "workspace asleep",
+      "waking": "workspace waking up",
+      "releasing": "workspace being put to sleep",
+      "held": "workspace needs attention"
+    },
+    "detail": {
+      "job": {
+        "processing": "working, started {{ago}}",
+        "processingBare": "working",
+        "reviewing": "being reviewed by a critic",
+        "waiting_subjob": "waiting on a sub-job",
+        "pending_review": "waiting for your review",
+        "waiting_for_reply": "has a question for you",
+        "sudo": "waits for a sudo approval",
+        "queued": "queued {{ago}}",
+        "queuedBare": "queued",
+        "system_pause": "paused by the system, resumes by itself",
+        "held": "paused",
+        "archived": "paused: the project is archived",
+        "workspace_held": "its workspace could not be started; continue the job to try again"
+      },
+      "automation": {
+        "running": "running: {{words}}",
+        "scheduled": "next run {{at}}",
+        "scheduledBare": "scheduled",
+        "listening": "listens for calls",
+        "event": "waits for an event",
+        "off": "switched off"
+      },
+      "session": {
+        "approval": "waits for your approval",
+        "question": "has a question for you",
+        "sudo_approval": "waits for a sudo approval",
+        "parked": "stopped: needs your decision",
+        "working": "working, started {{ago}}",
+        "workingBare": "working",
+        "queued_input": "your message is about to start",
+        "resting": "resting, last turn ended {{ago}}",
+        "restingBare": "resting",
+        "approval_expired": "stopped: an approval was not answered"
+      },
+      "officer": {
+        "awake": "awake, working",
+        "asleep": "asleep, next wake {{at}}",
+        "asleepBare": "asleep",
+        "held": "on hold"
+      }
+    }
   }
 }

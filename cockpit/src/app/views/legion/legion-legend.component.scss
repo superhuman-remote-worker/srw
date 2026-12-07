@@ -1,0 +1,160 @@
+// The legion's legend: board J's round "i" (36 px; the 44 px touch floor on
+// a phone) and the info card under it. Colours are theme tokens only.
+
+:host {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  z-index: 5;
+}
+
+:host(.legend--corner) {
+  position: absolute;
+  top: var(--legion-legend-top, 12px);
+  right: var(--legion-legend-right, 16px);
+}
+
+:host(.legend--inline) {
+  position: relative;
+  align-self: flex-end;
+}
+
+.legend-button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 1px solid var(--border-color);
+  border-radius: 50%;
+  background: var(--surface-0);
+  color: var(--text-secondary);
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--surface-2);
+    color: var(--text-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent-color);
+    outline-offset: 2px;
+  }
+
+  svg {
+    width: 16px;
+    height: 16px;
+  }
+
+  @media (max-width: 768px) {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+.legend-glyph-ring {
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.3;
+}
+
+.legend-glyph-stem {
+  fill: none;
+  stroke: currentcolor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.legend-glyph-dot {
+  fill: currentcolor;
+}
+
+.legend-card {
+  box-sizing: border-box;
+  width: 264px;
+  max-width: calc(100vw - 32px);
+  padding: 12px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-lg);
+  background: var(--surface-0);
+  box-shadow: var(--shadow-md);
+  color: var(--text-primary);
+  font-size: 12px;
+  line-height: 17px;
+  text-align: left;
+}
+
+// In the corner the card floats over the landing; inline (the full view) it
+// stands in the flow under its button.
+:host(.legend--corner) .legend-card {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+}
+
+.legend-models {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0 0 10px;
+  padding: 0;
+  list-style: none;
+
+  li {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+}
+
+.legend-swatch {
+  flex: 0 0 auto;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+}
+
+.legend-model {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.legend-maker {
+  color: var(--text-muted);
+}
+
+.legend-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+}
+
+// The ring as it stands round a dot: a neutral dot, a 2 px gap, a 1.5 px stroke.
+.legend-sample {
+  position: relative;
+  flex: 0 0 auto;
+  width: 21px;
+  height: 21px;
+
+  &::before {
+    content: '';
+    position: absolute;
+    inset: 3.5px;
+    border-radius: 50%;
+    background: var(--model-none);
+  }
+}
+
+.legend-sample-ring {
+  position: absolute;
+  inset: 0;
+  box-sizing: border-box;
+  border: 1.5px solid var(--legion-ring);
+  border-radius: 50%;
+}
