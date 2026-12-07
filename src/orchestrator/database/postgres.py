@@ -22,7 +22,7 @@ import logging
 import math
 import os
 import re
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -132,6 +132,7 @@ from orchestrator.database.repositories.past_sessions import (
     PastSessionsRepository,
 )
 from orchestrator.database.repositories.memory_review import MemoryReviewRepository
+from orchestrator.database.repositories import legion as legion_store
 from orchestrator.database.repositories.account_retirement import (
     AccountRetirementRepository,
 )
@@ -63376,6 +63377,46 @@ class PostgresDB:
         self, scope: PastSessionScope, session_id: str, seqs: list[int]
     ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         return await self._past_sessions.past_session_messages(scope, session_id, seqs)
+
+    # -- The legion read (features/legion_view_on_the_new_chat_landing.md) --
+    # Every get_legion_* read takes the connection legion_snapshot() yields:
+    # one REPEATABLE READ READ ONLY transaction with JIT off and custom plans.
+
+    def legion_snapshot(self) -> AbstractAsyncContextManager[Any]:
+        """``async with db.legion_snapshot() as conn:`` the read's transaction."""
+        return legion_store.snapshot(self.acquire)
+
+    async def get_legion_job_counts(
+        self, conn: Any, viewer: legion_store.LegionViewer
+    ) -> list[legion_store.LegionJobCount]:
+        return await legion_store.fetch_job_counts(conn, viewer)
+
+    async def get_legion_job_units(
+        self,
+        conn: Any,
+        viewer: legion_store.LegionViewer,
+        *,
+        project_ids: Sequence[str],
+        include_no_project: bool,
+        dots: int,
+    ) -> list[legion_store.LegionJobUnit]:
+        return await legion_store.fetch_job_units(
+            conn,
+            viewer,
+            project_ids=project_ids,
+            include_no_project=include_no_project,
+            dots=dots,
+        )
+
+    async def get_legion_automations(
+        self, conn: Any, viewer: legion_store.LegionViewer
+    ) -> list[legion_store.LegionAutomation]:
+        return await legion_store.fetch_automations(conn, viewer)
+
+    async def get_legion_projects(
+        self, conn: Any, project_ids: Sequence[str]
+    ) -> list[legion_store.LegionProject]:
+        return await legion_store.fetch_projects(conn, project_ids)
 
     # -- Personal memory review (features/personal_memory.md §4.6) --
 
