@@ -3469,6 +3469,14 @@ export class PersistentChatService {
       } else if (thread.status === 'ended') {
         this._retireTerminalControl(threadId, runtimeGeneration);
       }
+      // Asleep with a wake under way or a release held (a reload or remount
+      // during one included): it ends without a frame, so follow it. Plain
+      // asleep changes only on a message, which follows it itself, or SSH.
+      const containerState = this.containerLifecycle()?.state;
+      if (this.threadStatus() === 'suspended' &&
+          (containerState === 'waking' || containerState === 'release_held')) {
+        this._followAsleepSession(threadId, { readNow: false });
+      }
       return thread;
     } catch (err: any) {
       // A permanent Delete can settle after its request returned a retryable
@@ -3479,6 +3487,12 @@ export class PersistentChatService {
           this.threadStatus() === 'ending') {
         this.disconnect();
         this.deletedThreadId.set(threadId);
+      }
+      // The Session is gone (deleted elsewhere): nothing is left to follow.
+      // Other errors leave the follower reading at its interval.
+      if (err?.status === 404 && this.asleepFollower?.threadId === threadId &&
+          this.asleepFollower.generation === generation) {
+        this._stopAsleepFollower();
       }
       // Non-fatal — UI will show fallback values
       return null;
@@ -3964,16 +3978,18 @@ export class PersistentChatService {
   }
 
   /**
-   * After a send an asleep Session accepted: read it now, and again every
-   * watchdog interval while it still says suspended. No frame reports the
-   * wake: a stateless Session falls asleep without a terminal frame, and a
-   * message kept behind an idle release past its point of no return (a held
-   * one included) leaves the row suspended until the release finishes. The
-   * watchdog does not read a suspended Session. Stops on any other status
-   * (the watchdog reads from there), on a switch, a close or the terminal
-   * latch; disconnect() cancels it. One runs at a time.
+   * Follow an asleep Session that will wake without a frame: read it every
+   * watchdog interval while it still says suspended. Started by a send it
+   * accepted (`readNow`: read at once) and by a read that finds it waking
+   * or its release held (the next read after an interval). A stateless
+   * Session falls asleep without a terminal frame, and a message kept behind
+   * an idle release past its point of no return (a held one included)
+   * leaves the row suspended until the release finishes. The watchdog does
+   * not read a suspended Session. Stops on any other status (the watchdog
+   * reads from there), on a switch, a close, the terminal latch or a 404
+   * (see _readThreadMeta); disconnect() cancels it. One runs at a time.
    */
-  private _followAsleepSession(threadId: string): void {
+  private _followAsleepSession(threadId: string, opts: { readNow: boolean }): void {
     const generation = this.connectGeneration;
     const running = this.asleepFollower;
     if (running?.threadId === threadId && running.generation === generation) return;
@@ -3984,23 +4000,30 @@ export class PersistentChatService {
       timer: null as ReturnType<typeof setTimeout> | null,
     };
     this.asleepFollower = follower;
-    const following = (): boolean =>
+    const viewed = (): boolean =>
       this.asleepFollower === follower &&
-      !this.intentionalClose &&
       this._isCurrentConnect(threadId, generation) &&
       this.terminalControlThreadId !== threadId;
-    const read = async (): Promise<void> => {
-      follower.timer = null;
-      if (following()) {
-        await this.loadThreadMeta(threadId, generation, { fresh: true, lifecycleOnly: true });
-        if (following() && this.threadStatus() === 'suspended') {
-          follower.timer = setTimeout(() => void read(), SSE_WATCHDOG_INTERVAL_MS);
-          return;
-        }
-      }
+    // connect() reads the Session before it reopens the view (its
+    // disconnect() left intentionalClose set), so only the follower's own
+    // reads check the close.
+    const following = (): boolean => viewed() && !this.intentionalClose;
+    const end = (): void => {
       if (this.asleepFollower === follower) this.asleepFollower = null;
     };
-    void read();
+    const schedule = (): void => {
+      follower.timer = setTimeout(() => void read(), SSE_WATCHDOG_INTERVAL_MS);
+    };
+    const read = async (): Promise<void> => {
+      follower.timer = null;
+      if (!following()) return end();
+      await this.loadThreadMeta(threadId, generation, { fresh: true, lifecycleOnly: true });
+      if (following() && this.threadStatus() === 'suspended') schedule();
+      else end();
+    };
+    if (opts.readNow) void read();
+    else if (viewed() && this.threadStatus() === 'suspended') schedule();
+    else end();
   }
 
   private _stopAsleepFollower(): void {
@@ -6515,7 +6538,9 @@ export class PersistentChatService {
           // An asleep Session accepted this send, and no frame reports the
           // wake. Read it through the shared reader and its guards until
           // the status and the workspace state stop saying asleep.
-          if (this.threadStatus() === 'suspended') this._followAsleepSession(tidAtPost);
+          if (this.threadStatus() === 'suspended') {
+            this._followAsleepSession(tidAtPost, { readNow: true });
+          }
           continue;
         }
         if (result.status === 404 || result.status === 410) {
