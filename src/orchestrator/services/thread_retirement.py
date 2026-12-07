@@ -626,8 +626,16 @@ async def reconcile_stateless_thread_retirement(
         # A soft End already ended the refused restore without a Pod. The Pod
         # it replaced cannot yet be retired for a permanent Delete (its
         # terminal reclaim needs a runtime the End's marker does not name),
-        # and no ensure path is left. Refuse before Begin writes anything.
-        raise _restore_not_ready_for_retirement()
+        # and no ensure path is left: waiting does not help, only a Resume
+        # does. Refuse before Begin writes anything.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This Session was ended while the cluster refused its "
+                "workspace. Resume it, and delete it once its workspace runs "
+                "again."
+            ),
+        )
     if (
         not idle_release
         and not permanent

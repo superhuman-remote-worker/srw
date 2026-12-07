@@ -144,12 +144,17 @@ async def assert_ended_keeping_the_snapshot(database, case, *, creates, restored
     case.dependencies.snapshot_service.delete_snapshot.assert_not_awaited()
 
 
-# End's retryable answer while a creation or restore is not exactly Ready; also
-# a permanent Delete's after a soft End of a refused restore, which would first
-# have to retire the Pod the restore replaced (A) with a terminal reclaim.
+# End's retryable answer while a creation or restore is not exactly Ready.
 NOT_READY = (
     "Stateless workspace creation and restore must reach "
     "exact Ready authority before retirement"
+)
+# A permanent Delete's answer after a soft End of a refused restore, which
+# would first have to retire the Pod the restore replaced (A) with a terminal
+# reclaim: only a Resume leads on.
+ENDED_DURING_A_REFUSAL = (
+    "This Session was ended while the cluster refused its workspace. Resume "
+    "it, and delete it once its workspace runs again."
 )
 
 
@@ -203,12 +208,21 @@ async def end_thread(
 
 
 async def assert_refused_before_anything_is_written(
-    database, case, monkeypatch, *, permanent, force, ahead_of_permanent_delete=False
+    database,
+    case,
+    monkeypatch,
+    *,
+    permanent,
+    force,
+    ahead_of_permanent_delete=False,
+    status_code=503,
+    detail=NOT_READY,
 ):
-    """End or Delete answers 503 before Begin: the thread, its markers, the
-    restore creation and its refusal count are as they were, and neither a
-    Pod nor the snapshot was touched. Returns the thread and the ensure
-    passes that ran inside the request."""
+    """End or Delete is refused before Begin (by default with End's
+    retryable 503): the thread, its markers, the restore creation and its
+    refusal count are as they were, and neither a Pod nor the snapshot was
+    touched. Returns the thread and the ensure passes that ran inside the
+    request."""
     before = await database.get_thread(case.thread_id)
     reservations = await give_back().restore_reservations(database, case.thread_id)
     creates = case.cluster.pod_create_calls
@@ -223,8 +237,8 @@ async def assert_refused_before_anything_is_written(
             ahead_of_permanent_delete=ahead_of_permanent_delete,
         )
 
-    assert refused_request.value.status_code == 503
-    assert refused_request.value.detail == NOT_READY
+    assert refused_request.value.status_code == status_code
+    assert refused_request.value.detail == detail
     thread = await database.get_thread(case.thread_id)
     assert thread["status"] == before["status"]
     assert thread["runtime_generation"] == before["runtime_generation"]
@@ -376,6 +390,13 @@ async def test_a_permanent_delete_after_that_soft_end_is_refused_before_anything
     idle_protocol.with_deletable_snapshots(case)
     restored = await restored_lineage(database, case)
     creates = case.cluster.pod_create_calls
+    # Before any End, a Delete during the refusal waits for the restore on
+    # the ensure path: End's retryable 503.
+    thread, ensures = await assert_refused_before_anything_is_written(
+        database, case, monkeypatch, permanent=True, force=True
+    )
+    assert ensures
+    assert_live_and_unended(thread)
     assert await idle.end_or_delete(database, case, permanent=False, force=True) == {
         "status": "ended"
     }
@@ -385,9 +406,16 @@ async def test_a_permanent_delete_after_that_soft_end_is_refused_before_anything
 
     for force in (False, True):
         thread, ensures = await assert_refused_before_anything_is_written(
-            database, case, monkeypatch, permanent=True, force=force
+            database,
+            case,
+            monkeypatch,
+            permanent=True,
+            force=force,
+            status_code=409,
+            detail=ENDED_DURING_A_REFUSAL,
         )
-        # No ensure path is left after that End: the guard answers first.
+        # No ensure path is left after that End: the guard answers first,
+        # and only a Resume leads on.
         assert ensures == []
 
     # The settled marker was not made permanent: the Session stays ended,

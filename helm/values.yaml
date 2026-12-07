@@ -652,10 +652,11 @@ orchestrator:
   # When the cluster refuses the Pod of a Session that is being woken (for
   # example because a ResourceQuota is used up), the Session stays awake and
   # shown as starting, and the Pod is asked for again after a pause that
-  # grows from 15 seconds to 5 minutes while the Session is in use. Such a
-  # Session can be ended, which keeps its saved files for a later Resume.
-  # It cannot be deleted permanently until a wake or a Resume has brought
-  # it back.
+  # grows from 15 seconds to 5 minutes, until the cluster accepts it. Such a
+  # Session can be ended, which keeps its saved files; it can be deleted
+  # permanently only after a Resume, once the cluster accepts its Pod again.
+  # A Session resumed while the cluster still refuses its Pod can be neither
+  # ended nor deleted until the cluster accepts the Pod.
   # A workspace released this way has no volume and comes back without one,
   # also after workspace.pvcEnabled was turned on (see the comment there).
   # Do not turn it on together with completionCommandsEnabled: a completion
