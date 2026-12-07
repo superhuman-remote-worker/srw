@@ -3,8 +3,7 @@
 Tests cover:
 1. suspend_workspace: snapshot capture → pod deletion → status transitions
 2. restore_workspace: pod creation → snapshot extraction → status transitions
-3. check_idle_all: idle detection query, timeout calculation, sweep behavior
-4. Edge cases: S3 unavailable, capture failure, restore failure, double entry
+3. Edge cases: S3 unavailable, capture failure, restore failure, double entry
 """
 
 import asyncio
@@ -145,9 +144,6 @@ def make_service(*, s3_available=True, k8s_available=True):
     type(mock_snapshot).is_available = PropertyMock(return_value=s3_available)
     mock_snapshot.capture_vm_snapshot = AsyncMock(return_value=True)
     mock_snapshot.download_snapshot = AsyncMock(return_value=True)
-    # Reclaim-on-idle's fail-safe gate (C2). Defaults to a clean verify so
-    # tests that flip WORKSPACE_RECLAIM_ON_IDLE on don't all need to wire
-    # this individually; tests of the unverified path override it.
     mock_snapshot.verify_snapshot = AsyncMock(return_value=(True, "ok"))
 
     mock_container = MagicMock()
@@ -2516,139 +2512,6 @@ class TestExtractSnapshotScopedHome:
 
 
 # =============================================================================
-# Test: check_idle_all
-# =============================================================================
-
-
-class TestCheckIdleAll:
-    @pytest.mark.asyncio
-    async def test_sweep_suspends_idle_containers(self):
-        """Sweep suspends containers that have been idle beyond timeout."""
-        svc = make_service()
-        old_time = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
-
-        # Mock the query result
-        svc._db._conn.fetch.return_value = [
-            {
-                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.42",
-                        "last_activity": old_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-            }
-        ]
-
-        # Mock the suspend
-        svc._db.get_job.return_value = make_job(last_activity=old_time)
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_sweep_skips_recent_activity(self):
-        """Sweep does not suspend containers with recent activity."""
-        svc = make_service()
-        recent_time = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-
-        svc._db._conn.fetch.return_value = [
-            {
-                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.42",
-                        "last_activity": recent_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=5),
-            }
-        ]
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_sweep_uses_updated_at_fallback(self):
-        """When last_activity is missing, uses updated_at as fallback."""
-        svc = make_service()
-        old_updated_at = datetime.now(timezone.utc) - timedelta(minutes=60)
-
-        svc._db._conn.fetch.return_value = [
-            {
-                "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.42",
-                        # No last_activity key
-                    }
-                },
-                "updated_at": old_updated_at,
-            }
-        ]
-
-        svc._db.get_job.return_value = make_job()
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_sweep_empty_results(self):
-        """Sweep returns 0 when no idle containers found."""
-        svc = make_service()
-        svc._db._conn.fetch.return_value = []
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-
-    @pytest.mark.asyncio
-    async def test_sweep_disabled_returns_zero(self):
-        svc = make_service(s3_available=False)
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-
-    @pytest.mark.asyncio
-    async def test_sweep_respects_custom_timeout(self):
-        """Sweep uses WORKSPACE_IDLE_TIMEOUT env var."""
-        svc = make_service()
-        # Set a very long timeout — 120 minutes
-        with patch.dict("os.environ", {"WORKSPACE_IDLE_TIMEOUT": "120"}):
-            assert svc.idle_timeout_minutes == 120
-
-            # Activity 60 minutes ago should NOT be idle at 120min timeout
-            old_time = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
-            svc._db._conn.fetch.return_value = [
-                {
-                    "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                    "context": {
-                        "workspace_container": {
-                            "status": "ready",
-                            "pod_ip": "10.0.0.42",
-                            "last_activity": old_time,
-                        }
-                    },
-                    "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-                }
-            ]
-
-            count = await svc.check_idle_all()
-            assert count == 0
-
-
-# =============================================================================
 # Test: idle_timeout_minutes property
 # =============================================================================
 
@@ -3024,117 +2887,6 @@ class TestRestoreExtractionFailure:
             error="restore exception",
             max_attempts=ANY,
         )
-
-
-# =============================================================================
-# Test: multiple containers in one sweep
-# =============================================================================
-
-
-class TestMultipleContainerSweep:
-    @pytest.mark.asyncio
-    async def test_sweep_multiple_idle_containers(self):
-        """Sweep handles multiple idle containers in one cycle."""
-        svc = make_service()
-        old_time = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
-
-        svc._db._conn.fetch.return_value = [
-            {
-                "id": "aaaaaaaa-1111-1111-1111-111111111111",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.1",
-                        "last_activity": old_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-            },
-            {
-                "id": "bbbbbbbb-2222-2222-2222-222222222222",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.2",
-                        "last_activity": old_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-            },
-        ]
-
-        # Mock get_job for each job
-        svc._db.get_job.side_effect = [
-            make_job(
-                job_id="aaaaaaaa-1111-1111-1111-111111111111",
-                pod_ip="10.0.0.1",
-                last_activity=old_time,
-            ),
-            make_job(
-                job_id="bbbbbbbb-2222-2222-2222-222222222222",
-                pod_ip="10.0.0.2",
-                last_activity=old_time,
-            ),
-        ]
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
-        svc._container_provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_sweep_partial_failure(self):
-        """If one suspend fails, others still proceed."""
-        svc = make_service()
-        old_time = (datetime.now(timezone.utc) - timedelta(minutes=60)).isoformat()
-
-        svc._db._conn.fetch.return_value = [
-            {
-                "id": "aaaaaaaa-1111-1111-1111-111111111111",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.1",
-                        "last_activity": old_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-            },
-            {
-                "id": "bbbbbbbb-2222-2222-2222-222222222222",
-                "context": {
-                    "workspace_container": {
-                        "status": "ready",
-                        "pod_ip": "10.0.0.2",
-                        "last_activity": old_time,
-                    }
-                },
-                "updated_at": datetime.now(timezone.utc) - timedelta(minutes=60),
-            },
-        ]
-
-        # First job: capture fails. Second job: succeeds.
-        svc._snapshot_service.capture_vm_snapshot.side_effect = [False, True]
-
-        svc._db.get_job.side_effect = [
-            make_job(
-                job_id="aaaaaaaa-1111-1111-1111-111111111111",
-                pod_ip="10.0.0.1",
-                last_activity=old_time,
-            ),
-            make_job(
-                job_id="bbbbbbbb-2222-2222-2222-222222222222",
-                pod_ip="10.0.0.2",
-                last_activity=old_time,
-            ),
-        ]
-
-        count = await svc.check_idle_all()
-
-        assert count == 0
-        svc._snapshot_service.capture_vm_snapshot.assert_not_awaited()
-        svc._container_provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
 
 
 # =============================================================================
@@ -3579,10 +3331,9 @@ class TestStatelessThreadSuspensionRefusal:
 
 class TestThreadSuspensionRuntimeRaces:
     @pytest.mark.asyncio
-    async def test_successor_runtime_survives_superseded_cleanup(self, monkeypatch):
+    async def test_successor_runtime_survives_superseded_cleanup(self):
         """A thread suspend queued for A must leave replacement B untouched."""
 
-        monkeypatch.delenv("WORKSPACE_RECLAIM_ON_IDLE", raising=False)
         svc = make_service()
         thread = make_container_thread()
         svc._db.get_thread = AsyncMock(return_value=thread)
@@ -3734,30 +3485,6 @@ class TestThreadTierIsExplicit:
         svc._container_provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
         svc._container_provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
         svc._db.merge_thread_workspace_context_if_runtime.assert_not_awaited()
-
-    @pytest.mark.asyncio
-    async def test_idle_sweep_actually_suspends_a_vm_thread(self):
-        """End-to-end for the leak: the sweeper already SELECTed vm-tier threads
-        (metadata->'vm'->>'status' = 'ready'), but suspend_thread_workspace bailed
-        on every one of them, so an idle VM session's VM ran until the session
-        ended. This asserts the whole chain now completes."""
-        svc, vm_prov = make_vm_service()
-        thread = make_vm_thread()
-        svc._db._conn.fetch = AsyncMock(
-            return_value=[
-                {
-                    "id": "tid-vm",
-                    "metadata": thread["metadata"],
-                    "last_activity": datetime.now(timezone.utc) - timedelta(hours=3),
-                }
-            ]
-        )
-        svc._db.get_thread = AsyncMock(return_value=thread)
-
-        n = await svc.check_idle_threads()
-
-        assert n == 1, "idle vm-tier thread must actually be suspended"
-        vm_prov.delete_thread_vm.assert_awaited_once_with("tid-vm", purge_disk=False)
 
     @pytest.mark.asyncio
     async def test_vm_suspend_is_dark_before_any_snapshot_or_retirement(

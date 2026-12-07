@@ -46,7 +46,6 @@ src/orchestrator/services/container_provisioner.py  ContainerProvisioner.release
 src/orchestrator/services/container_provisioner.py  ContainerProvisioner.wait_for_workspace_code_server  http  client.get  26953bc71144  #1  fresh-k8s-attestation
 src/orchestrator/services/ide_proxy.py  IdeProxyService._attest_k8s_target  remote-effect  IdeProxyTarget  e974ce0ee82c  #1  fresh-k8s-attestation
 src/orchestrator/services/ide_proxy.py  IdeProxyService.resolve_target  remote-effect  IdeProxyTarget  06c25e1b3bbd  #1  fresh-k8s-attestation
-src/orchestrator/services/ide_session.py  IdeSessionService._clone_gitea_to_vm  ssh  self._install_and_sync_managed_repository_over_ssh  c6fb8c5b7144  #1  vm-authority
 src/orchestrator/services/ide_session.py  IdeSessionService._current_ide_restore_runtime  http  session.get  a5f7a072e653  #1  fresh-k8s-attestation
 src/orchestrator/services/ide_session.py  IdeSessionService._extract_snapshot_to_k8s_pod  remote-effect  stream_extract_snapshot  82b5dd0c4392  #1  fresh-k8s-attestation
 src/orchestrator/services/ide_session.py  IdeSessionService._extract_snapshot_to_vm  remote-effect  stream_extract_snapshot  42aa99e3ecc5  #1  vm-authority

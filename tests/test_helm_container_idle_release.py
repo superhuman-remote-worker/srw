@@ -71,6 +71,21 @@ def test_the_failure_bound_past_the_mark_reaches_the_orchestrator():
     assert _checksum(default) != _checksum(changed)
 
 
+RECLAIM_ON_IDLE = "WORKSPACE_RECLAIM_ON_IDLE"
+
+
+def test_reclaim_on_idle_is_gone():
+    rendered = render()
+    assert RECLAIM_ON_IDLE not in _env(rendered, _orchestrator(rendered))
+    assert RECLAIM_ON_IDLE not in _config_map(rendered)
+
+
+def test_a_leftover_reclaim_on_idle_value_still_renders():
+    rendered = render("workspace.reclaimOnIdle=true", check=True)
+    assert RECLAIM_ON_IDLE not in _env(rendered, _orchestrator(rendered))
+    assert RECLAIM_ON_IDLE not in _config_map(rendered)
+
+
 @pytest.mark.parametrize(
     ("settings", "expected"),
     [

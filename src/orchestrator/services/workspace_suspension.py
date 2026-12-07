@@ -1,8 +1,8 @@
 """Workspace Container Idle Suspension — S3 snapshot + pod lifecycle.
 
-Detects idle workspace containers (pods for paused/frozen jobs), captures
-their environment to S3 via SnapshotService, deletes the pod, and restores
-on demand when the job needs to run again.
+When a caller suspends a workspace container (pods for paused/frozen jobs),
+captures its environment to S3 via SnapshotService, deletes the pod, and
+restores on demand when the job needs to run again.
 
 Requires both ContainerProvisioner (K8s) and SnapshotService (S3) to be
 available. Gracefully degrades: when S3 is unavailable, containers stay alive.
@@ -306,24 +306,6 @@ def _strict_session_restore_authority(
         ssh_host=ssh_host,
         ssh_port=ssh_port_raw,
         workspace_status=workspace_status,
-    )
-
-
-def _reclaim_on_idle_enabled() -> bool:
-    """Opt-in gate for dropping a session's hot-cache PVC on idle-suspend.
-
-    Default OFF: today's retain-on-idle behavior (snapshot + delete pod, keep
-    the PVC) is unchanged unless an operator turns this on. When enabled, the
-    PVC is dropped only after ``verify_snapshot`` confirms the S3 archive is
-    restorable — see the call site in ``suspend_thread_workspace``.
-    Truthy-token parsing mirrors ``canvas_snapshots.snapshots_enabled()``.
-    See knowledge-base/knowledge/features/workspace_durability_tiering.md §D3.
-    """
-    return os.environ.get("WORKSPACE_RECLAIM_ON_IDLE", "false").strip().lower() in (
-        "true",
-        "1",
-        "yes",
-        "on",
     )
 
 
@@ -3562,143 +3544,6 @@ class WorkspaceSuspensionService:
                     expected_runtime_incarnation=restored_runtime,
                 )
             return False
-
-    async def check_idle_threads(self) -> int:
-        """Sweep idle thread workspaces (containers + VMs) and suspend them.
-
-        A thread workspace is idle if:
-        - Thread status is 'ended' (no active WebSocket; agent detached or orphaned)
-        - Workspace or VM status is 'ready'
-        - last_activity is older than idle_timeout_minutes
-
-        Returns the count of workspaces suspended.
-        """
-        if not self.is_enabled or not self._db:
-            return 0
-
-        suspended_count = 0
-        timeout = self.idle_timeout_minutes
-        now = datetime.now(timezone.utc)
-
-        try:
-            async with self._db.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT id, metadata, last_activity
-                    FROM threads
-                    WHERE status = 'ended'
-                      AND (
-                          metadata->'workspace_container'->>'status' = 'ready'
-                          OR metadata->'vm'->>'status' = 'ready'
-                      )
-                    """,
-                )
-        except Exception:
-            logger.exception("Failed to query ended thread workspace containers")
-            return 0
-
-        for row in rows:
-            thread_id = str(row["id"])
-            last_activity = row.get("last_activity", now)
-
-            if last_activity and last_activity.tzinfo is None:
-                last_activity = last_activity.replace(tzinfo=timezone.utc)
-
-            idle_minutes = (now - last_activity).total_seconds() / 60
-
-            if idle_minutes >= timeout:
-                logger.info(
-                    "Suspending idle workspace for thread %s (idle %.0fm, timeout %dm)",
-                    thread_id,
-                    idle_minutes,
-                    timeout,
-                )
-                ok = await self.suspend_thread_workspace(thread_id)
-                if ok:
-                    suspended_count += 1
-
-        return suspended_count
-
-    # =========================================================================
-    # Idle sweep (jobs)
-    # =========================================================================
-
-    async def check_idle_all(self) -> int:
-        """Sweep all ready workspaces (containers + VMs) and suspend idle ones.
-
-        A workspace is idle if:
-        - The job is in paused/pending_review/waiting_for_reply status
-        - last_activity (or updated_at) is older than idle_timeout_minutes
-
-        Returns the count of workspaces suspended.
-        """
-        if not self.is_enabled or not self._db:
-            return 0
-
-        suspended_count = 0
-        timeout = self.idle_timeout_minutes
-        now = datetime.now(timezone.utc)
-
-        try:
-            async with self._db.acquire() as conn:
-                rows = await conn.fetch(
-                    """
-                    SELECT id, context, updated_at
-                    FROM jobs
-                    WHERE status IN ('paused', 'pending_review', 'waiting_for_reply')
-                      AND (
-                          context->'workspace_container'->>'status' = 'ready'
-                          OR context->'vm'->>'status' = 'ready'
-                      )
-                    """,
-                )
-        except Exception:
-            logger.exception("Failed to query idle workspaces")
-            return 0
-
-        for row in rows:
-            job_id = str(row["id"])
-            ctx = row.get("context") or {}
-            if isinstance(ctx, str):
-                try:
-                    ctx = json.loads(ctx)
-                except (ValueError, TypeError):
-                    ctx = {}
-            if not isinstance(ctx, dict):
-                ctx = {}
-
-            # Check both workspace_container and vm contexts
-            ws_ctx = ctx.get("workspace_container", {})
-            vm_ctx = ctx.get("vm", {})
-            last_activity_str = ws_ctx.get("last_activity") or vm_ctx.get(
-                "last_activity"
-            )
-
-            if last_activity_str:
-                try:
-                    last_activity = datetime.fromisoformat(last_activity_str)
-                except (ValueError, TypeError):
-                    last_activity = row.get("updated_at", now)
-            else:
-                last_activity = row.get("updated_at", now)
-
-            if last_activity.tzinfo is None:
-                last_activity = last_activity.replace(tzinfo=timezone.utc)
-
-            idle_minutes = (now - last_activity).total_seconds() / 60
-
-            if idle_minutes >= timeout:
-                logger.info(
-                    "Suspending idle workspace for job %s (idle %.0fm, timeout %dm)",
-                    job_id,
-                    idle_minutes,
-                    timeout,
-                )
-                ok = await self.suspend_workspace(job_id)
-                if ok:
-                    suspended_count += 1
-
-        return suspended_count
 
 
 # Module-level singleton

@@ -3756,14 +3756,6 @@ workspace:
   # destructive recovery path). false → a wedged reattach stays in recovery until
   # the node returns or the recovery cap fails it loud, never discarding.
   freshFallback: false
-  # -- Reclaim-on-idle (Task 7). On a session's idle-suspend, once the S3
-  # snapshot is confirmed restorable (verify_snapshot), drop its workspace
-  # PVC instead of retaining it — the next touch extracts from S3 like any
-  # never-PVC-backed session. Bounds live PVCs to currently-active +
-  # recently-crashed sessions instead of every retained thread ever. Fail-
-  # safe: an unverifiable snapshot always keeps the PVC. Default off = keep
-  # today's retain-on-idle behavior.
-  reclaimOnIdle: false
   # -- Idle Pod release for Kubernetes job workspaces, in seconds. A job left in
   # pending_review, waiting_for_reply or paused with no agent and no live IDE
   # for this long gives up its workspace Pod; its PVC keeps the files, and the
@@ -4805,9 +4797,11 @@ garage:
   replicas: 1                         # informational only — the StatefulSet fixes replicas to 1 (not tunable)
   storageClass: ""
   dataStorageSize: "20Gi"             # one PVC backs meta + data + both buckets
-  # Single-node layout capacity advertised to Garage, in BYTES. Keep strictly
-  # BELOW dataStorageSize — meta + data share the one PVC, so advertising the
-  # full PVC size risks a disk-full store under load.
+  # Layout capacity advertised to Garage, in BYTES. This is a weight Garage
+  # uses to place data, not a limit: Garage keeps writing until the volume is
+  # full, and this version can then accept a write it did not store. Size
+  # dataStorageSize for the snapshots you keep (helm/README.md, section
+  # "Idle release for container workspaces (preview)").
   capacityBytes: 17179869184          # 16 GiB (headroom under the 20Gi PVC)
   buckets:
     # Snapshot bucket reuses s3.bucket (single source of truth). Only the

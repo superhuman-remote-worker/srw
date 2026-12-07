@@ -3355,37 +3355,6 @@ class IdeSessionService:
             except Exception:
                 return False
 
-    async def _clone_gitea_to_vm(
-        self,
-        job_id: str,
-        job: dict,
-        ssh_host: str,
-        ssh_port: int,
-        *,
-        expected_host_key_fingerprint: str | None = None,
-        mutation_authority: Callable[[], Awaitable[WorkspaceRuntimeAttestation]]
-        | None = None,
-    ) -> bool:
-        """Clone the job's Gitea repo into the VM as a fallback."""
-        repo_name = job.get("repo_name")
-        if (
-            not repo_name
-            or expected_host_key_fingerprint is None
-            or mutation_authority is None
-        ):
-            return False
-        branch = job.get("branch_name") or "main"
-        return await self._install_and_sync_managed_repository_over_ssh(
-            job_id,
-            backend="vm",
-            ssh_host=ssh_host,
-            ssh_port=ssh_port,
-            branch=branch,
-            workspace_path="/home/agent-host/workspace",
-            expected_host_key_fingerprint=expected_host_key_fingerprint,
-            mutation_authority=mutation_authority,
-        )
-
     async def _delete_ide_vm(self, job_id: str, vm_name: str) -> bool:
         """Delete an IDE session VM."""
         if self._vm_provisioner and self._vm_provisioner.lifecycle_available:

@@ -1513,8 +1513,8 @@ class SnapshotService:
                 # ``agent-host`` SSH user and cannot open that directory, so
                 # WITHOUT this exclude the whole ``tar`` exits rc>=2 and the C1b
                 # accept gate (correctly) rejects the archive — breaking EVERY
-                # PVC-backed capture, so idle-suspend can never complete and
-                # reclaim-on-idle can never fire. ``lost+found`` is an fsck
+                # PVC-backed capture, so idle-suspend can never complete.
+                # ``lost+found`` is an fsck
                 # artifact, never workspace data. Confirmed on the dev cluster:
                 # ``tar: /home/agent-host/lost+found: Cannot open: Permission
                 # denied`` was the sole cause of a real capture rc=2. See

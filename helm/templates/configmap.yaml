@@ -461,11 +461,6 @@ data:
   # still converge while this is false.
   WORKSPACE_CLEANUP_RECONCILIATION_ENABLED: {{ .Values.orchestrator.workspaceCleanupReconciliationEnabled | default false | quote }}
   CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED: {{ get (.Values.orchestrator.containerStartupStageAuthority | default dict) "enabled" | default false | quote }}
-  # Reclaim-on-idle (Task 7, opt-in, fail-safe): drop a session's workspace
-  # PVC on idle-suspend once its S3 snapshot verifies restorable. Default off
-  # keeps today's retain-on-idle behavior. See workspace_suspension.py and
-  # knowledge-base/knowledge/features/workspace_durability_tiering.md §D3.
-  WORKSPACE_RECLAIM_ON_IDLE: {{ .Values.workspace.reclaimOnIdle | default false | quote }}
   # Idle job workspaces release their Pod and keep their PVC after this many
   # seconds; 0 disables. Runs only with workspace cleanup reconciliation on.
   WORKSPACE_IDLE_POD_RELEASE_SECONDS: {{ .Values.workspace.idlePodReleaseSeconds | default 0 | quote }}
