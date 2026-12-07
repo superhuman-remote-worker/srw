@@ -360,10 +360,20 @@ class _Params:
 
     def __init__(self) -> None:
         self.values: list[Any] = []
+        self._named: dict[str, str] = {}
 
     def add(self, value: Any, cast: str) -> str:
         self.values.append(value)
         return f"${len(self.values)}::{cast}"
+
+    def once(self, key: str, value: Any, cast: str) -> str:
+        """:meth:`add` the first time ``key`` is asked for, the same
+        placeholder after. Call it where a term uses the value, never ahead:
+        a bound parameter the text never names has no type, and PostgreSQL
+        refuses the statement (``could not determine data type``)."""
+        if key not in self._named:
+            self._named[key] = self.add(value, cast)
+        return self._named[key]
 
 
 def _member_projects_sql(user: str) -> str:
@@ -539,14 +549,19 @@ def job_units_statement(
         return None
 
     params = _Params()
-    user = params.add(UUID(viewer.user_id), "uuid")
     limit = params.add(dots, "int")
     rank = job_rank_sql("j")
     arms: list[str] = []
     ctes: list[str] = []
     sudo_frames: list[str] = []
 
+    def caller() -> str:
+        # Bound where a term names it: on "All data" with only the "No
+        # project" frame no term does.
+        return params.once("user", UUID(viewer.user_id), "uuid")
+
     if frames:
+        user = caller()
         frame_ids = params.add(frames, "uuid[]")
         whole = (
             "true"
@@ -583,7 +598,7 @@ def job_units_statement(
         )
 
     if include_no_project:
-        own = "" if viewer.all_data else f" AND j.user_id = {user}"
+        own = "" if viewer.all_data else f" AND j.user_id = {caller()}"
         # ORDER BY leads with project_id (NULL on every row here) so the
         # index's order serves the sort: IS NULL does not make the column
         # constant for the planner as an equality does.

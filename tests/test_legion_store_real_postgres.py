@@ -102,6 +102,37 @@ def test_an_empty_request_reads_nothing_and_a_scope_has_no_no_project_frame():
         )
 
 
+def _input_combinations() -> Iterator[tuple[LegionViewer, list[str], bool]]:
+    """Every viewer shape with every frame request the service can make."""
+    scope, other = str(uuid4()), str(uuid4())
+    for all_data in (False, True):
+        for project_scope in (None, scope):
+            viewer = LegionViewer(str(uuid4()), all_data, project_scope)
+            for frames in ([], [other], [scope], [scope, other]):
+                for include_no_project in (False, True):
+                    yield viewer, frames, include_no_project
+
+
+def _statements() -> Iterator[tuple[str, str, list]]:
+    for viewer, frames, include_no_project in _input_combinations():
+        label = f"{viewer} frames={len(frames)} no_project={include_no_project}"
+        units = legion.job_units_statement(
+            viewer, project_ids=frames, include_no_project=include_no_project, dots=9
+        )
+        if units is not None:
+            yield f"units {label}", *units
+        yield f"counts {viewer}", *legion.job_counts_statement(viewer)
+        yield f"automations {viewer}", *legion.automations_statement(viewer)
+
+
+def test_every_bound_value_is_named_by_its_statement_for_every_input():
+    """A value bound but never named has no type: PostgreSQL refuses the
+    statement (an "All data" admin's "No project" list did, 2026-12-07)."""
+    for label, sql, values in _statements():
+        named = {int(n) for n in re.findall(r"\$(\d+)", sql)}
+        assert named == set(range(1, len(values) + 1)), label
+
+
 # --------------------------------------------------------------------------
 # Server fixtures
 # --------------------------------------------------------------------------
@@ -822,6 +853,46 @@ async def test_whose_units_the_caller_sees(db, world, who, all_data, jobs, autom
     assert sum(counted.values()) == len(jobs)
     hidden = {str(world["projects"]["archive"]), str(world["projects"]["doomed"])}
     assert not hidden & set(counted)
+
+
+@pytest.mark.asyncio
+async def test_an_all_data_admin_reads_the_no_project_frame_alone(db, world):
+    """The "No project" frame's own list on "All data": no project frames,
+    so no term names the caller."""
+    viewer = LegionViewer(str(world["users"]["admin"]), all_data=True)
+    async with db.legion_snapshot() as conn:
+        units = await db.get_legion_job_units(
+            conn, viewer, project_ids=[], include_no_project=True, dots=200
+        )
+    names = {str(v): k for k, v in world["jobs"].items()}
+    assert {names[unit.id] for unit in units} == {"owner_none", "stranger_none"}
+
+
+@pytest.mark.asyncio
+async def test_every_statement_runs_for_every_input(db, world):
+    """The server accepts each builder's text for every viewer and frame
+    request (the static test proves the numbering; this, the types)."""
+    platform = str(world["projects"]["platform"])
+    async with db.legion_snapshot() as conn:
+        for viewer, frames, include_no_project in _input_combinations():
+            viewer = LegionViewer(
+                str(world["users"]["owner"]),
+                viewer.all_data,
+                platform if viewer.project_scope else None,
+            )
+            frames = [
+                platform if i == 0 else str(uuid4()) for i, _ in enumerate(frames)
+            ]
+            await db.get_legion_job_units(
+                conn,
+                viewer,
+                project_ids=frames,
+                include_no_project=include_no_project,
+                dots=9,
+            )
+            await db.get_legion_job_counts(conn, viewer)
+            await db.get_legion_automations(conn, viewer)
+        await db.get_legion_projects(conn, [platform])
 
 
 @pytest.mark.asyncio
