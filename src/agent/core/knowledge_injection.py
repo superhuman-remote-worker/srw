@@ -53,6 +53,17 @@ def attached_project_knowledge_ids(context: Any) -> List[str]:
     ]
 
 
+def knowledge_injection_enabled(config: Any) -> bool:
+    """Whether the knowledge-base feed runs (``knowledge_injection.enabled``).
+
+    Off for jobs, on for Sessions (``config/overlays/worker.yaml``). Only an
+    explicit False turns it off: a config without the section, frozen before
+    the key existed, keeps the feed it ran with.
+    """
+    section = getattr(config, "knowledge_injection", None)
+    return getattr(section, "enabled", True) is not False
+
+
 async def _bounded(coro: Any, timeout: Optional[float]) -> Any:
     if timeout is None:
         return await coro

@@ -2688,6 +2688,7 @@ async def _execute_turn(
 
     from agent.core.knowledge_injection import (
         attached_project_knowledge_ids,
+        knowledge_injection_enabled,
         selected_knowledge_bindings,
     )
     from shared.runtime.core.skill_resolution import (
@@ -2781,7 +2782,7 @@ async def _execute_turn(
             )
 
     effective_pids = project_ids or ([project_id] if project_id else [])
-    if knowledge_store and kb_bindings:
+    if knowledge_store and kb_bindings and knowledge_injection_enabled(config):
         try:
             if _provider_admission_closed():
                 return _closed_result()

@@ -124,6 +124,10 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
         # floor's switch, interactive.proactive_visuals (both roles; same value
         # as the dataclass default, so the effective compare needs no exclusion).
         "interactive.proactive_visuals",
+        # Owner decision 2026-12-07: the knowledge-base feed has a switch, a
+        # new section (on in the shared root, off in the worker overlay, like
+        # memory), so the whole section is the addition.
+        "knowledge_injection",
     ),
     # U3 WP1: the persistent loop reads limits.llm_inproc_retries (it was a
     # hard-coded 3); the overlay pins the historical 3 against the dataclass
@@ -138,6 +142,7 @@ _POST_SPLIT_OVERLAY_ADDITIONS: dict[str, tuple[str, ...]] = {
         "memory.retrieval",
         "tools.image_generation",
         "interactive.proactive_visuals",
+        "knowledge_injection",
     ),
 }
 #: Keys later work packages DELETED from an overlay after the baseline was

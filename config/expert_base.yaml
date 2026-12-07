@@ -347,6 +347,14 @@ memory:
   extraction:
     write_gate: false                # completeness over precision — relevance is gated at retrieval now, not at write time
 
+# The knowledge-base feed: before each model call of a job, or each turn of a
+# Session, up to five notes of the attached knowledge bases go into the
+# context (agent/core/knowledge_injection.py). Separate from memory.
+# overlays/worker.yaml turns it off for jobs (owner decision 2026-12-07);
+# Sessions inherit this true.
+knowledge_injection:
+  enabled: true
+
 # Auxiliary LLM — unified support task system for background LLM tasks.
 # Handles memory extraction, knowledge curation, and other support tasks
 # using structured output. Two modes: chain (in→out) and agent (in→tools→out).

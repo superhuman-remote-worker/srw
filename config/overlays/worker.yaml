@@ -196,6 +196,17 @@ memory:
       - compaction_memory            # Store compaction summaries
       - queued_memory                # Flush todo_complete-queued memories
 
+knowledge_injection:
+  # Off for jobs (owner decision 2026-12-07), like memory: a job gets no
+  # knowledge notes fed before its model calls and searches with the kb_*
+  # tools instead. The feed also sat, unbounded, in front of every model call
+  # (knowledge-base/knowledge/features/job_retrieval_off_the_model_call_path.md).
+  # Sessions keep it (overlays/session.yaml inherits expert_base's true). A job
+  # turns it back on with `knowledge_injection.enabled: true` in its config
+  # override. Issue: knowledge-base/knowledge/issues/
+  # bound_knowledge_notes_are_injected_with_no_switch_even_with_memory_off.md
+  enabled: false
+
 auxiliary:
   tasks:
     curate_knowledge:

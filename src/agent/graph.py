@@ -1049,7 +1049,10 @@ def create_execute_node(
                 turn_count=turn_count,
             )
 
-        from agent.core.knowledge_injection import selected_knowledge_bindings
+        from agent.core.knowledge_injection import (
+            knowledge_injection_enabled,
+            selected_knowledge_bindings,
+        )
 
         _kb_bindings = selected_knowledge_bindings(tool_context)
 
@@ -1499,13 +1502,14 @@ def create_execute_node(
             except Exception as e:
                 logger.warning(f"[{job_id}] Memory retrieval failed (non-fatal): {e}")
 
-        # Knowledge Base: retrieve relevant project knowledge for injection
+        # Knowledge Base: retrieve relevant project knowledge for injection.
+        # Off for jobs by default (knowledge_injection.enabled, worker overlay).
         knowledge_store = (
             tool_context.knowledge_store
             if tool_context and tool_context.has_knowledge()
             else None
         )
-        if knowledge_store and _kb_bindings:
+        if knowledge_store and _kb_bindings and knowledge_injection_enabled(config):
             try:
                 # Build retrieval context from current todo + phase info.
                 pending_todos = todo_manager.list_pending()

@@ -3087,6 +3087,21 @@ class SubagentsConfig:
 
 
 @dataclass
+class KnowledgeInjectionConfig:
+    """The knowledge-base feed: before a job's model call or a Session's turn,
+    up to five notes of the attached knowledge bases go into the context
+    (``agent.core.knowledge_injection.retrieve_bound_knowledge``).
+
+    ``config/expert_base.yaml`` turns it on and ``config/overlays/worker.yaml``
+    off (owner decision 2026-12-07: jobs get nothing fed, like memory; they
+    search with the ``kb_*`` tools). The default stays True so a config frozen
+    before the key existed keeps the feed it ran with.
+    """
+
+    enabled: bool = True
+
+
+@dataclass
 class AgentConfig:
     """Complete agent configuration.
 
@@ -3106,6 +3121,9 @@ class AgentConfig:
     )
     phase_settings: PhaseSettings = field(default_factory=PhaseSettings)
     memory: MemoryConfig = field(default_factory=MemoryConfig)
+    knowledge_injection: KnowledgeInjectionConfig = field(
+        default_factory=KnowledgeInjectionConfig
+    )
     auxiliary: AuxiliaryConfig = field(default_factory=AuxiliaryConfig)
     instruction_files: List[InstructionFileEntry] = field(default_factory=list)
     delegation: DelegationConfig = field(default_factory=DelegationConfig)
@@ -3380,6 +3398,14 @@ def _parse_memory_retrieval(value: Any) -> MemoryRetrievalConfig:
             f"{', '.join(SAME_CONVERSATION_MODES)}, got {mode!r}"
         )
     return MemoryRetrievalConfig(same_conversation=mode)
+
+
+def _parse_knowledge_injection_config(data: Any) -> KnowledgeInjectionConfig:
+    """Parse ``knowledge_injection``. Only an explicit ``enabled: false`` turns
+    the feed off; a missing or malformed section keeps the default."""
+    if not isinstance(data, dict):
+        return KnowledgeInjectionConfig()
+    return KnowledgeInjectionConfig(enabled=data.get("enabled", True) is not False)
 
 
 def _parse_memory_config(data: Dict[str, Any]) -> MemoryConfig:
@@ -3783,6 +3809,9 @@ def load_agent_config(
 
     memory_data = data.get("memory", {})
     memory_config = _parse_memory_config(memory_data)
+    knowledge_injection_config = _parse_knowledge_injection_config(
+        data.get("knowledge_injection")
+    )
 
     auxiliary_data = data.get("auxiliary", {})
     auxiliary_config = _parse_auxiliary_config(auxiliary_data)
@@ -3835,6 +3864,7 @@ def load_agent_config(
         "context_management",
         "phase_settings",
         "memory",
+        "knowledge_injection",
         "auxiliary",
         "instruction_files",
         "delegation",
@@ -3886,6 +3916,7 @@ def load_agent_config(
         context_management=context_config,
         phase_settings=phase_config,
         memory=memory_config,
+        knowledge_injection=knowledge_injection_config,
         auxiliary=auxiliary_config,
         instruction_files=instruction_files,
         delegation=delegation_config,
@@ -4069,6 +4100,9 @@ def load_agent_config_from_dict(
 
     memory_data = data.get("memory", {})
     memory_config = _parse_memory_config(memory_data)
+    knowledge_injection_config = _parse_knowledge_injection_config(
+        data.get("knowledge_injection")
+    )
 
     auxiliary_data = data.get("auxiliary", {})
     auxiliary_config = _parse_auxiliary_config(auxiliary_data)
@@ -4121,6 +4155,7 @@ def load_agent_config_from_dict(
         "context_management",
         "phase_settings",
         "memory",
+        "knowledge_injection",
         "auxiliary",
         "instruction_files",
         "delegation",
@@ -4191,6 +4226,7 @@ def load_agent_config_from_dict(
         context_management=context_config,
         phase_settings=phase_config,
         memory=memory_config,
+        knowledge_injection=knowledge_injection_config,
         auxiliary=auxiliary_config,
         instruction_files=instruction_files,
         delegation=delegation_config,
@@ -7069,6 +7105,14 @@ def _render_worker_prompt(
         base_template = render_instruction_content(
             base_template,
             tool_names,
+            # The scaffolds mention the knowledge-base feed only while it runs
+            # (knowledge_injection.enabled: off for jobs, owner 2026-12-07).
+            extra_context={
+                "knowledge_injection": getattr(
+                    getattr(config, "knowledge_injection", None), "enabled", True
+                )
+                is not False
+            },
             origin=_prompt_origin(config, "systemprompt"),
         )
 
