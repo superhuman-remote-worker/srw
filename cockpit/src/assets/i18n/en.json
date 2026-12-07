@@ -1619,6 +1619,19 @@
         "loadFailed": "The access list could not be read.",
         "saveFailed": "The access setting could not be saved.",
         "deleteConfirmRestricted": "Delete \"{{label}}\" from the catalog? Its list of users and projects is lost, and a model added again under this id is open to everyone."
+      },
+      "color": {
+        "title": "Model color",
+        "intro": "The color that marks {{label}} where agents are shown by their model, such as on the new-chat screen.",
+        "openLabel": "Color of {{label}}: {{color}}. Edit.",
+        "picker": "Pick a color",
+        "hex": "Color as #rrggbb",
+        "presets": "Default colors",
+        "default": "Default ({{maker}})",
+        "defaultUnknown": "Default",
+        "hint": "A default color is drawn in the shade that suits the current theme. Your own color is used as it is in both themes, so check that it stays visible in both.",
+        "invalidHex": "Enter a color as #rrggbb, for example #3b82f6.",
+        "saveFailed": "The color could not be saved."
       }
     }
   },

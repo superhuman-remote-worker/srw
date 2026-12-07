@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, computed, DestroyRef, effect, ElementRef, inject, Injector, OnInit, signal, viewChild} from '@angular/core';
+import {ChangeDetectionStrategy, Component, computed, DestroyRef, DOCUMENT, effect, ElementRef, inject, Injector, OnInit, signal, viewChild} from '@angular/core';
 import {tlsView} from '../providers/admin-providers.tls-pin';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
@@ -37,6 +37,17 @@ import {AppPresetChipsComponent, PresetOption} from '../../../ui/preset-chips';
 import {AppMultiSelectComponent, MultiSelectOption} from '../../../ui/multi-select';
 import {AppRadioComponent, AppRadioGroupComponent} from '../../../ui/radio-group';
 import {formatTokens, parseTokens} from '../../../core/util/format-tokens';
+import {
+  catalogModelColor,
+  isHexColor,
+  isModelColorKey,
+  isModelMaker,
+  MODEL_COLOR_KEYS,
+  modelColorKeyName,
+  modelColorVar,
+  modelMakerKey,
+  parseHexColor,
+} from '../../../core/util/model-color';
 
 interface ProviderOption {
   kind: CatalogProviderKind;
@@ -315,6 +326,20 @@ export function openTwinOf(row: CatalogModel, rows: readonly CatalogModel[]): Ca
 }
 
 /**
+ * The PATCH the Color dialog sends: `{color}` alone (a lower-case hex, a
+ * default key, or null for the maker's default), or null when the choice is
+ * the stored one, so an untouched dialog writes nothing.
+ */
+export function colorPatch(
+  stored: string | null | undefined,
+  draft: string | null,
+): {color: string | null} | null {
+  const before = stored ? stored.toLowerCase() : null;
+  const after = draft ? draft.toLowerCase() : null;
+  return before === after ? null : {color: after};
+}
+
+/**
  * The user picker's options: every user, then a listed user the list lacks
  * (by the name the access read returned), then a selected id neither knows.
  */
@@ -437,6 +462,17 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
                 @for (m of group.rows; track m.id) {
                   <div class="model-row">
                     <span class="col-display">
+                      @if (takesColor(m)) {
+                        <!-- The colour the row's model is painted with; opens the Color dialog. -->
+                        <button
+                          type="button"
+                          class="color-swatch"
+                          data-testid="color-swatch"
+                          [title]="colorLabel(m)"
+                          [attr.aria-label]="'admin.catalog.color.openLabel' | transloco: {label: m.display_label, color: colorLabel(m)}"
+                          (click)="openColor(m)"
+                        ><span class="color-dot" [style.background]="rowColor(m)"></span></button>
+                      }
                       {{ m.display_label }}
                       <app-helm-managed-badge [managed]="m.managed_by_helm" [drift]="m.helm_drift" />
                       @if (accessApplies(m)) {
@@ -1233,6 +1269,79 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
             </div>
           </app-dialog>
         }
+
+        @if (colorRow(); as row) {
+          <app-dialog
+            [open]="true"
+            [title]="'admin.catalog.color.title' | transloco"
+            size="md"
+            (closed)="closeColor()"
+          >
+            <p class="dialog-intro">
+              {{ 'admin.catalog.color.intro' | transloco: {label: row.display_label} }}
+            </p>
+
+            <!-- The well shows what Save would apply, a preset in the current
+                 theme's shade; the hex field holds only the admin's own colour. -->
+            <div class="color-fields">
+              <app-input
+                type="color"
+                data-testid="color-well"
+                [fullWidth]="false"
+                [value]="colorWellValue()"
+                [disabled]="colorSaving()"
+                [ariaLabel]="'admin.catalog.color.picker' | transloco"
+                (valueChange)="pickColorWell($event)"
+              />
+              <app-input
+                type="text"
+                class="color-hex"
+                data-testid="color-hex"
+                [fullWidth]="false"
+                [value]="colorHexText()"
+                [placeholder]="colorWellValue()"
+                [invalid]="colorHexInvalid()"
+                [disabled]="colorSaving()"
+                [ariaLabel]="'admin.catalog.color.hex' | transloco"
+                (valueChange)="onColorHexText($event)"
+              />
+            </div>
+            <app-preset-chips
+              class="color-presets"
+              data-testid="color-presets"
+              [options]="colorPresets()"
+              [value]="colorDraft() ?? ''"
+              [emptyLabel]="defaultColorLabel(row)"
+              [emptyHint]="defaultColorName(row)"
+              [emptySwatch]="defaultColorVar(row)"
+              [disabled]="colorSaving()"
+              [ariaLabel]="'admin.catalog.color.presets' | transloco"
+              (picked)="pickColorPreset($event)"
+            />
+            <p class="field-hint">{{ 'admin.catalog.color.hint' | transloco }}</p>
+
+            @if (colorError(); as err) {
+              <p class="form-error" role="alert" data-testid="color-error">{{ err }}</p>
+            }
+
+            <div appDialogActions>
+              <app-button
+                variant="secondary"
+                size="sm"
+                [disabled]="colorSaving()"
+                (clicked)="closeColor()"
+              >{{ 'common.cancel' | transloco }}</app-button>
+              <app-button
+                variant="primary"
+                size="sm"
+                data-testid="color-save"
+                [loading]="colorSaving()"
+                [disabled]="colorSaving()"
+                (clicked)="saveColor()"
+              >{{ 'common.save' | transloco }}</app-button>
+            </div>
+          </app-dialog>
+        }
     </div>
   `,
   styles: [`
@@ -1376,6 +1485,43 @@ export function reasoningStarveWarning(ctx: number | null): string | null {
     .access-cell:focus-visible {
       background: var(--hover);
       color: var(--text-primary);
+    }
+    /* The row's model colour before its label: a dot in a hit target the
+       size of a small control. The inset edge keeps an admin's colour that
+       is close to the row fill findable. */
+    .color-swatch {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: 20px;
+      block-size: 20px;
+      padding: 0;
+      margin: -2px 2px -2px -4px;
+      vertical-align: middle;
+      background: none;
+      border: none;
+      border-radius: var(--radius-control);
+      cursor: pointer;
+    }
+    .color-swatch:hover,
+    .color-swatch:focus-visible {
+      background: var(--hover);
+    }
+    .color-dot {
+      inline-size: 12px;
+      block-size: 12px;
+      border-radius: 50%;
+      box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text-primary) 18%, transparent);
+    }
+    .color-fields {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .color-hex {
+      inline-size: 120px;
+      font-family: ui-monospace, monospace;
     }
     .access-pickers {
       display: flex;
@@ -2002,6 +2148,154 @@ export class AdminCatalogComponent implements OnInit {
       });
   }
 
+  // --- Color: how the row's model is painted -------------------------------
+  // The admin's own #rrggbb, used as it is in both themes, or one of the
+  // eight default keys, which each theme paints with its own --model-<key>;
+  // null is the maker's default. A colour alone is not an admin edit of a
+  // Helm-managed row (the server leaves its source alone), so Save asks no
+  // Helm question.
+  private readonly document = inject(DOCUMENT);
+  /** The row whose Color dialog is open; null when closed. */
+  readonly colorRow = signal<CatalogModel | null>(null);
+  /** What Save sends: a lower-case hex, a default key, or null for the maker's default. */
+  readonly colorDraft = signal<string | null>(null);
+  /** The hex field as typed; empty while a preset or the default is chosen. */
+  readonly colorHexText = signal('');
+  readonly colorSaving = signal(false);
+  readonly colorError = signal<string | null>(null);
+  /** The eight default keys as chips, each with its swatch; built when the dialog opens. */
+  readonly colorPresets = signal<readonly PresetOption[]>([]);
+
+  readonly colorHexInvalid = computed(() => {
+    const text = this.colorHexText().trim();
+    return text !== '' && parseHexColor(text) === null;
+  });
+
+  /** The colour Save would apply, as the native well needs it: a preset or
+   *  the default in the current theme's shade. */
+  readonly colorWellValue = computed(() => {
+    const row = this.colorRow();
+    const draft = this.colorDraft();
+    if (isHexColor(draft)) return draft.toLowerCase();
+    const key = isModelColorKey(draft) ? draft : row?.default_color;
+    return (key && this.themeHex(key)) || '#000000';
+  });
+
+  /** Whether the row is painted by its model's colour: a model an agent runs on. */
+  takesColor(m: CatalogModel): boolean {
+    return (m.capabilities ?? []).some((c) => API_SHAPE_CAPABILITIES.includes(c));
+  }
+
+  /** The row's swatch: its own hex, else its key's token in the current theme. */
+  rowColor(m: CatalogModel): string {
+    return modelColorVar(catalogModelColor(m));
+  }
+
+  /** The row's colour in words: its hex, its preset's name, or "Default (maker)". */
+  colorLabel(m: CatalogModel): string {
+    const stored = m.color ?? null;
+    if (isHexColor(stored)) return stored.toLowerCase();
+    if (isModelColorKey(stored)) return this.transloco.translate(modelColorKeyName(stored));
+    return this.defaultColorLabel(m);
+  }
+
+  /** The Reset chip: "Default (Anthropic)", or "Default" when the maker is not known. */
+  defaultColorLabel(m: CatalogModel): string {
+    return isModelMaker(m.maker)
+      ? this.transloco.translate('admin.catalog.color.default', {
+          maker: this.transloco.translate(modelMakerKey(m.maker)),
+        })
+      : this.transloco.translate('admin.catalog.color.defaultUnknown');
+  }
+
+  /** The default's colour name, as the Reset chip's hint. */
+  defaultColorName(m: CatalogModel): string {
+    return isModelColorKey(m.default_color) ? this.transloco.translate(modelColorKeyName(m.default_color)) : '';
+  }
+
+  defaultColorVar(m: CatalogModel): string {
+    return modelColorVar({custom: null, default: m.default_color ?? 'none'});
+  }
+
+  openColor(m: CatalogModel): void {
+    const stored = m.color ?? null;
+    this.colorRow.set(m);
+    this.colorDraft.set(stored);
+    this.colorHexText.set(isHexColor(stored) ? stored.toLowerCase() : '');
+    this.colorError.set(null);
+    this.colorPresets.set(
+      MODEL_COLOR_KEYS.map((key) => ({
+        value: key,
+        label: this.transloco.translate(modelColorKeyName(key)),
+        swatch: modelColorVar({custom: null, default: key}),
+      })),
+    );
+  }
+
+  closeColor(): void {
+    if (this.colorSaving()) return;
+    this.colorRow.set(null);
+  }
+
+  /** The native well: every pick is the admin's own colour. */
+  pickColorWell(value: string): void {
+    const hex = parseHexColor(value);
+    if (!hex) return;
+    this.colorDraft.set(hex);
+    this.colorHexText.set(hex);
+    this.colorError.set(null);
+  }
+
+  /** The hex field: a complete `#rrggbb` (the `#` optional) becomes the choice. */
+  onColorHexText(text: string): void {
+    this.colorHexText.set(text);
+    this.colorError.set(null);
+    const hex = parseHexColor(text);
+    if (hex) this.colorDraft.set(hex);
+  }
+
+  /** A preset chip gives its key; the Default chip gives '' (back to the maker's default). */
+  pickColorPreset(value: string): void {
+    this.colorDraft.set(value || null);
+    this.colorHexText.set('');
+    this.colorError.set(null);
+  }
+
+  saveColor(): void {
+    const row = this.colorRow();
+    if (!row) return;
+    if (this.colorHexInvalid()) {
+      this.colorError.set(this.transloco.translate('admin.catalog.color.invalidHex'));
+      return;
+    }
+    const patch = colorPatch(row.color, this.colorDraft());
+    if (!patch) {
+      this.colorRow.set(null);
+      return;
+    }
+    // No confirmHelmOverride: a colour-only PATCH does not stamp the row as
+    // an admin edit, so the next Helm upgrade neither reverts it nor logs it.
+    this.colorSaving.set(true);
+    this.models.updateModel(row.id, patch).subscribe({
+      next: () => {
+        this.colorSaving.set(false);
+        this.colorRow.set(null);
+      },
+      error: (err) => {
+        this.colorError.set(
+          catalogErrorDetail(err, this.transloco.translate('admin.catalog.color.saveFailed')),
+        );
+        this.colorSaving.set(false);
+      },
+    });
+  }
+
+  /** A default key's hex in the theme on the page, or null when it is not set. */
+  private themeHex(key: string): string | null {
+    const view = this.document.defaultView;
+    if (!view) return null;
+    return parseHexColor(view.getComputedStyle(this.document.body).getPropertyValue(`--model-${key}`));
+  }
 
   // Mirror for the number input — keeps an empty string when null so the
   // input renders blank instead of "0".

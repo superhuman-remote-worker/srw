@@ -70,6 +70,30 @@
     padding: 0 v.$space-md;
     font-size: v.$font-size-sm;
   }
+
+  // A native colour well: the browser's swatch fills the field inside its own
+  // border, and a click opens the browser's picker. The vendor pseudo-elements
+  // stay in separate rules: a browser drops a whole selector list that names
+  // one it does not know.
+  &[type='color'] {
+    width: 48px;
+    padding: 3px;
+    cursor: pointer;
+
+    &::-webkit-color-swatch-wrapper {
+      padding: 0;
+    }
+
+    &::-webkit-color-swatch {
+      border: none;
+      border-radius: calc(var(--input-radius) - 3px);
+    }
+
+    &::-moz-color-swatch {
+      border: none;
+      border-radius: calc(var(--input-radius) - 3px);
+    }
+  }
 }
 
 // CDK FocusMonitor adds .cdk-keyboard-focused on the host when focused via

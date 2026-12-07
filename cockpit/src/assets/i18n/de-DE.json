@@ -1619,6 +1619,19 @@
         "loadFailed": "Die Zugriffsliste konnte nicht gelesen werden.",
         "saveFailed": "Die Zugriffseinstellung konnte nicht gespeichert werden.",
         "deleteConfirmRestricted": "„{{label}}“ aus dem Katalog löschen? Die Liste der Nutzer und Projekte geht verloren, und ein unter dieser ID neu angelegtes Modell ist für alle offen."
+      },
+      "color": {
+        "title": "Modellfarbe",
+        "intro": "Die Farbe, die {{label}} dort kennzeichnet, wo Agenten nach ihrem Modell gezeigt werden, etwa auf dem Bildschirm für einen neuen Chat.",
+        "openLabel": "Farbe von {{label}}: {{color}}. Bearbeiten.",
+        "picker": "Farbe wählen",
+        "hex": "Farbe als #rrggbb",
+        "presets": "Standardfarben",
+        "default": "Standard ({{maker}})",
+        "defaultUnknown": "Standard",
+        "hint": "Eine Standardfarbe wird in dem Ton gezeichnet, der zum aktuellen Theme passt. Eine eigene Farbe gilt unverändert in beiden Themes; sie sollte in beiden gut sichtbar bleiben.",
+        "invalidHex": "Eine Farbe als #rrggbb eingeben, zum Beispiel #3b82f6.",
+        "saveFailed": "Die Farbe konnte nicht gespeichert werden."
       }
     }
   },
