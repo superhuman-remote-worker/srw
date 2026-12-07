@@ -549,9 +549,16 @@ async def thread_permission_notify_sweeper(
 # first (then the oldest wait), and after them the ones offered before, the
 # least recently offered first. A held release (its record has
 # `attention_at`: it failed its bound of passes past its point of no return)
-# is listed only once the wait period ($1) has passed since its last failure.
+# is offered only once the wait period ($1) has passed since its last failure;
+# until then its row says `held`, comes after the other pending releases and
+# still fills its slot of the limit ($2), so no new release begins in it.
 _DUE_IDLE_RELEASE_SESSIONS_SQL = """
-SELECT t.id::text, (t.status = 'suspended') AS pending
+SELECT t.id::text,
+       (t.status = 'suspended') AS pending,
+       (t.status = 'suspended'
+        AND COALESCE(t.metadata->'idle_release' ? 'attention_at', false)
+        AND COALESCE((t.metadata->'idle_release'->>'last_failure_at')::timestamptz
+                       >= now() - make_interval(secs => $1::int), true)) AS held
   FROM threads t
   LEFT JOIN users u ON u.id = t.user_id
  WHERE t.execution_lane = 'stateless'
@@ -573,12 +580,10 @@ SELECT t.id::text, (t.status = 'suspended') AS pending
           AND NOT (t.metadata ? '_stateless_workspace_retirement_pending'))
       OR (t.status = 'suspended'
           AND t.metadata->'_stateless_workspace_retirement_pending' = 'true'::jsonb
-          AND t.metadata->'_stateless_claim_retirement'->>'disposition' = 'suspended'
-          AND (NOT COALESCE(t.metadata->'idle_release' ? 'attention_at', false)
-               OR (t.metadata->'idle_release'->>'last_failure_at')::timestamptz
-                    < now() - make_interval(secs => $1::int)))
+          AND t.metadata->'_stateless_claim_retirement'->>'disposition' = 'suspended')
        )
- ORDER BY (t.status = 'suspended') DESC,
+ ORDER BY pending DESC,
+          held,
           array_position($4::text[], t.id::text) NULLS FIRST,
           t.awaiting_user_since ASC NULLS LAST,
           t.id
@@ -622,6 +627,30 @@ class IdleReleaseOffers:
         return len(self._ids)
 
 
+async def _due_idle_release_rows(
+    conn,
+    *,
+    wait_seconds: int,
+    default_attention_minutes: int,
+    limit: int,
+    offered: Sequence[str] = (),
+    begin_new: bool = True,
+) -> list[tuple[str, bool, bool]]:
+    """The due list's rows, at most ``limit``: each Session's id, whether
+    its release is pending (has begun), and whether that release is held
+    and its wait period has not passed (it fills its slot but is not to be
+    offered). The arguments are :func:`due_idle_release_sessions`'s."""
+    rows = await conn.fetch(
+        _DUE_IDLE_RELEASE_SESSIONS_SQL,
+        int(wait_seconds),
+        int(limit),
+        int(default_attention_minutes),
+        [str(thread_id) for thread_id in offered],
+        bool(begin_new),
+    )
+    return [(str(row[0]), bool(row[1]), bool(row[2])) for row in rows]
+
+
 async def due_idle_release_sessions(
     conn,
     *,
@@ -636,18 +665,20 @@ async def due_idle_release_sessions(
 
     ``offered`` lists the ids offered before, least recently offered first
     (:meth:`IdleReleaseOffers.ordered`). ``begin_new`` False (the feature
-    switched off) lists only the Sessions with a pending idle release. A
-    candidate only: the release's Begin decides under the row lock.
+    switched off) lists only the Sessions with a pending idle release. Every
+    pending release counts against ``limit``, a held one within its wait
+    period too, though it is not listed. A candidate only: the release's
+    Begin decides under the row lock.
     """
-    rows = await conn.fetch(
-        _DUE_IDLE_RELEASE_SESSIONS_SQL,
-        int(wait_seconds),
-        int(limit),
-        int(default_attention_minutes),
-        [str(thread_id) for thread_id in offered],
-        bool(begin_new),
+    rows = await _due_idle_release_rows(
+        conn,
+        wait_seconds=wait_seconds,
+        default_attention_minutes=default_attention_minutes,
+        limit=limit,
+        offered=offered,
+        begin_new=begin_new,
     )
-    return [(str(row[0]), bool(row[1])) for row in rows]
+    return [(thread_id, pending) for thread_id, pending, held in rows if not held]
 
 
 async def due_idle_release_session_ids(
@@ -719,8 +750,10 @@ async def _submit_idle_stateless_sessions(
 
     Runs once the release service is built. With the feature switched off it
     hands over only the Sessions with a pending idle release, which the
-    release finishes or gives back. Every id handed to the release goes last
-    in ``offers``, whether or not it was queued and whatever the release
+    release finishes or gives back. A held release within its wait period is
+    not handed over, but it is a release in flight: it fills its slot and
+    ``in_flight`` sees it. Every id handed to the release goes last in
+    ``offers``, whether or not it was queued and whatever the release
     answers. Never raises: a failure is logged once for the pass.
     """
     try:
@@ -731,7 +764,7 @@ async def _submit_idle_stateless_sessions(
             return
         limit = container_idle_release_max_per_tick()
         async with dependencies.store.acquire() as conn:
-            due = await due_idle_release_sessions(
+            due = await _due_idle_release_rows(
                 conn,
                 wait_seconds=container_idle_wait_seconds(),
                 default_attention_minutes=default_attention_minutes,
@@ -740,11 +773,13 @@ async def _submit_idle_stateless_sessions(
                 begin_new=begin_new,
             )
         in_flight.observe(
-            [thread_id for thread_id, pending in due if pending],
+            [thread_id for thread_id, pending, _held in due if pending],
             limit,
             begin_new=begin_new,
         )
-        for thread_id, _pending in due:
+        for thread_id, _pending, held in due:
+            if held:
+                continue
             offers.offered(thread_id)
             service.submit_session(thread_id)
     except asyncio.CancelledError:

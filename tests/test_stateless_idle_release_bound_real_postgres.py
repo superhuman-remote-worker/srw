@@ -17,11 +17,13 @@ sends a command to a Pod.
 """
 
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from orchestrator.services import container_idle_release as release_module
+from orchestrator.services import session_attention
 from orchestrator.services import stateless_session_retirement as protocol
 from orchestrator.services.container_idle_release import (
     ContainerIdleReleaseService,
@@ -216,6 +218,124 @@ async def test_a_held_release_is_tried_again_once_per_wait_period_and_finishes_b
     assert case.pod_deletes == [case.pod_uid]
     assert redact_thread_metadata(thread)["container_lifecycle"] is None
     assert case.thread_id not in await idle.due(database, limit=10)
+
+
+def residents_of_any_session(monkeypatch):
+    """Each case's resident stage reads its own Session, and the last case
+    built replaced the others'. This one serves any Session."""
+
+    async def residents(thread, *, terminal_token, **_):
+        return protocol.ResidentRetirementProof(
+            authority=protocol.resolve_shell_retirement_authority(
+                thread, terminal_token=terminal_token
+            )
+        )
+
+    monkeypatch.setattr(protocol, "retire_stateless_workspace_residents", residents)
+
+
+async def idle_release_pass(cases, *, database, offers, in_flight):
+    """One pass of the sweeper's idle-release step: its production due list
+    and limit (``CONTAINER_IDLE_RELEASE_MAX_PER_TICK``); each Session it
+    hands over is released by its own case's service. Returns the ids it
+    handed over."""
+    handed = []
+
+    def submit_session(thread_id):
+        handed.append(thread_id)
+        return True
+
+    await session_attention._submit_idle_stateless_sessions(
+        SimpleNamespace(
+            store=database,
+            idle_release_service=lambda: SimpleNamespace(submit_session=submit_session),
+        ),
+        default_attention_minutes=session_attention.ATTENTION_SLEEP_MINUTES,
+        offers=offers,
+        in_flight=in_flight,
+    )
+    for thread_id in handed:
+        await cases[thread_id].service.release_session(thread_id)
+    return handed
+
+
+def in_flight_lines(caplog):
+    return [
+        (record.levelno, record.getMessage())
+        for record in caplog.records
+        if record.name == session_attention.logger.name
+        and "in flight" in record.getMessage()
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_held_release_still_counts_against_the_limit_and_no_new_release_begins(
+    database, actor, monkeypatch, caplog
+):
+    """Before the hold, releases stuck past their mark filled the slots and
+    no new release was begun. A held release is offered only once per wait
+    period, but it still fills its slot: no new release begins beside it."""
+    held = await bound_case(database, actor, monkeypatch, max_failures=2)
+    held.release_snapshots.capture_answers = [False, False, False]
+    await fail_twice(held)
+    assert "attention_at" in await release_record(database, held)
+    waiting = await bound_case(database, actor, monkeypatch, max_failures=2)
+    residents_of_any_session(monkeypatch)
+    cases = {held.thread_id: held, waiting.thread_id: waiting}
+    offers = session_attention.IdleReleaseOffers()
+    in_flight = session_attention._ReleasesInFlightWatch()
+    one_pass = dict(database=database, offers=offers, in_flight=in_flight)
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", "1")
+    # The other Session is idle and due for a new release.
+    assert waiting.thread_id in await idle.due(database, limit=10)
+
+    async def assert_no_release_begun(case):
+        thread = await database.get_thread(case.thread_id)
+        assert thread["status"] == "awaiting_user"
+        idle.assert_no_pending_release(metadata(thread))
+        assert "last_idle_release" not in metadata(thread)
+        assert case.pod_deletes == []
+        assert case.cluster.objects["pod"].metadata.uid == case.pod_uid
+
+    caplog.set_level(logging.INFO, logger=session_attention.logger.name)
+    # Within the held release's wait period it is not offered, and it keeps
+    # the one slot: no new release begins.
+    for _ in range(2):
+        assert await idle_release_pass(cases, **one_pass) == []
+    await assert_no_release_begun(waiting)
+    assert (await release_record(database, held))["failed_passes"] == 2
+    # The held release fills the limit for two passes: said once, by id.
+    assert in_flight_lines(caplog) == [
+        (
+            logging.WARNING,
+            "idle release: the same 1 idle releases in flight have filled the "
+            "limit for two passes and are not finishing; no new release is "
+            f"begun until one does: {held.thread_id}",
+        )
+    ]
+
+    # A wait period after its last failure the held release is offered, and
+    # only it: it fills the limit. That try fails again.
+    await age_last_failure(database, held.thread_id, WAIT_SECONDS + 1)
+    assert await idle_release_pass(cases, **one_pass) == [held.thread_id]
+    assert (await release_record(database, held))["failed_passes"] == 3
+    await assert_no_release_begun(waiting)
+    assert await idle_release_pass(cases, **one_pass) == []
+    await assert_no_release_begun(waiting)
+
+    # With a limit of 2 the held release leaves one slot: the other Session
+    # is offered, and its release begins.
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", "2")
+    assert await idle_release_pass(cases, **one_pass) == [waiting.thread_id]
+    assert waiting.pod_deletes == [waiting.pod_uid]
+    assert (await database.get_thread(waiting.thread_id))["status"] == "suspended"
+    assert in_flight_lines(caplog)[1:] == [
+        (
+            logging.INFO,
+            "idle release: the idle releases in flight no longer fill the limit; "
+            "new releases are begun again",
+        )
+    ]
 
 
 @pytest.mark.asyncio

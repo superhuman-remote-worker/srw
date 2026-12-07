@@ -483,9 +483,12 @@ class TestAttentionSleepSweeper:
 
     @pytest.fixture
     def due_sessions(self, monkeypatch):
-        # (id, whether it is a pending release): two candidates for a new one.
-        due = AsyncMock(return_value=[("thread-1", False), ("thread-2", False)])
-        monkeypatch.setattr(session_attention, "due_idle_release_sessions", due)
+        # (id, whether it is a pending release, whether that release is held
+        # within its wait period): two candidates for a new one.
+        due = AsyncMock(
+            return_value=[("thread-1", False, False), ("thread-2", False, False)]
+        )
+        monkeypatch.setattr(session_attention, "_due_idle_release_rows", due)
         monkeypatch.delenv("CONTAINER_IDLE_RELEASE_WAIT_MINUTES", raising=False)
         monkeypatch.delenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", raising=False)
         return due
@@ -685,9 +688,9 @@ class TestAttentionSleepSweeper:
             passes.append(ranked[:limit])
             if len(passes) == 3:
                 shutdown.set()
-            return [(thread_id, False) for thread_id in ranked[:limit]]
+            return [(thread_id, False, False) for thread_id in ranked[:limit]]
 
-        monkeypatch.setattr(session_attention, "due_idle_release_sessions", due)
+        monkeypatch.setattr(session_attention, "_due_idle_release_rows", due)
         release = MagicMock()
         # Accepted or not, an id handed to the release has had its turn.
         release.submit_session = MagicMock(
@@ -725,11 +728,11 @@ class TestAttentionSleepSweeper:
         monkeypatch.setattr(session_attention, "ATTENTION_SLEEP_INTERVAL_S", 0)
         shutdown = asyncio.Event()
         answers = [
-            [("p1", True), ("p2", True)],
-            [("p2", True), ("p1", True)],
-            [("p1", True), ("p2", True)],
-            [("p1", True), ("n1", False)],
-            [("n2", False)],
+            [("p1", True, False), ("p2", True, False)],
+            [("p2", True, False), ("p1", True, False)],
+            [("p1", True, False), ("p2", True, False)],
+            [("p1", True, False), ("n1", False, False)],
+            [("n2", False, False)],
         ]
         passes = []
 
@@ -739,7 +742,7 @@ class TestAttentionSleepSweeper:
                 shutdown.set()
             return passes[-1]
 
-        monkeypatch.setattr(session_attention, "due_idle_release_sessions", due)
+        monkeypatch.setattr(session_attention, "_due_idle_release_rows", due)
         release = MagicMock()
         svc = MagicMock()
         svc.is_enabled = False
