@@ -654,9 +654,8 @@ orchestrator:
   # ResourceQuota is used up), that Session can afterwards be neither
   # restored nor ended nor deleted. Leave the switch off where a quota or
   # an admission policy can refuse workspace Pods.
-  # Do not change workspace.pvcEnabled while workspaces are asleep (see the
-  # comment there): a Session saved without a volume is not restored while
-  # that value is true.
+  # A workspace released this way has no volume and comes back without one,
+  # also after workspace.pvcEnabled was turned on (see the comment there).
   # Do not turn it on together with completionCommandsEnabled: a completion
   # command does not yet wait for, or wake, a workspace that is being
   # released.
@@ -3686,30 +3685,25 @@ workspace:
   #
   # Default off → emptyDir (pre-Branch-a behavior).
   #
-  # Do not change this value while workspaces exist that were made under the
-  # other one. A saved workspace is brought back with the value as it is NOW,
-  # and where that does not fit what was saved, the restore is refused or the
-  # volume is left behind:
-  #   * off → on: a Session that is asleep (idle release) or was ended without
-  #     a volume cannot be restored, and once a message, an SSH connection or
-  #     Resume has tried, it can be neither ended nor deleted; a job that is
-  #     held after its Pod died without a volume answers 409 on Resume.
-  #     Setting the value back to false lets them be restored.
-  #   * on → off: a Session with a volume that is ended and resumed gets a
-  #     new Pod WITHOUT its volume and starts with an empty home. Nothing
-  #     tells the person. The claim stays in the cluster, unmounted, and the
-  #     Session cannot be deleted permanently until that claim is removed.
-  #     By the code (not yet seen on a cluster), a job whose idle Pod was
-  #     released comes back the same way, and a job held after its Pod died
-  #     with a volume fails on Resume. Set the value back to true before
-  #     they are resumed.
-  # The orchestrator logs an ERROR that names the workspace and this value
-  # each time it refuses to restore a Session or to recover a held job's
-  # workspace for this reason. A job's Resume that is refused with 409 is
-  # not logged.
+  # This value decides only for NEW workspaces. A workspace that comes back
+  # (a Session woken or resumed, a job restored, resumed or given a new Pod
+  # after its old one was released or died) keeps the storage it was saved
+  # with, whatever this value says now:
+  #   * turning it off does not move workspaces that have a volume into the
+  #     snapshot store: they keep their claims until the job ends or the
+  #     Session is deleted, and idle release never releases them;
+  #   * turning it on does not give workspaces without a volume one: they are
+  #     still saved to and restored from the snapshot store.
+  # A workspace with a volume that comes back while this value is false gets
+  # its claim back by name. That claim must still have the storage class in
+  # ephemeralStorageClass, or it is not reattached. If its claim is gone, a
+  # new, empty one is made with pvcSize, and the orchestrator logs a WARNING.
+  # Pinned Sessions are the exception for now: a pinned Session that has a
+  # volume cannot get a new Pod while this value is false.
   pvcEnabled: false
-  # -- Size of each workspace PVC (only used when pvcEnabled). Applies to every
-  # claim: job workspace, session workspace, and session agent.
+  # -- Size of each new workspace PVC: used while pvcEnabled is true, and for
+  # a workspace with a volume whose claim is gone when it comes back. Applies
+  # to every claim: job workspace, session workspace, and session agent.
   pvcSize: "10Gi"
   # -- Single-replica node-loss fallback (Phase 3b). Extended ready-wait (s) for a
   # PVC REATTACH: a transient node reboot (the replica's node returning) recovers

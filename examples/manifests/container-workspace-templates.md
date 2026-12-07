@@ -607,6 +607,9 @@ pulled when it first starts (see below). Startup-stage tracking is Helm
   before creating resources; a missing or replaced PVC leaves restore pending
   without a fresh volume fallback. Clearing an absent Pod alone does not prove
   its PVC survived.
+  A restore takes the kind of storage the workspace was saved with, whatever
+  `workspace.pvcEnabled` says now: a workspace saved without a volume comes
+  back without one, and one saved with a volume gets that volume back.
   The replacement endpoint and its creation settlement commit together as
   `restoring`. Only exact restore-work completion clears snapshot debt and
   publishes Ready for work and Canvas. This requires the updated orchestrator;
