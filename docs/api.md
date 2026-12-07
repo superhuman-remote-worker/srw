@@ -226,6 +226,18 @@ start-up stage tracked, the job or session shows the reason
 `network_policy_unenforced` or `network_gate_unreachable`; otherwise the job
 fails and its error carries the reason.
 
+`GET /api/persistent/threads` and `GET /api/persistent/threads/{id}` return
+`container_lifecycle` for a session whose workspace is a container pod that
+idle release can put to sleep. It has the shape of `workspace_lifecycle`.
+`state` is `suspended` (asleep: the home folder is saved and the pod is gone; a
+message or an SSH connection wakes it), `waking` (the files are being brought
+back into a new pod) or `release_held` (putting the workspace to sleep failed
+several times). `since` is a UTC time or `null`; `reason_code` is
+`cluster_refused`, `release_failed`, `store_unreachable` (the release is held
+because the snapshot store cannot be reached) or `null`; `idle_expires_at` and
+`next_retry_at` are always `null`. It is `null` for every other session; a VM
+session reports `workspace_lifecycle` instead.
+
 A project's default is `network_tier` on `PATCH /api/projects/{id}`. A project
 owner may set a network that reaches no more than the installation's default;
 an admin may set any network the installation has. `{"network_tier": null}`

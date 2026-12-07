@@ -18,11 +18,17 @@ from uuid import UUID
 from orchestrator.security.access import redact_config_override
 from orchestrator.services.cloud_mount_sidecar import PLAN_CONTEXT_KEY
 from orchestrator.services.container_provisioner import (
+    WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
+    WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
     WORKSPACE_RESTORE_REFUSALS_KEY,
+    WORKSPACE_RUNTIME_CREATION_KEY,
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
 from orchestrator.services.job_projection import redact_nested_workspace_state
-from orchestrator.services.session_workspace_view import session_container_lifecycle
+from orchestrator.services.session_workspace_view import (
+    projected_idle_release,
+    session_container_lifecycle,
+)
 from shared.session_retirement import (
     CLAIM_RETIREMENT_KEY,
     RESIDENT_RETIREMENT_ACK_KEY,
@@ -54,8 +60,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     parsed OBJECT (unparseable/absent → ``{}``).
     """
     original_metadata = thread.get("metadata")
-    # Read from the row as stored, before ``idle_release`` is stripped below;
-    # null for every Session without a view.
+    # Read from the row as stored, before the release's records and the
+    # creation records are stripped below; null for every Session without a
+    # view.
     container_lifecycle = session_container_lifecycle(thread)
     raw_retirement_context = thread.get("runtime_retirement_context") or {}
     if isinstance(raw_retirement_context, str):
@@ -134,11 +141,15 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     # upgrade's copy source carries the old workspace binding; the owner reads
     # the projected ``workspace_upgrade`` instead. The count of refused
     # restore Pods carries the cluster's own words; it is for people reading
-    # the database.
+    # the database. A creation's record names the Pod a wake replaces, its
+    # reservation and its claim; the owner reads ``container_lifecycle``.
     internal_workspace_keys = (
         PLAN_CONTEXT_KEY,
         SEED_FROM_KEY,
         WORKSPACE_RESTORE_REFUSALS_KEY,
+        WORKSPACE_RUNTIME_CREATION_KEY,
+        WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
+        WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
     )
     if isinstance(workspace, dict) and any(
         key in workspace for key in internal_workspace_keys
@@ -160,14 +171,8 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     # the owner API. A pending idle release is the Session's own `suspended`
     # (asleep), not an End: its marker and acknowledgements, which name the
     # Pod and its host key, stay out of public JSON too. A pending End keeps
-    # today's shape.
-    pending_marker = md.get(CLAIM_RETIREMENT_KEY)
-    if (
-        thread.get("execution_lane") == "stateless"
-        and md.get(WORKSPACE_RETIREMENT_PENDING_KEY) is True
-        and isinstance(pending_marker, Mapping)
-        and pending_marker.get("disposition") == "suspended"
-    ):
+    # today's shape. The view above reads the same test.
+    if projected_idle_release(thread, md) is not None:
         for internal_key in (
             WORKSPACE_RETIREMENT_PENDING_KEY,
             CLAIM_RETIREMENT_KEY,

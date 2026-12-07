@@ -14,6 +14,7 @@ from orchestrator.services.thread_projection import redact_thread_metadata
 THREAD_ID = "6f1d3c1e-7a51-4c55-9f3a-8f9a3d1f0b11"
 GENERATION = "0b6c2f0e-3a1d-4c0e-8d55-4c8e2f9a1b22"
 POD_UID = "4a7e9c2d-1b3f-4e5a-9c8d-7f6e5d4c3b2a"
+RESERVATION_ID = "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a"
 FINGERPRINT = "SHA256:" + "Q" * 43
 
 
@@ -167,9 +168,9 @@ def test_a_held_release_reaches_the_public_session_as_container_lifecycle():
     assert result["container_lifecycle"]["since"] == "2026-12-04T09:20:00+00:00"
     assert "idle_release" not in result["metadata"]
     assert POD_UID not in json.dumps(result)
-    # A Session without a held release: the field is there and null.
+    # A Session without a view: the field is there and null. (A pending
+    # release without a hold is asleep: see the container lifecycle tests.)
     for thread in (
-        _session(disposition="suspended"),
         _session(with_records=False),
         {"id": THREAD_ID, "status": "awaiting_user", "metadata": None},
     ):
@@ -210,3 +211,71 @@ def test_restore_refusals_are_not_in_public_session_responses():
     assert "restore_refusals" not in workspace
     assert workspace["status"] == "deleted"
     assert "exceeded quota" not in json.dumps(result)
+
+
+def test_public_session_carries_the_container_lifecycle_view():
+    asleep = redact_thread_metadata(_session(disposition="suspended"))
+    ending = redact_thread_metadata(_session(with_records=False))
+
+    assert asleep["container_lifecycle"]["state"] == "suspended"
+    assert ending["container_lifecycle"] is None
+
+
+def test_the_view_is_computed_before_the_release_records_are_stripped():
+    thread = _session(disposition="suspended")
+    state = json.loads(thread["metadata"])
+    state["_stateless_claim_retirement"]["wake_after_release"] = True
+    thread["metadata"] = json.dumps(state)
+
+    result = redact_thread_metadata(thread)
+
+    assert result["container_lifecycle"]["state"] == "waking"
+    assert "_stateless_claim_retirement" not in result["metadata"]
+
+
+def test_the_creation_records_are_not_in_public_session_responses():
+    """A wake's creation names the released Pod and the reservation that
+    creates its successor; they are for the orchestrator, not the owner API."""
+    thread = {
+        "id": THREAD_ID,
+        "status": "active",
+        "execution_lane": "stateless",
+        "runtime_generation": GENERATION,
+        "metadata": json.dumps(
+            {
+                "workspace_container": {
+                    "status": "deleted",
+                    "provisioner": "k8s",
+                    "_snapshot_restore_required": True,
+                    "_runtime_creation": {
+                        "generation": GENERATION,
+                        "mode": "restore",
+                        "attempted": False,
+                        "replaces_uid": POD_UID,
+                    },
+                    "_creation_reservation_id": RESERVATION_ID,
+                    "_creation_claim_token": "7",
+                    "restore_refusals": {"replaces_uid": POD_UID, "count": 1},
+                }
+            }
+        ),
+    }
+
+    result = redact_thread_metadata(thread)
+
+    workspace = result["metadata"]["workspace_container"]
+    for key in (
+        "_runtime_creation",
+        "_creation_reservation_id",
+        "_creation_claim_token",
+        "restore_refusals",
+    ):
+        assert key not in workspace
+    assert POD_UID not in json.dumps(result)
+    assert RESERVATION_ID not in json.dumps(result)
+    assert workspace == {
+        "status": "deleted",
+        "provisioner": "k8s",
+        "_snapshot_restore_required": True,
+    }
+    assert result["container_lifecycle"]["state"] == "waking"

@@ -772,6 +772,42 @@ async def test_thread_ide_status_of_a_ready_session_is_active(session_ide):
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("shape", "view", "ide", "ssh"),
+    [
+        ("ready", None, "active", "live"),
+        ("old_restore_marker", None, "active", "live"),
+        ("being_restored", "waking", "restoring", "restoring"),
+        ("woken_cleared", "waking", "restoring", "restoring"),
+        ("resumed_armed", "waking", "restoring", "restoring"),
+        ("woken_created", "waking", "restoring", "restoring"),
+        ("woken_armed", "waking", "restoring", "suspended"),
+        # The SSH admit wakes it; the resolver still reads the asleep record.
+        ("woken_not_armed", "waking", "unavailable", "suspended"),
+        ("first_creation", None, "unavailable", "restoring"),
+        ("asleep", "suspended", "unavailable", "suspended"),
+        ("released_before_its_mark", "suspended", "unavailable", "ending"),
+        ("released_past_its_mark", "suspended", "unavailable", "ending"),
+        ("released_past_its_process_stage", "suspended", "unavailable", "ending"),
+    ],
+)
+async def test_the_container_view_agrees_with_the_ide_status_and_the_ssh_resolver(
+    session_ide, shape, view, ide, ssh
+):
+    from orchestrator.services.session_workspace_view import (
+        session_container_lifecycle,
+    )
+    from orchestrator.services.ssh_gateway_targets import resolve_workspace_state
+
+    thread = _session(shape)
+
+    lifecycle = session_container_lifecycle(thread)
+    assert (None if lifecycle is None else lifecycle["state"]) == view
+    assert resolve_workspace_state(thread, thread["metadata"]) == ssh
+    assert (await _ide_status(session_ide, thread))["status"] == ide
+
+
 class _EmptyUpstream:
     async def send(self, _message):
         return None

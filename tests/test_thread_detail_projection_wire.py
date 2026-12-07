@@ -274,6 +274,37 @@ def test_detail_says_when_the_workspace_passed_its_network_check() -> None:
     assert body["workspace_network_verified_at"] is None
 
 
+def test_detail_carries_the_container_lifecycle_of_an_asleep_session() -> None:
+    row = {
+        **_raw_row(),
+        "execution_lane": "stateless",
+        "status": "suspended",
+        "runtime_retirement_token": None,
+        "runtime_retirement_authorized_at": None,
+        "runtime_retirement_context": None,
+        "metadata": json.dumps(
+            {
+                "workspace_container": {
+                    "status": "suspended",
+                    "provisioner": "k8s",
+                    "_snapshot_restore_required": True,
+                    "suspended_at": "2026-12-06T10:12:00+00:00",
+                }
+            }
+        ),
+    }
+
+    body = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}").json()
+
+    assert body["container_lifecycle"]["state"] == "suspended"
+    assert body["workspace_lifecycle"] is None
+    # The asleep record itself stays public as it was.
+    assert (
+        body["metadata"]["workspace_container"]
+        == json.loads(row["metadata"])["workspace_container"]
+    )
+
+
 @pytest.mark.parametrize("permanent", [False, True])
 @pytest.mark.parametrize("authorized", [False, True])
 def test_detail_preserves_raw_status_but_hides_ready_during_authorized_end(

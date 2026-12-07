@@ -216,7 +216,10 @@ async def test_a_held_release_is_tried_again_once_per_wait_period_and_finishes_b
     assert state["last_idle_release"]["outcome"] == "released"
     assert "idle_release" not in state
     assert case.pod_deletes == [case.pod_uid]
-    assert redact_thread_metadata(thread)["container_lifecycle"] is None
+    # The hold went with its record: the Session is asleep, no longer held.
+    lifecycle = redact_thread_metadata(thread)["container_lifecycle"]
+    assert lifecycle["state"] == "suspended"
+    assert lifecycle["reason_code"] is None
     assert case.thread_id not in await idle.due(database, limit=10)
 
 
