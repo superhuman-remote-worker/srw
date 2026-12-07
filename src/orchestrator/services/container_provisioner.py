@@ -15898,8 +15898,9 @@ class ContainerProvisioner:
         With ``wait_for_absence_seconds`` and an owner, a claim this call has
         just deleted that is still terminating (the same UID with a deletion
         timestamp) is read again every ``_TERMINAL_PVC_ABSENCE_POLL_SECONDS``,
-        a counted number of times, until it is gone. Only a 404 counts as
-        absent: a terminating claim may still be mounted.
+        a counted number of times and no longer than the wait, until it is
+        gone. Only a 404 counts as absent: a terminating claim may still be
+        mounted.
         """
         if not self._k8s_available:
             return _SHARED_RESOURCE_REFUSED
@@ -15979,12 +15980,15 @@ class ContainerProvisioner:
                         and getattr(current, "uid", None) == claim_uid
                         and getattr(current, "deletion_timestamp", None) is not None
                     ):
-                        # Counted polls, never a clock: the caller holds the
-                        # owner's guard and a DB connection meanwhile.
+                        # Counted polls, and a deadline that can only end the
+                        # wait earlier (slow reads): the caller holds the
+                        # owner's guard and its connection meanwhile.
                         polls = math.ceil(
                             wait_for_absence_seconds
                             / _TERMINAL_PVC_ABSENCE_POLL_SECONDS
                         )
+                        loop = asyncio.get_running_loop()
+                        deadline = loop.time() + wait_for_absence_seconds
                         for _poll in range(polls):
                             await asyncio.sleep(_TERMINAL_PVC_ABSENCE_POLL_SECONDS)
                             try:
@@ -16006,6 +16010,8 @@ class ContainerProvisioner:
                                 return _SHARED_RESOURCE_REPLACED
                             if getattr(current, "deletion_timestamp", None) is None:
                                 return _SHARED_RESOURCE_REFUSED
+                            if loop.time() >= deadline:
+                                break
                         logger.warning(
                             "Workspace PVC %s (UID %s) is still being deleted "
                             "%.0f seconds after its delete; its clean-up "

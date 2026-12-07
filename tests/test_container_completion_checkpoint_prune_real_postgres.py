@@ -322,7 +322,7 @@ async def _completed_job_with_live_claim(db, monkeypatch):
         logger=logging.getLogger(__name__),
         recovery_store=VMWorkspaceRecoveryStore(db),
     )
-    return job, intent, dependencies, provisioner, physical, quiesce
+    return job, intent, dependencies, provisioner, physical, quiesce, sleep
 
 
 @pytest.mark.asyncio
@@ -336,6 +336,7 @@ async def test_a_job_end_that_meets_its_terminating_claim_completes_its_admissio
         provisioner,
         physical,
         quiesce,
+        sleep,
     ) = await _completed_job_with_live_claim(db, monkeypatch)
     async with db.acquire() as conn:
         admitted = json.loads(
@@ -360,6 +361,8 @@ async def test_a_job_end_that_meets_its_terminating_claim_completes_its_admissio
     )
     assert provisioner._core_api.delete_namespaced_service.call_count == 1
     quiesce.assert_not_awaited()
+    # The claim was read terminating twice after its delete: two polls.
+    assert sleep.await_args_list == [((0.5,),)] * 2
     async with db.acquire() as conn:
         assert (
             await conn.fetchval(

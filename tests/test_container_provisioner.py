@@ -8797,6 +8797,142 @@ class TestWorkspaceNamedResourceAuthority:
             if "is already being deleted" in record.getMessage()
         ]
 
+    @staticmethod
+    def _pvc_reads(*answers):
+        """A claim read side effect; the last answer repeats.
+
+        A wrong extra poll then reads the last answer again instead of
+        exhausting a list (a ``StopIteration`` from a worker thread never
+        reaches the waiting coroutine).
+        """
+        pending = list(answers)
+
+        def read(**_kwargs):
+            answer = pending.pop(0) if len(pending) > 1 else pending[0]
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+
+        return read
+
+    @pytest.mark.asyncio
+    async def test_terminal_pvc_delete_stops_at_its_deadline_when_reads_are_slow(
+        self, caplog
+    ):
+        import logging
+
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        loop = asyncio.get_running_loop()
+        clock = {"now": loop.time()}
+        answers = [claim(p)]
+
+        def slow_read(**_kwargs):
+            # Every read succeeds, after 31 s: inside the client's timeout.
+            clock["now"] += 31.0
+            return answers.pop() if answers else claim(p, deleting=True)
+
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = slow_read
+        sleep = AsyncMock()
+
+        with (
+            patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep),
+            patch.object(loop, "time", lambda: clock["now"]),
+            caplog.at_level(
+                logging.WARNING, logger="orchestrator.services.container_provisioner"
+            ),
+        ):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "refused"
+        # The first read, the read after the delete, and one poll.
+        assert p._core_api.read_namespaced_persistent_volume_claim.call_count == 3
+        assert sleep.await_count == 1
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        ] == [
+            f"Workspace PVC pvc-ws-thread-{self.OWNER.id[:12]} (UID "
+            f"{self.RESOURCE_UID}) is still being deleted 10 seconds after its "
+            "delete; its clean-up finishes later"
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_terminating_successor_after_the_delete_is_not_waited_for(self):
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            self._pvc_reads(
+                claim(p),
+                claim(p, deleting=True, uid="88888888-9999-4aaa-8bbb-cccccccccccc"),
+            )
+        )
+        sleep = AsyncMock()
+
+        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "replacement_present"
+        p._core_api.delete_namespaced_persistent_volume_claim.assert_called_once()
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_read_error_during_the_wait_is_not_taken_for_gone(self):
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            self._pvc_reads(claim(p), claim(p, deleting=True), ApiException(status=500))
+        )
+        sleep = AsyncMock()
+
+        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "refused"
+        assert sleep.await_count == 1
+        assert p._core_api.read_namespaced_persistent_volume_claim.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_a_successor_that_appears_during_the_wait_is_reported_as_one(self):
+        p = self._provisioner()
+        claim = TestStrictStatelessWorkspaceCreation._claim
+        p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
+            self._pvc_reads(
+                claim(p),
+                claim(p, deleting=True),
+                claim(p, uid="88888888-9999-4aaa-8bbb-cccccccccccc"),
+            )
+        )
+        sleep = AsyncMock()
+
+        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+            outcome = await p._delete_pvc_outcome(
+                f"pvc-ws-thread-{self.OWNER.id[:12]}",
+                expected_owner=self.OWNER,
+                expected_uid=self.RESOURCE_UID,
+                wait_for_absence_seconds=10.0,
+            )
+
+        assert outcome.state == "replacement_present"
+        assert sleep.await_count == 1
+        assert p._core_api.read_namespaced_persistent_volume_claim.call_count == 3
+
     @pytest.mark.asyncio
     async def test_terminal_service_delete_reports_post_delete_replacement(self):
         p = self._provisioner()
