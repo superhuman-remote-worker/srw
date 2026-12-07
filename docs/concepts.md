@@ -233,7 +233,10 @@ the goal, the members (owners, editors and viewers), connectors and
 repositories, the experts, workspace defaults and default network its work
 uses (an owner may set a network no wider than the installation's), and a
 knowledge base that later work can search, so a new job does not start from an
-empty history. With a main cloud installed, a project also gets a cloud folder.
+empty history. A session is also given up to five notes from it on each turn,
+without asking; a job is not, unless the project's **Feed knowledge-base notes
+to jobs** setting (Project → Settings) or the job's own configuration turns
+that on. With a main cloud installed, a project also gets a cloud folder.
 A project can have a standing officer — a session that looks after it — and
 can run [project loops](project-loops.md): bounded sequences of autonomous
 jobs against one goal.
