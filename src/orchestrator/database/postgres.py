@@ -60762,7 +60762,7 @@ class PostgresDB:
     _MODEL_FIELDS = (
         "id, provider_kind, provider_ref, model_id, served_model_id, "
         "display_label, capabilities, family, context_window, reasoning_level, "
-        "params_json, enabled, seeded_from, notes, access, "
+        "params_json, enabled, seeded_from, notes, access, color, "
         "source, helm_value_hash, source_updated_at, created_at, updated_at"
     )
 
@@ -60919,12 +60919,16 @@ class PostgresDB:
         helm_value_hash: str | None = None,
         served_model_id: str | None = None,
         access: str | None = None,
+        color: str | None = None,
     ) -> Dict[str, Any] | None:
         """Insert a catalog row.
 
         ``access`` is ``everyone`` (the default, also for ``None``) or
         ``restricted``; who a restricted row is open to is ``model_access``
         (:meth:`set_model_access`).
+
+        ``color`` is the admin's ``#rrggbb`` or a default key
+        (``shared.model_makers``); ``None`` means the maker's default.
 
         ``served_model_id`` is the name sent to the provider when it differs
         from ``model_id``; ``None`` sends ``model_id``.
@@ -60958,10 +60962,11 @@ class PostgresDB:
                     (provider_kind, provider_ref, model_id, display_label,
                      capabilities, family, context_window,
                      reasoning_level, params_json, enabled, seeded_from, notes,
-                     source, helm_value_hash, served_model_id, access,
+                     source, helm_value_hash, served_model_id, access, color,
                      source_updated_at)
                 VALUES ($1, $2, $3, $4, $5::TEXT[], $6, $7, $8, $9, $10, $11, $12,
-                        $13, $14, $15, COALESCE($16, 'everyone'), CURRENT_TIMESTAMP)
+                        $13, $14, $15, COALESCE($16, 'everyone'), $17,
+                        CURRENT_TIMESTAMP)
                 {on_conflict}
                 RETURNING {self._MODEL_FIELDS}
                 """,
@@ -60981,6 +60986,7 @@ class PostgresDB:
                 helm_value_hash,
                 served_model_id,
                 access,
+                color,
             )
         return self._row_to_model(row) if row else None
 
@@ -61010,6 +61016,7 @@ class PostgresDB:
             "enabled",
             "notes",
             "access",
+            "color",
             # Provenance (shared.helm_provenance): ``source`` stamps who is
             # writing and bumps source_updated_at; ``helm_value_hash`` is set
             # by the seed Job only.

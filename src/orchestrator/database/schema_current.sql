@@ -30841,6 +30841,7 @@ CREATE TABLE public.models (
     source_updated_at timestamp with time zone DEFAULT CURRENT_TIMESTAMP NOT NULL,
     served_model_id text,
     access text DEFAULT 'everyone'::text NOT NULL,
+    color text,
     CONSTRAINT models_access_check CHECK ((access = ANY (ARRAY['everyone'::text, 'restricted'::text]))),
     CONSTRAINT models_capabilities_check CHECK (((cardinality(capabilities) >= 1) AND (capabilities <@ ARRAY['chat'::text, 'auxiliary'::text, 'embedding'::text, 'vision'::text, 'whisper'::text, 'tts'::text, 'search'::text, 'fetch'::text, 'rerank'::text, 'live_voice'::text, 'image_generation'::text]))),
     CONSTRAINT models_provider_kind_check CHECK ((provider_kind = ANY (ARRAY['system'::text, 'endpoint'::text]))),
@@ -30853,6 +30854,13 @@ CREATE TABLE public.models (
 --
 
 COMMENT ON COLUMN public.models.served_model_id IS 'The model name sent to the provider when it differs from model_id. NULL sends model_id (minus a routing prefix such as openrouter/). When set, model_id is this name plus a -suffix of the same family, e.g. claude-opus-5-5-api serving claude-opus-5-5.';
+
+
+--
+-- Name: COLUMN models.color; Type: COMMENT; Schema: public; Owner: -
+--
+
+COMMENT ON COLUMN public.models.color IS 'The model''s colour in the legion view and the Admin catalog: the admin''s own colour as lower-case #rrggbb (used as it is in both themes), or a default key (copper, lapis, grey, ink, teal, violet, mauve, olive) that each client renders per theme. NULL means the default for the model''s maker (shared/model_makers.py). Written only by the admin API, which validates it; Helm never sets it.';
 
 
 --

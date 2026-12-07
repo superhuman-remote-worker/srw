@@ -300,3 +300,30 @@ class TestCatalogRowsAnnotated:
         assert store.update_model.await_args.kwargs["source"] == "ui"
         assert row["source"] == "ui"
         assert row["helm_drift"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_colour_alone_is_not_drift(self):
+        # Helm never declares a colour, so the next upgrade would not revert
+        # it: the write leaves `source` as it is (legion view § Model colour).
+        store = _provider_store()
+        helm_row = _model("m-1", "system", "openai", "gpt-5-mini", "helm")
+        store.update_model = AsyncMock(
+            side_effect=lambda catalog_id, **kw: {**helm_row, **kw}
+        )
+        service = _model_catalog_service(store)
+
+        for color in ("#3b82f6", None):
+            row = await service.update_catalog_model(
+                "m-1", CatalogModelUpdate(color=color)
+            )
+            assert store.update_model.await_args.kwargs == {"color": color}
+            assert row["source"] == "helm"
+            assert row["managed_by_helm"] is True
+            assert row["helm_drift"] is False
+
+        # Any other field in the same PATCH is an admin edit as before.
+        row = await service.update_catalog_model(
+            "m-1", CatalogModelUpdate(color="teal", display_label="GPT-5 mini")
+        )
+        assert store.update_model.await_args.kwargs["source"] == "ui"
+        assert row["helm_drift"] is True

@@ -1128,3 +1128,133 @@ class TestFindModelByModelId:
         assert "ON CONFLICT DO NOTHING" in sql
         assert "served_model_id" in sql
         assert "claude-opus-5-5" in args
+
+
+# ---------------------------------------------------------------------------
+# Model colour (legion view § Model colour, migration 0596)
+# ---------------------------------------------------------------------------
+
+
+class TestModelColor:
+    """``models.color``: the admin's ``#rrggbb`` (stored lower-case) or one of
+    the eight default keys; ``null`` resets the row to its maker's default."""
+
+    _CREATE = {
+        "provider_kind": "system",
+        "provider_ref": "anthropic",
+        "model_id": "claude-opus-5-5",
+        "display_label": "Claude Opus 5.5",
+        "capabilities": ["chat", "auxiliary"],
+        "family": "claude-opus-5-5",
+    }
+    _ROW_ID = "11111111-1111-1111-1111-111111111111"
+
+    @pytest.mark.parametrize("color", ["#3b82f6", "#3B82F6", "copper", "olive"])
+    def test_both_bodies_take_a_hex_or_a_key(self, color):
+        assert CatalogModelCreate(**self._CREATE, color=color).color == color
+        assert CatalogModelUpdate(color=color).color == color
+
+    @pytest.mark.parametrize(
+        "color", ["blue", "#fff", "3b82f6", "#3b82f6ff", "Copper", "none", ""]
+    )
+    def test_both_bodies_refuse_anything_else(self, color):
+        with pytest.raises(Exception):
+            CatalogModelCreate(**self._CREATE, color=color)
+        with pytest.raises(Exception):
+            CatalogModelUpdate(color=color)
+
+    def test_null_is_a_write_and_leaving_it_out_is_not(self):
+        assert CatalogModelUpdate(color=None).model_dump(exclude_unset=True) == {
+            "color": None
+        }
+        assert "color" not in CatalogModelUpdate(enabled=True).model_dump(
+            exclude_unset=True
+        )
+        assert CatalogModelCreate(**self._CREATE).color is None
+
+    @pytest.mark.asyncio
+    async def test_the_store_writes_and_reads_the_column(self):
+        conn = _conn()
+        conn.fetchrow = AsyncMock(return_value=_row(color="teal"))
+        db = _make_db(conn)
+        await db.create_model(
+            provider_kind="system",
+            provider_ref="anthropic",
+            model_id="claude-opus-5-5",
+            display_label="x",
+            capabilities=["chat"],
+            family="claude-opus-5-5",
+            color="teal",
+        )
+        sql, *args = conn.fetchrow.await_args.args
+        assert "access, color," in sql
+        assert args[16] == "teal"  # $17
+        assert "color" in PostgresDB._MODEL_FIELDS
+
+        await db.update_model(self._ROW_ID, color=None)
+        sql, *args = conn.fetchrow.await_args.args
+        assert "color = $2" in sql
+        assert args[1] is None
+
+    @staticmethod
+    def _arm(store):
+        store.get_system_api_key = AsyncMock(return_value="sk-test")
+        store.create_model = AsyncMock(side_effect=lambda **kw: _row(**kw))
+        store.update_model = AsyncMock(side_effect=lambda catalog_id, **kw: _row(**kw))
+        store.list_default_pin_capabilities = AsyncMock(return_value=["chat"])
+        store.list_models_by_capability_alphabetical = AsyncMock(return_value=[])
+        store.pin_default_llm_model_if_unset = AsyncMock(return_value=False)
+
+    @pytest.mark.asyncio
+    async def test_create_stores_a_hex_lower_case(self, model_catalog_service):
+        store = model_catalog_service.store
+        self._arm(store)
+        out = await model_catalog_service.create_catalog_model(
+            CatalogModelCreate(**self._CREATE, color="#3B82F6")
+        )
+        assert store.create_model.await_args.kwargs["color"] == "#3b82f6"
+        assert out["color"] == "#3b82f6"
+
+    @pytest.mark.asyncio
+    async def test_update_stores_a_hex_lower_case_a_key_or_null(
+        self, model_catalog_service
+    ):
+        store = model_catalog_service.store
+        self._arm(store)
+        for sent, stored in (
+            ("#3B82F6", "#3b82f6"),
+            ("violet", "violet"),
+            (None, None),
+        ):
+            out = await model_catalog_service.update_catalog_model(
+                self._ROW_ID, CatalogModelUpdate(color=sent)
+            )
+            assert store.update_model.await_args.kwargs["color"] == stored
+            assert out["color"] == stored
+
+    def test_the_admin_row_names_the_maker_and_its_default(self, model_catalog_service):
+        from shared.model_makers import stable_color_key
+
+        out = model_catalog_service._serialize_catalog_model(
+            _row(model_id="claude-opus-5-5", family="claude-opus-5-5")
+        )
+        assert out["color"] is None
+        assert (out["maker"], out["default_color"]) == ("anthropic", "copper")
+
+        out = model_catalog_service._serialize_catalog_model(
+            _row(model_id="gpt-4.1-mini", family="default", color="#3b82f6")
+        )
+        assert out["color"] == "#3b82f6"
+        assert (out["maker"], out["default_color"]) == ("openai", "grey")
+
+        # The served name decides for a row on `default`.
+        out = model_catalog_service._serialize_catalog_model(
+            _row(model_id="house-chat", family="default", served_model_id="kimi-k2")
+        )
+        assert (out["maker"], out["default_color"]) == ("moonshot", "ink")
+
+        out = model_catalog_service._serialize_catalog_model(
+            _row(model_id="house-model-7", family="default")
+        )
+        assert out["maker"] is None
+        assert out["default_color"] == stable_color_key("house-model-7")
