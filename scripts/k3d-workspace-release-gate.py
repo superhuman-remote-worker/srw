@@ -1,0 +1,2199 @@
+#!/usr/bin/env python3
+"""Local k3d gate for workspace save, release and restore.
+
+Design: knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
+An idle job or Session workspace is saved to the snapshot store and its Pod
+released; a Resume, an IDE or a message restores it. Unit tests cover each
+piece; only a run on a real cluster shows the pieces still fit. This gate runs
+that on the local k3d cluster, end to end, and prints a numbered list: each
+check PASS, FAIL or MANUAL. Checks 7, 11b and 12 stay manual (the dry run
+prints them); everything else is automated.
+
+Safety envelope, as for the other k3d gates (template: scripts/k3d-cli-gate.py):
+
+* dry run by default; ``--run`` only with ``--confirm LOCAL-K3D-DISPOSABLE``;
+  only the context k3d-srw and the namespace srw, pinned on every kubectl call
+  by one runner (:class:`KubectlRunner`);
+* every API call runs inside the orchestrator Pod, with the internal key the
+  Pod reads from its own environment; database reads use psql in
+  srw-postgres-0; S3 reads and writes run in the orchestrator Pod. Nothing
+  secret is on a command line, and nothing secret is printed: a failing
+  subprocess is reported by its step name only, never with its output or its
+  arguments, and a response body is never printed;
+* every job and Session the run creates carries the gate id in its title (a
+  job also in its task text); cleanup runs in ``finally``, gives the store
+  back if check 9 took it away, and removes the run's jobs, Sessions and
+  repository fixture, except the one job kept for manual step 11b;
+* the gate deploys no model, adds no ResourceQuota and no admission policy,
+  and never opens the IDE of a job after its end.
+
+Check 13 is automated. Where a repository's credentials live (read for this
+gate, never run): the agent writes them at attach, into the workspace home of
+agent-host: a token repository behind the git swap driver gets its wiring
+under ~/.srw-credentials/git/, included from ~/.gitconfig for that checkout's
+gitdir; a token repository without the driver keeps the token in the
+checkout's remote URL; an SSH repository gets its own ssh-agent, named by an
+IdentityAgent line under ~/.ssh/srw-managed/, which ~/.ssh/config includes.
+Each is read by any git that runs as agent-host with that home, so a
+``git -C repos/<name> fetch`` through ``kubectl exec`` as agent-host uses the
+same credentials as the agent's own git, once the agent's next turn has
+attached the restored workspace again. The fixture is an SSH repository on the
+cluster's own Gitea (the shape of scripts/k3d-ssh-agent-connectors-gate.py):
+its key is made inside the orchestrator Pod and never leaves it.
+
+  .venv/bin/python scripts/k3d-workspace-release-gate.py                # the plan
+  .venv/bin/python scripts/k3d-workspace-release-gate.py --run --confirm LOCAL-K3D-DISPOSABLE
+  .venv/bin/python scripts/k3d-workspace-release-gate.py --run --confirm LOCAL-K3D-DISPOSABLE \\
+      --gate-id wsrg-0123abcd --sweep                                   # only clean up
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import secrets
+import subprocess
+import sys
+import time
+import uuid
+from typing import Any, Callable
+
+CONTEXT = "k3d-srw"
+NAMESPACE = "srw"
+LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
+ORCHESTRATOR = "deploy/srw-orchestrator"
+ORCHESTRATOR_CONTAINER = "orchestrator"
+POSTGRES_POD = "srw-postgres-0"
+GARAGE_POD = "srw-garage-0"
+STANDIN = "deploy/wsr-live-provider"
+WORKSPACE_CONTAINER = "workspace"
+STAGE3_EVIDENCE = "knowledge-base/knowledge/tests/2026-12-03-workspace-release-stage-3-k3d-live-pass-evidence"
+DEFAULT_MODEL = "wsr-live-chat"
+#: What the requirement check wants the orchestrator Pod to run with.
+WAIT_MINUTES = 2
+WAIT_SECONDS = WAIT_MINUTES * 60
+TERMINAL = ("completed", "failed", "cancelled")
+
+#: Texts the checks look for, copied from the product (never imported):
+#: shared/workspace_restore_notice.py, the manifest of a strict capture, the
+#: release's reason when the store does not answer, and the IDE's source for
+#: a live workspace.
+RESTORED_NOTICE = "Your workspace was asleep and has been restored from its saved copy."
+CAPTURED_PATHS = ["/home/agent-host/"]
+STORE_UNREACHABLE = "store_unreachable"
+RESTORE_FAILED = "restore_failed"
+LIVE_WORKSPACE = "live_workspace"
+RELEASE_DURATIONS = ("quiesce", "capture", "verify", "settle")
+
+_GATE_ID = re.compile(r"^wsrg-[0-9a-f]{8}$")
+_MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:-]{0,99}$")
+_EMAIL = re.compile(r"^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$")
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+_BUCKET = re.compile(r"^[a-z0-9][a-z0-9.-]{1,62}$")
+_GARAGE_KEY = re.compile(r"^GK[0-9a-f]{24}$")
+_RIGHTS = re.compile(r"^[RWO]+$")
+
+#: The plan: id, ``automated`` or ``manual``, and what is checked. Ruling W7:
+#: 7, 11b and 12 are manual; Step 1 of the task made 13 automated.
+PLAN: tuple[tuple[str, str, str], ...] = (
+    (
+        "1",
+        "automated",
+        "Preconditions: inside the orchestrator Pod WORKSPACE_PVC_ENABLED is false, "
+        "CONTAINER_IDLE_RELEASE_ENABLED is true, CONTAINER_IDLE_RELEASE_WAIT_MINUTES "
+        "is 2, the snapshot bucket answers an in-pod read and the --model row exists. "
+        "Nothing is created otherwise.",
+    ),
+    (
+        "2",
+        "automated",
+        "Job, release: a job with review autonomy on --model reaches pending_review; "
+        "committed.txt (committed), uncommitted.txt and ignored.log (in .gitignore) "
+        "are written as agent-host; the workspace becomes suspended within the wait "
+        "+ 5 minutes. Prints the time to suspended and last_idle_release "
+        "durations_ms (quiesce, capture, verify, settle).",
+    ),
+    (
+        "3",
+        "automated",
+        'Manifest: the snapshot\'s manifest.json has captured_paths == ["/home/agent-host/"] '
+        "and strict_terminal == true.",
+    ),
+    (
+        "4",
+        "automated",
+        "Pod gone: no workspace Pod for the job; the job is still pending_review.",
+    ),
+    (
+        "5",
+        "automated",
+        "Wake by Resume with feedback: waking, then the job runs; its first agent turn "
+        "holds the restored notice exactly once; the three files have their bytes; "
+        "git status exits 0. Prints the time from Resume to the first agent turn.",
+    ),
+    (
+        "6",
+        "automated",
+        "Job, IDE: the workspace sleeps again; opening the IDE answers restoring, then "
+        "active with source live_workspace; the job stays pending_review with no "
+        "agent; uncommitted.txt has its bytes in the workspace Pod; the proxy root "
+        "answers 200.",
+    ),
+    (
+        "7",
+        "manual",
+        "IDE lease: open the kept job's IDE in a browser (it wakes) and keep the tab "
+        "open for the wait + 2 minutes: the workspace is not released. Close the tab: "
+        "it is released within the wait + 4 minutes.",
+    ),
+    (
+        "8",
+        "automated",
+        "Session: a sandbox Session without a volume writes a file; past the wait it "
+        "becomes suspended; a message brings the reply and the file. End, Resume: the "
+        "file is there.",
+    ),
+    (
+        "9",
+        "automated",
+        "Store down: the orchestrator's Garage key loses read and write on the "
+        "snapshot bucket. A job that reaches its wait is not released "
+        "(store_unreachable, no quiesce, its sleep 9999 survives); a released job "
+        "that is resumed is wake_held after the attempt limit and keeps its status. "
+        "Rights given back; Resume again: restored.",
+    ),
+    (
+        "10",
+        "automated",
+        "Corrupt archive: a released job's archive is overwritten in the store; "
+        "Resume: wake_held with reason restore_failed, the job is not failed, no "
+        "agent was assigned.",
+    ),
+    (
+        "11a",
+        "automated",
+        "Ending a released job: one released job is cancelled and another approved; "
+        "both end; both are deleted.",
+    ),
+    (
+        "11b",
+        "manual",
+        "Approve the kept released job and open its IDE: it opens from its snapshot. "
+        "Do not delete that job until the P1 "
+        "job_with_an_expired_ide_pod_cannot_be_cancelled_approved_or_deleted is fixed.",
+    ),
+    (
+        "12",
+        "manual",
+        "The switch (needs a redeploy): with one job released, set "
+        "orchestrator.containerIdleRelease.enabled false and deploy; that job still "
+        "wakes on Resume; a second waiting job is not released within the wait + 4 "
+        "minutes.",
+    ),
+    (
+        "13",
+        "automated",
+        "Repository remotes: a job with a repository checkout under repos/ (an SSH "
+        "repository on the cluster's Gitea); after a restore and the agent's next "
+        "turn, git -C repos/<name> fetch as agent-host works. A FAIL names the "
+        "remote URL's shape without its credentials.",
+    ),
+)
+#: The automated checks after the preconditions, in the order they run.
+AUTOMATED = tuple(
+    check_id for check_id, mode, _ in PLAN if mode == "automated" and check_id != "1"
+)
+
+#: Step names that tests answer with fakes.
+STEP_SETTINGS = "read the orchestrator's settings"
+STEP_MODEL = "look up the model row"
+STEP_USER = "look up the user"
+STEP_KEYS = "list the store's keys"
+STEP_RIGHTS = "read the store key's rights"
+STEP_DENY = "deny the store key read and write"
+STEP_ALLOW = "give the store key its rights back"
+
+KEEP_MARK = "[kept for manual step 11b]"
+
+
+def job_tag(gate_id: str) -> str:
+    """What every title of a run carries, so its objects can be found again."""
+    return f"(gate {gate_id})"
+
+
+def repository_name(gate_id: str) -> str:
+    return f"srw-{gate_id}-repo"
+
+
+def repository_marker(gate_id: str) -> str:
+    """The Gitea creation-intent marker of the run's repository. Derived from
+    the gate id, so ``--sweep`` can prove the repository is the run's own."""
+    return str(
+        uuid.uuid5(uuid.NAMESPACE_URL, f"srw-k3d-workspace-release-gate/{gate_id}")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Arguments and the boundary
+# ---------------------------------------------------------------------------
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p.add_argument("--context", default=CONTEXT)
+    p.add_argument("--namespace", default=NAMESPACE)
+    p.add_argument("--run", action="store_true", help="touch the cluster")
+    p.add_argument("--confirm", default="", help=f"must be {LOCAL_CONFIRMATION}")
+    p.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help="an existing model row (the gate deploys no model)",
+    )
+    p.add_argument(
+        "--user", default="admin@localhost", help="the account the run acts as"
+    )
+    p.add_argument("--gate-id", default="")
+    p.add_argument(
+        "--sweep",
+        action="store_true",
+        help="only clean up what the run named by --gate-id left behind",
+    )
+    return p
+
+
+def refusal(args: argparse.Namespace) -> str | None:
+    """Why this invocation is outside the local, disposable boundary."""
+    if args.context != CONTEXT or args.namespace != NAMESPACE:
+        return f"only the context {CONTEXT} and the namespace {NAMESPACE} are allowed"
+    if args.run != (args.confirm == LOCAL_CONFIRMATION):
+        return f"--run needs --confirm {LOCAL_CONFIRMATION}, and only together"
+    if args.gate_id and not _GATE_ID.match(args.gate_id):
+        return "--gate-id looks like wsrg-<8 hex digits>"
+    if not _MODEL.match(args.model):
+        return "--model is not a model id"
+    if not _EMAIL.match(args.user):
+        return "--user is the e-mail address of an existing account"
+    if args.sweep and not (args.run and args.gate_id):
+        return "--sweep removes things: it needs --run, --confirm and --gate-id"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# kubectl
+# ---------------------------------------------------------------------------
+
+
+class GateFailure(RuntimeError):
+    """A failed step or check. Its text is safe to print: a step name and
+    values the gate chose to show, never a command's output or arguments."""
+
+
+class KubectlRunner:
+    """The one way this gate reaches the cluster: kubectl with the context and
+    the namespace pinned. A failure names the step only."""
+
+    def argv(self, arguments: list[str]) -> list[str]:
+        return ["kubectl", "--context", CONTEXT, "--namespace", NAMESPACE, *arguments]
+
+    def run(
+        self,
+        arguments: list[str],
+        *,
+        step: str,
+        stdin: str | None = None,
+        timeout: int = 180,
+    ) -> str:
+        try:
+            done = subprocess.run(
+                self.argv(arguments),
+                input=stdin,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise GateFailure(f"{step} timed out") from None
+        except OSError:
+            raise GateFailure(f"{step} could not start kubectl") from None
+        if done.returncode != 0:
+            raise GateFailure(f"{step} failed (rc={done.returncode})")
+        return done.stdout
+
+
+# ---------------------------------------------------------------------------
+# Programs that run inside Pods (stdin carries their input; they print one
+# JSON line; none prints a key, a token or a response body it was not asked
+# for)
+# ---------------------------------------------------------------------------
+
+_IN_POD_HTTP = r"""
+import json, os, sys, time, urllib.error, urllib.request
+spec = json.loads(sys.stdin.read())
+def call(method, path, body=None, timeout=120):
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(
+        "http://localhost:8085" + path, data=data, method=method,
+        headers={"Content-Type": "application/json",
+                 "X-Internal-Key": os.environ["MCP_INTERNAL_KEY"],
+                 "X-MCP-User-Id": spec["user"]})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode("utf-8", "replace")
+    except Exception:
+        return -1, ""
+"""
+
+#: One API call; the gate keeps the body in memory and never prints it.
+IN_POD_API = (
+    _IN_POD_HTTP
+    + r"""
+status, text = call(spec["method"], spec["path"], spec.get("body"), spec.get("timeout", 120))
+print(json.dumps({"status": status, "text": text}))
+"""
+)
+
+#: An optional action, then a poll of one path every ``every`` seconds until
+#: the picked fields match ``until`` (or ``stop``, or the time is up). Only
+#: the picked scalar fields leave the Pod, as transitions.
+IN_POD_WATCH = (
+    _IN_POD_HTTP
+    + r"""
+def pick(text):
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = None
+    out = {}
+    for field in spec["fields"]:
+        value = body
+        for part in field.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        out[field] = value if isinstance(value, (str, int, float, bool)) else None
+    return out
+def matches(current, wanted):
+    return bool(wanted) and all(current.get(f) in v for f, v in wanted.items())
+def stopped(current, wanted):
+    return any(current.get(f) in v for f, v in (wanted or {}).items())
+t0 = time.time()
+result = {"t0": t0, "transitions": [], "reached": False, "stopped": False}
+act = spec.get("act")
+if act:
+    status, text = call(act["method"], act["path"], act.get("body"), 300)
+    result["act_status"] = status
+    result["act_fields"] = pick(text)
+last = None
+end = t0 + spec["timeout"]
+while time.time() < end:
+    status, text = call("GET", spec["path"], None, 60)
+    current = pick(text)
+    current["_http"] = status
+    if current != last:
+        result["transitions"].append([round(time.time() - t0, 2), current])
+        last = current
+    if status == 200 and matches(current, spec["until"]):
+        result["reached"] = True
+        break
+    if status == 200 and stopped(current, spec.get("stop")):
+        result["stopped"] = True
+        break
+    time.sleep(spec["every"])
+result["elapsed"] = round(time.time() - t0, 2)
+print(json.dumps(result))
+"""
+)
+
+#: The job's first main model request at or after ``since`` (seconds since
+#: the epoch, the orchestrator Pod's clock), and how often the restored
+#: notice is in its messages. Only the count leaves the Pod.
+IN_POD_FIRST_TURN = (
+    _IN_POD_HTTP
+    + r"""
+from datetime import datetime
+def moment(text):
+    return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+def first_after():
+    offset = 0
+    while True:
+        status, text = call("GET", f"/api/jobs/{spec['job']}/llm-requests?limit=100&offset={offset}")
+        if status != 200:
+            return None
+        page = json.loads(text)
+        for entry in page.get("entries") or []:
+            if (entry.get("call_type") or "main") == "main" and moment(entry["timestamp"]) >= spec["since"]:
+                return entry
+        if not page.get("hasMore"):
+            return None
+        offset += 100
+end = time.time() + spec["timeout"]
+found = None
+while time.time() < end:
+    found = first_after()
+    if found is not None:
+        break
+    time.sleep(2)
+out = {"found": found is not None}
+if found is not None:
+    out["seconds"] = round(moment(found["timestamp"]) - spec["since"], 2)
+    status, text = call("GET", f"/api/requests/{found['id']}")
+    document = json.loads(text) if status == 200 else {}
+    request = document.get("request")
+    if isinstance(request, str):
+        request = json.loads(request)
+    messages = (request or {}).get("messages") or document.get("messages") or []
+    count = 0
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, list):
+            content = " ".join(
+                str(part.get("text", "")) if isinstance(part, dict) else str(part)
+                for part in content)
+        if isinstance(content, str):
+            count += content.count(spec["notice"])
+    out.update(notice_count=count, messages=len(messages), detail_status=status)
+print(json.dumps(out))
+"""
+)
+
+#: How many model requests the job has (a turn that ran adds some).
+IN_POD_REQUEST_COUNT = (
+    _IN_POD_HTTP
+    + r"""
+status, text = call("GET", f"/api/jobs/{spec['job']}/llm-requests?limit=1")
+print(json.dumps({"total": json.loads(text).get("total") if status == 200 else None}))
+"""
+)
+
+_IN_POD_S3 = r"""
+import hashlib, json, os, sys
+spec = json.loads(sys.stdin.read())
+def client():
+    import boto3
+    from botocore.config import Config
+    return boto3.client(
+        "s3", endpoint_url=os.environ["S3_ENDPOINT"],
+        aws_access_key_id=os.environ.get("SNAPSHOT_S3_ACCESS_KEY_ID", ""),
+        aws_secret_access_key=os.environ.get("SNAPSHOT_S3_SECRET_ACCESS_KEY", ""),
+        region_name=os.environ.get("S3_REGION", "us-east-1"),
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"},
+                      connect_timeout=10, read_timeout=60, retries={"max_attempts": 2}))
+bucket = os.environ.get("S3_BUCKET", "srw-snapshots")
+"""
+
+#: The settings the requirement check reads, a store read, the bucket, and a
+#: digest of the orchestrator's access key id (to find its Garage key without
+#: the id leaving the Pod).
+IN_POD_SETTINGS = (
+    _IN_POD_S3
+    + r"""
+names = ("WORKSPACE_PVC_ENABLED", "CONTAINER_IDLE_RELEASE_ENABLED",
+         "CONTAINER_IDLE_RELEASE_WAIT_MINUTES", "CONTAINER_IDLE_RELEASE_MAX_FAILURES",
+         "CONTAINER_RESTORE_MAX_ATTEMPTS")
+env = {name: os.environ.get(name) for name in names}
+try:
+    client().list_objects_v2(Bucket=bucket, MaxKeys=1)
+    store = True
+except Exception:
+    store = False
+key_id = os.environ.get("SNAPSHOT_S3_ACCESS_KEY_ID", "")
+print(json.dumps({"env": env, "store": store, "bucket": bucket,
+                  "key_digest": hashlib.sha256(key_id.encode()).hexdigest()[:16] if key_id else ""}))
+"""
+)
+
+#: ``manifest``: two fields of a job's manifest; ``corrupt``: other bytes in
+#: place of a job's archive; ``inventory``: a digest of every object outside
+#: the given prefixes.
+IN_POD_S3 = (
+    _IN_POD_S3
+    + r"""
+out = {}
+try:
+    s3 = client()
+    if spec["action"] == "manifest":
+        body = s3.get_object(Bucket=bucket, Key=f"jobs/{spec['job']}/manifest.json")["Body"].read()
+        manifest = json.loads(body)
+        out = {"captured_paths": manifest.get("captured_paths"),
+               "strict_terminal": manifest.get("strict_terminal")}
+    elif spec["action"] == "corrupt":
+        data = os.urandom(65536)
+        s3.put_object(Bucket=bucket, Key=f"jobs/{spec['job']}/env.tar.zst", Body=data)
+        out = {"written": len(data)}
+    elif spec["action"] == "inventory":
+        skip = tuple(spec["skip"])
+        lines, token = [], None
+        while True:
+            kwargs = {"Bucket": bucket}
+            if token:
+                kwargs["ContinuationToken"] = token
+            page = s3.list_objects_v2(**kwargs)
+            for item in page.get("Contents", []):
+                if not item["Key"].startswith(skip):
+                    lines.append(f"{item['Key']} {item.get('ETag')} {item['Size']}")
+            if not page.get("IsTruncated"):
+                break
+            token = page.get("NextContinuationToken")
+        out = {"count": len(lines),
+               "digest": hashlib.sha256("\n".join(sorted(lines)).encode()).hexdigest()[:12]}
+except Exception as error:
+    out = {"error": type(error).__name__}
+print(json.dumps(out))
+"""
+)
+
+#: The stand-in's control port (its bearer token stays in its Pod).
+IN_POD_CONTROL = r"""
+import json, sys, urllib.error, urllib.request
+spec = json.loads(sys.stdin.read())
+token = open("/tmp/control-token").read().strip()
+request = urllib.request.Request(
+    "http://127.0.0.1:8001" + spec["path"], data=json.dumps(spec["body"]).encode(),
+    method="POST", headers={"Content-Type": "application/json", "Authorization": "Bearer " + token})
+try:
+    with urllib.request.urlopen(request, timeout=30) as response:
+        status = response.status
+except urllib.error.HTTPError as error:
+    status = error.code
+print(json.dumps({"status": status}))
+"""
+
+#: Check 13's fixture: a Gitea repository, a read-only deploy key made here
+#: (the private half never leaves this Pod) and an SSH repository connector of
+#: the run's user; ``cleanup`` removes the connectors and the repository (the
+#: latter only with the run's creation-intent marker).
+IN_POD_REPOSITORY = (
+    _IN_POD_HTTP
+    + r"""
+import asyncio
+async def main():
+    from orchestrator.services.gitea import GiteaClient
+    client = GiteaClient()
+    out = {}
+    try:
+        if not await client.ensure_initialized():
+            return {"error": "gitea is not initialized"}
+        if spec["action"] == "setup":
+            from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+            from cryptography.hazmat.primitives.serialization import (
+                Encoding, NoEncryption, PrivateFormat, PublicFormat)
+            key = Ed25519PrivateKey.generate()
+            private = key.private_bytes(Encoding.PEM, PrivateFormat.OpenSSH, NoEncryption()).decode()
+            public = key.public_key().public_bytes(Encoding.OpenSSH, PublicFormat.OpenSSH).decode()
+            if not await client.create_repo(spec["repo"], intent_marker=spec["marker"]):
+                return {"error": "repository creation"}
+            if await client.ensure_repo_deploy_key(
+                    spec["repo"], title=spec["repo"], public_key=f"{public} {spec['repo']}",
+                    access_mode="read") is None:
+                return {"error": "deploy key"}
+            host, port = client._ssh_internal_endpoint()
+            url = f"ssh://git@{host}:{port}/{client.repository_owner}/{spec['repo']}.git"
+            status, text = call("POST", "/api/datasources", {
+                "name": spec["name"], "scope_mode": "all", "type": "repository",
+                "connection_url": url, "config": {"forge": "gitea"},
+                "credentials": {"auth_method": "ssh", "ssh_key": private}})
+            created = json.loads(text) if status in (200, 201) else {}
+            if not created.get("id"):
+                return {"error": f"connector (HTTP {status})"}
+            out["connector"] = str(created["id"])
+        elif spec["action"] == "cleanup":
+            out["connectors"] = [call("DELETE", f"/api/datasources/{c}")[0] for c in spec["connectors"]]
+            out["repository"] = await client.delete_repo(spec["repo"], intent_marker=spec["marker"])
+    finally:
+        await client.close()
+    return out
+try:
+    print(json.dumps(asyncio.run(main())))
+except Exception as error:
+    print(json.dumps({"error": type(error).__name__}))
+"""
+)
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers
+# ---------------------------------------------------------------------------
+
+
+def _whole_number(raw: str | None, default: int) -> int:
+    """``CONTAINER_IDLE_RELEASE_WAIT_MINUTES`` as the orchestrator reads it
+    (container_idle_settings._int_at_least, floor 1)."""
+    text = (raw or "").strip()
+    try:
+        value = int(text)
+    except ValueError:
+        try:
+            number = float(text)
+        except ValueError:
+            return default
+        if not number.is_integer():
+            return default
+        value = int(number)
+    return value if value >= 1 else default
+
+
+def requirement_problem(settings: dict[str, Any]) -> str | None:
+    """What is wrong with the orchestrator Pod's settings for this gate,
+    read as the orchestrator reads them; None when they fit."""
+    env = settings.get("env") or {}
+    pvc = env.get("WORKSPACE_PVC_ENABLED")
+    if pvc is not None and pvc.strip().lower() not in {"0", "false", "no", "off"}:
+        return f"WORKSPACE_PVC_ENABLED is {pvc!r}; the gate needs false"
+    enabled = env.get("CONTAINER_IDLE_RELEASE_ENABLED")
+    if (enabled or "").strip().lower() != "true":
+        return f"CONTAINER_IDLE_RELEASE_ENABLED is {enabled!r}; the gate needs true"
+    wait = env.get("CONTAINER_IDLE_RELEASE_WAIT_MINUTES")
+    if _whole_number(wait, 15) != WAIT_MINUTES:
+        return (
+            f"CONTAINER_IDLE_RELEASE_WAIT_MINUTES is {wait!r}; "
+            f"the gate needs {WAIT_MINUTES}"
+        )
+    if settings.get("store") is not True:
+        return "the snapshot store does not answer an in-pod read"
+    return None
+
+
+def store_key(listing: str, key_digest: str) -> str | None:
+    """The Garage key whose id the orchestrator Pod uses (by digest)."""
+    for line in listing.splitlines():
+        for token in line.split():
+            if (
+                _GARAGE_KEY.match(token)
+                and hashlib.sha256(token.encode()).hexdigest()[:16] == key_digest
+            ):
+                return token
+    return None
+
+
+def key_rights(info: str, key: str) -> str:
+    """The key's rights on the bucket from ``garage bucket info``: some of
+    R, W and O; empty when the key is not listed (it has none)."""
+    for line in info.splitlines():
+        if "INFO" in line[:40]:
+            continue
+        tokens = line.split()
+        if key in tokens:
+            index = tokens.index(key)
+            if index > 0 and _RIGHTS.match(tokens[index - 1]):
+                return tokens[index - 1]
+    return ""
+
+
+def remote_shape(url: str) -> str:
+    """A remote URL with its credentials replaced: what a FAIL may print."""
+    url = (url or "").strip()
+    if not url:
+        return "<no remote>"
+    match = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*://)(?:[^@/]*@)?(.*)$", url)
+    if match:
+        scheme, rest = match.groups()
+        credentials = (
+            "<credentials>@" if "@" in url.split("//", 1)[1].split("/", 1)[0] else ""
+        )
+        return f"{scheme}{credentials}{rest}"
+    if "@" in url.split(":", 1)[0]:
+        return "<credentials>@" + url.split("@", 1)[1]
+    return url
+
+
+def _uuid(value: Any, what: str) -> str:
+    text = str(value or "")
+    if not _UUID.match(text):
+        raise GateFailure(f"{what}: no id in the answer")
+    return text
+
+
+def _short(job_id: str) -> str:
+    return job_id[:8]
+
+
+# ---------------------------------------------------------------------------
+# One run
+# ---------------------------------------------------------------------------
+
+
+class Gate:
+    """One run: the cluster calls, the checks and the cleanup."""
+
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        self.kubectl = KubectlRunner()
+        self.gate_id = args.gate_id or "wsrg-" + secrets.token_hex(4)
+        self.tag = job_tag(self.gate_id)
+        self.settings: dict[str, Any] = {}
+        self.user_id = ""
+        self.results: dict[str, tuple[str, str]] = {}
+        self.jobs: dict[str, str] = {}  # label -> id, every job the run made
+        self.sessions: list[str] = []
+        self.connectors: list[str] = []
+        self.batch_errors: dict[str, str] = {}
+        self.files: dict[str, str] = {}  # file name -> sha256 of its bytes
+        self.store_denied: str | None = None  # the rights the key had
+        self.store_key = ""
+        self.cleanup_failed: list[str] = []
+        # The job and Session ids the cleanup removed: the inventory after the
+        # run leaves their store objects out.
+        self.removed_ids: tuple[list[str], list[str]] = ([], [])
+
+    # -- output --------------------------------------------------------------
+
+    def report(self, check_id: str, verdict: str, detail: str) -> None:
+        self.results[check_id] = (verdict, detail)
+        print(f"{check_id:>4}. {verdict:<6} {detail}")
+
+    def note(self, text: str) -> None:
+        print(f"      {text}")
+
+    # -- plumbing ------------------------------------------------------------
+
+    def in_pod(
+        self, program: str, spec: dict[str, Any], *, step: str, timeout: int = 180
+    ):
+        out = self.kubectl.run(
+            ["exec", "-i", ORCHESTRATOR, "-c", ORCHESTRATOR_CONTAINER, "--"]
+            + ["python3", "-c", program],
+            step=step,
+            stdin=json.dumps(spec),
+            timeout=timeout,
+        )
+        lines = out.strip().splitlines()
+        try:
+            return json.loads(lines[-1])
+        except (IndexError, ValueError):
+            raise GateFailure(f"{step}: no answer") from None
+
+    def psql(self, sql: str, *, step: str) -> str:
+        return self.kubectl.run(
+            ["exec", "-i", POSTGRES_POD, "-c", "postgres", "--"]
+            + ["psql", "-U", "postgres", "-d", "srw", "-At", "-v", "ON_ERROR_STOP=1"],
+            step=step,
+            stdin=sql,
+            timeout=60,
+        )
+
+    def rows(self, query: str, *, step: str) -> list[dict[str, Any]]:
+        out = self.psql(
+            f"SELECT coalesce(json_agg(t), '[]'::json) FROM ({query}) t;\n", step=step
+        )
+        try:
+            return json.loads(out.strip() or "[]")
+        except ValueError:
+            raise GateFailure(f"{step}: no answer") from None
+
+    def api(
+        self, method: str, path: str, body: Any = None, *, step: str, timeout: int = 120
+    ) -> tuple[int, Any]:
+        answer = self.in_pod(
+            IN_POD_API,
+            {
+                "user": self.user_id,
+                "method": method,
+                "path": path,
+                "body": body,
+                "timeout": timeout,
+            },
+            step=step,
+            timeout=timeout + 60,
+        )
+        try:
+            parsed = json.loads(answer.get("text") or "null")
+        except ValueError:
+            parsed = None
+        return int(answer.get("status", -1)), parsed
+
+    def api_ok(self, method: str, path: str, body: Any = None, *, step: str) -> Any:
+        status, parsed = self.api(method, path, body, step=step)
+        if status not in (200, 201, 202, 204):
+            raise GateFailure(f"{step}: HTTP {status}")
+        return parsed
+
+    def api_retry(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        step: str,
+        busy: tuple[int, ...] = (409, 500, 503),
+        seconds: int = 180,
+    ) -> int:
+        """Call until the answer is not a busy one; the last status."""
+        end = time.time() + seconds
+        while True:
+            status, _ = self.api(method, path, body, step=step)
+            if status not in busy or time.time() > end:
+                return status
+            time.sleep(3)
+
+    def watch(
+        self,
+        path: str,
+        *,
+        fields: list[str],
+        until: dict[str, list[Any]],
+        stop: dict[str, list[Any]] | None = None,
+        timeout: int,
+        every: float = 1.0,
+        act: dict[str, Any] | None = None,
+        step: str,
+    ) -> dict[str, Any]:
+        return self.in_pod(
+            IN_POD_WATCH,
+            {
+                "user": self.user_id,
+                "path": path,
+                "fields": fields,
+                "until": until,
+                "stop": stop or {},
+                "timeout": timeout,
+                "every": every,
+                "act": act,
+            },
+            step=step,
+            timeout=timeout + 420,
+        )
+
+    def watch_job(
+        self,
+        job_id: str,
+        *,
+        until: dict[str, list[Any]],
+        stop: dict[str, list[Any]] | None = None,
+        timeout: int,
+        act: dict[str, Any] | None = None,
+        every: float = 1.0,
+        step: str,
+    ) -> dict[str, Any]:
+        return self.watch(
+            f"/api/jobs/{job_id}",
+            fields=[
+                "status",
+                "workspace_lifecycle.state",
+                "workspace_lifecycle.reason_code",
+            ],
+            until=until,
+            stop=stop,
+            timeout=timeout,
+            every=every,
+            act=act,
+            step=step,
+        )
+
+    @staticmethod
+    def last(result: dict[str, Any]) -> dict[str, Any]:
+        transitions = result.get("transitions") or []
+        return transitions[-1][1] if transitions else {}
+
+    @staticmethod
+    def seen(result: dict[str, Any], field: str, *, act: bool = False) -> list[Any]:
+        """Every value ``field`` took while watched; with ``act``, first the
+        value in the action's own answer (the IDE's POST answers in the shape
+        of its GET; a Resume's answer is not a job)."""
+        values = [fields.get(field) for _, fields in result.get("transitions") or []]
+        if act and result.get("act_fields"):
+            values.insert(0, result["act_fields"].get(field))
+        return values
+
+    def describe(self, result: dict[str, Any]) -> str:
+        current = self.last(result)
+        return (
+            ", ".join(
+                f"{name.split('.')[-1]}={current.get(name)}"
+                for name in (
+                    "status",
+                    "workspace_lifecycle.state",
+                    "workspace_lifecycle.reason_code",
+                )
+                if name in current
+            )
+            or f"HTTP {current.get('_http')}"
+        )
+
+    def workspace(self, pod: str, script: str, *, step: str, timeout: int = 180) -> str:
+        """Run ``script`` as agent-host in a workspace Pod (on stdin, never in
+        an argument)."""
+        return self.kubectl.run(
+            ["exec", "-i", pod, "-c", WORKSPACE_CONTAINER, "--"]
+            + ["su", "-s", "/bin/bash", "agent-host", "-c", "bash -s"],
+            step=step,
+            stdin="set -u\ncd ~\n" + script,
+            timeout=timeout,
+        )
+
+    def pods(self, selector: str, *, step: str) -> list[dict[str, Any]]:
+        out = self.kubectl.run(["get", "pods", "-l", selector, "-o", "json"], step=step)
+        try:
+            return json.loads(out).get("items") or []
+        except ValueError:
+            raise GateFailure(f"{step}: no answer") from None
+
+    def ready_pod(self, kind: str, owner_id: str, *, timeout: int = 240) -> str:
+        """The name of the owner's running workspace Pod, once it is ready."""
+        label = "srw/job-id" if kind == "job" else "srw/thread-id"
+        end = time.time() + timeout
+        while time.time() < end:
+            for pod in self.pods(
+                f"app=srw-workspace,{label}={owner_id}", step="find the workspace Pod"
+            ):
+                statuses = pod.get("status", {}).get("containerStatuses") or []
+                if (
+                    not pod["metadata"].get("deletionTimestamp")
+                    and pod.get("status", {}).get("phase") == "Running"
+                    and any(
+                        s.get("name") == WORKSPACE_CONTAINER and s.get("ready")
+                        for s in statuses
+                    )
+                ):
+                    return pod["metadata"]["name"]
+            time.sleep(3)
+        raise GateFailure(f"no ready workspace Pod for {kind} {_short(owner_id)}")
+
+    def garage(self, arguments: list[str], *, step: str) -> str:
+        return self.kubectl.run(
+            ["exec", GARAGE_POD, "--", "/garage", *arguments], step=step, timeout=60
+        )
+
+    def arm(self, run: str, scenario: str) -> None:
+        answer = self.kubectl.run(
+            ["exec", "-i", STANDIN, "--", "python3", "-c", IN_POD_CONTROL],
+            step="arm the model stand-in",
+            stdin=json.dumps(
+                {
+                    "path": f"/control/scenarios/{run}/arm",
+                    "body": {"scenario": scenario, "required_responses": 100},
+                }
+            ),
+            timeout=60,
+        )
+        try:
+            status = json.loads(answer.strip().splitlines()[-1])["status"]
+        except (IndexError, ValueError, KeyError):
+            status = -1
+        if not 200 <= int(status) < 300:
+            raise GateFailure(f"arm the model stand-in: HTTP {status}")
+
+    # -- reads ---------------------------------------------------------------
+
+    def job_row(self, job_id: str) -> dict[str, Any]:
+        found = self.rows(
+            "SELECT status, assigned_agent_id::text AS agent, "
+            "context->'last_idle_release' AS last_release, "
+            "context->'workspace_restore' AS restore "
+            f"FROM jobs WHERE id = '{_uuid(job_id, 'job')}'",
+            step="read the job row",
+        )
+        if not found:
+            raise GateFailure(f"job {_short(job_id)} has no row")
+        return found[0]
+
+    def request_count(self, job_id: str) -> Any:
+        return self.in_pod(
+            IN_POD_REQUEST_COUNT,
+            {"user": self.user_id, "job": job_id},
+            step="count the job's model requests",
+        ).get("total")
+
+    def agent_marks(self, job_id: str) -> tuple[Any, Any]:
+        """What changes when an agent takes the job: its assigned agent and
+        its model requests."""
+        return self.job_row(job_id).get("agent"), self.request_count(job_id)
+
+    # -- requirements --------------------------------------------------------
+
+    def requirements(self) -> str | None:
+        """Check 1. None when the run may go on; else what is wrong."""
+        self.settings = self.in_pod(
+            IN_POD_SETTINGS, {}, step=STEP_SETTINGS, timeout=120
+        )
+        problem = requirement_problem(self.settings)
+        if problem:
+            return problem
+        model = self.psql(
+            f"SELECT count(*) FROM models WHERE model_id = '{self.args.model}';\n",
+            step=STEP_MODEL,
+        ).strip()
+        if model in ("", "0"):
+            return f"no model row for --model {self.args.model}"
+        user = self.psql(
+            f"SELECT id FROM users WHERE email = '{self.args.user}';\n", step=STEP_USER
+        ).split()
+        if len(user) != 1 or not _UUID.match(user[0]):
+            return "--user names no single account"
+        self.user_id = user[0]
+        return None
+
+    def settings_line(self) -> str:
+        env = self.settings.get("env") or {}
+        return (
+            f"volumes off, idle release on, wait {WAIT_MINUTES} min, max failures "
+            f"{env.get('CONTAINER_IDLE_RELEASE_MAX_FAILURES') or 'default'}, restore "
+            f"attempts {env.get('CONTAINER_RESTORE_MAX_ATTEMPTS') or 'default'}; "
+            f"the snapshot store answers; model {self.args.model}"
+        )
+
+    # -- jobs ----------------------------------------------------------------
+
+    def create_job(self, label: str, *, keep: bool = False, datasources=()) -> str:
+        """A review job on the stand-in, named after the run."""
+        run = f"{self.gate_id}-{label}"
+        self.arm(run, "worker-job")
+        mark = f" {KEEP_MARK}" if keep else ""
+        model = self.args.model
+        body: dict[str, Any] = {
+            "description": (
+                f"E2E-{run} workspace release gate, {label}: write a marker file in "
+                f"the workspace, read it back, then complete the job. {self.tag}{mark}"
+            ),
+            "user_id": self.user_id,
+            "execution_lane": "stateless",
+            "config_override": {
+                "autonomy": "review",
+                "llm": {"model": model},
+                "auxiliary": {"model": model},
+                "scholar": {"enabled": False},
+                "memory": {"enabled": False},
+                "verification": {"enabled": False},
+            },
+        }
+        if datasources:
+            body["datasource_ids"] = list(datasources)
+        else:
+            body["network_tier"] = "no-internet"
+        created = self.api_ok("POST", "/api/jobs", body, step=f"create job {label}")
+        created = created if isinstance(created, dict) else {}
+        job_id = _uuid(
+            created.get("id") or created.get("job_id"), f"create job {label}"
+        )
+        self.jobs[label] = job_id
+        # A person's name wins over a generated one, in either order. The
+        # task text carries the tag too, so a rename that never lands still
+        # leaves the job findable.
+        self.api_retry(
+            "PATCH",
+            f"/api/jobs/{job_id}",
+            {"title": f"wsr gate {label} {self.tag}{mark}"},
+            step=f"name job {label}",
+            busy=(409,),
+            seconds=30,
+        )
+        print(f"      job {label}: {job_id}")
+        return job_id
+
+    def wait_review(self, job_id: str, *, timeout: int = 600) -> None:
+        result = self.watch_job(
+            job_id,
+            until={"status": ["pending_review"]},
+            stop={"status": list(TERMINAL)},
+            timeout=timeout,
+            every=2.0,
+            step="wait for pending_review",
+        )
+        if not result.get("reached"):
+            raise GateFailure(
+                f"job {_short(job_id)} did not wait for review ({self.describe(result)})"
+            )
+
+    def wait_suspended(self, job_id: str, *, timeout: int) -> dict[str, Any]:
+        result = self.watch_job(
+            job_id,
+            until={"workspace_lifecycle.state": ["suspended"]},
+            stop={"status": list(TERMINAL)},
+            timeout=timeout,
+            every=1.0,
+            step="wait for the release",
+        )
+        if not result.get("reached"):
+            raise GateFailure(
+                f"job {_short(job_id)} not released within {timeout} s "
+                f"({self.describe(result)})"
+            )
+        return result
+
+    def resume(
+        self, job_id: str, *, until, stop, timeout: int, step: str
+    ) -> dict[str, Any]:
+        return self.watch_job(
+            job_id,
+            act={
+                "method": "POST",
+                "path": f"/api/jobs/{job_id}/resume",
+                "body": {
+                    "feedback": "Please add a second marker file and check the first."
+                },
+            },
+            until=until,
+            stop=stop,
+            timeout=timeout,
+            every=0.5,
+            step=step,
+        )
+
+    def start_batch(self) -> None:
+        """The jobs checks 9, 10, 11 and 13 need released: started together
+        after check 2, so they sleep while checks 3 to 8 run."""
+        for label, keep in (
+            ("held", False),
+            ("corrupt", False),
+            ("cancel", False),
+            ("approve", False),
+            ("kept", True),
+        ):
+            try:
+                self.create_job(label, keep=keep)
+            except GateFailure as error:
+                self.batch_errors[label] = str(error)
+        try:
+            fixture = self.in_pod(
+                IN_POD_REPOSITORY,
+                {
+                    "user": self.user_id,
+                    "action": "setup",
+                    "repo": repository_name(self.gate_id),
+                    "marker": repository_marker(self.gate_id),
+                    "name": f"{self.gate_id} repository {self.tag}",
+                },
+                step="set up the repository fixture",
+                timeout=240,
+            )
+            if fixture.get("error") or not fixture.get("connector"):
+                raise GateFailure(
+                    f"set up the repository fixture: {fixture.get('error') or 'no connector'}"
+                )
+            connector = _uuid(fixture["connector"], "set up the repository fixture")
+            self.connectors.append(connector)
+            self.create_job("repository", datasources=[connector])
+        except GateFailure as error:
+            self.batch_errors["repository"] = str(error)
+
+    def released_batch_job(self, label: str) -> str:
+        if label in self.batch_errors:
+            raise GateFailure(f"its job was not made: {self.batch_errors[label]}")
+        if label not in self.jobs:
+            raise GateFailure("its job was not made")
+        job_id = self.jobs[label]
+        self.wait_review(job_id, timeout=900)
+        self.wait_suspended(job_id, timeout=WAIT_SECONDS + 600)
+        return job_id
+
+    # -- checks --------------------------------------------------------------
+
+    def check_2(self) -> str:
+        job_id = self.create_job("release")
+        self.wait_review(job_id)
+        contents = {
+            name: secrets.token_hex(16)
+            for name in ("committed.txt", "uncommitted.txt", "ignored.log")
+        }
+        self.files = {
+            name: hashlib.sha256(text.encode()).hexdigest()
+            for name, text in contents.items()
+        }
+        pod = self.ready_pod("job", job_id)
+        out = self.workspace(
+            pod,
+            "set -e\ncd ~/workspace\n"
+            "printf '\\n%s\\n' 'ignored.log' >> .gitignore\n"
+            f"printf '%s' '{contents['committed.txt']}' > committed.txt\n"
+            "git add committed.txt .gitignore >/dev/null\n"
+            "git -c user.name='workspace release gate' -c user.email=gate@example.invalid "
+            "-c commit.gpgsign=false commit -q --no-verify "
+            "-m 'workspace release gate: committed.txt' >/dev/null\n"
+            f"printf '%s' '{contents['uncommitted.txt']}' > uncommitted.txt\n"
+            f"printf '%s' '{contents['ignored.log']}' > ignored.log\n"
+            "if git check-ignore -q ignored.log; then echo ignored=yes; else echo ignored=no; fi\n",
+            step="write the three files",
+        )
+        if "ignored=yes" not in out:
+            raise GateFailure("ignored.log is not ignored by git")
+        result = self.wait_suspended(job_id, timeout=WAIT_SECONDS + 300)
+        # Measured in the Pod: from the first poll of the wait to suspended.
+        seconds = result["transitions"][-1][0]
+        durations = (self.job_row(job_id).get("last_release") or {}).get(
+            "durations_ms"
+        ) or {}
+        missing = [key for key in RELEASE_DURATIONS if key not in durations]
+        measured = " ".join(f"{key}={durations.get(key)}" for key in RELEASE_DURATIONS)
+        if missing:
+            raise GateFailure(
+                f"suspended after {seconds} s, but durations_ms lacks {missing} ({measured})"
+            )
+        return f"suspended {seconds} s after the wait began; durations_ms {measured}"
+
+    def released_job(self) -> str:
+        job_id = self.jobs.get("release")
+        if not job_id or self.results.get("2", ("",))[0] != "PASS":
+            raise GateFailure("not run: check 2 did not release its job")
+        return job_id
+
+    def check_3(self) -> str:
+        job_id = self.released_job()
+        manifest = self.in_pod(
+            IN_POD_S3, {"action": "manifest", "job": job_id}, step="read the manifest"
+        )
+        if manifest.get("error"):
+            raise GateFailure(f"read the manifest: {manifest['error']}")
+        if (
+            manifest.get("captured_paths") != CAPTURED_PATHS
+            or manifest.get("strict_terminal") is not True
+        ):
+            raise GateFailure(
+                f"captured_paths={manifest.get('captured_paths')} "
+                f"strict_terminal={manifest.get('strict_terminal')}"
+            )
+        return f"captured_paths {CAPTURED_PATHS}, strict_terminal true"
+
+    def check_4(self) -> str:
+        job_id = self.released_job()
+        pods = self.pods(
+            f"app=srw-workspace,srw/job-id={job_id}", step="list the job's Pods"
+        )
+        status = self.job_row(job_id)["status"]
+        if pods or status != "pending_review":
+            raise GateFailure(f"{len(pods)} workspace Pod(s), status {status}")
+        return "no workspace Pod; status pending_review"
+
+    def files_script(self) -> str:
+        return (
+            "cd ~/workspace\n"
+            "for f in committed.txt uncommitted.txt ignored.log; do\n"
+            '  if [ -f "$f" ]; then echo "sha $f $(sha256sum < "$f" | cut -d" " -f1)"; '
+            'else echo "sha $f missing"; fi\n'
+            "done\n"
+            'git status --porcelain >/dev/null 2>&1; echo "git_status_rc=$?"\n'
+        )
+
+    def file_hashes(self, out: str) -> dict[str, str]:
+        found = {}
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[0] == "sha":
+                found[parts[1]] = parts[2]
+        return found
+
+    def check_5(self) -> str:
+        job_id = self.released_job()
+        result = self.resume(
+            job_id,
+            until={"status": ["processing"]},
+            stop={"status": list(TERMINAL)},
+            timeout=600,
+            step="resume the released job",
+        )
+        if result.get("act_status") not in (200, 202):
+            raise GateFailure(f"Resume answered HTTP {result.get('act_status')}")
+        waking = "waking" in self.seen(result, "workspace_lifecycle.state")
+        if not result.get("reached"):
+            raise GateFailure(f"the job did not run ({self.describe(result)})")
+        turn = self.in_pod(
+            IN_POD_FIRST_TURN,
+            {
+                "user": self.user_id,
+                "job": job_id,
+                "since": result["t0"],
+                "notice": RESTORED_NOTICE,
+                "timeout": 300,
+            },
+            step="read the first agent turn",
+            timeout=480,
+        )
+        self.wait_review(job_id)
+        out = self.workspace(
+            self.ready_pod("job", job_id),
+            self.files_script(),
+            step="read the three files",
+        )
+        problems = []
+        if not waking:
+            problems.append("waking was never seen")
+        if not turn.get("found"):
+            problems.append("no agent turn after the Resume")
+        elif turn.get("notice_count") != 1:
+            problems.append(
+                f"the notice is in the first turn {turn.get('notice_count')} times "
+                f"({turn.get('messages')} messages)"
+            )
+        found = self.file_hashes(out)
+        wrong = [
+            name for name, digest in self.files.items() if found.get(name) != digest
+        ]
+        if wrong:
+            problems.append(f"bytes differ or missing: {wrong}")
+        if "git_status_rc=0" not in out:
+            problems.append("git status did not exit 0")
+        if problems:
+            raise GateFailure("; ".join(problems))
+        return (
+            f"waking, then running; first agent turn {turn.get('seconds')} s after the "
+            "Resume, notice once; the three files intact; git status 0"
+        )
+
+    def check_6(self) -> str:
+        job_id = self.released_job()
+        if self.results.get("5", ("",))[0] != "PASS":
+            raise GateFailure("not run: check 5 did not wake the job")
+        self.wait_suspended(job_id, timeout=WAIT_SECONDS + 300)
+        before = self.agent_marks(job_id)
+        result = self.watch(
+            f"/api/jobs/{job_id}/ide",
+            fields=["status", "source"],
+            act={"method": "POST", "path": f"/api/jobs/{job_id}/ide", "body": {}},
+            until={"status": ["active", "failed", "unavailable", "error"]},
+            timeout=420,
+            every=1.0,
+            step="open the job's IDE",
+        )
+        final = self.last(result)
+        problems = []
+        if "restoring" not in self.seen(result, "status", act=True):
+            problems.append("restoring was never answered")
+        if final.get("status") != "active" or final.get("source") != LIVE_WORKSPACE:
+            problems.append(
+                f"IDE status={final.get('status')} source={final.get('source')}"
+            )
+        row = self.job_row(job_id)
+        if row["status"] != "pending_review":
+            problems.append(f"job status {row['status']}")
+        if self.agent_marks(job_id) != before:
+            problems.append("an agent took the job")
+        if final.get("status") == "active":
+            out = self.workspace(
+                self.ready_pod("job", job_id),
+                self.files_script(),
+                step="read uncommitted.txt",
+            )
+            if (
+                self.file_hashes(out).get("uncommitted.txt")
+                != self.files["uncommitted.txt"]
+            ):
+                problems.append("uncommitted.txt lost its bytes")
+            status, _ = self.api(
+                "GET", f"/api/ide/{job_id}/proxy/", step="GET the IDE proxy root"
+            )
+            if status != 200:
+                problems.append(f"proxy root answered HTTP {status}")
+        if problems:
+            raise GateFailure("; ".join(problems))
+        return "restoring, then active from the live workspace; still pending_review, no agent; uncommitted.txt intact; proxy 200"
+
+    def session_turn(self, thread_id: str, run: str, text: str) -> None:
+        def queue() -> tuple[str, int, int] | None:
+            found = self.rows(
+                "SELECT state, coalesce(input_seq, 0) AS input, coalesce(consumed_seq, 0) "
+                f"AS consumed FROM run_queue WHERE unit_id = '{thread_id}'",
+                step="read the Session's queue",
+            )
+            if not found:
+                return None
+            return found[0]["state"], int(found[0]["input"]), int(found[0]["consumed"])
+
+        before = queue()
+        previous = before[1] if before else 0
+        self.api_ok(
+            "POST",
+            f"/api/persistent/threads/{thread_id}/input",
+            {"content": f"E2E-{run} workspace release gate: {text}"},
+            step="send a message",
+        )
+        end = time.time() + 420
+        while time.time() < end:
+            current = queue()
+            if current and current[0] == "parked":
+                raise GateFailure("the Session's queue parked")
+            if (
+                current
+                and current[0] == "done"
+                and current[1] > previous
+                and current[1] == current[2]
+            ):
+                return
+            time.sleep(3)
+        raise GateFailure("no reply within 420 s")
+
+    def thread_row(self, thread_id: str) -> dict[str, Any]:
+        found = self.rows(
+            "SELECT status, execution_lane AS lane, "
+            "metadata->'workspace_container'->>'status' AS workspace "
+            f"FROM threads WHERE id = '{thread_id}'",
+            step="read the Session row",
+        )
+        if not found:
+            raise GateFailure("the Session has no row")
+        return found[0]
+
+    def wait_thread(
+        self, thread_id: str, want: Callable[[dict], bool], *, timeout: int, what: str
+    ) -> float:
+        started = time.time()
+        while time.time() - started < timeout:
+            if want(self.thread_row(thread_id)):
+                return round(time.time() - started, 1)
+            time.sleep(3)
+        row = self.thread_row(thread_id)
+        raise GateFailure(
+            f"not {what} within {timeout} s (status {row['status']}, workspace {row['workspace']})"
+        )
+
+    def session_file(self, thread_id: str, name: str) -> str | None:
+        out = self.workspace(
+            self.ready_pod("thread", thread_id),
+            f'if [ -f "{name}" ]; then sha256sum < "{name}" | cut -d" " -f1; else echo missing; fi\n',
+            step="read the Session's file",
+        )
+        return out.strip() or None
+
+    def check_8(self) -> str:
+        run = f"{self.gate_id}-session"
+        self.arm(run, "reply")
+        model = self.args.model
+        created = self.api_ok(
+            "POST",
+            "/api/persistent/threads",
+            {
+                "title": f"wsr gate session {self.tag}",
+                "model": model,
+                "datasource_ids": [],
+                "config_override": {
+                    "workspace": {"backend": "sandbox"},
+                    "memory": {"enabled": False},
+                    "scholar": {"enabled": False},
+                    "auxiliary": {"model": model},
+                },
+            },
+            step="create the Session",
+        )
+        created = created if isinstance(created, dict) else {}
+        thread_id = _uuid(
+            created.get("thread_id") or created.get("id"), "create the Session"
+        )
+        self.sessions.append(thread_id)
+        print(f"      Session: {thread_id}")
+        try:
+            lane = self.thread_row(thread_id)["lane"]
+            if lane != "stateless":
+                raise GateFailure(f"the Session runs on the {lane} lane, not stateless")
+            self.session_turn(thread_id, run, "say hello")
+            name = f"{self.gate_id}-session.txt"
+            content = secrets.token_hex(16)
+            digest = hashlib.sha256(content.encode()).hexdigest()
+            self.workspace(
+                self.ready_pod("thread", thread_id),
+                f"printf '%s' '{content}' > {name}\n",
+                step="write the Session's file",
+            )
+            asleep = self.wait_thread(
+                thread_id,
+                lambda row: row["status"] == "suspended"
+                and row["workspace"] == "suspended",
+                timeout=WAIT_SECONDS + 300,
+                what="suspended",
+            )
+            self.session_turn(thread_id, run, "one more")
+            if self.session_file(thread_id, name) != digest:
+                raise GateFailure("after the wake the file is missing or changed")
+            status = self.api_retry(
+                "DELETE",
+                f"/api/persistent/threads/{thread_id}",
+                step="end the Session",
+                busy=(409,),
+            )
+            if status != 200:
+                raise GateFailure(f"End answered HTTP {status}")
+            self.wait_thread(
+                thread_id,
+                lambda row: row["status"] == "ended",
+                timeout=180,
+                what="ended",
+            )
+            self.api_ok(
+                "POST",
+                f"/api/persistent/threads/{thread_id}/resume",
+                {},
+                step="resume the Session",
+            )
+            self.session_turn(thread_id, run, "after the Resume")
+            if self.session_file(thread_id, name) != digest:
+                raise GateFailure("after End and Resume the file is missing or changed")
+        finally:
+            # Gone before check 9 takes the store away, so its own release
+            # cannot fall into the outage. Cleanup tries again if this fails.
+            try:
+                self.remove_session(thread_id)
+            except GateFailure as error:
+                self.note(f"the Session stays until cleanup: {error}")
+        return f"suspended {asleep} s after its reply; a message woke it with the file; End and Resume kept it"
+
+    def check_9(self) -> str:
+        held = self.released_batch_job("held")
+        down = self.store_down_job()
+        self.deny_store()
+        try:
+            not_released = self.expect_not_released(down)
+            wake_held = self.expect_wake_held(held)
+        finally:
+            self.give_store_back()
+        restored = self.expect_restored(held)
+        return f"{not_released}; {wake_held}; {restored}"
+
+    def store_down_job(self) -> str:
+        """A job that waits with a live workspace and a ``sleep 9999`` in it,
+        made before the store goes away so its creation does not meet it."""
+        job_id = self.create_job("store-down")
+        self.wait_review(job_id)
+        pod = self.ready_pod("job", job_id)
+        self.workspace(
+            pod,
+            f"setsid sh -c 'echo $$ > /tmp/{self.gate_id}-sleep.pid; exec sleep 9999' "
+            ">/dev/null 2>&1 < /dev/null &\nsleep 1\n",
+            step="start sleep 9999",
+        )
+        if not self.sleep_alive(job_id):
+            raise GateFailure("sleep 9999 did not start in the store-down job")
+        return job_id
+
+    def sleep_alive(self, job_id: str) -> bool:
+        out = self.workspace(
+            self.ready_pod("job", job_id, timeout=30),
+            f"pid=$(cat /tmp/{self.gate_id}-sleep.pid 2>/dev/null)\n"
+            'if [ -n "$pid" ] && [ -r "/proc/$pid/cmdline" ] && '
+            "[ \"$(tr '\\0' ' ' < \"/proc/$pid/cmdline\")\" = 'sleep 9999 ' ]; "
+            "then echo alive=yes; else echo alive=no; fi\n",
+            step="look for sleep 9999",
+        )
+        return "alive=yes" in out
+
+    def deny_store(self) -> None:
+        bucket = str(self.settings.get("bucket") or "")
+        if not _BUCKET.match(bucket):
+            raise GateFailure("the snapshot bucket's name is not usable")
+        key = store_key(
+            self.garage(["key", "list"], step=STEP_KEYS),
+            str(self.settings.get("key_digest") or ""),
+        )
+        if key is None:
+            raise GateFailure(
+                "the orchestrator's store key is not in Garage's key list"
+            )
+        rights = key_rights(
+            self.garage(["bucket", "info", bucket], step=STEP_RIGHTS), key
+        )
+        if "R" not in rights:
+            raise GateFailure(
+                f"the store key has rights {rights or 'none'}; the gate wants R"
+            )
+        self.store_key = key
+        # Recorded before the deny: whatever happens next, the store is given back.
+        self.store_denied = rights
+        self.garage(
+            ["bucket", "deny", "--read", "--write", bucket, "--key", key],
+            step=STEP_DENY,
+        )
+        self.note(
+            f"store key {key[:8]}… denied read and write on {bucket} (had {rights})"
+        )
+
+    def give_store_back(self) -> None:
+        if self.store_denied is None:
+            return
+        rights, key = self.store_denied, self.store_key
+        bucket = str(self.settings.get("bucket"))
+        flags = [
+            flag
+            for letter, flag in (("R", "--read"), ("W", "--write"))
+            if letter in rights
+        ]
+        if flags:
+            self.garage(
+                ["bucket", "allow", *flags, bucket, "--key", key], step=STEP_ALLOW
+            )
+        self.store_denied = None
+        now = key_rights(self.garage(["bucket", "info", bucket], step=STEP_RIGHTS), key)
+        if now != rights:
+            raise GateFailure(
+                f"the store key has {now or 'no'} rights after the give-back, had {rights}"
+            )
+        self.note(f"store key {key[:8]}… given back its rights ({rights})")
+
+    def expect_not_released(self, job_id: str) -> str:
+        end = time.time() + WAIT_SECONDS + 300
+        release: dict[str, Any] = {}
+        while time.time() < end:
+            release = self.job_row(job_id).get("last_release") or {}
+            if release.get("reason"):
+                break
+            time.sleep(5)
+        problems = []
+        if release.get("reason") != STORE_UNREACHABLE:
+            problems.append(f"last_idle_release reason {release.get('reason')}")
+        if "quiesce" in (release.get("durations_ms") or {}):
+            problems.append("the workspace was quiesced")
+        try:
+            alive = self.sleep_alive(job_id)
+        except GateFailure as error:
+            alive = False
+            problems.append(f"its workspace is not reachable ({error})")
+        if not alive:
+            problems.append("sleep 9999 did not survive")
+        if problems:
+            raise GateFailure("store-down job: " + "; ".join(problems))
+        return (
+            "waiting job not released (store_unreachable, no quiesce, sleep 9999 alive)"
+        )
+
+    def expect_wake_held(self, job_id: str) -> str:
+        before = self.agent_marks(job_id)
+        result = self.resume(
+            job_id,
+            until={"workspace_lifecycle.state": ["wake_held"]},
+            stop={"status": list(TERMINAL) + ["processing"]},
+            timeout=600,
+            step="resume the released job under the outage",
+        )
+        # The status from the moment the wake is seen (the Resume has taken
+        # effect) to the hold: one value, never an end.
+        transitions = [fields for _, fields in result.get("transitions") or []]
+        woken = next(
+            (
+                index
+                for index, fields in enumerate(transitions)
+                if fields.get("workspace_lifecycle.state") == "waking"
+            ),
+            0,
+        )
+        statuses = {
+            fields.get("status")
+            for fields in transitions[woken:]
+            if fields.get("status")
+        }
+        problems = []
+        if not result.get("reached"):
+            problems.append(f"not wake_held ({self.describe(result)})")
+        if len(statuses) != 1 or statuses & set(TERMINAL):
+            problems.append(f"status went {sorted(statuses)}")
+        if self.agent_marks(job_id) != before:
+            problems.append("an agent took the job")
+        if problems:
+            raise GateFailure("held job: " + "; ".join(problems))
+        reason = self.last(result).get("workspace_lifecycle.reason_code")
+        return f"resumed job wake_held after {result.get('elapsed')} s ({reason}), status kept"
+
+    def expect_restored(self, job_id: str) -> str:
+        result = self.resume(
+            job_id,
+            until={"status": ["processing"]},
+            stop={"status": list(TERMINAL)},
+            timeout=600,
+            step="resume the held job",
+        )
+        restore = self.job_row(job_id).get("restore") or {}
+        if not result.get("reached") or restore.get("held") is True:
+            raise GateFailure(f"held job not restored ({self.describe(result)})")
+        return (
+            f"after the give-back it was restored and ran ({result.get('elapsed')} s)"
+        )
+
+    def check_10(self) -> str:
+        job_id = self.released_batch_job("corrupt")
+        written = self.in_pod(
+            IN_POD_S3,
+            {"action": "corrupt", "job": job_id},
+            step="overwrite the archive",
+        )
+        if not written.get("written"):
+            raise GateFailure(
+                f"overwrite the archive: {written.get('error') or 'nothing written'}"
+            )
+        before = self.agent_marks(job_id)
+        result = self.resume(
+            job_id,
+            until={"workspace_lifecycle.state": ["wake_held"]},
+            stop={"status": list(TERMINAL) + ["processing"]},
+            timeout=600,
+            step="resume the job with the corrupt archive",
+        )
+        final = self.last(result)
+        problems = []
+        if not result.get("reached"):
+            problems.append(f"not wake_held ({self.describe(result)})")
+        elif final.get("workspace_lifecycle.reason_code") != RESTORE_FAILED:
+            problems.append(f"reason {final.get('workspace_lifecycle.reason_code')}")
+        status = self.job_row(job_id)["status"]
+        if status in TERMINAL:
+            problems.append(f"status {status}")
+        if self.agent_marks(job_id) != before:
+            problems.append("an agent took the job")
+        if problems:
+            raise GateFailure("; ".join(problems))
+        return f"wake_held (restore_failed) after {result.get('elapsed')} s; status {status}; no agent"
+
+    def delete_job(self, job_id: str, *, step: str) -> bool:
+        status = self.api_retry("DELETE", f"/api/jobs/{job_id}", step=step)
+        gone = not self.rows(
+            f"SELECT 1 FROM jobs WHERE id = '{_uuid(job_id, 'job')}'",
+            step="look for the job",
+        )
+        return status in (200, 204, 404) and gone
+
+    def check_11a(self) -> str:
+        cancel = self.released_batch_job("cancel")
+        approve = self.released_batch_job("approve")
+        problems = []
+        status = self.api_retry(
+            "PUT", f"/api/jobs/{cancel}/cancel", step="cancel the released job"
+        )
+        if status != 200:
+            problems.append(f"cancel answered HTTP {status}")
+        status = self.api_retry(
+            "POST",
+            f"/api/jobs/{approve}/approve",
+            {},
+            step="approve the released job",
+            busy=(409, 503),
+        )
+        if status != 200:
+            problems.append(f"approve answered HTTP {status}")
+        for job_id, want in ((cancel, "cancelled"), (approve, "completed")):
+            result = self.watch_job(
+                job_id,
+                until={"status": [want]},
+                stop={"status": list(TERMINAL)},
+                timeout=300,
+                every=2.0,
+                step="wait for the end",
+            )
+            if self.last(result).get("status") != want:
+                problems.append(
+                    f"{_short(job_id)} is {self.last(result).get('status')}, not {want}"
+                )
+        if problems:
+            raise GateFailure("; ".join(problems))
+        for job_id in (cancel, approve):
+            if not self.delete_job(job_id, step="delete the ended job"):
+                problems.append(f"{_short(job_id)} could not be deleted")
+        if problems:
+            raise GateFailure("; ".join(problems))
+        return "cancelled and approved while released; both deleted"
+
+    def check_13(self) -> str:
+        job_id = self.released_batch_job("repository")
+        result = self.resume(
+            job_id,
+            until={"status": ["processing"]},
+            stop={"status": list(TERMINAL)},
+            timeout=600,
+            step="resume the repository job",
+        )
+        if not result.get("reached"):
+            raise GateFailure(f"the job did not run ({self.describe(result)})")
+        # The agent's next turn has attached the workspace once it waits again.
+        self.wait_review(job_id)
+        repo = repository_name(self.gate_id)
+        out = self.workspace(
+            self.ready_pod("job", job_id),
+            "cd ~/workspace\n"
+            "for d in repos/*/; do\n"
+            '  [ -d "$d.git" ] || continue\n'
+            '  url=$(git -C "$d" remote get-url origin 2>/dev/null)\n'
+            f'  case "$url" in *{repo}*) ;; *) continue ;; esac\n'
+            '  GIT_TERMINAL_PROMPT=0 timeout 90 git -C "$d" fetch -q </dev/null >/dev/null 2>&1\n'
+            '  echo "fetch_rc=$?"\n'
+            '  echo "remote=$url"\n'
+            "  break\n"
+            "done\n",
+            step="fetch in the repository checkout",
+            timeout=180,
+        )
+        lines = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        if "fetch_rc" not in lines:
+            raise GateFailure("no checkout of the fixture repository under repos/")
+        if lines["fetch_rc"] != "0":
+            raise GateFailure(
+                f"git fetch exited {lines['fetch_rc']}; remote {remote_shape(lines.get('remote', ''))}"
+            )
+        return "after the restore and the agent's next turn, git fetch in repos/ works"
+
+    # -- cleanup -------------------------------------------------------------
+
+    def remove_session(self, thread_id: str) -> bool:
+        thread_id = _uuid(thread_id, "Session")
+        status = self.api_retry(
+            "DELETE",
+            f"/api/persistent/threads/{thread_id}?permanent=true&force=true",
+            step="delete the Session",
+            busy=(409,),
+        )
+        gone = not self.rows(
+            f"SELECT 1 FROM threads WHERE id = '{thread_id}'",
+            step="look for the Session",
+        )
+        if not gone:
+            self.note(f"Session {_short(thread_id)} not deleted (HTTP {status})")
+        return gone
+
+    def remove_job(self, job_id: str) -> bool:
+        if not self.rows(
+            f"SELECT 1 FROM jobs WHERE id = '{_uuid(job_id, 'job')}'",
+            step="look for the job",
+        ):
+            return True
+        if self.job_row(job_id)["status"] not in TERMINAL:
+            self.api_retry(
+                "PUT", f"/api/jobs/{job_id}/cancel", step="cancel the job", seconds=120
+            )
+            end = time.time() + 180
+            while time.time() < end and self.job_row(job_id)["status"] not in TERMINAL:
+                time.sleep(3)
+        return self.delete_job(job_id, step="delete the job")
+
+    def run_objects(self) -> tuple[list[str], list[str], list[str], list[str]]:
+        """Jobs to remove, jobs kept, Sessions and connectors of this run."""
+        jobs = self.rows(
+            "SELECT id::text AS id, (coalesce(title, '') LIKE '%" + KEEP_MARK + "%' OR "
+            "description LIKE '%" + KEEP_MARK + "%') AS kept FROM jobs WHERE "
+            f"coalesce(title, '') LIKE '%{self.tag}%' OR description LIKE '%{self.tag}%'",
+            step="find the run's jobs",
+        )
+        threads = self.rows(
+            f"SELECT id::text AS id FROM threads WHERE title LIKE '%{self.tag}%'",
+            step="find the run's Sessions",
+        )
+        connectors = self.rows(
+            f"SELECT id::text AS id FROM datasources WHERE name LIKE '{self.gate_id} %'",
+            step="find the run's connectors",
+        )
+        kept_ids = {row["id"] for row in jobs if row["kept"]}
+        if "kept" in self.jobs:
+            kept_ids.add(self.jobs["kept"])
+        remove = sorted(
+            ({row["id"] for row in jobs} | set(self.jobs.values())) - kept_ids
+        )
+        return (
+            remove,
+            sorted(kept_ids),
+            sorted({row["id"] for row in threads} | set(self.sessions)),
+            sorted({row["id"] for row in connectors} | set(self.connectors)),
+        )
+
+    def remove_run_objects(self) -> bool:
+        remove, _kept, threads, connectors = self.run_objects()
+        self.removed_ids = (list(remove), list(threads))
+        ok = True
+        for thread_id in threads:
+            ok = (
+                self.step_ok(
+                    lambda t=thread_id: self.remove_session(t),
+                    f"Session {_short(thread_id)}",
+                )
+                and ok
+            )
+        for job_id in remove:
+            ok = (
+                self.step_ok(
+                    lambda j=job_id: self.remove_job(j), f"job {_short(job_id)}"
+                )
+                and ok
+            )
+        fixture = self.in_pod(
+            IN_POD_REPOSITORY,
+            {
+                "user": self.user_id,
+                "action": "cleanup",
+                "connectors": connectors,
+                "repo": repository_name(self.gate_id),
+                "marker": repository_marker(self.gate_id),
+            },
+            step="remove the repository fixture",
+            timeout=240,
+        )
+        if fixture.get("error") or fixture.get("repository") is not True:
+            self.note("the repository fixture was not removed")
+            ok = False
+        left_jobs, _kept, left_threads, left_connectors = self.run_objects()
+        if left_jobs or left_threads or left_connectors:
+            self.note(
+                f"left: {len(left_jobs)} job(s), {len(left_threads)} Session(s), "
+                f"{len(left_connectors)} connector(s)"
+            )
+            ok = False
+        return ok
+
+    def step_ok(self, step: Callable[[], bool], what: str) -> bool:
+        try:
+            if step():
+                self.note(f"removed {what}")
+                return True
+        except GateFailure as error:
+            self.note(f"{what}: {error}")
+        self.cleanup_failed.append(what)
+        return False
+
+    def cleanup(self) -> None:
+        try:
+            self.give_store_back()
+        except GateFailure as error:
+            self.cleanup_failed.append(str(error))
+            print(
+                f"  FAIL  {error}; give it back by hand: garage bucket allow --read --write"
+            )
+        try:
+            if not self.remove_run_objects():
+                self.cleanup_failed.append("the run's objects")
+        except GateFailure as error:
+            self.cleanup_failed.append(str(error))
+            print(f"  FAIL  cleanup stopped: {error}")
+        if self.cleanup_failed:
+            print(f"  FAIL  cleanup; later: --gate-id {self.gate_id} --sweep")
+        else:
+            print("  PASS  nothing of the run is left but the job kept for 11b")
+
+    def sweep(self) -> int:
+        """Clean up after an interrupted run with this gate id."""
+        self.settings = self.in_pod(
+            IN_POD_SETTINGS, {}, step=STEP_SETTINGS, timeout=120
+        )
+        user = self.psql(
+            f"SELECT id FROM users WHERE email = '{self.args.user}';\n", step=STEP_USER
+        ).split()
+        self.user_id = user[0] if len(user) == 1 and _UUID.match(user[0]) else ""
+        bucket = str(self.settings.get("bucket") or "")
+        key = store_key(
+            self.garage(["key", "list"], step=STEP_KEYS),
+            str(self.settings.get("key_digest") or ""),
+        )
+        if key and _BUCKET.match(bucket):
+            rights = key_rights(
+                self.garage(["bucket", "info", bucket], step=STEP_RIGHTS), key
+            )
+            if "R" not in rights or "W" not in rights:
+                # The rights before the run are not known here; the
+                # orchestrator's own key needs both to work at all.
+                self.garage(
+                    ["bucket", "allow", "--read", "--write", bucket, "--key", key],
+                    step=STEP_ALLOW,
+                )
+                self.note(
+                    f"store key {key[:8]}… had {rights or 'no'} rights; given read and write"
+                )
+        print("cleanup:")
+        self.cleanup()
+        self.print_inventory(None, self.inventory())
+        return 1 if self.cleanup_failed else 0
+
+    # -- outside the run -----------------------------------------------------
+
+    def inventory(self) -> dict[str, str]:
+        """What must be the same after the run: one short line each."""
+        removed_jobs, removed_threads = self.removed_ids
+        run_jobs = set(self.jobs.values()) | set(removed_jobs)
+        run_threads = set(self.sessions) | set(removed_threads)
+        found: dict[str, str] = {}
+
+        def read(name: str, how: Callable[[], str]) -> None:
+            try:
+                found[name] = how()
+            except GateFailure as error:
+                found[name] = f"unreadable ({error})"
+
+        read(
+            "model rows",
+            lambda: self.psql(
+                "SELECT count(*) || ' rows ' || coalesce(left(md5(string_agg(m::text, '|' "
+                "ORDER BY m.id)), 12), '-') FROM models m;\n",
+                step="read the model rows",
+            ).strip(),
+        )
+        read("store key rights", self.store_rights)
+        skip = [f"jobs/{i}/" for i in sorted(run_jobs)] + [
+            f"threads/{i}/" for i in sorted(run_threads)
+        ]
+
+        def objects() -> str:
+            answer = self.in_pod(
+                IN_POD_S3,
+                {"action": "inventory", "skip": skip},
+                step="list the store",
+                timeout=600,
+            )
+            if answer.get("error"):
+                raise GateFailure(f"list the store: {answer['error']}")
+            return f"{answer['count']} objects {answer['digest']}"
+
+        read("S3 objects outside the run", objects)
+        not_ours = f"NOT (coalesce(title, '') LIKE '%{self.tag}%' OR description LIKE '%{self.tag}%')"
+        read(
+            "jobs not created by the run",
+            lambda: self.psql(
+                "SELECT count(*) || ' jobs ' || coalesce(left(md5(string_agg(id::text, ',' "
+                f"ORDER BY id)), 12), '-') FROM jobs WHERE {not_ours};\n",
+                step="read the other jobs",
+            ).strip(),
+        )
+        read(
+            "Sessions not created by the run",
+            lambda: self.psql(
+                "SELECT count(*) || ' Sessions ' || coalesce(left(md5(string_agg(id::text, ',' "
+                f"ORDER BY id)), 12), '-') FROM threads WHERE coalesce(title, '') NOT LIKE "
+                f"'%{self.tag}%';\n",
+                step="read the other Sessions",
+            ).strip(),
+        )
+        return found
+
+    def store_rights(self) -> str:
+        bucket = str(self.settings.get("bucket") or "")
+        key = store_key(
+            self.garage(["key", "list"], step=STEP_KEYS),
+            str(self.settings.get("key_digest") or ""),
+        )
+        if not key or not _BUCKET.match(bucket):
+            return "unreadable (no store key)"
+        return (
+            key_rights(self.garage(["bucket", "info", bucket], step=STEP_RIGHTS), key)
+            or "none"
+        )
+
+    @staticmethod
+    def print_inventory(before: dict[str, str] | None, after: dict[str, str]) -> None:
+        print(
+            "outside the run"
+            + (" (before -> after):" if before is not None else " (now):")
+        )
+        for name, now in after.items():
+            if before is None:
+                print(f"      {name}: {now}")
+            else:
+                was = before.get(name, "-")
+                print(
+                    f"      {name}: {was} -> {now}  {'same' if was == now else 'DIFFERS'}"
+                )
+
+    # -- the run -------------------------------------------------------------
+
+    def run_checks(self) -> None:
+        for check_id in AUTOMATED:
+            if check_id == "3":
+                self.start_batch()
+            try:
+                detail = getattr(self, f"check_{check_id}")()
+                self.report(check_id, "PASS", detail)
+            except GateFailure as error:
+                self.report(check_id, "FAIL", str(error))
+            except Exception as error:  # noqa: BLE001 - reported by type only
+                self.report(check_id, "FAIL", f"stopped: {type(error).__name__}")
+
+    def summary(self) -> bool:
+        print("summary:")
+        kept = self.jobs.get("kept")
+        for check_id, mode, text in PLAN:
+            verdict, detail = self.results.get(
+                check_id, ("MANUAL", text) if mode == "manual" else ("FAIL", "not run")
+            )
+            print(f"{check_id:>4}. {verdict:<6} {detail}")
+        if kept:
+            print(
+                f"The job kept for 7 and 11b: {kept} (delete it only once the P1 is fixed)."
+            )
+        failed = [c for c, (v, _) in self.results.items() if v == "FAIL"]
+        if failed or self.cleanup_failed:
+            print(
+                f"FAILED: check(s) {', '.join(failed) or 'none'}; cleanup {'failed' if self.cleanup_failed else 'ok'}"
+            )
+            return False
+        print("PASSED (automated checks); now run the MANUAL steps by hand")
+        return True
+
+
+# ---------------------------------------------------------------------------
+# The plan and main
+# ---------------------------------------------------------------------------
+
+
+def print_plan() -> None:
+    print(
+        f"k3d workspace release gate (dry run; nothing is touched). "
+        f"context {CONTEXT}, namespace {NAMESPACE}."
+    )
+    print(
+        "Needs in the orchestrator Pod: WORKSPACE_PVC_ENABLED=false, "
+        "CONTAINER_IDLE_RELEASE_ENABLED=true, CONTAINER_IDLE_RELEASE_WAIT_MINUTES=2 "
+        "(values or ConfigMap srw-config; the check reads the Pod's environment), the "
+        "bundled object store, and the model stand-in below."
+    )
+    print("Plan:")
+    for check_id, mode, text in PLAN:
+        print(f"{check_id:>4}. [{mode}] {text}")
+    print(
+        f"The model stand-in. The gate deploys no model: --model names an existing row "
+        f"(default {DEFAULT_MODEL}). Deploy it from {STAGE3_EVIDENCE}/ (the Stage 3 "
+        "record says how), with the orchestrator's image and nothing pulled:"
+    )
+    k = f"kubectl --context {CONTEXT} -n {NAMESPACE}"
+    print(
+        f"  1. {k} create configmap wsr-live-provider-code "
+        "--from-file=provider.py=tests/e2e/app/deterministic_provider/provider.py "
+        f"--from-file=standin.py={STAGE3_EVIDENCE}/standin.py\n"
+        f"     {k} label configmap wsr-live-provider-code app=wsr-live-provider\n"
+        f"  2. IMAGE=$({k} get deploy srw-orchestrator -o "
+        "jsonpath='{.spec.template.spec.containers[?(@.name==\"orchestrator\")].image}')\n"
+        f'     sed "s#image: .*#image: $IMAGE#" {STAGE3_EVIDENCE}/deploy.yaml | {k} apply -f -\n'
+        f"     {k} rollout status deploy/wsr-live-provider\n"
+        "  3. As an admin (from inside the orchestrator Pod, as live.py in that folder "
+        'does): POST /api/admin/providers/endpoints {"label": "wsr-live-standin", '
+        '"base_url": "http://wsr-live-provider:8000/v1", "allow_insecure": true}, then '
+        'POST /api/admin/providers/models {"provider_kind": "endpoint", "provider_ref": '
+        '<endpoint id>, "model_id": "wsr-live-chat", "display_label": "wsr-live-chat", '
+        '"capabilities": ["chat", "auxiliary"], "family": <what GET '
+        '/api/admin/families/detect?model_id=wsr-live-chat names, else "default">}, '
+        "then POST /api/admin/providers/models/<row id>/test.\n"
+        "  Afterwards remove the model row and the endpoint through the admin API, and "
+        f"`{k} delete deploy,svc,cm -l app=wsr-live-provider`."
+    )
+    print(f"Run it with: --run --confirm {LOCAL_CONFIRMATION}")
+    print(
+        f"After an interrupted run: --run --confirm {LOCAL_CONFIRMATION} "
+        "--gate-id wsrg-<8 hex digits> --sweep (gives the store back, removes the run's "
+        "jobs, Sessions and repository fixture, keeps the 11b job)"
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    problem = refusal(args)
+    if problem:
+        print("refused: " + problem, file=sys.stderr)
+        return 2
+    if not args.run:
+        print_plan()
+        return 0
+    # Each line is printed when it is done, also into a file or a pipe.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(line_buffering=True)
+    gate = Gate(args)
+    print(
+        f"k3d workspace release gate {gate.gate_id} (context {CONTEXT}, namespace {NAMESPACE})"
+    )
+    if args.sweep:
+        return gate.sweep()
+    try:
+        problem = gate.requirements()
+    except GateFailure as error:
+        problem = str(error)
+    if problem:
+        gate.report("1", "FAIL", f"{problem}. Nothing was created.")
+        return 1
+    gate.report("1", "PASS", gate.settings_line())
+    before = gate.inventory()
+    try:
+        gate.run_checks()
+    finally:
+        print("cleanup:")
+        gate.cleanup()
+    gate.print_inventory(before, gate.inventory())
+    return 0 if gate.summary() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
