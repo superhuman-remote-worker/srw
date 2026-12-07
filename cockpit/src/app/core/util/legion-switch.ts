@@ -16,21 +16,29 @@ export const LEGION_VIEW_MIRROR_KEY = 'cockpit:legionView';
  * or wait for the account's answer (a first visit on this device). */
 export type LegionDecision = 'on' | 'off' | 'wait';
 
+/** How the latest `SettingsService.loadPreferences()` ended: no answer yet,
+ * the account answered, or the load failed (`preferences` is then `{}` and
+ * says nothing about the account). */
+export type PreferencesLoad = 'pending' | 'answered' | 'failed';
+
 /**
- * Decide the switch. Once the preferences have loaded (`loaded`, also after a
- * failed load) the account's value wins, on unless it is `false`. Before
- * that the mirror decides (`'false'` off, `'true'` on), and with no mirror the
- * screen waits for the load.
+ * Decide the switch.
+ *
+ * - `'answered'`: the account's `value` decides, on unless it is `false`
+ *   (an absent or null key is on).
+ * - `'failed'`: the account is unknown, so the mirror decides (`'false'` off,
+ *   `'true'` on); with no mirror, on.
+ * - `'pending'`: the mirror decides if there is one; else wait for the load.
  */
 export function legionDecision(
   mirror: string | null,
-  loaded: boolean,
+  load: PreferencesLoad,
   value: boolean | null | undefined,
 ): LegionDecision {
-  if (loaded) return value === false ? 'off' : 'on';
+  if (load === 'answered') return value === false ? 'off' : 'on';
   if (mirror === 'false') return 'off';
   if (mirror === 'true') return 'on';
-  return 'wait';
+  return load === 'failed' ? 'on' : 'wait';
 }
 
 /** The mirror as stored on this device, or null (none, or storage blocked). */

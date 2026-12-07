@@ -1,4 +1,4 @@
-import { inject, Injectable, signal } from '@angular/core';
+import { computed, inject, Injectable, signal } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { catchError, defer, Observable, of, tap, throwError } from 'rxjs';
 import {
@@ -13,7 +13,12 @@ import { environment } from '../environment';
 import type { MainCloudPage } from '../models/main-cloud.model';
 import { AdminProvidersService } from './admin-providers.service';
 import { ReadinessService } from './readiness.service';
-import { readLegionMirror, restoreLegionMirror, writeLegionMirror } from '../util/legion-switch';
+import {
+  type PreferencesLoad,
+  readLegionMirror,
+  restoreLegionMirror,
+  writeLegionMirror,
+} from '../util/legion-switch';
 
 @Injectable({ providedIn: 'root' })
 export class SettingsService {
@@ -25,10 +30,15 @@ export class SettingsService {
   /** Current user's preference settings (user overrides only). */
   readonly preferences = signal<UserSettings>({});
 
-  /** True once the first `loadPreferences()` has answered or failed. Until
-   * then `preferences` is `{}` and says nothing about the account; the New
-   * chat screen's legion switch waits on it (core/util/legion-switch.ts). */
-  readonly preferencesLoaded = signal(false);
+  /** How the latest `loadPreferences()` ended: `'pending'` until the first
+   * answer or failure, then `'answered'` or `'failed'` (each reload sets it
+   * again). Until an answer `preferences` is `{}` and says nothing about the
+   * account; the New chat screen's legion switch decides on it
+   * (core/util/legion-switch.ts). */
+  readonly preferencesLoad = signal<PreferencesLoad>('pending');
+
+  /** True once the first `loadPreferences()` has answered or failed. */
+  readonly preferencesLoaded = computed(() => this.preferencesLoad() !== 'pending');
 
   /** Resolved framework/env defaults for every preference field. */
   readonly resolvedDefaults = signal<ResolvedDefaults>({});
@@ -54,7 +64,7 @@ export class SettingsService {
         this.resolvedDefaults.set(resolved);
         this.unavailablePreferences.set(unavailable);
         this.preferences.set(prefs);
-        this.preferencesLoaded.set(true);
+        this.preferencesLoad.set(answer ? 'answered' : 'failed');
       });
   }
 

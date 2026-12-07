@@ -6,35 +6,46 @@ import {
   restoreLegionMirror,
   writeLegionMirror,
   type LegionDecision,
+  type PreferencesLoad,
 } from './legion-switch';
 
 describe('legionDecision', () => {
-  // mirror × loaded × the account's value → what the New chat screen does.
-  const cases: [string | null, boolean, boolean | null | undefined, LegionDecision][] = [
+  // mirror × load × the account's value → what the New chat screen does.
+  const cases: [string | null, PreferencesLoad, boolean | null | undefined, LegionDecision][] = [
     // Before the preferences load, the mirror decides; with none, wait.
-    ['true', false, undefined, 'on'],
-    ['false', false, undefined, 'off'],
-    [null, false, undefined, 'wait'],
-    ['junk', false, undefined, 'wait'],
+    ['true', 'pending', undefined, 'on'],
+    ['false', 'pending', undefined, 'off'],
+    [null, 'pending', undefined, 'wait'],
+    ['junk', 'pending', undefined, 'wait'],
     // A value seen before the load does not count (the signal starts empty).
-    [null, false, false, 'wait'],
-    ['true', false, false, 'on'],
-    // Once loaded the account wins over the mirror either way.
-    ['true', true, false, 'off'],
-    ['false', true, true, 'on'],
-    [null, true, false, 'off'],
-    [null, true, true, 'on'],
-    ['false', true, false, 'off'],
-    ['true', true, true, 'on'],
-    // An absent or cleared key is on; so is a failed load (nothing known).
-    ['false', true, undefined, 'on'],
-    ['false', true, null, 'on'],
-    [null, true, undefined, 'on'],
-    ['true', true, undefined, 'on'],
+    [null, 'pending', false, 'wait'],
+    ['true', 'pending', false, 'on'],
+    // Once the account answered it wins over the mirror either way.
+    ['true', 'answered', false, 'off'],
+    ['false', 'answered', true, 'on'],
+    [null, 'answered', false, 'off'],
+    [null, 'answered', true, 'on'],
+    ['false', 'answered', false, 'off'],
+    ['true', 'answered', true, 'on'],
+    // An absent or cleared key in the answer is on, whatever the mirror says.
+    ['false', 'answered', undefined, 'on'],
+    ['false', 'answered', null, 'on'],
+    [null, 'answered', undefined, 'on'],
+    ['true', 'answered', undefined, 'on'],
+    // A failed load says nothing about the account: the mirror decides, and
+    // with no mirror the screen stops waiting and is on.
+    ['false', 'failed', undefined, 'off'],
+    ['true', 'failed', undefined, 'on'],
+    [null, 'failed', undefined, 'on'],
+    ['junk', 'failed', undefined, 'on'],
+    // A value next to a failed load (the user flipped the switch meanwhile)
+    // reached the mirror too; the mirror still decides.
+    ['false', 'failed', false, 'off'],
+    ['true', 'failed', true, 'on'],
   ];
 
-  it.each(cases)('mirror %s, loaded %s, value %s → %s', (mirror, loaded, value, expected) => {
-    expect(legionDecision(mirror, loaded, value)).toBe(expected);
+  it.each(cases)('mirror %s, load %s, value %s → %s', (mirror, load, value, expected) => {
+    expect(legionDecision(mirror, load, value)).toBe(expected);
   });
 });
 

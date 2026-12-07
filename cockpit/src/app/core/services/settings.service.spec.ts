@@ -37,12 +37,14 @@ describe('SettingsService — the legion switch', () => {
 
   it('is not loaded until the first answer, then mirrors the account', () => {
     expect(service.preferencesLoaded()).toBe(false);
+    expect(service.preferencesLoad()).toBe('pending');
     service.loadPreferences();
     expect(service.preferencesLoaded()).toBe(false);
 
     http.expectOne(url).flush({legion_view: false, _resolved: {}, _unavailable: {}});
 
     expect(service.preferencesLoaded()).toBe(true);
+    expect(service.preferencesLoad()).toBe('answered');
     expect(service.preferences().legion_view).toBe(false);
     expect(mirror()).toBe('false');
   });
@@ -52,16 +54,17 @@ describe('SettingsService — the legion switch', () => {
     service.loadPreferences();
     http.expectOne(url).flush({language: 'en'});
 
-    expect(service.preferencesLoaded()).toBe(true);
+    expect(service.preferencesLoad()).toBe('answered');
     expect(mirror()).toBe('true');
   });
 
-  it('counts a failed load as loaded and leaves the mirror as it was', () => {
+  it('counts a failed load as loaded but failed, and leaves the mirror as it was', () => {
     localStorage.setItem(LEGION_VIEW_MIRROR_KEY, 'false');
     service.loadPreferences();
     http.expectOne(url).flush('down', {status: 503, statusText: 'Service Unavailable'});
 
     expect(service.preferencesLoaded()).toBe(true);
+    expect(service.preferencesLoad()).toBe('failed');
     expect(service.preferences()).toEqual({});
     expect(mirror()).toBe('false');
   });
@@ -70,8 +73,26 @@ describe('SettingsService — the legion switch', () => {
     service.loadPreferences();
     http.expectOne(url).error(new ProgressEvent('error'));
 
-    expect(service.preferencesLoaded()).toBe(true);
+    expect(service.preferencesLoad()).toBe('failed');
     expect(mirror()).toBeNull();
+  });
+
+  it('reports the latest load: a failed reload after an answer is failed, a later answer answered', () => {
+    service.loadPreferences();
+    http.expectOne(url).flush({legion_view: false});
+    expect(service.preferencesLoad()).toBe('answered');
+
+    service.loadPreferences();
+    http.expectOne(url).flush('down', {status: 502, statusText: 'Bad Gateway'});
+    expect(service.preferencesLoad()).toBe('failed');
+    expect(service.preferencesLoaded()).toBe(true);
+    // The answer before the failure still holds on this device.
+    expect(mirror()).toBe('false');
+
+    service.loadPreferences();
+    http.expectOne(url).flush({});
+    expect(service.preferencesLoad()).toBe('answered');
+    expect(mirror()).toBe('true');
   });
 
   it('flips the switch at once, saves it, and reloads the account', () => {
