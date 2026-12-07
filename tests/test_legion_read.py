@@ -916,21 +916,25 @@ async def test_models_carry_label_maker_and_colour_key():
             "label": "claude-opus-4-1",
             "maker": None,
             "color": {"custom": None, "default": stable_color_key("claude-opus-4-1")},
+            "in_catalog": False,
         },
         "claude-opus-5-5": {
             "label": "Claude Opus 5.5",
             "maker": "anthropic",
             "color": {"custom": None, "default": "copper"},
+            "in_catalog": True,
         },
         "deepseek-v4.1-flash": {
             "label": "DeepSeek V4.1 Flash",
             "maker": "deepseek",
             "color": {"custom": "#3b82f6", "default": "lapis"},
+            "in_catalog": True,
         },
         "gpt-6.2": {
             "label": "GPT-6.2",
             "maker": "openai",
             "color": {"custom": None, "default": "teal"},
+            "in_catalog": True,
         },
     }
     # A deleted model is never drawn as its maker's (claude would be copper).

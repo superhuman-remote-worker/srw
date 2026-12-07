@@ -156,6 +156,18 @@ def test_the_fixture_exercises_every_kind_state_detail_and_colour_case():
         for entry in answer["models"].values()
     )
     assert any(entry["maker"] is None for entry in answer["models"].values())
+    # A catalogue miss says so; every other entry is in the catalogue.
+    misses = [
+        model_id
+        for model_id, entry in answer["models"].items()
+        if entry["in_catalog"] is False
+    ]
+    assert misses == ["claude-opus-4-1"]
+    assert all(
+        entry["in_catalog"] is True
+        for model_id, entry in answer["models"].items()
+        if model_id not in misses
+    )
     assert any(unit["model"] is None for unit in units)
 
 

@@ -100,11 +100,13 @@ export interface LegionTotals {
 }
 
 /** A model a drawn unit or officer runs on. A catalogue miss has its id as
- * `label` and `maker: null`. */
+ * `label`, `maker: null` and `in_catalog: false`. */
 export interface LegionModel {
   label: string;
   maker: string | null;
   color: ModelColor;
+  /** False when the catalogue no longer knows the id (deleted, or renamed). */
+  in_catalog: boolean;
 }
 
 export interface LegionRead {

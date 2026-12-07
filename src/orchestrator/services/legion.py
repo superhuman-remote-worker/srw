@@ -25,9 +25,10 @@ into the wire:
   working, standing by and paused, newest first within each; the rest are
   ``more.count`` with a breakdown by state. Jobs are counted, never fetched
   whole: only the drawn frames' first units are read.
-* **Models.** A map from catalogue id to label, maker and colour, built from
-  the units in the answer only (never from the catalogue), with the colour
-  as a key each client renders (``shared/model_makers.py``).
+* **Models.** A map from catalogue id to label, maker, colour and whether
+  the catalogue still knows the id (``in_catalog``), built from the units in
+  the answer only (never from the catalogue), with the colour as a key each
+  client renders (``shared/model_makers.py``).
 
 Whose units: jobs and automations of the caller's own and member projects
 (everything on "All data", the effective ``is_admin`` after
@@ -538,13 +539,14 @@ def _frame_of(frames: dict[str | None, _Frame], project_id: str | None) -> _Fram
 
 
 def model_entry(model_id: str, row: LegionModel | None) -> dict[str, Any]:
-    """The ``models`` entry of one id: label, maker and colour.
+    """The ``models`` entry of one id: label, maker, colour and ``in_catalog``.
 
     ``color.custom`` is the admin's ``#rrggbb`` (null otherwise);
     ``color.default`` is the key that applies when ``custom`` is null: the
     admin's preset key, else the maker's. A catalogue miss (deleted, or
-    renamed since the unit stored the id) has its id as label, no maker and
-    the stable pick by the id.
+    renamed since the unit stored the id) has its id as label, no maker, the
+    stable pick by the id and ``in_catalog: false``, so a client can say "no
+    longer in the catalog" without guessing from the label.
     """
     if row is None:
         maker, key = maker_and_default_key(model_id, None, known=False)
@@ -552,6 +554,7 @@ def model_entry(model_id: str, row: LegionModel | None) -> dict[str, Any]:
             "label": model_id,
             "maker": maker,
             "color": {"custom": None, "default": key},
+            "in_catalog": False,
         }
     maker, key = maker_and_default_key(row.model_id, row.family, row.served_model_id)
     custom = None
@@ -563,6 +566,7 @@ def model_entry(model_id: str, row: LegionModel | None) -> dict[str, Any]:
         "label": row.display_label or model_id,
         "maker": maker,
         "color": {"custom": custom, "default": key},
+        "in_catalog": True,
     }
 
 

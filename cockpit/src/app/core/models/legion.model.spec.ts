@@ -23,7 +23,7 @@ import {
  */
 const READ_KEYS: (keyof LegionRead)[] = ['generated_at', 'view', 'totals', 'projects_total', 'models', 'centuries'];
 const TOTALS_KEYS: (keyof LegionTotals)[] = ['units', 'officers', 'working', 'waiting', 'standing_by', 'paused'];
-const MODEL_KEYS: (keyof LegionModel)[] = ['label', 'maker', 'color'];
+const MODEL_KEYS: (keyof LegionModel)[] = ['label', 'maker', 'color', 'in_catalog'];
 const CENTURY_KEYS: (keyof LegionCentury)[] = ['project_id', 'project_name', 'owner_name', 'officer', 'units', 'more'];
 const OFFICER_KEYS: (keyof LegionOfficer)[] = [
   'thread_id', 'state', 'detail', 'model', 'since', 'next_wake_at', 'can_open_session',

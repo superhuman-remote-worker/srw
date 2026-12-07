@@ -17,7 +17,8 @@
       "color": {
         "custom": null,
         "default": "lapis"
-      }
+      },
+      "in_catalog": false
     },
     "claude-opus-5-5": {
       "label": "Claude Opus 5.5",
@@ -25,7 +26,8 @@
       "color": {
         "custom": null,
         "default": "copper"
-      }
+      },
+      "in_catalog": true
     },
     "deepseek-v4.1-flash": {
       "label": "DeepSeek V4.1 Flash",
@@ -33,7 +35,8 @@
       "color": {
         "custom": "#3b82f6",
         "default": "lapis"
-      }
+      },
+      "in_catalog": true
     },
     "gpt-6.2": {
       "label": "GPT-6.2",
@@ -41,7 +44,8 @@
       "color": {
         "custom": null,
         "default": "teal"
-      }
+      },
+      "in_catalog": true
     },
     "muse-spark-1.3": {
       "label": "Muse Spark 1.3",
@@ -49,7 +53,8 @@
       "color": {
         "custom": null,
         "default": "lapis"
-      }
+      },
+      "in_catalog": true
     }
   },
   "centuries": [

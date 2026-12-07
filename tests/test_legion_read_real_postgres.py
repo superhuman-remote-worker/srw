@@ -675,11 +675,13 @@ async def test_the_models_map_reads_disabled_and_restricted_rows_and_misses(db, 
             "label": "m-deleted",
             "maker": None,
             "color": {"custom": None, "default": stable_color_key("m-deleted")},
+            "in_catalog": False,
         },
         "m-known": {
             "label": "Known Model",
             "maker": "anthropic",
             "color": {"custom": "#aabbcc", "default": "copper"},
+            "in_catalog": True,
         },
     }
 

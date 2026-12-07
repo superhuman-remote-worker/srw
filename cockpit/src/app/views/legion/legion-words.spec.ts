@@ -174,6 +174,19 @@ describe('models', () => {
     expect(modelWords(null, READ, t)).toBe('model not known');
   });
 
+  it('takes the stale wording from the wire flag, never from the label', () => {
+    // A catalogue row labelled with its own id, maker unknown, is still in the catalogue.
+    const local: LegionRead = {
+      ...READ,
+      models: {
+        'my-finetune': {label: 'my-finetune', maker: null, color: {custom: null, default: 'violet'}, in_catalog: true},
+        'renamed-model': {label: 'Renamed', maker: 'openai', color: {custom: null, default: 'grey'}, in_catalog: false},
+      },
+    };
+    expect(modelWords('my-finetune', local, t)).toBe('my-finetune');
+    expect(modelWords('renamed-model', local, t)).toBe('renamed-model — no longer in the catalog');
+  });
+
   it('paints the admin\'s hex as it is, a key through its token, no model as none', () => {
     expect(modelPaint('deepseek-v4.1-flash', READ)).toBe('#3b82f6');
     expect(modelPaint('gpt-6.2', READ)).toBe('var(--model-teal)');

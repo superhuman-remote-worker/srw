@@ -146,8 +146,9 @@ export function modelWords(modelId: string | null, read: LegionRead, t: Translat
   if (modelId === null) return t('legion.model.unknown');
   const entry = read.models[modelId];
   if (!entry) return modelId;
-  // A catalogue miss comes back with its id as label and no maker.
-  if (entry.maker === null && entry.label === modelId) return t('legion.model.stale', {id: modelId});
+  // The server says when the catalogue no longer knows the id; an older
+  // server without the flag is taken at its label.
+  if (entry.in_catalog === false) return t('legion.model.stale', {id: modelId});
   return entry.label;
 }
 
