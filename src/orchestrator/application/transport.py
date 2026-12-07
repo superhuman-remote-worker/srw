@@ -213,7 +213,8 @@ def session_attention_dependencies(
     """Attention sleep, permission reminders and permission-decision wake.
 
     The recycler is read through a provider because startup assigns it after
-    the provisioners; retirement operations are recomposed per call.
+    the provisioners; retirement operations are recomposed per call, and so
+    are the workspace ensure scheduler's dependencies.
     """
     return session_attention_operations.SessionAttentionDependencies(
         store=resources.postgres_db,
@@ -233,6 +234,12 @@ def session_attention_dependencies(
         cockpit_url=magic_link_cockpit_url,
         # Built by the background tasks after the attention sleeper starts.
         idle_release_service=lambda: resources.container_idle_release,
+        # The request paths' single-flight scheduler, on the same registry.
+        schedule_stateless_workspace_ensure=bound(
+            stateless_workspace_scheduler.schedule_stateless_workspace_ensure,
+            preparation_composition.stateless_workspace_schedule_dependencies,
+            resources,
+        ),
     )
 
 

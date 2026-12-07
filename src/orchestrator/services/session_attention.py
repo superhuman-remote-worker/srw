@@ -29,10 +29,12 @@ import os
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import HTTPException
 
+from orchestrator.database.postgres import restore_refusal_pause_seconds
 from orchestrator.services import headless_notifications
 from orchestrator.services.container_idle_settings import (
     container_idle_release_enabled,
@@ -72,7 +74,9 @@ class SessionAttentionDependencies:
     providers: startup binds the recycler after the provisioners, and the
     retirement operations are recomposed per call from current application
     state. ``idle_release_service`` is a provider too (read with ``getattr``,
-    so dependencies built without it still work).
+    so dependencies built without it still work), and so is
+    ``schedule_stateless_workspace_ensure``: the application's single-flight
+    scheduler of a Session's workspace ensure.
     """
 
     store: Any
@@ -87,6 +91,9 @@ class SessionAttentionDependencies:
     # A provider of the container idle release service, or None before it is
     # built: the attention sleeper starts first.
     idle_release_service: Callable[[], Any] | None = None
+    # Schedules one Session's workspace ensure in the background (single
+    # flight; returns at once). Without it no refused restore is driven.
+    schedule_stateless_workspace_ensure: Callable[[str], Any] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -746,6 +753,210 @@ async def _submit_idle_stateless_sessions(
         logger.warning("idle release: the waiting Sessions could not be read: %s", exc)
 
 
+# The awake stateless Sessions whose latest workspace creation is a restore
+# whose Pod the cluster definitely refused: the candidates for the give-back
+# (ContainerProvisioner.give_back_refused_stateless_restore), which decides
+# under its own locks. Every condition mirrors the give-back's read,
+# PostgresDB._refused_stateless_restore_on_conn in postgres.py, with the
+# thread checks it takes from _stateless_runtime_creation_context and
+# _stateless_runtime_creation_marker there, so that no Session is named where
+# that read answers None:
+# - the awake statuses are session_workspace_access._AWAKE_STATUSES, which
+#   are also the statuses _stateless_runtime_creation_context lets a creation
+#   go on in; no retirement or claim-loss key, no protected cloud;
+# - the workspace record is Kubernetes, `deleted`, without a Pod
+#   (`_runtime_incarnation` absent or null), with the restore marker true and
+#   the four-key creation marker of the thread's generation, a `restore`,
+#   attempted, replacing a released Pod named by its canonical UID;
+# - the owner's latest reservation (highest reservation_generation) is a
+#   restore of that generation without a runtime or Pod UID, carrying
+#   `pod.refused`: still open (`mutating`, no unobserved effect whose window
+#   for a late answer is still open: the same test as the give-back's read),
+#   or cancelled (`aborted`, target `deleted`, storage preserved) with no
+#   reservation of the owner open (the give-back itself requires that).
+# The refusal itself (strictly parsed), the count of earlier give-backs and
+# the pause are decided in Python with the give-back's own rules: see
+# refused_stateless_restore_session_ids. Read only.
+_REFUSED_STATELESS_RESTORE_SESSIONS_SQL = """
+SELECT t.id::text AS thread_id,
+       (r.external_effects -> 'pod' -> 'refused')::text AS refused,
+       (t.metadata -> 'workspace_container' -> 'restore_refusals')::text AS refusals,
+       t.metadata #>> '{workspace_container,_runtime_creation,replaces_uid}'
+         AS replaces_uid,
+       now() AS database_now
+  FROM threads t
+  CROSS JOIN LATERAL (
+        SELECT o.*
+          FROM managed_repository_workspace_creation_reservations o
+         WHERE o.owner_kind = 'thread'
+           AND o.owner_id = t.id
+           AND o.scope = 'workspace_container'
+         ORDER BY o.reservation_generation DESC
+         LIMIT 1
+       ) r
+ WHERE t.execution_lane = 'stateless'
+   AND t.status IN ('created', 'active', 'awaiting_user')
+   AND jsonb_typeof(t.metadata) = 'object'
+   AND NOT (t.metadata ?| ARRAY['_stateless_workspace_retirement_pending',
+                                '_stateless_claim_retirement',
+                                '_stateless_claim_loss_hold',
+                                '_stateless_claim_losses'])
+   AND COALESCE(t.metadata -> 'protected_cloud', 'false'::jsonb) = 'false'::jsonb
+   AND (t.metadata #> '{workspace_container,provisioner}') = '"k8s"'::jsonb
+   AND (t.metadata #> '{workspace_container,status}') = '"deleted"'::jsonb
+   AND (t.metadata #> '{workspace_container,_snapshot_restore_required}')
+         = 'true'::jsonb
+   AND COALESCE(t.metadata #> '{workspace_container,_runtime_incarnation}',
+                'null'::jsonb) = 'null'::jsonb
+   AND NOT ((t.metadata -> 'workspace_container') ? '_stateless_runtime_creation')
+   AND CASE WHEN jsonb_typeof(t.metadata #> '{workspace_container,_runtime_creation}')
+                 = 'object'
+            THEN (t.metadata #> '{workspace_container,_runtime_creation}')
+                   ?& ARRAY['generation', 'mode', 'attempted', 'replaces_uid']
+                 AND ((t.metadata #> '{workspace_container,_runtime_creation}')
+                      - ARRAY['generation', 'mode', 'attempted', 'replaces_uid'])
+                     = '{}'::jsonb
+            ELSE false
+       END
+   AND (t.metadata #> '{workspace_container,_runtime_creation,generation}')
+         = to_jsonb(t.runtime_generation::text)
+   AND (t.metadata #> '{workspace_container,_runtime_creation,mode}')
+         = '"restore"'::jsonb
+   AND (t.metadata #> '{workspace_container,_runtime_creation,attempted}')
+         = 'true'::jsonb
+   AND jsonb_typeof(t.metadata #> '{workspace_container,_runtime_creation,replaces_uid}')
+         = 'string'
+   AND (t.metadata #>> '{workspace_container,_runtime_creation,replaces_uid}')
+         ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+   AND r.operation_kind = 'restore'
+   AND r.thread_runtime_generation = t.runtime_generation
+   AND r.runtime_incarnation IS NULL
+   AND r.pod_uid IS NULL
+   AND jsonb_typeof(r.external_effects -> 'pod' -> 'refused') = 'object'
+   AND CASE WHEN r.settled_at IS NULL
+            THEN r.phase = 'mutating'
+                 AND NOT EXISTS (
+                       SELECT 1 FROM jsonb_each(r.external_effects) effect
+                        WHERE effect.value ->> 'observed_uid' IS NULL
+                          AND (effect.value ->> 'ambiguity_until')::timestamptz
+                              > now())
+            ELSE r.phase = 'aborted'
+                 AND r.result_kind = 'aborted'
+                 AND r.cancel_target_disposition = 'deleted'
+                 AND r.cancel_resource_policy = 'preserve'
+                 AND NOT EXISTS (
+                       SELECT 1
+                         FROM managed_repository_workspace_creation_reservations u
+                        WHERE u.owner_kind = 'thread'
+                          AND u.owner_id = t.id
+                          AND u.scope = 'workspace_container'
+                          AND u.settled_at IS NULL)
+       END
+"""
+
+
+def _json_value(text: str | None) -> Any:
+    return None if text is None else json.loads(text)
+
+
+def _recorded_refusal_time(text: str | None) -> datetime | None:
+    """When the cluster refused the Pod, read as the give-back reads it.
+
+    Mirrors ``_recorded_pod_refusal`` in postgres.py: exactly ``status``,
+    ``reason`` and ``at``; the status a whole 403 or 422; the time an ISO
+    text with its time zone. Anything else answers None.
+    """
+    refused = _json_value(text)
+    if not isinstance(refused, dict) or set(refused) != {"status", "reason", "at"}:
+        return None
+    status, reason, at = refused["status"], refused["reason"], refused["at"]
+    if (
+        type(status) is not int
+        or status not in {403, 422}
+        or not isinstance(reason, str)
+        or not isinstance(at, str)
+    ):
+        return None
+    try:
+        refused_at = datetime.fromisoformat(at)
+    except ValueError:
+        return None
+    return None if refused_at.tzinfo is None else refused_at
+
+
+def _restore_refusals_given_back(text: str | None, *, replaces_uid: str) -> int | None:
+    """How often the creation was given back for the same released Pod, read
+    as the give-back reads ``restore_refusals``; None where it reads nothing."""
+    record = _json_value(text)
+    if record is None:
+        return 0
+    if not isinstance(record, dict):
+        return None
+    if record.get("replaces_uid") != replaces_uid:
+        return 0
+    count = record.get("count")
+    if type(count) is not int or count < 0:
+        return None
+    return count
+
+
+async def refused_stateless_restore_session_ids(conn, *, limit: int) -> list[str]:
+    """The awake stateless Sessions whose restore Pod the cluster definitely
+    refused and whose pause has passed, the oldest refusal first, at most
+    ``limit``.
+
+    One read-only query (:data:`_REFUSED_STATELESS_RESTORE_SESSIONS_SQL`).
+    The refusal, the count of earlier give-backs and the pause
+    (``restore_refusal_pause_seconds``) are then read as the give-back reads
+    them, in database time. A candidate list only: the give-back decides
+    under its own locks.
+    """
+    due: list[tuple[datetime, str]] = []
+    for row in await conn.fetch(_REFUSED_STATELESS_RESTORE_SESSIONS_SQL):
+        refused_at = _recorded_refusal_time(row["refused"])
+        given_back = _restore_refusals_given_back(
+            row["refusals"], replaces_uid=row["replaces_uid"]
+        )
+        if refused_at is None or given_back is None:
+            continue
+        pause = timedelta(seconds=restore_refusal_pause_seconds(given_back))
+        if row["database_now"] >= refused_at + pause:
+            due.append((refused_at, str(row["thread_id"])))
+    due.sort()
+    return [thread_id for _refused_at, thread_id in due[: max(int(limit), 0)]]
+
+
+async def _drive_refused_stateless_restores(
+    dependencies: SessionAttentionDependencies,
+) -> None:
+    """Schedule the workspace ensure of every woken Session whose restore Pod
+    the cluster refused, once the refusal's pause has passed.
+
+    Nothing else runs that ensure until the person writes or connects again;
+    its give-back asks for the Pod again. At most the idle release's per-pass
+    limit, whatever the idle release's switch says. The scheduler is single
+    flight and returns at once: this never waits for an ensure. Never raises:
+    a failure is logged once for the pass.
+    """
+    schedule = getattr(dependencies, "schedule_stateless_workspace_ensure", None)
+    if schedule is None:
+        return
+    try:
+        async with dependencies.store.acquire() as conn:
+            thread_ids = await refused_stateless_restore_session_ids(
+                conn, limit=container_idle_release_max_per_tick()
+            )
+        for thread_id in thread_ids:
+            schedule(thread_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(
+            "Sessions whose restore Pod the cluster refused could not be read: %s",
+            exc,
+        )
+
+
 async def attention_sleep_sweeper(
     shutdown_event: asyncio.Event,
     *,
@@ -882,6 +1093,11 @@ async def attention_sleep_sweeper(
             offers=idle_release_offers,
             in_flight=idle_releases_in_flight,
         )
+        # Woken Sessions whose restore Pod the cluster refused: their ensure is
+        # scheduled again once the refusal's pause has passed, whatever the
+        # idle release's switch says. Neither step raises, so neither skips
+        # the other.
+        await _drive_refused_stateless_restores(dependencies)
 
         try:
             await asyncio.wait_for(shutdown_event.wait(), timeout=float(interval_s))
@@ -901,6 +1117,7 @@ __all__ = [
     "attention_sleep_sweeper",
     "due_idle_release_session_ids",
     "due_idle_release_sessions",
+    "refused_stateless_restore_session_ids",
     "thread_permission_notify_sweeper",
     "wake_after_permission_decision",
     "wake_stateless_after_permission_decision",
