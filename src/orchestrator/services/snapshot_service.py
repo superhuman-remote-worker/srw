@@ -271,6 +271,10 @@ def _snapshot_exclude_patterns(*, strict_terminal: bool) -> list[str]:
         "--exclude=*/node_modules/*",
         *CREDENTIAL_EXCLUDE_PATTERNS,
     ]
+    # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+    # Git. The S3 snapshot is the primary way a workspace is saved and
+    # restored; this path stays until Git restore is reviewed again. See
+    # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
     if not strict_terminal:
         exclude_patterns.extend(
             [
@@ -1520,6 +1524,10 @@ class SnapshotService:
                 # denied`` was the sole cause of a real capture rc=2. See
                 # knowledge-base/knowledge/features/workspace_durability_tiering.md §C1.
                 "--exclude=*/lost+found",
+                # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+                # Git. The S3 snapshot is the primary way a workspace is saved and
+                # restored; this path stays until Git restore is reviewed again. See
+                # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
                 # Workspace content re-cloned/regenerated on restore
                 "--exclude=*/repos/*",
                 "--exclude=*/node_modules/*",

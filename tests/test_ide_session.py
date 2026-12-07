@@ -529,6 +529,45 @@ async def test_restore_session_falls_back_to_gitea_when_pod_snapshot_restore_fai
 
 
 @pytest.mark.asyncio
+async def test_a_restore_from_gitea_logs_its_use_once(caplog):
+    """One IDE restore from Git logs one ``git_restore_used`` line, in
+    ``_restore_session``: for the Gitea choice and for the fallback after a
+    Pod snapshot restore that did not succeed."""
+    from orchestrator.services.ide_session import IdeSessionService
+
+    async def git_restore_lines(source, job, restore_context=None):
+        svc = IdeSessionService()
+        svc._ide_restore_held = AsyncMock(return_value=False)
+        svc._restore_gitea_container = AsyncMock(return_value=True)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="shared.git_restore_deprecation"):
+            await svc._restore_session(
+                job["id"], job, source, 8, "16Gi", restore_context=restore_context
+            )
+        svc._restore_gitea_container.assert_awaited_once_with(job["id"], job)
+        return [
+            record.getMessage()
+            for record in caplog.records
+            if "git_restore_used" in record.getMessage()
+        ]
+
+    assert await git_restore_lines(
+        "gitea", {"id": "job-git-0001", "repo_name": "demo/repo"}
+    ) == ["git_restore_used path=IdeSessionService._restore_session owner=job-git-0001"]
+    # Without a container provisioner the Pod snapshot path cannot run, so
+    # the Gitea fallback does.
+    assert await git_restore_lines(
+        "snapshot",
+        {
+            "id": "job-git-0002",
+            "repo_name": "demo/repo",
+            "context": {"snapshot": {"status": "available", "source_type": "pod"}},
+        },
+        restore_context={"snapshot_type": "pod"},
+    ) == ["git_restore_used path=IdeSessionService._restore_session owner=job-git-0002"]
+
+
+@pytest.mark.asyncio
 async def test_restore_session_routes_vm_snapshot_to_vm(service_factory):
     """VM snapshots stay on VM restore path."""
     svc = service_factory

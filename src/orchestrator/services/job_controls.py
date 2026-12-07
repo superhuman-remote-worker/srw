@@ -1955,6 +1955,10 @@ class JobControlOperations:
                 workspace_context_key = self.dependencies.workspace_context_keys[
                     missing_workspace
                 ]
+                # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+                # Git. The S3 snapshot is the primary way a workspace is saved and
+                # restored; this path stays until Git restore is reviewed again. See
+                # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
                 control_claim = None
                 if (
                     self.dependencies.completion_commands_enabled()

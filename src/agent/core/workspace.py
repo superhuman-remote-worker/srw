@@ -584,6 +584,10 @@ class WorkspaceManager:
         """
         from agent.managers.git_manager import GitManager
 
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         if self.config.git_remote_url:
             # A retained root may already be a delivery repository. Keep its
             # history and uncommitted files, and reject a different origin
@@ -658,6 +662,10 @@ class WorkspaceManager:
             "repo_url": repo_url,
         }
 
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         # 1. Reuse or clone the isolated job repo as workspace root.
         #
         # A FIRST dispatch can land on an already-populated root: on the
@@ -864,6 +872,10 @@ class WorkspaceManager:
                 logger.warning(f"Repo {repo_name} has no URL, skipping")
                 continue
 
+            # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+            # Git. The S3 snapshot is the primary way a workspace is saved and
+            # restored; this path stays until Git restore is reviewed again. See
+            # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
             try:
                 git_mgr = GitManager.clone(
                     repo_url,

@@ -87,6 +87,7 @@ from orchestrator.services.workspace_access_leases import (
     acquire_access_lease,
     read_access_state_on_conn,
 )
+from shared.git_restore_deprecation import log_git_restore
 from shared.runtime.core.managed_repository import (
     managed_repository_agent_launch_command,
     managed_repository_agent_retirement_command,
@@ -632,6 +633,10 @@ class IdeSessionService:
                 "snapshot_type": snapshot_ctx.get("source_type", "vm"),
             }
 
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         # 4. Check for Gitea repo (fallback)
         if job.get("repo_name"):
             return {
@@ -791,6 +796,10 @@ class IdeSessionService:
             estimated_seconds = (
                 30 if snapshot_type == "pod" else _VM_READY_TIMEOUT_SECONDS
             )
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         elif job.get("repo_name"):
             source = "gitea"
             estimated_seconds = 45
@@ -1897,8 +1906,13 @@ class IdeSessionService:
                 }
 
             restored_ok = False
+            # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+            # Git. The S3 snapshot is the primary way a workspace is saved and
+            # restored; this path stays until Git restore is reviewed again. See
+            # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
             if source == "gitea":
                 # Lightweight container path — no VM needed
+                log_git_restore("IdeSessionService._restore_session", owner=job_id)
                 restored_ok = await self._restore_gitea_container(
                     job_id, job, **k8s_restore_kwargs
                 )
@@ -1930,6 +1944,9 @@ class IdeSessionService:
                         # The fallback runs under the same exact-B work token.
                         # No failed projection or retry delay is inserted
                         # between the two external strategies.
+                        log_git_restore(
+                            "IdeSessionService._restore_session", owner=job_id
+                        )
                         restored_ok = await self._restore_gitea_container(
                             job_id, job, **k8s_restore_kwargs
                         )
@@ -2158,6 +2175,10 @@ class IdeSessionService:
                 )
             return False
 
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         # Route to K8s or local container path
         if self._container_provisioner and self._container_provisioner.is_available:
             return await self._restore_k8s_ide_container(
@@ -2305,6 +2326,10 @@ class IdeSessionService:
             probe_url=clone_url,
             config_content=config,
         )
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         clone_clause = (
             f"if test -d {quoted_workspace}/.git; then "
             f"git -C {quoted_workspace} remote set-url origin {quoted_url}; "
@@ -2424,6 +2449,10 @@ class IdeSessionService:
         if expected_host_key_fingerprint is None or mutation_authority is None:
             return False
         try:
+            # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+            # Git. The S3 snapshot is the primary way a workspace is saved and
+            # restored; this path stays until Git restore is reviewed again. See
+            # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
             payload = await self._managed_repository_payload(job_id, backend=backend)
             command, private_key = self._managed_git_command(
                 payload,
@@ -2529,6 +2558,10 @@ class IdeSessionService:
                     ):
                         return False
 
+                    # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+                    # Git. The S3 snapshot is the primary way a workspace is saved and
+                    # restored; this path stays until Git restore is reviewed again. See
+                    # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
                     # Clone through the exact repository deploy key. No Gitea
                     # credential, URL userinfo, or private-key file enters the
                     # IDE workspace.
@@ -2707,6 +2740,10 @@ class IdeSessionService:
                 if observed_container_id != container_id:
                     installed = False
                 else:
+                    # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+                    # Git. The S3 snapshot is the primary way a workspace is saved and
+                    # restored; this path stays until Git restore is reviewed again. See
+                    # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
                     payload = await self._managed_repository_payload(
                         job_id, backend="sandbox"
                     )
@@ -3120,17 +3157,26 @@ class IdeSessionService:
     ) -> bool:
         """Replace legacy origin authority and refetch after snapshot restore.
 
-        Snapshot capture excludes ``.git/objects`` (snapshot_service's
-        exclude list — "re-cloned/regenerated on restore"), so the restored
-        workspace repo has config/refs/index but no objects. A fetch
-        repopulates them. This step is now an authorization boundary: a legacy
-        snapshot can contain an administrator-bearing origin, so a repo-backed
-        IDE may not become reachable unless that origin has been replaced by
-        and proven through the scoped deploy-key transport.
+        A strict job-end snapshot keeps ``.git/objects``. A non-strict one
+        leaves it out (snapshot_service's exclude list) but keeps the rest of
+        ``.git``: every job-end snapshot taken before the job-end capture
+        became strict, the one taken after a stop of the job's processes that
+        did not finish, and the non-strict second try after a failed strict
+        capture. Restored from such a snapshot, the workspace repo has
+        config/refs/index but no objects, and the fetch repopulates them. The
+        fetch runs after every Pod snapshot restore of a repo-backed IDE, also
+        from a strict snapshot. This step is now an authorization boundary: a
+        legacy snapshot can contain an administrator-bearing origin, so a
+        repo-backed IDE may not become reachable unless that origin has been
+        replaced by and proven through the scoped deploy-key transport.
         """
         repo_name = job.get("repo_name")
         if not repo_name:
             return True
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         branch = job.get("branch_name") or "main"
         repaired = await self._install_and_sync_managed_repository_over_ssh(
             job_id,

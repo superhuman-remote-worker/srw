@@ -34,6 +34,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.errors import NodeCancelledError
 
 from shared.worker_errors import worker_error_cause
+from shared.git_restore_deprecation import log_git_restore
 from shared.runtime.core.loader import (
     AgentConfig,
     LLMConfig,
@@ -4239,6 +4240,10 @@ class UniversalAgent:
 
         from agent.core.backends.seed import mark_workspace_seeded, workspace_is_seeded
 
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         # Pod handoff: clone workspace from Gitea if resuming on a new pod
         # (no git working tree yet — G2 above already preserved and returned
         # for any tree that has one).
@@ -4277,6 +4282,7 @@ class UniversalAgent:
                     model_name=self.config.llm.model,
                 )
                 logger.info(f"[{job_id}] workspace_init_path=clone")
+                log_git_restore("UniversalAgent._setup_job_workspace", owner=job_id)
                 logger.info(f"Pod handoff complete for job {job_id}")
                 return metadata or {}
             logger.warning(

@@ -2354,6 +2354,10 @@ class ContainerProvisioner:
 
         if not self._k8s_available or self._db is None:
             return False
+        # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+        # Git. The S3 snapshot is the primary way a workspace is saved and
+        # restored; this path stays until Git restore is reviewed again. See
+        # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
         # The former node-loss fallback deleted a deterministic PVC without
         # process-zero or exact-volume recovery authority.  Keep this callable
         # surface fail closed until a distinct fresh-recovery protocol exists.
@@ -4998,6 +5002,10 @@ class ContainerProvisioner:
                 and self._fresh_fallback_enabled
                 and await self._pod_volume_attach_failing(pod_name)
             ):
+                # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+                # Git. The S3 snapshot is the primary way a workspace is saved and
+                # restored; this path stays until Git restore is reviewed again. See
+                # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
                 # Single-replica node-loss fallback (Phase 3b): the reattached
                 # volume can't attach here and won't until the dead node holding
                 # its lone replica returns. Discard the wedged PVC and recover onto
@@ -6208,6 +6216,10 @@ class ContainerProvisioner:
                 and self._fresh_fallback_enabled
                 and await self._pod_volume_attach_failing(pod_name)
             ):
+                # DEPRECATED (2026-12-01, owner decision 3): restoring a workspace from
+                # Git. The S3 snapshot is the primary way a workspace is saved and
+                # restored; this path stays until Git restore is reviewed again. See
+                # knowledge-base/knowledge/features/workspace_snapshot_release_and_restore.md.
                 # Single-replica node-loss fallback (Phase 3b): the reattached
                 # volume can't attach here and won't until the dead node holding
                 # its lone replica returns. Discard the wedged PVC and recover onto
