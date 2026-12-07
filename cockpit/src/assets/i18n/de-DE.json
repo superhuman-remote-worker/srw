@@ -1690,6 +1690,11 @@
       "officerLensFolded": "Ruhige Wachen einklappen",
       "officerLensAll": "Alles anzeigen"
     },
+    "legionView": {
+      "title": "Bildschirm „Neuer Chat“",
+      "desc": "Über dem Eingabefeld zeigt Ihre Legion Ihre Sitzungen, Aufträge und Automationen auf einen Blick. Schalten Sie sie aus, um dort stattdessen Startvorschläge zu sehen. Wird in Ihrem Konto gespeichert und gilt auf allen Geräten.",
+      "label": "Ihre Legion anzeigen"
+    },
     "language": {
       "title": "Sprache",
       "desc": "Ihre bevorzugte Oberflächensprache. Änderungen werden sofort angewendet.",

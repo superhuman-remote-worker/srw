@@ -419,7 +419,13 @@ describe('SettingsComponent — sections', () => {
   it.each<[SettingsSection, string[]]>([
     [
       'general',
-      ['settings.appearance.title', 'settings.chatDisplay.title', 'settings.language.title', 'settings.dataVisibility.title'],
+      [
+        'settings.appearance.title',
+        'settings.chatDisplay.title',
+        'settings.legionView.title',
+        'settings.language.title',
+        'settings.dataVisibility.title',
+      ],
     ],
     ['defaults', ['settings.expertDefaults.title', 'settings.preferences.title', 'settings.persistent.title']],
     ['notifications', ['settings.communication.title']],

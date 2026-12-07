@@ -193,6 +193,19 @@ const EXPIRY_OPTIONS = [
               </div>
             </section>
 
+            <!-- New chat screen: the legion switch. Saved on the account, not on
+                 this device like the two sections above
+                 (legion_view_on_the_new_chat_landing.md § The switch). -->
+            <section class="settings-section" data-testid="settings-legion-view">
+              <h2 class="section-title">{{ 'settings.legionView.title' | transloco }}</h2>
+              <p class="section-desc">{{ 'settings.legionView.desc' | transloco }}</p>
+              <div class="form-block">
+                <app-switch [checked]="legionViewOn()" (changed)="onLegionViewChange($event)">
+                  {{ 'settings.legionView.label' | transloco }}
+                </app-switch>
+              </div>
+            </section>
+
             <!-- Language Section -->
             <section class="settings-section">
               <h2 class="section-title">{{ 'settings.language.title' | transloco }}</h2>
@@ -3193,6 +3206,19 @@ export class SettingsComponent implements OnInit, OnDestroy {
 
   onLanguageChange(lang: SupportedLang): void {
     this.i18n.setLanguage(lang).subscribe();
+  }
+
+  // ── New chat screen (account) ──────────────────────────────────
+
+  /** The legion switch: on unless the account says false. */
+  readonly legionViewOn = computed(() => this.settingsService.preferences().legion_view !== false);
+
+  /** Save the legion switch. The service flips it at once and puts it back
+   * when the save is refused; the toast says why. */
+  onLegionViewChange(on: boolean): void {
+    this.settingsService.setLegionView(on).subscribe({
+      error: (err) => this.toast.danger(this.preferenceSaveError(err)),
+    });
   }
 
   // ── Chat display (device-local) ────────────────────────────────

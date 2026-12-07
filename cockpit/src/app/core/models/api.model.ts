@@ -1210,6 +1210,9 @@ export interface UserSettings {
   language?: 'en' | 'de-DE' | null;
   /** Admin "View as" scope: 'all' = fleet-wide (default), 'me' = own data only. */
   admin_view_mode?: 'me' | 'all' | null;
+  /** Whether the New chat screen shows the legion (on unless `false`) or the
+   * starter prompts. Mirrored to localStorage by SettingsService. */
+  legion_view?: boolean | null;
   communication?: CommunicationSettings | null;
   persistent_agent?: PersistentAgentSettings | null;
   /** How the aux LLM rewrites messages for read-aloud (reasoning + custom prompt). */

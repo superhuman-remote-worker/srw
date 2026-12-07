@@ -1690,6 +1690,11 @@
       "officerLensFolded": "Fold quiet wakes",
       "officerLensAll": "Show everything"
     },
+    "legionView": {
+      "title": "New chat screen",
+      "desc": "Above the message box, your legion shows your sessions, jobs and automations at a glance. Turn it off to see starter prompts there instead. Saved on your account and used on every device.",
+      "label": "Show your legion"
+    },
     "language": {
       "title": "Language",
       "desc": "Your preferred interface language. Changes apply immediately.",

@@ -28,6 +28,7 @@ function makeSettingsService() {
     unavailablePreferences: signal({}),
     loadPreferences: vi.fn(),
     updatePreferences: vi.fn(() => of({ status: 'ok' })),
+    setLegionView: vi.fn((_on: boolean) => of({ status: 'updated' })),
     getSubscriptionsStatus: vi.fn(() => of({ reachable: false, connected: false, proxy_url: '', error: null, accounts: [], model_count: 0, providers: [] })),
     getSubscriptionAccounts: vi.fn(() => of({ accounts: [] })),
     getSubscriptionUsage: vi.fn(() => of({ available: false, reason: 'unsupported_provider' })),
@@ -303,5 +304,75 @@ describe('SettingsComponent — unavailable model preferences', () => {
       'The model `MiniMax-M3` (main model) is no longer available.',
     );
     expect(fixture.componentInstance.savingPrefs()).toBe(false);
+  });
+});
+
+describe('SettingsComponent — the legion switch', () => {
+  // legion_view_on_the_new_chat_landing.md § The switch: its own section in
+  // Settings → General, on the account, on unless the account says false.
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+
+  function legionSwitch(fixture: ReturnType<typeof setup>) {
+    const section = (fixture.nativeElement as HTMLElement).querySelector(
+      '[data-testid="settings-legion-view"]',
+    );
+    const toggle = section?.querySelector('app-switch') as
+      | (HTMLElement & { checked?: boolean })
+      | null
+      | undefined;
+    return { section, toggle };
+  }
+
+  it('renders its own section in General, on when the account says nothing', () => {
+    const fixture = setup(makeSettingsService(), true, 'general');
+    const { section, toggle } = legionSwitch(fixture);
+
+    expect(section?.querySelector('h2')?.textContent).toContain('settings.legionView.title');
+    expect(section?.textContent).toContain('settings.legionView.desc');
+    expect(toggle?.textContent).toContain('settings.legionView.label');
+    expect(toggle?.checked).toBe(true);
+    // Not part of the device-local "Chat display" section.
+    expect(section?.textContent).not.toContain('settings.chatDisplay');
+  });
+
+  it('shows the account value and follows it', () => {
+    const service = makeSettingsService();
+    service.preferences.set({ legion_view: false } as never);
+    const fixture = setup(service, true, 'general');
+    expect(legionSwitch(fixture).toggle?.checked).toBe(false);
+
+    service.preferences.set({ legion_view: true } as never);
+    fixture.detectChanges();
+    expect(legionSwitch(fixture).toggle?.checked).toBe(true);
+  });
+
+  it('is not on the other settings pages', () => {
+    const fixture = setup(makeSettingsService(), true, 'defaults');
+    expect(legionSwitch(fixture).section).toBeNull();
+  });
+
+  it('saves a flip through the service', () => {
+    const service = makeSettingsService();
+    const fixture = setup(service);
+
+    fixture.componentInstance.onLegionViewChange(false);
+
+    expect(service.setLegionView).toHaveBeenCalledWith(false);
+    expect(service.updatePreferences).not.toHaveBeenCalled();
+  });
+
+  it("shows the server's refusal when the save fails", () => {
+    const service = makeSettingsService();
+    service.setLegionView.mockReturnValue(
+      throwError(() => ({ error: { detail: 'Not now' } })) as never,
+    );
+    const fixture = setup(service);
+    const danger = vi.spyOn(TestBed.inject(AppToastService), 'danger');
+
+    fixture.componentInstance.onLegionViewChange(false);
+
+    expect(danger).toHaveBeenCalledWith('Not now');
   });
 });
