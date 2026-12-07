@@ -2315,6 +2315,8 @@
       "memory": "Gedächtnis",
       "shareMemories": "Erinnerungen zwischen Aufträgen teilen",
       "shareMemoriesDesc": "Wenn aktiviert, sind automatische Erinnerungen aus beliebigen Aufträgen dieses Projekts für alle anderen Aufträge sichtbar.",
+      "knowledgeFeed": "Wissensnotizen an Aufträge geben",
+      "knowledgeFeedDesc": "Wenn aktiviert, erhalten neue Aufträge in diesem Projekt vor jedem Modellaufruf bis zu fünf Notizen aus seinen Wissensdatenbanken. Standardmäßig aus. Sitzungen betrifft diese Einstellung nicht.",
       "personalMemory": "Persönliches Gedächtnis in diesem Projekt",
       "personalMemoryDesc": "Ist dies aus, sehen und ändern neue Sitzungen in diesem Projekt keine persönlichen Notizen. Eine laufende Sitzung behält, was ihr gezeigt wurde. Die Notizen selbst bleiben erhalten.",
       "cloudStorage": "Cloud-Speicher",

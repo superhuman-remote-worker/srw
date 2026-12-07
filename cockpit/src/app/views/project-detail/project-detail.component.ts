@@ -1218,6 +1218,19 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                 <p class="text-muted setting-desc">
                   {{ 'projectDetail.settings.shareMemoriesDesc' | transloco }}
                 </p>
+                <!-- Knowledge feed: knowledge_injection.enabled in the project's
+                     default config. The project layer reaches jobs only, so
+                     sessions keep their own default (on). -->
+                <app-checkbox
+                  [checked]="projectKnowledgeFeed()"
+                  [disabled]="isArchived()"
+                  (changed)="toggleProjectKnowledgeFeed($event)"
+                >
+                  {{ 'projectDetail.settings.knowledgeFeed' | transloco }}
+                </app-checkbox>
+                <p class="text-muted setting-desc">
+                  {{ 'projectDetail.settings.knowledgeFeedDesc' | transloco }}
+                </p>
                 <!-- Personal memory (the note a session keeps about its user):
                      a project owner can turn it off for sessions here. -->
                 @if (personalMemoryAvailable()) {
@@ -2831,6 +2844,15 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     const defaultVal = (defaults?.['memory'] as any)?.['project_scoped'];
     return typeof defaultVal === 'boolean' ? defaultVal : true;
   });
+  /** Whether this project's jobs get knowledge-base notes before each model
+   *  call (`knowledge_injection.enabled`). The project layer reaches jobs
+   *  only; the worker base ships it off, so off is also the fallback. */
+  readonly projectKnowledgeFeed = computed(() => {
+    const val = (this.project()?.default_config_override as any)?.knowledge_injection?.enabled;
+    if (typeof val === 'boolean') return val;
+    const defaultVal = (this.frameworkDefaults()?.['knowledge_injection'] as any)?.['enabled'];
+    return typeof defaultVal === 'boolean' ? defaultVal : false;
+  });
 
   // Settings tab: workspace defaults
   readonly workspaceDefaults = signal<ProjectWorkspaceDefaults | null>(null);
@@ -3726,6 +3748,23 @@ export class ProjectDetailPageComponent implements OnInit, OnDestroy {
     const override = {
       ...existing,
       memory: { ...(existing['memory'] ?? {}), project_scoped: checked },
+    };
+    this.editError.set(null);
+    this.api.updateProjectFields(this.projectId, { default_config_override: override }).subscribe({
+      next: () => this.api.getProject(this.projectId).subscribe((proj) => this.project.set(proj)),
+      error: (err: unknown) => this.reportEditFailure(err),
+    });
+  }
+
+  /** Same write as the memory toggle: every section read goes back as read
+   *  (the PATCH restores redacted secrets only into unchanged sections). */
+  toggleProjectKnowledgeFeed(checked: boolean): void {
+    const p = this.project();
+    if (!p || this.isArchived()) return;
+    const existing = (p.default_config_override ?? {}) as Record<string, any>;
+    const override = {
+      ...existing,
+      knowledge_injection: { ...(existing['knowledge_injection'] ?? {}), enabled: checked },
     };
     this.editError.set(null);
     this.api.updateProjectFields(this.projectId, { default_config_override: override }).subscribe({
