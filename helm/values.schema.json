@@ -3141,7 +3141,7 @@
         },
         "pvcEnabled": {
           "type": "boolean",
-          "description": "PVC-back NEW workspace pods for BOTH jobs and sessions; sessions additionally get a second claim for their agent pod. A workspace that comes back keeps the storage it was saved with. Default false = emptyDir."
+          "description": "PVC-back NEW workspace pods for BOTH jobs and sessions; a pinned session's agent pod gets a second claim. A workspace that comes back keeps the storage it was saved with, except on a pinned session (see values.yaml). Default false = emptyDir."
         },
         "pvcSize": {
           "type": "string"

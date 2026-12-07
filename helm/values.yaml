@@ -3687,35 +3687,51 @@ workspace:
   #
   # This value decides only for NEW workspaces. A workspace that comes back
   # (a Session woken, resumed or re-created after its Pod died; a job
-  # restored, resumed or given a new Pod after its idle Pod was released)
-  # keeps the storage it was saved with, whatever this value says now:
+  # restored, resumed, or given a new Pod after idlePodReleaseSeconds or the
+  # lifecycle's give-up removed its old one) keeps the storage it was saved
+  # with, whatever this value says now:
   #   * turning it off does not move workspaces that have a volume into the
   #     snapshot store: they keep their claims until the job ends or the
-  #     Session is deleted, and idle release never releases them;
-  #   * turning it on does not give workspaces without a volume one: they are
-  #     still saved to and restored from the snapshot store.
+  #     Session is deleted, and idle release never releases them. The
+  #     workspace ResourceQuota (resourceQuota) is rendered only while this
+  #     value is true, so those claims are no longer capped;
+  #   * turning it on does not give workspaces without a volume one: they
+  #     come back without one, from the snapshot store if idle release or an
+  #     End saved them there, and with an empty home if their Pod died.
   # A workspace with a volume that comes back while this value is false gets
   # its claim back. What happens when that claim cannot be used depends on
   # how the workspace comes back:
-  #   * a Session resumed after an End or re-created after its Pod died, and
-  #     a job that gets a new Pod after its idle Pod was released: the claim
-  #     is taken back by name and must still have the storage class in
-  #     ephemeralStorageClass, or the workspace is not started. If the claim
-  #     is gone, a new, empty one is made with pvcSize, and the orchestrator
-  #     logs a WARNING;
+  #   * a Session resumed after an End that came after its first start, or
+  #     re-created after its Pod died, and a job given a new Pod after
+  #     idlePodReleaseSeconds or the lifecycle's give-up removed its old one:
+  #     the claim is taken back by name and must still have the storage class
+  #     in ephemeralStorageClass, or the workspace is not started. If the claim
+  #     is gone, a new, empty one is made (pvcSize, or the size its
+  #     WorkspaceTemplate sets), and the orchestrator logs a WARNING;
   #   * a workspace restored from a suspension, a held job that is recovered
   #     after its Pod died, and a Session that was ended before its first
   #     start had finished: the exact claim it was saved with is required,
-  #     whatever its storage class. If that claim is gone or was replaced,
-  #     the workspace is not started (it waits, or its Resume is refused)
-  #     and no new claim is made.
-  # Pinned Sessions are the exception for now: a pinned Session that has a
-  # volume cannot get a new Pod while this value is false.
+  #     whatever its storage class. If that claim is gone or was replaced (a
+  #     claim restored from a backup has a new UID and counts as replaced),
+  #     the workspace does not come back: a restore stays waiting, a held
+  #     job's Resume answers 409, a Session ended during its first start
+  #     answers 503 on Resume, and no new claim is made.
+  # Pinned Sessions (Sessions with their own agent Pod instead of the
+  # stateless executors, see agent.stateless) are the exception for now:
+  # this value decides for them each time a Pod is made. While it is false,
+  # a pinned Session whose workspace has a volume cannot get a new workspace
+  # Pod; while it is true, one without a volume gets a new, empty claim. The
+  # claim of a pinned Session's agent Pod (`pvc-agent-s-<thread>`) follows
+  # this value too: while it is false a new agent Pod starts on an empty
+  # /workspace and the old claim stays, unmounted, until the Session is
+  # deleted; while it is true a Session without that claim gets a new, empty
+  # one.
   pvcEnabled: false
   # -- Size of each new workspace PVC: used while pvcEnabled is true, and for
-  # the new, empty claim of a resumed Session or re-created job whose claim
-  # is gone (see pvcEnabled). Applies to every claim: job workspace, session
-  # workspace, and session agent.
+  # the new, empty claim that replaces a gone claim on the first list under
+  # pvcEnabled. Applies to every claim: job workspace, session workspace, and
+  # session agent; a WorkspaceTemplate that sets a storage size takes its
+  # place for that template's workspace claims.
   pvcSize: "10Gi"
   # -- Single-replica node-loss fallback (Phase 3b). Extended ready-wait (s) for a
   # PVC REATTACH: a transient node reboot (the replica's node returning) recovers
