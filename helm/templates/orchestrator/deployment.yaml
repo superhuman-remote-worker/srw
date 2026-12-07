@@ -710,6 +710,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: CONTAINER_IDLE_RELEASE_WAIT_MINUTES
+            - name: CONTAINER_IDLE_RELEASE_MAX_FAILURES
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CONTAINER_IDLE_RELEASE_MAX_FAILURES
             - name: SNAPSHOT_TMPDIR
               valueFrom:
                 configMapKeyRef:

@@ -473,6 +473,7 @@ data:
   # orchestrator.containerIdleRelease.
   CONTAINER_IDLE_RELEASE_ENABLED: {{ (.Values.orchestrator.containerIdleRelease | default dict).enabled | default false | quote }}
   CONTAINER_IDLE_RELEASE_WAIT_MINUTES: {{ (.Values.orchestrator.containerIdleRelease | default dict).waitMinutes | default 15 | quote }}
+  CONTAINER_IDLE_RELEASE_MAX_FAILURES: {{ (.Values.orchestrator.containerIdleRelease | default dict).maxFailuresPastMark | default 5 | quote }}
 
   # Directory for snapshot archive temp files; the emptyDir mounted in the
   # orchestrator (a fixed path, so no checksum annotation is needed).

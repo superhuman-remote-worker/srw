@@ -373,6 +373,9 @@ async def test_failed_capture_keeps_the_pod_and_retries(database, actor, monkeyp
         "abandoned", "capture_failed"
     )
     assert attested == [case.thread_id]
+    # Asked before the mark, and once more by the failed pass's count (whether
+    # the store was the cause).
+    assert case.release_snapshots.get_manifest.await_count == 2
 
     assert case.pod_deletes == []
     assert case.cluster.objects["pod"].metadata.uid == case.pod_uid
@@ -392,7 +395,7 @@ async def test_failed_capture_keeps_the_pod_and_retries(database, actor, monkeyp
     assert len(case.process_stage) == 1
     # Past its mark, the release asks neither the store nor the Pod check again.
     assert attested == [case.thread_id]
-    case.release_snapshots.get_manifest.assert_awaited_once()
+    assert case.release_snapshots.get_manifest.await_count == 2
     assert case.release_snapshots.capture_vm_snapshot.await_count == 2
     assert case.pod_deletes == [case.pod_uid]
     assert (
@@ -872,9 +875,11 @@ async def test_the_process_stage_never_runs_without_the_mark(
         assert state["_stateless_claim_retirement"]["process_stage_started"] is True
         assert state["last_idle_release"]["reason"] == "protocol_stage"
         assert case.pod_deletes == []
+        # Asked before the mark, and once more by the failed pass's count.
+        assert case.release_snapshots.get_manifest.await_count == 2
         outcome = await case.service.release_session(case.thread_id)
         # The retry neither asked the store again nor marked again.
-        case.release_snapshots.get_manifest.assert_awaited_once()
+        assert case.release_snapshots.get_manifest.await_count == 2
     assert outcome == ReleaseOutcome("released", "ok")
     expected_calls = 2 if path == "retry_after_a_failed_process_stage" else 1
     assert len(case.process_stage) == expected_calls

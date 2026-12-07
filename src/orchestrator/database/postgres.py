@@ -51193,6 +51193,103 @@ class PostgresDB:
             )
         return updated is not None
 
+    async def count_stateless_thread_idle_release_failure(
+        self,
+        thread_id: str,
+        *,
+        reason: str,
+        max_failures: int,
+        terminal_token: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Count a failed pass of an idle release past its point of no return.
+
+        Changes the row only while the thread is ``suspended`` with the
+        release's pending marker past its mark (at ``terminal_token`` when one
+        is given) and its ``idle_release`` record: ``failed_passes`` grows by
+        one, ``last_failure_reason`` and ``last_failure_at`` (the database's
+        clock) are set, and once ``failed_passes`` reaches ``max_failures``
+        the release is held: ``attention_at`` is set, once. A held release is
+        offered once per wait period after its last failure
+        (``session_attention``) and shown as needing attention
+        (``session_workspace_view``); the finish and the End or Delete
+        takeover remove the record, and the hold with it. A release before
+        its mark is never counted.
+
+        Returns ``{"failed_passes", "attention_at", "newly_held"}``, or None
+        when nothing was changed.
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("an idle release failure names its reason")
+        if type(max_failures) is not int or max_failures < 1:
+            raise ValueError("an idle release failure bound is at least one")
+        if terminal_token is not None and (
+            type(terminal_token) is not int or terminal_token <= 0
+        ):
+            return None
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    "SELECT status::text AS status, execution_lane, metadata "
+                    "FROM threads WHERE id = $1::uuid FOR UPDATE",
+                    thread_id,
+                )
+                if row is None:
+                    return None
+                try:
+                    metadata = _strict_json_object(
+                        row["metadata"], label="thread metadata"
+                    )
+                except RuntimeError:
+                    return None
+                if terminal_token is None:
+                    stored = metadata.get("_stateless_claim_retirement")
+                    terminal_token = (
+                        stored.get("terminal_token")
+                        if isinstance(stored, dict)
+                        else None
+                    )
+                marker = _pending_idle_release_marker(row, terminal_token)
+                record = metadata.get("idle_release")
+                if (
+                    marker is None
+                    or marker["process_stage_started"] is not True
+                    or not isinstance(record, dict)
+                ):
+                    return None
+                previous = record.get("failed_passes")
+                failed_passes = (
+                    previous if type(previous) is int and previous > 0 else 0
+                ) + 1
+                failed_at = (
+                    await conn.fetchval("SELECT clock_timestamp()")
+                ).isoformat()
+                counted = dict(record)
+                counted["failed_passes"] = failed_passes
+                counted["last_failure_reason"] = reason
+                counted["last_failure_at"] = failed_at
+                newly_held = (
+                    failed_passes >= max_failures and record.get("attention_at") is None
+                )
+                if newly_held:
+                    counted["attention_at"] = failed_at
+                updated = await conn.fetchval(
+                    "UPDATE threads SET metadata = jsonb_set(metadata, "
+                    "'{idle_release}', $2::jsonb, false) "
+                    "WHERE id = $1::uuid RETURNING id",
+                    thread_id,
+                    json.dumps(counted, sort_keys=True, separators=(",", ":")),
+                )
+                if updated is None:
+                    return None
+                attention_at = counted.get("attention_at")
+                return {
+                    "failed_passes": failed_passes,
+                    "attention_at": attention_at
+                    if isinstance(attention_at, str)
+                    else None,
+                    "newly_held": newly_held,
+                }
+
     async def acknowledge_stateless_thread_resident_retirement(
         self,
         thread_id: str,

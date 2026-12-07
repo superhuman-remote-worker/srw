@@ -91,6 +91,10 @@ async def _may_record_failure(
 # one repeats until the store answers.
 SNAPSHOT_REPROBE_DELAYS_S = (5, 10, 20, 40, 60)
 
+# The object the write probe (``SnapshotService.store_accepts_writes``) puts
+# and deletes again. No sweep lists this prefix.
+STORE_WRITE_PROBE_KEY = "probes/idle-release-write-check"
+
 DEFAULT_BLOB_READ_MAX_BYTES = 64 * 1024 * 1024
 MAX_SNAPSHOT_MANIFEST_BYTES = 16 * 1024 * 1024
 _BLOB_STREAM_CHUNK_BYTES = 1024 * 1024
@@ -1322,6 +1326,33 @@ class SnapshotService:
         except Exception as e:
             logger.error(f"S3 delete_blob failed for {key}: {e}")
             return False
+
+    async def store_accepts_writes(self) -> bool:
+        """Whether the store accepts a write: one small object is put at
+        :data:`STORE_WRITE_PROBE_KEY` and deleted again.
+
+        False when the store is not available, and on any error of either
+        call (a store that answers reads but refuses writes, one that cannot
+        be reached); a cancellation is raised. Logs nothing: the caller says
+        what it means.
+        """
+        if not self._available:
+            return False
+        try:
+            await _joined_blocking_call(
+                self._s3.put_object,
+                Bucket=self._bucket,
+                Key=STORE_WRITE_PROBE_KEY,
+                Body=b"srw",
+            )
+            await _joined_blocking_call(
+                self._s3.delete_object, Bucket=self._bucket, Key=STORE_WRITE_PROBE_KEY
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return False
+        return True
 
     async def capture_vm_snapshot(
         self,

@@ -45,16 +45,21 @@ lock, records it, fences the Session's queue and stops the Pod's processes
 after its process-stage mark; this service then captures, verifies and
 settles the Pod and finishes the release, which leaves the Session asleep
 (``suspended``, its workspace asleep with the restore marker). Before the
-mark a release can be cancelled (by a snapshot store that does not answer,
-a Pod that is not the exact live one its marker names, or the feature
-switched off), which leaves the Session as it was; a Session whose Pod is not
-live is not begun at all, and neither is one whose home folder is larger than
-the snapshot store accepts or holds an entry the capture cannot read
-(measured before anything is written; such a Session stays warm). After the
+mark a release can be cancelled (by a snapshot store that does not answer
+or refuses a write, a Pod that is not the exact live one its marker names,
+or the feature switched off), which leaves the Session as it was; a Session
+whose Pod is not live is not begun at all, and neither is one whose home
+folder is larger than the snapshot store accepts or holds an entry the
+capture cannot read (measured before anything is written; such a Session
+stays warm). After the
 mark a failed step is retried by the next sweeper pass, also with the feature
 switched off (the switch means "begin no new release"), and End or Delete can
 take the release over; a release past its mark that keeps not finishing is
-reported to the operator.
+reported to the operator. Its failed passes are counted on its record, and
+at ``CONTAINER_IDLE_RELEASE_MAX_FAILURES`` it is held: tried once per wait
+period instead of on every pass, and shown as needing attention
+(:mod:`orchestrator.services.session_workspace_view`); it finishes by itself
+once a try works.
 """
 
 from __future__ import annotations
@@ -84,6 +89,7 @@ from orchestrator.services.container_idle_release_store import (
 )
 from orchestrator.services.container_idle_settings import (
     container_idle_release_enabled,
+    container_idle_release_max_failures,
     container_idle_release_max_per_tick,
     container_idle_wait_seconds,
 )
@@ -320,6 +326,9 @@ class ContainerIdleReleaseService:
         self._queued: set[tuple[str, str]] = set()
         self._fit_refusals = FitRefusalMemo()
         self._past_mark = PastMarkWatch()
+        # Whether the snapshot store last failed a Session's store check
+        # (:meth:`_note_session_store`): an outage is logged once.
+        self._session_store_down = False
         self._clock: Callable[[], float] = time.monotonic
 
     # --- the queue ---------------------------------------------------------
@@ -757,8 +766,13 @@ class ContainerIdleReleaseService:
         the Session's ensure lock, taken without waiting: End, Resume and the
         workspace ensure take the same lock. Returns an
         outcome for anything but a cancellation; an unexpected error is
-        ``skipped`` / ``error_<type>`` and writes nothing (the state it left
-        is not known; the next sweeper pass finds the release again).
+        ``skipped`` / ``error_<type>`` and writes nothing but the count of a
+        release past its mark (the state it left is not known; the next
+        sweeper pass finds the release again).
+
+        A release past its mark counts every failed pass on its record; at
+        ``CONTAINER_IDLE_RELEASE_MAX_FAILURES`` it is held: offered once per
+        wait period instead of on every pass, never stopped for good.
         """
         thread_id = str(thread_id)
         durations: dict[str, int] = {}
@@ -773,8 +787,68 @@ class ContainerIdleReleaseService:
             outcome = self._session_outcome(
                 thread_id, "skipped", "error_" + type(exc).__name__, durations
             )
+            await self._count_failed_pass_after_error(thread_id, outcome.reason)
         await self._watch_past_mark(thread_id, outcome)
         return outcome
+
+    async def _count_failed_pass_after_error(self, thread_id: str, reason: str) -> None:
+        """Count a pass that stopped on an unexpected error, best effort.
+
+        The database counts only a release past its mark; one before it, or
+        none, is left as it is. Any error of the count is logged at DEBUG and
+        dropped: the pass's outcome stays what it is.
+        """
+        try:
+            counted = await self._db.count_stateless_thread_idle_release_failure(
+                thread_id,
+                reason=reason,
+                max_failures=container_idle_release_max_failures(),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Idle release of Session %s: the failed pass was not counted (%s)",
+                thread_id,
+                type(exc).__name__,
+                exc_info=True,
+            )
+            return
+        self._report_held(thread_id, counted, reason)
+
+    async def _count_failed_pass_past_mark(
+        self, thread_id: str, reason: str, *, terminal_token: int
+    ) -> None:
+        """Count this pass of a release past its mark, which failed for
+        ``reason``. A store that does not answer now is named as the cause
+        (``store_unreachable``, the reason the release gives before its
+        mark)."""
+        if not await self._store_answers(thread_id)():
+            reason = "store_unreachable"
+        counted = await self._db.count_stateless_thread_idle_release_failure(
+            thread_id,
+            reason=reason,
+            max_failures=container_idle_release_max_failures(),
+            terminal_token=terminal_token,
+        )
+        self._report_held(thread_id, counted, reason)
+
+    @staticmethod
+    def _report_held(thread_id: str, counted: Any, reason: str) -> None:
+        """One WARNING when the count held the release just now."""
+        if not isinstance(counted, dict) or counted.get("newly_held") is not True:
+            return
+        logger.warning(
+            "Idle release of Session %s has failed %d times after its point of "
+            "no return (last reason: %s). It is now tried only once per wait "
+            "period instead of every minute, and finishes by itself once a try "
+            "works. Until then its Pod keeps its files with its processes "
+            "stopped, and its messages wait. Fix the cause, or delete the "
+            "Session permanently with force.",
+            thread_id,
+            counted["failed_passes"],
+            reason,
+        )
 
     async def _watch_past_mark(self, thread_id: str, outcome: ReleaseOutcome) -> None:
         """Report a release past its mark that has not finished for longer
@@ -1058,10 +1132,11 @@ class ContainerIdleReleaseService:
         """Record that this pass gave up; the release stays pending.
 
         Before the process stage nothing of the Pod was touched; after it
-        the next sweeper pass retries. A release that End or Delete took over
-        is not this service's any more: nothing is written
-        (``skipped`` / ``taken_over``). A release that never began (the
-        protocol stopped before its Begin) has nothing to record on.
+        the next sweeper pass retries, and the failed pass is counted on the
+        release's record (:meth:`_count_failed_pass_past_mark`). A release
+        that End or Delete took over is not this service's any more: nothing
+        is written (``skipped`` / ``taken_over``). A release that never began
+        (the protocol stopped before its Begin) has nothing to record on.
         """
         thread = await self._db.get_thread(thread_id)
         pending = _own_session_release(thread)
@@ -1075,6 +1150,10 @@ class ContainerIdleReleaseService:
                 durations_ms=durations,
             )
         ):
+            if pending.get("process_stage_started") is True:
+                await self._count_failed_pass_past_mark(
+                    thread_id, reason, terminal_token=pending["terminal_token"]
+                )
             return self._session_outcome(thread_id, "abandoned", reason, durations)
         if pending is not None:
             thread = await self._db.get_thread(thread_id)
@@ -1321,10 +1400,15 @@ class ContainerIdleReleaseService:
         """Whether the snapshot store answers (Stage 3's reachability read).
 
         Asked for a Session (``threads``) before its process-stage mark and
-        for a job (``jobs``) before its quiesce. A manifest or none is an answer;
-        a store that cannot be reached, or any other error of the read, is
-        not. ``is_available`` is a startup flag and does not notice a later
-        outage.
+        after a failed pass past it, and for a job (``jobs``) before its
+        quiesce. A manifest or none is an answer; a store that cannot be
+        reached, or any other error of the read, is not. For a Session the
+        store must also accept a write
+        (``SnapshotService.store_accepts_writes``; a snapshot service without
+        it is asked the read only), and an outage is logged once
+        (:meth:`_note_session_store`). A job's check reads only and logs
+        every failure. ``is_available`` is a startup flag and does not notice
+        a later outage.
         """
         owner_kind = {"threads": "Session", "jobs": "job"}[entity_type]
 
@@ -1336,16 +1420,54 @@ class ContainerIdleReleaseService:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                logger.warning(
-                    "Snapshot store did not answer for %s %s: %s",
-                    owner_kind,
-                    owner_id,
-                    type(exc).__name__,
-                )
+                if entity_type == "jobs":
+                    logger.warning(
+                        "Snapshot store did not answer for %s %s: %s",
+                        owner_kind,
+                        owner_id,
+                        type(exc).__name__,
+                    )
+                else:
+                    self._note_session_store(type(exc).__name__)
                 return False
+            if entity_type == "jobs":
+                return True
+            accepts_writes = getattr(
+                self._snapshot_service, "store_accepts_writes", None
+            )
+            if accepts_writes is not None and await accepts_writes() is not True:
+                self._note_session_store("write refused")
+                return False
+            self._note_session_store(None)
             return True
 
         return answers
+
+    def _note_session_store(self, failure: str | None) -> None:
+        """Log an outage of the snapshot store for Sessions once.
+
+        ``failure`` names why a Session's store check failed (the read's
+        error type, or ``"write refused"``); None: the store answered. The
+        first failure is a WARNING, later ones are DEBUG, and the first
+        answer after a failure is an INFO. In memory: after a restart an
+        outage still going on is reported once more.
+        """
+        if failure is None:
+            if self._session_store_down:
+                self._session_store_down = False
+                logger.info(
+                    "The snapshot store answers again; idle release of "
+                    "Sessions goes on."
+                )
+            return
+        logger.log(
+            logging.DEBUG if self._session_store_down else logging.WARNING,
+            "The snapshot store does not answer or does not accept writes (%s). "
+            "Idle release of Sessions is paused: their workspaces stay awake "
+            "and are released once the store answers again.",
+            failure,
+        )
+        self._session_store_down = True
 
     async def _thread_snapshot_record(self, thread_id: str) -> dict:
         thread = await self._db.get_thread(thread_id)

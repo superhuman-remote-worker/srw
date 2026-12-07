@@ -22,6 +22,7 @@ from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
 from orchestrator.services.job_projection import redact_nested_workspace_state
+from orchestrator.services.session_workspace_view import session_container_lifecycle
 from shared.session_retirement import (
     CLAIM_RETIREMENT_KEY,
     RESIDENT_RETIREMENT_ACK_KEY,
@@ -53,6 +54,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     parsed OBJECT (unparseable/absent → ``{}``).
     """
     original_metadata = thread.get("metadata")
+    # Read from the row as stored, before ``idle_release`` is stripped below;
+    # null for every Session without a view.
+    container_lifecycle = session_container_lifecycle(thread)
     raw_retirement_context = thread.get("runtime_retirement_context") or {}
     if isinstance(raw_retirement_context, str):
         try:
@@ -218,6 +222,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     thread["runtime_retirement_pending"] = retirement_pending
     thread["retirement_disposition"] = retirement_disposition
     thread["retirement_permanent"] = retirement_permanent
+    thread["container_lifecycle"] = container_lifecycle
     return thread
 
 

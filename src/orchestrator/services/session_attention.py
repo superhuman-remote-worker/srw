@@ -540,7 +540,9 @@ async def thread_permission_notify_sweeper(
 # begun is retried every time, and new releases are begun only in the slots
 # they leave); within each group, candidates not offered before ($4) come
 # first (then the oldest wait), and after them the ones offered before, the
-# least recently offered first.
+# least recently offered first. A held release (its record has
+# `attention_at`: it failed its bound of passes past its point of no return)
+# is listed only once the wait period ($1) has passed since its last failure.
 _DUE_IDLE_RELEASE_SESSIONS_SQL = """
 SELECT t.id::text, (t.status = 'suspended') AS pending
   FROM threads t
@@ -564,7 +566,10 @@ SELECT t.id::text, (t.status = 'suspended') AS pending
           AND NOT (t.metadata ? '_stateless_workspace_retirement_pending'))
       OR (t.status = 'suspended'
           AND t.metadata->'_stateless_workspace_retirement_pending' = 'true'::jsonb
-          AND t.metadata->'_stateless_claim_retirement'->>'disposition' = 'suspended')
+          AND t.metadata->'_stateless_claim_retirement'->>'disposition' = 'suspended'
+          AND (NOT COALESCE(t.metadata->'idle_release' ? 'attention_at', false)
+               OR (t.metadata->'idle_release'->>'last_failure_at')::timestamptz
+                    < now() - make_interval(secs => $1::int)))
        )
  ORDER BY (t.status = 'suspended') DESC,
           array_position($4::text[], t.id::text) NULLS FIRST,

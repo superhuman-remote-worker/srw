@@ -148,6 +148,36 @@ def test_release_records_are_not_in_public_session_responses():
         assert key not in published
 
 
+def test_a_held_release_reaches_the_public_session_as_container_lifecycle():
+    held = _session(disposition="suspended")
+    state = json.loads(held["metadata"])
+    state["idle_release"].update(
+        {
+            "failed_passes": 5,
+            "last_failure_reason": "capture_failed",
+            "last_failure_at": "2026-12-04T09:20:00+00:00",
+            "attention_at": "2026-12-04T09:20:00+00:00",
+        }
+    )
+    held["metadata"] = json.dumps(state)
+
+    result = redact_thread_metadata(held)
+
+    assert result["container_lifecycle"]["state"] == "release_held"
+    assert result["container_lifecycle"]["since"] == "2026-12-04T09:20:00+00:00"
+    assert "idle_release" not in result["metadata"]
+    assert POD_UID not in json.dumps(result)
+    # A Session without a held release: the field is there and null.
+    for thread in (
+        _session(disposition="suspended"),
+        _session(with_records=False),
+        {"id": THREAD_ID, "status": "awaiting_user", "metadata": None},
+    ):
+        result = redact_thread_metadata(thread)
+        assert "container_lifecycle" in result
+        assert result["container_lifecycle"] is None
+
+
 def test_restore_refusals_are_not_in_public_session_responses():
     """The count of a refused restore Pod and the cluster's own reason are for
     people reading the database, not for the owner API."""

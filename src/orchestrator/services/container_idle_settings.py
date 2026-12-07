@@ -10,6 +10,7 @@ import os
 DEFAULT_WAIT_MINUTES = 15
 DEFAULT_MAX_PER_TICK = 3
 DEFAULT_RESTORE_MAX_ATTEMPTS = 5
+DEFAULT_RELEASE_MAX_FAILURES = 5
 # Ten years. A larger wait would overflow where it becomes a duration.
 CONTAINER_IDLE_WAIT_MAX_MINUTES = 5_256_000
 
@@ -52,3 +53,11 @@ def container_idle_release_max_per_tick() -> int:
 
 def container_restore_max_attempts() -> int:
     return _int_at_least("CONTAINER_RESTORE_MAX_ATTEMPTS", DEFAULT_RESTORE_MAX_ATTEMPTS)
+
+
+def container_idle_release_max_failures() -> int:
+    """How many passes of a Session's idle release may fail after its point
+    of no return before the release is held (tried once per wait period)."""
+    return _int_at_least(
+        "CONTAINER_IDLE_RELEASE_MAX_FAILURES", DEFAULT_RELEASE_MAX_FAILURES
+    )

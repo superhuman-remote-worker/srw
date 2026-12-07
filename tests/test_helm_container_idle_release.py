@@ -10,6 +10,7 @@ from tests.test_manifest_hosting_helm import ROOT, render
 
 ENABLED = "CONTAINER_IDLE_RELEASE_ENABLED"
 WAIT = "CONTAINER_IDLE_RELEASE_WAIT_MINUTES"
+MAX_FAILURES = "CONTAINER_IDLE_RELEASE_MAX_FAILURES"
 
 
 def test_switch_is_off_and_wait_is_fifteen_by_default():
@@ -46,6 +47,27 @@ def _checksum(rendered):
 def test_a_change_replaces_the_orchestrator_pod():
     default = render()
     changed = render("orchestrator.containerIdleRelease.waitMinutes=3")
+    assert _checksum(default) != _checksum(changed)
+
+
+def _config_map(rendered):
+    return next(
+        document["data"]
+        for document in rendered
+        if document.get("kind") == "ConfigMap" and MAX_FAILURES in document["data"]
+    )
+
+
+def test_the_failure_bound_past_the_mark_is_five_by_default():
+    rendered = render()
+    assert _config_map(rendered)[MAX_FAILURES] == "5"
+    assert _env(rendered, _orchestrator(rendered))[MAX_FAILURES] == "5"
+
+
+def test_the_failure_bound_past_the_mark_reaches_the_orchestrator():
+    default = render()
+    changed = render("orchestrator.containerIdleRelease.maxFailuresPastMark=3")
+    assert _env(changed, _orchestrator(changed))[MAX_FAILURES] == "3"
     assert _checksum(default) != _checksum(changed)
 
 

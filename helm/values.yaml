@@ -667,6 +667,14 @@ orchestrator:
     # wait starts, or after the last IDE or SSH connection ends, whichever
     # is later.
     waitMinutes: 15
+    # -- How many passes of a Session's idle release may fail after its
+    # point of no return (its processes are stopped, so it cannot be given
+    # back) before the release is held. A held release is tried only once
+    # per wait period instead of every minute, the orchestrator logs one
+    # WARNING, and the Session is shown as needing attention. Its Pod keeps
+    # its files and its messages wait until a try works. A permanent Delete
+    # with force ends the Session.
+    maxFailuresPastMark: 5
   # -- Admit exact never-Ready cancelled Job VM retention. New admissions only:
   # persisted retention guards, retries and typed permanent Delete stay active
   # when false. Enable only after qualified controllers and cleanup actors have
