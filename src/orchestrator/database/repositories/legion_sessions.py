@@ -281,7 +281,8 @@ def sessions_statement(
 
     1. **Candidates** (materialised, from the caller's own threads):
        ``kind = 'session'``, a turn had (``total_turns > 0``), not an
-       officer's thread, and a status a turn can be open in, or
+       officer's thread, not in an archived project or one being deleted
+       (a project-less session passes), and a status a turn can be open in, or
        ``last_activity`` inside the window plus :data:`CANDIDATE_SLACK`, or
        a stateless queue row that is leased, parked or holds input. Only
        these are probed.
@@ -326,9 +327,11 @@ def sessions_statement(
               FROM threads t
               LEFT JOIN run_queue q
                 ON q.unit_id = t.id AND q.unit_kind = 'session_turn'
+              LEFT JOIN projects proj ON proj.id = t.project_id
              WHERE t.kind = 'session'
                AND t.user_id = {user}
                AND t.total_turns > 0{scope}
+               AND {visible_project_sql("proj")}
                AND (t.status IN {_LIVE_STATUSES_SQL}
                     OR t.last_activity >= {window} - {_interval_sql(CANDIDATE_SLACK)}
                     OR (t.execution_lane = 'stateless'

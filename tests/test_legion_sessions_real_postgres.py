@@ -13,6 +13,7 @@ Times are printed (run with ``-s``), never asserted.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -809,7 +810,13 @@ async def test_a_rewound_session_keeps_its_last_turns_time(db):
 
 
 async def _mark(db: PostgresDB, thread: UUID) -> bool:
-    return await db.mark_thread_ended_by_user(str(thread))
+    return await db.mark_thread_ended_by_user(str(thread)) is not None
+
+
+async def _marker(conn, thread: UUID) -> str | None:
+    return await conn.fetchval(
+        "SELECT metadata ->> $2 FROM threads WHERE id = $1", thread, ENDED_BY_USER_KEY
+    )
 
 
 async def _settle(conn, thread: UUID, status: str = "ended") -> None:
@@ -844,10 +851,11 @@ async def test_the_marker_is_merged_atomically_and_a_refused_write_never_stops_e
             "SELECT last_activity FROM threads WHERE id = $1", thread
         )
 
-    assert await _mark(db, thread) is True
+    written = await db.mark_thread_ended_by_user(str(thread))
+    assert written is not None
     assert await _mark(db, fenced) is False
-    assert await db.mark_thread_ended_by_user(str(uuid4())) is False
-    assert await db.mark_thread_ended_by_user("not-a-uuid") is False
+    assert await db.mark_thread_ended_by_user(str(uuid4())) is None
+    assert await db.mark_thread_ended_by_user("not-a-uuid") is None
 
     async with db.acquire() as conn:
         row = await conn.fetchrow(
@@ -865,6 +873,80 @@ async def test_the_marker_is_merged_atomically_and_a_refused_write_never_stops_e
     )
     assert row["last_activity"] == before
     assert ENDED_BY_USER_KEY not in json.loads(fenced_metadata)
+    # The answer is the exact value in the row: the route's compare-and-delete
+    # names it.
+    assert metadata[ENDED_BY_USER_KEY] == written
+
+
+@pytest.mark.asyncio
+async def test_a_refused_end_takes_back_only_its_own_marker(db):
+    """The route's compare-and-delete: it removes the value its own write
+    answered, never a later End's, and is best effort like the write."""
+    async with db.acquire() as conn:
+        me = await _user(conn, "Ada")
+        thread = await _session(conn, user=me, status="active", metadata={"keep": 1})
+        fenced = await _session(
+            conn,
+            user=me,
+            status="ended",
+            metadata={"agent_pod": {"pod_name": "p", "pod_uid": "u"}},
+        )
+
+    first = await db.mark_thread_ended_by_user(str(thread))
+    later = await db.mark_thread_ended_by_user(str(thread))
+    assert first is not None and later is not None and later != first
+
+    assert await db.clear_thread_ended_by_user(str(thread), first) is False
+    async with db.acquire() as conn:
+        assert await _marker(conn, thread) == later
+    assert await db.clear_thread_ended_by_user(str(thread), later) is True
+    assert await db.clear_thread_ended_by_user(str(thread), later) is False
+    async with db.acquire() as conn:
+        metadata = json.loads(
+            await conn.fetchval("SELECT metadata FROM threads WHERE id = $1", thread)
+        )
+    assert metadata == {"keep": 1}
+
+    assert await db.clear_thread_ended_by_user(str(fenced), later) is False
+    assert await db.clear_thread_ended_by_user("not-a-uuid", later) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TimeoutError("pool acquire timed out"),
+        asyncpg.InterfaceError("connection is closed"),
+        RuntimeError("pool is closing"),
+    ],
+)
+async def test_a_failure_that_is_not_a_postgres_error_never_stops_end(
+    db, monkeypatch, failure
+):
+    """Pool-acquire timeouts and interface errors are not
+    ``asyncpg.PostgresError``: the write and the clear still answer
+    "nothing written" instead of failing End; cancellation still cancels."""
+    async with db.acquire() as conn:
+        me = await _user(conn, "Ada")
+        thread = await _session(conn, user=me, status="active")
+    acquire = db.acquire
+
+    def failing_acquire():
+        raise failure
+
+    monkeypatch.setattr(db, "acquire", failing_acquire)
+    assert await db.mark_thread_ended_by_user(str(thread)) is None
+    assert await db.clear_thread_ended_by_user(str(thread), "x") is False
+
+    def cancelled_acquire():
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(db, "acquire", cancelled_acquire)
+    with pytest.raises(asyncio.CancelledError):
+        await db.mark_thread_ended_by_user(str(thread))
+    monkeypatch.setattr(db, "acquire", acquire)
+    async with db.acquire() as conn:
+        assert await _marker(conn, thread) is None
 
 
 @pytest.mark.asyncio
@@ -961,24 +1043,34 @@ async def test_the_owners_end_hides_the_session_and_an_idle_end_does_not(db):
 async def test_a_refused_end_or_a_resume_followed_by_a_turn_counts_again(db):
     async with db.acquire() as conn:
         me = await _user(conn, "Ada")
-        refused = await _session(conn, user=me, status="active", idle=HOUR)
-        await _turn(conn, refused, ended=HOUR)
-        refused_idle = await _session(conn, user=me, status="active", idle=HOUR)
-        await _turn(conn, refused_idle, ended=HOUR)
+        declined = await _session(conn, user=me, status="active", idle=HOUR)
+        await _turn(conn, declined, ended=HOUR)
+        retried = await _session(conn, user=me, status="active", idle=HOUR)
+        await _turn(conn, retried, ended=HOUR)
+        retried_idle = await _session(conn, user=me, status="active", idle=HOUR)
+        await _turn(conn, retried_idle, ended=HOUR)
         resumed = await _session(conn, user=me, status="active", idle=HOUR)
         await _turn(conn, resumed, ended=HOUR)
         resumed_idle = await _session(conn, user=me, status="active", idle=HOUR)
         await _turn(conn, resumed_idle, ended=HOUR)
 
-    for thread in (refused, refused_idle, resumed, resumed_idle):
-        assert await _mark(db, thread) is True
+    markers = {}
+    for thread in (declined, retried, retried_idle, resumed, resumed_idle):
+        markers[thread] = await db.mark_thread_ended_by_user(str(thread))
+        assert markers[thread] is not None
+
+    # End refused before it started (a 409 turn in flight the owner chose
+    # not to force, or a busy stateless unit): the route takes its own
+    # marker back. The turn finishes; no turn follows; the idle end comes.
+    assert await db.clear_thread_ended_by_user(str(declined), markers[declined])
 
     async with db.acquire() as conn:
-        # End refused (409/503): the session lives on. One gets a new turn;
-        # the other is idle-ended later without one.
-        new_turn_end = await _turn(conn, refused, ended=timedelta(0), took=timedelta(0))
-        await _settle(conn, refused)
-        await _settle(conn, refused_idle)
+        await _settle(conn, declined)
+        # The stateless 503 "retry End" keeps the marker (End may have
+        # begun). One gets a new turn first; the other is ended without one.
+        new_turn_end = await _turn(conn, retried, ended=timedelta(0), took=timedelta(0))
+        await _settle(conn, retried)
+        await _settle(conn, retried_idle)
         # End accepted, then Resume. One gets a new turn; the other is left
         # and idle-ended again.
         await _settle(conn, resumed)
@@ -988,14 +1080,16 @@ async def test_a_refused_end_or_a_resume_followed_by_a_turn_counts_again(db):
         await _settle(conn, resumed_idle, status="created")
 
     units = await _read(db, _me(me))
+    # The owner declined to end it: its idle end keeps its day.
+    assert units[str(declined)].phase == PHASE_RESTING
     # A turn started after the marker outdates it.
-    assert units[str(refused)].phase == PHASE_RESTING
-    assert units[str(refused)].last_turn_ended_at == new_turn_end
+    assert units[str(retried)].phase == PHASE_RESTING
+    assert units[str(retried)].last_turn_ended_at == new_turn_end
     assert units[str(resumed)].phase == PHASE_RESTING
     # Resumed and not ended: the marker applies only to ending or ended.
     assert units[str(resumed_idle)].phase == PHASE_RESTING
-    # The owner asked to end it and no turn came after: hidden once ended.
-    assert str(refused_idle) not in units
+    # The owner's End may have begun and no turn came after: hidden once ended.
+    assert str(retried_idle) not in units
 
     async with db.acquire() as conn:
         await _settle(conn, resumed_idle)
@@ -1139,6 +1233,58 @@ async def test_only_the_callers_own_sessions_are_units_on_every_admin_setting(db
             db, LegionViewer(str(me), all_data, project_scope=str(project))
         )
         assert set(scoped) == {str(mine), str(conference)}
+
+
+@pytest.mark.asyncio
+async def test_a_session_in_an_archived_or_deleting_project_is_not_a_unit(db):
+    """Archived projects and projects being deleted are hidden (§ Whose
+    units), and archiving touches no session: an open turn in one is still
+    no unit, on every admin setting and under an MCP scope. A project-less
+    session and a project whose status is unknown pass."""
+    async with db.acquire() as conn:
+        me = await _user(conn, "Ada")
+        active = await _project(conn, "Active")
+        archived = await _project(conn, "Archived", status="archived")
+        deleting = await _project(conn, "Deleting")
+        unclassified = await _project(conn, "Unclassified")
+        await _replica(
+            conn,
+            "UPDATE projects SET deletion_requested_at = now() WHERE id = $1",
+            deleting,
+        )
+        await _replica(
+            conn, "UPDATE projects SET status = NULL WHERE id = $1", unclassified
+        )
+
+        threads: dict[str, UUID] = {}
+        for name, project in (
+            ("active", active),
+            ("archived", archived),
+            ("deleting", deleting),
+            ("unclassified", unclassified),
+            ("project-less", None),
+        ):
+            pinned = await _session(conn, user=me, project=project)
+            await _frame(conn, pinned, "turn.started", age=MINUTE)
+            threads[f"{name}, pinned"] = pinned
+            stateless = await _session(conn, user=me, project=project, lane="stateless")
+            await _queue(conn, stateless, "leased")
+            threads[f"{name}, stateless"] = stateless
+
+    shown = {
+        str(thread)
+        for name, thread in threads.items()
+        if not name.startswith(("archived", "deleting"))
+    }
+    for all_data in (False, True):
+        units = await _read(db, LegionViewer(str(me), all_data))
+        assert set(units) == shown, all_data
+        assert {unit.phase for unit in units.values()} == {PHASE_OPEN}
+        for project in (archived, deleting):
+            scoped = await _read(
+                db, LegionViewer(str(me), all_data, project_scope=str(project))
+            )
+            assert scoped == {}, project
 
 
 @pytest.mark.asyncio

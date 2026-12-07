@@ -42601,50 +42601,85 @@ class PostgresDB:
             )
         return [dict(r) for r in rows]
 
-    async def mark_thread_ended_by_user(self, thread_id: str) -> bool:
+    async def mark_thread_ended_by_user(self, thread_id: str) -> str | None:
         """Record that the owner ended the session (D24): merge
-        ``metadata.ended_by_user_at = now()`` in one atomic UPDATE.
+        ``metadata.ended_by_user_at = now()`` in one atomic UPDATE, and
+        answer the exact value written (None when nothing was written).
 
         The End route calls it before the retirement flow, so a retirement
-        writer that later copies ``metadata`` carries the marker too. The
-        legion read hides an ``ending`` or ``ended`` session whose marker is
-        newer than its newest ``turn.started``; nothing clears it.
+        writer that later copies ``metadata`` carries the marker too, and
+        takes it back with :meth:`clear_thread_ended_by_user` when End is
+        refused before it starts. The legion read hides an ``ending`` or
+        ``ended`` session whose marker is newer than its newest
+        ``turn.started``.
 
         Best effort, and it never holds End up: the write waits at most
         :data:`_ENDED_BY_USER_LOCK_TIMEOUT` for the thread row, because a
         workspace creator holds that lock through its readiness finalization
         and End must reach the retirement flow to ask it to yield. A lock
-        that does not come in time, or a refusal of the write (a thread
-        trigger fences ``metadata`` on some ended rows), is logged and
-        answered False, and End goes on; the session then stays a plain dot
-        until its window runs out.
+        that does not come in time, a refusal of the write (a thread trigger
+        fences ``metadata`` on some ended rows), or any other failure short
+        of cancellation is logged and answered None, and End goes on; the
+        session then stays a plain dot until its window runs out.
         """
+        return await self._write_ended_by_user(
+            thread_id,
+            """
+            UPDATE threads
+               SET metadata = COALESCE(metadata, '{}'::jsonb)
+                              || jsonb_build_object($2::text, now())
+             WHERE id = $1
+            RETURNING metadata ->> $2::text
+            """,
+        )
+
+    async def clear_thread_ended_by_user(self, thread_id: str, marker: str) -> bool:
+        """Take back the End route's own marker after End was refused before
+        it started (a turn in flight, a busy stateless unit): remove
+        ``metadata.ended_by_user_at`` only while it still holds ``marker``,
+        the value :meth:`mark_thread_ended_by_user` answered, so a newer
+        End's marker stays. Best effort like the write; True when removed.
+        """
+        removed = await self._write_ended_by_user(
+            thread_id,
+            """
+            UPDATE threads
+               SET metadata = metadata - $2::text
+             WHERE id = $1 AND metadata ->> $2::text = $3::text
+            RETURNING $3::text
+            """,
+            marker,
+        )
+        return removed is not None
+
+    async def _write_ended_by_user(
+        self, thread_id: str, sql: str, *values: Any
+    ) -> str | None:
+        """Run one ``ended_by_user_at`` statement with a bounded lock wait;
+        any failure but cancellation is logged and answered None."""
         try:
             thread_uuid = UUID(str(thread_id))
         except ValueError:
-            return False
+            return None
         try:
             async with self.acquire() as conn:
                 async with conn.transaction():
                     await conn.execute(
                         f"SET LOCAL lock_timeout = '{_ENDED_BY_USER_LOCK_TIMEOUT}'"
                     )
-                    updated = await conn.execute(
-                        """
-                        UPDATE threads
-                           SET metadata = COALESCE(metadata, '{}'::jsonb)
-                                          || jsonb_build_object($2::text, now())
-                         WHERE id = $1
-                        """,
+                    return await conn.fetchval(
+                        sql,
                         thread_uuid,
                         legion_session_store.ENDED_BY_USER_KEY,
+                        *values,
                     )
-        except asyncpg.PostgresError as exc:
+        except Exception as exc:
             logger.warning(
-                "Could not mark thread %s as ended by its owner: %s", thread_id, exc
+                "Could not write the owner's End marker of thread %s: %s",
+                thread_id,
+                exc,
             )
-            return False
-        return updated == "UPDATE 1"
+            return None
 
     async def end_thread(self, thread_id: str) -> None:
         """End a persistent thread."""

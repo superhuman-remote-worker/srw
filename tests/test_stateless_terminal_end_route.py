@@ -315,7 +315,8 @@ def _db_for_settled(thread: dict, *, permanent: bool) -> SimpleNamespace:
         merge_thread_config_override=AsyncMock(),
         has_unfinished_session_memory_effects=AsyncMock(return_value=False),
         delete_thread=AsyncMock(),
-        mark_thread_ended_by_user=AsyncMock(return_value=True),
+        mark_thread_ended_by_user=AsyncMock(return_value="2026-12-07T12:00:00+00:00"),
+        clear_thread_ended_by_user=AsyncMock(return_value=True),
     )
 
 

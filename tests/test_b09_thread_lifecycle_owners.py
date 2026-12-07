@@ -67,14 +67,39 @@ def test_thread_lifecycle_routes_are_application_isolated() -> None:
     resume_a.rewind_thread_detached.assert_awaited_once()
 
 
-def _end_marker_app(
-    end_thread_flow: AsyncMock,
-) -> tuple[FastAPI, list[tuple[str, str]]]:
-    calls: list[tuple[str, str]] = []
+class _MarkerStore:
+    """The End marker's two store calls, with the column as a field: the
+    write answers the value it wrote, the clear is a compare-and-delete."""
 
-    async def mark(thread_id: str) -> bool:
-        calls.append(("mark", thread_id))
+    def __init__(self, calls: list[tuple], *, fail: Exception | None = None) -> None:
+        self.calls = calls
+        self.fail = fail
+        self.marker: str | None = None
+        self.written = 0
+
+    async def mark_thread_ended_by_user(self, thread_id: str) -> str | None:
+        self.calls.append(("mark", thread_id))
+        if self.fail is not None:
+            raise self.fail
+        self.written += 1
+        self.marker = f"marker-{self.written}"
+        return self.marker
+
+    async def clear_thread_ended_by_user(self, thread_id: str, marker: str) -> bool:
+        self.calls.append(("clear", thread_id, marker))
+        if self.fail is not None:
+            raise self.fail
+        if self.marker != marker:
+            return False
+        self.marker = None
         return True
+
+
+def _end_marker_app(
+    end_thread_flow: AsyncMock, *, fail: Exception | None = None
+) -> tuple[FastAPI, list[tuple], _MarkerStore]:
+    calls: list[tuple] = []
+    store = _MarkerStore(calls, fail=fail)
 
     async def end(thread_id, thread, *, permanent, force):
         calls.append(("end", thread_id))
@@ -84,7 +109,6 @@ def _end_marker_app(
 
     app = FastAPI()
     app.include_router(routes.router)
-    store = SimpleNamespace(mark_thread_ended_by_user=mark)
 
     async def require_owner(request, candidate_store, thread_id):
         return {"id": "user-1"}, {"id": thread_id}
@@ -97,7 +121,7 @@ def _end_marker_app(
             require_thread_owner=require_owner,
         )
     )
-    return app, calls
+    return app, calls, store
 
 
 def test_the_owners_end_is_marked_before_the_retirement_and_a_delete_is_not() -> None:
@@ -106,13 +130,14 @@ def test_the_owners_end_is_marked_before_the_retirement_and_a_delete_is_not() ->
     owner's End in the row before the retirement flow runs; a permanent
     delete removes the row and marks nothing."""
     flow = AsyncMock(return_value={"status": "ending"})
-    app, calls = _end_marker_app(flow)
+    app, calls, store = _end_marker_app(flow)
 
     with TestClient(app) as client:
         assert client.delete("/api/persistent/threads/t1").json() == {
             "status": "ending"
         }
         assert calls == [("mark", "t1"), ("end", "t1")]
+        assert store.marker == "marker-1"
 
         calls.clear()
         client.delete("/api/persistent/threads/t2", params={"permanent": True})
@@ -121,19 +146,132 @@ def test_the_owners_end_is_marked_before_the_retirement_and_a_delete_is_not() ->
     assert flow.await_args_list[0].kwargs == {"permanent": False, "force": False}
 
 
-def test_a_refused_end_keeps_its_marker() -> None:
-    """A 409 mid-turn (or a 503) refuses the End after the mark; the marker
-    stays, and a turn started later outdates it in the legion read."""
-    flow = AsyncMock(
-        side_effect=HTTPException(status_code=409, detail="turn in flight")
-    )
-    app, calls = _end_marker_app(flow)
+_TURN_IN_FLIGHT = {
+    "code": "turn_in_flight",
+    "message": "The agent is mid-turn on this session. Retry with force=true.",
+}
+_STATELESS_BUSY = {"code": "stateless_end_busy", "state": "busy", "reason": "leased"}
+
+
+@pytest.mark.parametrize("detail", [_TURN_IN_FLIGHT, _STATELESS_BUSY])
+def test_an_end_refused_before_it_starts_takes_its_own_marker_back(detail) -> None:
+    """A 409 turn in flight (the Cockpit then asks, and the owner may decline)
+    or a busy stateless unit: End never began, so an idle end later must not
+    pass for the owner's. The route removes the value it wrote and answers
+    the refusal unchanged."""
+    flow = AsyncMock(side_effect=HTTPException(status_code=409, detail=detail))
+    app, calls, store = _end_marker_app(flow)
 
     with TestClient(app) as client:
         response = client.delete("/api/persistent/threads/t1")
 
     assert response.status_code == 409
+    assert response.json() == {"detail": detail}
+    assert calls == [("mark", "t1"), ("end", "t1"), ("clear", "t1", "marker-1")]
+    assert store.marker is None
+
+
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [
+        # The stateless "retry End" fence: End may have begun.
+        (503, "Stateless retirement token is malformed"),
+        (503, {"code": "pinned_retirement_preflight_busy"}),
+        (409, {"code": "pinned_retirement_conflict", "reason": "pending"}),
+        (409, "Thread runtime generation changed"),
+    ],
+)
+def test_an_end_that_may_have_begun_keeps_its_marker(status, detail) -> None:
+    flow = AsyncMock(side_effect=HTTPException(status_code=status, detail=detail))
+    app, calls, store = _end_marker_app(flow)
+
+    with TestClient(app) as client:
+        response = client.delete("/api/persistent/threads/t1")
+
+    assert response.status_code == status
     assert calls == [("mark", "t1"), ("end", "t1")]
+    assert store.marker == "marker-1"
+
+
+def test_a_refused_end_never_takes_back_a_later_ends_marker() -> None:
+    """A second End marks while the first is still in the retirement flow;
+    the first is then refused. Its compare-and-delete names only its own
+    value, so the later End's marker stays."""
+    app_holder: dict[str, _MarkerStore] = {}
+
+    async def refused_after_a_later_end(thread_id, thread, *, permanent, force):
+        await app_holder["store"].mark_thread_ended_by_user(thread_id)
+        raise HTTPException(status_code=409, detail=_TURN_IN_FLIGHT)
+
+    app, calls, store = _end_marker_app(
+        AsyncMock(side_effect=refused_after_a_later_end)
+    )
+    app_holder["store"] = store
+
+    with TestClient(app) as client:
+        assert client.delete("/api/persistent/threads/t1").status_code == 409
+
+    assert calls == [
+        ("mark", "t1"),
+        ("end", "t1"),
+        ("mark", "t1"),
+        ("clear", "t1", "marker-1"),
+    ]
+    assert store.marker == "marker-2"
+
+
+@pytest.mark.parametrize(
+    "failure", [RuntimeError("pool closed"), TimeoutError("pool acquire")]
+)
+def test_a_failing_marker_store_never_holds_end_up(failure) -> None:
+    """Best effort against any failure short of cancellation, not only a
+    PostgreSQL error: End runs unmarked, and a refusal is answered as it
+    came even when taking the marker back fails too."""
+    done = AsyncMock(return_value={"status": "ending"})
+    app, calls, _store = _end_marker_app(done, fail=failure)
+    with TestClient(app) as client:
+        assert client.delete("/api/persistent/threads/t1").json() == {
+            "status": "ending"
+        }
+    assert calls == [("mark", "t1"), ("end", "t1")]
+
+    refused = AsyncMock(
+        side_effect=HTTPException(status_code=409, detail=_TURN_IN_FLIGHT)
+    )
+    app, calls, store = _end_marker_app(refused)
+    store.fail = None
+
+    async def clear_fails(thread_id: str, marker: str) -> bool:
+        calls.append(("clear", thread_id, marker))
+        raise failure
+
+    store.clear_thread_ended_by_user = clear_fails
+    with TestClient(app) as client:
+        response = client.delete("/api/persistent/threads/t1")
+    assert response.status_code == 409
+    assert response.json() == {"detail": _TURN_IN_FLIGHT}
+    assert calls == [("mark", "t1"), ("end", "t1"), ("clear", "t1", "marker-1")]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_marker_write_is_not_swallowed() -> None:
+    store = SimpleNamespace(
+        mark_thread_ended_by_user=AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    retirement = SimpleNamespace(end_thread_flow=AsyncMock())
+
+    async def require_owner(_request, _store, thread_id):
+        return {"id": "user-1"}, {"id": thread_id}
+
+    dependencies = routes.ThreadLifecycleRouteDependencies(
+        store=store,
+        retirement=retirement,
+        resume=SimpleNamespace(),
+        require_thread_owner=require_owner,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await routes.end_thread("t1", None, False, False, dependencies=dependencies)
+    retirement.end_thread_flow.assert_not_awaited()
 
 
 @pytest.mark.asyncio
