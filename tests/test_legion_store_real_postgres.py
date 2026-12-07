@@ -58,7 +58,7 @@ def _squash(text: str) -> str:
 def test_the_statements_and_the_index_name_the_same_rank_statuses_and_columns():
     index = _squash(INDEX_MIGRATION.read_text())
     assert _squash(legion.job_rank_sql()) in index
-    live = "status IN " + legion._sql_list(legion.LIVE_JOB_STATUSES)
+    live = "status IN " + legion.sql_list(legion.LIVE_JOB_STATUSES)
     assert f"WHERE parent_job_id IS NULL AND {live}" in index
     assert "INCLUDE (status, user_id, origin)" in index
     assert "(project_id, " + _squash(legion.job_rank_sql()) in index
@@ -79,7 +79,7 @@ def test_the_statements_and_the_index_name_the_same_rank_statuses_and_columns():
         assert "status = ANY" not in sql
         assert "origin = ANY" not in sql
     assert _squash(legion.job_rank_sql("j")) in _squash(units[0])
-    assert "j.status IN " + legion._sql_list(legion.LIVE_JOB_STATUSES) in units[0]
+    assert "j.status IN " + legion.sql_list(legion.LIVE_JOB_STATUSES) in units[0]
 
 
 def test_an_empty_request_reads_nothing_and_a_scope_has_no_no_project_frame():

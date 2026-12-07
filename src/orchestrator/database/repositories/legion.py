@@ -1,5 +1,8 @@
 """The legion read's store, part 1: jobs and automations.
 
+Part 2, sessions and officers, is :mod:`.legion_sessions`; it shares this
+module's snapshot, statement helpers and row decoding.
+
 knowledge-base/knowledge/features/legion_view_on_the_new_chat_landing.md,
 § Jobs, § Automations, § Whose units and § Data ("The SQL shape
 (measured)"). ``GET /api/me/legion`` draws what a user commands as dots, one
@@ -96,13 +99,15 @@ SNAPSHOT_SETTINGS_SQL = (
 )
 
 
-def _sql_list(values: Iterable[str]) -> str:
+def sql_list(values: Iterable[str]) -> str:
+    """``('a', 'b')``: a literal list for a fixed vocabulary, never for
+    user input (a partial index matches literals, not parameters)."""
     return "(" + ", ".join(f"'{value}'" for value in values) + ")"
 
 
-_LIVE_SQL = _sql_list(LIVE_JOB_STATUSES)
-_LIVE_NOT_PAUSED_SQL = _sql_list(s for s in LIVE_JOB_STATUSES if s != "paused")
-_EXCLUDED_ORIGINS_SQL = _sql_list(EXCLUDED_JOB_ORIGINS)
+_LIVE_SQL = sql_list(LIVE_JOB_STATUSES)
+_LIVE_NOT_PAUSED_SQL = sql_list(s for s in LIVE_JOB_STATUSES if s != "paused")
+_EXCLUDED_ORIGINS_SQL = sql_list(EXCLUDED_JOB_ORIGINS)
 
 
 def job_rank_sql(alias: str = "") -> str:
@@ -345,7 +350,8 @@ async def snapshot(
             yield conn
 
 
-def _require_snapshot(conn: Any) -> None:
+def require_snapshot(conn: Any) -> None:
+    """Refuse a read outside :func:`snapshot`'s transaction."""
     if not conn.is_in_transaction():
         raise RuntimeError("legion reads run inside legion_snapshot()")
 
@@ -355,7 +361,7 @@ def _require_snapshot(conn: Any) -> None:
 # --------------------------------------------------------------------------
 
 
-class _Params:
+class StatementParams:
     """Bind values, numbered in the order they are first used."""
 
     def __init__(self) -> None:
@@ -376,11 +382,12 @@ class _Params:
         return self._named[key]
 
 
-def _member_projects_sql(user: str) -> str:
+def member_projects_sql(user: str) -> str:
+    """The ids of the projects ``user`` (a placeholder) is a member of."""
     return f"(SELECT pm.project_id FROM project_members pm WHERE pm.user_id = {user})"
 
 
-def _visible_project_sql(project: str) -> str:
+def visible_project_sql(project: str) -> str:
     """Not archived and not being deleted; a missing row (no project) passes."""
     return (
         f"({project}.id IS NULL OR ({project}.status IS DISTINCT FROM 'archived' "
@@ -388,7 +395,9 @@ def _visible_project_sql(project: str) -> str:
     )
 
 
-def _jobs_visibility_sql(viewer: LegionViewer, params: _Params, job: str) -> str:
+def _jobs_visibility_sql(
+    viewer: LegionViewer, params: StatementParams, job: str
+) -> str:
     """`` AND …`` terms: own or member project (no term on "All data"), then
     the MCP scope."""
     terms = ""
@@ -396,7 +405,7 @@ def _jobs_visibility_sql(viewer: LegionViewer, params: _Params, job: str) -> str
         user = params.add(UUID(viewer.user_id), "uuid")
         terms += (
             f" AND ({job}.user_id = {user} "
-            f"OR {job}.project_id IN {_member_projects_sql(user)})"
+            f"OR {job}.project_id IN {member_projects_sql(user)})"
         )
     if viewer.project_scope is not None:
         scope = params.add(UUID(viewer.project_scope), "uuid")
@@ -423,7 +432,7 @@ def job_counts_statement(viewer: LegionViewer) -> tuple[str, list[Any]]:
     scan needs no join. Either way the count reads live rows, never the
     history.
     """
-    params = _Params()
+    params = StatementParams()
     visibility = _jobs_visibility_sql(viewer, params, "j")
     sql = f"""
         SELECT c.project_id, c.status, c.paused_kind, c.n, c.newest
@@ -446,7 +455,7 @@ def job_counts_statement(viewer: LegionViewer) -> tuple[str, list[Any]]:
                  GROUP BY p.project_id, p.paused_kind
                ) c
           LEFT JOIN projects proj ON proj.id = c.project_id
-         WHERE {_visible_project_sql("proj")}
+         WHERE {visible_project_sql("proj")}
          ORDER BY c.project_id NULLS LAST, c.status, c.paused_kind
     """
     return sql, params.values
@@ -548,7 +557,7 @@ def job_units_statement(
     if not frames and not include_no_project:
         return None
 
-    params = _Params()
+    params = StatementParams()
     limit = params.add(dots, "int")
     rank = job_rank_sql("j")
     arms: list[str] = []
@@ -576,7 +585,7 @@ def job_units_statement(
                 SELECT f.project_id, {whole} AS whole
                   FROM unnest({frame_ids}) AS f(project_id)
                   JOIN projects proj ON proj.id = f.project_id
-                 WHERE {_visible_project_sql("proj")}
+                 WHERE {visible_project_sql("proj")}
             )"""
         )
         arms.append(
@@ -665,11 +674,13 @@ def automations_statement(viewer: LegionViewer) -> tuple[str, list[Any]]:
     (``DISTINCT ON``, one sort over the live runs, rather than one scan of
     them per automation).
     """
-    params = _Params()
+    params = StatementParams()
     terms = ""
     if not viewer.all_data:
         user = params.add(UUID(viewer.user_id), "uuid")
-        terms += f" AND (a.owner_id = {user} OR a.project_id IN {_member_projects_sql(user)})"
+        terms += (
+            f" AND (a.owner_id = {user} OR a.project_id IN {member_projects_sql(user)})"
+        )
     if viewer.project_scope is not None:
         scope = params.add(UUID(viewer.project_scope), "uuid")
         terms += f" AND a.project_id = {scope}"
@@ -680,7 +691,7 @@ def automations_statement(viewer: LegionViewer) -> tuple[str, list[Any]]:
                    a.created_at, a.config_override #>> '{{llm,model}}' AS override_model
               FROM automations a
               LEFT JOIN projects proj ON proj.id = a.project_id
-             WHERE {_visible_project_sql("proj")}{terms}
+             WHERE {visible_project_sql("proj")}{terms}
         ),
         live AS (
             SELECT DISTINCT ON (j.context->>'automation_id')
@@ -735,12 +746,12 @@ _PROJECTS_SQL = """
 
 async def fetch_job_counts(conn: Any, viewer: LegionViewer) -> list[LegionJobCount]:
     """:class:`LegionJobCount` rows of every frame the caller may see."""
-    _require_snapshot(conn)
+    require_snapshot(conn)
     sql, values = job_counts_statement(viewer)
     rows = await conn.fetch(sql, *values)
     return [
         LegionJobCount(
-            project_id=_text_id(row["project_id"]),
+            project_id=text_id(row["project_id"]),
             status=row["status"],
             paused_kind=row["paused_kind"],
             count=int(row["n"]),
@@ -759,7 +770,7 @@ async def fetch_job_units(
     dots: int,
 ) -> list[LegionJobUnit]:
     """The drawn job units of the given frames (:func:`job_units_statement`)."""
-    _require_snapshot(conn)
+    require_snapshot(conn)
     statement = job_units_statement(
         viewer,
         project_ids=project_ids,
@@ -778,21 +789,21 @@ async def fetch_job_units(
 
 async def fetch_automations(conn: Any, viewer: LegionViewer) -> list[LegionAutomation]:
     """Every automation the caller may see (:func:`automations_statement`)."""
-    _require_snapshot(conn)
+    require_snapshot(conn)
     sql, values = automations_statement(viewer)
     automations: list[LegionAutomation] = []
     for row in await conn.fetch(sql, *values):
         automations.append(
             LegionAutomation(
                 id=str(row["id"]),
-                project_id=_text_id(row["project_id"]),
+                project_id=text_id(row["project_id"]),
                 owner_id=str(row["owner_id"]),
                 name=row["name"],
                 enabled=bool(row["enabled"]),
                 trigger_type=row["trigger_type"],
                 next_run_at=row["next_run_at"],
                 last_status=row["last_status"],
-                last_job_id=_text_id(row["last_job_id"]),
+                last_job_id=text_id(row["last_job_id"]),
                 rest_model=row["rest_model"],
                 created_at=row["created_at"],
                 live_job=(
@@ -808,7 +819,7 @@ async def fetch_automations(conn: Any, viewer: LegionViewer) -> list[LegionAutom
 async def fetch_projects(conn: Any, project_ids: Sequence[str]) -> list[LegionProject]:
     """Names and personal owners of the given projects, whatever their state:
     the unit reads decide which projects are frames."""
-    _require_snapshot(conn)
+    require_snapshot(conn)
     ids = list(dict.fromkeys(UUID(str(project_id)) for project_id in project_ids))
     if not ids:
         return []
@@ -818,7 +829,7 @@ async def fetch_projects(conn: Any, project_ids: Sequence[str]) -> list[LegionPr
             project_id=str(row["project_id"]),
             name=row["name"],
             is_default=bool(row["is_default"]),
-            owner_user_id=_text_id(row["owner_user_id"]),
+            owner_user_id=text_id(row["owner_user_id"]),
             owner_name=row["owner_name"],
         )
         for row in rows
@@ -830,11 +841,14 @@ async def fetch_projects(conn: Any, project_ids: Sequence[str]) -> list[LegionPr
 # --------------------------------------------------------------------------
 
 
-def _text_id(value: Any) -> str | None:
+def text_id(value: Any) -> str | None:
+    """An id column as text; None stays None."""
     return None if value is None else str(value)
 
 
-def _json_object(value: Any) -> dict[str, Any]:
+def json_object(value: Any) -> dict[str, Any]:
+    """A JSON object column (asyncpg may return text) as a dict; {} for
+    anything else."""
     if isinstance(value, str):
         try:
             value = json.loads(value)
@@ -861,9 +875,9 @@ def _job_unit(row: Any, prefix: str = "") -> LegionJobUnit:
 
     return LegionJobUnit(
         id=str(column("id")),
-        project_id=_text_id(column("project_id")),
-        user_id=_text_id(column("user_id")),
-        parent_job_id=_text_id(column("parent_job_id")),
+        project_id=text_id(column("project_id")),
+        user_id=text_id(column("user_id")),
+        parent_job_id=text_id(column("parent_job_id")),
         status=column("status"),
         origin=column("origin"),
         title=column("title") or "",
@@ -871,8 +885,8 @@ def _job_unit(row: Any, prefix: str = "") -> LegionJobUnit:
         reply_requested_at=_aware_moment(column("reply_timestamp")),
         paused_kind=column("paused_kind"),
         model=column("model"),
-        context=_json_object(column("context")),
-        config_override=_json_object(column("config_override")),
+        context=json_object(column("context")),
+        config_override=json_object(column("config_override")),
     )
 
 
@@ -890,6 +904,7 @@ __all__ = [
     "PAUSED_SUDO",
     "PAUSED_SYSTEM",
     "SNAPSHOT_SETTINGS_SQL",
+    "StatementParams",
     "TITLE_MAX_CHARS",
     "automations_statement",
     "fetch_automations",
@@ -901,6 +916,12 @@ __all__ = [
     "job_frozen_model_sql",
     "job_rank_sql",
     "job_units_statement",
+    "json_object",
+    "member_projects_sql",
     "paused_kind_sql",
+    "require_snapshot",
     "snapshot",
+    "sql_list",
+    "text_id",
+    "visible_project_sql",
 ]

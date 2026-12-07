@@ -92,6 +92,14 @@ async def end_thread(
     _user, thread = await dependencies.require_thread_owner(
         request, dependencies.store, thread_id
     )
+    if not permanent:
+        # The owner's End (the End button, the Cockpit's /done, the MCP end
+        # tool) is marked here, before the retirement and never inside
+        # end_thread_flow, the funnel the idle end and every system End share:
+        # the legion read hides only a session its owner ended
+        # (legion_view_on_the_new_chat_landing.md, D24). A refused End keeps
+        # the marker; a turn started after it outdates it.
+        await dependencies.store.mark_thread_ended_by_user(thread_id)
     return await dependencies.retirement.end_thread_flow(
         thread_id,
         thread,

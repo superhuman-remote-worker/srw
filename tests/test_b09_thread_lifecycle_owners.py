@@ -67,6 +67,75 @@ def test_thread_lifecycle_routes_are_application_isolated() -> None:
     resume_a.rewind_thread_detached.assert_awaited_once()
 
 
+def _end_marker_app(
+    end_thread_flow: AsyncMock,
+) -> tuple[FastAPI, list[tuple[str, str]]]:
+    calls: list[tuple[str, str]] = []
+
+    async def mark(thread_id: str) -> bool:
+        calls.append(("mark", thread_id))
+        return True
+
+    async def end(thread_id, thread, *, permanent, force):
+        calls.append(("end", thread_id))
+        return await end_thread_flow(
+            thread_id, thread, permanent=permanent, force=force
+        )
+
+    app = FastAPI()
+    app.include_router(routes.router)
+    store = SimpleNamespace(mark_thread_ended_by_user=mark)
+
+    async def require_owner(request, candidate_store, thread_id):
+        return {"id": "user-1"}, {"id": thread_id}
+
+    app.state.thread_lifecycle_dependencies_factory = lambda: (
+        routes.ThreadLifecycleRouteDependencies(
+            store=store,
+            retirement=SimpleNamespace(end_thread_flow=end),
+            resume=SimpleNamespace(),
+            require_thread_owner=require_owner,
+        )
+    )
+    return app, calls
+
+
+def test_the_owners_end_is_marked_before_the_retirement_and_a_delete_is_not() -> None:
+    """D24 (legion_view_on_the_new_chat_landing.md): the End route, which the
+    End button, the Cockpit's /done and the MCP end tool all call, marks the
+    owner's End in the row before the retirement flow runs; a permanent
+    delete removes the row and marks nothing."""
+    flow = AsyncMock(return_value={"status": "ending"})
+    app, calls = _end_marker_app(flow)
+
+    with TestClient(app) as client:
+        assert client.delete("/api/persistent/threads/t1").json() == {
+            "status": "ending"
+        }
+        assert calls == [("mark", "t1"), ("end", "t1")]
+
+        calls.clear()
+        client.delete("/api/persistent/threads/t2", params={"permanent": True})
+        assert calls == [("end", "t2")]
+
+    assert flow.await_args_list[0].kwargs == {"permanent": False, "force": False}
+
+
+def test_a_refused_end_keeps_its_marker() -> None:
+    """A 409 mid-turn (or a 503) refuses the End after the mark; the marker
+    stays, and a turn started later outdates it in the legion read."""
+    flow = AsyncMock(
+        side_effect=HTTPException(status_code=409, detail="turn in flight")
+    )
+    app, calls = _end_marker_app(flow)
+
+    with TestClient(app) as client:
+        response = client.delete("/api/persistent/threads/t1")
+
+    assert response.status_code == 409
+    assert calls == [("mark", "t1"), ("end", "t1")]
+
+
 @pytest.mark.asyncio
 async def test_late_cloud_registry_does_not_let_stale_callback_evict_successor() -> (
     None

@@ -133,6 +133,9 @@ from orchestrator.database.repositories.past_sessions import (
 )
 from orchestrator.database.repositories.memory_review import MemoryReviewRepository
 from orchestrator.database.repositories import legion as legion_store
+from orchestrator.database.repositories import (
+    legion_sessions as legion_session_store,
+)
 from orchestrator.database.repositories.account_retirement import (
     AccountRetirementRepository,
 )
@@ -275,6 +278,10 @@ class JobCheckpointPruneNotReady(RuntimeError):
 
 
 logger = logging.getLogger(__name__)
+
+#: How long the owner's End waits for the thread row to mark itself
+#: (``PostgresDB.mark_thread_ended_by_user``) before it goes on unmarked.
+_ENDED_BY_USER_LOCK_TIMEOUT = "500ms"
 
 
 @asynccontextmanager
@@ -42594,6 +42601,51 @@ class PostgresDB:
             )
         return [dict(r) for r in rows]
 
+    async def mark_thread_ended_by_user(self, thread_id: str) -> bool:
+        """Record that the owner ended the session (D24): merge
+        ``metadata.ended_by_user_at = now()`` in one atomic UPDATE.
+
+        The End route calls it before the retirement flow, so a retirement
+        writer that later copies ``metadata`` carries the marker too. The
+        legion read hides an ``ending`` or ``ended`` session whose marker is
+        newer than its newest ``turn.started``; nothing clears it.
+
+        Best effort, and it never holds End up: the write waits at most
+        :data:`_ENDED_BY_USER_LOCK_TIMEOUT` for the thread row, because a
+        workspace creator holds that lock through its readiness finalization
+        and End must reach the retirement flow to ask it to yield. A lock
+        that does not come in time, or a refusal of the write (a thread
+        trigger fences ``metadata`` on some ended rows), is logged and
+        answered False, and End goes on; the session then stays a plain dot
+        until its window runs out.
+        """
+        try:
+            thread_uuid = UUID(str(thread_id))
+        except ValueError:
+            return False
+        try:
+            async with self.acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        f"SET LOCAL lock_timeout = '{_ENDED_BY_USER_LOCK_TIMEOUT}'"
+                    )
+                    updated = await conn.execute(
+                        """
+                        UPDATE threads
+                           SET metadata = COALESCE(metadata, '{}'::jsonb)
+                                          || jsonb_build_object($2::text, now())
+                         WHERE id = $1
+                        """,
+                        thread_uuid,
+                        legion_session_store.ENDED_BY_USER_KEY,
+                    )
+        except asyncpg.PostgresError as exc:
+            logger.warning(
+                "Could not mark thread %s as ended by its owner: %s", thread_id, exc
+            )
+            return False
+        return updated == "UPDATE 1"
+
     async def end_thread(self, thread_id: str) -> None:
         """End a persistent thread."""
         async with self.acquire() as conn:
@@ -63417,6 +63469,20 @@ class PostgresDB:
         self, conn: Any, project_ids: Sequence[str]
     ) -> list[legion_store.LegionProject]:
         return await legion_store.fetch_projects(conn, project_ids)
+
+    async def get_legion_sessions(
+        self,
+        conn: Any,
+        viewer: legion_store.LegionViewer,
+        *,
+        since: datetime | None = None,
+    ) -> list[legion_session_store.LegionSession]:
+        return await legion_session_store.fetch_sessions(conn, viewer, since=since)
+
+    async def get_legion_officers(
+        self, conn: Any, viewer: legion_store.LegionViewer
+    ) -> list[legion_session_store.LegionOfficer]:
+        return await legion_session_store.fetch_officers(conn, viewer)
 
     # -- Personal memory review (features/personal_memory.md §4.6) --
 

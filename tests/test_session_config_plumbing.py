@@ -3322,6 +3322,7 @@ class TestEndedSessionKeepsItsVolume:
             clear_pinned_retirement_physical_runtime_endpoint=AsyncMock(
                 return_value=True
             ),
+            mark_thread_ended_by_user=AsyncMock(return_value=True),
         )
         teardown_identity = SimpleNamespace(
             pod_uid=self.workspace_runtime,
@@ -3489,6 +3490,7 @@ class TestEndedSessionKeepsItsVolume:
             stateless_session_workspace_ensure_lock=MagicMock(
                 side_effect=_owned_workspace_lifecycle_lock
             ),
+            mark_thread_ended_by_user=AsyncMock(return_value=True),
         )
         with (
             patch.object(
@@ -3552,6 +3554,7 @@ class TestEndedSessionKeepsItsVolume:
             stateless_session_workspace_ensure_lock=MagicMock(
                 side_effect=_owned_workspace_lifecycle_lock
             ),
+            mark_thread_ended_by_user=AsyncMock(return_value=True),
         )
         with (
             patch.object(
