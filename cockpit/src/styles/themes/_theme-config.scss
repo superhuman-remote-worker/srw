@@ -66,6 +66,23 @@ $travertine-theme: (
   'cat-7': #6f5591, // violet
   'cat-8': #8f4d63, // mauve
 
+  // Model colours (legion view). One token per default colour key a catalog
+  // model can carry (models.color / default_color), plus `none` for a unit
+  // with no known model. Each is at least 3:1 on app-bg, panel-bg, surface-0
+  // and surface-1 (theme-config.spec.ts). Separate from cat-*: cat-2 copper
+  // is only 2.90:1 on surface-0, so the model copper is a darker copper.
+  'model-copper': #ae600f, // Anthropic
+  'model-lapis':  #3f5e8c, // DeepSeek
+  'model-grey':   #74747c, // OpenAI
+  'model-ink':    #2a1d12, // Moonshot (Kimi)
+  'model-teal':   #2f7d74, // Google
+  'model-violet': #6f5591, // Qwen
+  'model-mauve':  #8f4d63, // MiniMax
+  'model-olive':  #6e7534, // Z.ai
+  'model-none':   #3a424a, // no known model; never close to grey
+  // The ring around a legion dot whose unit has open work.
+  'legion-ring':  'var(--text-primary)',
+
   // Interactive overlays (light)
   'hover':  rgba(42, 29, 18, 0.04),
   'active': rgba(42, 29, 18, 0.08),
@@ -139,6 +156,19 @@ $senate-theme: (
   'cat-6': #7a9bc6, // lapis
   'cat-7': #a98fc4, // violet
   'cat-8': #c98aa3, // mauve
+
+  // Model colours (legion view); see the Travertine map. Ink is bone here:
+  // black is 1.14 to 1.36:1 on these surfaces.
+  'model-copper': #d48a4d, // Anthropic
+  'model-lapis':  #7a9bc6, // DeepSeek
+  'model-grey':   #9a9aa6, // OpenAI
+  'model-ink':    #e8e4dc, // Moonshot (Kimi)
+  'model-teal':   #5fb0a8, // Google
+  'model-violet': #a98fc4, // Qwen
+  'model-mauve':  #c98aa3, // MiniMax
+  'model-olive':  #a7b06a, // Z.ai
+  'model-none':   #867e76, // no known model; never close to grey
+  'legion-ring':  'var(--text-primary)',
 
   // Interactive overlays
   'hover':  rgba(255, 255, 255, 0.04),

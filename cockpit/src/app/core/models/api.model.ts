@@ -1,6 +1,7 @@
 /**
  * API data models for the Cockpit.
  */
+import type {ModelColorKey, ModelMaker} from '../util/model-color';
 
 /**
  * Table metadata from the API.
@@ -1088,6 +1089,13 @@ export interface CatalogModel {
   access?: CatalogModelAccessFlag;
   /** How many users and projects the row's access list names (list endpoint only). */
   access_count?: number;
+  /** The admin's colour: a lower-case `#rrggbb`, or one of the default keys;
+   *  null = the maker's default (`default_color`). See core/util/model-color. */
+  color?: string | null;
+  /** Who made the model (not who serves it), or null when not known. Read-only. */
+  maker?: ModelMaker | null;
+  /** The key that applies while `color` is null. Read-only. */
+  default_color?: ModelColorKey;
 }
 
 export type CatalogModelAccessFlag = 'everyone' | 'restricted';
@@ -1141,6 +1149,9 @@ export interface CatalogModelUpdateRequest {
   enabled?: boolean;
   notes?: string | null;
   access?: CatalogModelAccessFlag;
+  /** A `#rrggbb`, a default key, or null for the maker's default. Sent alone,
+   *  it is not an admin edit of a Helm-managed row. */
+  color?: string | null;
 }
 
 export interface CatalogModelTestResult {

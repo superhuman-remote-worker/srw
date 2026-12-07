@@ -5903,5 +5903,30 @@
     "adminOnly": "Only an administrator can choose a wider network",
     "notOffered": "not offered on this installation",
     "noWorkspacePod": "\"Virtual\" and \"No workspace\" have no workspace pod, so this setting only blocks the agent's web tools."
+  },
+  "models": {
+    "maker": {
+      "anthropic": "Anthropic",
+      "deepseek": "DeepSeek",
+      "openai": "OpenAI",
+      "moonshot": "Moonshot",
+      "google": "Google",
+      "qwen": "Qwen",
+      "minimax": "MiniMax",
+      "zai": "Z.ai",
+      "meta": "Meta",
+      "mistral": "Mistral",
+      "xai": "xAI"
+    },
+    "color": {
+      "copper": "Copper",
+      "lapis": "Lapis",
+      "grey": "Gray",
+      "ink": "Ink",
+      "teal": "Teal",
+      "violet": "Violet",
+      "mauve": "Mauve",
+      "olive": "Olive"
+    }
   }
 }

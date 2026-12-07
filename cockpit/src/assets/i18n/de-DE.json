@@ -5903,5 +5903,30 @@
     "adminOnly": "Nur ein Administrator kann ein weiteres Netzwerk wählen",
     "notOffered": "auf dieser Installation nicht angeboten",
     "noWorkspacePod": "\"Virtuell\" und \"Kein Workspace\" haben keinen Workspace-Pod; diese Einstellung sperrt dann nur die Web-Werkzeuge des Agenten."
+  },
+  "models": {
+    "maker": {
+      "anthropic": "Anthropic",
+      "deepseek": "DeepSeek",
+      "openai": "OpenAI",
+      "moonshot": "Moonshot",
+      "google": "Google",
+      "qwen": "Qwen",
+      "minimax": "MiniMax",
+      "zai": "Z.ai",
+      "meta": "Meta",
+      "mistral": "Mistral",
+      "xai": "xAI"
+    },
+    "color": {
+      "copper": "Kupfer",
+      "lapis": "Lapis",
+      "grey": "Grau",
+      "ink": "Tinte",
+      "teal": "Petrol",
+      "violet": "Violett",
+      "mauve": "Mauve",
+      "olive": "Oliv"
+    }
   }
 }
