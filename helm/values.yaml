@@ -3686,9 +3686,9 @@ workspace:
   # Default off → emptyDir (pre-Branch-a behavior).
   #
   # This value decides only for NEW workspaces. A workspace that comes back
-  # (a Session woken or resumed, a job restored, resumed or given a new Pod
-  # after its old one was released or died) keeps the storage it was saved
-  # with, whatever this value says now:
+  # (a Session woken, resumed or re-created after its Pod died; a job
+  # restored, resumed or given a new Pod after its idle Pod was released)
+  # keeps the storage it was saved with, whatever this value says now:
   #   * turning it off does not move workspaces that have a volume into the
   #     snapshot store: they keep their claims until the job ends or the
   #     Session is deleted, and idle release never releases them;
@@ -3697,11 +3697,12 @@ workspace:
   # A workspace with a volume that comes back while this value is false gets
   # its claim back. What happens when that claim cannot be used depends on
   # how the workspace comes back:
-  #   * a Session resumed after an End, and a job that gets a new Pod after
-  #     its idle Pod was released: the claim is taken back by name and must
-  #     still have the storage class in ephemeralStorageClass, or the
-  #     workspace is not started. If the claim is gone, a new, empty one is
-  #     made with pvcSize, and the orchestrator logs a WARNING;
+  #   * a Session resumed after an End or re-created after its Pod died, and
+  #     a job that gets a new Pod after its idle Pod was released: the claim
+  #     is taken back by name and must still have the storage class in
+  #     ephemeralStorageClass, or the workspace is not started. If the claim
+  #     is gone, a new, empty one is made with pvcSize, and the orchestrator
+  #     logs a WARNING;
   #   * a workspace restored from a suspension, a held job that is recovered
   #     after its Pod died, and a Session that was ended before its first
   #     start had finished: the exact claim it was saved with is required,
