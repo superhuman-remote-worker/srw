@@ -1944,6 +1944,65 @@ class VMWorkspaceRecoveryStore:
             )
             return True
 
+    async def complete_settled_container_completion_leftover(
+        self, job_id: UUID
+    ) -> bool:
+        """Complete the job's leftover legacy completion admission once its
+        workspace is proven released. True only when this call completed it.
+
+        One transaction, in the lock order of ``acquire_cleanup_permit_on_conn``
+        and the queue-before-jobs order: owner advisory locks, the queue row,
+        the jobs row, then the proof. It never admits and never calls the
+        cluster; ``outcome='completed'`` is what a replay of the legacy
+        teardown writes.
+        """
+        from orchestrator.services.completion_teardown_replay import (
+            select_settled_container_completion_leftover,
+        )
+
+        async with self.db.acquire() as conn, conn.transaction():
+            membership = await conn.fetchrow(
+                "SELECT parent_job_id FROM jobs WHERE id=$1", job_id
+            )
+            if membership is None:
+                return False
+            owner_locks = {("job", job_id)}
+            if membership["parent_job_id"] is not None:
+                owner_locks.add(("job", membership["parent_job_id"]))
+            for kind, identifier in sorted(owner_locks):
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+                    f"workspace-recovery:{kind}:{identifier}",
+                )
+            await conn.fetchrow(
+                "SELECT unit_id FROM run_queue WHERE unit_id=$1 FOR UPDATE", job_id
+            )
+            locked = await conn.fetchrow(
+                "SELECT parent_job_id FROM jobs WHERE id=$1 FOR UPDATE", job_id
+            )
+            if locked is None or locked["parent_job_id"] != membership["parent_job_id"]:
+                return False
+            admission_id = await select_settled_container_completion_leftover(
+                conn, job_id
+            )
+            if admission_id is None:
+                return False
+            completed = await conn.fetchval(
+                "UPDATE vm_workspace_cleanup_admissions "
+                "SET completed_at=clock_timestamp(),outcome='completed' "
+                "WHERE id=$1 AND completed_at IS NULL RETURNING id",
+                admission_id,
+            )
+        if completed is None:
+            return False
+        logger.info(
+            "Job %s: the cleanup admission %s of its completion teardown stayed "
+            "open after its workspace was released; it is completed now",
+            job_id,
+            admission_id,
+        )
+        return True
+
     async def acquire_cleanup_permit_on_conn(
         self,
         conn: Any,

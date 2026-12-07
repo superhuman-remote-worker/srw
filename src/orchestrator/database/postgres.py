@@ -9590,7 +9590,8 @@ class PostgresDB:
                 VMWorkspaceRecoveryStore,
             )
 
-            permit = await VMWorkspaceRecoveryStore(self).acquire_cleanup_permit(
+            recovery_store = VMWorkspaceRecoveryStore(self)
+            permit = await recovery_store.acquire_cleanup_permit(
                 owner_kind="job",
                 owner_id=owner_id,
                 pvc_uid=None,
@@ -9598,6 +9599,39 @@ class PostgresDB:
                 source=source,
                 intent_digest=intent_digest,
             )
+            if (
+                strict
+                and not permit.allowed
+                and permit.reason == "workspace_cleanup_already_admitted"
+                and permit.admission_id is not None
+            ):
+                # A completion whose teardown misread a released workspace as
+                # still there left its own admission open for good. Complete
+                # it once the database proves the workspace released, then
+                # ask once more; anything else is refused as before.
+                try:
+                    repaired = await recovery_store.complete_settled_container_completion_leftover(
+                        owner_id
+                    )
+                except Exception as repair_exc:
+                    logger.warning(
+                        "%s: whether the leftover completion admission of %s may "
+                        "be completed could not be read (%s: %s)",
+                        source,
+                        thread_id,
+                        type(repair_exc).__name__,
+                        repair_exc,
+                    )
+                    repaired = False
+                if repaired:
+                    permit = await recovery_store.acquire_cleanup_permit(
+                        owner_kind="job",
+                        owner_id=owner_id,
+                        pvc_uid=None,
+                        request_id=uuid4(),
+                        source=source,
+                        intent_digest=intent_digest,
+                    )
         except Exception as exc:
             # A deployment without the recovery schema cannot admit recovery,
             # so it keeps the pre-feature cleanup behavior. Once recovery is

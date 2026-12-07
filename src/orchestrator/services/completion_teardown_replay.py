@@ -167,6 +167,101 @@ async def select_cancelled_container_completion_replay(
     return proof if expected is None or proof == expected else None
 
 
+async def select_settled_container_completion_leftover(
+    conn: Any, job_id: UUID
+) -> UUID | None:
+    """The id of the job's open legacy completion admission, when the database
+    proves the job's workspace released; this read grants nothing.
+
+    A completion whose teardown reported a failure after the workspace was in
+    fact released leaves this admission open for good, and it refuses every
+    later cleanup of the job. The proof follows the cancelled replay's, kept to
+    what a released workspace needs: any finished job on either lane, with or
+    without a worker queue row. A cancelled job whose cleanup is still pending
+    stays the cancel replay's. ``_stateless_delete_pending`` is not refused:
+    Delete writes it before its prune asks. The caller holds the owner locks
+    in the order of ``acquire_cleanup_permit_on_conn``.
+    """
+    from orchestrator.database.postgres import _completion_control_active_sql
+
+    request_id, intent_digest = legacy_completion_cleanup_identity(job_id)
+    return await conn.fetchval(
+        f"""
+        SELECT a.id
+          FROM jobs j
+          JOIN vm_workspace_cleanup_admissions a
+            ON a.owner_kind='job' AND a.owner_id=j.id
+           AND a.request_id=$2 AND a.intent_digest=$3
+          JOIN managed_repository_workspace_cleanup_intents i
+            ON i.owner_kind='job' AND i.owner_id=j.id
+           AND i.scope='workspace_container'
+           AND i.runtime_incarnation::text=j.context #>> '{{workspace_container,_runtime_incarnation}}'
+         WHERE j.id=$1 AND j.status IN ('completed','failed','cancelled')
+           AND j.assigned_agent_id IS NULL
+           AND jsonb_typeof(j.context)='object'
+           AND NOT (j.context ? '_stateless_cancel_cleanup_pending')
+           AND COALESCE(j.context->'inherits_parent_workspace','false'::jsonb)='false'::jsonb
+           AND NOT j.context ?| ARRAY['_stateless_resume_pending','_vm_creation_pending',
+                                     '_worker_execution_hold']
+           AND COALESCE(j.context->'vm','{{}}'::jsonb)='{{}}'::jsonb
+           AND NOT ({_completion_control_active_sql("j.context")})
+           AND j.context #>> '{{workspace_container,provisioner}}'='k8s'
+           AND j.context #>> '{{workspace_container,status}}'='deleted'
+           AND COALESCE(j.context #>> '{{snapshot,status}}','')<>'capturing'
+           AND NOT EXISTS (
+               SELECT 1 FROM run_queue q
+                WHERE q.unit_id=j.id
+                  AND (q.state<>'done' OR q.leased_by IS NOT NULL
+                       OR q.leased_until IS NOT NULL))
+           AND a.source='completion_workspace_teardown'
+           AND a.pvc_uid IS NULL AND a.parent_admission_id IS NULL
+           AND a.completed_at IS NULL
+           AND i.result_kind='settled' AND i.phase='settled'
+           AND i.settled_at IS NOT NULL AND i.cleanup_completed_at IS NOT NULL
+           AND i.target_disposition='deleted' AND i.resource_policy='terminal_reclaim'
+           AND i.reclaim_shared_resources AND i.capture_complete
+           AND managed_repository_workspace_cleanup_projection_is_settled(
+               'job',j.id,'workspace_container',i.runtime_incarnation::text,
+               j.context #>> '{{workspace_container,_runtime_incarnation}}',
+               j.context #>> '{{workspace_container,status}}')
+           AND EXISTS (
+               SELECT 1 FROM managed_repository_process_zero_receipts p
+                WHERE p.owner_kind='job' AND p.owner_id=j.id
+                  AND p.scope='workspace_container' AND p.provisioner='k8s'
+                  AND p.runtime_incarnation=i.runtime_incarnation::text)
+           AND NOT EXISTS (
+               SELECT 1 FROM managed_repository_workspace_cleanup_intents other
+                WHERE other.owner_kind='job' AND other.owner_id=j.id
+                  AND other.settled_at IS NULL)
+           AND NOT EXISTS (
+               SELECT 1 FROM managed_repository_workspace_creation_reservations other
+                WHERE other.owner_kind='job' AND other.owner_id=j.id
+                  AND other.settled_at IS NULL)
+           AND NOT EXISTS (
+               SELECT 1 FROM vm_workspace_cleanup_admissions other
+                WHERE other.owner_kind='job' AND other.owner_id=j.id
+                  AND other.id<>a.id AND other.completed_at IS NULL)
+           AND NOT EXISTS (
+               SELECT 1 FROM vm_idle_access_leases l
+                WHERE l.owner_kind='job' AND l.owner_id=j.id
+                  AND l.closed_at IS NULL AND l.expires_at>clock_timestamp())
+           AND NOT EXISTS (
+               SELECT 1 FROM vm_workspace_recoveries r
+               LEFT JOIN vm_workspace_recovery_retention_pins p
+                 ON p.recovery_id=r.id AND p.released_at IS NULL
+                WHERE r.resolved_at IS NULL
+                  AND ((r.owner_kind='job' AND r.owner_id=j.id) OR p.pvc_uid=i.pvc_uid))
+           AND NOT EXISTS (
+               SELECT 1 FROM vm_workspace_recovery_jobs rj
+                WHERE rj.job_id=j.id AND rj.resolved_at IS NULL)
+         LIMIT 1
+        """,
+        job_id,
+        request_id,
+        intent_digest,
+    )
+
+
 async def lock_completion_replay_owner(
     conn: Any, proof: CancelledContainerCompletionReplay
 ) -> None:
