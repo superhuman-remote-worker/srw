@@ -15,6 +15,10 @@ import json
 import pytest
 
 from orchestrator.services.thread_projection import redact_thread_metadata
+from shared.session_retirement import (
+    stateless_retirement_authority,
+    stateless_settled_retirement_authority,
+)
 
 THREAD_ID = "6f1d3c1e-7a51-4c55-9f3a-8f9a3d1f0b11"
 GENERATION = "0b6c2f0e-3a1d-4c0e-8d55-4c8e2f9a1b22"
@@ -117,12 +121,24 @@ def test_a_pending_idle_release_is_shown_as_asleep():
 
 def _pending_end(*, permanent):
     """An End (or, permanent, a Delete) answered 503 before its retirement
-    settled: its marker and both acknowledgements are still on the row."""
+    settled: its marker, both acknowledgements and the binding they attest
+    are still on the row, as ``stateless_retirement_authority`` reads them."""
     thread = _session(with_records=False)
     state = json.loads(thread["metadata"])
-    state["_stateless_claim_retirement"]["permanent"] = permanent
+    state["_stateless_claim_retirement"].update(
+        permanent=permanent, remote_retired=True, remote_retired_by="protocol"
+    )
     state["_stateless_shell_retirement_ack"] = dict(
         state["_stateless_resident_retirement_ack"]
+    )
+    state["_workspace_binding"] = {
+        "generation": GENERATION,
+        "kind": "remote",
+        "backing_id": f"k8s-pvc:{NAMESPACE}:{PVC_UID}",
+        "ssh_host_key_fingerprint": FINGERPRINT,
+    }
+    state["workspace_container"].update(
+        _runtime_incarnation=POD_UID, _canvas_workspace_generation=GENERATION
     )
     thread["metadata"] = json.dumps(state)
     return thread
@@ -271,6 +287,21 @@ def test_a_pending_end_is_still_shown_as_ending():
             "provisioner": "k8s",
         }
     }
+
+
+@pytest.mark.parametrize(
+    ("make", "parse"),
+    [
+        (lambda: _pending_end(permanent=False), stateless_retirement_authority),
+        (lambda: _pending_end(permanent=True), stateless_retirement_authority),
+        (_settled_end_of_a_refused_restore, stateless_settled_retirement_authority),
+        (_settled_end_a_delete_took_over, stateless_settled_retirement_authority),
+    ],
+)
+def test_the_end_cases_are_records_the_server_reads(make, parse):
+    # The server's own parsers accept each case's records: none is a shape
+    # the code never writes.
+    assert parse(json.loads(make()["metadata"])) is not None
 
 
 @pytest.mark.parametrize(("make", "public"), END_RECORD_CASES)
