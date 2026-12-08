@@ -12,9 +12,9 @@ run in a fixed order, each only after the one before it succeeded:
 2. identity: the exact Pod, its address and its SSH host key, and no
    volume: the Pod must be the one the record names (its UID); the address
    and host key are the ones a fresh attestation of that Pod reads;
-3. quiesce: once the snapshot store has answered and then, as the last read
-   before it, the record is still the authority, the user's processes stop
-   and the credentials go
+3. quiesce: once the snapshot store has answered a read and accepted a
+   write and then, as the last read before it, the record is still the
+   authority, the user's processes stop and the credentials go
    (:func:`~orchestrator.services.job_workspace_quiesce.quiesce_job_workspace`);
 4. capture: a strict snapshot of ``/home/agent-host`` from that Pod, which
    asks the authority before it reads and before it publishes;
@@ -467,10 +467,10 @@ class ContainerIdleReleaseService:
         if identity.pvc_uid is not None:
             return await self._abandon(job_id, record, "has_volume", durations)
 
-        # A store that does not answer would fail the capture only after the
-        # quiesce had stopped the job's processes: it is asked first, before
-        # the authority read, so that the authority read stays the last step
-        # before the quiesce.
+        # A store that does not answer, or refuses writes, would fail the
+        # capture only after the quiesce had stopped the job's processes: it
+        # is asked first, before the authority read, so that the authority
+        # read stays the last step before the quiesce.
         if not await self._store_answers(job_id, entity_type="jobs")():
             return await self._abandon(job_id, record, "store_unreachable", durations)
 
@@ -1411,20 +1411,22 @@ class ContainerIdleReleaseService:
     def _store_answers(
         self, owner_id: str, *, entity_type: str = "threads"
     ) -> Callable[[], Awaitable[bool]]:
-        """Whether the snapshot store answers (Stage 3's reachability read).
+        """Whether the snapshot store answers (Stage 3's reachability read)
+        and accepts a write.
 
         Asked for a Session (``threads``) before its process-stage mark and
         after a failed pass past it, and for a job (``jobs``) before its
         quiesce. A manifest or none is an answer; a store that cannot be
-        reached, or any other error of the read, is not. For a Session the
-        store must also accept a write
+        reached, or any other error of the read, is not. Once the read has
+        answered, the store must also accept a write
         (``SnapshotService.store_accepts_writes``; a snapshot service without
-        it is asked the read only), and an outage is logged once
-        (:meth:`_note_session_store`). A job's check reads only and logs
-        every failure. ``is_available`` is a startup flag and does not notice
-        a later outage. The read and the write run on the store-check client,
-        which gives up after seconds: a time-out is a store that does not
-        answer.
+        it is asked the read only); a read that failed is not followed by the
+        write. For a Session an outage is logged once
+        (:meth:`_note_session_store`); a job's check logs every failure, a
+        refused write as ``write refused``. ``is_available`` is a startup
+        flag and does not notice a later outage. The read and the write run
+        on the store-check client, which gives up after seconds: a time-out
+        is a store that does not answer.
         """
         owner_kind = {"threads": "Session", "jobs": "job"}[entity_type]
 
@@ -1449,15 +1451,20 @@ class ContainerIdleReleaseService:
                 else:
                     self._note_session_store(type(exc).__name__)
                 return False
-            if entity_type == "jobs":
-                return True
             accepts_writes = getattr(
                 self._snapshot_service, "store_accepts_writes", None
             )
             if accepts_writes is not None and await accepts_writes() is not True:
-                self._note_session_store("write refused")
+                if entity_type == "jobs":
+                    logger.warning(
+                        "Snapshot store did not answer for job %s: write refused",
+                        owner_id,
+                    )
+                else:
+                    self._note_session_store("write refused")
                 return False
-            self._note_session_store(None)
+            if entity_type == "threads":
+                self._note_session_store(None)
             return True
 
         return answers

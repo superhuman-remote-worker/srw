@@ -134,6 +134,13 @@ class FakeSnapshots:
         # The release's reads of the store, and the error they raise.
         self.manifest_reads: list[tuple[str, str, bool]] = []
         self.manifest_error: BaseException | None = None
+        # The release's write probes, and what the probe answers.
+        self.write_probes = 0
+        self.write_answer = True
+
+    async def store_accepts_writes(self):
+        self.write_probes += 1
+        return self.write_answer
 
     async def get_manifest(
         self,
@@ -742,6 +749,44 @@ async def test_a_second_attempt_waits_for_the_backoff(db, monkeypatch):
         "skipped", "backoff"
     )
     assert len(w.snapshots.captures) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_store_that_refuses_writes_leaves_a_waiting_job_running(
+    db, monkeypatch, quiesce
+):
+    # The store answers the read and refuses the write probe.
+    w = await waiting_pod_job(db)
+    w.snapshots.write_answer = False
+
+    outcome = await w.service.release_job(str(w.job_id))
+
+    assert outcome == ReleaseOutcome("abandoned", "store_unreachable")
+    assert w.snapshots.manifest_reads == [(str(w.job_id), "jobs", True)]
+    assert w.snapshots.write_probes == 1
+    # Nothing was stopped, captured or deleted.
+    assert quiesce == []
+    assert w.snapshots.captures == []
+    await assert_nothing_deleted(db, w)
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "pending_review"
+    context = row["context"]
+    last = context["last_idle_release"]
+    assert (last["outcome"], last["reason"], last["durations_ms"]) == (
+        "abandoned",
+        "store_unreachable",
+        {},
+    )
+    # No "kept" notice: the job's processes were never stopped.
+    assert "workspace_restore" not in context
+
+    # No new offer within the wait: not even the probe is asked again.
+    wait_of(monkeypatch, FAR_WAIT)
+    assert await w.service.release_job(str(w.job_id)) == ReleaseOutcome(
+        "skipped", "backoff"
+    )
+    assert w.snapshots.write_probes == 1
+    assert quiesce == []
 
 
 @pytest.mark.asyncio

@@ -1479,6 +1479,25 @@ class TestStoreUnreachable:
         ]
 
     @pytest.mark.asyncio
+    async def test_a_jobs_store_check_asks_the_write_probe(self, svc, caplog):
+        # The store answers the job's read and refuses its write: the job is
+        # not quiesced for a capture that could not be uploaded.
+        self._answers(svc, **{"manifest.json": self._refused("NoSuchKey")})
+        svc._s3.put_object.side_effect = ClientError(
+            {"Error": {"Code": "AccessDenied", "Message": "the store's own words"}},
+            "PutObject",
+        )
+
+        with caplog.at_level(logging.WARNING):
+            assert await self._store_check(svc, "jobs")() is False
+
+        svc._s3.put_object.assert_called_once()
+        svc._s3.delete_object.assert_not_called()
+        assert [r.getMessage() for r in caplog.records] == [
+            f"Snapshot store did not answer for job {self._JOB_ID}: write refused"
+        ]
+
+    @pytest.mark.asyncio
     async def test_a_store_check_read_uses_the_check_client(self, svc):
         svc._s3_check = MagicMock()
         checked = self._answers(
@@ -1498,15 +1517,15 @@ class TestStoreUnreachable:
         assert await svc.get_manifest(self._JOB_ID, raise_unreachable=True) == manifest
         assert (checked, read) == (["manifest.json"], ["manifest.json"])
         # The idle release's check reads on the check client for a job and a
-        # Session, and a Session's write probe writes on it too.
+        # Session, and the write probe of each writes on it too.
         assert await self._store_check(svc, "jobs")() is True
         assert await self._store_check(svc, "threads")() is True
         assert checked == ["manifest.json"] * 3
         assert read == ["manifest.json"]
         svc._s3.put_object.assert_not_called()
         svc._s3.delete_object.assert_not_called()
-        svc._s3_check.put_object.assert_called_once()
-        svc._s3_check.delete_object.assert_called_once()
+        assert svc._s3_check.put_object.call_count == 2
+        assert svc._s3_check.delete_object.call_count == 2
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

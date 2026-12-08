@@ -1217,10 +1217,7 @@ A change of these values replaces the orchestrator Pods.
 - A Session whose page is open in a browser. The open page keeps the Session
   awake; its wait starts when the page is closed or its computer goes to
   sleep.
-- Any workspace while the snapshot store does not answer. A Session is also
-  not released while the store refuses writes. For a Job that is not checked
-  before the release starts: its processes are stopped, the upload fails, and
-  the Job keeps its Pod and its files and is tried again a wait period later.
+- Any workspace while the snapshot store does not answer or refuses writes.
 
 **What a release keeps.** SRW stops the workspace's processes, saves the home
 folder (`/home/agent-host`) to the snapshot store, checks the archive, and
@@ -1296,10 +1293,10 @@ until a try works. A permanent Delete with force ends the Session.
   bucket. SRW asks the store before every release. A store that answers
   "access denied" for an object that does not exist, as S3 does for a key
   without `s3:ListBucket`, counts as a store that does not answer, and
-  nothing is released. Before each release of a Session SRW also writes and
-  deletes one small object, `probes/idle-release-write-check`: on a bucket
-  with versioning each check leaves a version and a delete marker, and a key
-  that may not delete stops every release of a Session.
+  nothing is released. Before each release SRW also writes and deletes one
+  small object, `probes/idle-release-write-check`: on a bucket with
+  versioning each check leaves a version and a delete marker, and a key that
+  may not delete stops every release.
 - Leave `orchestrator.completionCommandsEnabled` off. A completion command
   does not yet wait for, or wake, a workspace that is being released.
 - With `workspace.pvcEnabled: true` new workspaces get a volume, and idle

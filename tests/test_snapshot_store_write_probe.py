@@ -1,9 +1,10 @@
 """The snapshot store's write probe: one small object written and deleted again.
 
 A store that answers reads but refuses writes (a full disk, a key that lost its
-write grant) would fail a Session's capture only after the idle release's
-point of no return. The release asks this probe before its mark, on the
-store-check client: a store that does not answer fails it in seconds.
+write grant) would fail a capture only after the idle release had stopped the
+workspace's processes. The release asks this probe before a Session's mark and
+before a job's quiesce, on the store-check client: a store that does not answer
+fails it in seconds.
 """
 
 import socket
