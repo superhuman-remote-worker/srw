@@ -88,12 +88,17 @@
   grid-column: 1 / -1;
 }
 
-// The page's frameExtra (the full view's counts, List toggle and list): out
-// of the grid row, and above the touch target so its controls take a tap.
-.frame-extra {
+// The page's frameExtra (the full view's counts, List toggle and list): a
+// row of its own with one cell, above the touch target so its controls take
+// a tap.
+.frame-extra-row {
   position: relative;
   z-index: 2;
   align-self: stretch;
+  min-width: 0;
+}
+
+.frame-extra {
   min-width: 0;
 }
 
@@ -202,7 +207,7 @@
 
 // On a touch screen the whole frame is the target (a dot is small for a
 // finger); keyboard and screen-reader users keep the grid underneath. The
-// frame's extra stands above it (z-index 2).
+// frame's extra row stands above it (z-index 2).
 .frame-target {
   position: absolute;
   inset: 0;

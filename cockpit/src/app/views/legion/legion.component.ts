@@ -5,6 +5,7 @@ import {
   DOCUMENT,
   ElementRef,
   TemplateRef,
+  afterNextRender,
   afterRenderEffect,
   computed,
   effect,
@@ -131,9 +132,10 @@ let nextLegionId = 0;
                [style.grid-template-columns]="gridColumns()"
                (keydown)="onKeydown($event)" (focusin)="onFocusIn($event)" (focusout)="onFocusOut($event)">
             @for (view of frames(); track view.frame.key) {
-              <!-- The frame's box holds its grid row and, apart from the row,
+              <!-- The frame's box holds its grid row and, in a row of its own,
                    the page's frameExtra (the full view's counts, List toggle
-                   and list): those are no cells of the grid. -->
+                   and list): one gridcell with no data-cell, so the grid's
+                   arrow keys and its one tab stop pass it by. -->
               <div class="frame" [class.frame--wide]="view.frame.wide" [attr.data-frame]="view.frame.key">
                 @if (frameIsTarget()) {
                   @if (mode() === 'full') {
@@ -154,7 +156,8 @@ let nextLegionId = 0;
                            [routerLink]="['/projects', projectId]">{{ view.name }}</a>
                       </span>
                     } @else {
-                      <span class="name-text">{{ view.name }}</span>
+                      <!-- A cell with no link, so no stop for the arrow keys. -->
+                      <span role="gridcell" class="name-cell"><span class="name-text">{{ view.name }}</span></span>
                     }
                   </div>
                   @if (view.officer; as officer) {
@@ -187,8 +190,10 @@ let nextLegionId = 0;
                   }
                 </div>
                 @if (frameExtra(); as extra) {
-                  <div class="frame-extra" data-legion-extra>
-                    <ng-container *ngTemplateOutlet="extra; context: {$implicit: view.frame.century, key: view.frame.key}" />
+                  <div class="frame-extra-row" role="row">
+                    <div class="frame-extra" role="gridcell" data-legion-extra>
+                      <ng-container *ngTemplateOutlet="extra; context: {$implicit: view.frame.century, key: view.frame.key}" />
+                    </div>
                   </div>
                 }
               </div>
@@ -251,8 +256,9 @@ export class LegionComponent {
   touchFrames = input<boolean | null>(null);
   /**
    * Drawn at the foot of each frame (the full view's counts, List toggle and
-   * list). It stands outside the frame's grid row, above the touch target,
-   * and the grid's keys leave it alone: its controls are ordinary tab stops.
+   * list), as the one gridcell of a row of its own, above the touch target.
+   * It is no cell of the grid's keyboard model: the arrow keys leave it
+   * alone and its controls are ordinary tab stops.
    */
   frameExtra = input<TemplateRef<LegionFrameContext> | null>(null);
   /** The full view: keys of the frames drawn across the whole field (an open list). */
@@ -262,6 +268,13 @@ export class LegionComponent {
   readonly shownChange = output<boolean>();
   /** The full view: `+N` or a tapped frame asks for that frame's list. */
   readonly frameListRequested = output<string>();
+  /**
+   * Once, when the host's width is first measured: from the next render on,
+   * the frames stand in their real columns (until then an unmeasured width
+   * counts as wide). Where `ResizeObserver` does not exist, after the first
+   * render. The full view waits for it before it scrolls to a frame.
+   */
+  readonly widthMeasured = output<void>();
 
   protected readonly summaryId = `legion-summary-${++nextLegionId}`;
   protected readonly allCell = ALL_PROJECTS_CELL;
@@ -412,9 +425,18 @@ export class LegionComponent {
 
     if (typeof ResizeObserver !== 'undefined') {
       const element = this.host.nativeElement;
-      const observer = new ResizeObserver(() => this.hostWidth.set(element.clientWidth));
+      let measured = false;
+      const observer = new ResizeObserver(() => {
+        const width = element.clientWidth;
+        this.hostWidth.set(width);
+        if (measured || width <= 0) return;
+        measured = true;
+        this.widthMeasured.emit();
+      });
       observer.observe(element);
       inject(DestroyRef).onDestroy(() => observer.disconnect());
+    } else {
+      afterNextRender(() => this.widthMeasured.emit());
     }
   }
 

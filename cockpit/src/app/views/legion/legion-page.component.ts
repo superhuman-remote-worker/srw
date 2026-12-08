@@ -93,7 +93,7 @@ function sameKeys(a: readonly string[], b: readonly string[]): boolean {
           <p class="legion-totals">{{ line }}</p>
         }
         <app-legion [read]="read" mode="full" [frameExtra]="frameFoot" [wideFrames]="openKeys()"
-                    (frameListRequested)="openList($event)" />
+                    (frameListRequested)="openList($event)" (widthMeasured)="legionMeasured.set(true)" />
       } @else if (legion.status() === 'old-server') {
         <p class="legion-note">{{ 'legion.page.oldServer' | transloco }}</p>
       } @else if (legion.status() === 'failed') {
@@ -183,6 +183,8 @@ export class LegionPageComponent {
 
   /** The frame `?project=` named, to scroll to once the read has drawn it. */
   private readonly scrollTarget = signal<string | null>(null);
+  /** The legion has measured its width: its frames stand in their real columns. */
+  protected readonly legionMeasured = signal(false);
   private linked: string | null = null;
   private lastPageRead: LegionRead | null = null;
 
@@ -236,34 +238,44 @@ export class LegionPageComponent {
       this.scrollTarget.set(key);
     });
 
-    // An open list is read again whenever the page's legion is (every
-    // minute, on a tab return, on an admin's view switch), so its rows never
-    // lag the dots by more than one read. Not on the page's first read: a
-    // list opened before it has just been read.
+    // Each page read: a list whose frame the read no longer holds (a project
+    // not visible, gone, or with nothing in it) closes, with its read. The
+    // others are read again (every minute, on a tab return, on an admin's
+    // view switch), so their rows never lag the dots by more than one read;
+    // not on the page's first read, which a list opened before it has just
+    // been read beside.
     effect(() => {
       const read = this.legion.read();
       untracked(() => {
         const previous = this.lastPageRead;
         this.lastPageRead = read;
-        if (previous === null || read === null || read === previous) return;
-        for (const key of this.listStates().keys()) this.readList(key);
+        if (read === null || read === previous) return;
+        const held = new Set(read.centuries.map(centuryKey));
+        for (const key of [...this.listStates().keys()]) {
+          if (!held.has(key)) this.closeList(key);
+          else if (previous !== null) this.readList(key);
+        }
       });
     });
 
-    // `?project=`: once the page's read has drawn that frame, scroll it to
-    // the top of this page's own scroller. A frame the read does not hold
-    // (a project not visible, or with nothing in it) has nothing to show:
-    // its list closes again.
+    // `?project=`: once the page's read has drawn that frame and the legion
+    // has measured its width (before that its columns are a guess, and the
+    // frame may change rows), scroll the frame to the top of this page's own
+    // scroller, once. A frame the read does not hold has nothing to show: its
+    // list closes at once (the link may come after the read has).
     afterRenderEffect(() => {
       const read = this.legion.read();
       const key = this.scrollTarget();
+      const measured = this.legionMeasured();
       if (read === null || key === null) return;
       untracked(() => {
-        this.scrollTarget.set(null);
         if (!read.centuries.some((century) => centuryKey(century) === key)) {
+          this.scrollTarget.set(null);
           this.closeList(key);
           return;
         }
+        if (!measured) return;
+        this.scrollTarget.set(null);
         this.scrollToFrame(key);
       });
     });

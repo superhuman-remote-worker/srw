@@ -1,4 +1,4 @@
-import {afterEach, beforeAll, describe, expect, it} from 'vitest';
+import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
 import {readFileSync} from 'node:fs';
 import {Component, TemplateRef, ViewChild, signal, ɵresolveComponentResources} from '@angular/core';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
@@ -13,19 +13,54 @@ import {LegionLegendComponent} from './legion-legend.component';
 
 const READ = fixture as unknown as LegionRead;
 
-/** A page's frameExtra: a line with the frame's key and name, and a button. */
+/** A page's frameExtra: a line with the frame's key and name, a button and a list of links. */
 @Component({
   selector: 'app-extra-host',
   standalone: true,
   template: `
     <ng-template #extra let-century let-key="key">
-      <span class="test-extra">{{ key }} {{ century.project_name }}</span>
+      <p class="test-extra">{{ key }} {{ century.project_name }}</p>
       <button type="button" class="test-toggle">List</button>
+      <ul class="test-list">
+        @for (unit of century.units; track unit.id) {
+          <li><a href="/somewhere">{{ unit.title }}</a></li>
+        }
+      </ul>
     </ng-template>
   `,
 })
 class ExtraHost {
   @ViewChild('extra', {static: true}) extra!: TemplateRef<LegionFrameContext>;
+}
+
+/** An element's implicit role, for the few elements the legion draws. */
+function implicitRole(element: Element): string {
+  const tag = element.tagName.toLowerCase();
+  if (tag === 'div' || tag === 'span' || tag.includes('-')) return 'generic';
+  if (tag === 'a') return element.hasAttribute('href') ? 'link' : 'generic';
+  const roles: Record<string, string> = {button: 'button', ul: 'list', ol: 'list', li: 'listitem', p: 'paragraph', svg: 'graphics-document'};
+  return roles[tag] ?? tag;
+}
+
+/**
+ * The roles an element owns in the accessibility tree, as WAI-ARIA counts
+ * them for a grid's and a row's required children: generic elements and
+ * `role="none"` are looked through, an `aria-hidden` subtree is not there,
+ * and text owned directly counts as `text`.
+ */
+function ariaChildren(element: Element): string[] {
+  const owned: string[] = [];
+  for (const node of Array.from(element.childNodes)) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      if ((node.textContent ?? '').trim()) owned.push('text');
+      continue;
+    }
+    if (!(node instanceof Element) || node.getAttribute('aria-hidden') === 'true') continue;
+    const role = node.getAttribute('role') ?? implicitRole(node);
+    if (role === 'none' || role === 'presentation' || role === 'generic') owned.push(...ariaChildren(node));
+    else owned.push(role);
+  }
+  return owned;
 }
 const PLATFORM = '22222222-2222-4222-8222-000000000001';
 const RESEARCH = '22222222-2222-4222-8222-000000000002';
@@ -60,7 +95,13 @@ describe('LegionComponent', () => {
 
   async function mount(
     inputs: Record<string, unknown>,
-    opts: {phone?: boolean; width?: number; extra?: boolean} = {},
+    opts: {
+      phone?: boolean;
+      width?: number;
+      extra?: boolean;
+      /** Called once the component exists, before its first render. */
+      created?: (fix: ComponentFixture<LegionComponent>) => void;
+    } = {},
   ): Promise<ComponentFixture<LegionComponent>> {
     for (const component of [LegionComponent, LegionLegendComponent]) {
       TestBed.overrideComponent(component, {set: {styleUrl: undefined, styleUrls: []}});
@@ -90,6 +131,7 @@ describe('LegionComponent', () => {
     const inst = fix.componentInstance as unknown as Record<string, unknown>;
     for (const [k, v] of Object.entries(inputs)) inst[k] = typeof v === 'function' ? v : () => v;
     (fix.componentInstance as unknown as {hostWidth: ReturnType<typeof signal<number>>}).hostWidth.set(opts.width ?? 604);
+    opts.created?.(fix);
     document.body.appendChild(fix.nativeElement);
     fix.detectChanges();
     await fix.whenStable();
@@ -250,14 +292,17 @@ describe('LegionComponent', () => {
       return mount({read: READ, mode: 'full', ...inputs}, {extra: true});
     }
 
-    it('draws in every frame box, outside its grid row, with the frame as its context', async () => {
+    it("draws in every frame box as the one gridcell of a row of its own, with the frame as its context", async () => {
       const fix = await withExtra();
       const platform = frame(fix, PLATFORM);
       const extra = platform.querySelector('[data-legion-extra]')!;
       expect(text(extra.querySelector('.test-extra'))).toBe(`${PLATFORM} Platform`);
-      expect(extra.closest('[role="row"]')).toBeNull();
-      expect(extra.closest('[role="gridcell"]')).toBeNull();
-      expect(platform.querySelector('[role="row"]')!.contains(extra)).toBe(false);
+      expect(extra.getAttribute('role')).toBe('gridcell');
+      expect(extra.hasAttribute('data-cell')).toBe(false);
+      const rows = [...platform.querySelectorAll('[role="row"]')];
+      expect(rows).toHaveLength(2);
+      expect(rows[0].contains(extra)).toBe(false);
+      expect(rows[1].contains(extra)).toBe(true);
       expect(root(fix).querySelectorAll('[data-legion-extra]')).toHaveLength(READ.centuries.length);
     });
 
@@ -274,6 +319,15 @@ describe('LegionComponent', () => {
         expect(event.defaultPrevented, key).toBe(false);
         expect(document.activeElement, key).toBe(toggle);
       }
+    });
+
+    it("keeps the extra's row out of the arrow keys' path: Down goes from frame to frame", async () => {
+      const fix = await withExtra();
+      const name = cell(fix, `n:22222222-2222-4222-8222-000000000005`);
+      name.focus();
+      name.dispatchEvent(new KeyboardEvent('keydown', {key: 'ArrowDown', bubbles: true}));
+      fix.detectChanges();
+      expect(document.activeElement?.getAttribute('data-cell')).toBe('n:22222222-2222-4222-8222-000000000004');
     });
 
     it('closes the card when the focus moves from a dot to the extra', async () => {
@@ -299,7 +353,77 @@ describe('LegionComponent', () => {
       const scss = readFileSync('src/app/views/legion/legion.component.scss', 'utf8');
       const zIndex = (selector: string) =>
         Number(new RegExp(`\\n${selector.replace('.', '\\.')} \\{[^}]*z-index: (\\d+)`).exec(scss)?.[1]);
-      expect(zIndex('.frame-extra')).toBeGreaterThan(zIndex('.frame-target'));
+      expect(extra.parentElement!.classList.contains('frame-extra-row')).toBe(true);
+      expect(zIndex('.frame-extra-row')).toBeGreaterThan(zIndex('.frame-target'));
+    });
+
+    it('is a valid ARIA grid: only rows in the grid, only cells in a row, on every screen', async () => {
+      const cases: Array<[string, () => Promise<ComponentFixture<LegionComponent>>]> = [
+        ['landing', () => mount({read: READ})],
+        ['landing, ninth frame, touch', () => mount({read: crowded(), touchFrames: true})],
+        ['landing, phone', () => mount({read: READ}, {phone: true, width: 331})],
+        ['full view with its extra, touch, an open list', () => withExtra({touchFrames: true, wideFrames: [PLATFORM]})],
+      ];
+      for (const [name, render] of cases) {
+        const fix = await render();
+        const grids = [...root(fix).querySelectorAll('[role="grid"]')];
+        expect(grids, name).toHaveLength(1);
+        expect(ariaChildren(grids[0]).filter((role) => !['row', 'rowgroup'].includes(role)), name).toEqual([]);
+        const rows = [...root(fix).querySelectorAll('[role="row"]')];
+        expect(rows.length, name).toBeGreaterThan(0);
+        for (const row of rows) {
+          const offenders = ariaChildren(row).filter((role) => !['gridcell', 'columnheader', 'rowheader'].includes(role));
+          expect(offenders, `${name}: ${row.getAttribute('aria-label') ?? row.className}`).toEqual([]);
+        }
+        TestBed.resetTestingModule();
+        document.body.innerHTML = '';
+      }
+    });
+
+    it('says once when it has measured its width, so the full view can scroll to a frame', async () => {
+      const callbacks: Array<() => void> = [];
+      vi.stubGlobal('ResizeObserver', class {
+        constructor(callback: () => void) {
+          callbacks.push(callback);
+        }
+        observe(): void {}
+        disconnect(): void {}
+      });
+      try {
+        let width = 0;
+        const said: string[] = [];
+        const measured = await mount({read: READ, mode: 'full'}, {
+          width: 0,
+          created: (f) => {
+            Object.defineProperty(f.nativeElement, 'clientWidth', {get: () => width, configurable: true});
+            f.componentInstance.widthMeasured.subscribe(() => said.push('measured'));
+          },
+        });
+        expect(callbacks).toHaveLength(1);
+        callbacks[0]();
+        expect(said).toEqual([]);
+        width = 331;
+        callbacks[0]();
+        width = 604;
+        callbacks[0]();
+        expect(said).toEqual(['measured']);
+        expect((measured.componentInstance as unknown as {hostWidth: () => number}).hostWidth()).toBe(604);
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it('says it at the first render where ResizeObserver does not exist', async () => {
+      vi.stubGlobal('ResizeObserver', undefined);
+      try {
+        const said: string[] = [];
+        await mount({read: READ, mode: 'full'}, {
+          created: (f) => f.componentInstance.widthMeasured.subscribe(() => said.push('measured')),
+        });
+        expect(said).toEqual(['measured']);
+      } finally {
+        vi.unstubAllGlobals();
+      }
     });
 
     it('stands the frames named in wideFrames across the field', async () => {

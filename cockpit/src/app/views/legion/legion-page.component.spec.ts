@@ -68,6 +68,7 @@ class LegionStub {
   @Input() frameExtra: TemplateRef<unknown> | null = null;
   @Input() wideFrames: readonly string[] = [];
   @Output() frameListRequested = new EventEmitter<string>();
+  @Output() widthMeasured = new EventEmitter<void>();
 }
 
 interface Call {
@@ -316,6 +317,31 @@ describe('LegionPageComponent (/legion)', () => {
       expect(frame(page, BOB).querySelectorAll('.list-row')).toHaveLength(3);
     });
 
+    it("closes, and stops reading, when its frame leaves the page's read", async () => {
+      const page = await openWithRead();
+      toggle(page, PLATFORM).click();
+      toggle(page, BOB).click();
+      harness.detectChanges();
+      answer(listCalls()[0], listRead(PLATFORM));
+      expect(listCalls()[1].answer.observed).toBe(true);
+      expect(stub().wideFrames).toEqual([PLATFORM, BOB]);
+
+      // Bob's project is gone from the next read (not visible any more, or empty).
+      const legion = harness.routeDebugElement!.injector.get(LegionService);
+      legion.refresh();
+      answer(pageCalls()[1], {...READ, centuries: READ.centuries.filter((c) => c.project_id !== BOB)});
+      expect(listCalls()[1].answer.observed).toBe(false);
+      expect(stub().wideFrames).toEqual([PLATFORM]);
+      // Only the list still on the page is read again, now and on the next read.
+      expect(listCalls().slice(2).map((c) => c.params['project'])).toEqual([PLATFORM]);
+      answer(listCalls()[2], listRead(PLATFORM));
+      legion.refresh();
+      answer(pageCalls()[2], {...READ});
+      expect(listCalls().slice(3).map((c) => c.params['project'])).toEqual([PLATFORM]);
+      expect(frame(page, BOB).querySelector('.frame-list')).toBeNull();
+      expect(toggle(page, BOB).getAttribute('aria-expanded')).toBe('false');
+    });
+
     it('says when nothing stands in the frame any more', async () => {
       const page = await openWithRead();
       toggle(page, BOB).click();
@@ -326,16 +352,18 @@ describe('LegionPageComponent (/legion)', () => {
   });
 
   describe('?project=', () => {
-    function placeOnScreen(page: () => HTMLElement | null, key: string): void {
+    /** Where the page and the frame stand on screen; the frame's top can move. */
+    function placeOnScreen(page: () => HTMLElement | null, key: string, frameTop: () => number): void {
       vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
-        const top = this === page() ? 56 : this.getAttribute('data-frame') === key ? 856 : 0;
+        const top = this === page() ? 56 : this.getAttribute('data-frame') === key ? frameTop() : 0;
         return {top, bottom: top, left: 0, right: 0, width: 0, height: 0, x: 0, y: top, toJSON: () => ({})} as DOMRect;
       });
     }
 
-    it("opens that frame's list at once and scrolls the frame into view inside the page", async () => {
+    it("opens that frame's list at once and, once the legion has measured its width, scrolls the frame into view inside the page", async () => {
       let host: HTMLElement | null = null;
-      placeOnScreen(() => host, PLATFORM);
+      let frameTop = 500;
+      placeOnScreen(() => host, PLATFORM, () => frameTop);
       host = await open(`/legion?project=${PLATFORM.toUpperCase()}`);
       // The list's read leaves with the page's, not after it.
       expect(listCalls().map((c) => c.params)).toEqual([{project: PLATFORM, dots: '200'}]);
@@ -343,10 +371,36 @@ describe('LegionPageComponent (/legion)', () => {
 
       answer(pageCalls()[0], READ);
       expect(stub().wideFrames).toEqual([PLATFORM]);
+      // Drawn, but the legion has not measured its width: its columns are a
+      // guess, and the frame may still change rows. No scroll yet.
+      expect(host.scrollTop).toBe(0);
+
+      // Measured: fewer columns, the frame moved down a row.
+      frameTop = 856;
+      stub().widthMeasured.emit();
+      harness.detectChanges();
       // 856 − 56 − 16 px of margin, in the page's own scroller.
       expect(host.scrollTop).toBe(784);
       answer(listCalls()[0], listRead(PLATFORM));
       expect(frame(host, PLATFORM).querySelectorAll('.list-row').length).toBeGreaterThan(0);
+
+      // Once: a later measurement or read does not scroll the reader back.
+      host.scrollTop = 40;
+      stub().widthMeasured.emit();
+      harness.detectChanges();
+      expect(host.scrollTop).toBe(40);
+    });
+
+    it('scrolls when the legion measured its width before the frame was drawn', async () => {
+      let host: HTMLElement | null = null;
+      placeOnScreen(() => host, BOB, () => 400);
+      host = await openWithRead();
+      stub().widthMeasured.emit();
+      harness.detectChanges();
+      expect(host.scrollTop).toBe(0);
+      await harness.navigateByUrl(`/legion?project=${BOB}`, LegionPageComponent);
+      harness.detectChanges();
+      expect(host.scrollTop).toBe(400 - 56 - 16);
     });
 
     it('opens the "No project" frame for none', async () => {
@@ -369,6 +423,15 @@ describe('LegionPageComponent (/legion)', () => {
       expect(listCalls()[0].answer.observed).toBe(false);
       expect(stub().wideFrames).toEqual([]);
       expect(page.querySelector('.frame-list')).toBeNull();
+    });
+
+    it('closes it at once when the link comes after the read', async () => {
+      await openWithRead();
+      await harness.navigateByUrl(`/legion?project=${UNSEEN}`, LegionPageComponent);
+      harness.detectChanges();
+      expect(listCalls().map((c) => c.params['project'])).toEqual([UNSEEN]);
+      expect(listCalls()[0].answer.observed).toBe(false);
+      expect(stub().wideFrames).toEqual([]);
     });
 
     it('opens the frame a later link names, on the same page', async () => {
