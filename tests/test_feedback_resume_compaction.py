@@ -5,18 +5,27 @@
 was, and the kickoff message that carries the Task Brief was replaced by a
 summary. A Resume now takes the same threshold check as any other turn: a
 short conversation reaches the model as it was, with the feedback after it.
+
+Except after a stop on an LLM failure: the stored history may hold the
+request the model rejects, and the job's failure reason tells the person to
+resume with feedback for exactly that. The agent reads the stop from the
+checkpoint before the Resume (the stateless lane clears it in the update that
+carries the feedback) and hands it to the node as ``resume_after_llm_failure``.
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 
+from agent.agent import UniversalAgent
 from agent.core.brief_pointer import BRIEF_SAVED_MARK
 from agent.core.context import ContextConfig, ContextManager
 from agent.core.workspace import WorkspaceManager
 from agent.graph import create_restore_from_feedback_node
 from agent.managers.todo import TodoManager
+from shared.job_freeze_types import FREEZE_TYPE_BATCH_BOUNDARY
 from shared.runtime.core.message_markers import is_compaction_summary
 from shared.workspace_restore_notice import RESTORED_NOTICE
 from tests._fs_backend import FilesystemTestBackend
@@ -100,14 +109,26 @@ def _node(workspace, config, context_mgr: ContextManager, auxiliary):
     )
 
 
+FEEDBACK = "keep the old flag name as an alias"
+
+
 def _state(history: list) -> dict:
     return {
         "job_id": "j",
-        "resume_feedback": "keep the old flag name as an alias",
+        "resume_feedback": FEEDBACK,
         "messages": history,
         "phase_number": 3,
         "is_strategic_phase": False,
     }
+
+
+def _short_history() -> list:
+    """The kickoff with the brief, five tool rounds and a workspace notice."""
+    return [
+        _kickoff(),
+        *(m for n in range(1, 6) for m in _tool_round(n, f"line {n}\n" * 5)),
+        HumanMessage(content=RESTORED_NOTICE, id="notice"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -121,11 +142,7 @@ async def test_a_resume_under_the_thresholds_makes_no_summary_call_and_keeps_the
         ContextManager(config=ContextConfig(), model="gpt-4"),
         _auxiliary(model),
     )
-    history = [
-        _kickoff(),
-        *(m for n in range(1, 6) for m in _tool_round(n, f"line {n}\n" * 5)),
-        HumanMessage(content=RESTORED_NOTICE, id="notice"),
-    ]
+    history = _short_history()
     assert len(history) == 12
 
     with patch("agent.graph.get_archiver", return_value=None):
@@ -171,3 +188,193 @@ async def test_a_resume_over_the_thresholds_is_still_compacted(workspace, config
     kept = [m for m in messages if not isinstance(m, RemoveMessage)]
     assert sum(is_compaction_summary(m) for m in kept) == 1
     assert kept[-1].content.startswith("[FEEDBACK_RESUME]")
+
+
+# ---------------------------------------------------------------------------
+# After a stop on an LLM failure the Resume still forces its compaction
+# ---------------------------------------------------------------------------
+
+#: The two ways a run stops on a failed LLM call, as the execute node writes
+#: them: an outage give-up freeze, and an error that failed the job at once.
+LLM_FAILURE_STOPS = {
+    "llm_unavailable freeze": {
+        "freeze_data": {
+            "freeze_type": "llm_unavailable",
+            "classification": "transient",
+            "error_summary": "Error code: 400 - No tool output found for function call",
+            "model": "test-model",
+        },
+        "error": None,
+    },
+    "llm_error": {
+        "freeze_data": None,
+        "error": {
+            "message": "Model 'test-model' rejected the request: 400 invalid_request",
+            "type": "llm_error",
+            "recoverable": False,
+        },
+    },
+}
+
+#: Other stops a feedback Resume follows.
+OTHER_STOPS = {
+    "no stop recorded": {"freeze_data": None, "error": None},
+    "review or deliverable-gate bounce": {
+        "freeze_data": {
+            "freeze_type": "job_complete",
+            "summary": "Added the flag.",
+            "deliverables": ["src/export.py"],
+        },
+        "goal_achieved": True,
+        "error": None,
+    },
+    "owner Resume of a paused job": {
+        "freeze_data": {"freeze_type": FREEZE_TYPE_BATCH_BOUNDARY},
+        "error": None,
+    },
+    "reply to a blocking question": {
+        "freeze_data": {
+            "freeze_type": "blocking_message",
+            "thread_id": "t1",
+            "subject": "Which flag name?",
+        },
+        "error": None,
+    },
+}
+
+
+async def _start_update(pre_resume: dict, *, stateless: bool) -> dict:
+    """The update a feedback Resume applies through START.
+
+    Made by the real ``_inject_resume_feedback`` and, on the stateless lane,
+    the real ``_arm_worker_batch``, which clears the stop in the same update.
+    """
+    values = {"iteration": 8, "should_stop": True, **pre_resume}
+    graph = SimpleNamespace(
+        aget_state=AsyncMock(
+            return_value=SimpleNamespace(
+                values=dict(values), next=(), metadata={"source": "loop"}
+            )
+        ),
+        aupdate_state=AsyncMock(),
+    )
+    agent = UniversalAgent.__new__(UniversalAgent)
+    agent._graph = graph
+    thread_config = {"configurable": {"thread_id": "job"}}
+    staged: dict = {}
+    route = await agent._inject_resume_feedback(
+        job_id="j",
+        stateless_worker=stateless,
+        graph_input=None,
+        thread_config=thread_config,
+        checkpoint_values=dict(values),
+        feedback=FEEDBACK,
+        feedback_reason=None,
+        metadata={},
+        deferred_updates=staged if stateless else None,
+    )
+    if stateless:
+        await agent._arm_worker_batch(
+            job_id="j",
+            graph_input=None,
+            thread_config=thread_config,
+            target_wall_seconds=60,
+            min_wall_seconds=0,
+            iteration_cap=10,
+            resume_updates=staged,
+            resume_as_node=route,
+        )
+    assert graph.aupdate_state.await_count == 1
+    args, kwargs = graph.aupdate_state.await_args
+    assert kwargs["as_node"] == "__start__"
+    return dict(args[1])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize(
+    ("stop", "after_llm_failure"),
+    [
+        *((stop, True) for stop in LLM_FAILURE_STOPS.values()),
+        *((stop, False) for stop in OTHER_STOPS.values()),
+    ],
+    ids=[*LLM_FAILURE_STOPS, *OTHER_STOPS],
+)
+async def test_the_resume_update_says_whether_the_run_stopped_on_an_llm_failure(
+    lane, stop, after_llm_failure
+):
+    update = await _start_update(stop, stateless=lane == "stateless")
+
+    assert update["resume_feedback"] == FEEDBACK
+    assert update.get("resume_after_llm_failure", False) is after_llm_failure
+    if lane == "stateless":
+        # The lane clears the stop in the update that carries the feedback,
+        # so the node can only learn of it from the new field.
+        assert update["freeze_data"] is None
+        assert update["error"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop", LLM_FAILURE_STOPS.values(), ids=list(LLM_FAILURE_STOPS)
+)
+async def test_a_resume_after_a_stop_on_an_llm_failure_is_compacted_even_under_the_thresholds(
+    workspace, config, stop
+):
+    model = _summarization_model()
+    node = _node(
+        workspace,
+        config,
+        ContextManager(config=ContextConfig(), model="gpt-4"),
+        _auxiliary(model),
+    )
+    history = _short_history()
+    state = {
+        **stop,
+        **await _start_update(stop, stateless=True),
+        **_state(history),
+    }
+    assert state["freeze_data"] is None and state["error"] is None
+
+    with patch("agent.graph.get_archiver", return_value=None):
+        result = await node(state)
+
+    assert model.ainvoke.await_count > 0
+    messages = result["messages"]
+    assert any(isinstance(m, RemoveMessage) for m in messages)
+    assert messages[-1].content.startswith("[FEEDBACK_RESUME]")
+    assert "resume_after_llm_failure" in result
+    assert result["resume_after_llm_failure"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stop",
+    [*OTHER_STOPS.values(), None],
+    ids=[*OTHER_STOPS, "field absent (checkpoint from before the field)"],
+)
+async def test_a_resume_after_any_other_stop_is_not_forced(workspace, config, stop):
+    model = _summarization_model()
+    node = _node(
+        workspace,
+        config,
+        ContextManager(config=ContextConfig(), model="gpt-4"),
+        _auxiliary(model),
+    )
+    history = _short_history()
+    if stop is None:
+        state = _state(history)
+        assert "resume_after_llm_failure" not in state
+    else:
+        state = {
+            **stop,
+            **await _start_update(stop, stateless=True),
+            **_state(history),
+        }
+
+    with patch("agent.graph.get_archiver", return_value=None):
+        result = await node(state)
+
+    assert model.ainvoke.await_count == 0
+    assert result["messages"][:-1] == history
+    assert result["messages"][-1].content.startswith("[FEEDBACK_RESUME]")

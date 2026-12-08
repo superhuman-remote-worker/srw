@@ -151,6 +151,7 @@ class TestFeedbackResumeSettlesTheStoppedCall:
             context_mgr.ensure_within_limits.call_args.kwargs.get("force", False)
             is False
         )
+        assert "trigger" not in context_mgr.ensure_within_limits.call_args.kwargs
         compacted = context_mgr.ensure_within_limits.call_args.args[0]
         assert _unanswered(compacted) == set()
         messages = result["messages"]

@@ -248,6 +248,23 @@ def _workspace_notice_from_metadata(
     return None
 
 
+def _stopped_on_llm_failure(values: Dict[str, Any]) -> bool:
+    """Whether the checkpoint ``values`` end on a failed LLM call.
+
+    Either kind: an ``llm_unavailable`` freeze (the outage give-ups, whose
+    failure reason tells the person to resume with feedback) or an
+    ``llm_error`` (a rejection, quota or cooldown that failed the job at
+    once). Read from the state before a Resume, since the stateless lane
+    clears both in the update that carries the feedback.
+    """
+
+    frozen = values.get("freeze_data")
+    if isinstance(frozen, dict) and frozen.get("freeze_type") == "llm_unavailable":
+        return True
+    error = values.get("error")
+    return isinstance(error, dict) and error.get("type") == "llm_error"
+
+
 def _merge_worker_resume_updates(
     target: Dict[str, Any], incoming: Dict[str, Any]
 ) -> None:
@@ -1855,6 +1872,9 @@ class UniversalAgent:
             "verdict_decision": None,
             "client_report_id": None,
             "completion_report_payload": None,
+            # restore_from_feedback forces its compaction after a stop on an
+            # LLM failure; the stop itself may be cleared before it runs.
+            "resume_after_llm_failure": _stopped_on_llm_failure(checkpoint_values),
         }
         if stateless_worker:
             feedback_update["delivered_feedback_keys"] = sorted(
