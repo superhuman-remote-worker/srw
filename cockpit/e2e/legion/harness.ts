@@ -188,9 +188,11 @@ export function textLines(locator: Locator): Promise<number> {
 
 /**
  * The only places `.messages` is allowed to scroll, by state and project, in
- * px: today's measurement, as a ceiling that keeps it from growing. Both are
- * screens this feature keeps as they were, and both wait for the owner's
- * decision (Task 11 report, fix round 1, Ruling 6):
+ * px: what this lane measured when it was written (December 2026), as a
+ * ceiling that keeps it from growing. Both overflows are older than this lane
+ * and than the legion, on screens the legion leaves as they were; whether to
+ * remove them is a product decision (the starter prompts' size and spacing,
+ * the recovery card's place), not a fix this lane makes:
  *
  * - `starter`: today's starter prompts (the switch off, a 404) in German at
  *   375x667 leave 6 px of the scroller's bottom padding to scroll. It
