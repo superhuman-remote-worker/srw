@@ -1346,12 +1346,30 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
                 <app-menu-item (activated)="showSshPanel.update(v => !v)">{{ 'chat.header.sshButton' | transloco }}</app-menu-item>
               }
             </app-menu>
-            <app-button variant="ghost" size="sm"
-                        [loading]="isDisconnecting()"
-                        [ariaLabel]="(isDisconnecting() ? 'chat.header.disconnecting' : 'chat.header.disconnect') | transloco"
-                        (clicked)="disconnectAndLeave()">
-              {{ 'chat.header.disconnect' | transloco }}
-            </app-button>
+            <!-- A folded header (a phone, a narrow pane) shows Disconnect as
+                 its icon alone, as it does Settings: labelled, it took the
+                 room of the sidebar toggle and the connection dot at 360 and
+                 320 px (measured 2026-12-08). -->
+            @if (headerCompact()) {
+              <app-icon-button
+                size="sm"
+                data-testid="chat-header-disconnect"
+                [loading]="isDisconnecting()"
+                [ariaLabel]="(isDisconnecting() ? 'chat.header.disconnecting' : 'chat.header.disconnect') | transloco"
+                [tooltip]="'chat.header.disconnect' | transloco"
+                (clicked)="disconnectAndLeave()"
+              >
+                <app-icon size="sm">link_off</app-icon>
+              </app-icon-button>
+            } @else {
+              <app-button variant="ghost" size="sm"
+                          data-testid="chat-header-disconnect"
+                          [loading]="isDisconnecting()"
+                          [ariaLabel]="(isDisconnecting() ? 'chat.header.disconnecting' : 'chat.header.disconnect') | transloco"
+                          (clicked)="disconnectAndLeave()">
+                {{ 'chat.header.disconnect' | transloco }}
+              </app-button>
+            }
           } @else if (chat.workspaceLifecycle() || chat.cloudSessionUrl() || chat.ncSessionFolder() || chat.verifiedProjectFolder()) {
             <!-- A suspended VM can be woken by explicit IDE/SSH access even
                  while its agent is disconnected. Cloud files are likewise

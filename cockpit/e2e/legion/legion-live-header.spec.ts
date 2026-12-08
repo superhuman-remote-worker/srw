@@ -1,6 +1,6 @@
 import {type Locator, type Page} from '@playwright/test';
 
-import {expect, open, settingsButton, test} from './harness';
+import {box, expect, open, settingsButton, test} from './harness';
 
 /**
  * A live session's header (§ The header and the input, WP5): the fixture's
@@ -70,6 +70,27 @@ test('the header holds Settings beside the projected toggles, ⋮ and Disconnect
     await expect(iconOnly).toBeVisible();
     await expect(page.locator('button.ide-btn[data-testid="chat-header-settings"]')).toHaveCount(0);
     await expect(iconOnly.locator('button')).toHaveAccessibleName(tooltip);
+  }
+});
+
+test('on a phone down to 320 px the sidebar toggle and the connection dot keep their room', async ({page}) => {
+  test.skip(page.viewportSize()!.width > 768, 'phones only');
+  // Measured 2026-12-08: with Settings in the row, a labelled Disconnect cut
+  // the connection dot at 360 px and the sidebar toggle to 6 px at 320. A
+  // folded header shows Disconnect as its icon alone, named by its label.
+  for (const width of [375, 360, 320]) {
+    await page.setViewportSize({width, height: 667});
+    const {german} = await openLive(page);
+    const at = `${width}px${german ? ' de' : ''}`;
+    const left = await box(page.locator('.chat-header .header-left'));
+    const toggle = await box(page.locator('.chat-header .sidebar-toggle'));
+    expect(toggle.right, `${at}: the sidebar toggle is cut`).toBeLessThanOrEqual(left.right + 0.5);
+    if (width >= 360) {
+      const dot = await box(page.locator('.chat-header .status-dot'));
+      expect(dot.right, `${at}: the connection dot is cut`).toBeLessThanOrEqual(left.right + 0.5);
+    }
+    const disconnect = page.locator('app-icon-button[data-testid="chat-header-disconnect"] button');
+    await expect(disconnect).toHaveAccessibleName(german ? 'Trennen' : 'Disconnect');
   }
 });
 
