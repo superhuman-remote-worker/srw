@@ -253,6 +253,12 @@
   opacity: 0.7;
 }
 
+/* Why a read-only editor has no Save (a project viewer's look at another
+   member's automation, opened from the legion or the list). */
+.editor-read-only {
+  margin: 0;
+}
+
 .time-input {
   appearance: none;
   width: 100%;

@@ -737,6 +737,7 @@
       "lastStatus": "Last status",
       "openProject": "Open project",
       "runNow": "Run now",
+      "view": "View",
       "toggleAria": "Enable or pause this automation",
       "confirmDelete": "Delete the automation \"{{name}}\"? This cannot be undone.",
       "softCap": "You have {{count}} automations. The recommended limit is 20 — consider consolidating before adding more.",
@@ -750,6 +751,8 @@
     "editor": {
       "titleCreate": "New automation",
       "titleEdit": "Edit automation",
+      "titleView": "Automation",
+      "readOnly": "You can view this automation, but only its owner, an editor or owner of its project, or an administrator can change it.",
       "name": "Name",
       "namePlaceholder": "e.g. Monday Instagram drafts",
       "description": "Description (optional)",
@@ -799,7 +802,8 @@
     },
     "errors": {
       "generic": "Something went wrong. Please try again.",
-      "liveConnectorTaken": "Already used by automation {{name}}"
+      "liveConnectorTaken": "Already used by automation {{name}}",
+      "linkedMissing": "That automation could not be opened. It may have been deleted, or you no longer have access to it."
     }
   },
   "sessions": {

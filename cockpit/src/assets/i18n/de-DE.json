@@ -737,6 +737,7 @@
       "lastStatus": "Letzter Status",
       "openProject": "Projekt öffnen",
       "runNow": "Jetzt ausführen",
+      "view": "Ansehen",
       "toggleAria": "Automation aktivieren oder pausieren",
       "confirmDelete": "Die Automation \"{{name}}\" löschen? Das kann nicht rückgängig gemacht werden.",
       "softCap": "Du hast {{count}} Automationen. Empfohlen sind höchstens 20 — überlege, vorhandene zusammenzuführen, bevor du weitere anlegst.",
@@ -750,6 +751,8 @@
     "editor": {
       "titleCreate": "Neue Automation",
       "titleEdit": "Automation bearbeiten",
+      "titleView": "Automation",
+      "readOnly": "Du kannst diese Automation ansehen. Ändern können sie nur ihr Eigentümer, die Bearbeiter und Eigentümer ihres Projekts und Systemadministratoren.",
       "name": "Name",
       "namePlaceholder": "z. B. Montag Instagram-Entwürfe",
       "description": "Beschreibung (optional)",
@@ -799,7 +802,8 @@
     },
     "errors": {
       "generic": "Etwas ist schiefgegangen. Bitte erneut versuchen.",
-      "liveConnectorTaken": "Bereits von Automation {{name}} verwendet"
+      "liveConnectorTaken": "Bereits von Automation {{name}} verwendet",
+      "linkedMissing": "Diese Automation ließ sich nicht öffnen. Vielleicht wurde sie gelöscht, oder du hast keinen Zugriff mehr darauf."
     }
   },
   "sessions": {

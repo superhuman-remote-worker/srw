@@ -30,6 +30,7 @@ interface SelectOption {
 
 import {ApiService} from '../../core/services/api.service';
 import {UserService} from '../../core/services/user.service';
+import {ViewModeService} from '../../core/services/view-mode.service';
 import {
   Automation,
   AutomationsService,
@@ -39,7 +40,15 @@ import {WorkspaceChoice, WorkspaceBinding} from '../../core/models/workspace-tem
 import {WorkspacePickerComponent} from '../agent-settings/workspace-picker.component';
 import {DatasourcesGroupComponent} from '../agent-settings/datasources-group.component';
 import {choiceRequestFields} from '../workspaces/workspace-template-utils';
-import {Expert, Project, EligibleDatasource, NetworkDefaults, NetworkTier} from '../../core/models/api.model';
+import {
+  Expert,
+  Project,
+  EligibleDatasource,
+  NetworkDefaults,
+  NetworkTier,
+  ProjectMemberRole,
+} from '../../core/models/api.model';
+import {projectRoles} from '../../core/util/job-control';
 import {CronPreviewComponent} from './cron-preview.component';
 import {EscapeHatchPanelComponent} from './escape-hatch-panel.component';
 
@@ -53,6 +62,8 @@ type CronPreset =
 
 interface EditorState {
   mode: 'create' | 'edit';
+  /** Shown, not changed: fields disabled, no Save (`mayEditAutomation`). */
+  readOnly: boolean;
   triggerType: 'cron' | 'live';
   connectorIds: string[];
   connectorAliases: Record<string, string>;
@@ -83,6 +94,33 @@ interface EditorState {
 }
 
 const SOFT_CAP = 20;
+
+/**
+ * Whether the caller may change an automation: Save, Run now, Delete and the
+ * enable switch. The server's rule (`_resolve_automation_or_404` with
+ * `min_project_role="editor"`): its owner, an editor or owner of its
+ * project, or an admin. `caller.admin` is an admin the server treats as one,
+ * that is on "All data"; on "Only my data" it answers an admin as a member.
+ *
+ * This only keeps controls that would answer 403 off the page; the server
+ * decides. Unlike the Jobs list (`mayChangeJob`), what it cannot tell is
+ * read-only, the safer side: no user yet, or a project missing from the
+ * caller's active projects (archived, or not loaded). A project-less
+ * automation can be read only by its owner or an admin, so whoever sees one
+ * may change it.
+ */
+export function mayEditAutomation(
+  automation: Pick<Automation, 'project_id'> & {owner_id?: string | null},
+  caller: {id: string; admin: boolean} | null,
+  roleInProject: (projectId: string) => ProjectMemberRole | null | undefined,
+): boolean {
+  if (!caller) return false;
+  if (caller.admin) return true;
+  if (automation.owner_id && automation.owner_id === caller.id) return true;
+  if (!automation.project_id) return true;
+  const role = roleInProject(automation.project_id);
+  return role === 'owner' || role === 'editor';
+}
 
 @Component({
   selector: 'app-automations-page',
@@ -117,6 +155,7 @@ export class AutomationsPageComponent implements OnInit {
   private readonly router = inject(Router);
   private readonly transloco = inject(TranslocoService);
   private readonly users = inject(UserService);
+  private readonly viewMode = inject(ViewModeService);
 
   readonly automations = this.service.automations;
   readonly isLoading = this.service.isLoading;
@@ -191,7 +230,7 @@ export class AutomationsPageComponent implements OnInit {
 
   setConnectorIds(ids: string[]): void {
     const current = this.editor();
-    if (!current) return;
+    if (!current || current.readOnly) return;
     const selected = this.liveConnectors().filter((c) => ids.includes(c.id));
     const primary = selected.some((c) => c.id === current.primaryConnectorId)
       ? current.primaryConnectorId : selected[0]?.id ?? '';
@@ -248,8 +287,34 @@ export class AutomationsPageComponent implements OnInit {
   private loadProjects(): void {
     this.api.getProjects(this.users.currentUserId() ?? undefined, ['active'])
       .pipe(catchError(() => of([] as Project[])))
-      .subscribe((projects) => this.projects.set(projects));
+      .subscribe((projects) => {
+        this.projects.set(projects);
+        this.projectsLoaded = true;
+        this.openLinkedWhenReady();
+      });
   }
+
+  /** The caller's role per active project, from the list above. */
+  private readonly roles = computed(() => projectRoles(this.projects()));
+  /** The caller as the server sees it: an admin only on "All data". */
+  private readonly caller = computed(() => {
+    const user = this.users.currentUser();
+    return user ? {id: user.id, admin: !!user.is_admin && this.viewMode.effectiveMode() === 'all'} : null;
+  });
+
+  /** Whether this automation offers Save, Run now, Delete and its switch. */
+  canChange(row: Automation): boolean {
+    return mayEditAutomation(row, this.caller(), (id) => this.roles().get(id));
+  }
+
+  // A `?automation=<id>` link (the legion's automation dots) opens that one
+  // automation once it, the experts and the caller's projects are in: the
+  // editor seeds its expert from the experts, and its read-only decision
+  // needs the project role.
+  private readonly linked = signal<Automation | null>(null);
+  private linkedOpened = false;
+  private projectsLoaded = false;
+  private expertsLoaded = false;
 
   /** A project's name, or null when neither the loaded list nor the
    *  ?project= filter knows it (an archived project, say). */
@@ -314,11 +379,19 @@ export class AutomationsPageComponent implements OnInit {
     // project. The header chip surfaces the filter; the New-automation
     // button defaults to creating inside the scoped project; after-save
     // refresh stays scoped via loadByProject.
-    const pending = this.route.snapshot.queryParamMap.get('project');
+    //
+    // /automations?automation=<uuid> opens that automation, scoped to its
+    // project, read-only unless the caller may change it. It wins over
+    // ?project=, which would open a create form.
+    const params = this.route.snapshot.queryParamMap;
+    const linkedId = params.get('automation');
+    const pending = linkedId ? null : params.get('project');
     this.loadConnectors(pending);
     this.loadLineNames();
     this.loadProjects();
-    if (pending) {
+    if (linkedId) {
+      this.loadLinked(linkedId);
+    } else if (pending) {
       this.projectFilter.set(pending);
       this.service.loadByProject(pending);
       // Fetch the project name for the header chip. Null on access denial
@@ -338,12 +411,57 @@ export class AutomationsPageComponent implements OnInit {
     this.api.getExperts('worker').subscribe({
       next: (list) => {
         this.experts.set(list);
+        this.expertsLoaded = true;
         if (pending && !this.editor()) {
           this.openEditor(null, pending);
         }
+        this.openLinkedWhenReady();
       },
-      error: () => this.experts.set([]),
+      error: () => {
+        this.experts.set([]);
+        this.expertsLoaded = true;
+        this.openLinkedWhenReady();
+      },
     });
+  }
+
+  /**
+   * Fetch the linked automation (any member of its project may read it) and
+   * scope the list to its project; a project-less one is the caller's own,
+   * or an admin's look at it, and keeps the caller's list.
+   */
+  private loadLinked(id: string): void {
+    this.service.get(id).subscribe({
+      next: (automation) => {
+        const projectId = automation.project_id;
+        if (projectId) {
+          this.projectFilter.set(projectId);
+          this.service.loadByProject(projectId);
+          this.api.getProject(projectId).subscribe({
+            next: (p: Project | null) => this.projectFilterName.set(p?.name ?? null),
+            error: () => this.projectFilterName.set(null),
+          });
+        } else {
+          this.service.loadMine();
+        }
+        this.linked.set(automation);
+        this.openLinkedWhenReady();
+      },
+      error: () => {
+        // Deleted, or no longer visible: say so over the caller's own list.
+        this.service.loadMine();
+        this.errorMessage.set(this.transloco.translate('automations.errors.linkedMissing'));
+      },
+    });
+  }
+
+  private openLinkedWhenReady(): void {
+    const automation = this.linked();
+    if (!automation || this.linkedOpened || !this.projectsLoaded || !this.expertsLoaded) return;
+    this.linkedOpened = true;
+    // An editor the user opened meanwhile (New automation) stays.
+    if (this.editor()) return;
+    this.openEditor(automation, null, {readOnly: !this.canChange(automation)});
   }
 
   /** Reload the visible list honoring the active project filter. */
@@ -387,7 +505,14 @@ export class AutomationsPageComponent implements OnInit {
     );
   }
 
-  openEditor(automation: Automation | null, prefillProjectId: string | null = null): void {
+  /** Open the editor: a new automation, or one to edit (or, with
+   *  `readOnly`, only to show: a list row or a link the caller may not
+   *  change, see `canChange`). */
+  openEditor(
+    automation: Automation | null,
+    prefillProjectId: string | null = null,
+    opts: {readOnly?: boolean} = {},
+  ): void {
     this.errorMessage.set(null);
     this.connectorContext.set(`automation:${++this.editorGeneration}`);
     this.loadConnectors(automation?.project_id ?? prefillProjectId);
@@ -395,6 +520,7 @@ export class AutomationsPageComponent implements OnInit {
       const {preset, time} = inferPresetFromCron(automation.cron_expr ?? '');
       this.editor.set({
         mode: 'edit',
+        readOnly: opts.readOnly ?? false,
         triggerType: automation.trigger_type ?? 'cron',
         connectorIds: Object.values(automation.job_shape?.execution?.connectors ?? {}).map((c) => c.ref.uid),
         connectorAliases: Object.fromEntries(Object.entries(automation.job_shape?.execution?.connectors ?? {}).map(([alias, c]) => [c.ref.uid, alias])),
@@ -422,6 +548,7 @@ export class AutomationsPageComponent implements OnInit {
     } else {
       this.editor.set({
         mode: 'create',
+        readOnly: false,
         triggerType: 'cron',
         connectorIds: [],
         connectorAliases: {},
@@ -472,6 +599,8 @@ export class AutomationsPageComponent implements OnInit {
   updateEditor<K extends keyof EditorState>(field: K, value: EditorState[K]): void {
     const current = this.editor();
     if (!current) return;
+    // A read-only editor may still fold its advanced options open.
+    if (current.readOnly && field !== 'showAdvanced') return;
     if (field === 'triggerType' && current.mode === 'edit') return;
     this.editor.set({...current, [field]: value});
     if (field === 'triggerType') this.loadNetworkPreview();
@@ -479,7 +608,7 @@ export class AutomationsPageComponent implements OnInit {
 
   saveEditor(): void {
     const e = this.editor();
-    if (!e) return;
+    if (!e || e.readOnly) return;
     const cron = this.cronExpr();
     if ((e.triggerType === 'cron' && !cron) || !e.name.trim() || !e.expert || !e.prompt.trim()) {
       this.errorMessage.set(this.transloco.translate('automations.editor.requiredMissing'));
@@ -539,6 +668,7 @@ export class AutomationsPageComponent implements OnInit {
   }
 
   toggleEnabled(row: Automation): void {
+    if (!this.canChange(row)) return;
     const op$ = row.enabled ? this.service.pause(row.id) : this.service.resume(row.id);
     op$.subscribe({
       error: (err) => this.errorMessage.set(this._formatError(err)),
@@ -546,7 +676,7 @@ export class AutomationsPageComponent implements OnInit {
   }
 
   runNow(row: Automation): void {
-    if (row.trigger_type === 'live') return;
+    if (row.trigger_type === 'live' || !this.canChange(row)) return;
     this.service.runNow(row.id).subscribe({
       next: () => this.refreshList(),
       error: (err) => this.errorMessage.set(this._formatError(err)),
@@ -554,6 +684,7 @@ export class AutomationsPageComponent implements OnInit {
   }
 
   remove(row: Automation): void {
+    if (!this.canChange(row)) return;
     const confirmMessage = this.transloco.translate('automations.list.confirmDelete', {
       name: row.name,
     });
