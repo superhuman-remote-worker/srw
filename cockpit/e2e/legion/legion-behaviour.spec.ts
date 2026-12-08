@@ -151,7 +151,7 @@ test.describe('where a click lands', () => {
   });
 
   test('the full view keeps a valid grid with a frame list open', async ({page}) => {
-    await open(page, {path: '/legion'});
+    await open(page, {path: '/settings/legion'});
     await expect(grid(page)).toBeVisible();
     const platform = page.locator(`app-legion [data-frame="${PROJECT.platform}"]`);
     await platform.locator('.list-toggle').click();
@@ -162,6 +162,34 @@ test.describe('where a click lands', () => {
     // The list is its own read: the frame at 200 dots.
     const reads = (await fixtureState(page)).legionReads;
     expect(reads).toContain(`dots=200&project=${PROJECT.platform}`);
+  });
+});
+
+test.describe('the way in and the names', () => {
+  test('Settings lists the legion under Overview for every user, and /legion still leads there', async ({page}) => {
+    await open(page, {path: '/settings/general'});
+    const entry = page.locator('a.rail-item', {hasText: /^\s*Legion\s*$/});
+    await expect(entry).toBeVisible();
+    await expect(page.locator('.rail-group').last()).toHaveText('Overview');
+    await entry.click();
+    await expect(page).toHaveURL(/\/settings\/legion$/);
+    await expect(grid(page)).toBeVisible();
+    // The settings rail stays, with the legion's entry marked.
+    await expect(entry).toHaveClass(/active/);
+
+    await page.goto(`/legion?project=${PROJECT.platform}`, {waitUntil: 'domcontentloaded'});
+    await expect(page).toHaveURL(new RegExp(`/settings/legion\\?project=${PROJECT.platform}$`));
+    const platform = page.locator(`app-legion [data-frame="${PROJECT.platform}"]`);
+    await expect(platform.locator('.list-toggle')).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  test("the user's own personal project reads Personal project; another user's keeps its name", async ({page}) => {
+    await open(page);
+    await waitForCentre(page, 'legion');
+    const names = page.locator('app-legion .frame-name');
+    await expect(names.filter({hasText: 'Personal project'})).toHaveCount(1);
+    await expect(names.filter({hasText: "Ada's Project"})).toHaveCount(0);
+    await expect(names.filter({hasText: "Bob's Project"})).toHaveCount(1);
   });
 });
 

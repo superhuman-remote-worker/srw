@@ -1,4 +1,5 @@
 import {CUSTOM_ELEMENTS_SCHEMA, EnvironmentProviders, Pipe, PipeTransform, Provider, signal, ɵresolveComponentResources} from '@angular/core';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {DatePipe} from '@angular/common';
 import {provideHttpClient} from '@angular/common/http';
 import {HttpTestingController, provideHttpClientTesting} from '@angular/common/http/testing';
@@ -100,7 +101,7 @@ function mountLogic(overrides: {
     ],
   });
   TestBed.overrideComponent(JobListComponent, overrides.rendered
-    ? {set: {imports: [WorkspaceCreationTranslocoPipe, DatePipe], schemas: [CUSTOM_ELEMENTS_SCHEMA]}}
+    ? {set: {imports: [WorkspaceCreationTranslocoPipe, DatePipe, ProjectNamePipe], schemas: [CUSTOM_ELEMENTS_SCHEMA]}}
     : {set: {template: '', imports: []}});
   const transloco = TestBed.inject(TranslocoService);
   transloco.setTranslation(en, 'en');

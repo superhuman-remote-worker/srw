@@ -1,4 +1,5 @@
 import {workspaceCreationFields, workspacePreviewConfig} from "../agent-settings/workspace-selection";
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {WorkspacePickerComponent} from '../agent-settings/workspace-picker.component';
 import {WorkspaceChoice} from '../../core/models/workspace-template.model';
 import {choiceBackend, choiceRequestFields} from '../workspaces/workspace-template-utils';
@@ -119,6 +120,7 @@ interface ExpertDetail extends Expert {
   selector: 'app-session-create',
   standalone: true,
   imports: [
+    ProjectNamePipe,
     AgentSettingsComponent,
     WorkspacePickerComponent,
     SidebarToggleComponent,
@@ -191,9 +193,9 @@ interface ExpertDetail extends Expert {
                     <app-chip
                       [selected]="selectedProjectIds().has(project.id)"
                       [disabled]="creating()"
-                      [ariaLabel]="project.description || project.name"
+                      [ariaLabel]="project.description || (project.name | projectName: project.id)"
                       (clicked)="selectProject(project.id)"
-                    >{{ project.name }}@if (project.status === 'archived') { {{ 'sessions.create.projectArchived' | transloco }}}</app-chip>
+                    >{{ project.name | projectName: project.id }}@if (project.status === 'archived') { {{ 'sessions.create.projectArchived' | transloco }}}</app-chip>
                   }
                 </div>
               </app-form-field>

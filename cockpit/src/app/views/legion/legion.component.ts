@@ -199,7 +199,7 @@ let nextLegionId = 0;
             @if (layout().allProjects) {
               <div class="frame-all-row" role="row">
                 <span role="gridcell" class="all-cell">
-                  <a class="frame frame--all" routerLink="/legion" [attr.data-cell]="allCell"
+                  <a class="frame frame--all" routerLink="/settings/legion" [attr.data-cell]="allCell"
                      [attr.tabindex]="tabIndex(allCell)">
                     {{ 'legion.allProjects' | transloco }}
                     <svg viewBox="0 0 16 16" aria-hidden="true">

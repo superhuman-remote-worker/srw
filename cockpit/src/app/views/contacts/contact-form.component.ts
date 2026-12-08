@@ -1,4 +1,5 @@
 import {ChangeDetectionStrategy, Component, computed, input, linkedSignal, output} from '@angular/core';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {TranslocoPipe} from '@jsverse/transloco';
 
 import {Contact, ContactProjectRef} from '../../core/models/api.model';
@@ -51,6 +52,7 @@ export function seedProjectIds(contact: Contact | null): Set<string> {
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    ProjectNamePipe,
     TranslocoPipe,
     AppButtonComponent,
     AppCheckboxComponent,
@@ -147,7 +149,7 @@ export function seedProjectIds(contact: Contact | null): Set<string> {
               <app-chip
                 [selected]="selectedProjects().has(p.id)"
                 (clicked)="toggleProject(p.id)"
-              >{{ p.name }}</app-chip>
+              >{{ p.name | projectName: p.id }}</app-chip>
             }
           </div>
         } @else {

@@ -1,4 +1,5 @@
 import {Component, computed, DestroyRef, inject, linkedSignal, OnInit, signal} from '@angular/core';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {Router} from '@angular/router';
 import {HttpClient} from '@angular/common/http';
 import {TitleCasePipe} from '@angular/common';
@@ -56,6 +57,7 @@ const ENDING_POLL_MAX_MS = 15_000;
     selector: 'app-sessions-page',
     standalone: true,
     imports: [
+        ProjectNamePipe,
         TranslocoDatePipe,
         TitleCasePipe,
         SidebarToggleComponent,
@@ -127,9 +129,9 @@ const ENDING_POLL_MAX_MS = 15_000;
                 @for (project of projects(); track project.id) {
                   <app-chip
                     [selected]="isProjectSelected(project.id)"
-                    [ariaLabel]="project.description || project.name"
+                    [ariaLabel]="project.description || (project.name | projectName: project.id)"
                     (clicked)="toggleProject(project.id)"
-                  >{{ project.name }}</app-chip>
+                  >{{ project.name | projectName: project.id }}</app-chip>
                 }
               }
             </div>

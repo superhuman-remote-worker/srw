@@ -244,7 +244,7 @@ describe('LegionComponent', () => {
       const fix = await mount({read: READ});
       const plus = cell(fix, `p:${PLATFORM}`);
       expect(text(plus)).toBe('+9');
-      expect(plus.getAttribute('href')).toBe(`/legion?project=${PLATFORM}`);
+      expect(plus.getAttribute('href')).toBe(`/settings/legion?project=${PLATFORM}`);
       expect(plus.getAttribute('aria-label')).toBe('9 more in Platform');
       expect(frame(fix, PLATFORM).querySelectorAll('.dots .dot-link')).toHaveLength(9);
     });
@@ -254,7 +254,7 @@ describe('LegionComponent', () => {
       expect(root(many).querySelectorAll('.frame-row[role="row"]')).toHaveLength(8);
       const all = cell(many, 'all');
       expect(text(all)).toBe('All projects');
-      expect(all.getAttribute('href')).toBe('/legion');
+      expect(all.getAttribute('href')).toBe('/settings/legion');
       TestBed.resetTestingModule();
 
       const few = await mount({read: READ});
@@ -474,10 +474,10 @@ describe('LegionComponent', () => {
     it('makes the whole frame the target on a touch screen', async () => {
       const touch = await mount({read: READ, touchFrames: true});
       const target = frame(touch, PLATFORM).querySelector('.frame-target')!;
-      expect(target.getAttribute('href')).toBe(`/legion?project=${PLATFORM}`);
+      expect(target.getAttribute('href')).toBe(`/settings/legion?project=${PLATFORM}`);
       expect(target.getAttribute('tabindex')).toBe('-1');
       expect(target.getAttribute('aria-hidden')).toBe('true');
-      expect(frame(touch, 'none').querySelector('.frame-target')!.getAttribute('href')).toBe('/legion?project=none');
+      expect(frame(touch, 'none').querySelector('.frame-target')!.getAttribute('href')).toBe('/settings/legion?project=none');
       TestBed.resetTestingModule();
 
       const mouse = await mount({read: READ, touchFrames: false});

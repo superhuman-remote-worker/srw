@@ -33,7 +33,8 @@ export type ComponentType =
   | 'project-list'
   | 'memory-panel'
   | 'action-center'
-  | 'config-editor';
+  | 'config-editor'
+  | 'legion';
 
 /**
  * Layout configuration for the tiling system.

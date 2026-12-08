@@ -1,4 +1,5 @@
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
+import {ProjectNamePipe, injectProjectName} from '../../core/pipes/project-name.pipe';
 import {
   Component,
   DestroyRef,
@@ -121,6 +122,7 @@ export type {JobCloudAction};
   selector: 'app-job-list',
   standalone: true,
   imports: [
+    ProjectNamePipe,
     SidebarToggleComponent, TranslocoPipe, DatePipe,
     AppButtonComponent,
     AppBadgeComponent,
@@ -418,9 +420,9 @@ export type {JobCloudAction};
                     <span
                       class="project-name"
                       [class.empty]="!row.job.project_id"
-                      [title]="row.job.project_id ? ((row.job.project_name || ('jobs.projectUnknown' | transloco)) + ' · ' + row.job.project_id) : ('jobs.projectNone' | transloco)"
+                      [title]="row.job.project_id ? (((row.job.project_name | projectName: row.job.project_id) || ('jobs.projectUnknown' | transloco)) + ' · ' + row.job.project_id) : ('jobs.projectNone' | transloco)"
                     >
-                      {{ row.job.project_name || (row.job.project_id ? ('jobs.projectUnknown' | transloco) : ('jobs.projectNone' | transloco)) }}
+                      {{ (row.job.project_name | projectName: row.job.project_id) || (row.job.project_id ? ('jobs.projectUnknown' | transloco) : ('jobs.projectNone' | transloco)) }}
                     </span>
                   </td>
                   <td>
@@ -1224,6 +1226,7 @@ export class JobListComponent implements OnInit, OnDestroy {
   private readonly data = inject(DataService);
   private readonly userService = inject(UserService);
   private readonly transloco = inject(TranslocoService);
+  private readonly projectNameOf = injectProjectName();
   private readonly router = inject(Router);
   protected readonly viewport = inject(ViewportService);
   /** The Jobs list's Resume rule, for the button and the row menu. */
@@ -1584,7 +1587,7 @@ export class JobListComponent implements OnInit, OnDestroy {
   private loadProjects(): void {
     this.api.getProjects().subscribe((projects) => {
       this.projectOptions.set(
-        (projects ?? []).map((project) => ({value: project.id, label: project.name})),
+        (projects ?? []).map((project) => ({value: project.id, label: this.projectNameOf(project.name, project.id)})),
       );
       this.projectRoles.set(projectRoles(projects));
     });

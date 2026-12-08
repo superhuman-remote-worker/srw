@@ -1,4 +1,5 @@
 import {ChangeDetectionStrategy, Component, computed, DestroyRef, inject, OnDestroy, OnInit, signal} from '@angular/core';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {takeUntilDestroyed} from '@angular/core/rxjs-interop';
 import {forkJoin} from 'rxjs';
 import {ActivatedRoute, Router} from '@angular/router';
@@ -122,6 +123,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    ProjectNamePipe,
     SidebarToggleComponent,
     TranslocoPipe,
     AppIconComponent,
@@ -169,10 +171,10 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                 <!-- An archived project takes a status-only PATCH, so a rename
                      is refused whole. Do not offer the control at all rather
                      than let the title be typed into and then snap back. -->
-                <span class="page-title-static" [title]="proj.name">{{ proj.name }}</span>
+                <span class="page-title-static" [title]="proj.name | projectName: proj.id">{{ proj.name | projectName: proj.id }}</span>
               } @else {
                 <app-inline-editable-text
-                  [value]="proj.name"
+                  [value]="proj.name | projectName: proj.id"
                   [clickToEdit]="true"
                   [ariaLabel]="'common.rename' | transloco"
                   (save)="onRenameProject($event)"
@@ -1387,7 +1389,7 @@ type Tab = 'overview' | 'jobs' | 'knowledge' | 'datasources' | 'repos' | 'expert
                   <div class="cloud-folder-row">
                     <label class="form-label-sm">{{ 'projectDetail.settings.folder' | transloco }}</label>
                     <a [href]="proj.cloud_storage_url" target="_blank" rel="noopener" class="cloud-folder-link">
-                      {{ proj.name }}
+                      {{ proj.name | projectName: proj.id }}
                       <app-icon size="xs">open_in_new</app-icon>
                     </a>
                   </div>

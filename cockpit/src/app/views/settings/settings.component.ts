@@ -8,6 +8,7 @@ import {
   OnInit,
   signal,
 } from '@angular/core';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { environment } from '../../core/environment';
 import { McpTokenService } from '../../core/services/mcp-token.service';
@@ -96,6 +97,7 @@ const EXPIRY_OPTIONS = [
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    ProjectNamePipe,
     SidebarToggleComponent,
     AppThemeToggleComponent,
     AppAccentToggleComponent,
@@ -1202,7 +1204,7 @@ const EXPIRY_OPTIONS = [
                       <option value="user">{{ 'settings.mcp.scopeUser' | transloco }}</option>
                       @for (p of projects(); track p.id) {
                         <option [value]="'project:' + p.id">
-                          {{ 'settings.mcp.scopeProjectPrefix' | transloco }} {{ p.name }}
+                          {{ 'settings.mcp.scopeProjectPrefix' | transloco }} {{ p.name | projectName: p.id }}
                         </option>
                       }
                       @if (userService.currentUser()?.is_admin) {

@@ -58,13 +58,14 @@ function sameKeys(a: readonly string[], b: readonly string[]): boolean {
 }
 
 /**
- * The full view, `/legion` (legion_view_on_the_new_chat_landing.md § Many
- * units, many projects; § The phone; WP4): the same legion as the New chat
- * screen, with every frame, 13 dots a frame, as many frames in a row as the
- * width holds, the page scrolling, the legend's "i" at the right end of the
- * title's row, and the counts the landing leaves out (per frame and in all). Reached
- * from the landing's `+N`, its ninth frame and a frame tapped on a touch
- * screen; no entry in the rail.
+ * The full view, `/settings/legion` (legion_view_on_the_new_chat_landing.md
+ * § Many units, many projects; § The phone; WP4): the same legion as the New
+ * chat screen, with every frame, 13 dots a frame, as many frames in a row as
+ * the width holds, the page scrolling, the legend's "i" at the right end of the
+ * title's row, and the counts the landing leaves out (per frame and in all).
+ * Listed for every user in the settings rail's Overview group, offered as a
+ * workbench panel, and reached from the landing's `+N`, its ninth frame and a
+ * frame tapped on a touch screen; `/legion` redirects here.
  *
  * Every frame has a List toggle: its list makes its own read
  * (`project=<key>&dots=200`), one 44 px row per unit, ending in "and N more"

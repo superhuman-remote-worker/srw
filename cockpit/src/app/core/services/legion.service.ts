@@ -1,10 +1,13 @@
 import {DOCUMENT, Injectable, OnDestroy, computed, effect, inject, signal, untracked} from '@angular/core';
 import {HttpClient, HttpErrorResponse, HttpParams} from '@angular/common/http';
+import {TranslocoService} from '@jsverse/transloco';
 import {Observable, Subscription, map} from 'rxjs';
 import {environment} from '../environment';
 import {isLegionRead, type LegionRead} from '../models/legion.model';
 import {type LegionDecision, legionDecision, readLegionMirror} from '../util/legion-switch';
+import {PERSONAL_PROJECT_LABEL_KEY, projectDisplayName} from '../util/project-display-name';
 import {SettingsService} from './settings.service';
+import {UserService} from './user.service';
 import {ViewModeService} from './view-mode.service';
 
 /** The read's query (`GET /api/me/legion`, § Data "Parameters"). */
@@ -20,7 +23,7 @@ export interface LegionReadParams {
 export interface LegionStartOptions extends LegionReadParams {
   /**
    * Follow the user's legion switch (default true, the New chat screen):
-   * no read while it is off or still undecided. The full view `/legion`
+   * no read while it is off or still undecided. The full view `/settings/legion`
    * passes false: the user asked for it.
    */
   followSwitch?: boolean;
@@ -29,7 +32,7 @@ export interface LegionStartOptions extends LegionReadParams {
 /** The New chat screen's read: nine places, nine dots a frame, the user's switch. */
 export const LANDING_LEGION_READ: Readonly<LegionStartOptions> = {frames: 9, dots: 9, followSwitch: true};
 
-/** The full view's read (`/legion`): every frame, 13 dots a frame, whatever the switch says. */
+/** The full view's read (`/settings/legion`): every frame, 13 dots a frame, whatever the switch says. */
 export const FULL_LEGION_READ: Readonly<LegionStartOptions> = {dots: 13, followSwitch: false};
 
 /**
@@ -67,7 +70,7 @@ export class LegionShapeError extends Error {
  * after an old server answered 404.
  *
  * Not provided in root: provide it in the consumer's `providers`, so it stops
- * with the consumer (the New chat screen, the `/legion` page), not only when
+ * with the consumer (the New chat screen, the `/settings/legion` page), not only when
  * the tab hides. The admin's view mode reaches the server through
  * `viewAsInterceptor`'s `X-Admin-View-As` header; this read never sends a
  * per-request override, or it would not follow the switch.
@@ -77,6 +80,8 @@ export class LegionService implements OnDestroy {
   private readonly http = inject(HttpClient);
   private readonly settings = inject(SettingsService);
   private readonly viewMode = inject(ViewModeService);
+  private readonly user = inject(UserService);
+  private readonly transloco = inject(TranslocoService);
   private readonly document = inject(DOCUMENT);
   private readonly baseUrl = environment.apiUrl;
 
@@ -141,9 +146,29 @@ export class LegionService implements OnDestroy {
     return this.http.get<unknown>(`${this.baseUrl}/me/legion`, {params: query}).pipe(
       map((body) => {
         if (!isLegionRead(body)) throw new LegionShapeError();
-        return body;
+        return this.withPersonalName(body);
       }),
     );
+  }
+
+  /**
+   * The caller's own personal project, under its generated name, is named
+   * "Personal project" as the read arrives (core/util/project-display-name.ts),
+   * so the frames' order, titles, cards and lists all say it. A language
+   * switch shows in the next read.
+   */
+  private withPersonalName(read: LegionRead): LegionRead {
+    const own = this.user.currentUser()?.default_project_id;
+    const label = this.transloco.translate(PERSONAL_PROJECT_LABEL_KEY);
+    if (!own || label === PERSONAL_PROJECT_LABEL_KEY) return read;
+    return {
+      ...read,
+      centuries: read.centuries.map((century) => {
+        if (century.project_name === null) return century;
+        const name = projectDisplayName(century.project_name, century.project_id, own, label);
+        return name === century.project_name ? century : {...century, project_name: name};
+      }),
+    };
   }
 
   ngOnDestroy(): void {

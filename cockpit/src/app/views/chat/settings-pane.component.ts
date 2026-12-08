@@ -10,6 +10,7 @@ import {
     signal,
     viewChild,
 } from '@angular/core';
+import {injectProjectName} from '../../core/pipes/project-name.pipe';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {forkJoin} from 'rxjs';
 import {AgentSettingsComponent} from '../agent-settings/agent-settings.component';
@@ -247,6 +248,7 @@ const LIVE_ATTACH_REFUSED_TYPES: ReadonlySet<string> = new Set([
     `,
 })
 export class SettingsPaneComponent {
+    private readonly projectNameOf = injectProjectName();
     readonly chat = inject(PersistentChatService);
     readonly capabilities = inject(CapabilitiesService);
     readonly runRecords = inject(RunRecordDownloadService);
@@ -639,7 +641,7 @@ export class SettingsPaneComponent {
         if (projectId) {
             this.api.getProject(projectId).subscribe((project) => {
                 if (current() && project) {
-                    this.projectLabel.set(project.name);
+                    this.projectLabel.set(this.projectNameOf(project.name, project.id));
                     this.projectPersonalMemoryOff.set(project.personal_memory_enabled === false);
                 }
             });

@@ -1,4 +1,5 @@
 import {ChangeDetectionStrategy, Component, inject, input, output, signal} from '@angular/core';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 
 import {Contact, ContactAddress, ContactChannel} from '../../core/models/api.model';
@@ -11,7 +12,7 @@ import {AppIconComponent} from '../../ui/icon';
   selector: 'app-contact-list',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [TranslocoPipe, AppBadgeComponent, AppButtonComponent, AppChipComponent, AppIconComponent],
+  imports: [ProjectNamePipe, TranslocoPipe, AppBadgeComponent, AppButtonComponent, AppChipComponent, AppIconComponent],
   template: `
     @for (contact of contacts(); track contact.id) {
       <div class="row" [class.row--open]="isExpanded(contact.id)">
@@ -66,7 +67,7 @@ import {AppIconComponent} from '../../ui/icon';
             @if (contact.projects.length) {
               <div class="detail__projects">
                 @for (p of contact.projects; track p.id) {
-                  <app-chip [selectable]="false" size="sm">{{ p.name }}</app-chip>
+                  <app-chip [selectable]="false" size="sm">{{ p.name | projectName: p.id }}</app-chip>
                 }
               </div>
             }

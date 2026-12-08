@@ -110,6 +110,9 @@ class InlineEditableTextStub {
   @Output() save = new EventEmitter<string>();
 }
 
+/** The signed-in user's own personal project (`default_project_id`). */
+const OWN_PERSONAL = 'proj-own-personal';
+
 function project(overrides: Partial<Project> = {}): Project {
   return {
     id: 'proj-1',
@@ -175,7 +178,7 @@ async function mount(api: ReturnType<typeof stubApi>, router = {navigate: vi.fn(
     ],
     providers: [
       {provide: ApiService, useValue: api},
-      {provide: UserService, useValue: {currentUserId: signal('user-1')}},
+      {provide: UserService, useValue: {currentUserId: signal('user-1'), currentUser: signal({id: 'user-1', default_project_id: OWN_PERSONAL})}},
       {provide: SessionService, useValue: {forceRefresh: vi.fn().mockResolvedValue(undefined)}},
       {provide: Router, useValue: router},
       // Stubbed so the specs do not depend on jsdom's matchMedia.
@@ -599,6 +602,22 @@ describe('ProjectListPageComponent — archived lifecycle', () => {
       fixture.nativeElement.querySelectorAll('.project-card .card-name app-inline-editable-text'),
     );
   }
+
+  it('names the user\'s own personal project "Personal project" while it has its generated name', async () => {
+    const own = project({id: OWN_PERSONAL, name: "Ada's Project", is_default: true, user_role: 'owner'});
+    const others = project({id: 'proj-bob', name: "Bob's Project", is_default: true});
+    const api = stubApi(undefined, [], {active: [own, others], archived: [project({id: OWN_PERSONAL, name: "Ada's Project", status: 'archived', is_default: true})]});
+    const fixture = await mount(api);
+    const values = fixture.debugElement
+      .queryAll((node) => node.componentInstance instanceof InlineEditableTextStub)
+      .map((node) => (node.componentInstance as InlineEditableTextStub).value);
+    expect(values).toEqual(['Personal project', "Bob's Project"]);
+
+    clickTab(fixture, 'archived');
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(cardNames(fixture)).toEqual(['Personal project']);
+  });
 
   it('offers no rename on an archived card, and still shows the name', async () => {
     // An archived project takes a status-only PATCH; a rename is refused whole

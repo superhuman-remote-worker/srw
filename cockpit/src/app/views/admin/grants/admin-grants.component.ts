@@ -1,4 +1,5 @@
 import {ChangeDetectionStrategy, Component, computed, inject, OnInit, signal} from '@angular/core';
+import {ProjectNamePipe} from '../../../core/pipes/project-name.pipe';
 import {FormsModule} from '@angular/forms';
 import {SidebarToggleComponent} from '../../../shell/sidebar-toggle/sidebar-toggle.component';
 import {AdminGrantsService, ScopeKind} from '../../../core/services/admin-grants.service';
@@ -64,7 +65,7 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
   selector: 'app-admin-grants',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [FormsModule, SidebarToggleComponent, TranslocoPipe, RouterLink, AppMultiSelectComponent, AppButtonComponent],
+  imports: [ProjectNamePipe, FormsModule, SidebarToggleComponent, TranslocoPipe, RouterLink, AppMultiSelectComponent, AppButtonComponent],
   template: `
     <div class="admin-page">
       <div class="admin-container">
@@ -131,7 +132,7 @@ function sameIds(a: readonly string[], b: readonly string[]): boolean {
                 <select [ngModel]="scopeId()" (ngModelChange)="onScopeId($event)">
                   <option [ngValue]="null">— select —</option>
                   @for (p of projects(); track p.id) {
-                    <option [ngValue]="p.id">{{ p.name }}</option>
+                    <option [ngValue]="p.id">{{ p.name | projectName: p.id }}</option>
                   }
                 </select>
               </label>

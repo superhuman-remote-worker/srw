@@ -25,7 +25,7 @@ export const FRAME_LIST_DOTS = 200;
 export const FRAME_SCROLL_MARGIN_PX = 16;
 
 /**
- * The frame a `/legion?project=` link names: a project id (lower case) or
+ * The frame a `/settings/legion?project=` link names: a project id (lower case) or
  * `none` for "No project". Anything else is ignored, so a crafted value
  * never reaches the read's query.
  */

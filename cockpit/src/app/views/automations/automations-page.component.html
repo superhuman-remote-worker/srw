@@ -90,7 +90,8 @@
               <app-select [value]="ed.projectId ?? ''" (changed)="onProjectChange($event || null)">
                 <option value="">{{ 'automations.editor.noProject' | transloco }}</option>
                 @for (project of projectChoices(); track project.id) {
-                  <option [value]="project.id">{{ project.name }}@if (project.is_default) { {{ 'automations.editor.projectPersonal' | transloco }}}</option>
+                  @let shown = project.name | projectName: project.id;
+                  <option [value]="project.id">{{ shown }}@if (project.is_default && shown === project.name) { {{ 'automations.editor.projectPersonal' | transloco }}}</option>
                 }
                 @if (unlistedProjectId(); as id) {
                   <option [value]="id">{{ projectName(id) ?? ('automations.list.projectFilter.fallbackName' | transloco) }}</option>

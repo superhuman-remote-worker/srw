@@ -20,7 +20,7 @@ test.describe('a phone', () => {
     await expect(research).toBeVisible();
     await research.tap();
 
-    await expect(page).toHaveURL(new RegExp(`/legion\\?project=${PROJECT.research}$`));
+    await expect(page).toHaveURL(new RegExp(`/settings/legion\\?project=${PROJECT.research}$`));
     const frame = page.locator(`app-legion [data-frame="${PROJECT.research}"]`);
     const list = frame.locator('.frame-list');
     await expect(list.locator('.list-row').first()).toBeVisible();

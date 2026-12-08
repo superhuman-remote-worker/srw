@@ -1,4 +1,5 @@
 import {Component, computed, effect, inject, OnInit, signal} from '@angular/core';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {Router} from '@angular/router';
 import {ApiService} from '../../core/services/api.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
@@ -26,6 +27,7 @@ function errorDetail(err: unknown): string {
   selector: 'app-project-list-page',
   standalone: true,
   imports: [
+    ProjectNamePipe,
     SidebarToggleComponent,
     TranslocoPipe,
     AppSpinnerComponent,
@@ -209,10 +211,10 @@ function errorDetail(err: unknown): string {
                          rename is refused whole. The name stays readable; the
                          control that could only ever fail is not offered.
                          Unarchive (below) is the way back to editing it. -->
-                    {{ project.name }}
+                    {{ project.name | projectName: project.id }}
                   } @else {
                     <app-inline-editable-text
-                      [value]="project.name"
+                      [value]="project.name | projectName: project.id"
                       [ariaLabel]="'common.rename' | transloco"
                       (save)="onRenameProject(project, $event)"
                     />

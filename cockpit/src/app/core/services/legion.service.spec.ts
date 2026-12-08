@@ -9,7 +9,9 @@ import type {UserSettings} from '../models/api.model';
 import type {PreferencesLoad} from '../util/legion-switch';
 import {LEGION_VIEW_MIRROR_KEY} from '../util/legion-switch';
 import {FULL_LEGION_READ, LANDING_LEGION_READ, LEGION_JITTER_MS, LEGION_REFRESH_MS, LegionService} from './legion.service';
+import {TranslocoService} from '@jsverse/transloco';
 import {SettingsService} from './settings.service';
+import {UserService} from './user.service';
 import {ViewModeService, type ViewMode} from './view-mode.service';
 
 /**
@@ -28,7 +30,15 @@ function setVisibility(state: DocumentVisibilityState): void {
   document.dispatchEvent(new Event('visibilitychange'));
 }
 
-function harness(opts: {load?: PreferencesLoad; prefs?: UserSettings; answer?: () => Observable<unknown>} = {}) {
+/** The signed-in user (their personal project, if any) and the label's language. */
+function people(ownDefaultProjectId: string | null = null) {
+  return [
+    {provide: UserService, useValue: {currentUser: signal(ownDefaultProjectId ? {default_project_id: ownDefaultProjectId} : null)}},
+    {provide: TranslocoService, useValue: {translate: (key: string) => (key === 'projects.personalName' ? 'Personal project' : key)}},
+  ];
+}
+
+function harness(opts: {load?: PreferencesLoad; prefs?: UserSettings; answer?: () => Observable<unknown>; ownDefault?: string} = {}) {
   const http = {get: vi.fn((_url: string, _options?: {params?: HttpParams}) => (opts.answer ?? (() => of(READ)))())};
   const settings = {
     preferences: signal<UserSettings>(opts.prefs ?? {}),
@@ -41,6 +51,7 @@ function harness(opts: {load?: PreferencesLoad; prefs?: UserSettings; answer?: (
       {provide: HttpClient, useValue: http},
       {provide: SettingsService, useValue: settings},
       {provide: ViewModeService, useValue: viewMode},
+      ...people(opts.ownDefault),
     ],
   });
   const service = TestBed.inject(LegionService);
@@ -222,6 +233,7 @@ describe('LegionService', () => {
         {provide: HttpClient, useValue: http},
         {provide: SettingsService, useValue: {preferences: signal<UserSettings>({}), preferencesLoad: signal<PreferencesLoad>('answered')}},
         {provide: ViewModeService, useValue: {effectiveMode: signal<ViewMode>('all')}},
+        ...people(),
       ],
     });
     // The consumer's own injector, as a component's `providers` gives it.
@@ -365,5 +377,33 @@ describe('LegionService', () => {
     expect(options?.params?.get('dots')).toBe('200');
     await vi.advanceTimersByTimeAsync(ONE_TICK * 2);
     expect(http.get).toHaveBeenCalledTimes(1);
+  });
+
+  describe('the caller\'s own personal project', () => {
+    const ADA = '22222222-2222-4222-8222-000000000005';
+    const PLATFORM = '22222222-2222-4222-8222-000000000001';
+    const names = (read: LegionRead | null) => read?.centuries.map((c) => c.project_name);
+
+    it('reads "Personal project" under its generated name; another user\'s keeps its name', () => {
+      const {service} = harness({ownDefault: ADA});
+      service.start(LANDING_LEGION_READ);
+      TestBed.tick();
+      expect(names(service.read())).toEqual(['Research', 'Ops', 'Platform', 'Personal project', null, "Bob's Project"]);
+      expect(READ.centuries[3].project_name).toBe("Ada's Project");
+    });
+
+    it('is named so in a frame\'s own list too', () => {
+      const {service} = harness({ownDefault: ADA.toUpperCase()});
+      const seen: LegionRead[] = [];
+      service.get({project: ADA, dots: 200}).subscribe((read) => seen.push(read));
+      expect(names(seen[0])).toContain('Personal project');
+    });
+
+    it('keeps a name its owner chose', () => {
+      const {service} = harness({ownDefault: PLATFORM});
+      service.start(LANDING_LEGION_READ);
+      TestBed.tick();
+      expect(names(service.read())).toEqual(names(READ));
+    });
   });
 });

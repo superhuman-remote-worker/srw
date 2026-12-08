@@ -150,8 +150,8 @@ test.describe('the New chat screen', () => {
 });
 
 test.describe('the full view', () => {
-  test('/legion draws every frame under its totals, the legend over it, and never scrolls sideways', async ({page}) => {
-    await open(page, {path: '/legion'});
+  test('/settings/legion draws every frame under its totals, the legend over it, and never scrolls sideways', async ({page}) => {
+    await open(page, {path: '/settings/legion'});
     const grid = page.locator('app-legion [role="grid"]');
     await expect(grid).toBeVisible();
     await settle(page);

@@ -7,6 +7,7 @@ import {
   signal,
   viewChild,
 } from '@angular/core';
+import {ProjectNamePipe, injectProjectName} from '../../core/pipes/project-name.pipe';
 import {ActivatedRoute, Router, RouterLink} from '@angular/router';
 import {DatePipe} from '@angular/common';
 import {FormsModule} from '@angular/forms';
@@ -128,6 +129,7 @@ export function mayEditAutomation(
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [
+    ProjectNamePipe,
     DatePipe,
     FormsModule,
     RouterLink,
@@ -155,6 +157,7 @@ export class AutomationsPageComponent implements OnInit {
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
   private readonly transloco = inject(TranslocoService);
+  private readonly projectNameOf = injectProjectName();
   private readonly users = inject(UserService);
   private readonly viewMode = inject(ViewModeService);
 
@@ -320,8 +323,9 @@ export class AutomationsPageComponent implements OnInit {
   /** A project's name, or null when neither the loaded list nor the
    *  ?project= filter knows it (an archived project, say). */
   projectName(id: string): string | null {
-    return this.projects().find((p) => p.id === id)?.name
+    const name = this.projects().find((p) => p.id === id)?.name
       ?? (id === this.projectFilter() ? this.projectFilterName() : null);
+    return this.projectNameOf(name, id) ?? null;
   }
 
   /** Active project filter (from ?project=<uuid>). null when unscoped. */

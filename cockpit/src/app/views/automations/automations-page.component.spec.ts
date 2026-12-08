@@ -1,4 +1,5 @@
 import {afterEach, beforeAll, describe, expect, it, vi} from 'vitest';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {readFileSync} from 'node:fs';
 import {TestBed} from '@angular/core/testing';
 import {DatePipe} from '@angular/common';
@@ -753,7 +754,7 @@ describe('live automation rendering', () => {
     TestBed.overrideComponent(AutomationsPageComponent, {set: {
       template: readFileSync('src/app/views/automations/automations-page.component.html', 'utf8'),
       templateUrl: undefined, styles: [], styleUrl: undefined, styleUrls: [],
-      imports: [DatePipe, TranslocoPipe, RouterLink], schemas: [CUSTOM_ELEMENTS_SCHEMA],
+      imports: [DatePipe, TranslocoPipe, RouterLink, ProjectNamePipe], schemas: [CUSTOM_ELEMENTS_SCHEMA],
     }});
     const fixture = TestBed.createComponent(AutomationsPageComponent);
     fixture.detectChanges();
@@ -1054,7 +1055,7 @@ describe('a linked automation, rendered', () => {
     TestBed.overrideComponent(AutomationsPageComponent, {set: {
       template: readFileSync('src/app/views/automations/automations-page.component.html', 'utf8'),
       templateUrl: undefined, styles: [], styleUrl: undefined, styleUrls: [],
-      imports: [DatePipe, TranslocoPipe, RouterLink], schemas: [CUSTOM_ELEMENTS_SCHEMA],
+      imports: [DatePipe, TranslocoPipe, RouterLink, ProjectNamePipe], schemas: [CUSTOM_ELEMENTS_SCHEMA],
     }});
     const fixture = TestBed.createComponent(AutomationsPageComponent);
     fixture.detectChanges();

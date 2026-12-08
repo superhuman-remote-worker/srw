@@ -183,6 +183,7 @@ async function answerApi(req, res, method, pathname, query) {
         is_approved: true,
         can_use_vm: false,
         created_at: '2026-01-01T00:00:00Z',
+        default_project_id: DEFAULT_PROJECT_ID,
       },
     });
   }

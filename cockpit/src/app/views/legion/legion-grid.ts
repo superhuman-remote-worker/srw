@@ -131,7 +131,7 @@ export function officerTarget(officer: LegionOfficer, century: LegionCentury): L
 
 /** The full view at one frame: `+N`, and a frame tapped on a touch screen. */
 export function frameLegionTarget(century: Pick<LegionCentury, 'project_id'>): LegionTarget {
-  return {commands: ['/legion'], queryParams: {project: centuryKey(century)}};
+  return {commands: ['/settings/legion'], queryParams: {project: centuryKey(century)}};
 }
 
 /** The cells whose unit or officer has a ring, across the whole read. */
