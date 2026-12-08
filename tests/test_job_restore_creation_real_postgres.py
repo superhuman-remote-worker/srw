@@ -889,6 +889,7 @@ async def test_a_custom_image_that_cannot_be_pulled_is_counted_on_each_pass(
 ):
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
     w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
     pods_start_as(w, "Pending")
     message = (
         "Workspace image registry.example/team/workspace:7 could not be "
@@ -931,16 +932,108 @@ async def test_a_custom_image_that_cannot_be_pulled_is_counted_on_each_pass(
     restore = row["context"]["workspace_restore"]
     assert (restore["attempts"], restore["held"]) == (2, True)
     assert restore["last_error"] == NOT_CREATED
-    assert row["context"]["workspace_container"]["error"] == message
     assert row["status"] == "pending_review"
     assert w.restore.created == [created]
     assert w.provisioner._core_api.create_namespaced_pod.call_count == 2
     assert waits == [created, created]
     assert extract.calls == []
-    # The same reservation, still open: each pass re-entered it.
-    [still_open] = await restore_reservations(db, w)
-    assert still_open["id"] == reservation["id"]
-    assert still_open["settled_at"] is None
+    # The same reservation: each pass re-entered it. The hold gave its Pod
+    # back, which cancelled it.
+    [given_back] = await restore_reservations(db, w)
+    assert given_back["id"] == reservation["id"]
+    assert given_back["cancel_requested_at"] is not None
+    assert w.restore.deleted == [created]
+    assert "pod" not in w.cluster.resources
+    workspace = row["context"]["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert workspace["_runtime_incarnation"] == created
+
+
+@pytest.mark.asyncio
+async def test_a_held_pull_failure_gives_its_pod_back(db, monkeypatch, caplog):
+    # A creation whose image cannot be pulled never settles: no restore work
+    # is ever claimed. At the hold its Pod is given back at once, and the
+    # cleanup cancels the creation's open reservation.
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
+    w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
+    start_running = pods_start_slowly(w, monkeypatch)
+    real_wait = w.provisioner._wait_for_ready
+    pulls = SimpleNamespace(fail=True)
+
+    async def wait_for_ready(pod_name, **kwargs):
+        if not pulls.fail:
+            return await real_wait(pod_name, **kwargs)
+        raise WorkspaceImagePullError("ErrImagePull (manifest unknown)")
+
+    monkeypatch.setattr(w.provisioner, "_wait_for_ready", wait_for_ready)
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+
+    # Below the limit the Pod stays, bound to the open reservation.
+    assert await wake(db, w, service, inline=True) == WakeResult(WakeState.WAKING)
+    [pulling] = w.restore.created
+    [reservation] = await restore_reservations(db, w)
+    assert (reservation["settled_at"], reservation["cancel_requested_at"]) == (
+        None,
+        None,
+    )
+    assert str(reservation["runtime_incarnation"]) == pulling
+    assert w.restore.deleted == []
+    assert await cleanup_intents_of(db, w, pulling) == []
+
+    assert await wake(db, w, service, inline=True) == WakeResult(
+        WakeState.HELD, NOT_CREATED
+    )
+
+    restore = await restore_record(db, w)
+    assert (restore["attempts"], restore["held"]) == (2, True)
+    # Deleted with its own UID as the precondition (the fake asserts it),
+    # gone once its finalizer was released.
+    assert w.restore.deleted == [pulling]
+    assert "pod" not in w.cluster.resources
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert workspace["_runtime_incarnation"] == pulling
+    [retirement] = await cleanup_intents_of(db, w, pulling)
+    assert (retirement["target_disposition"], retirement["result_kind"]) == (
+        "suspended",
+        "settled",
+    )
+    assert retirement["snapshot_restore_required"] is True
+    [cancelled] = await restore_reservations(db, w)
+    assert cancelled["id"] == reservation["id"]
+    assert cancelled["cancel_requested_at"] is not None
+    assert cancelled["restore_work_claimed_by"] is None
+    assert extract.calls == []
+    assert (await job_row(db, w.job_id))["status"] == "pending_review"
+
+    # Pulls work again: a retry of the held restore starts from the
+    # given-back Pod's suspension and restores into a new Pod. The cancelled
+    # reservation cannot be followed back to the release, so it has no
+    # expected checksum, and says so.
+    pulls.fail = False
+    start_running()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger=suspension_module.__name__):
+        assert await wake(db, w, service, retry_held=True, inline=True) == WakeResult(
+            WakeState.WAKING
+        )
+
+    [_, restored] = w.restore.created
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("ready", False)
+    assert workspace["_runtime_incarnation"] == restored != pulling
+    [call] = extract.calls
+    assert call["expected_checksum_sha256"] is None
+    assert [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == suspension_module.__name__ and r.levelno >= logging.WARNING
+    ] == [
+        f"The restore of job {w.job_id} cannot follow a cancelled restore back "
+        "to its released archive; it is restored without the release's checksum"
+    ]
 
 
 # =============================================================================
