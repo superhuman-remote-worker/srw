@@ -174,8 +174,8 @@ default is Container for jobs and Virtual for sessions; an operator can change i
 | **None** | Chat with no workspace | No workspace file, shell, direct browser, git, or repository tools. Web research, databases, and knowledge may still work when independently configured and attached. |
 | **VM** | A full per-session virtual machine for work that needs VM isolation or sudo/root access | Per-session opt-in only; never a saved default. Requires the `vm_workspace` grant, operator enablement, and an available VM provisioner. On a VM running on the same cluster as SRW, the Canvas and the shared browser work as on a Container (saving Canvas files needs the server's VM remote operations; otherwise they are view-only); over a tailnet they do not. |
 
-A running session's **Session settings** panel (in the chat header's **More
-actions** (⋮) menu, or behind the model or permission-mode badge) shows
+A running session's **Session settings** panel (**Settings** in the chat
+header, or behind the model or permission-mode badge) shows
 **Workspace** in its main **Settings** tab. A running Virtual session can
 upgrade to a VM when its owner has
 the `vm_workspace` grant and VMs are enabled: choose **VM**, then confirm

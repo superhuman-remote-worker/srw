@@ -30,6 +30,11 @@ Nextcloud project's cloud folder can be attached at the **Protected** access lev
 which stages the agent's changes to it for review; the level is chosen at
 creation. Use the focused protected-cloud guide before relying on it.
 
+A new chat (**New chat** in the rail) starts a session too: type and send,
+and the session starts with the defaults. **Settings** in a new chat's header
+opens the same **New Session** form and carries the typed text into the
+session it creates.
+
 ## What the session agent can do
 
 Treat the list below as possible session capabilities, not proof of what this
@@ -125,21 +130,34 @@ deployment authorization.
   are saved on this device and apply to every session.
 - **Header**: the model and permission-mode badges (each opens **Session
   settings**), the **Canvas** and shared-browser buttons when the session
-  offers them, **Disconnect**, and a **More actions** (⋮) menu. That menu
-  always holds **Copy session ID** and **Session settings** (including the
-  live workspace and tool controls); it adds **Citations**
-  once anything is cited, **Files** only when the session has a session folder
-  in the cloud, and **Git**, **IDE**, or **SSH** when the workspace provides
-  them. A session without a session folder has no **Files** entry anywhere.
+  offers them, **Settings**, a **More actions** (⋮) menu, and
+  **Disconnect**. **Settings** opens **Session settings** (including the
+  live workspace and tool controls); when the header is short of room it
+  shows only its icon, with the tooltip "Session settings". The menu always
+  holds **Copy session ID**; it adds **Citations** once anything is cited,
+  **Files** only when the session has a session folder in the cloud, and
+  **Git**, **IDE**, or **SSH** when the workspace provides them. A session
+  without a session folder has no **Files** entry anywhere.
+- **New chat screen**: above the message box, the user's legion shows their
+  work at a glance. Each project is a frame with its officer alone in the
+  first row; each job and automation of the user's projects and each of
+  their own sessions is a dot in the colour of its model, and a ring marks
+  one that is working or waiting for the user. Hovering over or focusing a
+  dot names it, clicking opens it, and the round **i** button names the
+  colours. **+N** and the **All projects** frame open the whole legion,
+  where each project has a **List**. **Settings → General → New chat
+  screen** (**Show your legion**) turns it off for the account and shows
+  starter prompts instead. Administrators choose model colours in
+  **Settings → Models → Catalog**.
 - **Downloads**: a workspace file link the agent writes in chat downloads that
   file when tapped; the Canvas toolbar has **Download** for the presented
   file.
 
 ## Change this session while keeping the conversation
 
-1. While connected, open the chat header's **More actions** (⋮) menu and
-   choose **Session settings**, or click the model or permission-mode badge
-   in the header. **Session settings** opens beside the conversation.
+1. While connected, choose **Settings** in the chat header, or click the
+   model or permission-mode badge in the header. **Session settings** opens
+   beside the conversation.
 2. In its **Settings** tab, change **Workspace**, permission mode, narration,
    model, temperature, or the model's supported reasoning level. The **Tools**
    and **Connectors** sections are in the same tab. The live pane has no

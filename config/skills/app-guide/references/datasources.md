@@ -128,10 +128,10 @@ attachment are separate steps:
    the focused `datasources-email` or `datasources-okf` guide for those types.
    Keep passwords, tokens, and keys in the connector's credential controls.
 2. Return to the connected session and open **Session settings →
-   Connectors** (**Session settings** is in the chat header's **More actions**
-   (⋮) menu). Select
-   the eligible connector for this conversation. If the list fails to load,
-   use **Retry**; an empty or failed list is not proof that a type is unsupported.
+   Connectors** (**Settings** in the chat header opens **Session
+   settings**). Select the eligible connector for this conversation. If the
+   list fails to load, use **Retry**; an empty or failed list is not proof
+   that a type is unsupported.
 3. Changes apply automatically from the next response. Read any error, then
    send the agent a follow-up so it can check its newly bound tools and try
    the operation. An attachment alone is not proof that the service is ready.
