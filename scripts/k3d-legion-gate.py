@@ -84,7 +84,7 @@ LOCAL_NAMESPACE = "srw"
 BASE_URL = "https://localhost"
 _GATE_ID = re.compile(r"^lvg-[0-9a-f]{8}$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,120}$")
-DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
+DEFAULT_MODEL = "openrouter/deepseek/deepseek-v4.1-flash"
 PAT_SCOPES = (
     "jobs:read",
     "jobs:write",
@@ -191,7 +191,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--namespace", default=LOCAL_NAMESPACE)
     p.add_argument("--admin-user", default="test")
     p.add_argument("--admin-password", default="srw-k3d-dev-test")
-    p.add_argument("--model", default=DEFAULT_MODEL, help="a cheap enabled model")
+    p.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help="the model_id (not the label) of a cheap enabled chat model",
+    )
     p.add_argument("--gate-id", default="")
     p.add_argument(
         "--shots", default="", help="screenshot folder (default: a new temp dir)"
@@ -256,6 +260,9 @@ class Gate:
         self.people: dict[str, dict[str, str]] = {}
         self.shared: str = ""
         self.admin: str = ""
+        self.granted = False
+        # Every admin token minted in this run: a caller may hold an older one.
+        self.admin_tokens: set[str] = set()
         self.admin_id: str = ""
         #: The admin's preferences as setup() read them; None until then,
         #: and cleanup restores nothing it never read.
@@ -306,7 +313,23 @@ class Gate:
         headers: dict[str, str] | None = None,
     ) -> tuple[int, Any]:
         """One API call. A body that is not JSON comes back as
-        ``("<non-JSON>", text)`` in place of the parsed body."""
+        ``("<non-JSON>", text)`` in place of the parsed body. The admin's
+        Keycloak token lives minutes, shorter than a run: a 401 on it mints
+        a new one and tries once more."""
+        status, answer = self._call_once(token, method, path, body, headers)
+        if status == 401 and token and token in self.admin_tokens:
+            self.admin = self.admin_token()
+            status, answer = self._call_once(self.admin, method, path, body, headers)
+        return status, answer
+
+    def _call_once(
+        self,
+        token: str,
+        method: str,
+        path: str,
+        body: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, Any]:
         data = json.dumps(body).encode() if body is not None else None
         request = urllib.request.Request(
             BASE_URL + path,
@@ -347,9 +370,11 @@ class Gate:
         spec = importlib.util.spec_from_file_location("k3d_gate_oauth", script)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        return module.access_token(
+        token = module.access_token(
             self.args.admin_user, self.args.admin_password, kubectl=self.kubectl
         )
+        self.admin_tokens.add(token)
+        return token
 
     def make_person(self, tag: str) -> dict[str, str]:
         person = {
@@ -357,8 +382,13 @@ class Gate:
             "project": str(uuid.uuid4()),
             "name": f"{self.gate_id}-{tag}",
             "token": "ak_" + secrets.token_urlsafe(32),
+            # The officer routes take a token only with the ``admin`` scope
+            # (pat=admin in the endpoint inventory). A second token keeps it
+            # off the one whose reads are under test.
+            "officer_token": "ak_" + secrets.token_urlsafe(32),
         }
         digest = hashlib.sha256(person["token"].encode()).hexdigest()
+        officer_digest = hashlib.sha256(person["officer_token"].encode()).hexdigest()
         scopes = "ARRAY[" + ",".join(sql_literal(s) for s in PAT_SCOPES) + "]::text[]"
         lit = sql_literal
         self.psql(
@@ -369,7 +399,8 @@ class Gate:
             f"INSERT INTO project_members (project_id, user_id, role) VALUES ({lit(person['project'])}, {lit(person['id'])}, 'owner');\n"
             f"INSERT INTO project_officers (project_id) VALUES ({lit(person['project'])}) ON CONFLICT (project_id) DO NOTHING;\n"
             "INSERT INTO auth_tokens (user_id, name, token_hash, token_prefix, kind, scope, scopes, expires_at) VALUES "
-            f"({lit(person['id'])}, {lit(person['name'])}, {lit(digest)}, 'ak_gate', 'api', 'user', {scopes}, now() + interval '3 hours');\n"
+            f"({lit(person['id'])}, {lit(person['name'])}, {lit(digest)}, 'ak_gate', 'api', 'user', {scopes}, now() + interval '3 hours'),\n"
+            f"({lit(person['id'])}, {lit(person['name'] + '-officer')}, {lit(officer_digest)}, 'ak_gate', 'api', 'user', ARRAY['admin']::text[], now() + interval '3 hours');\n"
             "COMMIT;\n"
         )
         return person
@@ -559,13 +590,24 @@ class Gate:
             self.sessions[label] = thread
 
         # Officers: commissioned on S (awake during his first wake) and on
-        # U's project, then held.
+        # U's project, then held. Commissioning asks for the
+        # unattended_operations grant; the admin gives it to U for the run.
+        status, body = self.call(
+            self.admin,
+            "PUT",
+            f"/api/admin/grants/user/{U['id']}/unattended_operations",
+            {"value_json": True},
+        )
+        self.granted = status == 200
+        self.check(
+            "seed: U is granted unattended_operations", self.granted, f"{status} {body}"
+        )
         for label, project in (("awake", self.shared), ("held", U["project"])):
             status, body = self.call(
-                U["token"],
+                U["officer_token"],
                 "POST",
                 f"/api/projects/{project}/officer/commission",
-                {"llm": {"model": self.args.model}},
+                {"brain": {"model": self.args.model}},
             )
             self.check(
                 f"seed: the {label} officer is commissioned",
@@ -574,7 +616,7 @@ class Gate:
             )
             self.officers[label] = project
         status, body = self.call(
-            U["token"],
+            U["officer_token"],
             "POST",
             f"/api/projects/{U['project']}/officer/hold",
             {"note": self.gate_id},
@@ -670,10 +712,12 @@ class Gate:
         # admin with X-Admin-View-As: user) the Jobs list refuses with 403 a
         # project filter naming a project the caller cannot see (another
         # member's personal project), and such a project adds nothing.
+        # No status filter: the Jobs list refuses ``waiting_for_reply`` as one
+        # (422), so the oracle reads every job of the project and keeps the
+        # live ones itself.
         ids: set[str] = set()
         for project in sorted(self.projects()):
-            query = [("status", s) for s in LIVE_JOB_STATUSES]
-            query.append(("project_id", project))
+            query = [("project_id", project)]
             offset = 0
             while True:
                 path = "/api/jobs?" + urllib.parse.urlencode(
@@ -928,8 +972,10 @@ class Gate:
         lane = self.psql(
             f"SELECT COALESCE(execution_lane::text, '') FROM threads WHERE id = {sql_literal(thread)}"
         )
-        self.check(
-            "end: the session to End is on the pinned lane", lane == "pinned", lane
+        # The orchestrator picks the lane (a client cannot); End must work on
+        # either, so the lane is recorded, not required.
+        print(
+            f"end: the session to End runs on the {lane or 'unknown'} lane", flush=True
         )
         # Its turn has ended and the legion shows it: resting.
         look: tuple[Any, Any] = (None, None)
@@ -1080,9 +1126,25 @@ class Gate:
                                     f'app-legion [data-frame="{self.shared}"]'
                                 )
                                 frame.locator(".frame-list").wait_for(timeout=60_000)
+                                # The list reads its own rows: wait for them,
+                                # and keep the picture of a miss as it was.
+                                try:
+                                    frame.locator(".list-row").first.wait_for(
+                                        timeout=15_000
+                                    )
+                                except Exception:  # noqa: BLE001 - a miss is the FAIL below
+                                    page.screenshot(
+                                        path=str(self.shots / f"{label}-list-miss.png")
+                                    )
                                 self.check(
                                     f"browser {label}: /legion?project=S opens S's list",
                                     frame.locator(".list-row").count() > 0,
+                                    {
+                                        "frames": page.locator(
+                                            "app-legion [data-frame]"
+                                        ).count(),
+                                        "lists": page.locator(".frame-list").count(),
+                                    },
                                 )
                                 page.screenshot(
                                     path=str(self.shots / f"{label}-full.png")
@@ -1203,23 +1265,40 @@ class Gate:
             quietly(
                 f"decommission the officer of {project}",
                 lambda p=project: answered(
-                    U["token"],
+                    U["officer_token"],
                     "POST",
                     f"/api/projects/{p}/officer/decommission",
                     {"force": True},
                 ),
             )
+
+        def delete_session(thread: str) -> None:
+            # A permanent delete waits for the session's final-memory
+            # extraction: the server answers 409 until it has settled.
+            path = f"/api/persistent/threads/{thread}?force=true&permanent=true"
+            deadline = time.time() + 180
+            while True:
+                status, answer = self.call(U["token"], "DELETE", path)
+                if status < 400:
+                    return
+                pending = status == 409 and "still pending" in str(answer)
+                if not pending or time.time() > deadline:
+                    raise RuntimeError(f"{status} {answer}")
+                time.sleep(5)
+
         for label in ("mid-turn", "to-end"):
             thread = self.sessions.get(label)
             if thread and U:
-                quietly(
-                    f"delete session {thread}",
-                    lambda t=thread: answered(
-                        U["token"],
-                        "DELETE",
-                        f"/api/persistent/threads/{t}?force=true&permanent=true",
-                    ),
-                )
+                quietly(f"delete session {thread}", lambda t=thread: delete_session(t))
+        if self.granted and U:
+            quietly(
+                "take back U's unattended_operations grant",
+                lambda: answered(
+                    self.admin,
+                    "DELETE",
+                    f"/api/admin/grants/user/{U['id']}/unattended_operations",
+                ),
+            )
         for job in self.jobs.values():
             # A job that has finished refuses its cancel; the delete that
             # follows is the step that counts.
@@ -1263,15 +1342,16 @@ class Gate:
                 )
             )
         if self.sql_threads:
+            # With the triggers off, as they were made: the pinned-thread
+            # delete guard asks for a retirement these rows never had.
             ids = ",".join(lit(t) for t in self.sql_threads)
             statements.append(
                 (
-                    "delete the SQL sessions' journal",
-                    f"DELETE FROM thread_events WHERE thread_id IN ({ids});",
+                    "delete the SQL sessions and their journal",
+                    "BEGIN;\nSET LOCAL session_replication_role = replica;\n"
+                    f"DELETE FROM thread_events WHERE thread_id IN ({ids});\n"
+                    f"DELETE FROM threads WHERE id IN ({ids});\nCOMMIT;",
                 )
-            )
-            statements.append(
-                ("delete the SQL sessions", f"DELETE FROM threads WHERE id IN ({ids});")
             )
         if self.shared and self.admin_id:
             statements.append(
