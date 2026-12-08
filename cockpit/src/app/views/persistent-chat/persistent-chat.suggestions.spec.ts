@@ -82,9 +82,10 @@ describe('suggestions.json', () => {
   it('keeps chip text within the length the layout lane can fit, in both languages', () => {
     // German runs 20-55% longer than English here and is what the layout lane
     // measures (Ruling T34-1). 45 is an empirical tripwire, not a proof: the real
-    // check is `npm run test:e2e:empty-state`, which asserts zero overflow at
-    // 412x915. This exists so a too-long string fails in seconds with a clear
-    // message instead of reddening the slow lane.
+    // check is `npm run test:e2e:legion`, whose switch-off case asserts that no
+    // chip is clipped and every chip is on screen from 375x667 to 1440x900, in
+    // English and German. This exists so a too-long string fails in seconds
+    // with a clear message instead of reddening the slow lane.
     const MAX_CHIP_CHARS = 45;
     for (const s of suggestions) {
       expect(s.en.length, `en too long: "${s.en}"`).toBeLessThanOrEqual(MAX_CHIP_CHARS);

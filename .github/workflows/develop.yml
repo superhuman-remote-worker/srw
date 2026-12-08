@@ -894,9 +894,11 @@ jobs:
 
           # The srw command-line client: its Go tests and what a release
           # ships. The route inventory is an input too: the client's route
-          # table is checked against it.
+          # table is checked against it. So is the legion read's wire
+          # fixture under cockpit/: `srw legion`'s Go tests read it.
           if git diff --name-only "$BASE" HEAD -- 'cli/' 'policy/endpoint_inventory.txt' \
             'scripts/release/build_cli.sh' 'scripts/install-cli.sh' 'docs/cli-reference.md' \
+            'cockpit/src/app/core/models/fixtures/legion.json' \
             '.github/workflows/develop.yml' | grep -q .; then
             echo "cli=true" >> "$GITHUB_OUTPUT"
           else
@@ -1459,6 +1461,7 @@ jobs:
         gate:
           - canvas
           - cloud-review
+          - legion
     steps:
       - uses: actions/checkout@v4
         with:
