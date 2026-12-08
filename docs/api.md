@@ -170,6 +170,18 @@ on, a container workspace reports `{"state": …, "since": …, "reason_code": �
 The job keeps its own status in each of these states: a job in
 `pending_review` whose workspace is asleep is still in `pending_review`.
 
+`GET /api/jobs/{id}` and the job list also say where the job's workspace last
+came from. `workspace_restored_from` is `"snapshot"` when the workspace was
+brought back from its saved files, and `"git"` when it was rebuilt from the
+job's Git repository; files that were never committed are missing then.
+`workspace_restored_at` is the UTC time of that. Both are `null` for a job
+whose workspace was never brought back, or was kept as it was.
+
+`GET /api/jobs/{id}/ide`, the status of a job's Web IDE, carries
+`"git_fallback": true` when the IDE was opened from the Git repository and
+not from the job's saved files. The field is absent otherwise. A personal
+access token needs `jobs:write` for this request.
+
 `GET /api/persistent/threads` and `GET /api/persistent/threads/{id}` return
 `container_lifecycle` for a session whose workspace is a container pod that
 idle release can put to sleep. It has the shape of `workspace_lifecycle`.

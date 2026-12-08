@@ -578,6 +578,97 @@ the index, from `src/orchestrator/database/migrations/app/` in the SRW source
 at your release's tag. Neither statement may run inside a transaction. At its
 next start the orchestrator finds the index and records the migration as done.
 
+## A workspace does not go to sleep
+
+**Symptom.** [Idle release](../helm/README.md#idle-release-for-container-workspaces-preview)
+is on, a Job has waited for a review, a reply or a Resume longer than
+`orchestrator.containerIdleRelease.waitMinutes`, or a Session has waited for
+its person that long, and its workspace pod is still there.
+
+**Cause.** Some workspaces are never released: one with a volume
+(`workspace.pvcEnabled`), a VM workspace, a pinned Session, an officer or
+conference Session, and a Session whose page is open in a browser. For the
+others the orchestrator logs each try:
+
+```bash
+kubectl -n srw logs deploy/srw-orchestrator | grep "Idle release of"
+```
+
+The lines read `Idle release of job <id>: <result> (<reason>)` and
+`Idle release of Session <id>: <result> (<reason>)`. The reasons seen most:
+
+| Reason | Means |
+|---|---|
+| `has_volume` | The workspace has a volume. |
+| `access_lease` | An IDE or SSH connection to the workspace is open. |
+| `warm` | The wait is not over yet. It starts again when the last IDE or SSH connection ends. |
+| `backoff` | An earlier try failed; the next one comes a wait period later. |
+| `shared_child` | A sub-job that shares the Job's pod runs. |
+| `too_large` | A Session's home folder is larger than `s3.snapshotMaxSizeGb`. A warning names both sizes. |
+| `store_unavailable` | The snapshot store is not configured, or has not answered since the orchestrator started. |
+| `store_unreachable` | The snapshot store did not answer the check before the release, or answered with an error. For a Job the warning `Snapshot store did not answer for job …` names the error. |
+| `quiesce_…`, `capture_failed`, `verify_failed` | Stopping the processes, the upload, or the check of the archive failed. The workspace keeps its pod and its files. |
+
+A Job whose workspace pod never got an address is not released either. The
+orchestrator then warns
+`Idle release: job … waits with workspace Pod … that has no address`.
+
+**Fix.** For `store_unavailable` and `store_unreachable`, check the snapshot
+store and its key: the key must be allowed to read, write and delete objects
+and to list the bucket (see **Before you turn it on** in the chart guide's
+section). For `too_large`, raise `s3.snapshotMaxSizeGb` or have the owner
+remove what the workspace does not need. For a failed upload or check, read
+the warnings just before the line. A Session whose page is open is released
+after the page is closed.
+
+## A Job shows "Workspace start needs attention"
+
+**Symptom.** A Job whose workspace was asleep was resumed, or its IDE was
+opened. The Job's panel shows **Workspace start needs attention**, and
+`GET /api/jobs/{id}` reports `"state": "wake_held"` in `workspace_lifecycle`.
+
+**Cause.** Bringing the workspace back from its saved files failed several
+times in a row (five by default; `CONTAINER_RESTORE_MAX_ATTEMPTS` on the
+orchestrator), so SRW stopped trying. The Job did not fail, and its saved
+files are still in the snapshot store. `reason_code` names the kind of
+failure:
+
+| `reason_code` | Means |
+|---|---|
+| `snapshot_store_unavailable` | The snapshot store did not answer. |
+| `workspace_start_failed` | The new workspace pod did not start. |
+| `restore_failed` | The saved files could not be brought into the new pod, for example because the archive in the store is damaged or was changed. |
+
+**Fix.** Remove the cause, then press **Resume**: it tries again. For
+`snapshot_store_unavailable`, check that the store answers from the
+orchestrator. For `workspace_start_failed`, look at the workspace pod and the
+namespace's events (`kubectl -n srw get events --sort-by=.lastTimestamp`): a
+full node, a quota, or an image that cannot be pulled. The Job can be
+cancelled while it is held.
+
+## The IDE says it opened from the Git repository
+
+**Symptom.** The IDE of a Job that has ended shows **Opened from the Git
+repository. Files that were never committed are missing.**, or a resumed Job's
+panel shows **Workspace rebuilt from Git on …**.
+
+**Cause.** The workspace was not brought back from saved files, so it holds
+what the Job's Git repository holds:
+
+- The Job failed or was cancelled and was then resumed. Such a Job gets a new
+  workspace from its Git repository.
+- The Job was approved on the default lane while its workspace ran. Approve
+  does not take a final snapshot there yet.
+- The snapshot at the Job's end failed, for example because the snapshot
+  store did not answer or the home folder was larger than
+  `s3.snapshotMaxSizeGb`.
+- The snapshot is older than `s3.snapshotRetentionDays` (90 by default) and
+  was removed.
+
+**Fix.** What was committed is there. Files that were never committed cannot
+be brought back from Git. To look at a Job's uncommitted files, open its IDE
+while the Job still waits for its review, before you approve it.
+
 ## Still stuck
 
 The [Helm chart guide](../helm/README.md) covers each value and the failure

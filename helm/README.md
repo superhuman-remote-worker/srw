@@ -1214,7 +1214,13 @@ A change of these values replaces the orchestrator Pods.
   a sub-job that shares its Pod runs.
 - A workspace whose home folder is larger than `s3.snapshotMaxSizeGb`, and a
   Session whose home folder holds an entry the snapshot cannot read.
-- Any workspace while the snapshot store does not answer or refuses writes.
+- A Session whose page is open in a browser. The open page keeps the Session
+  awake; its wait starts when the page is closed or its computer goes to
+  sleep.
+- Any workspace while the snapshot store does not answer. A Session is also
+  not released while the store refuses writes. For a Job that is not checked
+  before the release starts: its processes are stopped, the upload fails, and
+  the Job keeps its Pod and its files and is tried again a wait period later.
 
 **What a release keeps.** SRW stops the workspace's processes, saves the home
 folder (`/home/agent-host`) to the snapshot store, checks the archive, and
@@ -1236,6 +1242,23 @@ Approve, Cancel and Delete work on a Job whose workspace is asleep, and End
 and Delete on such a Session, without starting the workspace first.
 The agent is told once that its workspace was restored, or that its processes
 were stopped while its files were kept.
+
+**The snapshot at the end of a Job.** SRW also saves a Job's home folder to
+the snapshot store when the Job completes, fails or is cancelled, with idle
+release on or off. The Job's IDE opens from that snapshot later. Approve of a
+Job on the default lane whose workspace still runs does not take one yet: its
+Pod is removed a few minutes later without a final snapshot. A Job that was
+asleep when it was approved keeps the snapshot of its release.
+
+**When a workspace comes from Git instead.** Resume of a Job that failed or
+was cancelled does not use that snapshot: the Job gets a new workspace from
+its Git repository. The IDE of an ended Job opens from the Git repository
+when the Job has no snapshot that can be used. In both cases files that were
+never committed are missing, and SRW says so. The agent is told at the
+Resume, the Job's panel shows **Workspace rebuilt from Git on …**, the IDE
+shows **Opened from the Git repository. Files that were never committed are
+missing.**, and the API carries it in `workspace_restored_from` and
+`git_fallback` (see [API](../docs/api.md#follow-and-control-a-job)).
 
 **What people see.** A Job's panel in the Cockpit shows **Pausing
 workspace…**, **Workspace asleep** or **Starting workspace…**, and since
@@ -1267,15 +1290,37 @@ until a try works. A permanent Delete with force ends the Session.
   bundled Garage keeps every snapshot on one volume of
   `garage.dataStorageSize` (20Gi by default): size it for the snapshots you
   keep.
+- The store's key must be allowed to read, write and delete objects and to
+  list the bucket. On AWS S3 that is `s3:GetObject`, `s3:PutObject` and
+  `s3:DeleteObject` on the bucket's objects and `s3:ListBucket` on the
+  bucket. SRW asks the store before every release. A store that answers
+  "access denied" for an object that does not exist, as S3 does for a key
+  without `s3:ListBucket`, counts as a store that does not answer, and
+  nothing is released. Before each release of a Session SRW also writes and
+  deletes one small object, `probes/idle-release-write-check`: on a bucket
+  with versioning each check leaves a version and a delete marker, and a
+  bucket with object lock, or a key that may not delete, stops every release
+  of a Session.
 - Leave `orchestrator.completionCommandsEnabled` off. A completion command
   does not yet wait for, or wake, a workspace that is being released.
 - With `workspace.pvcEnabled: true` new workspaces get a volume, and idle
   release never releases those. A workspace released without a volume comes
   back without one, also after `workspace.pvcEnabled` was turned on.
+- If you keep volumes on, also set
+  `orchestrator.workspaceCleanupReconciliationEnabled: true`. With it off,
+  nothing removes a workspace Pod that is being deleted, for example by a
+  node drain or an eviction. A Job that waits for a review on such a Pod
+  fails when it is resumed, and its volume is deleted with the files on it.
 
 **Switching it off.** No new release begins. A release that has begun is
 finished, or cancelled if it had not stopped anything yet. Workspaces that
 are asleep still come back.
+
+**When something looks wrong.** See
+[A workspace does not go to sleep](../docs/troubleshooting.md#a-workspace-does-not-go-to-sleep),
+[A Job shows "Workspace start needs attention"](../docs/troubleshooting.md#a-job-shows-workspace-start-needs-attention)
+and
+[The IDE says it opened from the Git repository](../docs/troubleshooting.md#the-ide-says-it-opened-from-the-git-repository).
 
 ---
 
