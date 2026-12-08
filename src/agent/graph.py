@@ -5034,7 +5034,7 @@ def create_restore_from_feedback_node(
         # stored history may hold the request the model rejects, and the
         # job's failure reason tells the person to resume for exactly that.
         # The agent reads that stop from the checkpoint before the Resume
-        # (resume_after_llm_failure); the stateless lane clears the stop.
+        # (resume_after_llm_failure); the Resume itself clears the stop.
         compacted_messages = await context_mgr.ensure_within_limits(
             messages,
             auxiliary_llm,

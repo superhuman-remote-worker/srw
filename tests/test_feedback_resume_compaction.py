@@ -9,8 +9,9 @@ short conversation reaches the model as it was, with the feedback after it.
 Except after a stop on an LLM failure: the stored history may hold the
 request the model rejects, and the job's failure reason tells the person to
 resume with feedback for exactly that. The agent reads the stop from the
-checkpoint before the Resume (the stateless lane clears it in the update that
-carries the feedback) and hands it to the node as ``resume_after_llm_failure``.
+checkpoint before the Resume (the Resume clears it, on both lanes, in the
+update that carries the feedback) and hands it to the node as
+``resume_after_llm_failure``.
 """
 
 from types import SimpleNamespace
@@ -228,8 +229,15 @@ OTHER_STOPS = {
         "goal_achieved": True,
         "error": None,
     },
-    "owner Resume of a paused job": {
+    "owner Resume of a paused stateless job (batch boundary)": {
         "freeze_data": {"freeze_type": FREEZE_TYPE_BATCH_BOUNDARY},
+        "error": None,
+    },
+    # A pinned pause breaks the stream after the current node and writes
+    # nothing: the checkpoint holds what the last node left.
+    "owner Resume of a paused pinned job (the pause writes nothing)": {
+        "should_stop": False,
+        "freeze_data": None,
         "error": None,
     },
     "reply to a blocking question": {
@@ -247,7 +255,7 @@ async def _start_update(pre_resume: dict, *, stateless: bool) -> dict:
     """The update a feedback Resume applies through START.
 
     Made by the real ``_inject_resume_feedback`` and, on the stateless lane,
-    the real ``_arm_worker_batch``, which clears the stop in the same update.
+    the real ``_arm_worker_batch``.
     """
     values = {"iteration": 8, "should_stop": True, **pre_resume}
     graph = SimpleNamespace(
@@ -307,19 +315,19 @@ async def test_the_resume_update_says_whether_the_run_stopped_on_an_llm_failure(
 
     assert update["resume_feedback"] == FEEDBACK
     assert update.get("resume_after_llm_failure", False) is after_llm_failure
-    if lane == "stateless":
-        # The lane clears the stop in the update that carries the feedback,
-        # so the node can only learn of it from the new field.
-        assert update["freeze_data"] is None
-        assert update["error"] is None
+    # A feedback Resume consumes the stop on both lanes, in the update that
+    # carries the feedback, so the node learns of it only from the new field.
+    assert update.get("freeze_data", "left in place") is None
+    assert update.get("error", "left in place") is None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
 @pytest.mark.parametrize(
     "stop", LLM_FAILURE_STOPS.values(), ids=list(LLM_FAILURE_STOPS)
 )
 async def test_a_resume_after_a_stop_on_an_llm_failure_is_compacted_even_under_the_thresholds(
-    workspace, config, stop
+    workspace, config, stop, lane
 ):
     model = _summarization_model()
     node = _node(
@@ -331,7 +339,7 @@ async def test_a_resume_after_a_stop_on_an_llm_failure_is_compacted_even_under_t
     history = _short_history()
     state = {
         **stop,
-        **await _start_update(stop, stateless=True),
+        **await _start_update(stop, stateless=lane == "stateless"),
         **_state(history),
     }
     assert state["freeze_data"] is None and state["error"] is None
@@ -348,12 +356,15 @@ async def test_a_resume_after_a_stop_on_an_llm_failure_is_compacted_even_under_t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
 @pytest.mark.parametrize(
     "stop",
     [*OTHER_STOPS.values(), None],
     ids=[*OTHER_STOPS, "field absent (checkpoint from before the field)"],
 )
-async def test_a_resume_after_any_other_stop_is_not_forced(workspace, config, stop):
+async def test_a_resume_after_any_other_stop_is_not_forced(
+    workspace, config, stop, lane
+):
     model = _summarization_model()
     node = _node(
         workspace,
@@ -368,7 +379,7 @@ async def test_a_resume_after_any_other_stop_is_not_forced(workspace, config, st
     else:
         state = {
             **stop,
-            **await _start_update(stop, stateless=True),
+            **await _start_update(stop, stateless=lane == "stateless"),
             **_state(history),
         }
 
@@ -378,3 +389,52 @@ async def test_a_resume_after_any_other_stop_is_not_forced(workspace, config, st
     assert model.ainvoke.await_count == 0
     assert result["messages"][:-1] == history
     assert result["messages"][-1].content.startswith("[FEEDBACK_RESUME]")
+
+
+@pytest.mark.asyncio
+async def test_a_pinned_resume_consumes_the_llm_stop_so_a_later_resume_is_not_forced(
+    workspace, config
+):
+    stopped = {
+        "iteration": 8,
+        "should_stop": True,
+        **LLM_FAILURE_STOPS["llm_unavailable freeze"],
+    }
+    history = _short_history()
+
+    first = await _start_update(stopped, stateless=False)
+    assert first["resume_after_llm_failure"] is True
+    first_model = _summarization_model()
+    with patch("agent.graph.get_archiver", return_value=None):
+        resumed = await _node(
+            workspace,
+            config,
+            ContextManager(config=ContextConfig(), model="gpt-4"),
+            _auxiliary(first_model),
+        )({**stopped, **first, **_state(history)})
+    assert first_model.ainvoke.await_count > 0
+
+    # The run goes on and the owner pauses it. A pinned pause breaks the
+    # stream and writes nothing, so the checkpoint holds what the Resume and
+    # its node left; the owner then resumes with feedback again.
+    paused = {
+        **stopped,
+        **first,
+        **{key: value for key, value in resumed.items() if key != "messages"},
+    }
+    second = await _start_update(paused, stateless=False)
+    second_model = _summarization_model()
+    with patch("agent.graph.get_archiver", return_value=None):
+        result = await _node(
+            workspace,
+            config,
+            ContextManager(config=ContextConfig(), model="gpt-4"),
+            _auxiliary(second_model),
+        )({**paused, **second, **_state(history)})
+
+    assert second["resume_after_llm_failure"] is False
+    assert second_model.ainvoke.await_count == 0
+    assert result["messages"][:-1] == history
+    # Because the first Resume consumed the stop it was told about.
+    assert first.get("freeze_data", "left in place") is None
+    assert first.get("error", "left in place") is None

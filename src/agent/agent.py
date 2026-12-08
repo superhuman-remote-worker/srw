@@ -254,8 +254,8 @@ def _stopped_on_llm_failure(values: Dict[str, Any]) -> bool:
     Either kind: an ``llm_unavailable`` freeze (the outage give-ups, whose
     failure reason tells the person to resume with feedback) or an
     ``llm_error`` (a rejection, quota or cooldown that failed the job at
-    once). Read from the state before a Resume, since the stateless lane
-    clears both in the update that carries the feedback.
+    once). Read from the state before a Resume, since a feedback Resume
+    clears both, on either lane, in the update that carries the feedback.
     """
 
     frozen = values.get("freeze_data")
@@ -1872,8 +1872,14 @@ class UniversalAgent:
             "verdict_decision": None,
             "client_report_id": None,
             "completion_report_payload": None,
-            # restore_from_feedback forces its compaction after a stop on an
-            # LLM failure; the stop itself may be cleared before it runs.
+            # The Resume consumes the stop on both lanes, as the stateless
+            # arm's START update already did: a stop left in a pinned
+            # checkpoint would force a later Resume's compaction and could be
+            # reported again at the next END. restore_from_feedback learns of
+            # an LLM-failure stop from this flag instead, and forces its
+            # compaction.
+            "freeze_data": None,
+            "error": None,
             "resume_after_llm_failure": _stopped_on_llm_failure(checkpoint_values),
         }
         if stateless_worker:
