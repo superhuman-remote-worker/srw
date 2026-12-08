@@ -732,7 +732,7 @@ data:
   IDE_SESSION_MAX_LIFETIME: {{ .Values.ide.sessionMaxLifetime | quote }}
   IDE_MAX_CONCURRENT_PER_USER: {{ .Values.ide.maxConcurrentPerUser | quote }}
   CODE_SERVER_IMAGE: {{ .Values.ide.codeServerImage | quote }}
-  IDE_PROXY_BASE_URL: {{ include "srw.apiUrl" . | quote }}
+  IDE_PROXY_BASE_URL: {{ include "srw.ideProxyBaseUrl" . | quote }}
 
   # Notification — SMTP
   SMTP_HOST: {{ .Values.email.smtp.host | quote }}

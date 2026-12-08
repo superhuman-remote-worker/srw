@@ -741,6 +741,27 @@ the gateway pod and came back a bare 403 with nothing in the gateway's logs.
 {{- ternary (include "srw.cockpitUrl" .) (include "srw.apiUrl" .) .Values.auth.bff.sameOriginApi }}
 {{- end }}
 
+{{/*
+The browser IDE's address (`IDE_PROXY_BASE_URL`). The IDE opens in the
+browser ("Open in Web IDE" opens `<this>/api/ide/<id>/proxy/` in a new tab),
+so its address has to be one the sign-in cookie reaches. With
+`auth.bff.sameOriginApi` the Cockpit's host serves `/api` itself (ingress.yaml)
+and a host-only cookie belongs to that host alone, so the IDE goes on the
+Cockpit's origin. "Host-only" means `SRW_COOKIE_DOMAIN` renders empty
+(configmap.yaml): `auth.bff.cookieDomain: ""`, or single-origin mode, where
+both helpers name the one public origin anyway. With a cookie domain that
+covers both hosts ("auto" or a literal) nothing changes: the IDE stays on the
+API host.
+*/}}
+{{- define "srw.ideProxyBaseUrl" -}}
+{{- $hostOnlyCookie := or (include "srw.singleOrigin" .) (eq .Values.auth.bff.cookieDomain "") -}}
+{{- if and .Values.auth.bff.sameOriginApi $hostOnlyCookie -}}
+{{- include "srw.cockpitFacingApiUrl" . -}}
+{{- else -}}
+{{- include "srw.apiUrl" . -}}
+{{- end -}}
+{{- end }}
+
 {{- define "srw.authUrl" -}}
 {{- if include "srw.singleOrigin" . -}}
 {{- printf "%s/identity" (include "srw.publicOrigin" .) -}}
