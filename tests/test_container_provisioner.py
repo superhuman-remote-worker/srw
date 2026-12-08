@@ -8805,10 +8805,10 @@ class TestWorkspaceNamedResourceAuthority:
 
         assert job_end_quiesce.calls == []
         p._snapshot_service.capture_vm_snapshot.assert_awaited_once()
-        assert (
-            p._snapshot_service.capture_vm_snapshot.await_args.kwargs["entity_type"]
-            == "threads"
-        )
+        capture_kwargs = p._snapshot_service.capture_vm_snapshot.await_args.kwargs
+        assert capture_kwargs["entity_type"] == "threads"
+        # Not quiesced here, and still strict.
+        assert capture_kwargs["strict_terminal"] is True
 
     @pytest.mark.asyncio
     async def test_s36_capture_is_not_quiesced_here(self, job_end_quiesce):
@@ -8863,6 +8863,42 @@ class TestWorkspaceNamedResourceAuthority:
         await self._second_try(job_end_quiesce, False)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("first", [False, True], ids=["strict-failed", "strict-ok"])
+    async def test_the_second_try_is_logged_when_it_starts(
+        self, job_end_quiesce, caplog, first
+    ):
+        import logging
+
+        p, identity = self._live_release(capture=AsyncMock(side_effect=[first, True]))
+
+        with caplog.at_level(
+            logging.INFO, logger="orchestrator.services.container_provisioner"
+        ):
+            assert await p.release_workspace(
+                self.JOB_OWNER,
+                teardown_identity=identity,
+                strict=True,
+                strict_terminal_snapshot=True,
+                non_strict_retry=True,
+            )
+
+        second_try = [
+            record.getMessage()
+            for record in caplog.records
+            if record.name == "orchestrator.services.container_provisioner"
+            and record.levelno == logging.INFO
+            and "trying once" in record.getMessage()
+        ]
+        assert second_try == (
+            []
+            if first
+            else [
+                f"Job-end strict snapshot of job {self.JOB_OWNER.id} failed; "
+                "trying once without the repositories"
+            ]
+        )
+
+    @pytest.mark.asyncio
     async def test_a_raising_strict_capture_is_tried_once_non_strict(
         self, job_end_quiesce
     ):
@@ -8886,7 +8922,12 @@ class TestWorkspaceNamedResourceAuthority:
         assert p._snapshot_service.capture_vm_snapshot.await_count == 2
 
     @pytest.mark.asyncio
-    async def test_a_required_strict_capture_is_not_retried(self, job_end_quiesce):
+    async def test_a_failed_required_s36_capture_is_taken_once_and_refuses_the_release(
+        self, job_end_quiesce
+    ):
+        """A required capture carries a terminal generation, so it is never
+        quiesced and never gets the second try (the try needs a finished
+        quiesce): one capture, and the release is refused."""
         p, identity = self._live_release(capture=AsyncMock(return_value=False))
 
         assert not await p.release_workspace(

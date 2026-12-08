@@ -69,12 +69,23 @@ def start_job_end_teardown(
     """Start ``teardown(job_id)`` in the background when the job is due.
 
     ``source`` names the request that ended the job (``"approve"``,
-    ``"diff_accept"`` or ``"diff_reject"``) in the log. Never awaits the task.
+    ``"diff_accept"`` or ``"diff_reject"``) in the log. Never awaits the task
+    and never raises: the job's end is already committed, so a start that
+    fails is a WARNING and None.
     """
 
-    if teardown is None or not job_end_teardown_due(job):
+    try:
+        if teardown is None or not job_end_teardown_due(job):
+            return None
+        task = asyncio.create_task(teardown(job_id), name=f"job-end-teardown:{job_id}")
+    except Exception:
+        logger.warning(
+            "Job-end teardown of job %s after %s could not be started",
+            job_id,
+            source,
+            exc_info=True,
+        )
         return None
-    task = asyncio.create_task(teardown(job_id), name=f"job-end-teardown:{job_id}")
     _TEARDOWNS.add(task)
 
     def _done(done: asyncio.Task) -> None:
@@ -88,6 +99,7 @@ def start_job_end_teardown(
                 job_id,
                 source,
                 error,
+                exc_info=error,
             )
 
     task.add_done_callback(_done)

@@ -12968,6 +12968,11 @@ class ContainerProvisioner:
                             break
                         second_try = False
                         capture_kwargs.pop("strict_terminal", None)
+                        logger.info(
+                            "Job-end strict snapshot of job %s failed; trying "
+                            "once without the repositories",
+                            owner.id,
+                        )
                     if not captured and require_snapshot:
                         return False
                     snapshot_captured = snapshot_captured or captured

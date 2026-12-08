@@ -142,6 +142,10 @@ def configure_logging(
     if disable_uvicorn_access:
         logging.getLogger("uvicorn.access").disabled = True
 
+    # asyncssh logs every command it sends at INFO, and the job-end quiesce
+    # sends its whole program inline: keep only its warnings.
+    logging.getLogger("asyncssh").setLevel(logging.WARNING)
+
     # Route Python warnings (warnings.warn) through logging so they're JSON too
     # (via the root handler) instead of raw stderr. See centralized_logging.md.
     logging.captureWarnings(True)
