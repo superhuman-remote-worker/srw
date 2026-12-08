@@ -210,7 +210,10 @@ async def test_a_store_that_never_answers_fails_the_write_probe_in_seconds(
             connection.close()
         listener.close()
 
-    assert elapsed < 5
+    # Seconds, not minutes. It measures about 3.5 s: before each attempt's
+    # 0.5 s read time-out, botocore waits a fixed 1 s for "100 Continue" on
+    # the PUT, which read_timeout does not shorten; then up to 1 s of backoff.
+    assert elapsed < 10
     # Two attempts in total, each on a connection of its own; the delete is
     # never sent.
     assert len(accepted) == 2
