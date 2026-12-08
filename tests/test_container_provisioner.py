@@ -3162,6 +3162,63 @@ async def test_dark_reconciler_finishes_every_committed_generation():
 
 
 @pytest.mark.asyncio
+async def test_a_guard_wait_that_times_out_does_not_stop_the_other_intents(caplog):
+    """A request that holds one owner's guard longer than the pass waits for
+    it costs that owner a pass, not every intent listed after it."""
+    import logging
+
+    from orchestrator.services.container_provisioner import (
+        ContainerProvisioner,
+        WorkspaceCleanupOutcome,
+    )
+
+    held = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    free = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    intents = [
+        {
+            "owner_id": owner_id,
+            "owner_kind": "job",
+            "scope": "workspace_container",
+            "runtime_incarnation": "11111111-1111-4111-8111-111111111111",
+            "intent_generation": 1,
+            "intent_source": "current",
+        }
+        for owner_id in (held, free)
+    ]
+    provisioner = ContainerProvisioner()
+    provisioner._db = _PendingCleanupDB(intents)
+    provisioner._k8s_available = True
+    provisioner._workspace_cleanup_reconciliation_enabled = False
+    provisioner.reconcile_pending_workspace_creation_reservations = AsyncMock(
+        return_value={"handed_off": 0, "aborted": 0, "retryable": 0}
+    )
+    provisioner._reconcile_stale_or_orphan_workspace_finalizers = AsyncMock()
+
+    async def reconcile(owner, **_kwargs):
+        if owner.id == held:
+            raise TimeoutError
+        return WorkspaceCleanupOutcome("settled", 1)
+
+    provisioner.reconcile_workspace_cleanup_intent = AsyncMock(side_effect=reconcile)
+
+    with caplog.at_level(
+        logging.INFO, logger="orchestrator.services.container_provisioner"
+    ):
+        result = await provisioner.reconcile_pending_workspace_cleanup_intents(limit=10)
+
+    assert result == {"settled": 1, "superseded": 0, "retryable": 1}
+    assert [
+        call.args[0].id
+        for call in provisioner.reconcile_workspace_cleanup_intent.await_args_list
+    ] == [held, free]
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if "timed out" in record.getMessage()
+    ] == [f"Workspace cleanup of job {held} timed out; it is retried on the next pass"]
+
+
+@pytest.mark.asyncio
 async def test_one_failing_creation_reconciliation_does_not_stop_the_others():
     """A generation whose reconciliation raises is retried later; the rest run.
 
@@ -9333,7 +9390,9 @@ class TestWorkspaceNamedResourceAuthority:
         sleep.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_a_read_error_during_the_wait_is_not_taken_for_gone(self):
+    async def test_a_read_error_during_the_wait_is_not_taken_for_gone(self, caplog):
+        import logging
+
         p = self._provisioner()
         claim = TestStrictStatelessWorkspaceCreation._claim
         p._core_api.read_namespaced_persistent_volume_claim.side_effect = (
@@ -9341,7 +9400,12 @@ class TestWorkspaceNamedResourceAuthority:
         )
         sleep = AsyncMock()
 
-        with patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep):
+        with (
+            patch("orchestrator.services.container_provisioner.asyncio.sleep", sleep),
+            caplog.at_level(
+                logging.WARNING, logger="orchestrator.services.container_provisioner"
+            ),
+        ):
             outcome = await p._delete_pvc_outcome(
                 f"pvc-ws-thread-{self.OWNER.id[:12]}",
                 expected_owner=self.OWNER,
@@ -9352,6 +9416,16 @@ class TestWorkspaceNamedResourceAuthority:
         assert outcome.state == "refused"
         assert sleep.await_count == 1
         assert p._core_api.read_namespaced_persistent_volume_claim.call_count == 3
+        # The refusal is explained.
+        assert [
+            record.getMessage()
+            for record in caplog.records
+            if record.levelno == logging.WARNING
+        ] == [
+            f"Workspace PVC pvc-ws-thread-{self.OWNER.id[:12]} (UID "
+            f"{self.RESOURCE_UID}) could not be read while its delete was "
+            "awaited (ApiException); its clean-up is checked again later"
+        ]
 
     @pytest.mark.asyncio
     async def test_a_successor_that_appears_during_the_wait_is_reported_as_one(self):

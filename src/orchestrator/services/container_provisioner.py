@@ -10490,19 +10490,32 @@ class ContainerProvisioner:
                 if intent["owner_kind"] == "thread"
                 else WorkspaceOwner.job(str(intent["owner_id"]))
             )
-            if intent["scope"] == "workspace_container":
-                outcome = await self.reconcile_workspace_cleanup_intent(
-                    owner,
-                    expected_runtime_incarnation=str(intent["runtime_incarnation"]),
-                    intent_generation=int(intent["intent_generation"]),
-                    respect_job_end_hold=True,
+            try:
+                if intent["scope"] == "workspace_container":
+                    outcome = await self.reconcile_workspace_cleanup_intent(
+                        owner,
+                        expected_runtime_incarnation=str(intent["runtime_incarnation"]),
+                        intent_generation=int(intent["intent_generation"]),
+                        respect_job_end_hold=True,
+                    )
+                else:
+                    outcome = await self.reconcile_ide_cleanup_intent(
+                        str(intent["owner_id"]),
+                        expected_runtime_incarnation=str(intent["runtime_incarnation"]),
+                        intent_generation=int(intent["intent_generation"]),
+                    )
+            except TimeoutError:
+                # A request held the owner's guard longer than this pass
+                # waits for it: that owner waits for the next pass, the
+                # intents listed after it do not.
+                logger.info(
+                    "Workspace cleanup of %s %s timed out; it is retried on the "
+                    "next pass",
+                    owner.kind,
+                    owner.id,
                 )
-            else:
-                outcome = await self.reconcile_ide_cleanup_intent(
-                    str(intent["owner_id"]),
-                    expected_runtime_incarnation=str(intent["runtime_incarnation"]),
-                    intent_generation=int(intent["intent_generation"]),
-                )
+                counts["retryable"] += 1
+                continue
             counts[outcome.state] += 1
         return counts
 
@@ -16310,6 +16323,14 @@ class ContainerProvisioner:
                                 if getattr(error, "status", None) == 404:
                                     logger.info("PVC deleted: %s", pvc_name)
                                     return _SHARED_RESOURCE_ABSENT
+                                logger.warning(
+                                    "Workspace PVC %s (UID %s) could not be "
+                                    "read while its delete was awaited (%s); "
+                                    "its clean-up is checked again later",
+                                    pvc_name,
+                                    claim_uid,
+                                    type(error).__name__,
+                                )
                                 return _SHARED_RESOURCE_REFUSED
                             if getattr(current, "uid", None) != claim_uid:
                                 return _SHARED_RESOURCE_REPLACED

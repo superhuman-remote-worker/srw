@@ -25,12 +25,21 @@ from orchestrator.database.job_end_snapshot_hold import JobEndCleanupHoldWrite
 logger = logging.getLogger(__name__)
 
 
+def _read_write_error(write: asyncio.Future) -> None:
+    """Read a finished lease write's error; nothing else is done with it."""
+
+    if not write.cancelled():
+        write.exception()
+
+
 class JobEndSnapshotHold:
     """The lease of one job-end request on its job's cleanup intent.
 
     Every lease write runs to its end, even when the request is cancelled
-    while it waits for the answer, so the lease in the row is always one this
-    hold remembers and can put back.
+    while it waits for the answer, so after one cancellation the lease in the
+    row is one this hold remembers and can put back. A second cancellation
+    ends the wait: the write still runs to its end, but its lease is not
+    remembered and runs out by itself.
     """
 
     def __init__(self, db: Any, *, job_id: str, runtime_incarnation: str) -> None:
@@ -130,7 +139,9 @@ class JobEndSnapshotHold:
 
         The write runs in its own task. If the caller is cancelled while it
         waits for the answer, the write that was sent still ends and its lease
-        is remembered before the cancellation goes on.
+        is remembered before the cancellation goes on. A write left alone by a
+        second cancellation has its error read when it ends, so it is not
+        reported as never retrieved.
         """
 
         write = asyncio.ensure_future(
@@ -141,6 +152,7 @@ class JobEndSnapshotHold:
                 hold_seconds=bounds.JOB_END_SNAPSHOT_LEASE_SECONDS,
             )
         )
+        write.add_done_callback(_read_write_error)
         try:
             written = await asyncio.shield(write)
         except asyncio.CancelledError:
