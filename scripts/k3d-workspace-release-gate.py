@@ -86,6 +86,13 @@ STORE_UNREACHABLE = "store_unreachable"
 RESTORE_FAILED = "restore_failed"
 LIVE_WORKSPACE = "live_workspace"
 RELEASE_DURATIONS = ("quiesce", "capture", "verify", "settle")
+#: The view says ``suspended`` one write before the release's record (with
+#: its durations) is finished; check 2 reads the record for this long.
+DURATIONS_WAIT_SECONDS = 60
+#: The folder the product's own IDE URL opens (ide_session.py's
+#: ``_build_code_server_url``); code-server answers the bare proxy root with
+#: a redirect to it.
+IDE_FOLDER = "/home/agent-host/workspace"
 
 _GATE_ID = re.compile(r"^wsrg-[0-9a-f]{8}$")
 _MODEL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:-]{0,99}$")
@@ -138,8 +145,8 @@ PLAN: tuple[tuple[str, str, str], ...] = (
         "automated",
         "Job, IDE: the workspace sleeps again; opening the IDE answers restoring, then "
         "active with source live_workspace; the job stays pending_review with no "
-        "agent; uncommitted.txt has its bytes in the workspace Pod; the proxy root "
-        "answers 200.",
+        "agent; uncommitted.txt has its bytes in the workspace Pod; the IDE proxy, "
+        "opened at the workspace folder as the product's IDE URL is, answers 200.",
     ),
     (
         "7",
@@ -1211,16 +1218,32 @@ class Gate:
         result = self.wait_suspended(job_id, timeout=WAIT_SECONDS + 300)
         # Measured in the Pod: from the first poll of the wait to suspended.
         seconds = result["transitions"][-1][0]
-        durations = (self.job_row(job_id).get("last_release") or {}).get(
-            "durations_ms"
-        ) or {}
+        durations = self.release_durations(job_id)
         missing = [key for key in RELEASE_DURATIONS if key not in durations]
         measured = " ".join(f"{key}={durations.get(key)}" for key in RELEASE_DURATIONS)
         if missing:
             raise GateFailure(
-                f"suspended after {seconds} s, but durations_ms lacks {missing} ({measured})"
+                f"suspended after {seconds} s, but durations_ms lacks {missing} "
+                f"{DURATIONS_WAIT_SECONDS} s later ({measured})"
             )
         return f"suspended {seconds} s after the wait began; durations_ms {measured}"
+
+    def release_durations(self, job_id: str) -> dict[str, Any]:
+        """The job's ``last_idle_release.durations_ms``, read until all four
+        are there or ``DURATIONS_WAIT_SECONDS`` have passed."""
+        end = time.monotonic() + DURATIONS_WAIT_SECONDS
+        while True:
+            release = self.job_row(job_id).get("last_release")
+            durations = (
+                release.get("durations_ms") if isinstance(release, dict) else None
+            )
+            if not isinstance(durations, dict):
+                durations = {}
+            if all(key in durations for key in RELEASE_DURATIONS):
+                return durations
+            if time.monotonic() >= end:
+                return durations
+            time.sleep(2)
 
     def released_job(self) -> str:
         job_id = self.jobs.get("release")
@@ -1370,10 +1393,12 @@ class Gate:
             ):
                 problems.append("uncommitted.txt lost its bytes")
             status, _ = self.api(
-                "GET", f"/api/ide/{job_id}/proxy/", step="GET the IDE proxy root"
+                "GET",
+                f"/api/ide/{job_id}/proxy/?folder={IDE_FOLDER}",
+                step="GET the IDE proxy at the workspace folder",
             )
             if status != 200:
-                problems.append(f"proxy root answered HTTP {status}")
+                problems.append(f"the IDE proxy at the folder answered HTTP {status}")
         if problems:
             raise GateFailure("; ".join(problems))
         return "restoring, then active from the live workspace; still pending_review, no agent; uncommitted.txt intact; proxy 200"
@@ -1528,8 +1553,10 @@ class Gate:
     def check_9(self) -> str:
         held = self.released_batch_job("held")
         down = self.store_down_job()
-        self.deny_store()
         try:
+            # Inside the try: a deny that times out may still have applied,
+            # and deny_store records the rights before it sends the deny.
+            self.deny_store()
             not_released = self.expect_not_released(down)
             wake_held = self.expect_wake_held(held)
         finally:

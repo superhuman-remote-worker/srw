@@ -88,6 +88,37 @@ def _use(monkeypatch, fake):
     monkeypatch.setattr(gate, "KubectlRunner", lambda: fake)
 
 
+_JOB = "0b7c2f4e-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
+_DURATIONS = {"quiesce": 140, "capture": 3200, "verify": 90, "settle": 20}
+
+
+class _Clock:
+    """Stands in for the gate's ``time``: a sleep moves the clock on, so a
+    wait ends at once and the test can read how long the gate waited."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.slept = 0.0
+
+    def time(self):
+        return self.now
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+        self.slept += seconds
+
+
+def _gate(monkeypatch, answers=None):
+    """A run's gate object whose kubectl calls go to a fake (none by default,
+    so a step the test did not stub fails it)."""
+    fake = FakeRunner(answers or {})
+    _use(monkeypatch, fake)
+    return gate.Gate(gate.parser().parse_args(CONFIRMED)), fake
+
+
 def test_plan_defaults_are_local_and_non_mutating(no_cluster, capsys):
     assert gate.main([]) == 0
     out = capsys.readouterr().out
@@ -316,9 +347,12 @@ def test_the_plan_lists_every_check_in_order_and_marks_the_manual_ones(
     )
 
 
-def test_the_store_is_given_back_when_a_check_fails_after_the_deny(
-    monkeypatch, no_cluster, capsys
-):
+_ALLOW_READ_WRITE = ["allow", "--read", "--write", "srw-snapshots", "--key", _KEY_ID]
+
+
+def _only_check_9(monkeypatch, deny_answer):
+    """A whole run in which only check 9 does anything: the store key's
+    calls are answered by a fake, every other check is skipped."""
     fake = FakeRunner(
         {
             gate.STEP_SETTINGS: _settings(),
@@ -334,7 +368,7 @@ def test_the_store_is_given_back_when_a_check_fails_after_the_deny(
                 f"  RW   {_KEY_ID}  srw-snapshots\n"
                 "  R    GKaaaaaaaaaaaaaaaaaaaaaaaa  someone-else\n"
             ),
-            gate.STEP_DENY: "New permissions: read false, write false\n",
+            gate.STEP_DENY: deny_answer,
             gate.STEP_ALLOW: "New permissions: read true, write true\n",
         }
     )
@@ -347,6 +381,13 @@ def test_the_store_is_given_back_when_a_check_fails_after_the_deny(
     monkeypatch.setattr(gate.Gate, "remove_run_objects", lambda self: True)
     monkeypatch.setattr(gate.Gate, "released_batch_job", lambda self, label: "b" * 8)
     monkeypatch.setattr(gate.Gate, "store_down_job", lambda self: "a" * 8)
+    return fake
+
+
+def test_the_store_is_given_back_when_a_check_fails_after_the_deny(
+    monkeypatch, no_cluster, capsys
+):
+    fake = _only_check_9(monkeypatch, "New permissions: read false, write false\n")
 
     def fails_after_the_deny(self, job_id):
         assert self.store_denied is not None
@@ -374,6 +415,135 @@ def test_the_store_is_given_back_when_a_check_fails_after_the_deny(
     assert re.search(r"9\. FAIL", out)
     # Only the key's first 8 characters are ever printed.
     assert _KEY_ID[:8] in out and _KEY_ID not in out
+
+
+def test_the_store_is_given_back_in_check_9_when_the_deny_call_itself_fails(
+    monkeypatch, no_cluster, capsys
+):
+    # A deny that times out may still have been applied: check 9's own
+    # finally gives the store back, before any later check runs against it.
+    def deny_times_out(arguments, stdin):
+        raise gate.GateFailure(f"{gate.STEP_DENY} timed out")
+
+    fake = _only_check_9(monkeypatch, deny_times_out)
+    checked = []
+    monkeypatch.setattr(
+        gate.Gate,
+        "expect_not_released",
+        lambda self, job_id: checked.append(job_id) or "not released",
+    )
+    later = []
+
+    def check_10(self):
+        later.append((self.store_denied, len(fake.steps(gate.STEP_ALLOW))))
+        return "skipped"
+
+    monkeypatch.setattr(gate.Gate, "check_10", check_10)
+
+    assert gate.main(CONFIRMED) == 1
+    out = capsys.readouterr().out
+    assert len(fake.steps(gate.STEP_DENY)) == 1
+    assert checked == []
+    # Given back by check 9 itself: check 10 already found it so.
+    assert later == [(None, 1)]
+    allows = fake.steps(gate.STEP_ALLOW)
+    assert len(allows) == 1
+    assert allows[0].arguments[-6:] == _ALLOW_READ_WRITE
+    assert fake.unexpected == []
+    assert re.search(r"9\. FAIL .*timed out", out)
+    assert _KEY_ID not in out
+
+
+def _check_2_gate(monkeypatch, releases):
+    """Check 2 with its cluster steps stubbed; the job row's
+    ``last_idle_release`` answers ``releases`` in turn, then the last one."""
+    g, _ = _gate(monkeypatch)
+    clock = _Clock()
+    monkeypatch.setattr(gate, "time", clock)
+    reads = []
+
+    def job_row(job_id):
+        reads.append(job_id)
+        release = releases[min(len(reads), len(releases)) - 1]
+        return {"status": "pending_review", "last_release": release}
+
+    g.create_job = lambda label: _JOB
+    g.wait_review = lambda job_id, **kwargs: None
+    g.ready_pod = lambda *args, **kwargs: "pod"
+    g.workspace = lambda pod, script, **kwargs: "ignored=yes\n"
+    g.wait_suspended = lambda job_id, **kwargs: {
+        "transitions": [[12.5, {"workspace_lifecycle.state": "suspended"}]]
+    }
+    g.job_row = job_row
+    return g, clock, reads
+
+
+def test_check_2_waits_for_the_release_durations_after_suspended(
+    monkeypatch, no_cluster
+):
+    # The view says suspended one write before the release's record is done.
+    g, clock, reads = _check_2_gate(
+        monkeypatch,
+        [
+            None,
+            {"outcome": "released"},
+            {"outcome": "released", "durations_ms": _DURATIONS},
+        ],
+    )
+    detail = g.check_2()
+    assert "suspended 12.5 s" in detail
+    assert "quiesce=140 capture=3200 verify=90 settle=20" in detail
+    assert len(reads) == 3
+    assert 0 < clock.slept < gate.DURATIONS_WAIT_SECONDS
+
+
+def test_check_2_fails_when_the_release_durations_never_come(monkeypatch, no_cluster):
+    g, clock, reads = _check_2_gate(
+        monkeypatch,
+        [{"outcome": "released", "durations_ms": {"quiesce": 140, "capture": 3200}}],
+    )
+    with pytest.raises(gate.GateFailure, match=r"lacks \['verify', 'settle'\]"):
+        g.check_2()
+    # Failed only once the wait was over, not on the first read.
+    assert gate.DURATIONS_WAIT_SECONDS == 60
+    assert clock.slept >= gate.DURATIONS_WAIT_SECONDS
+    assert len(reads) > 1
+
+
+@pytest.mark.parametrize(("status", "passes"), [(200, True), (302, False)])
+def test_check_6_opens_the_ide_proxy_at_the_workspace_folder(
+    status, passes, monkeypatch, no_cluster
+):
+    g, _ = _gate(monkeypatch)
+    g.results["5"] = ("PASS", "")
+    g.files = {"uncommitted.txt": "ab" * 32}
+    g.released_job = lambda: _JOB
+    g.wait_suspended = lambda job_id, **kwargs: {}
+    g.agent_marks = lambda job_id: (None, 1)
+    g.watch = lambda path, **kwargs: {
+        "act_fields": {"status": "restoring"},
+        "transitions": [[3.0, {"status": "active", "source": gate.LIVE_WORKSPACE}]],
+    }
+    g.job_row = lambda job_id: {"status": "pending_review"}
+    g.ready_pod = lambda *args, **kwargs: "pod"
+    g.workspace = lambda pod, script, **kwargs: f"sha uncommitted.txt {'ab' * 32}\n"
+    calls = []
+
+    def api(method, path, body=None, **kwargs):
+        calls.append((method, path))
+        return status, None
+
+    g.api = api
+    if passes:
+        assert g.check_6().endswith("proxy 200")
+    else:
+        with pytest.raises(gate.GateFailure, match="HTTP 302"):
+            g.check_6()
+    # The path the product's own IDE URL opens (ide_session.py), not the bare
+    # proxy root, which code-server answers with a redirect.
+    assert calls == [
+        ("GET", f"/api/ide/{_JOB}/proxy/?folder=/home/agent-host/workspace")
+    ]
 
 
 def test_a_remote_url_is_named_by_its_shape_without_its_token():
