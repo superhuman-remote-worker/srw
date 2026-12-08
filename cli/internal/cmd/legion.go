@@ -98,9 +98,10 @@ func (a *App) legionCommand() *cobra.Command {
 			"its model. A ringed dot (⊙) is working or waiting for you. A block shows at\n" +
 			"most 13 dots; +N counts the rest. The legend names the models with the dots\n" +
 			"of each, and counts all units by state.\n\n" +
-			"Without colour (NO_COLOR, a pipe), on a terminal of 16 colours, or where two\n" +
-			"models would look alike, the dots are letters: each model has its letter in\n" +
-			"the legend, in upper case for working or waiting.\n\n" +
+			"Models of one maker share its colour unless an admin chose another. Without\n" +
+			"colour (NO_COLOR, a pipe), on a terminal of 16 colours, or where two different\n" +
+			"colours would look the same, the dots are letters: each model has its letter\n" +
+			"in the legend, in upper case for working or waiting.\n\n" +
 			"A token with the admin scope sees everyone's jobs, automations and officers,\n" +
 			"as \"All data\" in the Cockpit; --mine shows what \"Only my data\" shows.\n" +
 			"-o json or -o yaml prints the server's answer unchanged. The token needs\n" +
@@ -186,7 +187,10 @@ type legendEntry struct {
 	label  string
 	letter rune
 	paint  paint
-	dots   int
+	// identity is the colour the read names: a key (none included) or the
+	// admin's own hex. Models of one identity share their colour.
+	identity string
+	dots     int
 }
 
 // textLine is a line of output and its width in columns; escapes take none.
@@ -260,23 +264,25 @@ func renderLegion(read legionRead, style legionStyle) string {
 }
 
 // legendEntries are the models of the dots in legend order (by label, "model
-// not known" last), each with its letter, and the entry of a dot's model.
+// not known" last), each with its letter, and a lookup of a dot's entry.
+// Every entry exists, with its letter, before the lookup is returned: it
+// only finds, it never creates.
 func legendEntries(read legionRead) ([]*legendEntry, func(*string) *legendEntry) {
 	byID := map[string]*legendEntry{}
 	var unknown *legendEntry
-	entryOf := func(model *string) *legendEntry {
+	add := func(model *string) {
 		if model == nil {
 			if unknown == nil {
-				unknown = &legendEntry{label: "model not known", paint: keyPaints["none"]}
+				unknown = &legendEntry{label: "model not known", paint: keyPaints["none"], identity: "none"}
 			}
-			return unknown
+			return
 		}
-		if entry, ok := byID[*model]; ok {
-			return entry
+		if _, ok := byID[*model]; ok {
+			return
 		}
 		// A model the answer does not describe is drawn as one not known,
 		// under its own id.
-		entry := &legendEntry{id: *model, label: clean(*model), paint: keyPaints["none"]}
+		entry := &legendEntry{id: *model, label: clean(*model), paint: keyPaints["none"], identity: "none"}
 		if described, ok := read.Models[*model]; ok {
 			entry.label = clean(described.Label)
 			if entry.label == "" || (described.InCatalog != nil && !*described.InCatalog) {
@@ -287,25 +293,19 @@ func legendEntries(read legionRead) ([]*legendEntry, func(*string) *legendEntry)
 			} else if described.Maker != nil && legionMakers[*described.Maker] != "" {
 				entry.label += " · " + legionMakers[*described.Maker]
 			}
-			entry.paint = paintOf(described.Color.Custom, described.Color.Default)
+			entry.paint, entry.identity = paintOf(described.Color.Custom, described.Color.Default)
 		}
 		byID[*model] = entry
-		return entry
 	}
-	ids := make([]string, 0, len(read.Models))
 	for id := range read.Models {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		entryOf(&id)
+		add(&id)
 	}
 	for _, century := range read.Centuries {
 		if century.Officer != nil {
-			entryOf(century.Officer.Model).dots++
+			add(century.Officer.Model)
 		}
 		for _, unit := range century.Units {
-			entryOf(unit.Model).dots++
+			add(unit.Model)
 		}
 	}
 	entries := make([]*legendEntry, 0, len(byID)+1)
@@ -328,18 +328,34 @@ func legendEntries(read legionRead) ([]*legendEntry, func(*string) *legendEntry)
 			entry.letter = rune('a' + index)
 		}
 	}
+	entryOf := func(model *string) *legendEntry {
+		if model == nil {
+			return unknown
+		}
+		return byID[*model]
+	}
+	for _, century := range read.Centuries {
+		if century.Officer != nil {
+			entryOf(century.Officer.Model).dots++
+		}
+		for _, unit := range century.Units {
+			entryOf(unit.Model).dots++
+		}
+	}
 	return entries, entryOf
 }
 
-// collide says two models look the same at a depth.
+// collide says two different colour identities look the same at a depth.
+// Models that share an identity (two models of one maker, by default)
+// share their colour as in the Cockpit, and the legend names them.
 func collide(entries []*legendEntry, depth colorDepth) bool {
-	seen := map[string]bool{}
+	identities := map[string]string{}
 	for _, entry := range entries {
 		sgr := entry.paint.sgr(depth)
-		if seen[sgr] {
+		if identity, seen := identities[sgr]; seen && identity != entry.identity {
 			return true
 		}
-		seen[sgr] = true
+		identities[sgr] = entry.identity
 	}
 	return false
 }
@@ -395,12 +411,18 @@ func legionGrid(read legionRead, style legionStyle, mark func(legionDot) (string
 			row.painted(mark(unit))
 		}
 		if century.More.Count > 0 {
-			if row == nil {
+			more := "+" + strconv.Itoa(century.More.Count)
+			switch {
+			case row == nil:
 				row = &lineBuilder{}
-			} else {
+			case style.width > 0 && row.width+1+len(more) > style.width:
+				// It does not fit after the last dot: a row of its own.
+				lines = append(lines, row.line())
+				row = &lineBuilder{}
+			default:
 				row.plain(" ")
 			}
-			row.plain("+" + strconv.Itoa(century.More.Count))
+			row.plain(more)
 		}
 		if row != nil {
 			lines = append(lines, row.line())

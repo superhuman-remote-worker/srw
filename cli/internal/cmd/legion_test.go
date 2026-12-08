@@ -24,9 +24,7 @@ func legionFixture(t *testing.T) []byte {
 	return data
 }
 
-// legionVariant is the fixture with a change. In the fixture two models
-// fall back to the same colour, so it always draws letters; the variant
-// "distinct" gives each model its own colour and Muse Spark the ink key.
+// legionVariant is the fixture with a change.
 func legionVariant(t *testing.T, change func(read map[string]any)) []byte {
 	t.Helper()
 	var read map[string]any
@@ -41,10 +39,14 @@ func legionVariant(t *testing.T, change func(read map[string]any)) []byte {
 	return data
 }
 
-func distinct(read map[string]any) {
-	models := read["models"].(map[string]any)
-	models["claude-opus-4-1"].(map[string]any)["color"].(map[string]any)["default"] = "violet"
-	models["muse-spark-1.3"].(map[string]any)["color"].(map[string]any)["default"] = "ink"
+// museColor gives Muse Spark another colour: the admin's own hex, or a key.
+// In the fixture it shares lapis with claude-opus-4-1 (one identity, one
+// colour), and GPT-6.2 is teal.
+func museColor(custom any, key string) func(read map[string]any) {
+	return func(read map[string]any) {
+		color := read["models"].(map[string]any)["muse-spark-1.3"].(map[string]any)["color"].(map[string]any)
+		color["custom"], color["default"] = custom, key
+	}
 }
 
 // legionServer serves a read and keeps the view header of each request.
@@ -163,21 +165,26 @@ func TestLegionInAPipeIsLettersWithTheLegendBelow(t *testing.T) {
 func TestLegionDrawsDotsInTheModelsColours(t *testing.T) {
 	h := newHarness(t)
 	h.login()
-	legionServer(h, legionVariant(t, distinct))
+	legionServer(h, legionFixture(t))
 	h.stdoutTerminal, h.width = true, 100
 	h.env["COLORTERM"], h.env["TERM"] = "truecolor", "xterm-256color"
 	out, errOut, code := h.run("", "legion")
 	if code != exit.OK {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	// Ada's working session is a ringed dot in copper; Bob's units are ink
-	// (the terminal's own colour, no escape) and the colour of "none".
+	// Ada's working session is a ringed dot in copper; DeepSeek's custom
+	// blue is drawn as it is; Bob's two Muse Spark units are lapis, the
+	// colour claude-opus-4-1 has too: one identity is one colour, and the
+	// legend names both models. Bob's last unit has no model: "none".
+	lapis, none := "\x1b[38;2;122;155;198m●\x1b[39m", "\x1b[38;2;134;126;118m●\x1b[39m"
 	want(t, out,
 		"Ada's Project",
 		"\x1b[38;2;212;138;77m⊙\x1b[39m",
-		"● ● \x1b[38;2;134;126;118m●\x1b[39m",
+		lapis+" "+lapis+" "+none,
 		"\x1b[38;2;59;130;246m⊙\x1b[39m",
 		"a \x1b[38;2;212;138;77m●\x1b[39m Claude Opus 5.5 · Anthropic",
+		"b "+lapis+" claude-opus-4-1 — no longer in the catalog",
+		"e "+lapis+" Muse Spark 1.3 · Meta",
 		"⊙ working, or waiting for you",
 	)
 	// The legend stands to the right of the grid.
@@ -194,19 +201,35 @@ func TestLegionDrawsDotsInTheModelsColours(t *testing.T) {
 	}
 }
 
+func TestLegionInkIsTheTerminalsOwnColour(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	legionServer(h, legionVariant(t, museColor(nil, "ink")))
+	h.stdoutTerminal, h.env["COLORTERM"] = true, "truecolor"
+	out, _, code := h.run("", "legion")
+	if code != exit.OK {
+		t.Fatal(code)
+	}
+	// No escape around an ink dot or its swatch.
+	want(t, out, "\n● ● \x1b[38;2;134;126;118m●\x1b[39m\n", "e ● Muse Spark 1.3 · Meta")
+}
+
 func TestLegionAt256ColoursUsesTheNearestEntry(t *testing.T) {
 	h := newHarness(t)
 	h.login()
-	legionServer(h, legionVariant(t, distinct))
+	legionServer(h, legionFixture(t))
 	h.stdoutTerminal, h.width = true, 100
 	h.env["TERM"] = "xterm-256color"
 	out, _, code := h.run("", "legion")
 	if code != exit.OK {
 		t.Fatal(code)
 	}
-	want(t, out, "\x1b[38;5;173m⊙\x1b[39m", "\x1b[38;5;244m●\x1b[39m")
+	want(t, out, "\x1b[38;5;173m⊙\x1b[39m", "\x1b[38;5;244m●\x1b[39m", "\x1b[38;5;104m●\x1b[39m", "\x1b[38;5;69m⊙\x1b[39m")
 	if strings.Contains(out, "38;2;") {
 		t.Error("24-bit colour without COLORTERM")
+	}
+	if rows := linesAfter(t, out, "Platform", 2); !strings.HasPrefix(rows[1], "⊙ ⊙ ⊙ ⊙ ⊙ ● ● ● ● +9") {
+		t.Errorf("Platform's rows: %q", rows)
 	}
 }
 
@@ -217,14 +240,12 @@ func TestLegionDrawsLettersWithoutColourAt16ColoursAndOnACollision(t *testing.T)
 		env     map[string]string
 		colours bool
 	}{
-		{"NO_COLOR", func(t *testing.T) []byte { return legionVariant(t, distinct) },
-			map[string]string{"NO_COLOR": "1", "COLORTERM": "truecolor"}, false},
-		{"TERM=dumb", func(t *testing.T) []byte { return legionVariant(t, distinct) },
-			map[string]string{"TERM": "dumb", "COLORTERM": "truecolor"}, false},
-		{"16 colours", func(t *testing.T) []byte { return legionVariant(t, distinct) },
-			map[string]string{"TERM": "xterm"}, true},
-		// claude-opus-4-1 and muse-spark-1.3 both fall back to lapis.
-		{"a collision", legionFixture, map[string]string{"COLORTERM": "truecolor"}, true},
+		{"NO_COLOR", legionFixture, map[string]string{"NO_COLOR": "1", "COLORTERM": "truecolor"}, false},
+		{"TERM=dumb", legionFixture, map[string]string{"TERM": "dumb", "COLORTERM": "truecolor"}, false},
+		{"16 colours", legionFixture, map[string]string{"TERM": "xterm"}, true},
+		// Muse Spark's own #60b0b0 and GPT-6.2's teal are one 256-colour entry.
+		{"two colours alike at 256", func(t *testing.T) []byte { return legionVariant(t, museColor("#60b0b0", "lapis")) },
+			map[string]string{"TERM": "xterm-256color"}, true},
 	}
 	for _, each := range cases {
 		t.Run(each.name, func(t *testing.T) {
@@ -250,17 +271,44 @@ func TestLegionDrawsLettersWithoutColourAt16ColoursAndOnACollision(t *testing.T)
 	}
 }
 
-func TestLegionCollisionKeepsTheTrueColours(t *testing.T) {
+func TestLegionCollisionIsTwoDifferentColoursThatLookTheSame(t *testing.T) {
 	h := newHarness(t)
 	h.login()
-	legionServer(h, legionFixture(t))
-	h.stdoutTerminal, h.env["COLORTERM"] = true, "truecolor"
-	out, _, _ := h.run("", "legion")
-	// The two lapis models: letters b and e, both drawn in lapis.
-	want(t, out, "\x1b[38;2;122;155;198mb\x1b[39m", "\x1b[38;2;122;155;198me\x1b[39m")
+	h.stdoutTerminal = true
+	run := func(body []byte, env map[string]string) string {
+		t.Helper()
+		legionServer(h, body)
+		h.env = env
+		out, errOut, code := h.run("", "legion")
+		if code != exit.OK {
+			t.Fatalf("%d %s", code, errOut)
+		}
+		return out
+	}
+	truecolor, colors256 := map[string]string{"COLORTERM": "truecolor"}, map[string]string{"TERM": "xterm-256color"}
+	dots := func(out string) bool {
+		return strings.HasPrefix(linesAfter(t, out, "Platform", 2)[1], "⊙ ⊙ ⊙ ⊙ ⊙ ● ● ● ● +9")
+	}
+	// The committed fixture: claude-opus-4-1 and Muse Spark share lapis, one
+	// identity, so dots at every depth with colours enough.
+	for _, env := range []map[string]string{truecolor, colors256} {
+		if out := run(legionFixture(t), env); !dots(out) {
+			t.Errorf("one shared colour drew letters (%v):\n%s", env, visible(out))
+		}
+	}
+	// Muse Spark's own hex is GPT-6.2's teal exactly: two identities, one
+	// colour, so letters, each in that colour.
+	out := run(legionVariant(t, museColor("#5fb0a8", "lapis")), truecolor)
+	want(t, out, "\x1b[38;2;95;176;168md\x1b[39m", "\x1b[38;2;95;176;168me\x1b[39m")
+	// #60b0b0 differs from teal in 24 bits and is the same entry at 256.
+	near := legionVariant(t, museColor("#60b0b0", "lapis"))
+	if out := run(near, truecolor); !dots(out) {
+		t.Errorf("two different 24-bit colours drew letters:\n%s", visible(out))
+	}
+	out = run(near, colors256)
+	want(t, out, "\x1b[38;5;73md\x1b[39m", "\x1b[38;5;73me\x1b[39m")
 	// At 16 colours the letters are coloured from the sixteen.
-	h.env["COLORTERM"], h.env["TERM"] = "", "xterm"
-	out, _, _ = h.run("", "legion")
+	out = run(legionFixture(t), map[string]string{"TERM": "xterm"})
 	if !regexp.MustCompile("\x1b\\[(3[0-7]|9[0-7])m[a-f]\x1b\\[39m").MatchString(out) {
 		t.Errorf("no letter in one of the sixteen colours:\n%q", out)
 	}
@@ -269,7 +317,7 @@ func TestLegionCollisionKeepsTheTrueColours(t *testing.T) {
 func TestLegionForcedColourGoesIntoAPipe(t *testing.T) {
 	h := newHarness(t)
 	h.login()
-	legionServer(h, legionVariant(t, distinct))
+	legionServer(h, legionFixture(t))
 	h.env["FORCE_COLOR"], h.env["COLORTERM"] = "1", "truecolor"
 	out, _, _ := h.run("", "legion")
 	want(t, out, "\x1b[38;2;212;138;77m⊙\x1b[39m")
@@ -285,7 +333,6 @@ func TestLegionUnder80ColumnsPutsTheLegendBelow(t *testing.T) {
 	h.login()
 	long := strings.Repeat("Quarterly infrastructure review ", 3)
 	legionServer(h, legionVariant(t, func(read map[string]any) {
-		distinct(read)
 		read["centuries"].([]any)[0].(map[string]any)["project_name"] = long
 	}))
 	h.stdoutTerminal, h.width = true, 60
@@ -470,7 +517,7 @@ func TestLegionColourDecision(t *testing.T) {
 
 func TestLegionOnALegacyConsoleDrawsLetters(t *testing.T) {
 	var read legionRead
-	if err := json.Unmarshal(legionVariant(t, distinct), &read); err != nil {
+	if err := json.Unmarshal(legionFixture(t), &read); err != nil {
 		t.Fatal(err)
 	}
 	out := renderLegion(read, legionStyle{depth: color24bit, noRing: true, width: 100})
@@ -480,26 +527,52 @@ func TestLegionOnALegacyConsoleDrawsLetters(t *testing.T) {
 }
 
 func TestLegionLettersFollowTheLegendOrder(t *testing.T) {
-	// Two models with one label are told apart by their ids, every time.
+	// Two models with one label are told apart by their ids, every time; a
+	// model the answer does not describe has its letter like the others.
 	read := legionRead{
 		Models: map[string]legionModel{
 			"m-b": {Label: "Same"}, "m-a": {Label: "Same"}, "m-c": {Label: "another"},
 		},
 		Centuries: []legionCentury{{Units: []legionDot{
 			{State: "working", Model: ptr("m-a")}, {State: "paused", Model: ptr("m-b")},
-			{State: "paused", Model: ptr("m-c")}, {State: "paused"},
+			{State: "paused", Model: ptr("m-c")}, {State: "paused"}, {State: "waiting", Model: ptr("m-x")},
 		}}},
 	}
 	for range 20 {
 		out := renderLegion(read, legionStyle{depth: noColor})
-		if !strings.HasPrefix(out, "No project\nB c a d\n") || !strings.Contains(out, "a another") ||
-			!strings.Contains(out, "b Same") || !strings.Contains(out, "d model not known") {
-			t.Fatalf("the letters moved:\n%s", out)
+		if !strings.HasPrefix(out, "No project\nC d a e B\n") || strings.ContainsRune(out, 0) {
+			t.Fatalf("the letters moved:\n%q", out)
 		}
+		want(t, out, "a another", "b m-x", "c Same", "d Same", "e model not known")
 	}
 }
 
 func ptr(text string) *string { return &text }
+
+func TestLegionPlusNFitsTheWidth(t *testing.T) {
+	// A full row of 13 dots takes 25 columns; " +120" after it needs 30.
+	century := legionCentury{}
+	for range 13 {
+		century.Units = append(century.Units, legionDot{State: "paused"})
+	}
+	century.More.Count = 120
+	read := legionRead{Centuries: []legionCentury{century}}
+	full := strings.TrimSpace(strings.Repeat("a ", 13))
+	for width, rows := range map[int][]string{
+		30: {full + " +120"},
+		27: {full, "+120"},
+		26: {full, "+120"},
+		24: {strings.TrimSpace(strings.Repeat("a ", 12)), "a +120"},
+	} {
+		out := renderLegion(read, legionStyle{depth: noColor, width: width})
+		if got := linesAfter(t, out, "No project", len(rows)); strings.Join(got, "\n") != strings.Join(rows, "\n") {
+			t.Errorf("%d columns: %q, want %q", width, got, rows)
+		}
+		if columns := widest(out); columns > width {
+			t.Errorf("%d columns: a line takes %d:\n%s", width, columns, out)
+		}
+	}
+}
 
 func TestLegionMeasuresWideCharacters(t *testing.T) {
 	for text, columns := range map[string]int{"Research": 8, "研究プロジェクト": 16, "café": 4, "é": 1, "🚀 Launch": 9, "●⊙": 2} {

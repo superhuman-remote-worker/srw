@@ -100,18 +100,21 @@ var keyPaints = map[string]paint{
 	"none":   {color: rgb{0x86, 0x7e, 0x76}},
 }
 
-// paintOf is a model's paint: the admin's own hex as it is, else its key's.
-// A key this srw does not know (a newer server) paints as none.
-func paintOf(custom *string, key string) paint {
+// paintOf is a model's paint and its colour identity: the admin's own hex as
+// it is (the identity is the hex), else its key's (the identity is the key).
+// A key this srw does not know (a newer server) paints as none, as in the
+// Cockpit. Models of one identity share one colour by design (a maker's
+// default); only two identities that look alike call for letters.
+func paintOf(custom *string, key string) (paint, string) {
 	if custom != nil {
 		if color, ok := parseHex(*custom); ok {
-			return paint{color: color}
+			return paint{color: color}, strings.ToLower(*custom)
 		}
 	}
 	if known, ok := keyPaints[key]; ok {
-		return known
+		return known, key
 	}
-	return keyPaints["none"]
+	return keyPaints["none"], "none"
 }
 
 func parseHex(text string) (rgb, bool) {
