@@ -262,12 +262,18 @@ No project   Alone in a block's first row: the officer
   Windows Terminal, and when two different model colours would look the same
   on this terminal, every dot is its model's letter from the legend (`a`,
   `b`, …), in upper case when it is working or waiting for you.
+- **Your personal project is "Personal project".** As in the Cockpit, the
+  block of your own personal project reads **Personal project** while it has
+  the name it got at sign-up; a name you gave it shows as is, and another
+  user's personal project shows its name with the owner in brackets. `srw`
+  asks `GET /api/auth/me` which project is yours.
 - **`--mine`.** With a token that has the `admin` scope, the legion holds
   everyone's jobs, automations and officers, as **All data** does in the
   Cockpit; `--mine` shows what **Only my data** shows. Sessions are always
   your own.
 - **`-o json` or `-o yaml`** prints the server's answer,
-  `GET /api/me/legion`, unchanged. There is no `-o name`.
+  `GET /api/me/legion`, unchanged, with the projects' stored names. There is
+  no `-o name`.
 
 The terminal changes how the grid looks, never what it says: in a pipe it is
 the same grid, in letters.

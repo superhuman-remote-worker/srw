@@ -154,9 +154,10 @@ func TestLegionInAPipeIsLettersWithTheLegendBelow(t *testing.T) {
 	if out != legionInAPipe {
 		t.Errorf("got:\n%s\nwant:\n%s", out, legionInAPipe)
 	}
-	// The full view's read: every frame, the server's 13 dots, no view.
-	if last := h.requests[len(h.requests)-1]; last != "GET /api/me/legion" {
-		t.Errorf("request: %s", last)
+	// The full view's read: every frame, the server's 13 dots, no view;
+	// then who the caller is, for their personal project's name.
+	if got := h.requests[len(h.requests)-2:]; got[0] != "GET /api/me/legion" || got[1] != "GET /api/auth/me" {
+		t.Errorf("requests: %v", got)
 	}
 	if len(*views) != 1 || (*views)[0] != "" {
 		t.Errorf("a view header was sent: %q", *views)
@@ -363,6 +364,62 @@ func TestLegionUnder80ColumnsPutsTheLegendBelow(t *testing.T) {
 		t.Errorf("a line takes %d columns of 30:\n%s", columns, visible(out))
 	}
 	want(t, visible(out), "b ● claude-opus-4-1 — no…    1")
+}
+
+// The caller's own personal project ("Ada's Project", ...0005 in the
+// fixture) is "Personal project" and sorts as that; Bob's keeps its name.
+const legionWithYourPersonalProject = `Bob's Project (Bob)
+e e f
+
+Ops
+d
+D D C D d c f
+
+Personal project
+A
+
+Platform
+`
+
+func TestLegionNamesYourOwnPersonalProject(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	h.identity["user"].(map[string]any)["default_project_id"] = "22222222-2222-4222-8222-000000000005"
+	legionServer(h, legionFixture(t))
+	out, errOut, code := h.run("", "legion")
+	if code != exit.OK {
+		t.Fatalf("%d %s", code, errOut)
+	}
+	if !strings.HasPrefix(out, legionWithYourPersonalProject) || strings.Contains(out, "Ada's Project") {
+		t.Errorf("got:\n%s", out)
+	}
+	// -o json is the server's answer: the stored name, and no second request.
+	before := len(h.requests)
+	out, _, _ = h.run("", "legion", "-o", "json")
+	if !strings.Contains(out, `"Ada's Project"`) || strings.Contains(out, "Personal project") {
+		t.Errorf("-o json: %s", out)
+	}
+	if got := h.requests[before:]; len(got) != 1 || got[0] != "GET /api/me/legion" {
+		t.Errorf("-o json requests: %v", got)
+	}
+}
+
+func TestLegionKeepsANameYouChoseAndTheStoredNamesWithoutAnIdentity(t *testing.T) {
+	h := newHarness(t)
+	h.login()
+	legionServer(h, legionFixture(t))
+	// Platform is the caller's personal project, renamed: it stays Platform.
+	h.identity["user"].(map[string]any)["default_project_id"] = "22222222-2222-4222-8222-000000000001"
+	if out, errOut, code := h.run("", "legion"); code != exit.OK || out != legionInAPipe {
+		t.Errorf("a chosen name: %d %s\n%s", code, errOut, out)
+	}
+	// /api/auth/me failing costs nothing but the name.
+	h.handle("GET /api/auth/me", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	if out, errOut, code := h.run("", "legion"); code != exit.OK || out != legionInAPipe || errOut != "" {
+		t.Errorf("no identity: %d %q\n%s", code, errOut, out)
+	}
 }
 
 func TestLegionJSONIsTheReadUnchanged(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -145,6 +146,7 @@ func (a *App) legion(ctx context.Context, mine bool) error {
 	if err := json.Unmarshal(response.Body, &read); err != nil {
 		return exit.New(exit.Failed, "the server's answer is not a legion: %v", err)
 	}
+	read = personalName(read, a.ownPersonalProject(ctx, client))
 	facts := terminalFacts{
 		getenv: a.Getenv, terminal: a.StdoutIsTerminal,
 		windows: runtime.GOOS == "windows", enable: a.EnableColor,
@@ -152,6 +154,52 @@ func (a *App) legion(ctx context.Context, mine bool) error {
 	style := legionStyle{depth: detectColor(facts), noRing: legacyConsole(facts), width: a.TerminalWidth}
 	_, err = io.WriteString(a.Out, renderLegion(read, style))
 	return err
+}
+
+// personalProjectLabel is the caller's own personal project's name in the
+// terminal view, as in the Cockpit (owner, 2026-12-08).
+const personalProjectLabel = "Personal project"
+
+// generatedPersonalName matches the names the server gives a personal project
+// when it creates it: "<display name>'s Project", or "…'s Workspace" from
+// older installs.
+var generatedPersonalName = regexp.MustCompile(`'s (Project|Workspace)$`)
+
+// ownPersonalProject is the id of the caller's own personal project, from
+// GET /api/auth/me (any token may read it); "" when the answer does not say,
+// and then every block keeps the server's name.
+func (a *App) ownPersonalProject(ctx context.Context, client *api.Client) string {
+	response, err := client.Send(ctx, api.Request{Method: routes.AuthMe.Method, Path: routes.AuthMe.Path, Known: true})
+	if err != nil {
+		return ""
+	}
+	var who identity
+	if json.Unmarshal(response.Body, &who) != nil || who.User.DefaultProjectID == nil {
+		return ""
+	}
+	return *who.User.DefaultProjectID
+}
+
+// personalName names the caller's own personal project "Personal project"
+// while it keeps its generated name, before the blocks are sorted, as the
+// Cockpit does: a name its owner chose stays, and another user's personal
+// project keeps its name and owner. The terminal view only: -o json and
+// -o yaml print the server's answer.
+func personalName(read legionRead, own string) legionRead {
+	if own == "" {
+		return read
+	}
+	centuries := make([]legionCentury, len(read.Centuries))
+	for index, century := range read.Centuries {
+		if century.ProjectID != nil && strings.EqualFold(*century.ProjectID, own) &&
+			century.ProjectName != nil && generatedPersonalName.MatchString(*century.ProjectName) {
+			name := personalProjectLabel
+			century.ProjectName = &name
+		}
+		centuries[index] = century
+	}
+	read.Centuries = centuries
+	return read
 }
 
 // legionMissing says so when the server is older than the legion, naming
