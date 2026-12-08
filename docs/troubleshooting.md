@@ -563,6 +563,21 @@ SELECT pid, state, xact_start, left(query, 80)
 End what holds it open, then restart the orchestrator:
 `kubectl -n srw rollout restart deploy/srw-orchestrator`.
 
+If no transaction stays open, the build itself takes longer than 20 seconds
+because its table is large. `idx_thread_events_turn_lifecycle`, for example,
+reads all of `thread_events`, which keeps every streamed frame of a session
+for up to a week. Build the index by hand, without the time limit, in the
+same database:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS public.<name>;
+```
+
+Then run the `CREATE INDEX CONCURRENTLY` statement of the migration that names
+the index, from `src/orchestrator/database/migrations/app/` in the SRW source
+at your release's tag. Neither statement may run inside a transaction. At its
+next start the orchestrator finds the index and records the migration as done.
+
 ## Still stuck
 
 The [Helm chart guide](../helm/README.md) covers each value and the failure
