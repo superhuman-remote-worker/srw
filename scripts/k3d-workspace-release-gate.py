@@ -1874,8 +1874,16 @@ class Gate:
                 time.sleep(3)
         return self.delete_job(job_id, step="delete the job")
 
-    def run_objects(self) -> tuple[list[str], list[str], list[str], list[str]]:
-        """Jobs to remove, jobs kept, Sessions and connectors of this run."""
+    def run_objects(
+        self, *, from_memory: bool
+    ) -> tuple[list[str], list[str], list[str], list[str]]:
+        """Jobs to remove, jobs kept, Sessions and connectors of this run.
+
+        ``from_memory`` adds the ids this run made to what the database
+        holds (what to remove, so that nothing the run made is missed); the
+        recount after the removal leaves it out and counts only what the
+        database still holds. The job kept for 11b is left out either way.
+        """
         jobs = self.rows(
             "SELECT id::text AS id, (coalesce(title, '') LIKE '%" + KEEP_MARK + "%' OR "
             "description LIKE '%" + KEEP_MARK + "%') AS kept FROM jobs WHERE "
@@ -1893,18 +1901,22 @@ class Gate:
         kept_ids = {row["id"] for row in jobs if row["kept"]}
         if "kept" in self.jobs:
             kept_ids.add(self.jobs["kept"])
-        remove = sorted(
-            ({row["id"] for row in jobs} | set(self.jobs.values())) - kept_ids
-        )
+        job_ids = {row["id"] for row in jobs}
+        thread_ids = {row["id"] for row in threads}
+        connector_ids = {row["id"] for row in connectors}
+        if from_memory:
+            job_ids |= set(self.jobs.values())
+            thread_ids |= set(self.sessions)
+            connector_ids |= set(self.connectors)
         return (
-            remove,
+            sorted(job_ids - kept_ids),
             sorted(kept_ids),
-            sorted({row["id"] for row in threads} | set(self.sessions)),
-            sorted({row["id"] for row in connectors} | set(self.connectors)),
+            sorted(thread_ids),
+            sorted(connector_ids),
         )
 
     def remove_run_objects(self) -> bool:
-        remove, _kept, threads, connectors = self.run_objects()
+        remove, _kept, threads, connectors = self.run_objects(from_memory=True)
         self.removed_ids = (list(remove), list(threads))
         ok = True
         for thread_id in threads:
@@ -1937,7 +1949,9 @@ class Gate:
         if fixture.get("error") or fixture.get("repository") is not True:
             self.note("the repository fixture was not removed")
             ok = False
-        left_jobs, _kept, left_threads, left_connectors = self.run_objects()
+        left_jobs, _kept, left_threads, left_connectors = self.run_objects(
+            from_memory=False
+        )
         if left_jobs or left_threads or left_connectors:
             self.note(
                 f"left: {len(left_jobs)} job(s), {len(left_threads)} Session(s), "

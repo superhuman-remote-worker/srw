@@ -454,6 +454,92 @@ def test_the_store_is_given_back_in_check_9_when_the_deny_call_itself_fails(
     assert _KEY_ID not in out
 
 
+_RUN_JOBS = [f"{n}" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f" for n in range(1, 7)]
+_KEPT_JOB = "0" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
+_SESSION = "7" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
+_CONNECTOR = "8" * 8 + "-1d2a-4c3b-9e8f-6a5b4c3d2e1f"
+
+
+def _cleanup_gate(monkeypatch, *, memory=True, stays=()):
+    """A run's gate at its cleanup. The database holds six jobs of the run,
+    the job kept for 11b, one Session and one connector; with ``memory`` the
+    gate's memory holds the same ids (a sweep's holds none). Each removal
+    answers "removed" and takes its row away, except the ids in ``stays``."""
+    db = {
+        "jobs": [{"id": job, "kept": False} for job in _RUN_JOBS]
+        + [{"id": _KEPT_JOB, "kept": True}],
+        "threads": [{"id": _SESSION}],
+        "connectors": [{"id": _CONNECTOR}],
+    }
+
+    def table(name):
+        return lambda _arguments, _stdin: json.dumps(db[name])
+
+    def remove_fixture(_arguments, stdin):
+        assert json.loads(stdin)["connectors"] == [_CONNECTOR]
+        db["connectors"] = [row for row in db["connectors"] if row["id"] in stays]
+        return json.dumps({"repository": True})
+
+    g, fake = _gate(
+        monkeypatch,
+        {
+            "find the run's jobs": table("jobs"),
+            "find the run's Sessions": table("threads"),
+            "find the run's connectors": table("connectors"),
+            "remove the repository fixture": remove_fixture,
+        },
+    )
+    removed = []
+
+    def removal(name):
+        def remove(row_id):
+            removed.append(row_id)
+            if row_id not in stays:
+                db[name] = [row for row in db[name] if row["id"] != row_id]
+            return True
+
+        return remove
+
+    g.remove_job = removal("jobs")
+    g.remove_session = removal("threads")
+    if memory:
+        g.jobs = {f"job {n}": job for n, job in enumerate(_RUN_JOBS)}
+        g.jobs["kept"] = _KEPT_JOB
+        g.sessions = [_SESSION]
+        g.connectors = [_CONNECTOR]
+    return g, fake, removed
+
+
+@pytest.mark.parametrize("memory", [True, False], ids=["run", "sweep"])
+def test_the_cleanup_counts_what_is_left_from_the_database(
+    memory, monkeypatch, no_cluster, capsys
+):
+    # Gate run 1: everything was removed, but the recount still added the
+    # ids in the gate's memory and printed "left: 7 job(s), 1 Session(s),
+    # 1 connector(s)".
+    g, fake, removed = _cleanup_gate(monkeypatch, memory=memory)
+
+    assert g.remove_run_objects() is True
+    out = capsys.readouterr().out
+    assert "left:" not in out
+    assert g.cleanup_failed == []
+    assert fake.unexpected == []
+    # A sweep finds the interrupted run's objects in the database alone.
+    assert sorted(removed) == sorted([_SESSION, *_RUN_JOBS])
+    assert len(fake.steps("find the run's jobs")) == 2
+
+
+def test_the_cleanup_names_what_the_database_still_holds(
+    monkeypatch, no_cluster, capsys
+):
+    g, fake, _removed = _cleanup_gate(monkeypatch, stays={_RUN_JOBS[0]})
+
+    assert g.remove_run_objects() is False
+    out = capsys.readouterr().out
+    assert "left: 1 job(s), 0 Session(s), 0 connector(s)" in out
+    assert fake.unexpected == []
+
+
 def _check_2_gate(monkeypatch, releases):
     """Check 2 with its cluster steps stubbed; the job row's
     ``last_idle_release`` answers ``releases`` in turn, then the last one."""
