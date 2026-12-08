@@ -49,7 +49,7 @@ export default defineConfig({
 		starlight({
 			title: 'SRW docs',
 			description:
-				'Documentation for Superhuman Remote Worker, a self-hosted runtime for AI work on Kubernetes.',
+				'Documentation for Superhuman Remote Worker, an open-source, self-hosted runtime for AI work on Kubernetes.',
 			logo: { src: '../cockpit/public/favicon.svg', alt: 'SRW' },
 			favicon: '/favicon.svg',
 			// One root locale today; a German locale can be added under docs/de/.

@@ -5,11 +5,11 @@ description: Index of the public documentation for installing, using, operating 
 
 # SRW documentation
 
-Superhuman Remote Worker (SRW) is a self-hosted runtime for AI work. You
-combine an **expert** (prompt, model and tools), a **workspace** (none,
-virtual, a container pod or a VM) and **connectors** (repositories, databases,
-credentials, knowledge bases), and SRW runs them on your Kubernetes cluster as
-live sessions or autonomous jobs.
+Superhuman Remote Worker (SRW) is an open-source, self-hosted runtime for AI
+work, under the Apache License 2.0. You combine an **expert** (prompt, model
+and tools), a **workspace** (none, virtual, a container pod or a VM) and
+**connectors** (repositories, databases, credentials, knowledge bases), and
+SRW runs them on your Kubernetes cluster as live sessions or autonomous jobs.
 
 These pages are also published, with search, at
 <https://docs.superhuman-remote-worker.com>. Each page here is the source of
