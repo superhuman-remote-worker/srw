@@ -210,7 +210,10 @@ jobs, automations and officers there, not only those of their own projects;
 
 A frame shows a few dots and counts the rest as **+N**, and when not every
 project fits, the last frame reads **All projects**. Both open the whole
-legion, where each project also has a **List** of its work. To see starter
+legion, where each project also has a **List** of its work. The whole legion
+is also under **Settings → Overview → Legion**, and the **Workbench** offers
+it as a panel. Your personal project shows there, and everywhere else in the
+Cockpit, as **Personal project** until you rename it. To see starter
 prompts in the legion's place, turn off **Show your legion** under
 **Settings → General → New chat screen**; the choice is saved on your
 account. An administrator chooses the colours: see
