@@ -38,6 +38,9 @@ from orchestrator.services.blocking_effect import (
     joined_async_call,
     joined_blocking_call,
 )
+from orchestrator.services.managed_repository_process_retirement import (
+    strip_checkout_tokens_command,
+)
 from orchestrator.services.subprocess_effect import (
     SubprocessOutputLimit,
     communicate_bounded,
@@ -243,6 +246,14 @@ def _tool_error_lines(stderr_tail: bytes, *, limit: int = 2048) -> str:
     ]
     joined = "\n".join(lines).encode()[-limit:]
     return joined.decode(errors="replace").replace("\x00", "")
+
+
+#: The status a strict Pod capture's remote command exits with when the
+#: checkout token strip failed: the shell leaves before ``tar`` starts. No
+#: archive stage exits with it (tar exits 0, 1 or 2; zstd 1; bash 126, 127
+#: or 128 + a signal; ssh 255), so a stored ``rc=4`` names the strip. The
+#: job quiesce exits 4 for its own strip too.
+CHECKOUT_TOKEN_STRIP_FAILED_STATUS = 4
 
 
 # What a capture of a Pod archives, in every mode: its home folder only.
@@ -1590,6 +1601,20 @@ class SnapshotService:
             # `"${PIPESTATUS[@]}"` into `__ps` first avoids that.
             if strict_terminal:
                 tar_cmd = _snapshot_tar_pipeline(include_dirs, strict_terminal=True)
+                if source_type == "pod":
+                    # A strict capture keeps repos/, where a token-in-URL
+                    # clone holds its token in .git/config: strip it first.
+                    # Three captures reach here without the job quiesce: a
+                    # stateless Session's End, a Session's idle release and
+                    # a job's end with completion commands on (S36). At a
+                    # job's own end and its idle release the quiesce
+                    # stripped already, and this strip finds nothing. A
+                    # failed strip exits before tar starts, and the capture
+                    # fails as for a failed archive.
+                    tar_cmd = (
+                        f"{strip_checkout_tokens_command()} "
+                        f"|| exit {CHECKOUT_TOKEN_STRIP_FAILED_STATUS}; {tar_cmd}"
+                    )
             else:
                 tar_cmd = (
                     "bash -c '" + pipeline + "; "

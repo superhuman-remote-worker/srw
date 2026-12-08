@@ -358,6 +358,56 @@ def test_anything_left_behind_fails_the_scrub_after_every_step(workspace_home):
         stuck.chmod(0o700)
 
 
+# The token strip every strict snapshot capture of a Pod runs before its
+# archive.
+
+
+def _strip(home):
+    return subprocess.run(
+        ["bash", "-c", subject.strip_checkout_tokens_command(str(home))],
+        text=True,
+        capture_output=True,
+        check=False,
+        env={"PATH": os.environ["PATH"], "HOME": str(home)},
+    )
+
+
+def test_the_strip_command_is_a_no_op_without_a_repos_folder(monkeypatch, tmp_path):
+    monkeypatch.setattr(subject, "WORKSPACE_PYTHON", str(tmp_path / "no-python"))
+    home = tmp_path / "home"
+    (home / "workspace").mkdir(parents=True)
+    (home / "workspace" / "notes.md").write_text("x")
+
+    stripped = _strip(home)
+
+    assert stripped.returncode == 0, stripped.stderr
+    assert (stripped.stdout, stripped.stderr) == ("", "")
+    # The interpreter really is missing: with a repos folder the strip fails.
+    (home / "workspace" / "repos").mkdir()
+    assert _strip(home).returncode != 0
+
+
+@_needs_workspace_tools
+def test_the_strip_command_removes_both_token_forms(tmp_path):
+    home = tmp_path / "home"
+    for name, url in (
+        ("x", "https://oauth2:tok1@git.example/a.git"),
+        ("y", "https://x-access-token:ghs_tok2@git.example/b.git"),
+    ):
+        checkout = home / "workspace" / "repos" / name
+        _git(home, "init", "-q", str(checkout))
+        _git(home, "-C", str(checkout), "remote", "add", "origin", url)
+
+    stripped = _strip(home)
+
+    assert stripped.returncode == 0, stripped.stderr
+    # The program's report is discarded: in a capture it would precede the
+    # archive on the same output.
+    assert stripped.stdout == ""
+    assert "remote.origin.url https://git.example/a.git" in _remotes(home, "x")
+    assert "remote.origin.url https://git.example/b.git" in _remotes(home, "y")
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fingerprint", ["", "MD5:aa", None])
 async def test_the_credential_scrub_needs_an_exact_pin(monkeypatch, fingerprint):

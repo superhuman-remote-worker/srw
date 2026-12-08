@@ -342,8 +342,9 @@ async def test_the_capture_runs_on_the_same_channel():
         "30022",
         "agent-host@10.0.0.5",
     )
-    assert ssh[-1] == _snapshot_tar_pipeline(
-        list(POD_CAPTURE_DIRS), strict_terminal=True
+    # The archive follows the checkout token strip (tests/test_snapshot_service.py).
+    assert ssh[-1].endswith(
+        "; " + _snapshot_tar_pipeline(list(POD_CAPTURE_DIRS), strict_terminal=True)
     )
 
 

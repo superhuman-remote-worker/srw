@@ -22,12 +22,13 @@
 See knowledge-base/knowledge/features/workspace_durability_tiering.md §C2/§C3.
 """
 
+import base64
 import hashlib
 import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from botocore.exceptions import (
@@ -45,9 +46,15 @@ from botocore.exceptions import (
 )
 
 from orchestrator.services.container_idle_release import ContainerIdleReleaseService
+from orchestrator.services.managed_repository_process_retirement import (
+    strip_checkout_tokens_command,
+)
 from orchestrator.services.snapshot_service import (
+    CHECKOUT_TOKEN_STRIP_FAILED_STATUS,
+    POD_CAPTURE_DIRS,
     SnapshotService,
     SnapshotStoreUnreachable,
+    _snapshot_tar_pipeline,
     snapshot_store_unreachable,
 )
 
@@ -1486,3 +1493,86 @@ class TestStoreUnreachable:
             self._JOB_ID, str(dest), raise_unreachable=True
         )
         assert dest.read_bytes() == self._ARCHIVE
+
+
+# Every strict capture of a Pod strips the repository tokens from its clones'
+# remotes before the archive is read; no other capture runs the strip.
+
+
+def _child(*, stdout: list[bytes], returncode: int) -> MagicMock:
+    process = MagicMock()
+    process.stdout.read = AsyncMock(side_effect=[*stdout, b""])
+    process.stderr.read = AsyncMock(side_effect=[b""])
+    process.wait = AsyncMock(return_value=returncode)
+    process.returncode = returncode
+    return process
+
+
+async def _remote_command_of_a_capture(**capture_kwargs) -> str:
+    """The remote command one successful capture sends over SSH. The host-key
+    scan, the SSH child, the archive check, the environment collection and
+    the upload are faked."""
+
+    key = b"workspace-host-key"
+    fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode(
+        "ascii"
+    ).rstrip("=")
+    scanned = f"10.0.0.5 ssh-ed25519 {base64.b64encode(key).decode('ascii')}\n"
+    children = {
+        "ssh-keyscan": _child(stdout=[scanned.encode()], returncode=0),
+        "ssh": _child(stdout=[b"archive"], returncode=0),
+        "bash": _child(stdout=[], returncode=0),
+    }
+    create = AsyncMock(side_effect=lambda *argv, **_kwargs: children[argv[0]])
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=create,
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            job_id="capture",
+            ssh_host="10.0.0.5",
+            ssh_port=30022,
+            expected_host_key_fingerprint=fingerprint,
+            **capture_kwargs,
+        )
+    assert captured is True
+    (ssh_call,) = [call for call in create.await_args_list if call.args[0] == "ssh"]
+    return ssh_call.args[-1]
+
+
+@pytest.mark.asyncio
+async def test_a_strict_pod_capture_strips_checkout_tokens_before_the_archive():
+    command = await _remote_command_of_a_capture(
+        source_type="pod", entity_type="threads", strict_terminal=True
+    )
+
+    strip = strip_checkout_tokens_command()
+    archive = _snapshot_tar_pipeline(list(POD_CAPTURE_DIRS), strict_terminal=True)
+    # The strip first; when it fails the shell exits before tar starts.
+    assert command == f"{strip} || exit {CHECKOUT_TOKEN_STRIP_FAILED_STATUS}; {archive}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "capture_kwargs",
+    [
+        pytest.param({"source_type": "pod", "strict_terminal": False}, id="pod"),
+        pytest.param({"source_type": "vm", "strict_terminal": True}, id="strict-vm"),
+    ],
+)
+async def test_a_non_strict_or_vm_capture_runs_no_strip(capture_kwargs):
+    command = await _remote_command_of_a_capture(**capture_kwargs)
+
+    assert strip_checkout_tokens_command() not in command
+    # The remote command is the archive alone.
+    assert command.startswith(("bash -c 'tar ", "bash -o pipefail -c 'tar "))

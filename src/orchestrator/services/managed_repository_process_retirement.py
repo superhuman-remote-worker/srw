@@ -203,6 +203,24 @@ sys.exit(1 if failed else 0)
 """
 
 
+def strip_checkout_tokens_command(home_path: str = WORKSPACE_HOME) -> str:
+    """Strip the tokens from the remotes of the checkouts under
+    ``<home>/workspace/repos`` (:data:`STRIP_CHECKOUT_TOKENS_PROGRAM`).
+
+    Without such a directory it does nothing and exits 0, and needs no
+    Python. Otherwise it exits with the program's status. The program's
+    output is discarded, so the command can precede another whose output is
+    read, such as a snapshot's archive.
+    """
+
+    repos = shlex.quote(str(home_path).rstrip("/") + "/workspace/repos")
+    return (
+        f"if [ -d {repos} ]; then "
+        f"{WORKSPACE_PYTHON} -c {shlex.quote(STRIP_CHECKOUT_TOKENS_PROGRAM)} "
+        f"{repos} >/dev/null; fi"
+    )
+
+
 def workspace_credential_scrub_command(home_path: str = WORKSPACE_HOME) -> str:
     """Remove SRW's connector credential material from one workspace home.
 
@@ -391,6 +409,7 @@ __all__ = [
     "retire_managed_repository_processes",
     "run_pinned_workspace_command",
     "scrub_workspace_credentials",
+    "strip_checkout_tokens_command",
     "whole_workspace_agent_retirement_command",
     "workspace_credential_scrub_command",
 ]

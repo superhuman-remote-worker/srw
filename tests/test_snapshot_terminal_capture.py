@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from orchestrator.services.snapshot_service import (
+    CHECKOUT_TOKEN_STRIP_FAILED_STATUS,
     CREDENTIAL_EXCLUDE_PATTERNS,
     SnapshotService,
     _may_record_failure,
@@ -1316,6 +1317,62 @@ async def test_strict_capture_failure_without_tool_lines_keeps_old_text() -> Non
 async def test_non_strict_capture_failure_stores_the_old_text() -> None:
     stored = await _failed_capture(strict=False, stderr=_MIXED_STDERR)
     assert stored["error"] == "SSH tar/zstd failed (rc=2)"
+
+
+@pytest.mark.asyncio
+async def test_a_failed_strip_fails_the_strict_capture_before_any_upload() -> None:
+    service = SnapshotService()
+    service._available = True
+    service._snapshot_is_available = AsyncMock(return_value=False)
+    service._set_snapshot_context = AsyncMock()
+    service.upload_snapshot = AsyncMock(return_value=True)
+    scan, fingerprint = _host_key_scan_process()
+    remote: list[subprocess.CompletedProcess] = []
+
+    def spawn(*argv: str, **_kwargs) -> MagicMock:
+        if argv[0] == "ssh-keyscan":
+            return scan
+        # The remote command, run by a local shell, with a strip that fails.
+        remote.append(
+            subprocess.run(
+                ["bash", "-c", argv[-1]], capture_output=True, check=False, timeout=30
+            )
+        )
+        return _capture_process(
+            stdout=[remote[-1].stdout] if remote[-1].stdout else [],
+            returncode=remote[-1].returncode,
+        )
+
+    with (
+        patch(
+            "orchestrator.services.snapshot_service.strip_checkout_tokens_command",
+            return_value="false",
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(side_effect=spawn),
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            job_id="terminal-thread",
+            ssh_host="10.0.0.5",
+            ssh_port=30022,
+            source_type="pod",
+            entity_type="threads",
+            expected_host_key_fingerprint=fingerprint,
+            strict_terminal=True,
+        )
+
+    # The shell left before tar wrote a byte, with the strip's own status.
+    assert [(run.returncode, run.stdout) for run in remote] == [
+        (CHECKOUT_TOKEN_STRIP_FAILED_STATUS, b"")
+    ]
+    assert captured is False
+    service.upload_snapshot.assert_not_awaited()
+    assert service._set_snapshot_context.await_args_list[-1].args[1] == {
+        "status": "capture_failed",
+        "error": f"SSH tar/zstd failed (rc={CHECKOUT_TOKEN_STRIP_FAILED_STATUS})",
+    }
 
 
 def test_unusable_snapshot_tmp_dir_warns_once(monkeypatch, tmp_path, caplog) -> None:
