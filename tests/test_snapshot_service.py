@@ -43,6 +43,7 @@ from botocore.exceptions import (
     SSLError,
 )
 
+from orchestrator.services.container_idle_release import ContainerIdleReleaseService
 from orchestrator.services.snapshot_service import (
     SnapshotService,
     SnapshotStoreUnreachable,
@@ -1263,7 +1264,9 @@ class TestStoreUnreachable:
     could not be reached: the S3 client's connection and time-out errors
     raise ``SnapshotStoreUnreachable``. An answer of the store (a missing
     object, access denied, a 5xx) is not one, and a caller that does not
-    ask sees exactly what it saw before: ``None`` or ``False``."""
+    ask sees exactly what it saw before: ``None`` or ``False``. A read the
+    store refuses (any client error but a missing key) raises that error
+    itself to a caller that asks (ruling W4-25)."""
 
     _JOB_ID = "11111111-2222-4333-8444-555555555555"
     _ARCHIVE = b"an archive"
@@ -1335,15 +1338,76 @@ class TestStoreUnreachable:
             await svc.get_manifest(self._JOB_ID, raise_unreachable=True)
         assert reads == ["manifest.json", "manifest.json"]
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("code", ["NoSuchKey", "AccessDenied", "NoSuchBucket"])
-    async def test_a_manifest_the_store_refused_is_none(self, svc, code):
-        self._answers(
-            svc,
-            **{"manifest.json": ClientError({"Error": {"Code": code}}, "GetObject")},
+    @staticmethod
+    def _refused(code: str) -> ClientError:
+        return ClientError(
+            {"Error": {"Code": code, "Message": "the store's own words"}},
+            "GetObject",
         )
 
+    def _store_check(self, svc, entity_type: str):
+        """The idle release's store check, asking this real snapshot service."""
+        release = ContainerIdleReleaseService(
+            db=None, provisioner=None, snapshot_service=svc, suspension=None
+        )
+        return release._store_answers(self._JOB_ID, entity_type=entity_type)
+
+    @pytest.mark.asyncio
+    async def test_a_missing_manifest_is_an_answer(self, svc):
+        self._answers(svc, **{"manifest.json": self._refused("NoSuchKey")})
+
         assert await svc.get_manifest(self._JOB_ID, raise_unreachable=True) is None
+        assert await self._store_check(svc, "jobs")() is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["AccessDenied", "NoSuchBucket", "503"])
+    async def test_a_manifest_read_the_store_refuses_is_not_an_answer(
+        self, svc, code, caplog
+    ):
+        # Ruling W4-25: a store that refuses the job's read cannot take its
+        # capture either, so the job is not quiesced for it.
+        self._answers(svc, **{"manifest.json": self._refused(code)})
+
+        # A caller that does not ask sees what it saw before.
+        assert await svc.get_manifest(self._JOB_ID) is None
+
+        caplog.clear()
+        caplog.set_level(logging.DEBUG)
+        with pytest.raises(ClientError) as raised:
+            await svc.get_manifest(self._JOB_ID, raise_unreachable=True)
+        assert raised.value.response["Error"]["Code"] == code
+        assert await self._store_check(svc, "jobs")() is False
+        # A Session's check fails at the read too; its write probe is not asked.
+        assert await self._store_check(svc, "threads")() is False
+        svc._s3.put_object.assert_not_called()
+        # The job's check names the error's type; nothing logs the store's text.
+        assert f"Snapshot store did not answer for job {self._JOB_ID}: ClientError" in [
+            r.getMessage() for r in caplog.records
+        ]
+        assert not [
+            r for r in caplog.records if "the store's own words" in r.getMessage()
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_restore_whose_manifest_read_is_refused_is_false(
+        self, svc, tmp_path
+    ):
+        # The job restore asks with ``raise_unreachable``: a refused read is
+        # an answer of the store, so the download is False, as before.
+        self._answers(
+            svc,
+            **{
+                "manifest.json": self._refused("AccessDenied"),
+                "env.tar.zst": self._refused("AccessDenied"),
+            },
+        )
+        dest = tmp_path / "restore.tar.zst"
+
+        assert (
+            await svc.download_snapshot(self._JOB_ID, str(dest), raise_unreachable=True)
+            is False
+        )
+        assert not dest.exists()
 
     @pytest.mark.asyncio
     async def test_an_archive_the_store_stops_answering(self, svc, tmp_path):

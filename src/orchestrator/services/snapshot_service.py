@@ -681,6 +681,16 @@ def snapshot_store_unreachable(exc: BaseException) -> bool:
     )
 
 
+def _store_refused_read(exc: BaseException) -> bool:
+    """Whether ``exc`` is the store's refusal of a read: a ``ClientError``
+    whose code is not ``NoSuchKey`` (access denied, no such bucket, a 5xx).
+    A missing key is an answer, not a refusal."""
+    if not BOTO3_AVAILABLE or not isinstance(exc, ClientError):
+        return False
+    response = getattr(exc, "response", None) or {}
+    return response.get("Error", {}).get("Code") != "NoSuchKey"
+
+
 class SnapshotService:
     """S3-backed snapshot management for agent environments.
 
@@ -1208,7 +1218,10 @@ class SnapshotService:
 
         With ``raise_unreachable`` a store that cannot be reached
         (:func:`snapshot_store_unreachable`) raises
-        :class:`SnapshotStoreUnreachable` instead.
+        :class:`SnapshotStoreUnreachable` instead, and a read the store
+        refuses (a ``ClientError`` other than ``NoSuchKey``: access denied,
+        no such bucket, a 5xx) raises that ``ClientError``, unlogged: the
+        caller says what it was. A missing key is still ``None``.
         """
         if not self._available or not key:
             return None
@@ -1239,6 +1252,8 @@ class SnapshotService:
                 raise SnapshotStoreUnreachable(
                     f"snapshot store unreachable reading {key}"
                 ) from e
+            if raise_unreachable and _store_refused_read(e):
+                raise
             logger.debug("get_blob miss (key=%s): %s", key, e)
             return None
 
@@ -2059,7 +2074,11 @@ class SnapshotService:
             phase_number: If set, get the phase-specific manifest.
             entity_type: S3 prefix namespace ("jobs" or "threads").
             raise_unreachable: A store that cannot be reached raises
-                :class:`SnapshotStoreUnreachable` instead of giving None.
+                :class:`SnapshotStoreUnreachable` instead of giving None,
+                and a read the store refuses (a ``ClientError`` other than
+                ``NoSuchKey``) raises that ``ClientError``, unlogged: a store
+                that refuses the read does not answer (ruling W4-25). A
+                missing manifest is still None.
 
         Returns:
             Parsed manifest dict, or None if not found.
@@ -2085,6 +2104,8 @@ class SnapshotService:
         except ClientError as e:
             if e.response.get("Error", {}).get("Code") == "NoSuchKey":
                 return None
+            if raise_unreachable:
+                raise
             logger.error("Failed to get manifest for job %s: %s", job_id, e)
             return None
         except (TypeError, ValueError):
