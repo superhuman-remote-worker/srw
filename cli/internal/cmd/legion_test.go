@@ -40,8 +40,9 @@ func legionVariant(t *testing.T, change func(read map[string]any)) []byte {
 }
 
 // museColor gives Muse Spark another colour: the admin's own hex, or a key.
-// In the fixture it shares lapis with claude-opus-4-1 (one identity, one
-// colour), and GPT-6.2 is teal.
+// In the fixture it is lapis, and GPT-6.2 is teal; claude-opus-4-1, no
+// longer in the catalog, shares copper with Claude Opus 5.5 (one identity,
+// one colour).
 func museColor(custom any, key string) func(read map[string]any) {
 	return func(read map[string]any) {
 		color := read["models"].(map[string]any)["muse-spark-1.3"].(map[string]any)["color"].(map[string]any)
@@ -172,18 +173,20 @@ func TestLegionDrawsDotsInTheModelsColours(t *testing.T) {
 	if code != exit.OK {
 		t.Fatalf("%d %s", code, errOut)
 	}
-	// Ada's working session is a ringed dot in copper; DeepSeek's custom
-	// blue is drawn as it is; Bob's two Muse Spark units are lapis, the
-	// colour claude-opus-4-1 has too: one identity is one colour, and the
-	// legend names both models. Bob's last unit has no model: "none".
+	// Ada's working session is a ringed dot in copper, the colour
+	// claude-opus-4-1 has too (its name is Anthropic's): one identity is one
+	// colour, and the legend names both models. DeepSeek's custom blue is
+	// drawn as it is; Bob's two Muse Spark units are lapis; Bob's last unit
+	// has no model: "none".
+	copper := "\x1b[38;2;212;138;77m●\x1b[39m"
 	lapis, none := "\x1b[38;2;122;155;198m●\x1b[39m", "\x1b[38;2;134;126;118m●\x1b[39m"
 	want(t, out,
 		"Ada's Project",
 		"\x1b[38;2;212;138;77m⊙\x1b[39m",
 		lapis+" "+lapis+" "+none,
 		"\x1b[38;2;59;130;246m⊙\x1b[39m",
-		"a \x1b[38;2;212;138;77m●\x1b[39m Claude Opus 5.5 · Anthropic",
-		"b "+lapis+" claude-opus-4-1 — no longer in the catalog",
+		"a "+copper+" Claude Opus 5.5 · Anthropic",
+		"b "+copper+" claude-opus-4-1 — no longer in the catalog",
 		"e "+lapis+" Muse Spark 1.3 · Meta",
 		"⊙ working, or waiting for you",
 	)
@@ -289,8 +292,8 @@ func TestLegionCollisionIsTwoDifferentColoursThatLookTheSame(t *testing.T) {
 	dots := func(out string) bool {
 		return strings.HasPrefix(linesAfter(t, out, "Platform", 2)[1], "⊙ ⊙ ⊙ ⊙ ⊙ ● ● ● ● +9")
 	}
-	// The committed fixture: claude-opus-4-1 and Muse Spark share lapis, one
-	// identity, so dots at every depth with colours enough.
+	// The committed fixture: claude-opus-4-1 and Claude Opus 5.5 share copper,
+	// one identity, so dots at every depth with colours enough.
 	for _, env := range []map[string]string{truecolor, colors256} {
 		if out := run(legionFixture(t), env); !dots(out) {
 			t.Errorf("one shared colour drew letters (%v):\n%s", env, visible(out))

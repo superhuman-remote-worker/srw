@@ -545,8 +545,9 @@ def model_entry(model_id: str, row: LegionModel | None) -> dict[str, Any]:
     ``color.default`` is the key that applies when ``custom`` is null: the
     admin's preset key, else the maker's. A catalogue miss (deleted, or
     renamed since the unit stored the id) has its id as label, no maker, the
-    stable pick by the id and ``in_catalog: false``, so a client can say "no
-    longer in the catalog" without guessing from the label.
+    colour of the maker its id names (else the stable pick by the id) and
+    ``in_catalog: false``, so a client can say "no longer in the catalog"
+    without guessing from the label.
     """
     if row is None:
         maker, key = maker_and_default_key(model_id, None, known=False)

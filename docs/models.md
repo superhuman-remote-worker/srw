@@ -252,9 +252,12 @@ know.
 - **Every other model gets a stable pick.** A model whose maker has no colour
   of its own (Meta, Mistral and xAI have none) or is not known gets one of
   the six colours other than Gray and Ink, picked from its model ID: the same
-  ID always gets the same colour. So does a model that is no longer in the
-  catalog because it was deleted or its ID changed; the legion names it as
-  "no longer in the catalog". Work whose model is not known at all, such as
+  ID always gets the same colour.
+- **A model no longer in the catalog takes its maker's colour.** Work can
+  still name a model that was deleted or whose ID changed; the legion names it
+  as "no longer in the catalog" and colours it by the maker its ID names, so
+  a deleted `gemma-…` model is Google's teal. If its ID names no maker with a
+  colour, it gets a stable pick. Work whose model is not known at all, such as
   an automation that has never run and names no model, is drawn in a neutral
   colour of its own and named "model not known".
 - **Models can share a colour.** All models of one maker share its colour,

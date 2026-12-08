@@ -218,15 +218,28 @@ def test_an_unknown_model_takes_the_stable_pick_by_its_id():
     )
 
 
-def test_a_catalogue_miss_takes_the_stable_pick_without_the_name_fallback():
-    # A deleted or renamed model: the stored id has no family, and its name
-    # must not make it look like its maker's (claude would be copper).
+def test_a_catalogue_miss_takes_its_makers_colour_from_its_name():
+    # A deleted or renamed model has no family left, but its name still names
+    # its maker (owner, 2026-12-08): on k3d a deleted gemma drew in MiniMax's
+    # mauve, the stable pick of its id, beside a live MiniMax model.
+    assert stable_color_key("gemma-4-moe") == "mauve"
+    assert default_color_key("gemma-4-moe", None, None, known=False) == "teal"
     assert stable_color_key("claude-opus-4") == "mauve"
-    assert default_color_key("claude-opus-4", None, None, known=False) == "mauve"
-    assert default_color_key("gpt-4o", "gpt-4o", None, known=False) == (
-        stable_color_key("gpt-4o")
-    )
-    assert default_color_key("gpt-4o", "gpt-4o", None, known=False) != COLOR_GREY
+    assert default_color_key("claude-opus-4", None, None, known=False) == "copper"
+    assert default_color_key("ollama/gemma3:27b", None, None, known=False) == "teal"
+    # The stored family, if a caller passes one, is not trusted: only the name.
+    assert default_color_key("gpt-4o", "deepseek", None, known=False) == COLOR_GREY
+
+
+def test_a_catalogue_miss_without_a_maker_colour_takes_the_stable_pick():
+    for model_id in ("house-model-7", "grok-4.7", "ollama/some-house-model"):
+        assert default_color_key(model_id, None, None, known=False) == (
+            stable_color_key(model_id)
+        )
+
+
+def test_a_catalogue_miss_names_no_maker():
+    assert maker_and_default_key("gemma-4-moe", None, known=False) == (None, "teal")
 
 
 @pytest.mark.parametrize("model_id", [None, ""])
@@ -236,8 +249,9 @@ def test_no_model_is_none(model_id):
 
 
 def test_one_answer_gives_the_maker_and_its_key_for_known_missing_and_none():
-    # The legion's models map needs both halves; a catalogue miss has no
-    # maker however its id reads, and no model has neither.
+    # The legion's models map needs both halves; a catalogue miss names no
+    # maker however its id reads (its colour still follows the name), and no
+    # model has neither.
     assert maker_and_default_key("claude-opus-5-5", "claude-opus-5-5") == (
         "anthropic",
         "copper",
@@ -253,7 +267,7 @@ def test_one_answer_gives_the_maker_and_its_key_for_known_missing_and_none():
     )
     assert maker_and_default_key("claude-opus-4", None, known=False) == (
         None,
-        "mauve",
+        "copper",
     )
     assert maker_and_default_key(None, None) == (None, COLOR_NONE)
     for model_id, family in (("claude-opus-5-5", "claude-opus-5-5"), ("x", None)):

@@ -267,16 +267,18 @@ def maker_and_default_key(
 
     * no model (``model_id`` empty or ``None``): no maker, ``none``;
     * a model the catalogue does not know (``known=False``: deleted, or its
-      id renamed since the reference was stored): no maker, and the stable
-      pick by the stored id, without the name fallback, since it has no
-      family;
+      id renamed since the reference was stored): no maker, since the
+      catalogue no longer says, and the colour of the maker its stored id
+      names (``gemma-4-moe`` is Google's teal), else the stable pick by the
+      id. Only the name counts: such a model has no family;
     * otherwise :func:`maker_of`, and the maker's key, or the stable pick by
       ``model_id`` when the maker is unknown or has no colour of its own.
     """
     if not model_id:
         return None, COLOR_NONE
     if not known:
-        return None, stable_color_key(model_id)
+        name_key = MAKER_COLOR_KEY.get(maker_of(model_id, None) or "")
+        return None, name_key if name_key is not None else stable_color_key(model_id)
     maker = maker_of(model_id, family, served_model_id)
     key = MAKER_COLOR_KEY.get(maker or "")
     return maker, key if key is not None else stable_color_key(model_id)

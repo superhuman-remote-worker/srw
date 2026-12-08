@@ -31,7 +31,6 @@ from orchestrator.database.repositories.legion_sessions import (
     SESSION_PHASES,
 )
 from orchestrator.services import legion
-from shared.model_makers import stable_color_key
 from tests._legion_fakes import (
     CALLER,
     NOW,
@@ -915,7 +914,7 @@ async def test_models_carry_label_maker_and_colour_key():
         "claude-opus-4-1": {
             "label": "claude-opus-4-1",
             "maker": None,
-            "color": {"custom": None, "default": stable_color_key("claude-opus-4-1")},
+            "color": {"custom": None, "default": "copper"},
             "in_catalog": False,
         },
         "claude-opus-5-5": {
@@ -937,8 +936,6 @@ async def test_models_carry_label_maker_and_colour_key():
             "in_catalog": True,
         },
     }
-    # A deleted model is never drawn as its maker's (claude would be copper).
-    assert result["models"]["claude-opus-4-1"]["color"]["default"] != "copper"
     assert store.calls_named("models") == [
         ["claude-opus-4-1", "claude-opus-5-5", "deepseek-v4.1-flash", "gpt-6.2"]
     ]
