@@ -1,4 +1,5 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest';
+import {readFileSync} from 'node:fs';
 import {signal} from '@angular/core';
 
 import {
@@ -1432,6 +1433,26 @@ describe('countTurnsAfter', () => {
 
     it('returns -1 when the target is not in the loaded window', () => {
         expect(countTurnsAfter([user('u1')], 'nope')).toBe(-1);
+    });
+});
+
+describe('the landing beside a refused start\'s recovery card', () => {
+    // The chat cannot be mounted in a spec, so this pins its template: the
+    // draft landing and the recovery card can both render, and the landing is
+    // told about the card by the same condition, so its legion never takes
+    // the card's room (chat-empty-state/landing.ts, landingCentre).
+    const source = readFileSync('src/app/views/persistent-chat/persistent-chat.component.ts', 'utf8');
+    const element = (variant: string) =>
+        source.match(new RegExp(`<app-chat-empty-state\\s+variant="${variant}"[\\s\\S]*?/>`))?.[0] ?? '';
+
+    it('tells the draft landing when the recovery card is there', () => {
+        expect(source).toContain('@if (chat.isDraftSession() && chat.outbox().length > 0) {');
+        expect(element('recovery')).not.toBe('');
+        expect(element('draft')).toContain('[recovering]="chat.outbox().length > 0"');
+    });
+
+    it('never tells the ready landing: a session that exists shows its sends as turns', () => {
+        expect(element('ready')).not.toContain('[recovering]');
     });
 });
 

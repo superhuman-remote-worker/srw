@@ -314,6 +314,15 @@ describe('ChatEmptyStateComponent variants', () => {
     expect(lines).toEqual([en.chat.empty.title]);
   });
 
+  it('stays as it was before the legion above a refused start\'s recovery card: prompts, today\'s geometry, no read', async () => {
+    const {fixture, http, root} = await mount({variant: 'draft', suggestions: prompts, recovering: true});
+
+    expect(http.get).not.toHaveBeenCalled();
+    expect(legionOf(fixture)).toBeUndefined();
+    expect(root.querySelector('.suggestion-chip')?.textContent).toContain('Review the manifest');
+    expect(root.querySelector('.empty-inner')!.classList).not.toContain('empty-inner--legion');
+  });
+
   it('keeps the "ready" subtitle over the starter prompts, where it is true', async () => {
     const root = await render({variant: 'ready', suggestions: prompts}, switchedOff);
     expect(text(root)).toContain('The agent is connected and listening');

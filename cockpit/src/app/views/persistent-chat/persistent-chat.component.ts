@@ -1929,10 +1929,13 @@ export function clearDraft(threadId: string | null): void {
                   (landingOpened)="focusComposerOnLanding()"
                 />
               } @else if (chat.isDraftSession()) {
+                <!-- recovering: the refused start's card below (outbox)
+                     keeps the room; this landing stays as it was. -->
                 <app-chat-empty-state
                   variant="draft"
                   [suggestions]="displayedSuggestions()"
                   [scroller]="messagesContainer"
+                  [recovering]="chat.outbox().length > 0"
                   (landingOpened)="focusComposerOnLanding()"
                   [connectorsLoading]="chat.draftDefaultsLoading()"
                   [connectorsError]="chat.draftDefaultsError()"

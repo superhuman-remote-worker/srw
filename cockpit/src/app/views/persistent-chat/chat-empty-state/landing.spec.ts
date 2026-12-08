@@ -3,6 +3,7 @@ import {
   type EmptyStateVariant,
   type LandingCentre,
   landingCentre,
+  landingReadsLegion,
   landingRoom,
   landingShowsSubtitle,
   landingUsesLegionGeometry,
@@ -10,22 +11,38 @@ import {
 } from './landing';
 
 describe('landingCentre', () => {
-  it.each<[EmptyStateVariant, boolean, boolean, LandingCentre]>([
+  it.each<[EmptyStateVariant, boolean, boolean, boolean, LandingCentre]>([
     // The legion draws once its read is in.
-    ['draft', false, true, 'legion'],
-    ['ready', false, true, 'legion'],
+    ['draft', false, true, false, 'legion'],
+    ['ready', false, true, false, 'legion'],
     // Undecided switch, first read on its way, or a failed first read: quiet.
-    ['draft', false, false, 'quiet'],
-    ['ready', false, false, 'quiet'],
+    ['draft', false, false, false, 'quiet'],
+    ['ready', false, false, false, 'quiet'],
     // Switch off, or an old server's 404: the starter prompts.
-    ['draft', true, false, 'prompts'],
-    ['ready', true, false, 'prompts'],
-    ['draft', true, true, 'prompts'],
+    ['draft', true, false, false, 'prompts'],
+    ['ready', true, false, false, 'prompts'],
+    ['draft', true, true, false, 'prompts'],
     // recovery keeps its own content and never shows the legion.
-    ['recovery', false, true, 'prompts'],
-    ['recovery', false, false, 'prompts'],
-  ])('%s, starter prompts %s, a read %s → %s', (variant, prompts, hasRead, centre) => {
-    expect(landingCentre(variant, prompts, hasRead)).toBe(centre);
+    ['recovery', false, true, false, 'prompts'],
+    ['recovery', false, false, false, 'prompts'],
+    // A draft above a refused start's recovery card stays as it was before
+    // the legion, whatever the switch and the read say.
+    ['draft', false, true, true, 'prompts'],
+    ['draft', false, false, true, 'prompts'],
+    ['draft', true, false, true, 'prompts'],
+  ])('%s, starter prompts %s, a read %s, recovering %s → %s', (variant, prompts, hasRead, recovering, centre) => {
+    expect(landingCentre(variant, prompts, hasRead, recovering)).toBe(centre);
+  });
+});
+
+describe('landingReadsLegion', () => {
+  it.each<[EmptyStateVariant, boolean, boolean]>([
+    ['draft', false, true],
+    ['ready', false, true],
+    ['draft', true, false],
+    ['recovery', false, false],
+  ])('%s, recovering %s → %s', (variant, recovering, expected) => {
+    expect(landingReadsLegion(variant, recovering)).toBe(expected);
   });
 });
 

@@ -28,6 +28,7 @@ import {workspaceCreationMessageKey, workspaceCreationMessageParams} from '../..
 import {
   type LandingCentre,
   landingCentre,
+  landingReadsLegion,
   landingRoom,
   landingShowsSubtitle,
   landingUsesLegionGeometry,
@@ -182,6 +183,9 @@ export class ChatEmptyStateComponent {
   /** The chat's scroller (`.messages`), whose height the legion's room comes
    *  from. Only `draft` and `ready` use it; null leaves the room unlimited. */
   scroller = input<HTMLElement | null>(null);
+  /** `draft` only: a refused start's messages wait in the recovery card below
+   *  this landing. No read and no legion then, only today's landing. */
+  recovering = input<boolean>(false);
   /** `draft` or `ready` has drawn: the parent may give the composer the focus. */
   landingOpened = output<void>();
 
@@ -191,7 +195,7 @@ export class ChatEmptyStateComponent {
 
   /** The legion, the starter prompts, or neither (landing.ts). */
   protected readonly centre = computed<LandingCentre>(() =>
-    landingCentre(this.variant(), this.legion.showStarterPrompts(), this.legion.read() !== null),
+    landingCentre(this.variant(), this.legion.showStarterPrompts(), this.legion.read() !== null, this.recovering()),
   );
   /** The legion's own report (`shownChange`). Back to null whenever the
    *  middle changes, so a legion drawn again starts from "not known yet". */
@@ -223,10 +227,11 @@ export class ChatEmptyStateComponent {
   );
 
   constructor() {
-    // Once per landing: an instance keeps its variant for its whole life.
+    // An instance keeps its variant for its whole life; `recovering` can
+    // change under a draft (a refused start, then a retry).
     effect(() => {
-      const landing = this.variant() !== 'recovery';
-      untracked(() => (landing ? this.legion.start(LANDING_LEGION_READ) : this.legion.stop()));
+      const reads = landingReadsLegion(this.variant(), this.recovering());
+      untracked(() => (reads ? this.legion.start(LANDING_LEGION_READ) : this.legion.stop()));
     });
     afterNextRender(() => {
       if (this.variant() === 'recovery') return;

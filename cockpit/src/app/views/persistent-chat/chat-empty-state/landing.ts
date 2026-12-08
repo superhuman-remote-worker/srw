@@ -18,6 +18,12 @@ export type EmptyStateVariant = 'draft' | 'ready' | 'recovery';
  *
  * `recovery` (a refused start with queued messages) keeps its own content:
  * it is handed no prompts, and never shows the legion.
+ *
+ * `recovering`: a `draft` landing drawn while that recovery card waits below
+ * it (the parent's outbox holds the refused messages). The landing then stays
+ * as it was before the legion, the starter prompts in today's geometry, and
+ * reads nothing: a legion given the whole scroller's room would push the
+ * card's Retry off screen.
  */
 export type LandingCentre = 'legion' | 'prompts' | 'quiet';
 
@@ -25,9 +31,16 @@ export function landingCentre(
   variant: EmptyStateVariant,
   showStarterPrompts: boolean,
   hasRead: boolean,
+  recovering: boolean,
 ): LandingCentre {
-  if (variant === 'recovery' || showStarterPrompts) return 'prompts';
+  if (variant === 'recovery' || recovering || showStarterPrompts) return 'prompts';
   return hasRead ? 'legion' : 'quiet';
+}
+
+/** Whether the landing reads the legion at all: not for `recovery`, and not
+ *  while a refused start's messages wait in the recovery card. */
+export function landingReadsLegion(variant: EmptyStateVariant, recovering: boolean): boolean {
+  return variant !== 'recovery' && !recovering;
 }
 
 /**
