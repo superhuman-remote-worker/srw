@@ -3557,9 +3557,10 @@ class JobControlOperations:
         """Queue a job for resume via the auto-dispatcher.
 
         THE escalation verb — this is a destructive resume: the worker
-        force-compacts its context, archives its in-flight todos, and re-plans
-        from scratch against the feedback. Use it when the plan itself is wrong;
-        a mid-run course correction belongs on the guidance lane
+        archives its in-flight todos and re-plans from scratch against the
+        feedback; its conversation is kept (compacted only when it is near the
+        model's limit). Use it when the plan itself is wrong; a mid-run course
+        correction belongs on the guidance lane
         (``services.inbound_reply.queue_supervisor_guidance``) instead.
 
         Stores feedback in the job's context as ``queued_feedback`` (plus
