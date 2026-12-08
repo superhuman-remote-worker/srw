@@ -1696,7 +1696,7 @@
     },
     "legionView": {
       "title": "Bildschirm „Neuer Chat“",
-      "desc": "Über dem Eingabefeld zeigt Ihre Legion Ihre Sitzungen, Aufträge und Automationen auf einen Blick. Schalten Sie sie aus, um dort stattdessen Startvorschläge zu sehen. Wird in Ihrem Konto gespeichert und gilt auf allen Geräten.",
+      "desc": "Über dem Eingabefeld zeigt Ihre Legion Ihre Sitzungen, Aufträge und Automationen sowie die Offiziere Ihrer Projekte auf einen Blick. Schalten Sie sie aus, um dort stattdessen Startvorschläge zu sehen. Wird in Ihrem Konto gespeichert und gilt auf allen Geräten.",
       "label": "Ihre Legion anzeigen"
     },
     "language": {

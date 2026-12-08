@@ -1696,7 +1696,7 @@
     },
     "legionView": {
       "title": "New chat screen",
-      "desc": "Above the message box, your legion shows your sessions, jobs and automations at a glance. Turn it off to see starter prompts there instead. Saved on your account and used on every device.",
+      "desc": "Above the message box, your legion shows your sessions, jobs and automations, and the officers of your projects, at a glance. Turn it off to see starter prompts there instead. Saved on your account and used on every device.",
       "label": "Show your legion"
     },
     "language": {
