@@ -20,6 +20,7 @@ import {ModelService} from '../../core/services/model.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
 import {SidebarToggleComponent} from '../../shell/sidebar-toggle/sidebar-toggle.component';
+import {moveLandingDraft} from '../persistent-chat/persistent-chat.component';
 import {TranslocoPipe} from '@jsverse/transloco';
 import {AppButtonComponent} from '../../ui/button';
 import {AppInputComponent} from '../../ui/input';
@@ -1084,6 +1085,9 @@ export class SessionCreateComponent implements OnInit {
             body,
           ),
         );
+        // Text typed on the New chat screen before its Settings button led
+        // here goes with the session, unsent, into its composer.
+        moveLandingDraft(resp.thread_id);
         navigated = !!(await this.router.navigate(['/sessions', resp.thread_id]));
       } catch (err) {
         this.createError.set(

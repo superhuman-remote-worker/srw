@@ -7,7 +7,7 @@ import {By} from '@angular/platform-browser';
 import {Router} from '@angular/router';
 import {TranslocoService} from '@jsverse/transloco';
 import {Observable, of, Subject} from 'rxjs';
-import {beforeAll, describe, expect, it, vi} from 'vitest';
+import {beforeAll, beforeEach, describe, expect, it, vi} from 'vitest';
 import {environment} from '../../core/environment';
 import {WorkspaceLifecycleView} from '../../core/models/api.model';
 import {ApiService} from '../../core/services/api.service';
@@ -25,7 +25,7 @@ import {VoiceRecordingService} from '../../core/services/voice-recording.service
 import {AppMenuComponent} from '../../ui/menu/menu.component';
 import {AppMenuItemComponent} from '../../ui/menu/menu-item.component';
 import {AppToastService} from '../../ui/toast';
-import {PersistentChatComponent} from './persistent-chat.component';
+import {LANDING_DRAFT_ID, loadDraft, moveLandingDraft, PersistentChatComponent, saveDraft} from './persistent-chat.component';
 
 @Pipe({name: 'transloco', standalone: true})
 class TestTranslocoPipe { transform(key: string): string { return key; } }
@@ -49,7 +49,7 @@ function sessionState() {
   for (const key of ['compaction', 'rewindPrefill', 'rewindPreview', 'pendingWorkspaceOffer',
     'currentUsage', 'queueState', 'verifiedProjectFolder', 'cloudSessionUrl', 'ncSessionFolder',
     'cloudDiffProbe', 'cloudStagedAt', 'attachmentError', 'error', 'endedAt', 'draftDefaultsError',
-    'workspaceCreation', 'workspaceUpgradeProgress', 'containerLifecycle']) state[key] = signal(null);
+    'draftDefaultsErrorText', 'workspaceCreation', 'workspaceUpgradeProgress', 'containerLifecycle']) state[key] = signal(null);
   return {...state, isConnected: signal(true), sessionReady: signal(true), threadId: signal('test-thread'),
     threadStatus: signal('active'), sessionTitle: signal('Test session'), connectionState: signal('connected'),
     modelName: signal('Test model'), permissionMode: signal('read_only'), narrationMode: signal('off'),
@@ -74,8 +74,12 @@ function sessionState() {
 
 /** Mount the real chat component over a stubbed service `chat`. `withMenu`
  *  renders the real header menu; left shallow, its unpopulated JIT view query
- *  cannot throw on destroy (see the panelRef note below). */
-async function mountChat(chat: ReturnType<typeof sessionState>, api: Record<string, unknown>, withMenu = true) {
+ *  cannot throw on destroy (see the panelRef note below). `before` runs ahead
+ *  of the first render, for a signal input this pipeline cannot bind. */
+async function mountChat(
+  chat: ReturnType<typeof sessionState>, api: Record<string, unknown>, withMenu = true,
+  before?: (component: PersistentChatComponent) => void,
+) {
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({imports: [PersistentChatComponent], providers: [
     {provide: PersistentChatService, useValue: chat},
@@ -110,6 +114,7 @@ async function mountChat(chat: ReturnType<typeof sessionState>, api: Record<stri
   ]) Object.defineProperty(fixture.componentInstance, query, {
     value: () => ({nativeElement: fixture.nativeElement.querySelector(selector)}),
   });
+  before?.(fixture.componentInstance);
   fixture.detectChanges();
   await fixture.whenStable();
   fixture.detectChanges();
@@ -1302,6 +1307,352 @@ describe('a call the history holds without a result', () => {
       chat.isParked.set(false);
       chat.runningTools.set([]);
       expect(view().outcome?.labelKey).toBe('toolCard.outcome.noResult');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+});
+
+// The header and the input of a new and a live session
+// (legion_view_on_the_new_chat_landing.md § The header and the input, WP5).
+describe('the header and the input', () => {
+  beforeAll(async () => {
+    HTMLElement.prototype.scrollTo = vi.fn();
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  beforeEach(() => sessionStorage.clear());
+
+  const api = {
+    getThreadIdeStatus: () => of(null),
+    getMyCapabilities: () => of(null),
+    getSshHostKeys: () => of({hostname: 'ssh.example.test', host_keys: []}),
+  };
+  /** The landing route's chat (`/`): its draft text has a slot. */
+  const onLanding = (component: PersistentChatComponent) =>
+    Object.defineProperty(component, 'landing', {value: signal(true)});
+  const settingsButton = (el: HTMLElement) => el.querySelector<HTMLElement>('[data-testid="chat-header-settings"]');
+  const rerender = async (fixture: {detectChanges(): void; whenStable(): Promise<unknown>}) => {
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+  };
+  const phone = () => (TestBed.inject(ViewportService).isMobile as ReturnType<typeof signal<boolean>>).set(true);
+  const navigate = () => {
+    const spy = vi.fn(async () => true);
+    Object.assign(TestBed.inject(Router), {navigate: spy});
+    return spy;
+  };
+
+  it("opens the pane from a live session's labelled Settings button, between the projected actions and the menu", async () => {
+    const fixture = await mountChat(sessionState(), api, false);
+    try {
+      const el = fixture.nativeElement as HTMLElement;
+      const emitted: unknown[] = [];
+      fixture.componentInstance.settingsRequested.subscribe((section) => emitted.push(section));
+      const button = settingsButton(el)!;
+      expect(button.tagName).toBe('BUTTON');
+      expect(button.textContent).toContain('chat.header.settings');
+      expect(button.textContent).toContain('tune');
+      expect(button.getAttribute('aria-label')).toBe('chat.header.settingsTooltip');
+      expect(button.getAttribute('title')).toBe('chat.header.settingsTooltip');
+      const row = [...el.querySelector('.header-right')!.children];
+      const more = row.findIndex((node) => node.tagName === 'APP-ICON-BUTTON');
+      expect(row.indexOf(button)).toBeGreaterThanOrEqual(0);
+      expect(row.indexOf(button)).toBeLessThan(more);
+
+      button.click();
+      expect(emitted).toEqual([undefined]);
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('takes "Session settings" out of the three-dot menu and keeps the rest', async () => {
+    const fixture = await mountChat(sessionState(), api);
+    try {
+      const menuDebug = fixture.debugElement.query(By.directive(AppMenuComponent));
+      const menu = menuDebug.componentInstance as AppMenuComponent;
+      const panel = menuDebug.nativeElement.querySelector('.app-menu__panel') as HTMLElement;
+      Object.defineProperty(menu, 'panelRef', {value: () => ({nativeElement: panel})});
+      menu.open(document.createElement('button'));
+      fixture.detectChanges();
+
+      const items = [...panel.querySelectorAll('app-menu-item')].map((node) => node.textContent!.trim());
+      expect(items).toContain('chat.header.copySessionId');
+      expect(items).not.toContain('chat.header.settingsTooltip');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('keeps the model and mode chips clickable, by click, Enter and Space', async () => {
+    const fixture = await mountChat(sessionState(), api, false);
+    try {
+      const emitted: unknown[] = [];
+      fixture.componentInstance.settingsRequested.subscribe((section) => emitted.push(section));
+      const chips = [...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLElement>('app-badge[role="button"]')];
+      expect(chips).toHaveLength(2);
+      for (const chip of chips) {
+        chip.click();
+        chip.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}));
+        const space = new KeyboardEvent('keydown', {key: ' ', bubbles: true, cancelable: true});
+        chip.dispatchEvent(space);
+        // Space on a button must not scroll the page.
+        expect(space.defaultPrevented).toBe(true);
+      }
+      expect(emitted).toEqual(['model', 'model', 'model', undefined, undefined, undefined]);
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it("folds the live button to its icon on a phone, like the Files buttons", async () => {
+    const fixture = await mountChat(sessionState(), api, false);
+    try {
+      phone();
+      await rerender(fixture);
+      const button = settingsButton(fixture.nativeElement)!;
+      expect(button.tagName).toBe('APP-ICON-BUTTON');
+      expect(button.textContent!.trim()).toBe('tune');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it.each(['ended', 'suspended'])('has no Settings button on an %s session, like the chips', async (status) => {
+    const chat = sessionState() as any;
+    chat.isConnected.set(false);
+    chat.connectionState.set('disconnected');
+    chat.threadStatus.set(status);
+    const fixture = await mountChat(chat, api, false);
+    try {
+      const el = fixture.nativeElement as HTMLElement;
+      expect(settingsButton(el)).toBeNull();
+      expect(el.querySelector('app-badge[role="button"]')).toBeNull();
+      // A session that exists keeps its status dot.
+      expect(el.querySelector('.status-dot')).not.toBeNull();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('gives a new session no status dot and a labelled Settings button, on a phone too', async () => {
+    const fixture = await mountChat(draftState(), api, false, onLanding);
+    try {
+      const el = fixture.nativeElement as HTMLElement;
+      expect(el.querySelector('.status-dot')).toBeNull();
+      expect(el.querySelector('.status-announce')).toBeNull();
+      expect(settingsButton(el)!.tagName).toBe('BUTTON');
+
+      phone();
+      await rerender(fixture);
+      expect(settingsButton(el)!.tagName).toBe('BUTTON');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it("measures a new session's header on a phone: the icon alone only while the row does not fit", async () => {
+    const fixture = await mountChat(draftState(), api, false, onLanding);
+    try {
+      phone();
+      await rerender(fixture);
+      const el = fixture.nativeElement as HTMLElement;
+      const header = el.querySelector<HTMLElement>('.chat-header')!;
+      const actions = el.querySelector<HTMLElement>('.header-right')!;
+      const stub = (globalThis as any).__ResizeObserverStub as {instances: Array<{observed: Element[]; trigger(): void}>};
+      const observer = stub.instances.filter((o) => o.observed.includes(header)).at(-1)!;
+      Object.defineProperty(actions, 'offsetWidth', {configurable: true, value: 110});
+      const resize = async (width: number) => {
+        Object.defineProperty(header, 'clientWidth', {configurable: true, value: width});
+        observer.trigger();
+        await rerender(fixture);
+      };
+
+      await resize(1000);
+      expect(settingsButton(el)!.tagName).toBe('BUTTON');
+      // 70 px beside the reserve: room for a row measured at nothing, not for
+      // the 110 px labelled button measured here on the phone.
+      await resize(450);
+      expect(settingsButton(el)!.tagName).toBe('APP-ICON-BUTTON');
+      // A 375 px phone: 359 px inside the padding, less than the reserve
+      // for the left group plus the labelled button.
+      await resize(359);
+      expect(settingsButton(el)!.tagName).toBe('APP-ICON-BUTTON');
+      // The labelled width was measured on the phone, so it unfolds once it fits.
+      await resize(752);
+      expect(settingsButton(el)!.tagName).toBe('BUTTON');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it("carries a new session's typed text to the Advanced options page", async () => {
+    const fixture = await mountChat(draftState(), api, false, onLanding);
+    try {
+      const go = navigate();
+      const el = fixture.nativeElement as HTMLElement;
+      const composer = el.querySelector<HTMLTextAreaElement>('[data-testid="chat-composer"]')!;
+      composer.value = 'Plan the migration';
+      composer.dispatchEvent(new Event('input'));
+      fixture.detectChanges();
+      expect(sessionStorage.getItem('cockpit:draft:landing')).toBe('Plan the migration');
+
+      settingsButton(el)!.click();
+      expect(go).toHaveBeenCalledExactlyOnceWith(['/sessions/new']);
+      expect(loadDraft(LANDING_DRAFT_ID)).toBe('Plan the migration');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('round-trips the text: back on /, then into the session Create made, never into another', async () => {
+    saveDraft(LANDING_DRAFT_ID, 'Plan the migration');
+    let fixture = await mountChat(draftState(), api, false, onLanding);
+    expect(fixture.componentInstance.inputText).toBe('Plan the migration');
+    fixture.destroy();
+    TestBed.resetTestingModule();
+
+    // A session page that mounts while the service still holds the landing's
+    // draft (its own connect is one read away) does not take the text.
+    fixture = await mountChat(draftState(), api, false);
+    expect(fixture.componentInstance.inputText).toBe('');
+    fixture.destroy();
+    TestBed.resetTestingModule();
+
+    // Settings → Create: the new session's composer has it, unsent.
+    moveLandingDraft('thread-new');
+    const chat = sessionState() as any;
+    chat.threadId.set('thread-new');
+    fixture = await mountChat(chat, api, false);
+    try {
+      expect(fixture.componentInstance.inputText).toBe('Plan the migration');
+      expect(loadDraft(LANDING_DRAFT_ID)).toBe('');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it("clears the landing's text on the landing's own first send", async () => {
+    saveDraft(LANDING_DRAFT_ID, 'hello');
+    const chat = draftState();
+    chat.sendMessage = vi.fn(async () => true);
+    const fixture = await mountChat(chat, api, false, onLanding);
+    try {
+      expect(fixture.componentInstance.inputText).toBe('hello');
+      fixture.componentInstance.send();
+      expect(chat.sendMessage).toHaveBeenCalledExactlyOnceWith('hello');
+      expect(loadDraft(LANDING_DRAFT_ID)).toBe('');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it("puts the hint in a new session's input, short on a phone", async () => {
+    const fixture = await mountChat(draftState(), api, false, onLanding);
+    try {
+      const composer = () =>
+        (fixture.nativeElement as HTMLElement).querySelector<HTMLTextAreaElement>('[data-testid="chat-composer"]')!;
+      expect(composer().placeholder).toBe('chat.input.draft');
+      phone();
+      await rerender(fixture);
+      expect(composer().placeholder).toBe('chat.input.draftMobile');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('shows the line with Retry above the input only when the defaults failed, never dismissable', async () => {
+    const chat = draftState();
+    chat.retryDraftDefaults = vi.fn();
+    const fixture = await mountChat(chat, api, false, onLanding);
+    try {
+      const el = fixture.nativeElement as HTMLElement;
+      const line = () => el.querySelector<HTMLElement>('[data-testid="chat-draft-defaults"]');
+      expect(line()).toBeNull();
+
+      chat.draftDefaultsError.set(true);
+      chat.draftDefaultsErrorText.set('Project access changed');
+      await rerender(fixture);
+      expect(line()).not.toBeNull();
+      expect(line()!.getAttribute('role')).toBe('alert');
+      expect(line()!.closest('.composer-wrap')).not.toBeNull();
+      const composer = el.querySelector('[data-testid="chat-composer"]')!;
+      expect(line()!.compareDocumentPosition(composer) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(line()!.textContent).toContain('Project access changed');
+      // One button, Retry: no Dismiss while Send stays blocked.
+      const buttons = [...line()!.querySelectorAll('button')];
+      expect(buttons.map((b) => b.textContent!.trim())).toEqual(['chat.draft.defaultsRetry']);
+      buttons[0].click();
+      expect(chat.retryDraftDefaults).toHaveBeenCalledTimes(1);
+      // Stated once: not also in the banner.
+      expect(el.querySelector('[data-testid="chat-error"]')).toBeNull();
+      expect(el.querySelector<HTMLButtonElement>('[data-testid="chat-send"]')!.disabled).toBe(true);
+
+      // Without a reason of its own, the line says the fallback sentence.
+      chat.draftDefaultsErrorText.set(null);
+      await rerender(fixture);
+      expect(line()!.textContent).toContain('chat.draft.defaultsFailed');
+
+      // A refused start's recovery card keeps its own control.
+      Object.assign(chat, {
+        draftWorkspaceChoice: signal({kind: 'default'}), draftProjectId: signal(null),
+        draftWorkspacePreview: signal(null), draftNetworkTier: signal(null), draftNetworkPreview: signal(null),
+      });
+      chat.outbox.set([{localId: 'q1', displayContent: 'hello'}]);
+      await rerender(fixture);
+      expect(line()).toBeNull();
+
+      chat.outbox.set([]);
+      chat.draftDefaultsError.set(false);
+      await rerender(fixture);
+      expect(line()).toBeNull();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('never shows the line on a live session', async () => {
+    const chat = sessionState() as any;
+    chat.draftDefaultsError.set(true);
+    const fixture = await mountChat(chat, api, false);
+    try {
+      expect((fixture.nativeElement as HTMLElement).querySelector('[data-testid="chat-draft-defaults"]')).toBeNull();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('says why Send is disabled while the defaults load', async () => {
+    const chat = draftState();
+    chat.draftDefaultsLoading.set(true);
+    const fixture = await mountChat(chat, api, false, onLanding);
+    try {
+      const el = fixture.nativeElement as HTMLElement;
+      const send = () => el.querySelector<HTMLButtonElement>('[data-testid="chat-send"]')!;
+      expect(send().disabled).toBe(true);
+      expect(send().title).toBe('chat.draft.defaultsLoading');
+      expect(send().getAttribute('aria-label')).toBe('chat.composer.send');
+      // No line while it runs: nothing has failed.
+      expect(el.querySelector('[data-testid="chat-draft-defaults"]')).toBeNull();
+
+      chat.draftDefaultsLoading.set(false);
+      await rerender(fixture);
+      expect(send().title).toBe('chat.composer.send');
     } finally {
       fixture.destroy();
       TestBed.resetTestingModule();

@@ -370,7 +370,7 @@ describe('ChatEmptyStateComponent variants', () => {
     expect(legionOf(fixture)?.roomPx).toBe(723 - 32 - 300);
   });
 
-  // ---- The draft's own controls (Task 10 takes them out) -------------------
+  // ---- The draft's own controls: gone (WP5) --------------------------------
 
   it('renders neither the connectors control nor the advanced link for "ready"', async () => {
     const root = await render({variant: 'ready', suggestions: []}, switchedOff);
@@ -397,17 +397,33 @@ describe('ChatEmptyStateComponent variants', () => {
     expect(text(root)).toContain('its container exited with code 3 before it was ready');
   });
 
-  it('renders both the connectors control and the advanced link for "draft"', async () => {
-    const root = await render({
-      variant: 'draft',
-      suggestions: [],
-      connectorsEnabled: true,
-      datasourceCount: 2,
-    });
-    expect(root.querySelector('.draft-connectors')).not.toBeNull();
-    expect(root.querySelector('.draft-advanced')).not.toBeNull();
-    expect(text(root)).toContain('Just start typing');
-    expect(text(root)).toContain('Default connectors (2)');
+  it('renders neither the connectors control, the advanced link nor a subtitle for "draft"', async () => {
+    // Its hint is the composer's placeholder, its options the header's
+    // Settings button, a failed load the line with Retry above the input.
+    for (const situation of [{}, switchedOff]) {
+      const root = await render({
+        variant: 'draft',
+        suggestions: prompts,
+        connectorsEnabled: true,
+        connectorsError: true,
+        datasourceCount: 2,
+      }, situation);
+      expect(root.querySelector('.draft-connectors')).toBeNull();
+      expect(root.querySelector('.draft-advanced')).toBeNull();
+      expect(root.querySelector('a')).toBeNull();
+      expect(root.querySelector('.empty-subtitle')).toBeNull();
+      expect(text(root)).not.toContain('Just start typing');
+      expect(text(root)).not.toContain('Default connectors');
+      expect(text(root)).toContain(en.chat.draft.title);
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('keeps a recovering draft to its title and the starter prompts: the card below has the controls', async () => {
+    const root = await render({variant: 'draft', suggestions: prompts, recovering: true, connectorsError: true});
+    expect(root.querySelector('.draft-connectors')).toBeNull();
+    expect(root.querySelector('.empty-subtitle')).toBeNull();
+    expect(root.querySelector('.suggestion-chip')?.textContent).toContain('Review the manifest');
   });
 
   // ---- recovery: unchanged --------------------------------------------------

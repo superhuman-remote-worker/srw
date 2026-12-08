@@ -2459,6 +2459,7 @@
     },
     "jumpToLatest": "Jump to latest · {{count}} new",
     "header": {
+      "settings": "Settings",
       "settingsTooltip": "Session settings",
       "filesButton": "Files",
       "filesTooltip": "Open session files in Cloud",
@@ -2794,14 +2795,14 @@
     },
     "draft": {
       "title": "What shall we conquer today?",
-      "subtitle": "Just start typing — your session spins up when you send.",
-      "advanced": "Advanced options",
       "connectorsLabel": "Default connectors",
       "connectorsLoading": "Loading default connectors…",
       "connectorsFailed": "Default connectors could not be loaded.",
       "connectorsRetry": "Retry",
       "connectorsCount": "Default connectors ({{count}})",
       "defaultsFailed": "Your session defaults could not be loaded. Retry before sending.",
+      "defaultsLoading": "Loading your session defaults…",
+      "defaultsRetry": "Retry",
       "recoveryTitle": "Your chat could not start",
       "recoveryBody": "Your messages have not been sent. Adjust the options below, then retry.",
       "retrySend": "Retry sending"
@@ -2992,6 +2993,8 @@
       "uploading": "Uploading attachments…",
       "default": "Type a message... (Enter to send, Shift+Enter for newline)",
       "defaultMobile": "Type a message...",
+      "draft": "Just start typing — your session spins up when you send.",
+      "draftMobile": "Just start typing…",
       "resuming": "Resuming session…",
       "ending": "Session is finishing safely…",
       "endedSendResumes": "Type a message — sending resumes the session",

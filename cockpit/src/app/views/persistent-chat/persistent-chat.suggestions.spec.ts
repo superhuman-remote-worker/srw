@@ -1,15 +1,18 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {
   PersistentChatComponent,
+  composerDraftId,
   draftKey,
+  LANDING_DRAFT_ID,
   loadDraft,
 } from './persistent-chat.component';
 
-/** The only fields pickSuggestion touches. */
+/** The only fields pickSuggestion touches. No thread id: the landing's draft. */
 function fakeThis(threadId: string | null) {
   return {
     inputText: '',
     chat: {threadId: () => threadId},
+    composerDraftSlot: () => composerDraftId(threadId, threadId === null, threadId === null),
     inputEl: undefined,
     autoResizeInput: vi.fn(),
   };
@@ -42,10 +45,12 @@ describe('pickSuggestion', () => {
     );
   });
 
-  it('does not throw on the draft landing, where there is no thread id yet', () => {
+  it("keeps the pick in the landing's slot on the draft landing, where there is no thread id yet", () => {
     const ctx = fakeThis(null);
     expect(() => pick(ctx, 'Summarize this week')).not.toThrow();
     expect(ctx.inputText).toBe('Summarize this week');
+    // It goes with Settings → Create, like typed text (moveLandingDraft).
+    expect(loadDraft(LANDING_DRAFT_ID)).toBe('Summarize this week');
   });
 });
 

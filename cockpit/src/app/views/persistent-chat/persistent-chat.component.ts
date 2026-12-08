@@ -9,6 +9,7 @@ import {
     HostListener,
     inject,
     Injector,
+    input,
     OnDestroy,
     OnInit,
     output,
@@ -1041,6 +1042,132 @@ export function clearDraft(threadId: string | null): void {
     }
 }
 
+/**
+ * The New chat screen's composer text has no thread yet, so it gets one fixed
+ * slot under the same prefix, `cockpit:draft:landing` (thread ids are UUIDs,
+ * so it never meets one). Restored on `/`, moved to the session that
+ * `/sessions/new` creates, cleared by the landing's own first send
+ * (legion_view_on_the_new_chat_landing.md § The header and the input).
+ */
+export const LANDING_DRAFT_ID = 'landing';
+
+/**
+ * Where the composer keeps its text: the thread's slot, the landing's while
+ * this chat is the landing route's draft, or nowhere. `onLandingRoute` keeps
+ * the landing's text out of a session page that mounts while the service is
+ * still in the draft state (the session's own connect is one read away).
+ */
+export function composerDraftId(
+    threadId: string | null,
+    onLandingRoute: boolean,
+    isDraftSession: boolean,
+): string | null {
+    if (threadId) return threadId;
+    return onLandingRoute && isDraftSession ? LANDING_DRAFT_ID : null;
+}
+
+/** `/sessions/new` created `threadId`: the landing's text goes with it, unsent,
+ *  and the session's composer restores it (the restore effect). */
+export function moveLandingDraft(threadId: string): void {
+    const text = loadDraft(LANDING_DRAFT_ID);
+    if (!text) return;
+    saveDraft(threadId, text);
+    clearDraft(LANDING_DRAFT_ID);
+}
+
+/**
+ * What the header's Settings button does, or null where it is hidden: on a
+ * new session it opens the Advanced options page (`/sessions/new`), on a live
+ * one the settings pane. A session that exists but is not connected
+ * (starting, ended, suspended) has no button: the pane is disabled then.
+ */
+export type HeaderSettingsAction = 'advanced' | 'pane' | null;
+
+export function headerSettingsAction(isDraftSession: boolean, isConnected: boolean): HeaderSettingsAction {
+    if (isDraftSession) return 'advanced';
+    return isConnected ? 'pane' : null;
+}
+
+/**
+ * The Settings button shows its icon alone when the header has no room: the
+ * measured overflow, the same pair the ended session's Files buttons use. On
+ * a live session the phone folds it as well (`headerCompact`); a new
+ * session's header has room, so there only the measurement decides.
+ */
+export function headerSettingsIconOnly(isDraftSession: boolean, isMobile: boolean, overflow: boolean): boolean {
+    return isDraftSession ? overflow : isMobile || overflow;
+}
+
+/** What the composer's placeholder depends on, read from the chat's state. */
+export interface ComposerPlaceholderState {
+    draft: boolean;
+    mobile: boolean;
+    reconnecting: boolean;
+    resuming: boolean;
+    threadStatus: string | null;
+    parked: boolean;
+    /** Parked over tool calls whose result is unknown. */
+    parkedOverUnknownResults: boolean;
+    parkedRetryable: boolean;
+    starting: boolean;
+    connected: boolean;
+    interrupting: boolean;
+    streaming: boolean;
+    awaitingTurn: boolean;
+}
+
+/**
+ * The composer's placeholder key. On a new session it is the landing's hint
+ * (the old subtitle, D16) and drops the Enter/Shift+Enter keys, which come
+ * back once the session is live.
+ */
+export function composerPlaceholderKey(s: ComposerPlaceholderState): string {
+    if (s.draft) return s.mobile ? 'chat.input.draftMobile' : 'chat.input.draft';
+    if (s.reconnecting) return 'chat.input.reconnecting';
+    // Sending has a side effect here (it brings the agent back), so say so
+    // rather than letting the default "Enter to send" imply it's free.
+    if (s.resuming) return 'chat.input.resuming';
+    if (s.threadStatus === 'ending') return 'chat.input.ending';
+    if (s.threadStatus === 'ended') return 'chat.input.endedSendResumes';
+    if (s.threadStatus === 'suspended') return 'chat.input.suspendedSendResumes';
+    // A parked unit needs a retry — say so, not "waiting". A park an owner
+    // may NOT revive (claim-loss hold, stop markers, a non-retryable
+    // reason) renders no Retry button, so it must not name a retry either:
+    // only an operator's admin unpark clears it. Ahead of the starting/
+    // connecting copy — a reloaded parked session is still "starting",
+    // since a park is no readiness evidence — because the composer is
+    // closed while parked (canComposeDuringSession) and this line says why.
+    if (s.parked) {
+        // Parked over cut-off tool calls: the owner's Continue / Stop
+        // card above is the way out, not an administrator.
+        if (s.parkedOverUnknownResults) return 'chat.input.parkedDecide';
+        return s.parkedRetryable ? 'chat.input.parked' : 'chat.input.parkedBlocked';
+    }
+    if (s.starting) return 'chat.input.sessionStarting';
+    if (!s.connected) return 'chat.input.connect';
+    if (s.interrupting) return 'chat.input.stopping';
+    if (s.streaming) return 'chat.input.working';
+    // isAwaitingTurn: the send is accepted but no agent has picked it up
+    // yet — say "waiting", not "working"; the queued bubble carries the
+    // escalation copy.
+    if (s.awaitingTurn) return 'chat.input.queued';
+    // Mobile keyboards send newline on Enter, so the desktop key hints are wrong there.
+    return s.mobile ? 'chat.input.defaultMobile' : 'chat.input.default';
+}
+
+/** Send's tooltip: Stop while a turn runs; on a new session whose defaults
+ *  are still loading, why Send is disabled. */
+export function sendButtonTitleKey(streaming: boolean, draftDefaultsLoading: boolean): string {
+    if (streaming) return 'chat.composer.stop';
+    return draftDefaultsLoading ? 'chat.draft.defaultsLoading' : 'chat.composer.send';
+}
+
+/** The line with Retry above the input (D18): a new session whose defaults
+ *  failed to load. A refused start's recovery card keeps its own control. */
+export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: boolean, outboxLength: number): boolean {
+    return isDraftSession && defaultsError && outboxLength === 0;
+}
+
 
 @Component({
     selector: 'app-persistent-chat',
@@ -1108,8 +1235,12 @@ export function clearDraft(threadId: string | null): void {
               {{ chat.sessionTitle() || ('chat.defaultTitle' | transloco) }}
             }
           </span>
-          <span class="status-dot" [class]="connectionClass()" [title]="connectionLabel()"></span>
-          <span class="status-announce">{{ connectionLabel() }}</span>
+          <!-- A new session has nothing to connect yet: no dot, and no
+               "Disconnected" for a screen reader. -->
+          @if (!chat.isDraftSession()) {
+            <span class="status-dot" [class]="connectionClass()" [title]="connectionLabel()"></span>
+            <span class="status-announce">{{ connectionLabel() }}</span>
+          }
 
           @if (chat.isConnected()) {
             <!-- Danger first, deliberately: app-badge is flex-shrink:0 +
@@ -1127,12 +1258,14 @@ export function clearDraft(threadId: string | null): void {
               <app-badge tone="accent" size="sm" role="button" tabindex="0"
                          [title]="'chat.header.settingsTooltip' | transloco"
                          (click)="settingsRequested.emit('model')"
-                         (keydown.enter)="settingsRequested.emit('model')">{{ chat.modelName() }}</app-badge>
+                         (keydown.enter)="settingsRequested.emit('model')"
+                         (keydown.space)="$event.preventDefault(); settingsRequested.emit('model')">{{ chat.modelName() }}</app-badge>
             }
             <app-badge tone="accent" size="sm" role="button" tabindex="0"
                        [title]="'chat.header.settingsTooltip' | transloco"
                        (click)="settingsRequested.emit(undefined)"
-                       (keydown.enter)="settingsRequested.emit(undefined)">{{ permissionModeLabelKey() | transloco }}</app-badge>
+                       (keydown.enter)="settingsRequested.emit(undefined)"
+                       (keydown.space)="$event.preventDefault(); settingsRequested.emit(undefined)">{{ permissionModeLabelKey() | transloco }}</app-badge>
 
             <!-- Transient conditions: conditional and usually absent, so they cost
                  nothing when nothing is wrong. -->
@@ -1146,6 +1279,30 @@ export function clearDraft(threadId: string | null): void {
         </div>
         <div class="header-right" #headerActionsEl>
           <ng-content select="[chatHeaderAction]" />
+          <!-- The one visible way to the session settings, on a new session
+               and a live one (the chips stay clickable too); the labelled /
+               icon-only pair of the Files buttons below. -->
+          @if (settingsAction()) {
+            @if (settingsIconOnly()) {
+              <app-icon-button
+                size="sm"
+                data-testid="chat-header-settings"
+                [ariaLabel]="'chat.header.settingsTooltip' | transloco"
+                [tooltip]="'chat.header.settingsTooltip' | transloco"
+                (clicked)="openSessionSettings()"
+              >
+                <app-icon size="sm">tune</app-icon>
+              </app-icon-button>
+            } @else {
+              <button type="button" class="ide-btn" data-testid="chat-header-settings"
+                      (click)="openSessionSettings()"
+                      [title]="'chat.header.settingsTooltip' | transloco"
+                      [attr.aria-label]="'chat.header.settingsTooltip' | transloco">
+                <app-icon size="sm" class="ide-icon">tune</app-icon>
+                {{ 'chat.header.settings' | transloco }}
+              </button>
+            }
+          }
           @if (chat.isConnected()) {
             <!-- Secondary controls always fold into one overflow menu now
                  (used to be conditional on headerCompact(), which survives
@@ -1163,7 +1320,6 @@ export function clearDraft(threadId: string | null): void {
               @if (chat.threadId(); as tid) {
                 <app-menu-item (activated)="copyThreadId()">{{ 'chat.header.copySessionId' | transloco:{ id: tid.slice(0, 8) } }}</app-menu-item>
               }
-              <app-menu-item (activated)="settingsRequested.emit(undefined)">{{ 'chat.header.settingsTooltip' | transloco }}</app-menu-item>
               @if (chat.citationsByCid().size > 0) {
                 <app-menu-item (activated)="showCitations.update(v => !v)">{{ 'chat.header.citationsButton' | transloco }}</app-menu-item>
               }
@@ -1937,13 +2093,7 @@ export function clearDraft(threadId: string | null): void {
                   [scroller]="messagesContainer"
                   [recovering]="chat.outbox().length > 0"
                   (landingOpened)="focusComposerOnLanding()"
-                  [connectorsLoading]="chat.draftDefaultsLoading()"
-                  [connectorsError]="chat.draftDefaultsError()"
-                  [connectorsEnabled]="chat.draftConnectorsEnabled()"
-                  [datasourceCount]="chat.draftDatasourceIds()?.length ?? 0"
                   (suggestionPicked)="pickSuggestion($event)"
-                  (connectorsToggled)="chat.setDraftConnectorsEnabled($event)"
-                  (retryRequested)="chat.retryDraftDefaults()"
                 />
               } @else if (chat.isStartingSession()) {
                 <div class="startup-wrapper">
@@ -2449,6 +2599,18 @@ export function clearDraft(threadId: string | null): void {
             </div>
           }
 
+          <!-- A new session's defaults failed to load: Send stays blocked
+               until a retry succeeds, so the reason and Retry stay here, not
+               in the dismissable banner (D18). Styled from the global
+               _chat-queued.scss: this component's sheet is at its budget. -->
+          @if (draftDefaultsRetryLine()) {
+            <div class="queued-actions draft-defaults" role="alert" data-testid="chat-draft-defaults">
+              <span class="queued-note">{{ chat.draftDefaultsErrorText() || ('chat.draft.defaultsFailed' | transloco) }}</span>
+              <button type="button" class="queued-action" data-testid="chat-draft-defaults-retry"
+                      (click)="chat.retryDraftDefaults()">{{ 'chat.draft.defaultsRetry' | transloco }}</button>
+            </div>
+          }
+
           <!-- Dictation strip. Replaces the text box and the controls row while
                recording, and stays while the clip transcribes, with the waveform
                frozen and dimmed so "listening" and "working" never look alike.
@@ -2610,7 +2772,7 @@ export function clearDraft(threadId: string | null): void {
               [class.stop]="chat.isStreaming() && !chat.isInterrupting()"
               [class.interrupting]="chat.isInterrupting()"
               [class.pending]="isPendingSend()"
-              [title]="(chat.isStreaming() ? 'chat.composer.stop' : 'chat.composer.send') | transloco"
+              [title]="sendTitleKey() | transloco"
               [attr.aria-label]="(chat.isStreaming() ? 'chat.composer.stop' : 'chat.composer.send') | transloco"
               (pointerdown)="$event.preventDefault()"
               (click)="chat.isStreaming() ? chat.interrupt() : send()"
@@ -2788,6 +2950,9 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     /** Open the session settings pane (host chat-page owns it). The optional
      *  payload names a section to focus — 'model' from the model/temp chips. */
     readonly settingsRequested = output<string | undefined>();
+    /** On the landing route (`/`): the draft's text is kept in the landing's
+     *  slot ({@link composerDraftId}). The host chat-page knows its route. */
+    readonly landing = input(false);
     readonly chat = inject(PersistentChatService);
     readonly viewport = inject(ViewportService);
     private readonly api = inject(ApiService);
@@ -3018,6 +3183,30 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     );
     /** Measured half of {@link headerCompact} — set by the header ResizeObserver. */
     private readonly headerActionsOverflow = signal(false);
+    /** Whether the action row shows its folded form now: the measurement's
+     *  hysteresis anchor. A new session folds on the measurement alone
+     *  ({@link headerSettingsIconOnly}), so its row is measured on a phone too. */
+    private readonly headerFolded = computed(() =>
+        this.chat.isDraftSession() ? this.headerActionsOverflow() : this.headerCompact(),
+    );
+    /** The header's Settings button: what it does, null where it is hidden. */
+    readonly settingsAction = computed(() =>
+        headerSettingsAction(this.chat.isDraftSession(), this.chat.isConnected()),
+    );
+    readonly settingsIconOnly = computed(() =>
+        headerSettingsIconOnly(this.chat.isDraftSession(), this.viewport.isMobile(), this.headerActionsOverflow()),
+    );
+    /** The line with Retry above the input when the draft's defaults failed. */
+    readonly draftDefaultsRetryLine = computed(() =>
+        draftDefaultsRetryShown(this.chat.isDraftSession(), this.chat.draftDefaultsError(), this.chat.outbox().length),
+    );
+    readonly sendTitleKey = computed(() =>
+        sendButtonTitleKey(this.chat.isStreaming(), this.chat.isDraftSession() && this.chat.draftDefaultsLoading()),
+    );
+    /** Where the composer's text is kept (composerDraftId). */
+    private readonly composerDraftSlot = computed(() =>
+        composerDraftId(this.chat.threadId(), this.landing(), this.chat.isDraftSession()),
+    );
     /**
      * Natural width of the action row, remembered from the last render where it
      * was NOT folded. Folding shrinks the row, which would otherwise "prove"
@@ -3284,10 +3473,12 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         // auth-redirect reload). Empty-guarded so it never clobbers text the
         // user is already typing; onInputChange writes the draft on every
         // keystroke and send() clears it once the message is in flight.
+        // The landing's own slot too: its text comes back on `/`, and moves
+        // with Settings → Create into the new session's (moveLandingDraft).
         effect(() => {
-            const threadId = this.chat.threadId();
-            if (!threadId || this.inputText.trim()) return;
-            const draft = loadDraft(threadId);
+            const slot = this.composerDraftSlot();
+            if (!slot || this.inputText.trim()) return;
+            const draft = loadDraft(slot);
             if (draft) this.inputText = draft;
         });
 
@@ -3303,7 +3494,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             ) return;
             this.inputText = prefill.prompt;
             this.composerDraftRevision++;
-            saveDraft(this.chat.threadId(), this.inputText);
+            saveDraft(this.composerDraftSlot(), this.inputText);
             this.chat.consumeRewindPrefill(prefill.clientRequestId);
             setTimeout(() => {
                 this.inputEl?.nativeElement?.focus();
@@ -3436,12 +3627,12 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             const actions = this.headerActionsEl().nativeElement;
 
             const evaluate = () => {
-                const compact = this.headerCompact();
+                const folded = this.headerFolded();
                 // `.header-right` is flex: 0 0 auto, so its box is its natural
                 // width even while it overflows — no hidden probe render needed.
                 // Only trust it while unfolded: the folded row is ~150px and
                 // would "prove" there is room, then unfold, then overflow again.
-                if (!compact) this.headerActionsNaturalWidth = actions.offsetWidth;
+                if (!folded) this.headerActionsNaturalWidth = actions.offsetWidth;
 
                 const cs = getComputedStyle(header);
                 const inner =
@@ -3449,7 +3640,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
                     (parseFloat(cs.paddingLeft) || 0) -
                     (parseFloat(cs.paddingRight) || 0);
                 this.headerActionsOverflow.set(
-                    shouldFoldHeaderActions(inner, this.headerActionsNaturalWidth, compact),
+                    shouldFoldHeaderActions(inner, this.headerActionsNaturalWidth, folded),
                 );
             };
 
@@ -3603,53 +3794,23 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     readonly inputPlaceholder = computed(() => {
         // Track language changes so placeholder re-translates when i18n switches.
         this.i18n.activeLang();
-        if (this.chat.isDraftSession()) {
-            return this.transloco.translate(
-                this.viewport.isMobile() ? 'chat.input.defaultMobile' : 'chat.input.default',
-            );
-        }
-        if (this.isShowingReconnectBanner()) return this.transloco.translate('chat.input.reconnecting');
-        // Sending has a side effect here (it brings the agent back), so say so
-        // rather than letting the default "Enter to send" imply it's free.
-        if (this.chat.isResuming()) return this.transloco.translate('chat.input.resuming');
-        if (this.chat.threadStatus() === 'ending') {
-            return this.transloco.translate('chat.input.ending');
-        }
-        if (this.chat.threadStatus() === 'ended') {
-            return this.transloco.translate('chat.input.endedSendResumes');
-        }
-        if (this.chat.threadStatus() === 'suspended') {
-            return this.transloco.translate('chat.input.suspendedSendResumes');
-        }
-        // A parked unit needs a retry — say so, not "waiting". A park an owner
-        // may NOT revive (claim-loss hold, stop markers, a non-retryable
-        // reason) renders no Retry button, so it must not name a retry either:
-        // only an operator's admin unpark clears it. Ahead of the starting/
-        // connecting copy — a reloaded parked session is still "starting",
-        // since a park is no readiness evidence — because the composer is
-        // closed while parked (canComposeDuringSession) and this line says why.
-        if (this.chat.isParked()) {
-            // Parked over cut-off tool calls: the owner's Continue / Stop
-            // card above is the way out, not an administrator.
-            if (this.unknownToolCalls().length > 0) {
-                return this.transloco.translate('chat.input.parkedDecide');
-            }
-            return this.transloco.translate(
-                this.chat.queueState()?.retryable ? 'chat.input.parked' : 'chat.input.parkedBlocked',
-            );
-        }
-        if (this.chat.isStartingSession()) return this.transloco.translate('chat.input.sessionStarting');
-        if (!this.chat.isConnected()) return this.transloco.translate('chat.input.connect');
-        if (this.chat.isInterrupting()) return this.transloco.translate('chat.input.stopping');
-        if (this.chat.isStreaming()) return this.transloco.translate('chat.input.working');
-        // isAwaitingTurn: the send is accepted but no agent has picked it up
-        // yet — say "waiting", not "working"; the queued bubble carries the
-        // escalation copy.
-        if (this.chat.isAwaitingTurn()) return this.transloco.translate('chat.input.queued');
-        // Mobile keyboards send newline on Enter, so the desktop key hints are wrong there.
-        return this.transloco.translate(
-            this.viewport.isMobile() ? 'chat.input.defaultMobile' : 'chat.input.default',
-        );
+        const draft = this.chat.isDraftSession();
+        const parked = !draft && this.chat.isParked();
+        return this.transloco.translate(composerPlaceholderKey({
+            draft,
+            mobile: this.viewport.isMobile(),
+            reconnecting: !draft && this.isShowingReconnectBanner(),
+            resuming: !draft && this.chat.isResuming(),
+            threadStatus: draft ? null : this.chat.threadStatus(),
+            parked,
+            parkedOverUnknownResults: parked && this.unknownToolCalls().length > 0,
+            parkedRetryable: parked && this.chat.queueState()?.retryable === true,
+            starting: !draft && this.chat.isStartingSession(),
+            connected: !draft && this.chat.isConnected(),
+            interrupting: !draft && this.chat.isInterrupting(),
+            streaming: !draft && this.chat.isStreaming(),
+            awaitingTurn: !draft && this.chat.isAwaitingTurn(),
+        }));
     });
 
     /** True while sends are queued — waiting for readiness, flushing, or mid
@@ -3765,7 +3926,8 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         const text = this.inputText.trim();
         if (!text && this.chat.pendingAttachments().length === 0) return;
 
-        const threadId = this.chat.threadId();
+        // The landing's first send clears the landing's slot.
+        const draftSlot = this.composerDraftSlot();
         this.showSlashMenu.set(false);
         // /rewind is pure UI — open the target picker instead of handing the
         // text to the service, which would send it to the agent as chat.
@@ -3777,7 +3939,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
                 return;
             }
             this.inputText = '';
-            clearDraft(threadId);
+            clearDraft(draftSlot);
             this.openRewindPicker();
             return;
         }
@@ -3792,7 +3954,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         this.inputText = '';
         // Drop the persisted draft now the message is in flight, so a reload
         // can't re-surface a message that was actually sent.
-        clearDraft(threadId);
+        clearDraft(draftSlot);
         this.autoScroll = true;
         // Fire-and-forget. On a hard send failure the service rolls back the
         // optimistic bubble; restore the draft so the user can retry (unless
@@ -3802,7 +3964,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         void this.chat.sendMessage(text).then((ok) => {
             if (ok === false && !this.inputText.trim()) {
                 this.inputText = text;
-                saveDraft(threadId, text);
+                saveDraft(draftSlot, text);
             }
         });
 
@@ -4211,7 +4373,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         }
         // Persist the draft synchronously so an abrupt reload (auth redirect)
         // can't lose it. Cleared on a successful send.
-        saveDraft(this.chat.threadId(), value);
+        saveDraft(this.composerDraftSlot(), value);
     }
 
     onMessagesScroll(): void {
@@ -4286,12 +4448,27 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         this.inputEl?.nativeElement?.focus({preventScroll: true});
     }
 
+    /**
+     * The header's Settings button. On a new session: the Advanced options
+     * page, the typed text kept in the landing's slot so Create takes it into
+     * the new session's composer. On a live one: the settings pane.
+     */
+    openSessionSettings(): void {
+        const action = this.settingsAction();
+        if (action === 'pane') {
+            this.settingsRequested.emit(undefined);
+        } else if (action === 'advanced') {
+            saveDraft(this.composerDraftSlot(), this.inputText);
+            void this.router.navigate(['/sessions/new']);
+        }
+    }
+
     pickSuggestion(s: DisplayedSuggestion): void {
         this.inputText = s.text;
         // inputText is a plain ngModel field, so this assignment fires no
         // ngModelChange and onInputChange never runs — the draft must be saved by
         // hand or a reload eats it. Same hazard denyOffer() documents below.
-        saveDraft(this.chat.threadId(), this.inputText);
+        saveDraft(this.composerDraftSlot(), this.inputText);
         setTimeout(() => {
             this.inputEl?.nativeElement?.focus();
             this.autoResizeInput();
@@ -4324,7 +4501,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
             this.inputText,
             this.transloco.translate('chat.workspaceOffer.denyStarter'),
         );
-        saveDraft(this.chat.threadId(), this.inputText);
+        saveDraft(this.composerDraftSlot(), this.inputText);
         setTimeout(() => {
             this.inputEl?.nativeElement?.focus();
             this.autoResizeInput();
@@ -4436,7 +4613,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     insertRewindPrompt(prefill: RewindPrefill): void {
         this.inputText = prefill.prompt;
         this.composerDraftRevision++;
-        saveDraft(this.chat.threadId(), this.inputText);
+        saveDraft(this.composerDraftSlot(), this.inputText);
         this.chat.consumeRewindPrefill(prefill.clientRequestId);
         setTimeout(() => {
             this.inputEl?.nativeElement?.focus();
@@ -4449,7 +4626,7 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         if (text === null) return;
         this.inputText = text;
         this.composerDraftRevision++;
-        saveDraft(this.chat.threadId(), text);
+        saveDraft(this.composerDraftSlot(), text);
         setTimeout(() => {
             this.inputEl?.nativeElement?.focus();
             this.autoResizeInput();

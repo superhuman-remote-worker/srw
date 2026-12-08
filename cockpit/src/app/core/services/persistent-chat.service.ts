@@ -1907,7 +1907,7 @@ export class PersistentChatService {
   // The composer is open but no thread exists yet; the first send creates
   // the session with a minimal body and the orchestrator resolves the
   // owner's defaults (knowledge-base/knowledge/features/instant_landing_session.md). Distinct
-  // from the composer's persisted text "draft" (localStorage).
+  // from the composer's persisted text "draft" (sessionStorage).
   readonly isDraftSession = signal(false);
   // Resolve the default project and session admission before enabling Send.
   private draftProjectIds: string[] | null = null;
@@ -1916,6 +1916,10 @@ export class PersistentChatService {
   readonly draftDatasourceIds = signal<string[] | null>(null);
   readonly draftDefaultsLoading = signal(false);
   readonly draftDefaultsError = signal(false);
+  /** Why the defaults failed (a server refusal such as "Project access
+   *  changed", or the status's own sentence), for the line with Retry above
+   *  the input; null while nothing failed. */
+  readonly draftDefaultsErrorText = signal<string | null>(null);
   readonly draftConnectorsEnabled = signal(true);
   /** The recovery view's workspace choice (Slice A3). `default` omits the field, so the project or installation decides. */
   readonly draftWorkspaceChoice = signal<WorkspaceChoice>({kind: 'default'});
@@ -2871,6 +2875,7 @@ export class PersistentChatService {
     this.draftDatasourceIds.set(null);
     this.draftDefaultsLoading.set(true);
     this.draftDefaultsError.set(false);
+    this.draftDefaultsErrorText.set(null);
     this.error.set(null);
     try {
       // A raw read, kept deliberately: this context is fail-closed, and the
@@ -2931,7 +2936,13 @@ export class PersistentChatService {
     } catch (err) {
       if (generation !== this.draftDefaultsGeneration || !this.isDraftSession()) return;
       this.draftDefaultsError.set(true);
-      this.error.set(this.errors.translate(err, 'chat.draft.defaultsFailed'));
+      const reason = this.errors.translate(err, 'chat.draft.defaultsFailed');
+      this.draftDefaultsErrorText.set(reason);
+      // The landing states it once, on the line above the input, which
+      // cannot be dismissed while Send stays blocked. A refused start's
+      // recovery card keeps the banner it had: its own control says only
+      // that the connectors failed, and the banner carries the reason.
+      if (this.outbox().length > 0) this.error.set(reason);
     } finally {
       if (generation === this.draftDefaultsGeneration) {
         this.draftDefaultsLoading.set(false);

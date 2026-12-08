@@ -2459,6 +2459,7 @@
     },
     "jumpToLatest": "Zum Aktuellen · {{count}} neu",
     "header": {
+      "settings": "Einstellungen",
       "settingsTooltip": "Sitzungseinstellungen",
       "filesButton": "Dateien",
       "filesTooltip": "Sitzungsdateien in der Cloud öffnen",
@@ -2794,14 +2795,14 @@
     },
     "draft": {
       "title": "Was wollen wir heute erobern?",
-      "subtitle": "Einfach lostippen — die Sitzung startet beim Absenden.",
-      "advanced": "Erweiterte Optionen",
       "connectorsLabel": "Standard-Konnektoren",
       "connectorsLoading": "Standard-Konnektoren werden geladen…",
       "connectorsFailed": "Standard-Konnektoren konnten nicht geladen werden.",
       "connectorsRetry": "Erneut versuchen",
       "connectorsCount": "Standard-Konnektoren ({{count}})",
       "defaultsFailed": "Sitzungsstandards konnten nicht geladen werden. Vor dem Senden erneut versuchen.",
+      "defaultsLoading": "Sitzungsstandards werden geladen…",
+      "defaultsRetry": "Erneut versuchen",
       "recoveryTitle": "Dein Chat konnte nicht starten",
       "recoveryBody": "Deine Nachrichten wurden noch nicht gesendet. Passe die Optionen unten an und versuche es erneut.",
       "retrySend": "Erneut senden"
@@ -2992,6 +2993,8 @@
       "uploading": "Anhänge werden hochgeladen…",
       "default": "Nachricht eingeben... (Eingabe zum Senden, Umschalt+Eingabe für neue Zeile)",
       "defaultMobile": "Nachricht eingeben...",
+      "draft": "Einfach lostippen — die Sitzung startet beim Absenden.",
+      "draftMobile": "Einfach lostippen…",
       "resuming": "Sitzung wird fortgesetzt…",
       "ending": "Sitzung wird sicher abgeschlossen…",
       "endedSendResumes": "Nachricht schreiben — Senden setzt die Sitzung fort",

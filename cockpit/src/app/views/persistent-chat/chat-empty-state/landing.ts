@@ -54,13 +54,15 @@ export function landingUsesLegionGeometry(centre: LandingCentre, shown: boolean 
 }
 
 /**
- * Whether the variant's subtitle shows. The `ready` subtitle says "pick a
- * starting point below", which is only true over the starter prompts (D17);
- * while a workspace is being created the variant shows that message instead,
- * and keeps it. Task 10 takes the draft's subtitle into the placeholder.
+ * Whether the variant's subtitle shows. `draft` has none: its sentence is the
+ * composer's placeholder (D16). The `ready` subtitle says "pick a starting
+ * point below", which is only true over the starter prompts (D17); while a
+ * workspace is being created the variant shows that message instead, and
+ * keeps it. `recovery` keeps its own.
  */
 export function landingShowsSubtitle(variant: EmptyStateVariant, centre: LandingCentre, creating: boolean): boolean {
-  if (variant !== 'ready' || creating) return true;
+  if (variant === 'draft') return false;
+  if (variant === 'recovery' || creating) return true;
   return centre === 'prompts';
 }
 

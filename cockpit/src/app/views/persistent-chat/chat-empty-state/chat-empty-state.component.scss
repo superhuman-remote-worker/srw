@@ -2,10 +2,9 @@
   display: contents;
 }
 
-/* .empty-inner through .suggestion-text (below) are shared by both variants
-   this component renders — `ready`
-   (chat.sessionReady(), no connectors/advanced link) and `draft` (adds
-   both). They used to be duplicated here and left unchanged in
+/* .empty-inner through .suggestion-text (below) are shared by both landing
+   variants this component renders — `ready` (chat.sessionReady()) and
+   `draft`. They used to be duplicated here and left unchanged in
    persistent-chat.component.scss, because an earlier version of this
    component rendered only the draft branch while sessionReady's markup
    stayed inline in the parent under the same class names — emulated view
@@ -66,12 +65,6 @@
   }
 }
 
-/* The legion takes the place of the starter prompts, with the same space
-   after the connectors control. */
-.draft-connectors + .landing-legion {
-  margin-top: clamp(12px, 2vh, 20px);
-}
-
 .empty-subtitle {
   font-size: 17px;
   line-height: 1.55;
@@ -127,21 +120,9 @@
   flex: 1;
 }
 
-/* `draft`-variant only from here down: the connectors control and the
-   advanced-options link, gated on variant() === 'draft' in the template. */
-
-.draft-advanced {
-  /* was: 26px */
-  margin-top: clamp(12px, 2.5vh, 26px);
-  font-size: 14px;
-  color: var(--text-muted);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
-.draft-advanced:hover {
-  color: var(--text-primary);
-}
+/* `recovery`-variant only from here down: the connectors control, the
+   workspace picker and the retry button, gated on variant() === 'recovery'
+   in the template. */
 
 .draft-connectors {
   display: flex;
@@ -150,13 +131,6 @@
   justify-content: center;
   margin-top: 12px;
   min-height: 28px;
-}
-
-/* The pill sat flush on the suggestion grid (neither had a margin on that
-   side). Scoped to the adjacent pair so `recovery`, which has no grid, keeps
-   its spacing to the retry button. */
-.draft-connectors + .suggestion-grid {
-  margin-top: clamp(12px, 2vh, 20px);
 }
 
 .draft-connectors-toggle,

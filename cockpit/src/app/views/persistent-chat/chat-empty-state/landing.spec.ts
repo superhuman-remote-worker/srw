@@ -70,9 +70,11 @@ describe('landingShowsSubtitle', () => {
     // …and keeps the workspace-creation message whatever the middle shows.
     ['ready', 'legion', true, true],
     ['ready', 'quiet', true, true],
-    // draft (until Task 10 moves it to the placeholder) and recovery keep theirs.
-    ['draft', 'legion', false, true],
-    ['draft', 'quiet', false, true],
+    // draft has none: its sentence is the composer's placeholder (D16).
+    ['draft', 'legion', false, false],
+    ['draft', 'quiet', false, false],
+    ['draft', 'prompts', false, false],
+    // recovery keeps its own.
     ['recovery', 'prompts', false, true],
   ])('%s over %s, creating %s → %s', (variant, centre, creating, expected) => {
     expect(landingShowsSubtitle(variant, centre, creating)).toBe(expected);
