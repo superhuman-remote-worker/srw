@@ -1298,9 +1298,8 @@ until a try works. A permanent Delete with force ends the Session.
   without `s3:ListBucket`, counts as a store that does not answer, and
   nothing is released. Before each release of a Session SRW also writes and
   deletes one small object, `probes/idle-release-write-check`: on a bucket
-  with versioning each check leaves a version and a delete marker, and a
-  bucket with object lock, or a key that may not delete, stops every release
-  of a Session.
+  with versioning each check leaves a version and a delete marker, and a key
+  that may not delete stops every release of a Session.
 - Leave `orchestrator.completionCommandsEnabled` off. A completion command
   does not yet wait for, or wake, a workspace that is being released.
 - With `workspace.pvcEnabled: true` new workspaces get a volume, and idle
