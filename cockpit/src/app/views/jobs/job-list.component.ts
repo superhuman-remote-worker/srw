@@ -77,6 +77,7 @@ import {JOB_TITLE_MAX_LENGTH, jobDisplayName, jobMayStillBeNamed, jobNameSuggest
 import {plansInPhases} from '../../core/util/phases';
 import {AppInlineEditableTextComponent} from '../../ui/inline-editable-text';
 import {mayChangeJob, projectRoles} from '../../core/util/job-control';
+import {uuidParam} from '../../core/util/uuid-param';
 import {ProjectMemberRole} from '../../core/models/api.model';
 
 /**
@@ -91,19 +92,6 @@ function readParamMap(params: ParamMap): Record<string, string | string[]> {
     out[key] = all.length > 1 ? all : all[0];
   }
   return out;
-}
-
-const JOB_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-/**
- * The job whose panel a link opens (`/jobs?search=<id>&origin=all&job=<id>`,
- * the legion's job dots: legion_view_on_the_new_chat_landing.md § Click). Not
- * a filter: `search` narrows the list to that job, this opens its row. A value
- * that is not a job id is ignored, as the filters ignore what they cannot read.
- */
-export function linkedJobId(raw: string | null): string | null {
-  const id = raw?.trim() ?? '';
-  return JOB_ID_PATTERN.test(id) ? id.toLowerCase() : null;
 }
 
 /** A row in the hierarchical job list. */
@@ -1439,7 +1427,10 @@ export class JobListComponent implements OnInit, OnDestroy {
       this.searchDraft.set(next.search);
       this.load();
       this.loadFacets();
-      this.openLinkedJob(linkedJobId(params.get('job')));
+      // `?job=<id>` (the legion's job dots: legion_view_on_the_new_chat_landing.md
+      // § Click) opens that job's panel. Not a filter: `search` narrows the
+      // list to the job, this opens its row. Anything but a UUID is ignored.
+      this.openLinkedJob(uuidParam(params.get('job')));
     });
 
     this.api.getSnapshotStats().subscribe((stats) => {

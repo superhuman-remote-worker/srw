@@ -16,7 +16,7 @@ import {UserService} from '../../core/services/user.service';
 import {ViewportService} from '../../core/services/viewport.service';
 import {AppToastService} from '../../ui/toast';
 import {JobSummary} from '../../core/models/audit.model';
-import {JobListComponent, jobCloudAction, linkedJobId} from './job-list.component';
+import {JobListComponent, jobCloudAction} from './job-list.component';
 
 // The real catalogue, so these specs double as proof the jobs.* keys the
 // template asks for actually exist — a key missing from BOTH locales passes
@@ -1831,16 +1831,6 @@ describe('JobListComponent — a link opens one job\'s panel (?job=)', () => {
     expect(component.expandedJobIds().size).toBe(0);
     expect(component.selectedJobId()).toBeNull();
     expect(api.getJob).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    [id, id],
-    [`  ${id.toUpperCase()} `, id],
-    ['0f8fad5b', null],
-    ['', null],
-    [null, null],
-  ])('linkedJobId(%j) → %j', (raw, expected) => {
-    expect(linkedJobId(raw)).toBe(expected);
   });
 });
 

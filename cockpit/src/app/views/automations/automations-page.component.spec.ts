@@ -895,10 +895,13 @@ describe('mayEditAutomation', () => {
   });
 });
 
+/** The linked automation's id: a link carries a UUID, and only a UUID is read. */
+const A9 = '6f9619ff-8b86-4d01-b42d-00cf4fc964ff';
+
 describe('a link opens one automation (?automation=)', () => {
   // The legion's automation dots: /automations?automation=<id>.
   const linked = (owner: string, projectId: string | null = 'p1') => ({
-    id: 'a-9', owner_id: owner, project_id: projectId, trigger_type: 'cron', cron_expr: '0 9 * * *', timezone: 'UTC',
+    id: A9, owner_id: owner, project_id: projectId, trigger_type: 'cron', cron_expr: '0 9 * * *', timezone: 'UTC',
     name: 'Nightly digest', description: null, expert: 'scholar', prompt: 'Digest the night', enabled: true,
     autonomy: 'review', priority: 5, max_fires_per_day: 100, catchup_window_seconds: 3600, config_override: {},
   }) as unknown as Automation;
@@ -917,24 +920,24 @@ describe('a link opens one automation (?automation=)', () => {
 
   it('fetches it, scopes the list to its project and opens it', () => {
     const {component, automationsServiceMock} = open(linked('user-1'), 'viewer');
-    expect(automationsServiceMock.get).toHaveBeenCalledWith('a-9');
+    expect(automationsServiceMock.get).toHaveBeenCalledWith(A9);
     expect(automationsServiceMock.loadByProject).toHaveBeenCalledWith('p1');
     expect(automationsServiceMock.loadMine).not.toHaveBeenCalled();
     expect(component.projectFilter()).toBe('p1');
     expect(component.projectFilterName()).toBe('Clinic');
-    expect(component.editor()).toMatchObject({mode: 'edit', id: 'a-9', projectId: 'p1'});
+    expect(component.editor()).toMatchObject({mode: 'edit', id: A9, projectId: 'p1'});
   });
 
   it('wins over ?project=, which would open a create form', () => {
     const {component} = open(linked('user-1'), 'editor', {project: 'p2'});
-    expect(component.editor()).toMatchObject({mode: 'edit', id: 'a-9'});
+    expect(component.editor()).toMatchObject({mode: 'edit', id: A9});
     expect(component.projectFilter()).toBe('p1');
   });
 
   it('opens it only once the experts and the caller\'s projects are in', () => {
     const experts = new Subject<unknown[]>();
     const projectList = new Subject<unknown[]>();
-    const {component, automationsServiceMock, apiServiceMock} = createComponent({automation: 'a-9'});
+    const {component, automationsServiceMock, apiServiceMock} = createComponent({automation: A9});
     automationsServiceMock.get.mockReturnValue(of(linked('user-2')));
     apiServiceMock.getExperts.mockReturnValue(experts);
     apiServiceMock.getProjects.mockReturnValue(projectList);
@@ -943,7 +946,7 @@ describe('a link opens one automation (?automation=)', () => {
     experts.next([{id: 'scholar', display_name: 'Scholar'}]);
     expect(component.editor()).toBeNull();
     projectList.next(clinic('editor'));
-    expect(component.editor()).toMatchObject({id: 'a-9', readOnly: false, expert: 'scholar'});
+    expect(component.editor()).toMatchObject({id: A9, readOnly: false, expert: 'scholar'});
   });
 
   it('keeps the owner\'s editor editable, whatever their project role', () => {
@@ -956,7 +959,7 @@ describe('a link opens one automation (?automation=)', () => {
     expect(component.editor()?.readOnly).toBe(false);
     component.updateEditor('prompt', 'Digest the day');
     component.saveEditor();
-    expect(automationsServiceMock.update).toHaveBeenCalledWith('a-9', expect.objectContaining({prompt: 'Digest the day'}));
+    expect(automationsServiceMock.update).toHaveBeenCalledWith(A9, expect.objectContaining({prompt: 'Digest the day'}));
   });
 
   it('opens an admin\'s editable on "All data", read-only on "Only my data" as a viewer', () => {
@@ -991,15 +994,35 @@ describe('a link opens one automation (?automation=)', () => {
     expect(automationsServiceMock.loadMine).toHaveBeenCalledTimes(1);
     expect(automationsServiceMock.loadByProject).not.toHaveBeenCalled();
     expect(component.projectFilter()).toBeNull();
-    expect(component.editor()).toMatchObject({id: 'a-9', readOnly: false});
+    expect(component.editor()).toMatchObject({id: A9, readOnly: false});
   });
 
   it('says so over the caller\'s own list when the automation is gone or out of reach', () => {
-    const {component, automationsServiceMock} = createComponent({automation: 'a-gone'});
+    const {component, automationsServiceMock} = createComponent({automation: '0e4b2c4a-6d1f-4f0a-9c3e-1b2a3c4d5e6f'});
     component.ngOnInit();
     expect(automationsServiceMock.loadMine).toHaveBeenCalledTimes(1);
     expect(component.editor()).toBeNull();
     expect(component.errorMessage()).toBe('automations.errors.linkedMissing');
+  });
+
+  it.each(['../me/legion', `${A9}/../../me/legion`, 'a-9', ''])(
+    'ignores ?automation=%j: no request, the caller\'s own list, no message',
+    (raw) => {
+      const {component, automationsServiceMock} = createComponent({automation: raw});
+      component.ngOnInit();
+      expect(automationsServiceMock.get).not.toHaveBeenCalled();
+      expect(automationsServiceMock.loadMine).toHaveBeenCalledTimes(1);
+      expect(component.editor()).toBeNull();
+      expect(component.errorMessage()).toBeNull();
+    },
+  );
+
+  it('lets ?project= apply when ?automation= is not an id', () => {
+    const {component, automationsServiceMock} = createComponent({automation: '../me/legion', project: 'p2'});
+    component.ngOnInit();
+    expect(automationsServiceMock.get).not.toHaveBeenCalled();
+    expect(automationsServiceMock.loadByProject).toHaveBeenCalledWith('p2');
+    expect(component.editor()).toMatchObject({mode: 'create', projectId: 'p2'});
   });
 });
 
@@ -1008,7 +1031,7 @@ describe('a linked automation, rendered', () => {
   afterEach(() => TestBed.resetTestingModule());
 
   const linked = {
-    id: 'a-9', owner_id: 'user-2', project_id: 'p1', trigger_type: 'cron', cron_expr: '0 9 * * *', timezone: 'UTC',
+    id: A9, owner_id: 'user-2', project_id: 'p1', trigger_type: 'cron', cron_expr: '0 9 * * *', timezone: 'UTC',
     name: 'Nightly digest', description: null, expert: 'scholar', prompt: 'Digest the night', enabled: true,
     autonomy: 'review', priority: 5, max_fires_per_day: 100, catchup_window_seconds: 3600, config_override: {},
   } as unknown as Automation;
@@ -1026,7 +1049,7 @@ describe('a linked automation, rendered', () => {
         {provide: AutomationsService, useValue: service}, {provide: ApiService, useValue: api},
         {provide: UserService, useValue: users}, {provide: ViewModeService, useValue: viewModeMock},
         provideRouter([]),
-        {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap({automation: 'a-9'})}}},
+        {provide: ActivatedRoute, useValue: {snapshot: {queryParamMap: convertToParamMap({automation: A9})}}},
       ]});
     TestBed.overrideComponent(AutomationsPageComponent, {set: {
       template: readFileSync('src/app/views/automations/automations-page.component.html', 'utf8'),

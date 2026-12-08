@@ -49,6 +49,7 @@ import {
   ProjectMemberRole,
 } from '../../core/models/api.model';
 import {projectRoles} from '../../core/util/job-control';
+import {uuidParam} from '../../core/util/uuid-param';
 import {CronPreviewComponent} from './cron-preview.component';
 import {EscapeHatchPanelComponent} from './escape-hatch-panel.component';
 
@@ -383,8 +384,9 @@ export class AutomationsPageComponent implements OnInit {
     // /automations?automation=<uuid> opens that automation, scoped to its
     // project, read-only unless the caller may change it. It wins over
     // ?project=, which would open a create form.
+    // Only a UUID reaches the request path; anything else is ignored.
     const params = this.route.snapshot.queryParamMap;
-    const linkedId = params.get('automation');
+    const linkedId = uuidParam(params.get('automation'));
     const pending = linkedId ? null : params.get('project');
     this.loadConnectors(pending);
     this.loadLineNames();
