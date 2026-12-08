@@ -595,10 +595,11 @@ its model. A ringed dot (⊙) is working or waiting for you. A block shows at
 most 13 dots; +N counts the rest. The legend names the models with the dots
 of each, and counts all units by state.
 
-Models of one maker share its colour unless an admin chose another. Without
-colour (NO_COLOR, a pipe), on a terminal of 16 colours, or where two different
-colours would look the same, the dots are letters: each model has its letter
-in the legend, in upper case for working or waiting.
+Models can share a colour (a maker's, the same default pick, or an admin's
+choice); the legend names every model of a colour. Without colour (NO_COLOR,
+a pipe), on a terminal of 16 colours, or where two different colours would
+look the same, the dots are letters: each model has its letter in the legend,
+in upper case for working or waiting.
 
 A token with the admin scope sees everyone's jobs, automations and officers,
 as "All data" in the Cockpit; --mine shows what "Only my data" shows.

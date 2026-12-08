@@ -98,10 +98,11 @@ func (a *App) legionCommand() *cobra.Command {
 			"its model. A ringed dot (⊙) is working or waiting for you. A block shows at\n" +
 			"most 13 dots; +N counts the rest. The legend names the models with the dots\n" +
 			"of each, and counts all units by state.\n\n" +
-			"Models of one maker share its colour unless an admin chose another. Without\n" +
-			"colour (NO_COLOR, a pipe), on a terminal of 16 colours, or where two different\n" +
-			"colours would look the same, the dots are letters: each model has its letter\n" +
-			"in the legend, in upper case for working or waiting.\n\n" +
+			"Models can share a colour (a maker's, the same default pick, or an admin's\n" +
+			"choice); the legend names every model of a colour. Without colour (NO_COLOR,\n" +
+			"a pipe), on a terminal of 16 colours, or where two different colours would\n" +
+			"look the same, the dots are letters: each model has its letter in the legend,\n" +
+			"in upper case for working or waiting.\n\n" +
 			"A token with the admin scope sees everyone's jobs, automations and officers,\n" +
 			"as \"All data\" in the Cockpit; --mine shows what \"Only my data\" shows.\n" +
 			"-o json or -o yaml prints the server's answer unchanged. The token needs\n" +
