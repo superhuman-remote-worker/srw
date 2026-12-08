@@ -336,6 +336,25 @@ describe('LegionService', () => {
     expect(http.get).toHaveBeenCalledTimes(2);
   });
 
+  it('stays on the starter prompts when the switch goes off and on again after a 404', async () => {
+    const {service, http, settings} = harness({answer: () => throwError(() => new HttpErrorResponse({status: 404}))});
+    service.start(LANDING_LEGION_READ);
+    TestBed.tick();
+    expect(service.status()).toBe('old-server');
+
+    settings.preferences.set({legion_view: false});
+    TestBed.tick();
+    expect(service.showStarterPrompts()).toBe(true);
+
+    settings.preferences.set({legion_view: true});
+    TestBed.tick();
+    expect(service.switchDecision()).toBe('on');
+    expect(service.status()).toBe('old-server');
+    expect(service.showStarterPrompts()).toBe(true);
+    await vi.advanceTimersByTimeAsync(ONE_TICK * 2);
+    expect(http.get).toHaveBeenCalledTimes(1);
+  });
+
   it('reads one frame once for a list, without polling', async () => {
     const {service, http} = harness();
     const seen: LegionRead[] = [];

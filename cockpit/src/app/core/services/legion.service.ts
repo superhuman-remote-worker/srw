@@ -160,7 +160,12 @@ export class LegionService implements OnDestroy {
       this.status.set('idle');
       return;
     }
-    if (this.oldServer) return;
+    if (this.oldServer) {
+      // Switched off and on again after a 404: still the old server, still
+      // the starter prompts (the off branch had set `idle`).
+      this.status.set('old-server');
+      return;
+    }
     if (this.visible()) this.fetchNow();
   }
 
