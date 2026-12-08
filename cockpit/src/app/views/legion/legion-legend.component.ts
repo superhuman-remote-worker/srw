@@ -1,4 +1,4 @@
-import {ChangeDetectionStrategy, Component, ElementRef, inject, input, linkedSignal} from '@angular/core';
+import {ChangeDetectionStrategy, Component, ElementRef, inject, input, signal} from '@angular/core';
 import {TranslocoPipe} from '@jsverse/transloco';
 import type {LegendEntry} from './legion-words';
 
@@ -11,9 +11,10 @@ let nextLegendId = 0;
  * second click, Escape or a click elsewhere closes it. Part of the legion's
  * component, not of the header (owner, round 4).
  *
- * `placement`: `corner` sits at the top right of the nearest positioned
- * ancestor (the New chat screen's scroller); `inline` stands in the flow at
- * the top right of the legion (the full view).
+ * It sits at the top right of the nearest positioned ancestor (the New chat
+ * screen's scroller; the full view's page) and its card floats over the
+ * legion, so opening it moves nothing (owner, 2026-12-08: an overlay, on the
+ * full view too). Closed on arrival on both.
  */
 @Component({
   selector: 'app-legion-legend',
@@ -21,8 +22,6 @@ let nextLegendId = 0;
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [TranslocoPipe],
   host: {
-    '[class.legend--corner]': "placement() === 'corner'",
-    '[class.legend--inline]': "placement() === 'inline'",
     '(document:click)': 'onDocumentClick($event)',
     '(document:keydown.escape)': 'onEscape()',
   },
@@ -65,11 +64,8 @@ export class LegionLegendComponent {
 
   /** The models in the read, already named and painted. */
   entries = input<LegendEntry[]>([]);
-  placement = input<'corner' | 'inline'>('corner');
-  /** Open on first render (the full view shows its legend open). */
-  initiallyOpen = input<boolean>(false);
 
-  readonly open = linkedSignal(() => this.initiallyOpen());
+  readonly open = signal(false);
   protected readonly cardId = `legion-legend-${++nextLegendId}`;
 
   toggle(): void {

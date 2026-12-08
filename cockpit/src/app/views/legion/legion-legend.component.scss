@@ -7,17 +7,9 @@
   align-items: flex-end;
   gap: 8px;
   z-index: 5;
-}
-
-:host(.legend--corner) {
   position: absolute;
   top: var(--legion-legend-top, 12px);
   right: var(--legion-legend-right, 16px);
-}
-
-:host(.legend--inline) {
-  position: relative;
-  align-self: flex-end;
 }
 
 .legend-button {
@@ -48,7 +40,7 @@
     height: 16px;
   }
 
-  @media (max-width: 768px) {
+  @media (width <= 768px) {
     width: 44px;
     height: 44px;
   }
@@ -86,9 +78,8 @@
   text-align: left;
 }
 
-// In the corner the card floats over the landing; inline (the full view) it
-// stands in the flow under its button.
-:host(.legend--corner) .legend-card {
+// The card floats over the legion under its button: opening it moves nothing.
+.legend-card {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;

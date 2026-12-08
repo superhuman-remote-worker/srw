@@ -96,11 +96,4 @@ describe('LegionLegendComponent', () => {
     fixture.detectChanges();
     expect(root.querySelector('.legend-card')).toBeNull();
   });
-
-  it('opens at once where the page asks for it (the full view)', async () => {
-    const fixture = await mount({entries: ENTRIES, initiallyOpen: true, placement: 'inline'});
-    const root = fixture.nativeElement as HTMLElement;
-    expect(root.querySelector('.legend-card')).not.toBeNull();
-    expect(root.classList).toContain('legend--inline');
-  });
 });

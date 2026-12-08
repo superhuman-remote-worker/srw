@@ -57,6 +57,18 @@ describe('framesPerRow', () => {
   });
 
   it.each([
+    // The full view at 1440 px (a 1,132 px content box) and at 1280 px with
+    // the rail (972 px): as many frames as fit (owner, 2026-12-08).
+    [1132, 7],
+    [972, 6],
+    [468, 3],
+    [467, 2],
+    [0, 3],
+  ])('desktop without a cap: a %i px box holds %i frames', (width, columns) => {
+    expect(framesPerRow(width, false, Number.POSITIVE_INFINITY)).toEqual({columns, frameWidthPx: 148});
+  });
+
+  it.each([
     // The measured phone content boxes (seams_8 E32): 390, 375 and 360 px phones.
     [331, 2, 159],
     [317, 2, 152],
@@ -238,6 +250,11 @@ describe('foldLegion on the full view', () => {
     expect(layout.allProjects).toBe(false);
     expect(layout.frames[0].units).toHaveLength(9);
     expect(layout.frames[0].plus).toBe(5);
+  });
+
+  it('takes as many frames in a row as its width holds; the landing keeps three', () => {
+    expect(foldLegion(0, 1132, frames(14), {mode: 'full'}).columns).toBe(7);
+    expect(foldLegion(400, 1132, frames(14)).columns).toBe(3);
   });
 
   it('stands a frame with its list open across the field, in a row of its own', () => {

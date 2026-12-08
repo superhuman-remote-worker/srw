@@ -123,9 +123,7 @@ let nextLegionId = 0;
             <a class="legion-empty-link" routerLink="/automations">{{ 'legion.empty.link' | transloco }}</a>
           </p>
         } @else {
-          <app-legion-legend class="legion-legend" [entries]="legend()"
-                             [placement]="mode() === 'full' ? 'inline' : 'corner'"
-                             [initiallyOpen]="mode() === 'full'" />
+          <app-legion-legend class="legion-legend" [entries]="legend()" />
           <p class="legion-summary" [id]="summaryId">{{ summary() }}</p>
           <div class="legion-field" role="grid"
                [attr.aria-label]="'legion.label' | transloco" [attr.aria-describedby]="summaryId"

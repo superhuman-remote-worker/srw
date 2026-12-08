@@ -28,7 +28,11 @@ export const DOTS_GAP_PX = 6;
 export const NINTH_FRAME_MIN_PX = 68;
 /** The empty legion's line (two lines of text). */
 export const EMPTY_LINE_PX = 44;
-/** Frames in a row on a desktop, and rows of frames on the landing. */
+/**
+ * Frames in a row on the landing's desktop, and rows of frames there. The
+ * full view takes as many frames in a row as its width holds (owner,
+ * 2026-12-08).
+ */
 export const MAX_COLUMNS = 3;
 export const MAX_FRAME_ROWS = 3;
 /** The landing's places: a three-by-three field (D11). */
@@ -45,11 +49,16 @@ export interface FramesPerRow {
 
 /**
  * How many frames stand side by side in a content box `widthPx` wide.
- * Desktop: 148 px frames, as many as fit, at most three. Phone: two fluid
- * frames of (width − 12) / 2 while each keeps 140 px, else one per row. A
- * width of 0 or less (not measured yet) counts as wide enough.
+ * Desktop: 148 px frames, as many as fit, at most `maxColumns` (the
+ * landing's three; the full view passes no cap). Phone: two fluid frames of
+ * (width − 12) / 2 while each keeps 140 px, else one per row. A width of 0 or
+ * less (not measured yet) draws three, as wide enough for the landing.
  */
-export function framesPerRow(widthPx: number, phone: boolean): FramesPerRow {
+export function framesPerRow(
+  widthPx: number,
+  phone: boolean,
+  maxColumns: number = MAX_COLUMNS,
+): FramesPerRow {
   const width = widthPx > 0 ? widthPx : Number.POSITIVE_INFINITY;
   if (phone) {
     if (width >= 2 * PHONE_FRAME_MIN_PX + FIELD_GAP_PX) {
@@ -58,8 +67,9 @@ export function framesPerRow(widthPx: number, phone: boolean): FramesPerRow {
     }
     return {columns: 1, frameWidthPx: Math.max(PHONE_FRAME_MIN_PX, Math.min(FRAME_WIDTH_PX, width))};
   }
+  if (!Number.isFinite(width)) return {columns: MAX_COLUMNS, frameWidthPx: FRAME_WIDTH_PX};
   const fit = Math.floor((width + FIELD_GAP_PX) / (FRAME_WIDTH_PX + FIELD_GAP_PX));
-  return {columns: Math.max(1, Math.min(MAX_COLUMNS, fit)), frameWidthPx: FRAME_WIDTH_PX};
+  return {columns: Math.max(1, Math.min(maxColumns, fit)), frameWidthPx: FRAME_WIDTH_PX};
 }
 
 /** One placed frame. */
@@ -236,7 +246,11 @@ export function foldLegion(
   centuries: readonly LegionCentury[],
   options: LegionFoldOptions = {},
 ): LegionLayout {
-  const grid = framesPerRow(widthPx, options.phone ?? false);
+  const grid = framesPerRow(
+    widthPx,
+    options.phone ?? false,
+    options.mode === 'full' ? Number.POSITIVE_INFINITY : MAX_COLUMNS,
+  );
   if (centuries.length === 0) {
     return {
       visible: roomPx >= EMPTY_LINE_PX,

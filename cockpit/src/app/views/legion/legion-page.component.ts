@@ -60,8 +60,9 @@ function sameKeys(a: readonly string[], b: readonly string[]): boolean {
 /**
  * The full view, `/legion` (legion_view_on_the_new_chat_landing.md § Many
  * units, many projects; § The phone; WP4): the same legion as the New chat
- * screen, with every frame, 13 dots a frame, the page scrolling, the legend
- * open and the counts the landing leaves out (per frame and in all). Reached
+ * screen, with every frame, 13 dots a frame, as many frames in a row as the
+ * width holds, the page scrolling, the legend's "i" at the right end of the
+ * title's row, and the counts the landing leaves out (per frame and in all). Reached
  * from the landing's `+N`, its ninth frame and a frame tapped on a touch
  * screen; no entry in the rail.
  *

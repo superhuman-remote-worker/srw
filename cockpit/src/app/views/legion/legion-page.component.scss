@@ -8,12 +8,21 @@
   overflow: auto;
 }
 
+// The page anchors the legend's "i": at the right end of the title's row,
+// its card floating over the legion (owner, 2026-12-08).
 .legion-page {
+  --legion-legend-top: 24px;
+  --legion-legend-right: 24px;
+
+  position: relative;
   max-width: var(--content-max-width);
   margin: 0 auto;
   padding: 24px;
 
   @media (width <= 768px) {
+    --legion-legend-top: 16px;
+    --legion-legend-right: 16px;
+
     padding: 16px;
   }
 }

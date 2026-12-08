@@ -11,6 +11,7 @@ import {
   fixtureState,
   frameRows,
   gridViolations,
+  legendButton,
   legendCard,
   legion,
   messages,
@@ -149,13 +150,26 @@ test.describe('the New chat screen', () => {
 });
 
 test.describe('the full view', () => {
-  test('/legion draws every frame with its legend open and never scrolls sideways', async ({page}) => {
+  test('/legion draws every frame under its totals, the legend over it, and never scrolls sideways', async ({page}) => {
     await open(page, {path: '/legion'});
-    await expect(page.locator('app-legion [role="grid"]')).toBeVisible();
+    const grid = page.locator('app-legion [role="grid"]');
+    await expect(grid).toBeVisible();
     await settle(page);
     await expect(frameRows(page)).toHaveCount(FIXTURE_FRAMES);
-    await expect(legendCard(page)).toBeVisible();
     await expect(page.locator('.legion-totals')).toBeVisible();
+    // The legend's "i" stands on the title's row and its card floats over the
+    // legion: closed on arrival, and opening it moves nothing (owner,
+    // 2026-12-08). The field starts right under the totals line.
+    await expect(legendCard(page)).toHaveCount(0);
+    const title = await box(page.locator('.page-title'));
+    const button = await box(legendButton(page));
+    expect(button.top < title.bottom && title.top < button.bottom, "the legend is not on the title's row").toBe(true);
+    const totals = await box(page.locator('.legion-totals'));
+    const before = await box(grid);
+    expect(before.top - totals.bottom, 'the field does not start under the totals').toBeLessThanOrEqual(24);
+    await legendButton(page).click();
+    await expect(legendCard(page)).toBeVisible();
+    expect((await box(grid)).top, 'opening the legend moved the field').toBe(before.top);
     await expect(page.locator('.list-toggle')).toHaveCount(FIXTURE_FRAMES);
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow, 'the full view scrolls sideways').toBeLessThanOrEqual(1);
