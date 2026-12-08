@@ -279,6 +279,32 @@ RELEASED_POD_UID = "3f0c9a52-7d4e-4b1a-9c55-0a6f2e8d1b77"
 RELEASED_HOST_KEY = "SHA256:release-record-host-key"
 SUSPENDED_AT = "2026-12-02T01:02:00.512301+00:00"
 HELD_AT = "2026-12-02T03:10:00+00:00"
+#: What the provisioner writes once it created the job's Pod (PostgresDB's
+#: creation of a job's container workspace: ``context["_workspace_binding"]``).
+RELEASED_BINDING = {
+    "generation": "2d3e4f5a-6b7c-4d8e-9f0a-1b2c3d4e5f6a",
+    "kind": "remote",
+    "backing_id": f"k8s-pod:agent-workspaces:{RELEASED_POD_UID}",
+    "ssh_host_key_fingerprint": RELEASED_HOST_KEY,
+}
+IDE_POD_UID = "6e5d4c3b-2a19-4087-9f6e-5d4c3b2a1908"
+IDE_RESERVATION_ID = "7f6e5d4c-3b2a-4190-8f7e-6d5c4b3a2918"
+IDE_HOST_KEY = "SHA256:ide-pod-host-key"
+IDE_POD_IP = "10.42.3.17"
+#: A Kubernetes IDE once its Pod is ready: the creation's reservation and
+#: claim, then the Pod's UID, host key and address
+#: (``ContainerProvisioner``'s IDE Pod, ``merge_ide_session_context``).
+IDE_SESSION = {
+    "status": "active",
+    "restore_type": "k8s_container",
+    "code_server_url": "https://ide.invalid",
+    "started_at": "2026-12-02T04:30:00+00:00",
+    "_creation_reservation_id": IDE_RESERVATION_ID,
+    "_creation_claim_token": "9",
+    "_runtime_incarnation": IDE_POD_UID,
+    "ssh_host_key_fingerprint": IDE_HOST_KEY,
+    "pod_ip": IDE_POD_IP,
+}
 
 
 def released_job(*, as_text=False, **context):
@@ -362,10 +388,10 @@ def test_public_job_carries_the_container_lifecycle_view(as_text):
 @pytest.mark.parametrize("as_text", [False, True])
 def test_release_and_restore_records_are_not_public(as_text):
     # The restore failed at the attempt limit after the release. A real row
-    # also carries context._workspace_binding, which still names the Pod and
-    # its host key and is still public: an open question, not this test's.
+    # also carries the binding, which names the Pod and its host key too.
     source = released_job(
         as_text=as_text,
+        _workspace_binding=RELEASED_BINDING,
         workspace_restore={
             "attempts": 4,
             "held": True,
@@ -394,6 +420,42 @@ def test_release_and_restore_records_are_not_public(as_text):
     text = json.dumps(result, default=str)
     assert RELEASED_POD_UID not in text
     assert RELEASED_HOST_KEY not in text
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_public_job_carries_no_workspace_binding(as_text):
+    # Every server reader reads the binding from the stored row; the owner
+    # reads workspace_contract and workspace_lifecycle.
+    source = released_job(as_text=as_text, _workspace_binding=RELEASED_BINDING)
+    stored = deepcopy(source)
+
+    result = redact(source)
+
+    assert source == stored
+    public = json.loads(result["context"]) if as_text else result["context"]
+    assert public == {
+        "snapshot": released_job()["context"]["snapshot"],
+        "ordinary": "kept",
+    }
+    text = json.dumps(result, default=str)
+    assert RELEASED_POD_UID not in text
+    assert RELEASED_HOST_KEY not in text
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_public_job_carries_no_ide_session_record(as_text):
+    # The Cockpit, the CLI and the MCP server read the IDE's state from
+    # GET /api/jobs/{id}/ide; the record is the server's.
+    source = released_job(as_text=as_text, ide_session=IDE_SESSION)
+
+    result = redact(source)
+
+    public = json.loads(result["context"]) if as_text else result["context"]
+    assert "ide_session" not in public
+    assert public["ordinary"] == "kept"
+    text = json.dumps(result, default=str)
+    for identity in (IDE_POD_UID, IDE_RESERVATION_ID, IDE_HOST_KEY, IDE_POD_IP):
+        assert identity not in text
 
 
 @pytest.mark.parametrize("as_text", [False, True])

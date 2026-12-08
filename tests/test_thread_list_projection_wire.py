@@ -12,9 +12,58 @@ from orchestrator.routers import thread_admission as admission_router
 from orchestrator.services.thread_projection import redact_thread_metadata
 
 from ._mounted_router import mount_router
+from .test_stateless_idle_release_projection import (
+    END_RECORD_CASES,
+    END_RECORD_IDENTITIES,
+    END_RECORD_KEYS,
+)
 
 
 THREAD_ID = "11111111-2222-4333-8444-555555555555"
+
+
+def _client(rows: list[dict], monkeypatch) -> TestClient:
+    store = SimpleNamespace(
+        list_threads=AsyncMock(return_value=rows),
+        container_workspace_creation_views=AsyncMock(return_value={}),
+    )
+    dependencies = SimpleNamespace(
+        store=store,
+        require_approved_user=AsyncMock(return_value={"id": "owner-1"}),
+        resolve_cloud_session_url=lambda _thread: None,
+        redact_thread_metadata=redact_thread_metadata,
+    )
+    monkeypatch.setattr(
+        admission_router, "read_vm_idle_states", AsyncMock(return_value={})
+    )
+    app = mount_router(
+        admission_router.router,
+        factories={"thread_admission_dependencies_factory": lambda: dependencies},
+    )
+    return TestClient(app)
+
+
+def test_list_publishes_no_end_records(monkeypatch) -> None:
+    rows = [
+        {**case.values[0](), "id": f"{index + 1:08d}-2222-4333-8444-555555555555"}
+        for index, case in enumerate(END_RECORD_CASES)
+    ]
+
+    response = _client(rows, monkeypatch).get("/api/persistent/threads")
+
+    assert response.status_code == 200
+    for key in END_RECORD_KEYS:
+        assert key not in response.text
+    for identity in END_RECORD_IDENTITIES:
+        assert identity not in response.text
+    assert [
+        (
+            thread["runtime_retirement_pending"],
+            thread["retirement_disposition"],
+            thread["retirement_permanent"],
+        )
+        for thread in response.json()["threads"]
+    ] == [case.values[1] for case in END_RECORD_CASES]
 
 
 def test_list_projects_settled_permanent_cleanup_without_failing_other_rows(
@@ -72,6 +121,8 @@ def test_list_projects_settled_permanent_cleanup_without_failing_other_rows(
     assert projected["retirement_permanent"] is True
     assert refused["runtime_retirement_pending"] is False
     assert refused["retirement_permanent"] is False
+    assert "_stateless_workspace_retirement_settled" not in response.text
+    assert "6a5b7eb8-ba34-4179-884d-7da1bee7bcc8" not in response.text
     store.list_threads.assert_awaited_once_with(
         user_id="owner-1", project_id=None, status=None, include_other_users=False
     )

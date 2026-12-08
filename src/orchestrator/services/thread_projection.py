@@ -34,6 +34,7 @@ from shared.session_retirement import (
     RESIDENT_RETIREMENT_ACK_KEY,
     SHELL_RETIREMENT_ACK_KEY,
     WORKSPACE_RETIREMENT_PENDING_KEY,
+    WORKSPACE_RETIREMENT_SETTLED_KEY,
     stateless_settled_retirement_authority,
 )
 from shared.session_pending_memory import SESSION_PENDING_MEMORY_KEY
@@ -167,32 +168,19 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         md["vm"] = {
             key: value for key, value in vm.items() if key not in internal_vm_keys
         }
-    # An idle release's records are for people reading the database, not for
-    # the owner API. A pending idle release is the Session's own `suspended`
-    # (asleep), not an End: its marker and acknowledgements, which name the
-    # Pod and its host key, stay out of public JSON too. A pending End keeps
-    # today's shape. The view above reads the same test.
-    if projected_idle_release(thread, md) is not None:
-        for internal_key in (
-            WORKSPACE_RETIREMENT_PENDING_KEY,
-            CLAIM_RETIREMENT_KEY,
-            RESIDENT_RETIREMENT_ACK_KEY,
-            SHELL_RETIREMENT_ACK_KEY,
-        ):
-            md.pop(internal_key, None)
-    md.pop("idle_release", None)
-    md.pop("last_idle_release", None)
-    thread["metadata"] = md
     # A stateless End or permanent Delete holds its marker until the exact
     # retirement settles; a retryable 503 leaves it pending until End,
     # Delete or Resume is retried.  That is `ending`, not a settled End, and
-    # the retry the server accepts depends on its permanence.
+    # the retry the server accepts depends on its permanence. A pending idle
+    # release is the Session's own `suspended` (asleep), not an End; the view
+    # above reads the same test. Read here, before the records go below.
     if (
         not retirement_pending
         and thread.get("execution_lane") == "stateless"
-        and md.get("_stateless_workspace_retirement_pending") is True
+        and md.get(WORKSPACE_RETIREMENT_PENDING_KEY) is True
+        and projected_idle_release(thread, md) is None
     ):
-        marker = md.get("_stateless_claim_retirement")
+        marker = md.get(CLAIM_RETIREMENT_KEY)
         retirement_pending = True
         retirement_disposition = "ended"
         retirement_permanent = bool(
@@ -205,6 +193,22 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         retirement_pending = True
         retirement_disposition = "ended"
         retirement_permanent = True
+    # An End's and an idle release's records are for people reading the
+    # database, not for the owner API: they name the Pod, its host key, its
+    # storage and a refused restore's reservation. The owner reads
+    # runtime_retirement_pending, retirement_disposition,
+    # retirement_permanent and container_lifecycle, all computed above.
+    for internal_key in (
+        WORKSPACE_RETIREMENT_PENDING_KEY,
+        CLAIM_RETIREMENT_KEY,
+        RESIDENT_RETIREMENT_ACK_KEY,
+        SHELL_RETIREMENT_ACK_KEY,
+        WORKSPACE_RETIREMENT_SETTLED_KEY,
+    ):
+        md.pop(internal_key, None)
+    md.pop("idle_release", None)
+    md.pop("last_idle_release", None)
+    thread["metadata"] = md
     # These are internal capabilities or immutable physical cleanup evidence,
     # not owner API fields.  Never let a broad SELECT * list/detail response
     # leak them.  Cockpit gets only the durable, non-secret lifecycle shape.

@@ -25,6 +25,11 @@ from fastapi.testclient import TestClient
 from orchestrator.routers import thread_session
 
 from ._mounted_router import mount_router
+from .test_stateless_idle_release_projection import (
+    END_RECORD_CASES,
+    END_RECORD_IDENTITIES,
+    END_RECORD_KEYS,
+)
 
 THREAD_ID = "11111111-2222-4333-8444-555555555555"
 PROJECT_ID = "22222222-3333-4444-8555-666666666666"
@@ -158,6 +163,35 @@ def test_detail_route_projects_settled_permanent_cleanup_as_ending() -> None:
     assert body["retirement_permanent"] is True
     assert "runtime_retirement_token" not in body
     assert "runtime_retirement_context" not in body
+    assert "_stateless_workspace_retirement_settled" not in response.text
+    assert "6a5b7eb8-ba34-4179-884d-7da1bee7bcc8" not in response.text
+
+
+@pytest.mark.parametrize(("make", "public"), END_RECORD_CASES)
+def test_detail_route_publishes_no_end_records(make, public) -> None:
+    row = {
+        **_raw_row(),
+        "runtime_retirement_token": None,
+        "runtime_retirement_authorized_at": None,
+        "runtime_retirement_context": None,
+        "runtime_retirement_stage_receipt": None,
+        **make(),
+        "id": THREAD_ID,
+    }
+
+    response = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}")
+
+    assert response.status_code == 200
+    for key in END_RECORD_KEYS:
+        assert key not in response.text
+    for identity in END_RECORD_IDENTITIES:
+        assert identity not in response.text
+    body = response.json()
+    assert (
+        body["runtime_retirement_pending"],
+        body["retirement_disposition"],
+        body["retirement_permanent"],
+    ) == public
 
 
 def test_detail_route_mints_a_missing_handle_and_projects_mounts() -> None:

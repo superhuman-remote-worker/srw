@@ -272,9 +272,11 @@ def redact_job_config_override(
         # public contract. Provisioner branches contain SSH hosts, pod/service
         # coordinates and generation authority needed only by server and
         # worker paths; never return them from the user-facing job API. The
-        # idle release records carry the Pod UID and its host key; the
-        # restore record is shown as workspace_lifecycle, and the IDE's own
-        # restore record is internal (the IDE status says when it gave up).
+        # binding and the idle release records carry the Pod UID and its host
+        # key; the restore record is shown as workspace_lifecycle. The IDE's
+        # record names its Pod, its host key and its address, and the IDE's
+        # own restore record is internal: the IDE status
+        # (GET /api/jobs/{id}/ide) says what the IDE is doing.
         public_context = dict(context)
         for key in (
             "vm",
@@ -282,6 +284,7 @@ def redact_job_config_override(
             "_vm_creation_pending",
             "workspace_container",
             "last_workspace_container",
+            "_workspace_binding",
             WORKSPACE_CONTRACT_CONTEXT_KEY,
             WORKSPACE_DISPATCH_AUTHORITY_CONTEXT_KEY,
             WORKSPACE_RUNTIME_CONTEXT_KEY,
@@ -289,6 +292,7 @@ def redact_job_config_override(
             IDLE_RELEASE_KEY,
             LAST_IDLE_RELEASE_KEY,
             RESTORE_KEY,
+            "ide_session",
             IDE_RESTORE_KEY,
         ):
             public_context.pop(key, None)

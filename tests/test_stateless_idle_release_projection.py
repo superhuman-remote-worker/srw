@@ -3,11 +3,16 @@
 ``redact_thread_metadata`` is the one reader that tells an idle release from
 an End: a pending End is ``ending`` with End-retry and Delete controls, while
 a pending idle release is the Session's own ``suspended`` status. Public JSON
-never carries a release record, a Pod UID or a host-key fingerprint of it.
+never carries an End's or a release's record, a Pod UID or a host-key
+fingerprint of it; the owner reads ``runtime_retirement_pending``,
+``retirement_disposition``, ``retirement_permanent`` and
+``container_lifecycle``.
 """
 
 import copy
 import json
+
+import pytest
 
 from orchestrator.services.thread_projection import redact_thread_metadata
 
@@ -16,6 +21,29 @@ GENERATION = "0b6c2f0e-3a1d-4c0e-8d55-4c8e2f9a1b22"
 POD_UID = "4a7e9c2d-1b3f-4e5a-9c8d-7f6e5d4c3b2a"
 RESERVATION_ID = "9d8c7b6a-5f4e-4d3c-8b2a-1f0e9d8c7b6a"
 FINGERPRINT = "SHA256:" + "Q" * 43
+PVC_UID = "5b4a3928-1706-4f5e-8d4c-3b2a19087f6e"
+SUSPENSION_INTENT_ID = "1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d"
+CLEAR_INTENT_ID = "2b3c4d5e-6f7a-4b8c-9d0e-1f2a3b4c5d6e"
+NAMESPACE = "agent-workspaces"
+
+#: The End's and the release's records (``shared.session_retirement``).
+END_RECORD_KEYS = (
+    "_stateless_workspace_retirement_pending",
+    "_stateless_claim_retirement",
+    "_stateless_resident_retirement_ack",
+    "_stateless_shell_retirement_ack",
+    "_stateless_workspace_retirement_settled",
+)
+#: What those records name: the Pod, its host key, its storage, the
+#: reservation of a refused restore and the intents behind it.
+END_RECORD_IDENTITIES = (
+    POD_UID,
+    FINGERPRINT,
+    PVC_UID,
+    RESERVATION_ID,
+    SUSPENSION_INTENT_ID,
+    CLEAR_INTENT_ID,
+)
 
 
 def _session(*, disposition=None, with_records=True):
@@ -87,6 +115,146 @@ def test_a_pending_idle_release_is_shown_as_asleep():
     assert result["status"] == "suspended"
 
 
+def _pending_end(*, permanent):
+    """An End (or, permanent, a Delete) answered 503 before its retirement
+    settled: its marker and both acknowledgements are still on the row."""
+    thread = _session(with_records=False)
+    state = json.loads(thread["metadata"])
+    state["_stateless_claim_retirement"]["permanent"] = permanent
+    state["_stateless_shell_retirement_ack"] = dict(
+        state["_stateless_resident_retirement_ack"]
+    )
+    thread["metadata"] = json.dumps(state)
+    return thread
+
+
+def _settled_end(*, settled, workspace):
+    return {
+        "id": THREAD_ID,
+        "status": "ended",
+        "execution_lane": "stateless",
+        "runtime_generation": GENERATION,
+        "metadata": json.dumps(
+            {
+                "workspace_container": workspace,
+                "_stateless_workspace_retirement_settled": settled,
+            }
+        ),
+    }
+
+
+def _settled_end_of_a_refused_restore():
+    """A soft End settled a woken Session's refused restore without a Pod
+    (PostgresDB's settle of the retirement): the record names the released
+    Pod, whose snapshot keeps the files, and the restore's reservation
+    (tests/test_stateless_idle_release_refused_restore_real_postgres.py)."""
+    return _settled_end(
+        settled={
+            "terminal_token": 3,
+            "cleanup_complete": True,
+            "permanent": False,
+            "backing_id": f"k8s-pod:{NAMESPACE}:{POD_UID}",
+            "runtime_incarnation": None,
+            "snapshot_restore_required": True,
+            "workspace_absence_proven": False,
+            "unpublished_creation": {
+                "generation": GENERATION,
+                "reservation_id": RESERVATION_ID,
+                "reservation_generation": 4,
+                "namespace": NAMESPACE,
+                "restored": {
+                    "replaces_uid": POD_UID,
+                    "suspension_intent_id": SUSPENSION_INTENT_ID,
+                    "clear_intent_id": CLEAR_INTENT_ID,
+                },
+            },
+        },
+        workspace={
+            "status": "deleted",
+            "provisioner": "k8s",
+            "_snapshot_restore_required": True,
+        },
+    )
+
+
+def _settled_end_a_delete_took_over():
+    """A soft End kept the volume and settled; a Delete then admitted the
+    disk's cleanup and turned the settled record permanent until the row
+    goes."""
+    return _settled_end(
+        settled={
+            "terminal_token": 3,
+            "cleanup_complete": True,
+            "permanent": True,
+            "backing_id": f"k8s-pvc:{NAMESPACE}:{PVC_UID}",
+            "runtime_incarnation": POD_UID,
+            "snapshot_restore_required": False,
+            "workspace_absence_proven": False,
+        },
+        workspace={"status": "deleted", "provisioner": "k8s"},
+    )
+
+
+def _no_end():
+    return {
+        "id": THREAD_ID,
+        "status": "active",
+        "execution_lane": "stateless",
+        "runtime_generation": GENERATION,
+        "metadata": json.dumps(
+            {"workspace_container": {"status": "ready", "provisioner": "k8s"}}
+        ),
+    }
+
+
+def _held_release():
+    held = _session(disposition="suspended")
+    state = json.loads(held["metadata"])
+    state["idle_release"].update(
+        {
+            "failed_passes": 5,
+            "last_failure_reason": "capture_failed",
+            "last_failure_at": "2026-12-04T09:20:00+00:00",
+            "attention_at": "2026-12-04T09:20:00+00:00",
+        }
+    )
+    held["metadata"] = json.dumps(state)
+    return held
+
+
+#: A Session that carries an End's records, and the three public retirement
+#: fields it shows: ``runtime_retirement_pending``, ``retirement_disposition``
+#: and ``retirement_permanent``.
+END_RECORD_CASES = [
+    pytest.param(
+        lambda: _pending_end(permanent=False), (True, "ended", False), id="pending-end"
+    ),
+    pytest.param(
+        lambda: _pending_end(permanent=True),
+        (True, "ended", True),
+        id="pending-permanent-delete",
+    ),
+    pytest.param(
+        _settled_end_of_a_refused_restore, (False, None, False), id="settled-end"
+    ),
+    pytest.param(
+        _settled_end_a_delete_took_over,
+        (True, "ended", True),
+        id="settled-end-a-delete-took-over",
+    ),
+]
+
+
+def _view(state, since=None, reason_code=None):
+    return {
+        "state": state,
+        "since": since,
+        "reason_code": reason_code,
+        "idle_expires_at": None,
+        "next_retry_at": None,
+    }
+
+
 def test_a_pending_end_is_still_shown_as_ending():
     thread = _session(with_records=False)
     result = redact_thread_metadata(copy.deepcopy(thread))
@@ -95,8 +263,92 @@ def test_a_pending_end_is_still_shown_as_ending():
     assert result["retirement_disposition"] == "ended"
     assert result["retirement_permanent"] is False
     assert result["status"] == "ended"
-    # Byte for byte what a pending End publishes today, marker included.
-    assert result["metadata"] == json.loads(thread["metadata"])
+    # The End's marker and acknowledgement are for the database; the owner
+    # reads the fields above.
+    assert result["metadata"] == {
+        "workspace_container": {
+            "status": "retiring_process_zero",
+            "provisioner": "k8s",
+        }
+    }
+
+
+@pytest.mark.parametrize(("make", "public"), END_RECORD_CASES)
+def test_the_end_records_are_not_in_public_session_responses(make, public):
+    thread = make()
+    stored = copy.deepcopy(thread)
+
+    result = redact_thread_metadata(thread)
+
+    assert thread == stored
+    published = json.dumps(result)
+    for key in END_RECORD_KEYS:
+        assert key not in published
+    for identity in END_RECORD_IDENTITIES:
+        assert identity not in published
+    assert (
+        result["runtime_retirement_pending"],
+        result["retirement_disposition"],
+        result["retirement_permanent"],
+    ) == public
+
+
+@pytest.mark.parametrize(
+    ("make", "public", "lifecycle"),
+    [
+        pytest.param(_no_end, (False, None, False), None, id="no-end"),
+        pytest.param(
+            lambda: _pending_end(permanent=False),
+            (True, "ended", False),
+            None,
+            id="pending-soft-end",
+        ),
+        pytest.param(
+            lambda: _pending_end(permanent=True),
+            (True, "ended", True),
+            None,
+            id="pending-permanent-delete",
+        ),
+        pytest.param(
+            _settled_end_of_a_refused_restore,
+            (False, None, False),
+            None,
+            id="settled-end",
+        ),
+        pytest.param(
+            _settled_end_a_delete_took_over,
+            (True, "ended", True),
+            None,
+            id="settled-end-a-delete-took-over",
+        ),
+        pytest.param(
+            lambda: _session(disposition="suspended"),
+            (False, None, False),
+            _view("suspended"),
+            id="idle-release-in-flight",
+        ),
+        pytest.param(
+            _held_release,
+            (False, None, False),
+            _view(
+                "release_held",
+                since="2026-12-04T09:20:00+00:00",
+                reason_code="release_failed",
+            ),
+            id="held-release",
+        ),
+    ],
+)
+def test_the_public_retirement_fields_say_what_they_said(make, public, lifecycle):
+    """What each state showed before the End's records left the answer."""
+    result = redact_thread_metadata(make())
+
+    assert (
+        result["runtime_retirement_pending"],
+        result["retirement_disposition"],
+        result["retirement_permanent"],
+    ) == public
+    assert result["container_lifecycle"] == lifecycle
 
 
 def test_release_records_are_not_in_public_session_responses():
@@ -150,19 +402,7 @@ def test_release_records_are_not_in_public_session_responses():
 
 
 def test_a_held_release_reaches_the_public_session_as_container_lifecycle():
-    held = _session(disposition="suspended")
-    state = json.loads(held["metadata"])
-    state["idle_release"].update(
-        {
-            "failed_passes": 5,
-            "last_failure_reason": "capture_failed",
-            "last_failure_at": "2026-12-04T09:20:00+00:00",
-            "attention_at": "2026-12-04T09:20:00+00:00",
-        }
-    )
-    held["metadata"] = json.dumps(state)
-
-    result = redact_thread_metadata(held)
+    result = redact_thread_metadata(_held_release())
 
     assert result["container_lifecycle"]["state"] == "release_held"
     assert result["container_lifecycle"]["since"] == "2026-12-04T09:20:00+00:00"

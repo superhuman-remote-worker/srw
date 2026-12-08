@@ -8,8 +8,8 @@ or None. It holds nothing from the row but the state, a time and a fixed
 reason code. Pure: no I/O, no other service; it never raises.
 
 :func:`projected_idle_release` is the one test of a pending idle release that
-both the view and the projection's strip of the release's records use, so the
-two cannot disagree.
+both the view and the projection's retirement fields use, so the two cannot
+disagree.
 """
 
 from __future__ import annotations
@@ -53,8 +53,8 @@ def projected_idle_release(
 
     A pending retirement whose marker has the disposition ``suspended`` is an
     idle release; any other pending marker is End's or Delete's. ``metadata``
-    is the parsed root. The projection strips the release's records exactly
-    when this answers a marker.
+    is the parsed root. The projection does not show a Session whose marker
+    this answers as ending.
     """
     if not isinstance(thread, Mapping) or not isinstance(metadata, Mapping):
         return None
