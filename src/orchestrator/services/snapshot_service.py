@@ -1490,10 +1490,12 @@ class SnapshotService:
             )
             return False
 
-        # Remembered before "capturing" overwrites it: a failed re-capture must
-        # hand an existing snapshot back rather than bury it under an error,
-        # unless the capture lost its authority; then nothing is written and
-        # the record stays "capturing" (see _may_record_failure).
+        # Remembered before "capturing" overwrites it: a re-capture whose
+        # tar/zstd fails hands an existing snapshot back rather than bury it
+        # under an error (the size limit and any other error write
+        # capture_failed over it). A capture that lost its authority writes
+        # nothing: the record keeps this capture's "capturing", or what the
+        # one that took over wrote (see _may_record_failure).
         had_available_snapshot = await self._snapshot_is_available(job_id, entity_type)
         if capture_authority is not None and not await capture_authority():
             return False
@@ -1533,8 +1535,8 @@ class SnapshotService:
                 # WITHOUT this exclude the whole ``tar`` exits rc>=2 and the C1b
                 # accept gate (correctly) rejects the archive — breaking EVERY
                 # PVC-backed capture, so idle-suspend can never complete.
-                # ``lost+found`` is an fsck
-                # artifact, never workspace data. Confirmed on the dev cluster:
+                # ``lost+found`` is an fsck artifact, never workspace data.
+                # Confirmed on the dev cluster:
                 # ``tar: /home/agent-host/lost+found: Cannot open: Permission
                 # denied`` was the sole cause of a real capture rc=2. See
                 # knowledge-base/knowledge/features/workspace_durability_tiering.md §C1.
@@ -2968,9 +2970,9 @@ class SnapshotService:
         restoring ``available`` hands the earlier snapshot back intact.
 
         A capture that lost its authority does not call this: nothing is
-        written and the record stays ``capturing``. Writing ``available`` over
-        the record of whoever took over could claim an archive that a delete
-        removed.
+        written, and the record keeps this capture's ``capturing`` or what the
+        one that took over wrote. Writing ``available`` over the record of
+        whoever took over could claim an archive that a delete removed.
         """
         if previously_available:
             logger.warning(

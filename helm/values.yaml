@@ -3679,9 +3679,9 @@ workspace:
   # -- PVC-backed workspaces (Branch a). Covers BOTH jobs and sessions: every
   # workspace created while this is on gets a PVC named by its owner UUID
   # (`pvc-workspace-<job>` / `pvc-ws-thread-<thread>`) so on-disk files survive
-  # pod crashes and reattach by name on recreate. A session ALSO gets a second
-  # claim for its agent pod (`pvc-agent-s-<thread>`), so one session consumes
-  # TWO claims; job agent pods stay emptyDir.
+  # pod crashes and reattach by name on recreate. A pinned session ALSO gets a
+  # second claim for its agent pod (`pvc-agent-s-<thread>`), so one pinned
+  # session consumes TWO claims; job agent pods stay emptyDir.
   #
   # Reclaim is asymmetric, and that is the part to internalize before flipping
   # this on:
@@ -3726,7 +3726,8 @@ workspace:
   #     claim restored from a backup has a new UID and counts as replaced),
   #     the workspace does not come back: a restore stays waiting, a held
   #     job's Resume answers 409, a Session ended during its first start
-  #     answers 503 on Resume, and no new claim is made.
+  #     answers 503 on Resume, and no new claim is made. To clear it, cancel
+  #     the job, or delete the Session permanently and start a new one.
   # Pinned Sessions (Sessions with their own agent Pod instead of the
   # stateless executors, see agent.stateless) are the exception for now:
   # this value decides for them each time a Pod is made. While it is false,
@@ -3739,10 +3740,11 @@ workspace:
   # one.
   pvcEnabled: false
   # -- Size of each new workspace PVC: used while pvcEnabled is true, and for
-  # the new, empty claim that replaces a gone claim on the first list under
-  # pvcEnabled. Applies to every claim: job workspace, session workspace, and
-  # session agent; a WorkspaceTemplate that sets a storage size takes its
-  # place for that template's workspace claims.
+  # the new, empty claim made when a claim is gone in the first case under
+  # "What happens when that claim cannot be used" (see pvcEnabled). Applies
+  # to every claim: job workspace, session workspace, and session agent; a
+  # WorkspaceTemplate that sets a storage size takes its place for that
+  # template's workspace claims.
   pvcSize: "10Gi"
   # -- Single-replica node-loss fallback (Phase 3b). Extended ready-wait (s) for a
   # PVC REATTACH: a transient node reboot (the replica's node returning) recovers
@@ -4802,7 +4804,7 @@ garage:
   # full, and this version can then accept a write it did not store. Size
   # dataStorageSize for the snapshots you keep (helm/README.md, section
   # "Idle release for container workspaces (preview)").
-  capacityBytes: 17179869184          # 16 GiB (headroom under the 20Gi PVC)
+  capacityBytes: 17179869184          # 16 GiB
   buckets:
     # Snapshot bucket reuses s3.bucket (single source of truth). Only the
     # virtual-tier workspace bucket is named here.

@@ -1263,7 +1263,10 @@ until a try works. A permanent Delete with force ends the Session.
 
 - The snapshot store must work: the bundled Garage, or your own store in
   `s3.endpoint`. `s3.snapshotMaxSizeGb` (10 by default) is the largest
-  archive SRW stores; a home folder larger than that is not released.
+  archive SRW stores; a home folder larger than that is not released. The
+  bundled Garage keeps every snapshot on one volume of
+  `garage.dataStorageSize` (20Gi by default): size it for the snapshots you
+  keep.
 - Leave `orchestrator.completionCommandsEnabled` off. A completion command
   does not yet wait for, or wake, a workspace that is being released.
 - With `workspace.pvcEnabled: true` new workspaces get a volume, and idle

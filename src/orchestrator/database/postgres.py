@@ -23139,8 +23139,9 @@ class PostgresDB:
                     # context.snapshot and keeps the last checksum when a
                     # later capture fails, hence the status as well, unless
                     # that capture lost its authority: then nothing is
-                    # written, the status stays "capturing" and this settle
-                    # is refused.
+                    # written, and the status keeps that capture's
+                    # "capturing" (this settle is refused) or what the one
+                    # that took over wrote.
                     verified_checksum = idle_release_snapshot(state).get(
                         "checksum_sha256"
                     )
@@ -23582,8 +23583,8 @@ class PostgresDB:
 
         The ``pvc_uid`` of each settled ``preserve`` cleanup intent of the
         owner's workspace in ``namespace`` whose Pod left its process-zero
-        receipt: the runtimes the history clean-up later records as preserved
-        (``stateless_workspace_history_cleanup``,
+        receipt: a superset of the runtimes the history clean-up later
+        records as preserved (``stateless_workspace_history_cleanup``,
         ``job_workspace_history_cleanup``). Another owner kind or a malformed
         owner id is an empty set.
         """

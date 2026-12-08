@@ -1827,7 +1827,10 @@ class ContainerProvisioner:
         store, or died with its Pod). None: there is no saved workspace whose
         storage is known, so this is a new workspace and workspace.pvcEnabled
         decides. Read only from durable records that stay the same while the
-        creation is open, so a re-entry computes the same plan digest.
+        creation is open, so a re-entry computes the same plan digest, with one
+        exception: a Session's restore predecessor answers None once the
+        restore's attempt is claimed, and the setting decides. Nothing may
+        re-enter a Session's restore after that claim.
 
         A Session's restore reads its predecessor; a Session's create reads
         its binding, or without one its retained initial creation.

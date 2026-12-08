@@ -1,8 +1,8 @@
 """Workspace Container Idle Suspension — S3 snapshot + pod lifecycle.
 
 When a caller suspends a workspace container (pods for paused/frozen jobs),
-captures its environment to S3 via SnapshotService, deletes the pod, and
-restores on demand when the job needs to run again.
+the service captures its environment to S3 via SnapshotService, deletes the
+pod, and restores it on demand when the job needs to run again.
 
 Requires both ContainerProvisioner (K8s) and SnapshotService (S3) to be
 available. Gracefully degrades: when S3 is unavailable, containers stay alive.
@@ -647,8 +647,7 @@ class WorkspaceSuspensionService:
             if self._vm_provisioner and self._vm_provisioner.is_available:
                 backends.append("vm")
             logger.info(
-                "Workspace suspension enabled (idle_timeout=%dm, backends=%s)",
-                self.idle_timeout_minutes,
+                "Workspace suspension enabled (backends=%s)",
                 ",".join(backends),
             )
         else:

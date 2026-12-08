@@ -214,9 +214,8 @@ def paused_grace_seconds() -> float:
     minutes into that window (see
     knowledge-base/knowledge/issues/vm_upgrade_pause_workspace_reaped_before_approval.md). Keep it
     warm for the grace so a fast decision resumes losslessly; a slow one pays
-    a snapshot-restore. Defaults to the suspension sweep's
-    ``WORKSPACE_IDLE_TIMEOUT`` (minutes, default 30) so the graceful
-    snapshot-then-free path gets first claim on the workspace.
+    a snapshot-restore. Defaults to ``WORKSPACE_IDLE_TIMEOUT`` (minutes,
+    default 30).
     """
     try:
         return float(os.environ["WORKSPACE_PAUSED_REAP_GRACE_S"])
@@ -824,10 +823,9 @@ class WorkspaceInstanceManager:
     async def is_idle(self, inst: Instance) -> bool:
         """A workspace is drainable when its bound work is paused/ended.
 
-        We don't gate on ``last_activity > IDLE_TIMEOUT`` here — that's
-        the existing ``workspace_idle_sweeper``'s domain (suspension on
-        no-traffic). For drift detection we want to react as soon as the
-        bound work is in a quiescent state, regardless of how long.
+        We don't gate on ``last_activity > IDLE_TIMEOUT`` here: for drift
+        detection we want to react as soon as the bound work is in a
+        quiescent state, regardless of how long.
         """
         if _is_stateless_thread_instance(inst):
             return False
