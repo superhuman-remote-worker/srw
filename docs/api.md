@@ -64,9 +64,9 @@ The old token keeps working for 24 hours so you can switch your tool over.
 
 | Scope | Allows |
 |---|---|
-| `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading projects, experts, skills, connectors, models and manifests; validating, previewing and exporting manifests. |
+| `jobs:read` | Listing and reading jobs and automations, including a job's run record and a project's run record export; reading your [legion](#your-legion); reading projects, experts, skills, connectors, models and manifests; validating, previewing and exporting manifests. |
 | `jobs:write` | Creating, renaming, pausing, resuming, cancelling, approving and deleting jobs; creating and changing automations. |
-| `chat:read` | Reading sessions, their message history and their run records. |
+| `chat:read` | Reading sessions, their message history and their run records; with `jobs:read`, your sessions in the legion. |
 | `chat:write` | Starting sessions and sending messages. |
 | `knowledge:read` | Searching knowledge, reading sources and citations. |
 | `knowledge:write` | Creating, changing and deleting knowledge notes and citations. |
@@ -304,6 +304,57 @@ An automation with an expert from the Cockpit checks each time it fires that
 you can still use that expert. If you cannot, the run fails instead of
 falling back to another expert. To switch a `PATCH` back to a bundled expert,
 send `"expert_id": null` with the new `expert`.
+
+## Your legion
+
+`GET /api/me/legion` returns in one read what the Cockpit's legion and
+`srw legion` draw, grouped by project: the jobs that have not finished, the
+automations, the project officers, and the sessions that are in a turn or
+wait for you, or whose last turn ended within 24 hours, unless you ended the
+session. The token needs `jobs:read`. Sessions are included only when it
+also has `chat:read`.
+
+It holds the jobs and automations that you own or that belong to a project
+you are a member of, in any role, your own sessions, and the officers of your
+projects. For an administrator it holds everyone's jobs, automations and
+officers, as **All data** does in the Cockpit; a token counts as an
+administrator's only with the `admin` scope. Send `X-Admin-View-As: user` to
+get what **Only my data** shows. Sessions are always your own.
+
+| Query parameter | Meaning |
+|---|---|
+| `dots` | 1 to 200, default 13: the most units listed per project. The rest are counted in the project's `more`. |
+| `frames` | The most projects in the answer. With more than that, it holds the first `frames` − 1, so that a client can draw a last frame for the rest. Leave it out for every project. |
+| `project` | A project's ID, or `none` for work without a project: only that project. A project you cannot see, or one with nothing in it, gives an empty `centuries`. |
+
+The answer:
+
+- `centuries` has one entry per project: `project_id` and `project_name`
+  (both `null` for work without a project), `owner_name` for another user's
+  personal project, `officer` (or `null`), `units`, and `more` (`count` and
+  `by_state` of the units not listed). Projects with work that is running or
+  waiting for you come first, then the most recently active.
+- Each unit has `kind` (`job`, `automation` or `session`), `id`, `title`,
+  `state`, `detail`, `model` and `since`. A job or session adds `workspace`
+  (`asleep`, `waking`, `releasing`, `held` or `null`); an automation adds
+  `next_run_at`, `last_status` and `job_id`, its running job. An officer has
+  `thread_id`, `state`, `detail`, `model`, `since`, `next_wake_at` and
+  `can_open_session`.
+- `state` is one of `working`, `waiting` (for you: a review, a reply, an
+  approval), `standing_by` (queued, scheduled, resting between turns) and
+  `paused`. `detail` is a code that says more, such as `processing`,
+  `pending_review`, `queued`, `scheduled` or `approval`.
+- `models` describes the model of each unit and officer in the answer, by
+  model ID: `label`, `maker`, `in_catalog`, and `color` with `custom` (an
+  administrator's `#rrggbb`, or `null`) and `default` (a colour key, see
+  [Model colours](models.md#model-colours)). A unit whose `model` is `null`
+  has no entry.
+- `totals` counts the units by state over every project, listed or not, and
+  the officers; `projects_total` counts the projects; `view` is `all` or
+  `mine`.
+
+New `detail` codes and colour keys may be added. Show the `state` for a code
+you do not know. An installation older than the legion answers `404`.
 
 ## Examples
 

@@ -226,6 +226,64 @@ upgrade still succeeds. An entry whose `access` is neither `everyone` nor
 `restricted` is skipped as a whole, so a misspelt value never adds the model
 open to everyone.
 
+## Model colours
+
+The legion, on the Cockpit's new chat and in `srw legion`, draws each job,
+automation and session as a dot in the colour of the model it runs on. The
+colours belong to the installation: every user sees the same ones.
+
+By default a model takes its maker's colour. The maker is the company that
+built the model, not the provider that serves it: a Claude model served
+through OpenRouter is still Anthropic's. SRW reads the maker from the model's
+family, or from its name when the family is `default` or one SRW does not
+know.
+
+| Maker | Default colour |
+| --- | --- |
+| Anthropic | Copper |
+| DeepSeek | Lapis |
+| OpenAI | Gray |
+| Moonshot (Kimi) | Ink |
+| Google | Teal |
+| Qwen | Violet |
+| MiniMax | Mauve |
+| Z.ai | Olive |
+
+- **Every other model gets a stable pick.** A model whose maker has no colour
+  of its own (Meta, Mistral and xAI have none) or is not known gets one of
+  the six colours other than Gray and Ink, picked from its model ID: the same
+  ID always gets the same colour. So does a model that is no longer in the
+  catalog because it was deleted or its ID changed; the legion names it as
+  "no longer in the catalog". Work whose model is not known at all, such as
+  an automation that has never run and names no model, is drawn in a neutral
+  colour of its own and named "model not known".
+- **Models can share a colour.** All models of one maker share its colour,
+  and a stable pick can fall on a colour that a maker or another model
+  already has. Every dot's card names its model, and the legend lists each
+  model with its colour.
+- **The eight colours suit both themes.** Each is drawn in a lighter shade on
+  the dark theme and a darker one on the light theme.
+
+An administrator can choose another colour. On the **Catalog** tab, a chat,
+auxiliary or vision model has a colour swatch in front of its display label.
+It opens **Model color**: choose a colour with the colour picker, type it as
+`#rrggbb`, or choose one of the eight **Default colors**. The first chip,
+such as **Default (Anthropic)**, or **Default** when SRW does not know the
+maker, goes back to the colour SRW picks by itself. A colour of your own is
+used as it is in both themes, so check that it stays visible in both and
+that it does not look like another model's. Through the API, the same choice
+is the `color` field of `PATCH /api/admin/providers/models/{id}`: a
+`#rrggbb` value, one of the keys `copper`, `lapis`, `grey`, `ink`, `teal`,
+`violet`, `mauve` and `olive`, or `null` for the colour SRW picks.
+
+Helm values do not set colours. A colour chosen in the Cockpit survives every
+upgrade, and changing only the colour of a row that Helm manages with
+`reconcile: true` does not mark the row as edited outside Helm.
+
+The legion names a model only on the work its viewer can already see. A user
+does not learn the name or the colour of a model restricted to others from
+the legion.
+
 ## What other providers can supply
 
 | Source | `chat` and `auxiliary` | 4096-dim `embedding` | `rerank` |

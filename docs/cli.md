@@ -223,6 +223,55 @@ echo '{"network_tier": "no-internet"}' | srw api -X PATCH /api/projects/PROJECT_
 echo '{"network_tier": null}' | srw api -X PATCH /api/projects/PROJECT_ID --input -  # the installation's default again
 ```
 
+## Your legion
+
+`srw legion` shows what you have running and standing by, as the Cockpit's
+legion does: one block per project, with the project's officer alone in the
+first row, then one dot per job, automation and session in the colour of its
+model. `⊙` is a dot that is working or waiting for you. A block shows at most
+13 dots and counts the rest as `+N`. The legend names each model with the
+number of dots on it, and counts all units by state. It stands beside the
+grid on a terminal of 80 columns or more, and under it otherwise:
+
+```text
+Platform     9 units, 1 officer, 3 projects
+●
+⊙ ⊙ ● ● +2   Dots by model
+             a ● Claude Opus 5.5 · Anthropic     3
+Research     b ● DeepSeek V4.1 Flash · DeepSeek  3
+⊙ ●          c ● GPT-6.2 · OpenAI                2
+             ⊙ working, or waiting for you
+No project   Alone in a block's first row: the officer
+●
+             Units by state
+             waiting for you                     1
+             working                             2
+             standing by                         6
+             paused                              0
+```
+
+- **Colour follows the terminal.** `NO_COLOR` turns it off, and
+  `FORCE_COLOR`, or `CLICOLOR_FORCE` other than `0`, turns it on in a pipe.
+  `COLORTERM`, `TERM` and `WT_SESSION` tell `srw` how many colours the
+  terminal has. A model's colour is the shade the Cockpit's dark theme gives
+  it (see [Model colours](models.md#model-colours)), or the nearest one the
+  terminal has; Ink is the terminal's own text colour. Models that share a
+  colour in the Cockpit share it here.
+- **Letters where dots would not tell the models apart.** Without colour (in
+  a pipe or with `NO_COLOR`), on a terminal of 16 colours, on Windows outside
+  Windows Terminal, and when two different model colours would look the same
+  on this terminal, every dot is its model's letter from the legend (`a`,
+  `b`, …), in upper case when it is working or waiting for you.
+- **`--mine`.** With a token that has the `admin` scope, the legion holds
+  everyone's jobs, automations and officers, as **All data** does in the
+  Cockpit; `--mine` shows what **Only my data** shows. Sessions are always
+  your own.
+- **`-o json` or `-o yaml`** prints the server's answer,
+  `GET /api/me/legion`, unchanged. There is no `-o name`.
+
+The terminal changes how the grid looks, never what it says: in a pipe it is
+the same grid, in letters.
+
 ## Everything else
 
 `srw api PATH` sends a request with your token to any path of the API and
@@ -275,6 +324,7 @@ Errors go to standard error: one line for a person, or
 | `get`, `describe`, `logs`, `wait`, `files`, `cp`, `record`, `validate`, `preview`, `export`, `cache list` | `jobs:read` |
 | `get sessions`, `record session/ID` | `chat:read` |
 | `record --project … --kind session` | `jobs:read` and `chat:read` |
+| `legion` | `jobs:read`; your sessions show only with `chat:read` as well |
 | `run`, `cancel`, `pause`, `resume`, `approve`, `delete job` | `jobs:write`; also `jobs:read` for names, id prefixes and `delete job` |
 | `apply`, `delete` of a stored resource | `resources:write` |
 | `apply` with a Job document | also `jobs:write` |
@@ -372,6 +422,7 @@ the authority's PEM file at `srw login`; it is saved with the context. Plain
 | `the token is unknown, revoked or expired` | Create a new token under **Settings → API Keys**. |
 | `Insufficient token scope: requires …` | Create a token that also has the named scope. |
 | `this server does not have …` | The server is older than your `srw`. Install the `srw` of the server's version. |
+| `the server runs SRW …, which has no legion` (or `the server has no legion`) on `srw legion` | The server is older than the legion. `srw version` shows both versions; the legion needs a newer server. |
 | `the server's TLS certificate was not accepted` | Pass `--ca-file` with your certificate authority's file. |
 | `the API at … is not answering: … from something in front of it` (or `from Cloudflare in front of it`) | A proxy answered instead of the API. The server may be restarting; if it stays, the address is not the API's. |
 | `… got 502 … from something in front of it; the request may have reached the API before that` | A change got a proxy's answer instead of the API's (exit 6). Look at the object (`srw get`, `srw describe job`) before you send it again. `srw cancel` looks by itself and exits 0 when the job is cancelled; `srw delete job` looks and sends the delete again while the job is still there. |
