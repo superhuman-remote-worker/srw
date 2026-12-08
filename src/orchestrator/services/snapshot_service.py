@@ -1799,15 +1799,27 @@ class SnapshotService:
                 or total_bytes == 0
             ):
                 stderr = stderr_tail.decode(errors="replace")
+                failure = f"SSH tar/zstd failed (rc={process.returncode})"
+                if (
+                    strict_terminal
+                    and source_type == "pod"
+                    and process.returncode == CHECKOUT_TOKEN_STRIP_FAILED_STATUS
+                ):
+                    failure = (
+                        "Repository token strip failed "
+                        f"(rc={CHECKOUT_TOKEN_STRIP_FAILED_STATUS}): the Git "
+                        "configuration of a clone under workspace/repos could "
+                        "not be read or rewritten"
+                    )
                 logger.error(
-                    "Snapshot capture failed for %s %s (rc=%d, bytes=%d): %s",
+                    "Snapshot capture failed for %s %s (rc=%d, bytes=%d): %s: %s",
                     entity_type.rstrip("s"),
                     job_id,
                     process.returncode,
                     total_bytes,
+                    failure,
                     stderr[:500],
                 )
-                failure = f"SSH tar/zstd failed (rc={process.returncode})"
                 # Strict mode only: tar's and zstd's own lines, never ssh's.
                 tool_text = _tool_error_lines(stderr_tail) if strict_terminal else ""
                 if tool_text:

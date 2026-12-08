@@ -1320,7 +1320,11 @@ async def test_non_strict_capture_failure_stores_the_old_text() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_failed_strip_fails_the_strict_capture_before_any_upload() -> None:
+async def test_a_failed_strip_fails_the_strict_capture_before_any_upload(
+    caplog,
+) -> None:
+    from orchestrator.services import snapshot_service
+
     service = SnapshotService()
     service._available = True
     service._snapshot_is_available = AsyncMock(return_value=False)
@@ -1352,6 +1356,7 @@ async def test_a_failed_strip_fails_the_strict_capture_before_any_upload() -> No
             "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
             new=AsyncMock(side_effect=spawn),
         ),
+        caplog.at_level("ERROR", logger=snapshot_service.logger.name),
     ):
         captured = await service.capture_vm_snapshot(
             job_id="terminal-thread",
@@ -1369,10 +1374,21 @@ async def test_a_failed_strip_fails_the_strict_capture_before_any_upload() -> No
     ]
     assert captured is False
     service.upload_snapshot.assert_not_awaited()
-    assert service._set_snapshot_context.await_args_list[-1].args[1] == {
+    stored = service._set_snapshot_context.await_args_list[-1].args[1]
+    assert stored == {
         "status": "capture_failed",
-        "error": f"SSH tar/zstd failed (rc={CHECKOUT_TOKEN_STRIP_FAILED_STATUS})",
+        "error": (
+            f"Repository token strip failed (rc={CHECKOUT_TOKEN_STRIP_FAILED_STATUS}): "
+            "the Git configuration of a clone under workspace/repos could not be "
+            "read or rewritten"
+        ),
     }
+    assert "tar/zstd" not in stored["error"]
+    # The orchestrator's log names the strip too.
+    assert any(
+        "Repository token strip failed" in record.getMessage()
+        for record in caplog.records
+    )
 
 
 def test_unusable_snapshot_tmp_dir_warns_once(monkeypatch, tmp_path, caplog) -> None:

@@ -607,7 +607,7 @@ The lines read `Idle release of job <id>: <result> (<reason>)` and
 | `too_large` | A Session's home folder is larger than `s3.snapshotMaxSizeGb`. A warning names both sizes. |
 | `store_unavailable` | The snapshot store is not configured, or has not answered since the orchestrator started. |
 | `store_unreachable` | The snapshot store did not answer the check before the release, or answered with an error. For a Job the warning `Snapshot store did not answer for job …` names the error. |
-| `quiesce_…`, `capture_failed`, `verify_failed` | Stopping the processes, the upload, or the check of the archive failed. The workspace keeps its pod and its files. |
+| `quiesce_…`, `capture_failed`, `verify_failed` | Stopping the processes, removing a repository token from a clone's Git configuration, the upload, or the check of the archive failed. The workspace keeps its pod and its files. |
 
 A Job whose workspace pod never got an address is not released either. The
 orchestrator then warns
@@ -618,8 +618,11 @@ store and its key: the key must be allowed to read, write and delete objects
 and to list the bucket (see **Before you turn it on** in the chart guide's
 section). For `too_large`, raise `s3.snapshotMaxSizeGb` or have the owner
 remove what the workspace does not need. For a failed upload or check, read
-the warnings just before the line. A Session whose page is open is released
-after the page is closed.
+the warnings just before the line. If the orchestrator's log says
+`Repository token strip failed`, one clone under `workspace/repos` has a
+`.git/config` that Git cannot read or that cannot be written: repair or remove
+that clone in the workspace, and the next try goes through. A Session whose
+page is open is released after the page is closed.
 
 ## A Job shows "Workspace start needs attention"
 
