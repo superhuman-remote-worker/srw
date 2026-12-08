@@ -85,6 +85,23 @@ export function moveInGrid(rows: readonly string[][], from: string, key: string,
   return rows[r][c];
 }
 
+/**
+ * Where the focus goes when its cell left the formation on a refresh: the
+ * next cell of the same frame that is still there, else the previous one,
+ * else the formation's first cell (null when nothing is left).
+ */
+export function replacementCell(previous: readonly string[][], next: readonly string[][], lost: string): string | null {
+  const alive = new Set(next.flat());
+  const row = previous.find((cells) => cells.includes(lost));
+  if (row) {
+    const at = row.indexOf(lost);
+    for (const cell of [...row.slice(at + 1), ...row.slice(0, at).reverse()]) {
+      if (alive.has(cell)) return cell;
+    }
+  }
+  return next[0]?.[0] ?? null;
+}
+
 /** A router target: commands and query parameters for `routerLink`. */
 export interface LegionTarget {
   commands: string[];

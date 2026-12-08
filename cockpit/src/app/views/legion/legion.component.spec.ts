@@ -328,6 +328,70 @@ describe('LegionComponent', () => {
       expect(focused.tagName).toBe('A');
       expect(focused.getAttribute('href')).toBe('/sessions/00000005-0000-4000-8000-000000000008');
     });
+
+    it.each([
+      ['Alt+Left (the browser Back)', 'ArrowLeft', {altKey: true}],
+      ['Shift+Right (selection)', 'ArrowRight', {shiftKey: true}],
+      ['Ctrl+Right', 'ArrowRight', {ctrlKey: true}],
+      ['⌘+Down', 'ArrowDown', {metaKey: true}],
+      ['Shift+End', 'End', {shiftKey: true}],
+    ])('leaves %s to the browser', async (_name, key, modifiers) => {
+      const fix = await mount({read: READ});
+      const first = tabStops(fix)[0] as HTMLElement;
+      first.focus();
+      press(fix, 'ArrowRight');
+      const at = document.activeElement;
+
+      const event = new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true, ...modifiers});
+      at!.dispatchEvent(event);
+      fix.detectChanges();
+      expect(event.defaultPrevented).toBe(false);
+      expect(document.activeElement).toBe(at);
+    });
+
+    it('keeps the focus in the field when its unit leaves on a refresh', async () => {
+      const read = signal<LegionRead>(READ);
+      const fix = await mount({read});
+      const restoring = 'u:job:00000003-0000-4000-8000-000000000022';
+      const dot = cell(fix, restoring);
+      dot.focus();
+      dot.dispatchEvent(new FocusEvent('focusin', {bubbles: true}));
+      fix.detectChanges();
+
+      // The job finished: the next read no longer has it.
+      const next: LegionRead = structuredClone(READ);
+      const ops = next.centuries.find((c) => c.project_id === OPS)!;
+      ops.units = ops.units.filter((u) => u.id !== '00000003-0000-4000-8000-000000000022');
+      read.set(next);
+      fix.detectChanges();
+      await fix.whenStable();
+
+      expect(root(fix).querySelector(`[data-cell="${restoring}"]`)).toBeNull();
+      // The next dot of the same frame has the focus, and is the tab stop.
+      expect(document.activeElement?.getAttribute('data-cell')).toBe('u:job:00000003-0000-4000-8000-000000000020');
+      expect(tabStops(fix).map((s) => s.getAttribute('data-cell'))).toEqual(['u:job:00000003-0000-4000-8000-000000000020']);
+    });
+
+    it('does not take the focus back after the user moved it out of the field', async () => {
+      const read = signal<LegionRead>(READ);
+      const fix = await mount({read});
+      const composer = document.body.appendChild(document.createElement('textarea'));
+      const dot = cell(fix, 'u:job:00000003-0000-4000-8000-000000000022');
+      dot.focus();
+      dot.dispatchEvent(new FocusEvent('focusin', {bubbles: true}));
+      composer.focus();
+      dot.dispatchEvent(new FocusEvent('focusout', {bubbles: true, relatedTarget: composer}));
+      fix.detectChanges();
+
+      const next: LegionRead = structuredClone(READ);
+      const ops = next.centuries.find((c) => c.project_id === OPS)!;
+      ops.units = ops.units.filter((u) => u.id !== '00000003-0000-4000-8000-000000000022');
+      read.set(next);
+      fix.detectChanges();
+      await fix.whenStable();
+
+      expect(document.activeElement).toBe(composer);
+    });
   });
 
   describe('the card', () => {
@@ -365,6 +429,37 @@ describe('LegionComponent', () => {
       wrapper.dispatchEvent(new MouseEvent('mouseleave'));
       fix.detectChanges();
       expect(wrapper.querySelector('.card')).toBeNull();
+    });
+
+    it('closes a hovered card with Escape while the focus is in the composer, and lets the key through', async () => {
+      const fix = await mount({read: READ});
+      const composer = document.body.appendChild(document.createElement('textarea'));
+      composer.focus();
+      const wrapper = cell(fix, dotId).parentElement!;
+      wrapper.dispatchEvent(new MouseEvent('mouseenter'));
+      fix.detectChanges();
+      expect(wrapper.querySelector('.card')).not.toBeNull();
+
+      const reached: string[] = [];
+      const onWindow = (e: KeyboardEvent) => reached.push(e.key);
+      window.addEventListener('keydown', onWindow);
+      try {
+        const escape = new KeyboardEvent('keydown', {key: 'Escape', bubbles: true, cancelable: true});
+        composer.dispatchEvent(escape);
+        fix.detectChanges();
+        expect(wrapper.querySelector('.card')).toBeNull();
+        // Not stopped, not prevented: the composer's own Escape still works.
+        expect(reached).toEqual(['Escape']);
+        expect(escape.defaultPrevented).toBe(false);
+      } finally {
+        window.removeEventListener('keydown', onWindow);
+      }
+
+      // The same dot hovered again after the pointer left shows its card again.
+      wrapper.dispatchEvent(new MouseEvent('mouseleave'));
+      wrapper.dispatchEvent(new MouseEvent('mouseenter'));
+      fix.detectChanges();
+      expect(wrapper.querySelector('.card')).not.toBeNull();
     });
 
     it('opens no card on a name, +N or the ninth frame', async () => {

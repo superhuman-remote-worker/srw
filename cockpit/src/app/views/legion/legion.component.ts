@@ -2,8 +2,10 @@ import {
   ChangeDetectionStrategy,
   Component,
   DestroyRef,
+  DOCUMENT,
   ElementRef,
   TemplateRef,
+  afterRenderEffect,
   computed,
   effect,
   inject,
@@ -30,6 +32,7 @@ import {
   officerCell,
   officerTarget,
   plusCell,
+  replacementCell,
   ringedCells,
   unitCell,
   unitTarget,
@@ -101,6 +104,12 @@ let nextLegionId = 0;
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [NgTemplateOutlet, RouterLink, TranslocoPipe, LegionLegendComponent],
   styleUrl: './legion.component.scss',
+  host: {
+    // A card opened by the pointer while the focus is elsewhere (the
+    // composer, on the desktop landing) still closes with Escape. Not
+    // stopped: the composer's own Escape keeps working.
+    '(document:keydown.escape)': 'onDocumentEscape()',
+  },
   template: `
     @if (layout().visible) {
       <div class="legion" [class.legion--full]="mode() === 'full'" [class.legion--phone]="phone()">
@@ -220,6 +229,7 @@ export class LegionComponent {
   private readonly transloco = inject(TranslocoService);
   private readonly viewport = inject(ViewportService);
   private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
+  private readonly document = inject(DOCUMENT);
 
   /** The read to draw (`LegionService.read()`). */
   read = input.required<LegionRead>();
@@ -358,6 +368,14 @@ export class LegionComponent {
   private readonly t: Translate = (key, params) => this.transloco.translate(key, params);
   private lastShown: boolean | null = null;
 
+  /**
+   * The cell that held the focus, kept while the focus is inside the field.
+   * When a refresh takes that cell away (a job finished), the focus would
+   * fall to the page; it goes to a neighbouring cell instead.
+   */
+  private focusMemory: string | null = null;
+  private renderedRows: string[][] = [];
+
   constructor() {
     effect(() => {
       const shown = this.layout().visible;
@@ -366,6 +384,11 @@ export class LegionComponent {
         this.lastShown = shown;
         this.shownChange.emit(shown);
       });
+    });
+
+    afterRenderEffect(() => {
+      const rows = this.rows();
+      untracked(() => this.keepFocus(rows));
     });
 
     if (typeof ResizeObserver !== 'undefined') {
@@ -401,6 +424,10 @@ export class LegionComponent {
       }
       return;
     }
+    // Alt+Left is the browser's Back, Shift+arrows select: leave modified
+    // keys alone. Ctrl (or ⌘) counts only with Home and End.
+    const arrow = event.key.startsWith('Arrow');
+    if (event.altKey || event.shiftKey || (arrow && (event.ctrlKey || event.metaKey))) return;
     const from = this.cellOf(event.target) ?? this.tabCell();
     if (from === null) return;
     const next = moveInGrid(this.rows(), from, event.key, event.ctrlKey || event.metaKey);
@@ -410,9 +437,15 @@ export class LegionComponent {
     this.focus(next);
   }
 
+  protected onDocumentEscape(): void {
+    const open = this.cardCell();
+    if (open !== null) this.dismissedCell.set(open);
+  }
+
   protected onFocusIn(event: FocusEvent): void {
     const cell = this.cellOf(event.target);
     if (cell === null) return;
+    this.focusMemory = cell;
     this.activeCell.set(cell);
     if (cell !== this.dismissedCell()) this.dismissedCell.set(null);
     this.focusCell.set(cell);
@@ -424,6 +457,36 @@ export class LegionComponent {
     if (next && field?.contains(next)) return;
     this.focusCell.set(null);
     this.dismissedCell.set(null);
+    if (next) {
+      this.focusMemory = null;
+      return;
+    }
+    // Focus went nowhere: the user clicked the page, or a refresh removed the
+    // cell (some browsers blur a removed element). Forget it only in the
+    // first case, once the render has settled.
+    const left = event.target as Node | null;
+    queueMicrotask(() => {
+      if (left?.isConnected) this.focusMemory = null;
+    });
+  }
+
+  /** After a render: put the focus back in the field if its cell was taken away. */
+  private keepFocus(rows: string[][]): void {
+    const previous = this.renderedRows;
+    this.renderedRows = rows;
+    const lost = this.focusMemory;
+    if (lost === null || rows.some((row) => row.includes(lost))) return;
+    const active = this.document.activeElement;
+    // The focus moved somewhere on purpose: leave it there.
+    if (active && active !== this.document.body && active.isConnected) {
+      this.focusMemory = null;
+      return;
+    }
+    const next = replacementCell(previous, rows, lost);
+    this.focusMemory = next;
+    if (next === null) return;
+    this.activeCell.set(next);
+    this.focus(next);
   }
 
   protected onHover(cell: string): void {
@@ -433,6 +496,9 @@ export class LegionComponent {
 
   protected onHoverEnd(cell: string): void {
     if (this.hoverCell() === cell) this.hoverCell.set(null);
+    // Escape dismissed this hover's card; the next hover may show it again
+    // (unless the dot still holds the focus that Escape dismissed).
+    if (this.dismissedCell() === cell && this.focusCell() !== cell) this.dismissedCell.set(null);
   }
 
   private cellOf(target: EventTarget | null): string | null {
