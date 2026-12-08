@@ -724,6 +724,9 @@ async def test_sub_jobs_bench_lifecycle_and_automation_runs_are_not_job_units(db
 async def world(db):
     """Owner O and viewer M share Platform; stranger S has a job in it all
     the same; O alone is in Side; Archive is archived, Doomed being deleted.
+    Three paused jobs wait on a pending sudo request, which the units
+    statement fetches in an arm of its own with its own visibility terms:
+    O's in Platform, and S's in Side and in no project.
     """
     async with db.acquire() as conn:
         owner = await _user(conn, "Olga")
@@ -748,7 +751,18 @@ async def world(db):
                 conn, user=owner, project=archive, status="processing"
             ),
             "owner_doomed": await _job(conn, user=owner, project=doomed),
+            "owner_platform_sudo": await _job(
+                conn, user=owner, project=platform, status="paused"
+            ),
+            "stranger_side_sudo": await _job(
+                conn, user=stranger, project=side, status="paused"
+            ),
+            "stranger_none_sudo": await _job(
+                conn, user=stranger, project=None, status="paused"
+            ),
         }
+        for name in ("owner_platform_sudo", "stranger_side_sudo", "stranger_none_sudo"):
+            await _sudo(conn, jobs[name])
         automations = {
             "owner_platform": await _automation(
                 conn, owner=owner, project=platform, name="Nightly audit"
@@ -817,13 +831,35 @@ async def _read_as(db, world, viewer: LegionViewer):
     [
         # A viewer sees every job and automation of a member project, and
         # only their own project-less ones.
-        ("member", False, {"owner_platform", "stranger_platform"}, {"owner_platform"}),
+        (
+            "member",
+            False,
+            {"owner_platform", "stranger_platform", "owner_platform_sudo"},
+            {"owner_platform"},
+        ),
         # Not a member: only one's own, wherever it is.
-        ("stranger", False, {"stranger_platform", "stranger_none"}, {"stranger_none"}),
+        (
+            "stranger",
+            False,
+            {
+                "stranger_platform",
+                "stranger_none",
+                "stranger_side_sudo",
+                "stranger_none_sudo",
+            },
+            {"stranger_none"},
+        ),
         (
             "owner",
             False,
-            {"owner_platform", "stranger_platform", "owner_side", "owner_none"},
+            {
+                "owner_platform",
+                "stranger_platform",
+                "owner_side",
+                "owner_none",
+                "owner_platform_sudo",
+                "stranger_side_sudo",
+            },
             {"owner_platform", "owner_side", "owner_none"},
         ),
         # "All data": everything but archived and deleting projects.
@@ -836,6 +872,9 @@ async def _read_as(db, world, viewer: LegionViewer):
                 "owner_side",
                 "owner_none",
                 "stranger_none",
+                "owner_platform_sudo",
+                "stranger_side_sudo",
+                "stranger_none_sudo",
             },
             {"owner_platform", "owner_side", "owner_none", "stranger_none"},
         ),
@@ -856,6 +895,35 @@ async def test_whose_units_the_caller_sees(db, world, who, all_data, jobs, autom
 
 
 @pytest.mark.asyncio
+async def test_a_sudo_job_shows_only_to_whom_its_job_shows(db, world):
+    """The sudo arm's own visibility terms: a member reads the owner's
+    paused-sudo job in a shared project, in the rows and in the counts, and
+    neither the stranger's in a project the member is not in nor the
+    stranger's project-less one."""
+    viewer = LegionViewer(str(world["users"]["member"]), all_data=False)
+    platform = str(world["projects"]["platform"])
+    jobs = {name: str(job_id) for name, job_id in world["jobs"].items()}
+    async with db.legion_snapshot() as conn:
+        units = await db.get_legion_job_units(
+            conn,
+            viewer,
+            project_ids=[str(p) for p in world["projects"].values()],
+            include_no_project=True,
+            dots=13,
+        )
+        counts = await db.get_legion_job_counts(conn, viewer)
+
+    by_id = {unit.id: unit for unit in units}
+    assert by_id[jobs["owner_platform_sudo"]].paused_kind == legion.PAUSED_SUDO
+    assert jobs["stranger_side_sudo"] not in by_id
+    assert jobs["stranger_none_sudo"] not in by_id
+    assert _counts(counts) == {
+        (platform, "created", None): 2,
+        (platform, "paused", legion.PAUSED_SUDO): 1,
+    }
+
+
+@pytest.mark.asyncio
 async def test_an_all_data_admin_reads_the_no_project_frame_alone(db, world):
     """The "No project" frame's own list on "All data": no project frames,
     so no term names the caller."""
@@ -865,7 +933,11 @@ async def test_an_all_data_admin_reads_the_no_project_frame_alone(db, world):
             conn, viewer, project_ids=[], include_no_project=True, dots=200
         )
     names = {str(v): k for k, v in world["jobs"].items()}
-    assert {names[unit.id] for unit in units} == {"owner_none", "stranger_none"}
+    assert {names[unit.id] for unit in units} == {
+        "owner_none",
+        "stranger_none",
+        "stranger_none_sudo",
+    }
 
 
 @pytest.mark.asyncio
@@ -904,16 +976,16 @@ async def test_an_mcp_project_scope_narrows_to_its_project_without_no_project(
         str(world["users"]["owner"]), all_data=False, project_scope=str(platform)
     )
     units, counted, automations = await _read_as(db, world, viewer)
-    assert units == {"owner_platform", "stranger_platform"}
-    assert counted == {str(platform): 2}
+    assert units == {"owner_platform", "stranger_platform", "owner_platform_sudo"}
+    assert counted == {str(platform): 3}
     assert automations == {"owner_platform"}
 
     admin_scoped = LegionViewer(
         str(world["users"]["admin"]), all_data=True, project_scope=str(platform)
     )
     units, counted, automations = await _read_as(db, world, admin_scoped)
-    assert units == {"owner_platform", "stranger_platform"}
-    assert counted == {str(platform): 2}
+    assert units == {"owner_platform", "stranger_platform", "owner_platform_sudo"}
+    assert counted == {str(platform): 3}
     assert automations == {"owner_platform"}
 
 
