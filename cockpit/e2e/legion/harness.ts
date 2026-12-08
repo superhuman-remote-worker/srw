@@ -187,16 +187,35 @@ export function textLines(locator: Locator): Promise<number> {
 }
 
 /**
+ * The only places `.messages` is allowed to scroll, by state and project, in
+ * px: today's measurement, as a ceiling that keeps it from growing. Both are
+ * screens this feature keeps as they were, and both wait for the owner's
+ * decision (Task 11 report, fix round 1, Ruling 6):
+ *
+ * - `starter`: today's starter prompts (the switch off, a 404) in German at
+ *   375x667 leave 6 px of the scroller's bottom padding to scroll. It
+ *   predates the legion, which made that landing shorter.
+ * - `recovery`: a refused first send shows the queued message as a turn above
+ *   the recovery card (unchanged by this feature); on a 375x667 phone the
+ *   chat scrolls by 31 px (53 px in German), with Retry sending in view.
+ *
+ * Every other state and size keeps a strictly zero scroll.
+ */
+export const KNOWN_OVERFLOW: Readonly<Record<'starter' | 'recovery', Readonly<Record<string, number>>>> = {
+  starter: {'layout-phone-375-de': 6},
+  recovery: {'layout-phone-375': 31, 'layout-phone-375-de': 53},
+};
+
+/**
  * The New chat screen's layout invariants (§ Acceptance: "The landing never
  * scrolls"), checked together so a failure names the state and the size.
- *
- * `today`: the starter prompts (the switch off) keep today's landing, which
- * this feature does not reshape; there the check is that the title and every
- * prompt are on screen, not that `.messages` has no scroll at all (at
- * 375x667 in German its bottom padding overflows by a few pixels, as it did
- * before the legion; see the Task 11 report).
+ * `maxVerticalScroll` is 0 except for `KNOWN_OVERFLOW`.
  */
-export async function assertLanding(page: Page, state: string, options: {today?: boolean} = {}): Promise<void> {
+export async function assertLanding(
+  page: Page,
+  state: string,
+  options: {maxVerticalScroll?: number} = {},
+): Promise<void> {
   const viewport = page.viewportSize()!;
   const at = `${state} at ${viewport.width}x${viewport.height}`;
 
@@ -204,16 +223,9 @@ export async function assertLanding(page: Page, state: string, options: {today?:
     vertical: m.scrollHeight - m.clientHeight,
     horizontal: m.scrollWidth - m.clientWidth,
   }));
-  if (options.today) {
-    const field = await box(messages(page));
-    for (const el of await page.locator('.empty-title, .suggestion-chip').all()) {
-      const b = await box(el);
-      expect(b.top, `${at}: the starter prompts start above the scroller`).toBeGreaterThanOrEqual(field.top - 1);
-      expect(b.bottom, `${at}: a starter prompt is below the fold`).toBeLessThanOrEqual(field.bottom + 1);
-    }
-  } else {
-    expect(scroller.vertical, `${at}: .messages scrolls vertically`).toBeLessThanOrEqual(0);
-  }
+  expect(scroller.vertical, `${at}: .messages scrolls vertically`).toBeLessThanOrEqual(
+    options.maxVerticalScroll ?? 0,
+  );
   // `.messages` clips sideways (overflow-x: hidden), so content wider than
   // it would be cut silently rather than scroll.
   expect(scroller.horizontal, `${at}: content wider than .messages`).toBeLessThanOrEqual(0);
@@ -245,6 +257,31 @@ export async function assertLanding(page: Page, state: string, options: {today?:
 
   const loops = await page.evaluate(() => (window as unknown as {__resizeObserverLoops: number}).__resizeObserverLoops);
   expect(loops, `${at}: ResizeObserver loop errors`).toBe(0);
+}
+
+/**
+ * The starter prompts in place of the legion (the switch off, an old
+ * server's 404): four prompts, no legion, none cut sideways (`.messages`
+ * clips silently, the check the retired e2e/empty-state lane made), the title
+ * and every prompt inside the scroller, and the landing's invariants with
+ * zero scroll but for `KNOWN_OVERFLOW.starter`.
+ */
+export async function assertStarterPrompts(page: Page, state: string, project: string): Promise<void> {
+  const viewport = page.viewportSize()!;
+  const at = `${state} at ${viewport.width}x${viewport.height}`;
+  await expect(starterPrompts(page)).toHaveCount(4);
+  await expect(legion(page)).toHaveCount(0);
+  const clipped = await page
+    .locator('.suggestion-text')
+    .evaluateAll((spans) => spans.filter((s) => s.scrollWidth > s.clientWidth).map((s) => s.textContent?.trim()));
+  expect(clipped, `${at}: starter prompts cut sideways`).toEqual([]);
+  const field = await box(messages(page));
+  for (const el of await page.locator('.empty-title, .suggestion-chip').all()) {
+    const b = await box(el);
+    expect(b.top, `${at}: the starter prompts start above the scroller`).toBeGreaterThanOrEqual(field.top - 1);
+    expect(b.bottom, `${at}: a starter prompt is below the fold`).toBeLessThanOrEqual(field.bottom + 1);
+  }
+  await assertLanding(page, state, {maxVerticalScroll: KNOWN_OVERFLOW.starter[project] ?? 0});
 }
 
 /** The legend's "i" at the top right of the landing's scroller, clear of the mark and the title. */
@@ -332,11 +369,18 @@ export function gridViolations(page: Page): Promise<string[]> {
   });
 }
 
-/** The cell that holds the focus (`data-cell`), or null when the focus is outside the legion's grid. */
+/** What `focusedCell` returns for a focused element inside the grid that is no cell of it (a List toggle, a list link). */
+export const IN_GRID_NO_CELL = '<in the grid, on no cell>';
+
+/**
+ * The cell that holds the focus (`data-cell`); `IN_GRID_NO_CELL` when the
+ * focus is inside the legion's grid on an element that is no cell; null only
+ * when the focus is outside the grid.
+ */
 export function focusedCell(page: Page): Promise<string | null> {
-  return page.evaluate(() => {
+  return page.evaluate((noCell) => {
     const el = document.activeElement;
     if (!el || !el.closest('[role="grid"]')) return null;
-    return el.getAttribute('data-cell');
-  });
+    return el.getAttribute('data-cell') ?? noCell;
+  }, IN_GRID_NO_CELL);
 }

@@ -1,8 +1,10 @@
 import {
   FIXTURE_FRAMES,
+  KNOWN_OVERFLOW,
   PROJECT,
   assertLanding,
   assertLegendCorner,
+  assertStarterPrompts,
   box,
   composer,
   expect,
@@ -11,10 +13,10 @@ import {
   gridViolations,
   legendCard,
   legion,
+  messages,
   open,
   settingsButton,
   settle,
-  starterPrompts,
   test,
   waitForCentre,
 } from './harness';
@@ -23,8 +25,10 @@ import {
  * The New chat screen at every size the config declares (375x667 and 390x844
  * phones with touch, 1280x700, 1280x800, 1440x900, German at 375x667 and
  * 1280x700), with each variant of the read the landing must hold without
- * scrolling (§ Acceptance: "The landing never scrolls"), plus the header's
- * Settings button in its two forms and the full view's width.
+ * scrolling (§ Acceptance: "The landing never scrolls"): the committed read,
+ * 1,000 queued, 12 projects, empty, the switch off and an old server's 404
+ * (the starter prompts), and a refused create (the recovery card); plus the
+ * header's Settings button in its two forms and the full view's width.
  */
 
 function isPhone(width: number): boolean {
@@ -95,22 +99,22 @@ test.describe('the New chat screen', () => {
     await expect(page.locator('.legion-empty a')).toHaveAttribute('href', '/automations');
   });
 
-  test('the switch off shows the starter prompts unclipped and reads nothing', async ({page}) => {
+  test('the switch off shows the starter prompts unclipped and reads nothing', async ({page}, info) => {
     await open(page, {scenario: {preferences: {legion_view: false}}});
     await waitForCentre(page, 'prompts');
-    await assertLanding(page, 'switch off', {today: true});
-    await expect(starterPrompts(page)).toHaveCount(4);
-    await expect(legion(page)).toHaveCount(0);
-    // `.messages` clips sideways, so a chip whose text outgrows it would be
-    // cut silently (the check the retired e2e/empty-state lane made).
-    const clipped = await page.locator('.suggestion-text').evaluateAll((spans) =>
-      spans.filter((s) => s.scrollWidth > s.clientWidth).map((s) => s.textContent?.trim()),
-    );
-    expect(clipped, 'starter prompts cut sideways').toEqual([]);
+    await assertStarterPrompts(page, 'switch off', info.project.name);
     expect((await fixtureState(page)).legionReads).toEqual([]);
   });
 
-  test('a refused create keeps Retry sending on screen', async ({page}) => {
+  test("an old server's 404 shows the starter prompts, and they fit", async ({page}, info) => {
+    await open(page, {scenario: {legion: 'missing'}});
+    await waitForCentre(page, 'prompts');
+    await assertStarterPrompts(page, '404', info.project.name);
+    // One read, answered 404; no retry against an old server.
+    expect((await fixtureState(page)).legionReads).toEqual(['frames=9&dots=9']);
+  });
+
+  test('a refused create keeps Retry sending on screen', async ({page}, info) => {
     const viewport = page.viewportSize()!;
     await open(page, {scenario: {create: 'refuse'}});
     await waitForCentre(page, 'legion');
@@ -124,9 +128,16 @@ test.describe('the New chat screen', () => {
     // The recovery state has no legion and makes no further read: its room
     // is the recovery card's (Task 8, Important 1).
     await expect(legion(page)).toHaveCount(0);
+    // Wholly visible: inside the viewport AND not clipped by `.messages`
+    // (IntersectionObserver clips by every scrolling ancestor), and inside
+    // the scroller's own box; and the screen does not scroll.
+    await expect(retry).toBeInViewport({ratio: 1});
     const button = await box(retry);
-    expect(button.top, 'Retry sending above the screen').toBeGreaterThanOrEqual(0);
+    const field = await box(messages(page));
+    expect(button.top, 'Retry sending above the scroller').toBeGreaterThanOrEqual(field.top);
+    expect(button.bottom, 'Retry sending below the scroller').toBeLessThanOrEqual(field.bottom);
     expect(button.bottom, 'Retry sending below the fold').toBeLessThanOrEqual(viewport.height);
+    await assertLanding(page, 'recovery', {maxVerticalScroll: KNOWN_OVERFLOW.recovery[info.project.name] ?? 0});
     expect((await fixtureState(page)).creates).toHaveLength(1);
   });
 });

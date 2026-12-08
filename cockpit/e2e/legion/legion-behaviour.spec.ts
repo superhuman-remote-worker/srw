@@ -1,4 +1,5 @@
 import {
+  IN_GRID_NO_CELL,
   OWN_AUTOMATION,
   PLATFORM_JOB,
   PROJECT,
@@ -52,8 +53,11 @@ test.describe('keyboard', () => {
     await page.keyboard.press('Tab');
     const first = await focusedCell(page);
     expect(first, 'Tab from the legend lands in the grid').not.toBeNull();
+    expect(first, 'Tab from the legend lands on a cell').not.toBe(IN_GRID_NO_CELL);
     await expect(grid(page).locator(`[data-cell="${first}"]`)).toHaveAttribute('tabindex', '0');
     await page.keyboard.press('Tab');
+    // null only when the focus left the grid (IN_GRID_NO_CELL would be a
+    // second stop inside it).
     expect(await focusedCell(page), 'a second Tab leaves the grid').toBeNull();
     await page.keyboard.press('Shift+Tab');
     expect(await focusedCell(page), 'Shift+Tab comes back to the same cell').toBe(first);
@@ -205,12 +209,8 @@ test.describe('the read and the switch', () => {
     });
   }
 
-  test("an old server's 404 brings the starter prompts back", async ({page}) => {
-    await open(page, {scenario: {legion: 'missing'}});
-    await waitForCentre(page, 'prompts');
-    await expect(starterPrompts(page)).toHaveCount(4);
-    await expect(legion(page)).toHaveCount(0);
-  });
+  // An old server's 404 brings the starter prompts back: legion-layout.spec.ts,
+  // at every size.
 
   test('the switch off on this device: the starter prompts and no read at all', async ({page}) => {
     await open(page, {mirror: 'false', scenario: {preferences: {legion_view: false}}});
