@@ -6579,6 +6579,125 @@ class TestCreateWorkspacePvc:
         assert "pvc-workspace-abcdef123456" in warning
         assert f"job {owner.id}" in warning
 
+    @staticmethod
+    async def _create_watching_the_git_arm(p, owner, **kwargs):
+        """Create ``owner``'s workspace with the Git notice's arm replaced by
+        a mock; the creation's answer and the mock."""
+        with (
+            patch.object(
+                p, "_wait_for_ready", new_callable=AsyncMock, return_value="10.42.0.100"
+            ),
+            patch(
+                "orchestrator.services.container_provisioner.arm_git_rebuild_notice",
+                new_callable=AsyncMock,
+            ) as arm,
+        ):
+            created = await p.create_workspace(owner, **kwargs)
+        return created, arm
+
+    @pytest.mark.asyncio
+    async def test_a_job_whose_claim_is_gone_arms_the_git_notice(self):
+        owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
+        p = self._provisioner(pvc_enabled=False)
+        p._db = self._released_job_db()
+        p._core_api = self._capture_core({}, {})
+
+        created, arm = await self._create_watching_the_git_arm(p, owner)
+
+        assert created is True
+        # The row the creation read under its guard, before it wrote anything.
+        arm.assert_awaited_once_with(
+            p._db,
+            job=await p._db.get_job(owner.id),
+            path="ContainerProvisioner._prepare_workspace_reserved",
+            volume_lost=True,
+        )
+
+    @pytest.mark.asyncio
+    async def test_a_reattached_claim_arms_no_git_notice(self, caplog):
+        owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
+        p = self._provisioner(pvc_enabled=False)
+        p._db = self._released_job_db()
+        pvc_body = {
+            "metadata": {
+                "name": "pvc-workspace-abcdef123456",
+                "namespace": p._namespace,
+                "labels": {
+                    "app": "srw-workspace",
+                    "srw/component": "workspace-pvc",
+                    "srw.io/component": "agent-workspace",
+                    owner.label_key: owner.id,
+                },
+            },
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "storageClassName": p._storage_class,
+            },
+        }
+        core = self._capture_core({}, pvc_body)
+        core.create_namespaced_persistent_volume_claim = MagicMock(
+            side_effect=ApiException(status=409, reason="AlreadyExists")
+        )
+        p._core_api = core
+        caplog.set_level(
+            "WARNING", logger="orchestrator.services.container_provisioner"
+        )
+
+        created, arm = await self._create_watching_the_git_arm(p, owner)
+
+        assert created is True
+        assert self._new_claim_warnings(caplog) == []
+        arm.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_job_restore_whose_claim_is_gone_arms_no_git_notice(self, caplog):
+        # A restore extracts the job's snapshot and arms its own notice.
+        owner = WorkspaceOwner.job("abcdef123456-rest-uuid")
+        p = self._provisioner(pvc_enabled=False)
+        p._db = self._released_job_db()
+        p._db.get_managed_repository_workspace_cleanup_intent_by_id = AsyncMock(
+            return_value=_cleanup_intent(pvc_uid=_TEST_RESOURCE_UID)
+        )
+        p._core_api = self._capture_core({}, {})
+        caplog.set_level(
+            "WARNING", logger="orchestrator.services.container_provisioner"
+        )
+
+        _created, arm = await self._create_watching_the_git_arm(
+            p, owner, operation_kind="restore", operation_id=_SAVED_SUSPENSION
+        )
+
+        assert p._db._creation_reservation["operation_kind"] == "restore"
+        (warning,) = self._new_claim_warnings(caplog)
+        assert f"job {owner.id}" in warning
+        arm.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_session_whose_claim_is_gone_arms_no_git_notice(self, caplog):
+        # A Session has no Git notice; its binding names the lost claim.
+        strict = TestStrictStatelessWorkspaceCreation
+        owner = strict._owner()
+        db = _StrictCreationDB()
+        db.thread["metadata"]["_workspace_binding"] = {
+            "backing_id": f"k8s-pvc:superhuman-remote-worker:{_TEST_RESOURCE_UID}"
+        }
+        p = strict._provisioner(db)
+        p._core_api = self._capture_core({}, {})
+        caplog.set_level(
+            "WARNING", logger="orchestrator.services.container_provisioner"
+        )
+
+        _created, arm = await self._create_watching_the_git_arm(
+            p,
+            owner,
+            stateless_creation_generation=strict.GENERATION,
+            allow_stateless_create=True,
+        )
+
+        (warning,) = self._new_claim_warnings(caplog)
+        assert f"session {owner.id}" in warning
+        arm.assert_not_awaited()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("drift", "transport"),

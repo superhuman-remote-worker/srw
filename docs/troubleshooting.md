@@ -664,6 +664,8 @@ what the Job's Git repository holds:
   `s3.snapshotMaxSizeGb`.
 - The snapshot is older than `s3.snapshotRetentionDays` (90 by default) and
   was removed.
+- The Job's volume was deleted or lost while the Job waited, and its workspace
+  got a new, empty one.
 
 **Fix.** What was committed is there. Files that were never committed cannot
 be brought back from Git. To look at a Job's uncommitted files, open its IDE

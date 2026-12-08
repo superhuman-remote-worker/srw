@@ -344,7 +344,7 @@ def _job_status(job: Mapping[str, Any]) -> str | None:
     return status if isinstance(status, str) else None
 
 
-def git_rebuild_expected(job: Mapping[str, Any]) -> bool:
+def git_rebuild_expected(job: Mapping[str, Any], *, volume_lost: bool = False) -> bool:
     """Whether the job's agent rebuilds its workspace from Git.
 
     ``job`` is the row a missing-workspace branch read before any shed: the
@@ -361,7 +361,9 @@ def git_rebuild_expected(job: Mapping[str, Any]) -> bool:
     job's end deleted that volume. A volume of a job that has not ended, or
     a backing that is not known, keeps or may keep the files. And
     ``repo_name`` is a non-empty string: the agent clones that repository.
-    Pure.
+    ``volume_lost=True`` is the provisioner's word that the job's volume
+    claim was gone and a new, empty one was made: the backing rules are
+    skipped, every other rule holds. Pure.
     """
     from orchestrator.services.job_workspace_runtime import job_needs_vm
     from orchestrator.services.job_workspace_wake import job_workspace_needs_wake
@@ -381,24 +383,29 @@ def git_rebuild_expected(job: Mapping[str, Any]) -> bool:
         return False
     if job_workspace_needs_wake(job):
         return False
-    binding = context.get("_workspace_binding")
-    backing_id = binding.get("backing_id") if isinstance(binding, Mapping) else None
-    volume_kept = volume_kept_from_backing(backing_id)
-    if volume_kept is None:
-        return False
-    if volume_kept and status not in _TERMINAL_JOB_STATUSES:
-        return False
+    if not volume_lost:
+        binding = context.get("_workspace_binding")
+        backing_id = binding.get("backing_id") if isinstance(binding, Mapping) else None
+        volume_kept = volume_kept_from_backing(backing_id)
+        if volume_kept is None:
+            return False
+        if volume_kept and status not in _TERMINAL_JOB_STATUSES:
+            return False
     repo_name = job.get("repo_name")
     return isinstance(repo_name, str) and bool(repo_name)
 
 
-async def arm_git_rebuild_notice(pool, *, job: Mapping[str, Any], path: str) -> bool:
+async def arm_git_rebuild_notice(
+    pool, *, job: Mapping[str, Any], path: str, volume_lost: bool = False
+) -> bool:
     """Tell the job's agent once that its workspace was rebuilt from Git.
 
     ``job`` is the row the missing-workspace branch ``path`` read, with its
     ``id``; the branch calls this after it queued the job for a new
-    workspace. When :func:`git_rebuild_expected` holds and the row's record
-    is not already a pending Git notice (``source == "git"`` and
+    workspace, or the provisioner calls it with ``volume_lost=True`` after it
+    made a new, empty volume claim for the job's lost one. When
+    :func:`git_rebuild_expected` (with ``volume_lost``) holds and the row's
+    record is not already a pending Git notice (``source == "git"`` and
     ``notice_pending is True``), logs the use of ``path``
     (``git_restore_used``) and arms the notice with
     :func:`record_restore_success` (``source="git"``); True. Otherwise writes
@@ -407,7 +414,7 @@ async def arm_git_rebuild_notice(pool, *, job: Mapping[str, Any], path: str) -> 
     """
     job_id = str(job.get("id"))
     try:
-        if not git_rebuild_expected(job):
+        if not git_rebuild_expected(job, volume_lost=volume_lost):
             return False
         stored = _context_mapping(job.get("context")).get(RESTORE_KEY)
         if (

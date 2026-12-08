@@ -4,7 +4,9 @@ A Resume, a manual assignment or the dispatcher's resume finds a job whose
 workspace is gone and queues it for a new one. When its Kubernetes Pod existed
 and its home was an ``emptyDir``, the new Pod starts empty and the agent
 clones the repository again: ``git_rebuild_expected`` says so from the job row
-as the branch read it, and only then is the agent told.
+as the branch read it, and only then is the agent told. The provisioner that
+had to make a new, empty volume claim for a job's workspace asks with
+``volume_lost=True``: the backing no longer decides.
 """
 
 from __future__ import annotations
@@ -130,3 +132,60 @@ def test_git_rebuild_expected_answers_only_for_a_lost_pod_without_a_volume(
     job, expected
 ):
     assert git_rebuild_expected(job) is expected
+
+
+@pytest.mark.parametrize(
+    ("job", "expected"),
+    [
+        # The claim of a job that has not ended was replaced by an empty one.
+        (_job(binding=VOLUME), True),
+        (_job(binding=VOLUME, status="pending_review"), True),
+        (_job(binding=VOLUME, as_text=True), True),
+        (_job(binding=_ABSENT), True),
+        (_job(binding={"backing_id": "unknown"}), True),
+        (_job(), True),
+        (_job(binding=VOLUME, status="failed"), True),
+        # Every other rule stays.
+        (_job(binding=VOLUME, backend="vm"), False),
+        (_job(binding=VOLUME, status="created"), False),
+        (_job(binding=VOLUME, repo_name=_ABSENT), False),
+        (_job(binding=VOLUME, repo_name=None), False),
+        (_job(binding=VOLUME, repo_name=""), False),
+        (_job(binding=VOLUME, workspace=ASLEEP), False),
+        (_job(binding=VOLUME, workspace=_ABSENT), False),
+        (
+            _job(
+                binding=VOLUME,
+                workspace={
+                    key: value
+                    for key, value in GONE_POD.items()
+                    if key != "_runtime_incarnation"
+                },
+            ),
+            False,
+        ),
+        (_job(binding=VOLUME, workspace={**GONE_POD, "provisioner": "docker"}), False),
+    ],
+    ids=[
+        "volume_of_a_waiting_job",
+        "volume_of_a_job_waiting_for_review",
+        "context_as_json_text",
+        "no_binding",
+        "unknown_backing",
+        "lost_pod_without_a_volume",
+        "volume_of_a_failed_job",
+        "vm_job",
+        "never_started",
+        "no_repository",
+        "repository_null",
+        "repository_empty",
+        "asleep_takes_the_wake",
+        "no_workspace",
+        "first_start",
+        "docker",
+    ],
+)
+def test_git_rebuild_expected_for_a_lost_volume_skips_only_the_backing_rules(
+    job, expected
+):
+    assert git_rebuild_expected(job, volume_lost=True) is expected

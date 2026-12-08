@@ -123,6 +123,7 @@ from orchestrator.services.managed_repository_process_retirement import (
 )
 from orchestrator.services.job_end_snapshot_hold import JobEndSnapshotHold
 from orchestrator.services.job_workspace_quiesce import quiesce_job_workspace
+from orchestrator.services.job_workspace_restore_record import arm_git_rebuild_notice
 from orchestrator.services.sandbox_workspace_settings import (
     SandboxImagePolicy,
     SandboxPodProfile,
@@ -4123,6 +4124,20 @@ class ContainerProvisioner:
                         owner.kind,
                         owner.id,
                     )
+                    # A job's first creation on the new, empty claim: its
+                    # agent clones the repository again, and is told so
+                    # once. A restore arms its own notice; a Session has
+                    # none.
+                    if (
+                        owner.kind == "job"
+                        and _creation_reservation.get("operation_kind") == "create"
+                    ):
+                        await arm_git_rebuild_notice(
+                            self._db,
+                            job={**(previous or {}), "id": owner.id},
+                            path="ContainerProvisioner._prepare_workspace_reserved",
+                            volume_lost=True,
+                        )
                 try:
                     reservation_claim = await self._bounded_kubernetes_call(
                         self._core_api.read_namespaced_persistent_volume_claim,

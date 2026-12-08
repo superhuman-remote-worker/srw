@@ -26,6 +26,7 @@ from orchestrator.services.job_workspace_restore_record import (
     record_restore_attempt,
     record_restore_success,
     reset_restore_hold,
+    workspace_restored_from,
 )
 from tests.test_container_idle_release_store_real_postgres import (
     _schema_applied,  # noqa: F401
@@ -656,3 +657,35 @@ async def test_a_kept_notice_does_not_replace_a_pending_git_notice(db):
     await record_kept_after_release(db, job_id=str(job_id))
 
     assert await job_row(db, job_id) == before
+
+
+@pytest.mark.asyncio
+async def test_a_lost_claim_arms_the_git_notice_for_a_job_that_has_not_ended(
+    db, caplog
+):
+    # The provisioner made a new, empty claim for a waiting job whose claim
+    # was gone: its kept volume no longer keeps the files.
+    job_id = await plain_job(db)
+    row = gone_pod_row(
+        job_id, _workspace_binding={"backing_id": f"k8s-pvc:srw:{GONE_POD_UID}"}
+    )
+    path = "ContainerProvisioner._prepare_workspace_reserved"
+    before = await job_row(db, job_id)
+
+    with caplog.at_level(logging.WARNING, logger="shared.git_restore_deprecation"):
+        assert await arm_git_rebuild_notice(db, job=row, path=path) is False
+        assert await job_row(db, job_id) == before
+        armed = await arm_git_rebuild_notice(db, job=row, path=path, volume_lost=True)
+
+    assert armed is True
+    after = await job_row(db, job_id)
+    restore = after["context"][RESTORE_KEY]
+    assert restore["source"] == "git"
+    assert restore["notice_pending"] is True
+    assert workspace_notice(restore) == (restore["notice_id"], GIT_NOTICE)
+    assert workspace_restored_from(after["context"]) == (
+        "git",
+        restore["restored_at"],
+    )
+    assert_utc_time(restore["restored_at"])
+    assert git_restore_lines(caplog) == [f"git_restore_used path={path} owner={job_id}"]
