@@ -1566,7 +1566,9 @@ class WorkspaceSuspensionService:
         (``Pending``) counts nothing until its restore start deadline
         (:func:`container_restore_start_deadline_seconds`, from its
         reservation's first Kubernetes write, in the database's time) has
-        passed; then it counts ("workspace pod did not start in time"). One
+        passed; then, when the read observed it, it counts ("workspace pod
+        did not start in time"). A Pod the read could not observe (the API
+        did not answer) counts nothing, before or after the deadline. One
         that failed or is gone counts ("workspace pod failed to start").
         While its Pod object still exists and the projection names it, a Pod
         so counted is also put back to sleep with the marker
@@ -1902,7 +1904,9 @@ class WorkspaceSuspensionService:
                         # B is not Running and Ready. A B that failed or is
                         # gone is a failed attempt; one that may still start
                         # is continued by a later wake until its restore
-                        # reservation's start deadline has passed.
+                        # reservation's start deadline has passed. Only a B
+                        # this read observed is held to the deadline: a read
+                        # the API could not answer proves nothing about B.
                         (
                             failed_to_start,
                             observed_pod,
@@ -1917,7 +1921,10 @@ class WorkspaceSuspensionService:
                                 observed_pod, str(restored_runtime)
                             )
                         elif (
-                            await self._db.restore_start_overdue(
+                            self._restore_pod_overdue_retirable(
+                                observed_pod, str(restored_runtime)
+                            )
+                            and await self._db.restore_start_overdue(
                                 job_id,
                                 owner_kind="job",
                                 reservation_id=str(restore_work["id"]),
@@ -1928,9 +1935,7 @@ class WorkspaceSuspensionService:
                             is True
                         ):
                             error_msg = RESTORE_POD_START_TIMED_OUT
-                            retirable = self._restore_pod_overdue_retirable(
-                                observed_pod, str(restored_runtime)
-                            )
+                            retirable = True
                         else:
                             logger.info(
                                 "The workspace Pod of job %s is not ready for "

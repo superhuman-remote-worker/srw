@@ -2073,25 +2073,32 @@ class TestRestoreCreation:
         provisioner.complete_workspace_restore_work.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_an_overdue_pod_the_api_could_not_read_is_counted_and_not_retired(
-        self, restore_record
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            ApiException(status=500),
+            TimeoutError("read timed out"),
+            ProtocolError("connection aborted"),
+        ],
+        ids=["api-error", "time-out", "connection"],
+    )
+    async def test_an_overdue_pod_the_api_could_not_read_is_not_counted_or_retired(
+        self, restore_record, caplog, failure
     ):
-        # No Pod was observed, so there is no Pod object to put back to sleep;
-        # the next pass that reads it retires it.
+        # An unreadable Pod proves nothing: past the deadline as before it,
+        # nothing is counted and nothing is retired on that pass, so an API
+        # outage cannot walk a job to its hold.
         svc = make_service()
         configure_job_restore(svc)
         provisioner = self._new_pod_refused(svc, None)
-        provisioner.read_workspace_pod.side_effect = ApiException(status=500)
+        provisioner.read_workspace_pod.side_effect = failure
         svc._db.restore_start_overdue.return_value = True
 
-        assert await svc.restore_workspace("some-job-id") is False
+        with caplog.at_level(logging.INFO, logger=suspension_module.__name__):
+            assert await svc.restore_workspace("some-job-id") is False
 
-        restore_record.attempt.assert_awaited_once_with(
-            svc._db,
-            job_id="some-job-id",
-            error="workspace pod did not start in time",
-            max_attempts=ANY,
-        )
+        restore_record.attempt.assert_not_awaited()
+        assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
         provisioner.release_workspace_restore_work.assert_awaited_once()
         provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
         provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
