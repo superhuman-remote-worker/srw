@@ -4876,11 +4876,15 @@ export class PersistentChatService {
 
   /** `/done`: the owner End path the End button uses, on every session
    *  (socket or not, both lanes; it asks before stopping a turn in flight).
-   *  Stays on the page. */
+   *  Stays on the page. "Ending session..." is said at once and taken back
+   *  when the user declines to stop the turn: the session then runs on. */
   private async _endFromSlashCommand(): Promise<void> {
+    const line = this._systemMessage('Ending session...');
     try {
       const outcome = await this.endSession();
-      if (outcome === 'retryable') {
+      if (outcome === 'kept') {
+        this.dispatch({ type: 'remove_turn', id: line });
+      } else if (outcome === 'retryable') {
         this.error.set(this.transloco.translate('errors.sessions.endRetryable'));
       }
     } catch (err: unknown) {
@@ -7161,7 +7165,6 @@ export class PersistentChatService {
         // owner ended, and keeps one the idle timeout ended for a day). The
         // agent's `archive` socket verb stays for other callers.
         if (this.threadId() && this._controlPlaneAllowed(this.threadId()!)) {
-          this._systemMessage('Ending session...');
           void this._endFromSlashCommand();
         }
         return true;
@@ -7215,13 +7218,16 @@ export class PersistentChatService {
     }
   }
 
-  private _systemMessage(content: string): void {
+  /** Add a system line to the transcript; returns its id. */
+  private _systemMessage(content: string): string {
+    const id = makeLocalId('sys');
     this.dispatch({
       type: 'system_message',
-      id: makeLocalId('sys'),
+      id,
       content,
       timestamp: Date.now(),
     });
+    return id;
   }
 
   /** Map the durable snapshot's aggregated token telemetry onto `UsageState`,

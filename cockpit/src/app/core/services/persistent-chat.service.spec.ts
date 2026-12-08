@@ -5277,6 +5277,42 @@ describe('PersistentChatService — control commands', () => {
     expect(ctx.service.error()).toBeNull();
   });
 
+  it('/done mid-turn that the user declines takes its "Ending session..." line back', async () => {
+    // The line is said at once; End then asks before stopping the turn in
+    // flight. Declined, the session runs on, so the line must not stay.
+    const confirmSpy = vi.spyOn(globalThis, 'confirm').mockReturnValue(false);
+    try {
+      const ctx = await readySession();
+      ctx.mockHttp.delete.mockReturnValue(
+        throwError(() => ({ status: 409, error: { detail: { code: 'turn_in_flight' } } })),
+      );
+      const ending = () =>
+        ctx.service.turns().filter((t: any) => t.kind === 'system' && t.content === 'Ending session...');
+
+      await ctx.service.sendMessage('/done');
+      expect(ending()).toHaveLength(1);
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+
+      expect(confirmSpy).toHaveBeenCalledWith('sessions.confirmEndMidTurn');
+      expect(ctx.mockHttp.delete).toHaveBeenCalledTimes(1);
+      expect(ending()).toHaveLength(0);
+      expect(ctx.service.error()).toBeNull();
+
+      // Confirmed, End goes ahead and the line stays.
+      confirmSpy.mockReturnValue(true);
+      ctx.mockHttp.delete
+        .mockReturnValueOnce(throwError(() => ({ status: 409, error: { detail: { code: 'turn_in_flight' } } })))
+        .mockReturnValueOnce(of({ status: 'ending', retirement_disposition: 'ended' }));
+      await ctx.service.sendMessage('/done');
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+
+      expect(ctx.mockHttp.delete.mock.calls[2][0]).toMatch(/\?force=true$/);
+      expect(ending()).toHaveLength(1);
+    } finally {
+      confirmSpy.mockRestore();
+    }
+  });
+
   it('/undo preserves the pinned legacy WebSocket transport exactly', async () => {
     const ctx = await readySession();
     ctx.mockHttp.post.mockClear();
