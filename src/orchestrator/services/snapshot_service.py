@@ -417,8 +417,8 @@ def parse_home_measurement(output: bytes) -> HomeMeasurement | None:
     marker line or no size before it.
 
     The entry is the first line after the marker that is not empty, without
-    control characters and cut to 200 characters (it is logged); None when
-    there is no such line.
+    control, format, surrogate and line or paragraph separator characters and
+    cut to 200 characters (it is logged); None when there is no such line.
     """
 
     lines = output.split(b"\n")
@@ -433,7 +433,7 @@ def parse_home_measurement(output: bytes) -> HomeMeasurement | None:
         example = "".join(
             ch
             for ch in line.decode(errors="replace")
-            if unicodedata.category(ch) != "Cc"
+            if unicodedata.category(ch) not in {"Cc", "Cf", "Cs", "Zl", "Zp"}
         )
         if example:
             return HomeMeasurement(size, example[:_UNREADABLE_EXAMPLE_MAX_CHARS])

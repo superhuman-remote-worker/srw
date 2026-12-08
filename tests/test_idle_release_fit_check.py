@@ -226,6 +226,17 @@ def test_the_unreadable_example_has_no_control_character_and_is_bounded():
     assert parsed.unreadable_example == long.decode()[:200]
 
 
+def test_the_unreadable_example_has_no_format_or_separator_character():
+    """Bidi controls, invisible characters and line or paragraph separators in
+    a file name would spoof or break the operator's WARNING line."""
+    name = "/home/agent-host/‮evil​ x y⁦z".encode()
+    parsed = parse_home_measurement(
+        b"7\t/home/agent-host/\n--srw-unreadable--\n" + name + b"\n"
+    )
+
+    assert parsed == HomeMeasurement(7, "/home/agent-host/evilxyz")
+
+
 # --- the measurement ---------------------------------------------------------
 
 

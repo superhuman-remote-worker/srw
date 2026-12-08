@@ -192,7 +192,7 @@ def _restore_refused(workspace: Mapping[str, Any]) -> bool:
     the wake of an earlier released Pod is not this restore's. Once the record
     is ``created`` the cluster has accepted a retry's Pod (``created`` is
     written only then), so the refusal no longer holds, although the count
-    stays until the creation completes. ``attempted`` is no test: a refused
+    stays on the record. ``attempted`` is no test: a refused
     creation stays attempted through its pause.
     """
     if workspace.get("status") == "created":

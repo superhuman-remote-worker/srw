@@ -25327,15 +25327,15 @@ class PostgresDB:
         the restore names and the receipt that cleared the runtime. End of a
         woken Session whose restore Pod the cluster refused writes no deletion:
         the clear the wake wrote for the released Pod stays its last record,
-        and serves the same way. Anything
-        that does not prove that exact Pod gone answers None: a newer or
-        unsettled intent, a reclaim, a volume, a missing process-zero receipt,
-        or a binding that names another backing.
+        and serves the same way. Anything that does not prove that exact Pod
+        gone answers None: a newer or unsettled intent, a reclaim, a volume, a
+        missing process-zero receipt, or a binding that names another backing.
         """
         if workspace.get("status") != "deleted":
             return None
-        # The owner's latest record must itself be End's deletion of this Pod:
-        # End leaves no newer record, and its Pod had no volume.
+        # The owner's latest record must itself be End's deletion of this Pod,
+        # or the wake's clear of it that an End through the refusal left: End
+        # leaves no newer record, and its Pod had no volume.
         latest = await self._latest_workspace_cleanup_intent_on_conn(conn, thread_uuid)
         if (
             latest is None
@@ -25364,8 +25364,9 @@ class PostgresDB:
     ) -> dict[str, Any] | None:
         """Read the restore's predecessor only through an exact settled receipt.
 
-        The original suspension through its derived cleared receipt, or the
-        settled deletion of the Pod a soft End retired.
+        The original suspension through its derived cleared receipt, the
+        settled deletion of the Pod a soft End retired, or the wake's clear of
+        that Pod that an End through its refused restore Pod left.
         """
         try:
             thread_uuid = UUID(str(thread_id))
@@ -49466,9 +49467,9 @@ class PostgresDB:
         ):
             return None
         if restored is not None:
-            # S is A's settled suspension by an idle release, not D; the clear
-            # the wake wrote for A is still the owner's latest cleanup, and no
-            # cleanup of the owner is open.
+            # S is a settled suspension of A (an idle release's, or any
+            # other), not D; the clear the wake wrote for A is still the
+            # owner's latest cleanup, and no cleanup of the owner is open.
             latest = await self._latest_workspace_cleanup_intent_on_conn(
                 conn, thread["id"]
             )
@@ -49682,10 +49683,10 @@ class PostgresDB:
                     if proof is None or proof[1] is None:
                         return None
                     suspension, clear = proof
-                    # Only a Session woken from an idle release's sleep: S is
-                    # A's settled suspension and D the wake's clear of it. A
-                    # Session Resumed after an End names End's deletion as
-                    # both, and keeps the ensure path.
+                    # Only a Session woken from a sleep: S is a settled
+                    # suspension of A (an idle release's, or any other) and D
+                    # the wake's clear of it. A Session Resumed after an End
+                    # names End's deletion as both, and keeps the ensure path.
                     if (
                         suspension["id"] == clear["id"]
                         or suspension["target_disposition"] != "suspended"

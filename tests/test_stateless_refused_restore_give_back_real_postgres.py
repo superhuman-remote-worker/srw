@@ -14,6 +14,8 @@ store and the SSH-bearing stages are fakes, as in
 """
 
 import json
+import logging
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -164,6 +166,50 @@ async def test_a_refusal_without_a_status_body_records_nothing(
         )
         is None
     )
+
+
+PROVISIONER_LOGGER = "orchestrator.services.container_provisioner"
+
+
+def creation_failure_levels(caplog, case):
+    """The levels of the creation's failure line for this Session."""
+    start = f"Failed to create workspace container for session {case.thread_id}: "
+    return [
+        record.levelno
+        for record in caplog.records
+        if record.name == PROVISIONER_LOGGER and record.getMessage().startswith(start)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_refusal_of_the_restore_pod_is_logged_at_info(
+    database, actor, monkeypatch, caplog
+):
+    """Its give-back logs it later, with the cluster's reason."""
+    with caplog.at_level(logging.INFO, logger=PROVISIONER_LOGGER):
+        case = await restore_pod_refused(database, actor, monkeypatch)
+
+    assert creation_failure_levels(caplog, case) == [logging.INFO]
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_the_database_does_not_record_is_logged_as_an_error(
+    database, actor, monkeypatch, caplog
+):
+    """A 403 whose refusal is not recorded (for example one that comes after
+    the Pod is bound) is never given back, so nothing else logs its cause."""
+    record = AsyncMock(return_value=False)
+    monkeypatch.setattr(
+        type(database), "record_refused_workspace_creation_pod_effect", record
+    )
+
+    with caplog.at_level(logging.INFO, logger=PROVISIONER_LOGGER):
+        case = await restore_pod_refused(database, actor, monkeypatch)
+
+    record.assert_awaited_once()
+    assert creation_failure_levels(caplog, case) == [logging.ERROR]
+    (reservation,) = await restore_reservations(database, case.thread_id)
+    assert "refused" not in effects(reservation)["pod"]
 
 
 @pytest.mark.asyncio

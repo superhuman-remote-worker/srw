@@ -361,6 +361,8 @@ async def test_a_pending_release_without_its_record_is_still_offered(
 async def test_failures_before_the_mark_are_not_counted(database, actor, monkeypatch):
     case = await bound_case(database, actor, monkeypatch, max_failures=1)
     case.release_snapshots.get_manifest.side_effect = SnapshotStoreUnreachable("down")
+    count = AsyncMock(wraps=database.count_stateless_thread_idle_release_failure)
+    monkeypatch.setattr(database, "count_stateless_thread_idle_release_failure", count)
 
     for _ in range(2):
         assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
@@ -373,7 +375,10 @@ async def test_failures_before_the_mark_are_not_counted(database, actor, monkeyp
     idle.assert_no_pending_release(state)
     last = state["last_idle_release"]
     assert (last["outcome"], last["reason"]) == ("cancelled", "store_unreachable")
-    assert "failed_passes" not in last
+    # Nothing was counted: the count was never asked, and the release's own
+    # record, which would carry it, went with the release.
+    count.assert_not_awaited()
+    assert "idle_release" not in state
     assert redact_thread_metadata(thread)["container_lifecycle"] is None
     assert case.process_stage == []
     # The read did not answer: no write was tried, and nothing asked again.
@@ -595,6 +600,34 @@ async def test_a_pass_that_raises_past_the_mark_is_counted(
         "counted (RuntimeError)"
         for record in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_a_count_past_the_mark_that_cannot_be_written_keeps_the_outcome(
+    database, actor, monkeypatch, caplog
+):
+    """The count of a failed pass past the mark is best effort: a database
+    error is one WARNING, the pass keeps its own outcome, and it is not
+    counted again as a raising pass."""
+    case = await bound_case(database, actor, monkeypatch)
+    case.release_snapshots.capture_answers = [False]
+    count = AsyncMock(side_effect=RuntimeError("the database went away"))
+    monkeypatch.setattr(database, "count_stateless_thread_idle_release_failure", count)
+
+    with caplog.at_level(logging.WARNING, logger=release_module.__name__):
+        assert await case.service.release_session(case.thread_id) == ReleaseOutcome(
+            "abandoned", "capture_failed"
+        )
+
+    count.assert_awaited_once()
+    assert messages(
+        caplog, logging.WARNING, f"Idle release of Session {case.thread_id}: "
+    ) == [
+        f"Idle release of Session {case.thread_id}: the failed pass was not "
+        "counted (RuntimeError)"
+    ]
+    last = metadata(await database.get_thread(case.thread_id))["last_idle_release"]
+    assert (last["outcome"], last["reason"]) == ("abandoned", "capture_failed")
 
 
 @pytest.mark.asyncio

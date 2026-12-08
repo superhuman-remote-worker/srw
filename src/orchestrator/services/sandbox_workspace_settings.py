@@ -420,8 +420,9 @@ _ADMISSION_REFUSAL_REASON_MAX_CHARS = 300
 def admission_refusal_reason(exc: BaseException) -> str:
     """The cluster's own words for a refusal: its Status ``message``, else ``reason``.
 
-    Control characters become spaces and the text is cut to 300 characters,
-    so it can be stored on the creation as it is. ``""`` without a body.
+    Control characters and lone surrogates become spaces and the text is cut
+    to 300 characters, so it can be stored on the creation as it is. ``""``
+    without a body.
     """
     body = getattr(exc, "body", None)
     if isinstance(body, (bytes, bytearray)):
@@ -438,7 +439,7 @@ def admission_refusal_reason(exc: BaseException) -> str:
     if not isinstance(text, str):
         return ""
     cleaned = "".join(
-        " " if unicodedata.category(character) == "Cc" else character
+        " " if unicodedata.category(character) in {"Cc", "Cs"} else character
         for character in text
     )
     return cleaned[:_ADMISSION_REFUSAL_REASON_MAX_CHARS]

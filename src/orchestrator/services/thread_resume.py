@@ -559,7 +559,9 @@ async def resume_thread(
                     # it has no workspace to resume (as after a failed upgrade).
                     # A woken Session ended through its refused restore Pod
                     # (``restored``) kept its files in the snapshot: Resume
-                    # restores them, and the database checks that lineage.
+                    # restores them. The database checks the marker's shape
+                    # and backing here; the restore's predecessor read checks
+                    # the lineage later.
                     raise HTTPException(
                         status_code=409,
                         detail=(

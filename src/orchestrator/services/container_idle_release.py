@@ -1133,7 +1133,8 @@ class ContainerIdleReleaseService:
 
         Before the process stage nothing of the Pod was touched; after it
         the next sweeper pass retries, and the failed pass is counted on the
-        release's record (:meth:`_count_failed_pass_past_mark`). A release
+        release's record (:meth:`_count_failed_pass_past_mark`, best effort:
+        a count that fails is one WARNING). A release
         that End or Delete took over is not this service's any more: nothing
         is written (``skipped`` / ``taken_over``). A release that never began
         (the protocol stopped before its Begin) has nothing to record on.
@@ -1151,9 +1152,22 @@ class ContainerIdleReleaseService:
             )
         ):
             if pending.get("process_stage_started") is True:
-                await self._count_failed_pass_past_mark(
-                    thread_id, reason, terminal_token=pending["terminal_token"]
-                )
+                # Best effort: an error of the count must not change this
+                # pass's outcome, nor count the pass again as a raising one.
+                try:
+                    await self._count_failed_pass_past_mark(
+                        thread_id, reason, terminal_token=pending["terminal_token"]
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(
+                        "Idle release of Session %s: the failed pass was not "
+                        "counted (%s)",
+                        thread_id,
+                        type(exc).__name__,
+                        exc_info=True,
+                    )
             return self._session_outcome(thread_id, "abandoned", reason, durations)
         if pending is not None:
             thread = await self._db.get_thread(thread_id)

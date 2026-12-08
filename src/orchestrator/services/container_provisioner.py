@@ -192,7 +192,10 @@ PINNED_K8S_MUTATION_REQUEST_TIMEOUT_SECONDS = int(
 PINNED_K8S_CREATE_FENCE_HORIZON_SECONDS = int(
     os.getenv("PINNED_K8S_CREATE_FENCE_HORIZON_SECONDS", "600")
 )
-# Bump whenever any rendered pinned PVC/ConfigMap/Pod/Service field changes.
+# Bump when a change to a rendered pinned PVC/ConfigMap/Pod/Service field must
+# refuse the replay of a create planned before it. Not every rendered field is
+# in the contract (the start-up gate's init container resources and the
+# trust-CA additions are not): a field nothing reads back needs no bump.
 # The durable fingerprint makes cross-process replay fail closed unless the
 # complete create contract is byte-for-byte equivalent; it is not a loose
 # config checksum.
@@ -4572,12 +4575,21 @@ class ContainerProvisioner:
                 ),
             )
         except Exception as e:
-            # A Session's restore Pod the cluster definitely refused is asked
-            # for again after a pause, and that give-back logs it.
+            await self._record_creation_diagnostic(
+                owner,
+                _creation_reservation,
+                e,
+                strict_stateless=strict_stateless,
+            )
+            refusal_recorded = await self._record_refused_pod_create(
+                owner, _creation_reservation, e
+            )
+            # A Session's restore Pod whose refusal was recorded is asked for
+            # again after a pause, and that give-back logs it.
             refused_restore = (
                 owner.kind == "session"
                 and _creation_reservation.get("operation_kind") == "restore"
-                and definite_admission_refusal_status(e) is not None
+                and refusal_recorded is True
             )
             logger.log(
                 logging.INFO if refused_restore else logging.ERROR,
@@ -4586,13 +4598,6 @@ class ContainerProvisioner:
                 owner.id,
                 e,
             )
-            await self._record_creation_diagnostic(
-                owner,
-                _creation_reservation,
-                e,
-                strict_stateless=strict_stateless,
-            )
-            await self._record_refused_pod_create(owner, _creation_reservation, e)
             # Once the durable reservation crosses its external-effect edge,
             # every response is potentially ambiguous.  Do not perform
             # name-based rollback or publish a failure projection here; the
@@ -20095,13 +20100,14 @@ class ContainerProvisioner:
         owner: WorkspaceOwner,
         reservation: dict[str, Any],
         exc: BaseException,
-    ) -> None:
+    ) -> bool:
         """End the wait for a late Pod create once the cluster refused it.
 
         A 403/422 Status answer means the create stored nothing, so cleanup
         need not wait out the ambiguity window; the refusal and the cluster's
-        own reason are recorded on the Pod effect. Best effort: it runs inside
-        the creation's failure handler, so it never raises there.
+        own reason are recorded on the Pod effect. True only when the refusal
+        was recorded (as ``pod.refused``). Best effort: it runs inside the
+        creation's failure handler, so it never raises there.
         """
         status = definite_admission_refusal_status(exc)
         if status is not None and owner.kind == "job":
@@ -20110,9 +20116,9 @@ class ContainerProvisioner:
             type(self._db), "record_refused_workspace_creation_pod_effect", None
         )
         if status is None or not callable(record):
-            return
+            return False
         try:
-            await record(
+            recorded = await record(
                 self._db,
                 owner.id,
                 owner_kind=("thread" if owner.kind == "session" else "job"),
@@ -20129,6 +20135,8 @@ class ContainerProvisioner:
                 owner.kind,
                 owner.id,
             )
+            return False
+        return recorded is True
 
     async def _settle_failed_job_creation(
         self,
