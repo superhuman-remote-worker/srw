@@ -156,6 +156,32 @@ def test_the_ollama_transport_is_not_meta(model_id, maker):
     assert maker_of(model_id, "default") == maker
 
 
+@pytest.mark.parametrize(
+    ("model_id", "maker"),
+    [
+        ("ollama/grok-4", "xai"),
+        ("ollama/gemma3:27b", "google"),
+        ("ollama/gpt-oss:20b", "openai"),
+        ("ollama/mistral-small3.2", "mistral"),
+        ("ollama/some-house-model", None),
+        ("ollama/llama3.3", "meta"),
+        ("llama-3.3-70b", "meta"),
+    ],
+)
+def test_the_family_family_of_gives_an_ollama_id_is_not_meta(model_id, maker):
+    # family_of reads "llama" inside "ollama": rows whose family came from
+    # it (a seed without servedModelId, the endpoint probe, discovery) must
+    # still get the maker the name says, not Meta.
+    from shared.runtime.core.model_registry import family_of
+
+    assert maker_of(model_id, family_of(model_id)) == maker
+
+
+def test_a_llama_family_trusts_a_llama_in_the_served_name():
+    assert maker_of("ollama/house", "llama", served_model_id="llama3.3:70b") == "meta"
+    assert maker_of("ollama/house", "llama", served_model_id="ollama/qwen3") == "qwen"
+
+
 def test_a_bare_o_digit_or_the_codex_prefix_is_not_openai():
     assert maker_of("neo1-chat", "default") is None
     assert maker_of("codex/gemini-3.8-flash", "default") == "google"

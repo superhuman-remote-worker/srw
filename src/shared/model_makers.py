@@ -206,6 +206,25 @@ MAKER_COLOR_KEY: dict[str, str] = {
 }
 
 
+_LLAMA = re.compile(r"(?<!o)llama", re.IGNORECASE)
+
+
+def _ollama_read_as_llama(
+    family: str | None, model_id: str | None, served_model_id: str | None
+) -> bool:
+    """Whether the family ``llama`` came only from the "llama" in "ollama".
+
+    ``family_of`` gives ``llama`` to any id containing "llama", so a model
+    Ollama serves (``ollama/grok-4``, ``ollama/gemma3``) arrives here with
+    family ``llama`` when its row's family came from that helper (a seed
+    entry without ``servedModelId``, the endpoint probe, discovery). Such a
+    family says nothing about the maker: the name decides instead.
+    """
+    if family != "llama":
+        return False
+    return not any(_LLAMA.search(name or "") for name in (served_model_id, model_id))
+
+
 def maker_of(
     model_id: str, family: str | None, served_model_id: str | None = None
 ) -> str | None:
@@ -216,7 +235,9 @@ def maker_of(
     when set, else ``model_id``.
     """
     maker = FAMILY_MAKER.get(family or "")
-    if maker is not None:
+    if maker is not None and not _ollama_read_as_llama(
+        family, model_id, served_model_id
+    ):
         return maker
     name = served_model_id or model_id or ""
     for pattern, name_maker in _NAME_MAKER:
