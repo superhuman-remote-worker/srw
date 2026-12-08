@@ -1880,7 +1880,11 @@ class UniversalAgent:
             # compaction.
             "freeze_data": None,
             "error": None,
-            "resume_after_llm_failure": _stopped_on_llm_failure(checkpoint_values),
+            # A re-delivery before the node ran keeps the pending flag; the
+            # node resets it to None once consumed, so it cannot leak into a
+            # later Resume.
+            "resume_after_llm_failure": _stopped_on_llm_failure(checkpoint_values)
+            or bool(checkpoint_values.get("resume_after_llm_failure")),
         }
         if stateless_worker:
             feedback_update["delivered_feedback_keys"] = sorted(

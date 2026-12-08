@@ -438,3 +438,25 @@ async def test_a_pinned_resume_consumes_the_llm_stop_so_a_later_resume_is_not_fo
     # Because the first Resume consumed the stop it was told about.
     assert first.get("freeze_data", "left in place") is None
     assert first.get("error", "left in place") is None
+
+
+@pytest.mark.asyncio
+async def test_a_redelivered_resume_keeps_the_pending_forced_compaction():
+    stopped = {
+        "iteration": 8,
+        "should_stop": True,
+        **LLM_FAILURE_STOPS["llm_unavailable freeze"],
+    }
+    first = await _start_update(stopped, stateless=False)
+    assert first["resume_after_llm_failure"] is True
+
+    # The runtime dies after the START update and before restore_from_feedback
+    # returns: the checkpoint holds the update, the node never ran, and the
+    # same feedback is delivered again on the pinned lane.
+    pending = {**stopped, **first}
+    assert pending["freeze_data"] is None and pending["error"] is None
+    assert pending["resume_after_llm_failure"] is True
+
+    redelivered = await _start_update(pending, stateless=False)
+
+    assert redelivered["resume_after_llm_failure"] is True
