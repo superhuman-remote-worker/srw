@@ -1354,7 +1354,9 @@ describe('the header and the input', () => {
       expect(button.tagName).toBe('BUTTON');
       expect(button.textContent).toContain('chat.header.settings');
       expect(button.textContent).toContain('tune');
-      expect(button.getAttribute('aria-label')).toBe('chat.header.settingsTooltip');
+      // Named by its visible text (label in name), and the tooltip stays a
+      // title. The browser lane checks the accessible name itself.
+      expect(button.hasAttribute('aria-label')).toBe(false);
       expect(button.getAttribute('title')).toBe('chat.header.settingsTooltip');
       const row = [...el.querySelector('.header-right')!.children];
       const more = row.findIndex((node) => node.tagName === 'APP-ICON-BUTTON');

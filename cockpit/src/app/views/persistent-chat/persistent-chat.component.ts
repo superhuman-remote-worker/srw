@@ -1281,7 +1281,10 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
           <ng-content select="[chatHeaderAction]" />
           <!-- The one visible way to the session settings, on a new session
                and a live one (the chips stay clickable too); the labelled /
-               icon-only pair of the Files buttons below. -->
+               icon-only pair of the Files buttons below. The labelled form is
+               named by its visible text (label in name: "Einstellungen" is no
+               word of "Sitzungseinstellungen"); only the icon alone carries
+               the tooltip as its aria-label. -->
           @if (settingsAction()) {
             @if (settingsIconOnly()) {
               <app-icon-button
@@ -1296,8 +1299,7 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
             } @else {
               <button type="button" class="ide-btn" data-testid="chat-header-settings"
                       (click)="openSessionSettings()"
-                      [title]="'chat.header.settingsTooltip' | transloco"
-                      [attr.aria-label]="'chat.header.settingsTooltip' | transloco">
+                      [title]="'chat.header.settingsTooltip' | transloco">
                 <app-icon size="sm" class="ide-icon">tune</app-icon>
                 {{ 'chat.header.settings' | transloco }}
               </button>

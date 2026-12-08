@@ -52,13 +52,19 @@ test.describe('the New chat screen', () => {
     await expect(legendCard(page)).toHaveCount(0);
 
     // The header's Settings button: labelled where the header has room, its
-    // tune icon alone on a phone (§ The header and the input).
+    // tune icon alone on a phone (§ The header and the input). The labelled
+    // form is named by its label (label in name); the icon alone by the
+    // tooltip.
     if (width >= 1280) {
       await expect(page.locator('button.ide-btn[data-testid="chat-header-settings"]')).toBeVisible();
       await expect(settingsButton(page)).toHaveText(/Settings|Einstellungen/);
+      await expect(settingsButton(page)).toHaveAccessibleName(/^(Settings|Einstellungen)$/);
     } else if (width <= 390) {
       await expect(page.locator('app-icon-button[data-testid="chat-header-settings"]')).toBeVisible();
       await expect(page.locator('button.ide-btn[data-testid="chat-header-settings"]')).toHaveCount(0);
+      await expect(settingsButton(page).locator('button')).toHaveAccessibleName(
+        /^(Session settings|Sitzungseinstellungen)$/,
+      );
     }
     await expect(settingsButton(page)).toHaveCount(1);
 

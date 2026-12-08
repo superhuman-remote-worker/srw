@@ -170,7 +170,10 @@ test.describe('the header and the input', () => {
     await open(page);
     await waitForCentre(page, 'legion');
     await expect(page.locator('button.ide-btn[data-testid="chat-header-settings"]')).toHaveText(/Settings/);
-    await expect(settingsButton(page)).toHaveAccessibleName('Session settings');
+    // Label in name: the labelled button is named by its visible text; its
+    // tooltip stays a title.
+    await expect(settingsButton(page)).toHaveAccessibleName('Settings');
+    await expect(settingsButton(page)).toHaveAttribute('title', 'Session settings');
     // A new chat has no status dot.
     await expect(page.locator('.chat-header .status-dot')).toHaveCount(0);
 
