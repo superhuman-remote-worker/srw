@@ -4,6 +4,7 @@ import type {LegionCentury, LegionRead, LegionUnit} from '../../core/models/legi
 import {
   FIELD_GAP_PX,
   NINTH_FRAME_MIN_PX,
+  cardAnchor,
   foldLegion,
   frameDots,
   frameHeight,
@@ -237,6 +238,43 @@ describe('foldLegion on the full view', () => {
     expect(layout.allProjects).toBe(false);
     expect(layout.frames[0].units).toHaveLength(9);
     expect(layout.frames[0].plus).toBe(5);
+  });
+
+  it('stands a frame with its list open across the field, in a row of its own', () => {
+    // Projects 01–07 by name; 02 is open: 01 alone, 02 wide, then 03 04 05, 06 07.
+    const layout = foldLegion(Number.POSITIVE_INFINITY, 604, frames(7), {mode: 'full', wide: new Set(['p-Project 02'])});
+    expect(layout.frames.map((f) => [f.key.slice(-2), f.column, f.wide])).toEqual([
+      ['01', 0, false],
+      ['02', 0, true],
+      ['03', 0, false],
+      ['04', 1, false],
+      ['05', 2, false],
+      ['06', 0, false],
+      ['07', 1, false],
+    ]);
+    // Four rows of frames (nine dots and +5: two dot rows; the wide frame's
+    // list is not measured) and three gaps.
+    expect(layout.heightPx).toBe(4 * frameHeight(true, 2) + 3 * FIELD_GAP_PX);
+  });
+
+  it('ignores wide frames on the landing', () => {
+    const layout = foldLegion(Number.POSITIVE_INFINITY, 604, frames(4), {wide: new Set(['p-Project 02'])});
+    expect(layout.frames.map((f) => [f.column, f.wide])).toEqual([[0, false], [1, false], [2, false], [0, false]]);
+  });
+});
+
+describe('cardAnchor', () => {
+  it.each([
+    [{column: 0, wide: false}, 3, 'start'],
+    [{column: 1, wide: false}, 3, 'middle'],
+    [{column: 2, wide: false}, 3, 'end'],
+    [{column: 1, wide: false}, 2, 'end'],
+    [{column: 0, wide: false}, 1, 'start'],
+    [{column: 0, wide: true}, 3, 'middle'],
+    [{column: 0, wide: true}, 2, 'middle'],
+    [{column: 0, wide: true}, 1, 'start'],
+  ] as const)('anchors %o in %i columns at the %s', (frame, columns, anchor) => {
+    expect(cardAnchor(frame, columns)).toBe(anchor);
   });
 });
 

@@ -73,8 +73,13 @@ export interface LegionFrameView {
   plus: number;
   dotRows: number;
   heightPx: number;
-  /** The frame's column in the field, from 0. */
+  /** The frame's column in the field, from 0 (0 for a wide frame). */
   column: number;
+  /**
+   * The frame stands across the whole field, in a row of its own: the full
+   * view's frame with its list open. Never on the landing.
+   */
+  wide: boolean;
 }
 
 export interface LegionLayout {
@@ -99,6 +104,11 @@ export interface LegionFoldOptions {
   phone?: boolean;
   /** Frames in all (`projects_total`), including those the server cut. */
   projectsTotal?: number;
+  /**
+   * The full view only: keys of the frames that stand across the whole field
+   * (their list is open). The landing ignores it.
+   */
+  wide?: ReadonlySet<string>;
 }
 
 /** The height of one frame with these rows. */
@@ -149,24 +159,38 @@ function arrange(
   allProjects: boolean,
   dotRowCap: number,
   grid: FramesPerRow,
+  wide: ReadonlySet<string> = new Set(),
 ): LegionLayout {
-  const frames: LegionFrameView[] = placeCenturies(kept).map((century, i) => {
+  // Frames flow into rows of `grid.columns`; a wide frame closes the row
+  // before it and stands alone in its own, as the field's CSS grid places it.
+  const rows: number[][] = [];
+  let row: number[] = [];
+  const place = (heightPx: number, alone = false): number => {
+    if (alone && row.length > 0) {
+      rows.push(row);
+      row = [];
+    }
+    const column = row.length;
+    row.push(heightPx);
+    if (alone || row.length === grid.columns) {
+      rows.push(row);
+      row = [];
+    }
+    return column;
+  };
+  const frames: LegionFrameView[] = placeCenturies(kept).map((century) => {
+    const key = centuryKey(century);
     const dots = frameDots(century, dotRowCap);
-    return {
-      key: centuryKey(century),
-      century,
-      ...dots,
-      heightPx: frameHeight(century.officer !== null, dots.dotRows),
-      column: i % grid.columns,
-    };
+    const heightPx = frameHeight(century.officer !== null, dots.dotRows);
+    const isWide = wide.has(key);
+    return {key, century, ...dots, heightPx, column: place(heightPx, isWide), wide: isWide};
   });
-  const heights = frames.map((frame) => frame.heightPx);
-  if (allProjects) heights.push(NINTH_FRAME_MIN_PX);
+  const allProjectsColumn = allProjects ? place(NINTH_FRAME_MIN_PX) : 0;
+  if (row.length > 0) rows.push(row);
   let heightPx = 0;
-  for (let row = 0; row * grid.columns < heights.length; row++) {
-    heightPx += Math.max(...heights.slice(row * grid.columns, (row + 1) * grid.columns));
-    if (row > 0) heightPx += FIELD_GAP_PX;
-  }
+  rows.forEach((heights, i) => {
+    heightPx += Math.max(...heights) + (i > 0 ? FIELD_GAP_PX : 0);
+  });
   return {
     visible: true,
     empty: false,
@@ -175,9 +199,24 @@ function arrange(
     dotRowCap,
     frames,
     allProjects,
-    allProjectsColumn: frames.length % grid.columns,
+    allProjectsColumn,
     heightPx,
   };
+}
+
+/**
+ * Where a dot's card is anchored: at the dot's left edge in the first
+ * column, at its right edge in the last, centred between, so the card stays
+ * over the field. A wide frame draws its dots in the middle of the field:
+ * centred, unless the field is a single column.
+ */
+export function cardAnchor(
+  frame: Pick<LegionFrameView, 'column' | 'wide'>,
+  columns: number,
+): 'start' | 'middle' | 'end' {
+  if (frame.wide) return columns > 1 ? 'middle' : 'start';
+  if (frame.column === 0) return 'start';
+  return frame.column === columns - 1 ? 'end' : 'middle';
 }
 
 /**
@@ -212,7 +251,8 @@ export function foldLegion(
     };
   }
   if (options.mode === 'full') {
-    return arrange(centuries, false, Number.POSITIVE_INFINITY, grid);
+    // A wide frame's list is not measured: `heightPx` counts its dots only.
+    return arrange(centuries, false, Number.POSITIVE_INFINITY, grid, options.wide);
   }
 
   const total = Math.max(options.projectsTotal ?? 0, centuries.length);

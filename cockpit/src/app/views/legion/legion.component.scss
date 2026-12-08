@@ -73,6 +73,30 @@
   padding-inline: 9px;
 }
 
+// The frame's grid row: its name, the officer's row and the dots.
+.frame-row {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+// The full view: a frame whose list is open stands across the whole field.
+.frame--wide {
+  grid-column: 1 / -1;
+}
+
+// The page's frameExtra (the full view's counts, List toggle and list): out
+// of the grid row, and above the touch target so its controls take a tap.
+.frame-extra {
+  position: relative;
+  z-index: 2;
+  align-self: stretch;
+  min-width: 0;
+}
+
 .frame-name {
   max-width: 100%;
   color: var(--text-secondary);
@@ -177,7 +201,8 @@
 }
 
 // On a touch screen the whole frame is the target (a dot is small for a
-// finger); keyboard and screen-reader users keep the grid underneath.
+// finger); keyboard and screen-reader users keep the grid underneath. The
+// frame's extra stands above it (z-index 2).
 .frame-target {
   position: absolute;
   inset: 0;

@@ -1,6 +1,6 @@
 import {afterEach, beforeAll, describe, expect, it} from 'vitest';
 import {readFileSync} from 'node:fs';
-import {signal, ɵresolveComponentResources} from '@angular/core';
+import {Component, TemplateRef, ViewChild, signal, ɵresolveComponentResources} from '@angular/core';
 import {ComponentFixture, TestBed} from '@angular/core/testing';
 import {provideRouter} from '@angular/router';
 import {TranslocoService, TranslocoTestingModule} from '@jsverse/transloco';
@@ -8,10 +8,25 @@ import en from '../../../assets/i18n/en.json';
 import fixture from '../../core/models/fixtures/legion.json';
 import type {LegionCentury, LegionRead} from '../../core/models/legion.model';
 import {ViewportService} from '../../core/services/viewport.service';
-import {LegionComponent} from './legion.component';
+import {LegionComponent, type LegionFrameContext} from './legion.component';
 import {LegionLegendComponent} from './legion-legend.component';
 
 const READ = fixture as unknown as LegionRead;
+
+/** A page's frameExtra: a line with the frame's key and name, and a button. */
+@Component({
+  selector: 'app-extra-host',
+  standalone: true,
+  template: `
+    <ng-template #extra let-century let-key="key">
+      <span class="test-extra">{{ key }} {{ century.project_name }}</span>
+      <button type="button" class="test-toggle">List</button>
+    </ng-template>
+  `,
+})
+class ExtraHost {
+  @ViewChild('extra', {static: true}) extra!: TemplateRef<LegionFrameContext>;
+}
 const PLATFORM = '22222222-2222-4222-8222-000000000001';
 const RESEARCH = '22222222-2222-4222-8222-000000000002';
 const OPS = '22222222-2222-4222-8222-000000000003';
@@ -45,7 +60,7 @@ describe('LegionComponent', () => {
 
   async function mount(
     inputs: Record<string, unknown>,
-    opts: {phone?: boolean; width?: number} = {},
+    opts: {phone?: boolean; width?: number; extra?: boolean} = {},
   ): Promise<ComponentFixture<LegionComponent>> {
     for (const component of [LegionComponent, LegionLegendComponent]) {
       TestBed.overrideComponent(component, {set: {styleUrl: undefined, styleUrls: []}});
@@ -63,6 +78,12 @@ describe('LegionComponent', () => {
     const transloco = TestBed.inject(TranslocoService);
     transloco.setTranslation(en, 'en');
     transloco.setActiveLang('en');
+    if (opts.extra) {
+      // A frameExtra template, as the full view's page passes one.
+      const host = TestBed.createComponent(ExtraHost);
+      host.detectChanges();
+      inputs = {...inputs, frameExtra: host.componentInstance.extra};
+    }
     const fix = TestBed.createComponent(LegionComponent);
     // Assigned rather than setInput(): this vitest pipeline drops signal-input
     // metadata. A value that is already a signal stays one, so a spec can move it.
@@ -100,9 +121,11 @@ describe('LegionComponent', () => {
 
     it("names another user's personal project with its owner", async () => {
       const fix = await mount({read: READ});
-      const bob = frame(fix, '22222222-2222-4222-8222-000000000004');
-      expect(bob.getAttribute('aria-label')).toBe("Bob's Project, Bob's personal project");
-      expect(frame(fix, PLATFORM).getAttribute('aria-label')).toBe('Platform');
+      const row = (key: string) => frame(fix, key).querySelector('[role="row"]')!;
+      expect(row('22222222-2222-4222-8222-000000000004').getAttribute('aria-label')).toBe(
+        "Bob's Project, Bob's personal project",
+      );
+      expect(row(PLATFORM).getAttribute('aria-label')).toBe('Platform');
     });
 
     it('puts the officer alone in the first row, and no empty slot without one', async () => {
@@ -186,7 +209,7 @@ describe('LegionComponent', () => {
 
     it('draws eight frames and "All projects" from ten projects, and no ninth frame below that', async () => {
       const many = await mount({read: crowded()});
-      expect(root(many).querySelectorAll('.frame[role="row"]')).toHaveLength(8);
+      expect(root(many).querySelectorAll('.frame-row[role="row"]')).toHaveLength(8);
       const all = cell(many, 'all');
       expect(text(all)).toBe('All projects');
       expect(all.getAttribute('href')).toBe('/legion');
@@ -198,7 +221,7 @@ describe('LegionComponent', () => {
 
     it('draws every frame on the full view, with no ninth frame', async () => {
       const fix = await mount({read: crowded(), mode: 'full', roomPx: 10});
-      expect(root(fix).querySelectorAll('.frame[role="row"]')).toHaveLength(8);
+      expect(root(fix).querySelectorAll('.frame-row[role="row"]')).toHaveLength(8);
       expect(root(fix).querySelector('[data-cell="all"]')).toBeNull();
     });
 
@@ -219,6 +242,72 @@ describe('LegionComponent', () => {
       fix.componentInstance.frameListRequested.subscribe((key) => asked.push(key));
       frame(fix, 'none').querySelector<HTMLButtonElement>('.frame-target')!.click();
       expect(asked).toEqual(['none']);
+    });
+  });
+
+  describe("the frame's extra (the full view's counts, List toggle and list)", () => {
+    function withExtra(inputs: Record<string, unknown> = {}): Promise<ComponentFixture<LegionComponent>> {
+      return mount({read: READ, mode: 'full', ...inputs}, {extra: true});
+    }
+
+    it('draws in every frame box, outside its grid row, with the frame as its context', async () => {
+      const fix = await withExtra();
+      const platform = frame(fix, PLATFORM);
+      const extra = platform.querySelector('[data-legion-extra]')!;
+      expect(text(extra.querySelector('.test-extra'))).toBe(`${PLATFORM} Platform`);
+      expect(extra.closest('[role="row"]')).toBeNull();
+      expect(extra.closest('[role="gridcell"]')).toBeNull();
+      expect(platform.querySelector('[role="row"]')!.contains(extra)).toBe(false);
+      expect(root(fix).querySelectorAll('[data-legion-extra]')).toHaveLength(READ.centuries.length);
+    });
+
+    it('keeps the grid one tab stop, and leaves the keys pressed in the extra alone', async () => {
+      const fix = await withExtra();
+      const tabStops = [...root(fix).querySelectorAll('[role="grid"] [tabindex="0"]')];
+      expect(tabStops).toHaveLength(1);
+      const toggle = frame(fix, PLATFORM).querySelector<HTMLButtonElement>('.test-toggle')!;
+      toggle.focus();
+      for (const key of ['ArrowRight', 'ArrowDown', 'Home', 'End']) {
+        const event = new KeyboardEvent('keydown', {key, bubbles: true, cancelable: true});
+        toggle.dispatchEvent(event);
+        fix.detectChanges();
+        expect(event.defaultPrevented, key).toBe(false);
+        expect(document.activeElement, key).toBe(toggle);
+      }
+    });
+
+    it('closes the card when the focus moves from a dot to the extra', async () => {
+      const fix = await withExtra();
+      const dot = cell(fix, 'u:job:00000003-0000-4000-8000-000000000001');
+      dot.focus();
+      dot.dispatchEvent(new FocusEvent('focusin', {bubbles: true}));
+      fix.detectChanges();
+      expect(root(fix).querySelector('.card')).not.toBeNull();
+      const toggle = frame(fix, PLATFORM).querySelector<HTMLButtonElement>('.test-toggle')!;
+      dot.dispatchEvent(new FocusEvent('focusout', {bubbles: true, relatedTarget: toggle}));
+      toggle.dispatchEvent(new FocusEvent('focusin', {bubbles: true}));
+      fix.detectChanges();
+      expect(root(fix).querySelector('.card')).toBeNull();
+    });
+
+    it('stands beside the touch target, not under it, and above it in the stylesheet', async () => {
+      const fix = await withExtra({touchFrames: true});
+      const platform = frame(fix, PLATFORM);
+      const target = platform.querySelector('.frame-target')!;
+      const extra = platform.querySelector('[data-legion-extra]')!;
+      expect(target.contains(extra)).toBe(false);
+      const scss = readFileSync('src/app/views/legion/legion.component.scss', 'utf8');
+      const zIndex = (selector: string) =>
+        Number(new RegExp(`\\n${selector.replace('.', '\\.')} \\{[^}]*z-index: (\\d+)`).exec(scss)?.[1]);
+      expect(zIndex('.frame-extra')).toBeGreaterThan(zIndex('.frame-target'));
+    });
+
+    it('stands the frames named in wideFrames across the field', async () => {
+      const fix = await withExtra({wideFrames: [PLATFORM]});
+      expect(frame(fix, PLATFORM).classList.contains('frame--wide')).toBe(true);
+      expect(frame(fix, 'none').classList.contains('frame--wide')).toBe(false);
+      const layout = fix.componentInstance.layout();
+      expect(layout.frames.find((f) => f.key === PLATFORM)).toMatchObject({wide: true, column: 0});
     });
   });
 

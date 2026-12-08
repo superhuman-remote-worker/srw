@@ -21,7 +21,7 @@ import {RouterLink} from '@angular/router';
 import {TranslocoPipe, TranslocoService} from '@jsverse/transloco';
 import {isRinged, type LegionCentury, type LegionRead} from '../../core/models/legion.model';
 import {ViewportService} from '../../core/services/viewport.service';
-import {foldLegion, type LegionFrameView, type LegionLayout, type LegionMode} from './legion-fold';
+import {cardAnchor, foldLegion, type LegionFrameView, type LegionLayout, type LegionMode} from './legion-fold';
 import {
   ALL_PROJECTS_CELL,
   frameLegionTarget,
@@ -75,6 +75,8 @@ interface FrameView {
   label: string;
   /** The full view at this frame: `+N`, and the frame tapped on a touch screen. */
   legion: LegionTarget;
+  /** Where its dots' cards are anchored (`cardAnchor`). */
+  anchor: 'start' | 'middle' | 'end';
   officer: DotView | null;
   units: DotView[];
 }
@@ -95,8 +97,9 @@ let nextLegionId = 0;
  * `roomPx` (the landing's measured height for the field; null = no limit),
  * `touchFrames` (the frame is the touch target; null follows
  * `(pointer: coarse)`), `frameExtra` (a template drawn at the foot of each
- * frame: the full view's counts and List toggle). The width is measured here,
- * on the host, with a `ResizeObserver`.
+ * frame, outside its grid row: the full view's counts, List toggle and list),
+ * `wideFrames` (the full view: frames drawn across the whole field, for their
+ * open list). The width is measured here, on the host, with a `ResizeObserver`.
  */
 @Component({
   selector: 'app-legion',
@@ -128,7 +131,10 @@ let nextLegionId = 0;
                [style.grid-template-columns]="gridColumns()"
                (keydown)="onKeydown($event)" (focusin)="onFocusIn($event)" (focusout)="onFocusOut($event)">
             @for (view of frames(); track view.frame.key) {
-              <div class="frame" role="row" [attr.aria-label]="view.label" [attr.data-frame]="view.frame.key">
+              <!-- The frame's box holds its grid row and, apart from the row,
+                   the page's frameExtra (the full view's counts, List toggle
+                   and list): those are no cells of the grid. -->
+              <div class="frame" [class.frame--wide]="view.frame.wide" [attr.data-frame]="view.frame.key">
                 @if (frameIsTarget()) {
                   @if (mode() === 'full') {
                     <button type="button" class="frame-target" tabindex="-1" aria-hidden="true"
@@ -139,47 +145,51 @@ let nextLegionId = 0;
                        [queryParams]="view.legion.queryParams"></a>
                   }
                 }
-                <div class="frame-name" role="none" [attr.title]="view.label !== view.name ? view.label : null">
-                  @if (view.frame.century.project_id; as projectId) {
-                    <span role="gridcell" class="name-cell">
-                      <a class="name-link" [attr.data-cell]="nameCellOf(view.frame.key)"
-                         [attr.tabindex]="tabIndex(nameCellOf(view.frame.key))"
-                         [routerLink]="['/projects', projectId]">{{ view.name }}</a>
-                    </span>
-                  } @else {
-                    <span class="name-text">{{ view.name }}</span>
+                <div class="frame-row" role="row" [attr.aria-label]="view.label">
+                  <div class="frame-name" role="none" [attr.title]="view.label !== view.name ? view.label : null">
+                    @if (view.frame.century.project_id; as projectId) {
+                      <span role="gridcell" class="name-cell">
+                        <a class="name-link" [attr.data-cell]="nameCellOf(view.frame.key)"
+                           [attr.tabindex]="tabIndex(nameCellOf(view.frame.key))"
+                           [routerLink]="['/projects', projectId]">{{ view.name }}</a>
+                      </span>
+                    } @else {
+                      <span class="name-text">{{ view.name }}</span>
+                    }
+                  </div>
+                  @if (view.officer; as officer) {
+                    <div class="officer-row" role="none">
+                      <ng-container *ngTemplateOutlet="dotCell; context: {$implicit: officer, anchor: view.anchor}" />
+                    </div>
+                  }
+                  @if (view.frame.dotRows > 0) {
+                    <div class="dots" role="none">
+                      @for (dot of view.units; track dot.cell) {
+                        <ng-container *ngTemplateOutlet="dotCell; context: {$implicit: dot, anchor: view.anchor}" />
+                      }
+                      @if (view.frame.plus > 0) {
+                        <span role="gridcell" class="cell">
+                          @if (mode() === 'full') {
+                            <button type="button" class="plus" [attr.data-cell]="plusCellOf(view.frame.key)"
+                                    [attr.tabindex]="tabIndex(plusCellOf(view.frame.key))"
+                                    [attr.aria-label]="'legion.moreLabel' | transloco: {count: view.frame.plus, project: view.name}"
+                                    (click)="frameListRequested.emit(view.frame.key)">+{{ view.frame.plus }}</button>
+                          } @else {
+                            <a class="plus" [attr.data-cell]="plusCellOf(view.frame.key)"
+                               [attr.tabindex]="tabIndex(plusCellOf(view.frame.key))"
+                               [attr.aria-label]="'legion.moreLabel' | transloco: {count: view.frame.plus, project: view.name}"
+                               [routerLink]="view.legion.commands"
+                               [queryParams]="view.legion.queryParams">+{{ view.frame.plus }}</a>
+                          }
+                        </span>
+                      }
+                    </div>
                   }
                 </div>
-                @if (view.officer; as officer) {
-                  <div class="officer-row" role="none">
-                    <ng-container *ngTemplateOutlet="dotCell; context: {$implicit: officer, column: view.frame.column}" />
-                  </div>
-                }
-                @if (view.frame.dotRows > 0) {
-                  <div class="dots" role="none">
-                    @for (dot of view.units; track dot.cell) {
-                      <ng-container *ngTemplateOutlet="dotCell; context: {$implicit: dot, column: view.frame.column}" />
-                    }
-                    @if (view.frame.plus > 0) {
-                      <span role="gridcell" class="cell">
-                        @if (mode() === 'full') {
-                          <button type="button" class="plus" [attr.data-cell]="plusCellOf(view.frame.key)"
-                                  [attr.tabindex]="tabIndex(plusCellOf(view.frame.key))"
-                                  [attr.aria-label]="'legion.moreLabel' | transloco: {count: view.frame.plus, project: view.name}"
-                                  (click)="frameListRequested.emit(view.frame.key)">+{{ view.frame.plus }}</button>
-                        } @else {
-                          <a class="plus" [attr.data-cell]="plusCellOf(view.frame.key)"
-                             [attr.tabindex]="tabIndex(plusCellOf(view.frame.key))"
-                             [attr.aria-label]="'legion.moreLabel' | transloco: {count: view.frame.plus, project: view.name}"
-                             [routerLink]="view.legion.commands"
-                             [queryParams]="view.legion.queryParams">+{{ view.frame.plus }}</a>
-                        }
-                      </span>
-                    }
-                  </div>
-                }
                 @if (frameExtra(); as extra) {
-                  <ng-container *ngTemplateOutlet="extra; context: {$implicit: view.frame.century, key: view.frame.key}" />
+                  <div class="frame-extra" data-legion-extra>
+                    <ng-container *ngTemplateOutlet="extra; context: {$implicit: view.frame.century, key: view.frame.key}" />
+                  </div>
                 }
               </div>
             }
@@ -201,7 +211,7 @@ let nextLegionId = 0;
       </div>
     }
 
-    <ng-template #dotCell let-dot let-column="column">
+    <ng-template #dotCell let-dot let-anchor="anchor">
       <span role="gridcell" class="cell" (mouseenter)="onHover(dot.cell)" (mouseleave)="onHoverEnd(dot.cell)">
         <a class="dot-link" [attr.data-cell]="dot.cell" [attr.tabindex]="tabIndex(dot.cell)"
            [attr.aria-label]="dot.label" [routerLink]="dot.target.commands" [queryParams]="dot.target.queryParams">
@@ -211,8 +221,8 @@ let nextLegionId = 0;
           }
         </a>
         @if (cardCell() === dot.cell) {
-          <span class="card" aria-hidden="true" [class.card--start]="column === 0"
-                [class.card--end]="column > 0 && column === layout().columns - 1">
+          <span class="card" aria-hidden="true" [class.card--start]="anchor === 'start'"
+                [class.card--end]="anchor === 'end'">
             <span class="card-title">{{ dot.card.title }}</span>
             <span class="card-line">{{ dot.meta }}</span>
             <span class="card-line">{{ dot.card.words }}</span>
@@ -239,8 +249,14 @@ export class LegionComponent {
   roomPx = input<number | null>(null);
   /** The frame is the touch target; null follows `(pointer: coarse)`. */
   touchFrames = input<boolean | null>(null);
-  /** Drawn at the foot of each frame (the full view's counts and List toggle). */
+  /**
+   * Drawn at the foot of each frame (the full view's counts, List toggle and
+   * list). It stands outside the frame's grid row, above the touch target,
+   * and the grid's keys leave it alone: its controls are ordinary tab stops.
+   */
   frameExtra = input<TemplateRef<LegionFrameContext> | null>(null);
+  /** The full view: keys of the frames drawn across the whole field (an open list). */
+  wideFrames = input<readonly string[]>([]);
 
   /** Whether the legion is on screen (false once it folded away). */
   readonly shownChange = output<boolean>();
@@ -268,6 +284,7 @@ export class LegionComponent {
       mode: this.mode(),
       phone: this.phone(),
       projectsTotal: read.projects_total,
+      wide: new Set(this.wideFrames()),
     });
   });
 
@@ -281,6 +298,7 @@ export class LegionComponent {
     const read = this.read();
     const t = this.t;
     const locale = this.transloco.getActiveLang();
+    const columns = this.layout().columns;
     return this.layout().frames.map((frame) => {
       const name = frameName(frame.century, t);
       const officer = frame.century.officer;
@@ -304,6 +322,7 @@ export class LegionComponent {
           ? t('legion.personalOf', {project: name, owner: frame.century.owner_name})
           : name,
         legion: frameLegionTarget(frame.century),
+        anchor: cardAnchor(frame, columns),
         officer: officerDot,
         units: frame.units.map((unit) => {
           const card = unitCard(unit, read, t, locale);
@@ -416,6 +435,11 @@ export class LegionComponent {
   }
 
   protected onKeydown(event: KeyboardEvent): void {
+    // The grid's keys act on its cells only. A key pressed in the frame's
+    // extra (the full view's List toggle, its list) or on the touch target
+    // keeps its own meaning; the document's Escape still closes a card.
+    const from = this.cellOf(event.target);
+    if (from === null) return;
     if (event.key === 'Escape') {
       const open = this.cardCell();
       if (open !== null) {
@@ -428,8 +452,6 @@ export class LegionComponent {
     // keys alone. Ctrl (or ⌘) counts only with Home and End.
     const arrow = event.key.startsWith('Arrow');
     if (event.altKey || event.shiftKey || (arrow && (event.ctrlKey || event.metaKey))) return;
-    const from = this.cellOf(event.target) ?? this.tabCell();
-    if (from === null) return;
     const next = moveInGrid(this.rows(), from, event.key, event.ctrlKey || event.metaKey);
     if (next === null) return;
     event.preventDefault();
@@ -454,7 +476,9 @@ export class LegionComponent {
   protected onFocusOut(event: FocusEvent): void {
     const next = event.relatedTarget as Node | null;
     const field = event.currentTarget as HTMLElement | null;
-    if (next && field?.contains(next)) return;
+    // Still on a cell of the field. Focus moving to a frame's extra (its List
+    // toggle) leaves the grid: the card goes.
+    if (next && field?.contains(next) && this.cellOf(next) !== null) return;
     this.focusCell.set(null);
     this.dismissedCell.set(null);
     if (next) {
