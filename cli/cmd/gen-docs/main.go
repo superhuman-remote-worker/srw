@@ -52,6 +52,13 @@ var environment = []struct{ name, meaning string }{
 	{"SRW_CONFIG", "Absolute path of the config file, in place of ~/.config/srw/config.yaml. credentials.yaml is read beside it"},
 	{"XDG_CONFIG_HOME", "When it is an absolute path, the config directory is $XDG_CONFIG_HOME/srw"},
 	{"HTTPS_PROXY", "Proxy for requests to the API. NO_PROXY lists the hosts that bypass it"},
+	// The colour of srw legion. The test below does not see these names.
+	{"NO_COLOR", "Any value but empty: srw legion prints no colour"},
+	{"FORCE_COLOR", "Any value but empty: srw legion prints colour also into a pipe or a file, unless NO_COLOR is set"},
+	{"CLICOLOR_FORCE", "Any value but empty or 0: as FORCE_COLOR"},
+	{"COLORTERM", "truecolor or 24bit: srw legion uses 24-bit colour"},
+	{"TERM", "dumb: srw legion prints no colour. A name with 256color: 256 colours. Otherwise, without COLORTERM or WT_SESSION, 16 colours"},
+	{"WT_SESSION", "Set by Windows Terminal: srw legion uses 24-bit colour. In a Windows console without it, the legion's dots are letters"},
 }
 
 func write(w io.Writer) error {

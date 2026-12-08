@@ -40,6 +40,14 @@ type App struct {
 	// StdoutIsTerminal says whether a person reads the output. It decides
 	// presentation only (short ids), never the format.
 	StdoutIsTerminal bool
+	// TerminalWidth is the width in columns of the terminal stdout writes
+	// to; 0 when stdout is not a terminal or its width is unknown. Like
+	// StdoutIsTerminal it decides presentation only.
+	TerminalWidth int
+	// EnableColor prepares stdout for colour escapes and says whether it
+	// shows them: a Windows console must be switched to them first. nil
+	// needs nothing (tests).
+	EnableColor func() bool
 	// ReadSecret reads a line without echoing it.
 	ReadSecret func(prompt string) (string, error)
 
@@ -71,11 +79,20 @@ type App struct {
 // Main runs srw with the process's own streams and returns the exit code.
 func Main() int {
 	home, _ := os.UserHomeDir()
+	stdoutIsTerminal := term.IsTerminal(int(os.Stdout.Fd()))
+	width := 0
+	if stdoutIsTerminal {
+		if columns, _, err := term.GetSize(int(os.Stdout.Fd())); err == nil {
+			width = columns
+		}
+	}
 	app := &App{
 		In: os.Stdin, Out: os.Stdout, Err: os.Stderr,
 		Getenv: os.Getenv, Home: home, Now: time.Now,
 		StdinIsTerminal:  term.IsTerminal(int(os.Stdin.Fd())),
-		StdoutIsTerminal: term.IsTerminal(int(os.Stdout.Fd())),
+		StdoutIsTerminal: stdoutIsTerminal,
+		TerminalWidth:    width,
+		EnableColor:      func() bool { return enableVirtualTerminal(os.Stdout.Fd()) },
 		ReadSecret:       readSecret,
 		Version:          buildinfo.Version, Commit: buildinfo.Commit,
 	}
@@ -166,6 +183,7 @@ func (a *App) Root() *cobra.Command {
 		a.cpCommand(),
 		a.recordCommand(),
 		a.memoryCommand(),
+		a.legionCommand(),
 	)
 	root.AddCommand(a.lifecycleCommands()...)
 	return root

@@ -69,6 +69,10 @@ var (
 	ProjectPersonalMemory = Route{"PUT", "/api/projects/{project_id}/personal-memory", "memory:write"}
 	MemoryReview          = Route{"POST", "/api/persistent/threads/{thread_id}/memory-review", "memory:write"}
 	MemoryReviewStatus    = Route{"GET", "/api/persistent/threads/{thread_id}/memory-review/{request_id}", "memory:read"}
+
+	// Legion is the caller's legion; the server shows sessions only to a
+	// token that also has chat:read.
+	Legion = Route{"GET", "/api/me/legion", "jobs:read"}
 )
 
 // All is every route above.
@@ -83,4 +87,5 @@ var All = []Route{
 	SessionList, SessionRunRecord, ProjectRunRecords,
 	MemoryGet, MemoryEdits, MemoryHistory, MemoryVersion, MemoryRestore, MemoryPause, MemoryClear,
 	ProjectPersonalMemory, MemoryReview, MemoryReviewStatus,
+	Legion,
 }
