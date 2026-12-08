@@ -202,7 +202,11 @@ dot means that it is working or waiting for you. Point at a dot to see what
 it is, and click it to open it; from the keyboard, the legion is one Tab stop
 and the arrow keys move between the dots. On a touch screen, tap a frame to
 see its work as a list. The round **i** button at the top right names the
-colours.
+colours. Until you have work, it says "No one in the field yet. Your
+sessions, jobs and automations fall in here." with a link, **Set up an
+automation**. An administrator on **All data**, the default, sees everyone's
+jobs, automations and officers there, not only those of their own projects;
+**Only my data** narrows it to what a member sees.
 
 A frame shows a few dots and counts the rest as **+N**, and when not every
 project fits, the last frame reads **All projects**. Both open the whole

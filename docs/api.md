@@ -308,11 +308,13 @@ send `"expert_id": null` with the new `expert`.
 ## Your legion
 
 `GET /api/me/legion` returns in one read what the Cockpit's legion and
-`srw legion` draw, grouped by project: the jobs that have not finished, the
-automations, the project officers, and the sessions that are in a turn or
-wait for you, or whose last turn ended within 24 hours, unless you ended the
-session. The token needs `jobs:read`. Sessions are included only when it
-also has `chat:read`.
+`srw legion` draw, grouped by project: the top-level jobs that have not
+finished, the automations, the project officers, and the sessions that are
+in a turn or wait for you, or whose last turn ended within 24 hours, unless
+you ended the session. Sub-jobs are left out, and so are jobs whose `origin`
+is `bench` or `lifecycle`. A job that an automation started is no unit of
+its own: it is the automation's. The token needs `jobs:read`. Sessions are
+included only when it also has `chat:read`.
 
 It holds the jobs and automations that you own or that belong to a project
 you are a member of, in any role, your own sessions, and the officers of your
@@ -335,9 +337,10 @@ The answer:
   `by_state` of the units not listed). Projects with work that is running or
   waiting for you come first, then the most recently active.
 - Each unit has `kind` (`job`, `automation` or `session`), `id`, `title`,
-  `state`, `detail`, `model` and `since`. A job or session adds `workspace`
-  (`asleep`, `waking`, `releasing`, `held` or `null`); an automation adds
-  `next_run_at`, `last_status` and `job_id`, its running job. An officer has
+  `state`, `detail`, `model`, `since` and `workspace` (`asleep`, `waking`,
+  `releasing`, `held` or `null`); an automation's is that of its running
+  job, or `null` when none runs. An automation adds `next_run_at`,
+  `last_status` and `job_id`, its running job. An officer has
   `thread_id`, `state`, `detail`, `model`, `since`, `next_wake_at` and
   `can_open_session`.
 - `state` is one of `working`, `waiting` (for you: a review, a reply, an
