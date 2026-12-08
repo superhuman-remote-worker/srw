@@ -29,7 +29,9 @@ every check passed):
              projects:write; an MCP token is not scope-checked
   objects    a Project is created and deleted from a manifest; the lists of
              experts, projects, connectors and sessions; a stored lookup by
-             name; export, and apply of the export without a change
+             name; export, and apply of the export without a change; the
+             legion as a grid and as the read, for a member and for the
+             admin with and without --mine
   job-admin  run --autonomy full --wait (0); get, describe, logs, files, cp
   job-user   run with the applied expert and default autonomy; logs -f; wait
              (10); approve; wait (0)
@@ -69,7 +71,7 @@ LOCAL_CONFIRMATION = "LOCAL-K3D-DISPOSABLE"
 PHASES = {
     "identity": "whoami and version, as the admin and as the ordinary user",
     "scopes": "what each token scope may and may not do with manifests",
-    "objects": "a project from a manifest, the lists, lookups by name, export",
+    "objects": "a project from a manifest, the lists, lookups by name, export, legion",
     "job-admin": "run --wait with full autonomy, then read the job back",
     "job-user": "run with default autonomy, follow, wait, approve",
     "lifecycle": "pause, resume, cancel and delete a job",
@@ -457,6 +459,40 @@ class Gate:
             "delete the template by name",
             s("u_write", "delete", "wt", f"{gid}-ws", "--account", "--yes"),
             0,
+        )
+        # The legion: the user may have no unit at this point, so the grid
+        # is checked by its exit code and the read by its shape.
+        c("legion draws the grid", s("u_read", "legion"), 0)
+        c(
+            "legion -o json prints the read",
+            s("u_read", "legion", "-o", "json"),
+            0,
+            '"totals": {',
+            '"view": "mine"',
+        )
+        c(
+            "the admin's legion is all data",
+            s("a_admin", "legion", "-o", "json"),
+            0,
+            '"view": "all"',
+        )
+        c(
+            "legion --mine narrows the admin",
+            s("a_admin", "legion", "--mine", "-o", "json"),
+            0,
+            '"view": "mine"',
+        )
+        c(
+            "an admin's token without the admin scope is a member",
+            s("a_scoped", "legion", "-o", "json"),
+            0,
+            '"view": "mine"',
+        )
+        c(
+            "legion has no name output",
+            s("u_read", "legion", "-o", "name"),
+            2,
+            "this command has no name output",
         )
 
     def run_job(self, token: str, task: str, *extra: str) -> str:
