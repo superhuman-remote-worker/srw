@@ -8,6 +8,7 @@ import json
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from orchestrator.database.job_end_snapshot_hold import STALE_CAPTURE_SECONDS
 from orchestrator.services.vm_workspace_recovery_store import cleanup_intent_digest
 
 
@@ -168,7 +169,10 @@ async def select_cancelled_container_completion_replay(
 
 
 async def select_settled_container_completion_leftover(
-    conn: Any, job_id: UUID
+    conn: Any,
+    job_id: UUID,
+    *,
+    stale_capture_seconds: float = STALE_CAPTURE_SECONDS,
 ) -> UUID | None:
     """The id of the job's open legacy completion admission, when the database
     proves the job's workspace released; this read grants nothing.
@@ -181,6 +185,12 @@ async def select_settled_container_completion_leftover(
     stays the cancel replay's. ``_stateless_delete_pending`` is not refused:
     Delete writes it before its prune asks. The caller holds the owner locks
     in the order of ``acquire_cleanup_permit_on_conn``.
+
+    A snapshot record at ``capturing`` refuses until the joined settled
+    clean-up of the record's Pod completed more than ``stale_capture_seconds``
+    ago: a capture still uploading must not race Delete's prune, and one that
+    crashed or was cancelled leaves ``capturing`` for good. The record's other
+    keys are not read.
     """
     from orchestrator.database.postgres import _completion_control_active_sql
 
@@ -207,7 +217,9 @@ async def select_settled_container_completion_leftover(
            AND NOT ({_completion_control_active_sql("j.context")})
            AND j.context #>> '{{workspace_container,provisioner}}'='k8s'
            AND j.context #>> '{{workspace_container,status}}'='deleted'
-           AND COALESCE(j.context #>> '{{snapshot,status}}','')<>'capturing'
+           AND (COALESCE(j.context #>> '{{snapshot,status}}','')<>'capturing'
+                OR i.cleanup_completed_at
+                   < clock_timestamp() - make_interval(secs => $4))
            AND NOT EXISTS (
                SELECT 1 FROM run_queue q
                 WHERE q.unit_id=j.id
@@ -259,6 +271,7 @@ async def select_settled_container_completion_leftover(
         job_id,
         request_id,
         intent_digest,
+        float(stale_capture_seconds),
     )
 
 

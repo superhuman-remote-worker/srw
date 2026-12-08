@@ -5,6 +5,7 @@ import json
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,6 +17,10 @@ import pytest
 import pytest_asyncio
 from fastapi import HTTPException
 
+from orchestrator.database.job_end_snapshot_hold import (
+    JOB_END_SNAPSHOT_HOLD_MAX_SECONDS,
+    STALE_CAPTURE_SECONDS,
+)
 from orchestrator.database.migrate import run_migrations
 from orchestrator.services import container_provisioner as container_provisioner_module
 from orchestrator.services import thread_retirement
@@ -23,6 +28,9 @@ from orchestrator.services.completion_effects import (
     CompletionEffectDependencies,
     replay_cancelled_container_completion_teardown,
     run_completion_workspace_teardown,
+)
+from orchestrator.services.completion_teardown_replay import (
+    select_settled_container_completion_leftover,
 )
 from orchestrator.services.job_mutation_controls import JobControlOperations
 from orchestrator.services.vm_workspace_recovery_store import (
@@ -1068,6 +1076,173 @@ async def test_a_leftover_completion_admission_stays_while_the_workspace_is_not_
             == before
         )
     assert await checkpoint_row_counts(db, job) == (2, 2, 2)
+
+
+def _capturing_record(record, *, capture_started_at=None):
+    """A snapshot record left at ``capturing``, as a crashed capture leaves it.
+
+    ``with_token`` names its capture and when it began (nothing parses
+    either); ``without_token`` is a record that names only the status.
+    """
+    if record == "without_token":
+        return {"status": "capturing"}
+    return {
+        "status": "capturing",
+        "capture_token": uuid4().hex,
+        "capture_started_at": capture_started_at
+        or datetime.now(timezone.utc).isoformat(),
+    }
+
+
+async def _age_the_pods_deletion(db, job, seconds):
+    """Move the settled clean-up's proof of the Pod's deletion ``seconds`` back.
+
+    Models the time passed since the clean-up proved the record's Pod gone.
+    """
+    async with db.acquire() as conn:
+        assert (
+            await lifecycle._execute_pre_0195(
+                conn,
+                "UPDATE managed_repository_workspace_cleanup_intents "
+                "SET cleanup_completed_at=cleanup_completed_at"
+                "-make_interval(secs => $2) "
+                "WHERE owner_kind='job' AND owner_id=$1 AND result_kind='settled'",
+                job,
+                float(seconds),
+            )
+            == "UPDATE 1"
+        )
+
+
+async def _snapshot_status(db, job):
+    async with db.acquire() as conn:
+        return await conn.fetchval(
+            "SELECT context #>> '{snapshot,status}' FROM jobs WHERE id=$1", job
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", ["with_token", "without_token"])
+async def test_a_stale_capture_no_longer_blocks_the_leftover_repair(db, record):
+    """A capture that crashed or was cancelled leaves ``capturing`` for good.
+
+    A capture reads only from a live Pod, so once the record's Pod was proven
+    deleted longer ago than the bound, no capture of it is still uploading.
+    """
+    (
+        job,
+        parent,
+        _dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, "completed")
+    assert await db.merge_snapshot_context(str(job), _capturing_record(record))
+
+    async with db.acquire() as conn:
+        # Right after the Pod's deletion a capture may still be uploading.
+        assert await select_settled_container_completion_leftover(conn, job) is None
+        assert (
+            await select_settled_container_completion_leftover(
+                conn, job, stale_capture_seconds=0
+            )
+            == parent["id"]
+        )
+
+    # Once the deletion is older than the bound, Delete's prune repairs it.
+    await _age_the_pods_deletion(db, job, STALE_CAPTURE_SECONDS + 60)
+    assert await db.prepare_stateless_job_for_delete(str(job)) is True
+
+    repaired = [row for row in await _admissions(db, job) if row["id"] == parent["id"]]
+    assert len(repaired) == 1
+    assert repaired[0]["completed_at"] is not None
+    assert repaired[0]["outcome"] == "completed"
+    assert await checkpoint_row_counts(db, job) == (0, 0, 0)
+    # The repair reads the record and writes nothing to it.
+    assert await _snapshot_status(db, job) == "capturing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("record", ["with_token", "without_token"])
+async def test_a_capture_younger_than_the_bound_still_blocks_the_repair(db, record):
+    """Older than the job-end hold's ceiling, younger than the bound: refused.
+
+    The record's own start is not read: a token record that names an old
+    start blocks exactly like one without.
+    """
+    (
+        job,
+        parent,
+        _dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, "completed")
+    assert await db.merge_snapshot_context(
+        str(job),
+        _capturing_record(record, capture_started_at="2026-01-01T00:00:00+00:00"),
+    )
+    await _age_the_pods_deletion(db, job, JOB_END_SNAPSHOT_HOLD_MAX_SECONDS + 60)
+    async with db.acquire() as conn:
+        before = await conn.fetchrow(
+            "SELECT * FROM vm_workspace_cleanup_admissions WHERE id=$1", parent["id"]
+        )
+        assert (
+            await select_settled_container_completion_leftover(
+                conn, job, stale_capture_seconds=STALE_CAPTURE_SECONDS
+            )
+            is None
+        )
+        # The same rows pass under a bound below the deletion's age: the bound
+        # is what refuses.
+        assert (
+            await select_settled_container_completion_leftover(
+                conn, job, stale_capture_seconds=JOB_END_SNAPSHOT_HOLD_MAX_SECONDS
+            )
+            == parent["id"]
+        )
+
+    store = VMWorkspaceRecoveryStore(db)
+    assert (
+        await store.complete_settled_container_completion_leftover(job, parent["id"])
+        is False
+    )
+    with pytest.raises(RuntimeError, match=_BLOCKED):
+        await db.prepare_stateless_job_for_delete(str(job))
+
+    async with db.acquire() as conn:
+        assert (
+            await conn.fetchrow(
+                "SELECT * FROM vm_workspace_cleanup_admissions WHERE id=$1",
+                parent["id"],
+            )
+            == before
+        )
+    assert await checkpoint_row_counts(db, job) == (2, 2, 2)
+    assert await _snapshot_status(db, job) == "capturing"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["cleanup_open", "receipt_missing", "wrong_runtime"])
+async def test_a_stale_capture_does_not_repair_a_job_whose_pods_deletion_is_not_proven(
+    db, change
+):
+    """The bound counts from the proven deletion of the record's own Pod."""
+    (
+        job,
+        parent,
+        _dependencies,
+        _calls,
+        _provisioner,
+    ) = await _stranded_terminal_completion_parent(db, "completed")
+    await _change_proof(db, job, parent, change)
+    assert await db.merge_snapshot_context(str(job), _capturing_record("with_token"))
+
+    async with db.acquire() as conn:
+        assert (
+            await select_settled_container_completion_leftover(
+                conn, job, stale_capture_seconds=0
+            )
+            is None
+        )
 
 
 @pytest.mark.asyncio

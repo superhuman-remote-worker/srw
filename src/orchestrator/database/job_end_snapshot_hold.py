@@ -54,6 +54,14 @@ The bounds, each with its minimum and why:
   (the ceiling is checked after each wait) plus the lease plus one tick after
   its read began.
 
+:data:`STALE_CAPTURE_SECONDS` (3900, the ceiling plus the lease) is how long
+after the proven deletion of a finished job's Pod a snapshot record that
+still reads ``capturing`` keeps blocking the repair of the job's leftover
+completion admission (``select_settled_container_completion_leftover``). A
+capture reads only from a live Pod, so a capture that produced bytes began
+before that deletion and is past its healthy end this long after it; a
+record still at ``capturing`` then is one a crash or a cancellation left.
+
 Standard library only: the database layer and the services both read it.
 """
 
@@ -67,6 +75,9 @@ JOB_END_SNAPSHOT_ADMISSION_HOLD_SECONDS = 600
 JOB_END_SNAPSHOT_LEASE_SECONDS = 300
 JOB_END_SNAPSHOT_RENEW_SECONDS = 30
 JOB_END_SNAPSHOT_HOLD_MAX_SECONDS = 3600
+STALE_CAPTURE_SECONDS = (
+    JOB_END_SNAPSHOT_HOLD_MAX_SECONDS + JOB_END_SNAPSHOT_LEASE_SECONDS
+)
 
 _SQL_ALIAS = re.compile(r"^[a-z_][a-z0-9_]*$")
 
