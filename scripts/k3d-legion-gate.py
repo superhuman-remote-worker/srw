@@ -120,6 +120,10 @@ SLOW_TASK = (
     "Do not use any tools. Then finish."
 )
 
+#: What the keyboard pass reads for a focused element inside the legion's
+#: grid that is no cell of it (a second tab stop would show as this).
+IN_GRID_NO_CELL = "<in the grid, on no cell>"
+
 #: The browser sizes: (label, width, height, touch).
 SIZES = (
     ("desktop-1440", 1440, 900, False),
@@ -433,10 +437,14 @@ class Gate:
             f"INSERT INTO project_officers (project_id) VALUES ({lit(self.shared)}) ON CONFLICT (project_id) DO NOTHING;\n"
             "COMMIT;\n"
         )
-        # The legion on, for the admin's browser pass.
+        # The legion on, for the admin's browser pass, and "All data", so the
+        # run starts from a known mode. The API reads follow only the
+        # X-Admin-View-As header; the Cockpit sends it from the stored mode.
+        # Both are put back in cleanup.
         self.call(
             self.admin, "PATCH", "/api/settings/preferences", {"legion_view": True}
         )
+        self.set_admin_mode("all")
 
     def seed(self) -> None:
         lit = sql_literal
@@ -628,28 +636,36 @@ class Gate:
 
     # -- the oracle -------------------------------------------------------
     def oracle_jobs(self, token: str, headers: dict[str, str] | None) -> set[str]:
-        query = [("status", s) for s in LIVE_JOB_STATUSES]
-        query += [("project_id", p) for p in sorted(self.projects())]
+        # One gate project at a time: for a caller who is no admin (U, V, the
+        # admin with X-Admin-View-As: user) the Jobs list refuses with 403 a
+        # project filter naming a project the caller cannot see (another
+        # member's personal project), and such a project adds nothing.
         ids: set[str] = set()
-        offset = 0
-        while True:
-            path = "/api/jobs?" + urllib.parse.urlencode(
-                query + [("limit", "500"), ("offset", str(offset))]
-            )
-            status, body = self.call(token, "GET", path, headers=headers)
-            if status != 200 or not isinstance(body, dict):
-                raise RuntimeError(f"the Jobs list answered {status} {body}")
-            for job in body.get("jobs") or []:
-                if (
-                    job.get("status") in LIVE_JOB_STATUSES
-                    and not job.get("parent_job_id")
-                    and job.get("origin") not in EXCLUDED_ORIGINS
-                    and job.get("project_id") in self.projects()
-                ):
-                    ids.add(str(job["id"]))
-            if not body.get("has_more"):
-                return ids
-            offset += 500
+        for project in sorted(self.projects()):
+            query = [("status", s) for s in LIVE_JOB_STATUSES]
+            query.append(("project_id", project))
+            offset = 0
+            while True:
+                path = "/api/jobs?" + urllib.parse.urlencode(
+                    query + [("limit", "500"), ("offset", str(offset))]
+                )
+                status, body = self.call(token, "GET", path, headers=headers)
+                if status == 403:
+                    break
+                if status != 200 or not isinstance(body, dict):
+                    raise RuntimeError(f"the Jobs list answered {status} {body}")
+                for job in body.get("jobs") or []:
+                    if (
+                        job.get("status") in LIVE_JOB_STATUSES
+                        and not job.get("parent_job_id")
+                        and job.get("origin") not in EXCLUDED_ORIGINS
+                        and job.get("project_id") == project
+                    ):
+                        ids.add(str(job["id"]))
+                if not body.get("has_more"):
+                    break
+                offset += 500
+        return ids
 
     def oracle_automations(
         self, token: str, headers: dict[str, str] | None, all_data: bool
@@ -1026,7 +1042,13 @@ class Gate:
         try:
             page.goto(f"{BASE_URL}/", wait_until="domcontentloaded")
             page.locator("app-legion [role=grid]").wait_for(timeout=60_000)
-            cell = "() => { const e = document.activeElement; return e && e.closest('[role=grid]') ? e.getAttribute('data-cell') : null; }"
+            # The focused cell; IN_GRID_NO_CELL for an element inside the
+            # grid that is no cell; None only outside the grid.
+            cell = (
+                "() => { const e = document.activeElement;"
+                " if (!e || !e.closest('[role=grid]')) return null;"
+                f" return e.getAttribute('data-cell') ?? {json.dumps(IN_GRID_NO_CELL)}; }}"
+            )
             page.locator("app-legion-legend .legend-button").focus()
             page.keyboard.press("Tab")
             first = page.evaluate(cell)
@@ -1036,14 +1058,14 @@ class Gate:
             back = page.evaluate(cell)
             self.check(
                 "keyboard: the legion is one tab stop",
-                first is not None and left is None and back == first,
+                first not in (None, IN_GRID_NO_CELL) and left is None and back == first,
                 (first, left, back),
             )
             page.keyboard.press("ArrowRight")
             moved = page.evaluate(cell)
             self.check(
                 "keyboard: an arrow moves inside the legion",
-                moved not in (None, first),
+                moved not in (None, IN_GRID_NO_CELL, first),
                 moved,
             )
             page.keyboard.press("Enter")
@@ -1147,8 +1169,10 @@ class Gate:
             f"UPDATE users SET is_approved = false WHERE email LIKE {lit(self.gate_id + '-%@example.invalid')};",
         ]
         quietly("SQL", lambda: self.psql("\n".join(statements) + "\n"))
+        # Absent means the defaults: the legion on, "All data".
         restore = {k: v for k, v in self.admin_prefs.items() if v is not None}
         restore.setdefault("legion_view", True)
+        restore.setdefault("admin_view_mode", "all")
         quietly(
             "the admin's preferences",
             lambda: self.call(
