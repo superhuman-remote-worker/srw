@@ -62,12 +62,15 @@ class AutomationsDependencies:
     ``trigger_dispatch`` is the auto-assign nudge (B11 owns the scheduler);
     ``gitea_client`` and ``main_cloud_router`` are the application's forge and
     cloud singletons, used only by run-now's best-effort repo provisioning.
+    ``project_job`` is the public job projection ``GET /api/jobs/{id}``
+    answers with; run-now answers the job it created through it.
     """
 
     store: Any
     gitea_client: Any
     main_cloud_router: Any
     trigger_dispatch: Callable[[], None]
+    project_job: Callable[[dict[str, Any]], dict[str, Any]]
 
 
 def get_automations_dependencies(request: Request) -> AutomationsDependencies:
@@ -761,7 +764,9 @@ async def run_now(
     except Exception:
         logger.exception("run-now: trigger_dispatch raised (non-fatal)")
 
-    return {"automation_id": automation_id, "job": job}
+    # The row as stored carries the job's workspace binding and its
+    # configuration's credentials; the caller gets the public job.
+    return {"automation_id": automation_id, "job": dependencies.project_job(job)}
 
 
 @router.post("/{automation_id}/pause")

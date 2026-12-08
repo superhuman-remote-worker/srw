@@ -655,7 +655,11 @@ async def test_an_automation_may_not_store_network(monkeypatch):
     monkeypatch.setattr(router, "require_approved_user", AsyncMock(return_value=caller))
     store = MagicMock()
     deps = router.AutomationsDependencies(
-        store=store, gitea_client=None, main_cloud_router=None, trigger_dispatch=None
+        store=store,
+        gitea_client=None,
+        main_cloud_router=None,
+        trigger_dispatch=None,
+        project_job=None,
     )
     body = router.AutomationCreate(
         name="nightly",

@@ -210,12 +210,20 @@ class TestFormatPersistentThreadDetail:
         assert "..." in result
 
     def test_shows_workspace_status(self):
+        thread = _make_thread(metadata={"workspace_container": {"status": "ready"}})
+        result = self.fmt(thread)
+        assert "Workspace: ready" in result
+
+    def test_prints_no_pod_address(self):
+        # The public Session answer carries no Pod address; a thread that
+        # still has one must not bring the line back.
         thread = _make_thread(
             metadata={"workspace_container": {"status": "ready", "pod_ip": "10.0.0.5"}}
         )
         result = self.fmt(thread)
         assert "Workspace: ready" in result
-        assert "10.0.0.5" in result
+        assert "10.0.0.5" not in result
+        assert "Pod IP" not in result
 
     def test_metadata_as_string(self):
         """Handles metadata stored as JSON string (asyncpg edge case)."""

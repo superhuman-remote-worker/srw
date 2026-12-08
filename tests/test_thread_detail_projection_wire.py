@@ -29,6 +29,9 @@ from .test_stateless_idle_release_projection import (
     END_RECORD_CASES,
     END_RECORD_IDENTITIES,
     END_RECORD_KEYS,
+    WORKSPACE_IDENTITIES,
+    WORKSPACE_IDENTITY_CASES,
+    WORKSPACE_IDENTITY_KEYS,
 )
 
 THREAD_ID = "11111111-2222-4333-8444-555555555555"
@@ -192,6 +195,36 @@ def test_detail_route_publishes_no_end_records(make, public) -> None:
         body["retirement_disposition"],
         body["retirement_permanent"],
     ) == public
+
+
+@pytest.mark.parametrize(("make", "public", "lifecycle"), WORKSPACE_IDENTITY_CASES)
+def test_detail_route_publishes_no_ide_record_claim_record_or_pod_address(
+    make, public, lifecycle
+) -> None:
+    row = {
+        **_raw_row(),
+        "runtime_retirement_token": None,
+        "runtime_retirement_authorized_at": None,
+        "runtime_retirement_context": None,
+        "runtime_retirement_stage_receipt": None,
+        **make(),
+        "id": THREAD_ID,
+    }
+
+    response = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}")
+
+    assert response.status_code == 200
+    for key in WORKSPACE_IDENTITY_KEYS:
+        assert key not in response.text
+    for identity in WORKSPACE_IDENTITIES:
+        assert identity not in response.text
+    body = response.json()
+    assert (
+        body["runtime_retirement_pending"],
+        body["retirement_disposition"],
+        body["retirement_permanent"],
+    ) == public
+    assert body["container_lifecycle"] == lifecycle
 
 
 def test_detail_route_mints_a_missing_handle_and_projects_mounts() -> None:

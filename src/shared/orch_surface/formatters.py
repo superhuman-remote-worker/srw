@@ -3446,8 +3446,6 @@ def format_persistent_thread_detail(thread: dict[str, Any]) -> str:
     ws_ctx = metadata.get("workspace_container") or {}
     if ws_ctx.get("status"):
         lines.append(f"\nWorkspace: {ws_ctx.get('status', 'N/A')}")
-        if ws_ctx.get("pod_ip"):
-            lines.append(f"  Pod IP: {ws_ctx['pod_ip']}")
 
     vm_ctx = metadata.get("vm") or {}
     if vm_ctx.get("status"):

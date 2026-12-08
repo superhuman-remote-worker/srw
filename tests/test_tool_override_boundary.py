@@ -1876,6 +1876,7 @@ class TestAutomationBoundary:
             gitea_client=MagicMock(),
             main_cloud_router=MagicMock(),
             trigger_dispatch=MagicMock(),
+            project_job=MagicMock(),
         )
 
     def _create_body(self, mod, config_override):

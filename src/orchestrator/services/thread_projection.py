@@ -30,6 +30,10 @@ from orchestrator.services.session_workspace_view import (
     session_container_lifecycle,
 )
 from shared.session_retirement import (
+    ACTIVE_CLAIM_KEY,
+    CLAIM_LOSS_HOLD_KEY,
+    CLAIM_LOSS_LEDGER_KEY,
+    CLAIM_LOSS_RECEIPTS_KEY,
     CLAIM_RETIREMENT_KEY,
     RESIDENT_RETIREMENT_ACK_KEY,
     SHELL_RETIREMENT_ACK_KEY,
@@ -143,7 +147,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     # the projected ``workspace_upgrade`` instead. The count of refused
     # restore Pods carries the cluster's own words; it is for people reading
     # the database. A creation's record names the Pod a wake replaces, its
-    # reservation and its claim; the owner reads ``container_lifecycle``.
+    # reservation and its claim; the owner reads ``container_lifecycle``. The
+    # Pod's address is for the server's own connections: the agent reads it
+    # from its internal workspace route, which does not use this projection.
     internal_workspace_keys = (
         PLAN_CONTEXT_KEY,
         SEED_FROM_KEY,
@@ -151,6 +157,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         WORKSPACE_RUNTIME_CREATION_KEY,
         WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
         WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
+        "pod_ip",
     )
     if isinstance(workspace, dict) and any(
         key in workspace for key in internal_workspace_keys
@@ -195,8 +202,11 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         retirement_permanent = True
     # An End's and an idle release's records are for people reading the
     # database, not for the owner API: they name the Pod, its host key, its
-    # storage and a refused restore's reservation. The owner reads
-    # runtime_retirement_pending, retirement_disposition,
+    # storage and a refused restore's reservation. So are the executors'
+    # claim records (the claimant and every lost one by Pod name and UID, the
+    # hold on the queue unit, the trail of settled losses) and the IDE's
+    # record; the IDE's status route says what the IDE is doing. The owner
+    # reads runtime_retirement_pending, retirement_disposition,
     # retirement_permanent and container_lifecycle, all computed above.
     for internal_key in (
         WORKSPACE_RETIREMENT_PENDING_KEY,
@@ -204,6 +214,11 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         RESIDENT_RETIREMENT_ACK_KEY,
         SHELL_RETIREMENT_ACK_KEY,
         WORKSPACE_RETIREMENT_SETTLED_KEY,
+        ACTIVE_CLAIM_KEY,
+        CLAIM_LOSS_LEDGER_KEY,
+        CLAIM_LOSS_HOLD_KEY,
+        CLAIM_LOSS_RECEIPTS_KEY,
+        "ide_session",
     ):
         md.pop(internal_key, None)
     md.pop("idle_release", None)

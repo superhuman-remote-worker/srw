@@ -755,6 +755,7 @@ async def test_an_automation_keeps_its_network_in_its_job_shape(
         gitea_client=None,
         main_cloud_router=None,
         trigger_dispatch=lambda: None,
+        project_job=None,
     )
     project_id = await _project(database)
     await database.execute(

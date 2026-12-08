@@ -158,6 +158,10 @@ def automations_dependencies(
             jobs_composition.job_dispatch_dependencies,
             resources,
         ),
+        # The job read route's projection (job_reads_dependencies).
+        project_job=lambda job: jobs_composition.with_cloud_review_mode(
+            resources, jobs_composition.redact_job_config_override(job)
+        ),
     )
 
 

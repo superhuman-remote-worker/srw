@@ -4,7 +4,8 @@
 an End: a pending End is ``ending`` with End-retry and Delete controls, while
 a pending idle release is the Session's own ``suspended`` status. Public JSON
 never carries an End's or a release's record, a Pod UID or a host-key
-fingerprint of it; the owner reads ``runtime_retirement_pending``,
+fingerprint of it, nor the IDE record, the claim records of the executors or
+the workspace Pod's address; the owner reads ``runtime_retirement_pending``,
 ``retirement_disposition``, ``retirement_permanent`` and
 ``container_lifecycle``.
 """
@@ -16,8 +17,12 @@ import pytest
 
 from orchestrator.services.thread_projection import redact_thread_metadata
 from shared.session_retirement import (
+    ClaimantAuthority,
+    active_claim_authority,
+    claim_loss_hold,
     stateless_retirement_authority,
     stateless_settled_retirement_authority,
+    unresolved_claim_losses,
 )
 
 THREAD_ID = "6f1d3c1e-7a51-4c55-9f3a-8f9a3d1f0b11"
@@ -47,6 +52,38 @@ END_RECORD_IDENTITIES = (
     RESERVATION_ID,
     SUSPENSION_INTENT_ID,
     CLEAR_INTENT_ID,
+)
+
+POD_IP = "10.42.7.31"
+CLAIMANT_POD = "srw-agent-stateless-68d8c97ff6-w97cz"
+CLAIMANT_POD_UID = "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e6f"
+LOST_POD = "srw-agent-stateless-68d8c97ff6-q7w9z"
+LOST_POD_UID = "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70"
+SETTLED_POD = "srw-agent-stateless-68d8c97ff6-k1p3n"
+SETTLED_POD_UID = "e5f6a7b8-c9d0-4e1f-8a2b-3c4d5e6f7081"
+IDE_LAST_ACTIVITY = "2026-12-08T08:41:07.512345+00:00"
+
+#: The IDE record, the executors' claim records (``shared.session_retirement``)
+#: and the workspace Pod's address in the provisioner's ready record.
+WORKSPACE_IDENTITY_KEYS = (
+    "ide_session",
+    "_stateless_active_claim",
+    "_stateless_claim_losses",
+    "_stateless_claim_loss_hold",
+    "_stateless_claim_loss_receipts",
+    "pod_ip",
+)
+#: What they name: the executor Pods by name and UID, the workspace Pod's
+#: address and the IDE's last activity.
+WORKSPACE_IDENTITIES = (
+    POD_IP,
+    CLAIMANT_POD,
+    CLAIMANT_POD_UID,
+    LOST_POD,
+    LOST_POD_UID,
+    SETTLED_POD,
+    SETTLED_POD_UID,
+    IDE_LAST_ACTIVITY,
 )
 
 
@@ -271,6 +308,155 @@ def _view(state, since=None, reason_code=None):
     }
 
 
+def _ready_workspace():
+    """A Session's workspace once its Pod is ready, as the provisioner records
+    it: the Pod's address and port, its Service's name, and the Pod UID and
+    Canvas generation the binding pairs with."""
+    return {
+        "status": "ready",
+        "provisioner": "k8s",
+        "pod_ip": POD_IP,
+        "port": 30022,
+        "host": f"ws-thread-{THREAD_ID[:12]}.{NAMESPACE}.svc.cluster.local",
+        "_runtime_incarnation": POD_UID,
+        "_canvas_workspace_generation": GENERATION,
+    }
+
+
+def _claim_loss_receipts():
+    """The bounded trail of settled claim losses: the lost executor by name
+    and UID and how its loss was settled (acknowledge_session_claim_quiesced
+    with the reaper's exact-terminal receipt). Nothing reads it to decide."""
+    return [
+        {
+            "evidence": "exact_terminal",
+            "lease_token": 5,
+            "pod": SETTLED_POD,
+            "pod_uid": SETTLED_POD_UID,
+            "quiesced_by": "pod_terminal",
+            "settled_at": "2026-12-07T22:10:00.000001+00:00",
+        }
+    ]
+
+
+def _awake(status, **records):
+    return {
+        "id": THREAD_ID,
+        "status": status,
+        "execution_lane": "stateless",
+        "runtime_generation": GENERATION,
+        "metadata": json.dumps({"workspace_container": _ready_workspace(), **records}),
+    }
+
+
+def _no_claim():
+    return _awake("awaiting_user")
+
+
+def _turn_in_flight():
+    """The executor running the turn, stamped when its claim bound the
+    credentials (unit_claim_bundle), next to an earlier loss's trail."""
+    return _awake(
+        "active",
+        _stateless_active_claim={
+            "lease_token": 7,
+            "pod": CLAIMANT_POD,
+            "pod_uid": CLAIMANT_POD_UID,
+            "credential_bound_at": "2026-12-08T08:40:00.101112+00:00",
+        },
+        _stateless_claim_loss_receipts=_claim_loss_receipts(),
+    )
+
+
+def _claim_loss_on_hold():
+    """A steal (run_queue_reaper): the lost executor by name and UID, still
+    unproven, and the hold that keeps the queue unit until it is proven
+    gone."""
+    return _awake(
+        "active",
+        _stateless_claim_losses={
+            "6": {"pod": LOST_POD, "pod_uid": LOST_POD_UID, "quiesced": False}
+        },
+        _stateless_claim_loss_hold={
+            "lease_token": 7,
+            "intended_state": "queued",
+            "attempts_since_completion": 1,
+            "queued_at": "2026-12-08T08:30:00+00:00",
+            "run_after": None,
+        },
+        _stateless_claim_loss_receipts=_claim_loss_receipts(),
+    )
+
+
+def _open_ide():
+    """A VM Session with its IDE open: the guest's heartbeat merges its
+    connection count and last activity into the IDE record
+    (merge_thread_ide_session_context, for the VM of the live generation)."""
+    return {
+        "id": THREAD_ID,
+        "status": "active",
+        "execution_lane": "pinned",
+        "runtime_generation": GENERATION,
+        "metadata": json.dumps(
+            {
+                "vm": {"status": "ready", "provision_generation": GENERATION},
+                "ide_session": {
+                    "restore_type": "vm",
+                    "status": "active",
+                    "code_server_connections": 1,
+                    "last_activity": IDE_LAST_ACTIVITY,
+                },
+            }
+        ),
+    }
+
+
+def _with_trail(thread, **workspace):
+    """``thread`` with the settled-loss trail, which End leaves on the row,
+    and ``workspace`` merged into its workspace record."""
+    state = json.loads(thread["metadata"])
+    state["_stateless_claim_loss_receipts"] = _claim_loss_receipts()
+    state["workspace_container"].update(workspace)
+    thread["metadata"] = json.dumps(state)
+    return thread
+
+
+def _pending_end_of_a_ready_workspace():
+    # Retirement moves the ready record to retiring_process_zero and keeps
+    # its other fields (PostgresDB's stateless retirement state update).
+    return _with_trail(_pending_end(permanent=False), pod_ip=POD_IP, port=30022)
+
+
+def _settled_end_of_a_deleted_workspace():
+    # The provisioner's delete writes the address as null.
+    return _with_trail(_settled_end_of_a_refused_restore(), pod_ip=None)
+
+
+#: A Session in each state the IDE record, the claim records and the Pod's
+#: address appear in; the three public retirement fields and the
+#: ``container_lifecycle`` it shows.
+WORKSPACE_IDENTITY_CASES = [
+    pytest.param(_no_claim, (False, None, False), None, id="no-claim"),
+    pytest.param(_turn_in_flight, (False, None, False), None, id="active-claim"),
+    pytest.param(
+        _claim_loss_on_hold, (False, None, False), None, id="claim-loss-on-hold"
+    ),
+    pytest.param(_open_ide, (False, None, False), None, id="open-ide"),
+    pytest.param(
+        _pending_end_of_a_ready_workspace,
+        (True, "ended", False),
+        None,
+        id="pending-end",
+    ),
+    pytest.param(
+        _settled_end_of_a_deleted_workspace,
+        (False, None, False),
+        None,
+        id="settled-end",
+    ),
+]
+
+
 def test_a_pending_end_is_still_shown_as_ending():
     thread = _session(with_records=False)
     result = redact_thread_metadata(copy.deepcopy(thread))
@@ -380,6 +566,63 @@ def test_the_public_retirement_fields_say_what_they_said(make, public, lifecycle
         result["retirement_permanent"],
     ) == public
     assert result["container_lifecycle"] == lifecycle
+
+
+def test_the_claim_cases_are_records_the_server_reads():
+    # The server's own parsers accept each claim record and each End case
+    # still carries a record its parser accepts. The trail of settled losses
+    # has no parser: nothing reads it to decide anything.
+    in_flight = json.loads(_turn_in_flight()["metadata"])
+    on_hold = json.loads(_claim_loss_on_hold()["metadata"])
+
+    assert active_claim_authority(in_flight) == (
+        7,
+        ClaimantAuthority(pod=CLAIMANT_POD, pod_uid=CLAIMANT_POD_UID),
+    )
+    assert unresolved_claim_losses(on_hold) == {
+        6: ClaimantAuthority(pod=LOST_POD, pod_uid=LOST_POD_UID)
+    }
+    assert claim_loss_hold(on_hold) is not None
+    assert stateless_retirement_authority(
+        json.loads(_pending_end_of_a_ready_workspace()["metadata"])
+    )
+    assert stateless_settled_retirement_authority(
+        json.loads(_settled_end_of_a_deleted_workspace()["metadata"])
+    )
+
+
+@pytest.mark.parametrize(("make", "public", "lifecycle"), WORKSPACE_IDENTITY_CASES)
+def test_the_public_session_carries_no_ide_record_claim_record_or_pod_address(
+    make, public, lifecycle
+):
+    thread = make()
+    stored = copy.deepcopy(thread)
+
+    result = redact_thread_metadata(thread)
+
+    assert thread == stored
+    published = json.dumps(result)
+    for key in WORKSPACE_IDENTITY_KEYS:
+        assert key not in published
+    for identity in WORKSPACE_IDENTITIES:
+        assert identity not in published
+    assert (
+        result["runtime_retirement_pending"],
+        result["retirement_disposition"],
+        result["retirement_permanent"],
+    ) == public
+    assert result["container_lifecycle"] == lifecycle
+
+
+def test_the_public_workspace_record_keeps_its_status_port_and_service_name():
+    result = redact_thread_metadata(_no_claim())
+
+    assert result["metadata"]["workspace_container"] == {
+        "status": "ready",
+        "provisioner": "k8s",
+        "port": 30022,
+        "host": f"ws-thread-{THREAD_ID[:12]}.{NAMESPACE}.svc.cluster.local",
+    }
 
 
 def test_release_records_are_not_in_public_session_responses():

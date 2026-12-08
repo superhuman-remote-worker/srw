@@ -16,6 +16,9 @@ from .test_stateless_idle_release_projection import (
     END_RECORD_CASES,
     END_RECORD_IDENTITIES,
     END_RECORD_KEYS,
+    WORKSPACE_IDENTITIES,
+    WORKSPACE_IDENTITY_CASES,
+    WORKSPACE_IDENTITY_KEYS,
 )
 
 
@@ -64,6 +67,32 @@ def test_list_publishes_no_end_records(monkeypatch) -> None:
         )
         for thread in response.json()["threads"]
     ] == [case.values[1] for case in END_RECORD_CASES]
+
+
+def test_list_publishes_no_ide_record_claim_record_or_pod_address(monkeypatch) -> None:
+    rows = [
+        {**case.values[0](), "id": f"{index + 1:08d}-2222-4333-8444-555555555555"}
+        for index, case in enumerate(WORKSPACE_IDENTITY_CASES)
+    ]
+
+    response = _client(rows, monkeypatch).get("/api/persistent/threads")
+
+    assert response.status_code == 200
+    for key in WORKSPACE_IDENTITY_KEYS:
+        assert key not in response.text
+    for identity in WORKSPACE_IDENTITIES:
+        assert identity not in response.text
+    assert [
+        (
+            (
+                thread["runtime_retirement_pending"],
+                thread["retirement_disposition"],
+                thread["retirement_permanent"],
+            ),
+            thread["container_lifecycle"],
+        )
+        for thread in response.json()["threads"]
+    ] == [(case.values[1], case.values[2]) for case in WORKSPACE_IDENTITY_CASES]
 
 
 def test_list_projects_settled_permanent_cleanup_without_failing_other_rows(
