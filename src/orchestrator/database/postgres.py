@@ -19898,6 +19898,49 @@ class PostgresDB:
                 )
                 return dict(row) if row is not None else None
 
+    async def restore_start_overdue(
+        self,
+        owner_id: str,
+        *,
+        owner_kind: str,
+        reservation_id: str,
+        deadline_seconds: int,
+    ) -> bool:
+        """Whether a restore's new Pod has used up its restore start deadline.
+
+        The clock is the reservation's ``external_mutation_started_at``, set
+        once when its creation first wrote to Kubernetes, and the database's
+        ``now()``: True once ``deadline_seconds`` have passed since then.
+        False for a reservation this owner does not have and for one that
+        never started its external mutation. Reads only.
+        """
+
+        try:
+            owner_uuid = UUID(str(owner_id))
+            reservation_uuid = UUID(str(reservation_id))
+        except (TypeError, ValueError):
+            return False
+        if (
+            owner_kind not in {"job", "thread"}
+            or isinstance(deadline_seconds, bool)
+            or not isinstance(deadline_seconds, int)
+            or deadline_seconds < 0
+        ):
+            return False
+        async with self.acquire() as conn:
+            overdue = await conn.fetchval(
+                "SELECT now() >= external_mutation_started_at + "
+                "make_interval(secs => $4) "
+                "FROM managed_repository_workspace_creation_reservations "
+                "WHERE id = $1 AND owner_kind = $2 AND owner_id = $3 "
+                "AND external_mutation_started_at IS NOT NULL",
+                reservation_uuid,
+                owner_kind,
+                owner_uuid,
+                deadline_seconds,
+            )
+        return overdue is True
+
     async def renew_managed_repository_workspace_restore_work(
         self,
         owner_id: str,

@@ -1196,6 +1196,7 @@ orchestrator:
 | `orchestrator.containerIdleRelease.enabled` | `false` | Release container workspaces that wait for a person |
 | `orchestrator.containerIdleRelease.waitMinutes` | `15` | Minutes a workspace stays warm after the wait starts, or after the last IDE or SSH connection ends, whichever is later |
 | `orchestrator.containerIdleRelease.maxFailuresPastMark` | `5` | How many passes of a Session's release may fail after its processes were stopped before the release is held |
+| `orchestrator.containerIdleRelease.restoreStartDeadlineSeconds` | `900` | Seconds a workspace's new Pod may take to become ready when the workspace is brought back, before the Pod is replaced |
 
 A change of these values replaces the orchestrator Pods.
 

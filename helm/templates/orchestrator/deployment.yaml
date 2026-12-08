@@ -708,6 +708,11 @@ spec:
                 configMapKeyRef:
                   name: {{ include "srw.configMapName" . }}
                   key: CONTAINER_IDLE_RELEASE_MAX_FAILURES
+            - name: CONTAINER_RESTORE_START_DEADLINE_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: {{ include "srw.configMapName" . }}
+                  key: CONTAINER_RESTORE_START_DEADLINE_SECONDS
             - name: SNAPSHOT_TMPDIR
               valueFrom:
                 configMapKeyRef:

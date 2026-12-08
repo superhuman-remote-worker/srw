@@ -11,7 +11,8 @@ container workspace and carries a one-time notice for the job's agent:
   opening the IDE through the wake's ``retry_held``).
   ``last_error`` is a fixed string, never exception text; the job API tells
   some of them apart (:data:`RESTORE_STORE_UNAVAILABLE`,
-  :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`).
+  :data:`RESTORE_POD_NOT_CREATED`, :data:`RESTORE_POD_FAILED_TO_START`,
+  :data:`RESTORE_POD_START_TIMED_OUT`).
 - ``notice_pending``, ``notice_id`` and ``source``: the agent is told once
   that its workspace was restored from a snapshot (``source="snapshot"``),
   that its processes were stopped while the files were kept
@@ -88,6 +89,9 @@ RESTORE_STORE_UNAVAILABLE = "snapshot store unavailable"
 RESTORE_POD_NOT_CREATED = "workspace pod was not created"
 #: ``last_error`` of a restore whose new Pod failed or went away.
 RESTORE_POD_FAILED_TO_START = "workspace pod failed to start"
+#: ``last_error`` of a restore whose new Pod was not ready by its restore
+#: start deadline (``container_restore_start_deadline_seconds``).
+RESTORE_POD_START_TIMED_OUT = "workspace pod did not start in time"
 
 _ERROR_MAX_CHARS = 300
 _ZERO_RECORD = {"attempts": 0, "last_error": None, "held": False, "held_at": None}
@@ -504,6 +508,7 @@ __all__ = [
     "RESTORE_KEY",
     "RESTORE_POD_FAILED_TO_START",
     "RESTORE_POD_NOT_CREATED",
+    "RESTORE_POD_START_TIMED_OUT",
     "RESTORE_STORE_UNAVAILABLE",
     "WORKSPACE_SNAPSHOT_RESTORE_REQUIRED_KEY",
     "arm_git_rebuild_notice",

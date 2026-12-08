@@ -676,6 +676,12 @@ orchestrator:
     # its files and its messages wait until a try works. A permanent Delete
     # with force ends the Session.
     maxFailuresPastMark: 5
+    # -- Seconds a restored workspace's new Pod may take to become ready.
+    # After that its Pod is deleted and a new one is asked for; a job's
+    # restore counts one failed attempt. Keep it above
+    # workspace.imagePullTimeoutSeconds when custom images are used. Applies
+    # whether or not enabled is true.
+    restoreStartDeadlineSeconds: 900
   # -- Admit exact never-Ready cancelled Job VM retention. New admissions only:
   # persisted retention guards, retries and typed permanent Delete stay active
   # when false. Enable only after qualified controllers and cleanup actors have

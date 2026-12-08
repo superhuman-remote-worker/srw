@@ -128,6 +128,9 @@ def make_mock_db():
         return _MockAsyncCtx(True)
 
     type(db).thread_advisory_lock = _thread_advisory_lock
+    # A restore's new Pod is within its restore start deadline unless a test
+    # says otherwise.
+    db.restore_start_overdue = AsyncMock(return_value=False)
     return db
 
 
@@ -2004,6 +2007,151 @@ class TestRestoreCreation:
         provisioner.release_workspace_restore_work.assert_awaited_once()
         provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
         provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "phase",
+        ["Pending", "Running", "Unknown"],
+        ids=["pending", "running-not-ready", "unknown"],
+    )
+    async def test_an_overdue_pending_pod_is_retired(
+        self, restore_record, monkeypatch, phase
+    ):
+        # Past its restore start deadline, a Pod that may still start is
+        # counted as one that did not start in time and is put back to sleep
+        # in any phase, after its restore work was released.
+        monkeypatch.setenv("CONTAINER_RESTORE_START_DEADLINE_SECONDS", "600")
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = self._new_pod_refused(svc, observed_pod(phase=phase))
+        svc._db.restore_start_overdue.return_value = True
+        order = []
+
+        async def release(*_args, **_kwargs):
+            order.append("restore work released")
+            return True
+
+        async def prepare(*_args, **_kwargs):
+            order.append("cleanup intent prepared")
+            return {"id": CLEANUP_ID, "intent_generation": 4}
+
+        provisioner.release_workspace_restore_work.side_effect = release
+        provisioner.prepare_workspace_cleanup_intent.side_effect = prepare
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        # The deadline is asked about the restore's own reservation, in the
+        # database's time, with the setting read now.
+        svc._db.restore_start_overdue.assert_awaited_once_with(
+            "some-job-id",
+            owner_kind="job",
+            reservation_id=CREATION_ID,
+            deadline_seconds=600,
+        )
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod did not start in time",
+            max_attempts=ANY,
+        )
+        assert order == ["restore work released", "cleanup intent prepared"]
+        provisioner.prepare_workspace_cleanup_intent.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id"),
+            expected_runtime_incarnation=SUCCESSOR_RUNTIME,
+            target_disposition="suspended",
+            reclaim_shared_resources=False,
+            suspended_at=ANY,
+            snapshot_restore_required=True,
+            admission_source="explicit",
+        )
+        provisioner.reconcile_workspace_cleanup_intent.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id"),
+            expected_runtime_incarnation=SUCCESSOR_RUNTIME,
+            intent_generation=4,
+        )
+        svc._extract_snapshot.assert_not_awaited()
+        provisioner.complete_workspace_restore_work.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_an_overdue_pod_the_api_could_not_read_is_counted_and_not_retired(
+        self, restore_record
+    ):
+        # No Pod was observed, so there is no Pod object to put back to sleep;
+        # the next pass that reads it retires it.
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = self._new_pod_refused(svc, None)
+        provisioner.read_workspace_pod.side_effect = ApiException(status=500)
+        svc._db.restore_start_overdue.return_value = True
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod did not start in time",
+            max_attempts=ANY,
+        )
+        provisioner.release_workspace_restore_work.assert_awaited_once()
+        provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+        provisioner.reconcile_workspace_cleanup_intent.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "pod",
+        [observed_pod(phase="Failed"), observed_pod(terminating=True), None],
+        ids=["failed", "terminating", "gone"],
+    )
+    async def test_a_pod_that_failed_is_counted_as_before_past_its_deadline(
+        self, restore_record, pod
+    ):
+        # A Pod that failed or went away is a failed start, whatever the
+        # deadline says: the deadline is not even asked.
+        svc = make_service()
+        configure_job_restore(svc)
+        self._new_pod_refused(svc, pod)
+        svc._db.restore_start_overdue.return_value = True
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        svc._db.restore_start_overdue.assert_not_awaited()
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db,
+            job_id="some-job-id",
+            error="workspace pod failed to start",
+            max_attempts=ANY,
+        )
+
+    @pytest.mark.parametrize(
+        ("pod", "retirable"),
+        [
+            (observed_pod(phase="Pending"), True),
+            (observed_pod(phase="Running"), True),
+            (observed_pod(phase="Unknown"), True),
+            (observed_pod(phase="Failed"), True),
+            (observed_pod(terminating=True), True),
+            (observed_pod(uid=WORKSPACE_RUNTIME), False),
+            (None, False),
+        ],
+        ids=[
+            "pending",
+            "running",
+            "unknown",
+            "failed",
+            "terminating",
+            "another-pod",
+            "no-pod",
+        ],
+    )
+    def test_an_overdue_pod_is_retirable_while_its_own_object_is_there(
+        self, pod, retirable
+    ):
+        assert (
+            WorkspaceSuspensionService._restore_pod_overdue_retirable(
+                pod, SUCCESSOR_RUNTIME
+            )
+            is retirable
+        )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
