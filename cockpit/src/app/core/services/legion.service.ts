@@ -36,11 +36,13 @@ export const FULL_LEGION_READ: Readonly<LegionStartOptions> = {dots: 13, followS
  * Where the polled read stands:
  * - `idle`: not started, switched off, or waiting for the switch;
  * - `loading`: the first read is on its way (nothing to draw yet);
- * - `ready`: `read()` holds the latest answer;
- * - `failed`: the last read failed or was not the read (an HTML page, a
- *   proxy's error): hide the legion, say nothing;
- * - `old-server`: the orchestrator does not know the read (404): treat it
- *   like the switch being off.
+ * - `ready`: `read()` holds the latest good answer. A refresh that fails
+ *   keeps it on screen (the legion must not move unless it has to); the
+ *   next tick tries again;
+ * - `failed`: no read has succeeded yet and the last one failed or was not
+ *   the read (an HTML page, a proxy's error): hide the legion, say nothing;
+ * - `old-server`: the orchestrator does not know the read (404), also on a
+ *   refresh (the server was rolled back): treat it like the switch being off.
  */
 export type LegionReadStatus = 'idle' | 'loading' | 'ready' | 'failed' | 'old-server';
 
@@ -183,13 +185,16 @@ export class LegionService implements OnDestroy {
         this.status.set('ready');
       },
       error: (error: unknown) => {
-        this.read.set(null);
         if (error instanceof HttpErrorResponse && error.status === 404) {
+          this.read.set(null);
           this.oldServer = true;
           this.clearTimer();
           this.status.set('old-server');
           return;
         }
+        // A refresh blip keeps the last good read on screen; the timer
+        // scheduled above retries. Only a screen that never had one hides.
+        if (this.read() !== null) return;
         this.status.set('failed');
       },
     });

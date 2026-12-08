@@ -281,17 +281,59 @@ describe('LegionService', () => {
     expect(service.read()).toBeNull();
   });
 
-  it('hides the legion again when a later read fails', async () => {
+  it.each([
+    ['a 503', () => throwError(() => new HttpErrorResponse({status: 503}))],
+    ['a network error', () => throwError(() => new HttpErrorResponse({status: 0}))],
+    ['an HTML page', () => throwError(() => new HttpErrorResponse({status: 200, error: {error: new SyntaxError('<'), text: '<html>'}}))],
+    ['JSON that is not the read', () => of({detail: 'Bad Gateway'})],
+  ])('keeps the last good read through a refresh that fails with %s, and the next tick retries', async (_name, failure) => {
     let fail = false;
-    const {service} = harness({answer: () => (fail ? throwError(() => new HttpErrorResponse({status: 503})) : of(READ))});
+    const later: LegionRead = {...READ, generated_at: '2026-12-03T08:02:00Z'};
+    let good = READ;
+    const {service, http} = harness({answer: () => (fail ? failure() : of(good))});
+    service.start(LANDING_LEGION_READ);
+    TestBed.tick();
+    expect(service.read()).toEqual(READ);
+
+    fail = true;
+    await vi.advanceTimersByTimeAsync(ONE_TICK);
+    expect(http.get).toHaveBeenCalledTimes(2);
+    expect(service.status()).toBe('ready');
+    expect(service.read()).toEqual(READ);
+    expect(service.showStarterPrompts()).toBe(false);
+
+    fail = false;
+    good = later;
+    await vi.advanceTimersByTimeAsync(ONE_TICK);
+    expect(http.get).toHaveBeenCalledTimes(3);
+    expect(service.read()).toEqual(later);
+  });
+
+  it('hides the legion when the first read fails: there is no good read to keep', () => {
+    const {service} = harness({answer: () => throwError(() => new HttpErrorResponse({status: 503}))});
+    service.start(LANDING_LEGION_READ);
+    TestBed.tick();
+    expect(service.status()).toBe('failed');
+    expect(service.read()).toBeNull();
+    expect(service.showStarterPrompts()).toBe(false);
+  });
+
+  it('turns to the starter prompts on a 404 after a good read (the server was rolled back)', async () => {
+    let rolledBack = false;
+    const {service, http} = harness({
+      answer: () => (rolledBack ? throwError(() => new HttpErrorResponse({status: 404})) : of(READ)),
+    });
     service.start(LANDING_LEGION_READ);
     TestBed.tick();
     expect(service.read()).not.toBeNull();
 
-    fail = true;
+    rolledBack = true;
     await vi.advanceTimersByTimeAsync(ONE_TICK);
-    expect(service.status()).toBe('failed');
+    expect(service.status()).toBe('old-server');
     expect(service.read()).toBeNull();
+    expect(service.showStarterPrompts()).toBe(true);
+    await vi.advanceTimersByTimeAsync(ONE_TICK * 3);
+    expect(http.get).toHaveBeenCalledTimes(2);
   });
 
   it('reads one frame once for a list, without polling', async () => {
