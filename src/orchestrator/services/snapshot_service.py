@@ -669,10 +669,10 @@ def snapshot_store_unreachable(exc: BaseException) -> bool:
     ``ResponseStreamingError``, ``IncompleteReadError`` (a body cut short) and
     ``SSLError`` (the store cannot be used); Python's ``ConnectionError`` (a
     reset or a refused connection) and ``TimeoutError``; and
-    :class:`SnapshotStoreUnreachable`. An answer of the store
-    (``ClientError``: access denied, no such bucket or key, a 5xx) is not one,
-    nor is any other client error (``HTTPClientError`` itself, a malformed
-    request).
+    :class:`SnapshotStoreUnreachable`. A missing object or a refusal of the
+    store (``ClientError``: no such key, access denied, no such bucket, a 5xx)
+    is not one, nor is any other client error (``HTTPClientError`` itself, a
+    malformed request).
     """
     return isinstance(
         exc,
@@ -682,13 +682,11 @@ def snapshot_store_unreachable(exc: BaseException) -> bool:
 
 
 def _store_refused_read(exc: BaseException) -> bool:
-    """Whether ``exc`` is the store's refusal of a read: a ``ClientError``
-    whose code is not ``NoSuchKey`` (access denied, no such bucket, a 5xx).
-    A missing key is an answer, not a refusal."""
-    if not BOTO3_AVAILABLE or not isinstance(exc, ClientError):
-        return False
-    response = getattr(exc, "response", None) or {}
-    return response.get("Error", {}).get("Code") != "NoSuchKey"
+    """Whether ``exc``, raised by a read of the store, is a refused read: any
+    error but a missing object (:func:`_snapshot_object_missing`), such as
+    access denied, no such bucket, a 5xx or missing credentials. A missing
+    object is an answer; a refused read is not."""
+    return not _snapshot_object_missing(exc)
 
 
 class SnapshotService:
@@ -1218,10 +1216,11 @@ class SnapshotService:
 
         With ``raise_unreachable`` a store that cannot be reached
         (:func:`snapshot_store_unreachable`) raises
-        :class:`SnapshotStoreUnreachable` instead, and a read the store
-        refuses (a ``ClientError`` other than ``NoSuchKey``: access denied,
-        no such bucket, a 5xx) raises that ``ClientError``, unlogged: the
-        caller says what it was. A missing key is still ``None``.
+        :class:`SnapshotStoreUnreachable` instead, and a refused read (any
+        other error of the read but a missing object: access denied, no such
+        bucket, a 5xx, missing credentials) raises that error as it is,
+        unlogged: the caller says what it was. A missing object is still
+        ``None``.
         """
         if not self._available or not key:
             return None
@@ -2077,10 +2076,10 @@ class SnapshotService:
             entity_type: S3 prefix namespace ("jobs" or "threads").
             raise_unreachable: A store that cannot be reached raises
                 :class:`SnapshotStoreUnreachable` instead of giving None,
-                and a read the store refuses (a ``ClientError`` other than
-                ``NoSuchKey``) raises that ``ClientError``, unlogged: a store
-                that refuses the read does not answer (ruling W4-25). A
-                missing manifest is still None.
+                and a refused read (any other error of the read but a
+                missing object) raises that error as it is, unlogged: a
+                refused read is not an answer (ruling W4-25). A missing
+                manifest is still None.
 
         Returns:
             Parsed manifest dict, or None if not found.
@@ -2104,7 +2103,7 @@ class SnapshotService:
             parsed = json.loads(body)
             return parsed if isinstance(parsed, dict) else None
         except ClientError as e:
-            if e.response.get("Error", {}).get("Code") == "NoSuchKey":
+            if _snapshot_object_missing(e):
                 return None
             if raise_unreachable:
                 raise

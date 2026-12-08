@@ -37,6 +37,7 @@ from botocore.exceptions import (
     EndpointConnectionError,
     HTTPClientError,
     IncompleteReadError,
+    NoCredentialsError,
     ProxyConnectionError,
     ReadTimeoutError,
     ResponseStreamingError,
@@ -1262,11 +1263,11 @@ class TestGcSoftDeleteUnfinishedJobs:
 class TestStoreUnreachable:
     """A caller that asks (``raise_unreachable=True``) learns that the store
     could not be reached: the S3 client's connection and time-out errors
-    raise ``SnapshotStoreUnreachable``. An answer of the store (a missing
-    object, access denied, a 5xx) is not one, and a caller that does not
-    ask sees exactly what it saw before: ``None`` or ``False``. A read the
-    store refuses (any client error but a missing key) raises that error
-    itself to a caller that asks (ruling W4-25)."""
+    raise ``SnapshotStoreUnreachable``. A missing object is an answer
+    (``None``). A refused read is not an answer: any other error of the read
+    (access denied, a 5xx, missing credentials) reaches a caller that asks as
+    it is (ruling W4-25). A caller that does not ask sees exactly what it saw
+    before: ``None`` or ``False``."""
 
     _JOB_ID = "11111111-2222-4333-8444-555555555555"
     _ARCHIVE = b"an archive"
@@ -1353,11 +1354,29 @@ class TestStoreUnreachable:
         return release._store_answers(self._JOB_ID, entity_type=entity_type)
 
     @pytest.mark.asyncio
-    async def test_a_missing_manifest_is_an_answer(self, svc):
-        self._answers(svc, **{"manifest.json": self._refused("NoSuchKey")})
+    @pytest.mark.parametrize("code", ["NoSuchKey", "404", "NotFound"])
+    async def test_a_missing_manifest_is_an_answer(self, svc, code):
+        self._answers(svc, **{"manifest.json": self._refused(code)})
 
         assert await svc.get_manifest(self._JOB_ID, raise_unreachable=True) is None
         assert await self._store_check(svc, "jobs")() is True
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [NoCredentialsError(), HTTPClientError(error="Invalid URL 'http//garage'")],
+        ids=["no-credentials", "http-client-error"],
+    )
+    async def test_a_read_that_fails_without_a_store_error_is_not_an_answer(
+        self, svc, error
+    ):
+        self._answers(svc, **{"manifest.json": error})
+
+        # A caller that does not ask sees what it saw before.
+        assert await svc.get_manifest(self._JOB_ID) is None
+        with pytest.raises(type(error)):
+            await svc.get_manifest(self._JOB_ID, raise_unreachable=True)
+        assert await self._store_check(svc, "jobs")() is False
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("code", ["AccessDenied", "NoSuchBucket", "503"])
@@ -1389,16 +1408,24 @@ class TestStoreUnreachable:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "archive", ["refused", "served"], ids=["archive-refused", "archive-served"]
+    )
     async def test_a_restore_whose_manifest_read_is_refused_is_false(
-        self, svc, tmp_path
+        self, svc, tmp_path, archive
     ):
-        # The job restore asks with ``raise_unreachable``: a refused read is
-        # an answer of the store, so the download is False, as before.
-        self._answers(
+        # The job restore asks with ``raise_unreachable``: a refused manifest
+        # read is not an answer, so the download is False and the archive is
+        # not read, even when the store would serve it (ruling W4-27).
+        reads = self._answers(
             svc,
             **{
                 "manifest.json": self._refused("AccessDenied"),
-                "env.tar.zst": self._refused("AccessDenied"),
+                "env.tar.zst": (
+                    self._refused("AccessDenied")
+                    if archive == "refused"
+                    else self._ARCHIVE
+                ),
             },
         )
         dest = tmp_path / "restore.tar.zst"
@@ -1408,6 +1435,7 @@ class TestStoreUnreachable:
             is False
         )
         assert not dest.exists()
+        assert reads == ["manifest.json"]
 
     @pytest.mark.asyncio
     async def test_an_archive_the_store_stops_answering(self, svc, tmp_path):
