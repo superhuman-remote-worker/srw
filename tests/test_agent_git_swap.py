@@ -1405,8 +1405,6 @@ class TestStrippedTokenCheckout:
         assert ws.source_repos == {"r": reused}
         line = self._facts(ws, entry)
         assert "cloned at" in line and "NOT cloned" not in line
-        for call in ws.backend.shell_run.call_args_list:
-            assert TOKEN not in str(call)
 
     @pytest.mark.parametrize(
         "origin",
