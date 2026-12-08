@@ -308,10 +308,12 @@ async def cleanup_intents_of(db, w, runtime):
 
 async def past_the_restore_start_deadline(db, w, runtime):
     """The restore reservation that bound Pod ``runtime`` began its Kubernetes
-    writes one restore start deadline ago, in the database's time."""
+    writes, and was settled on that Pod, one restore start deadline ago, in
+    the database's time."""
     aged = await db.execute(
         "UPDATE managed_repository_workspace_creation_reservations "
-        "SET external_mutation_started_at = now() - make_interval(secs => $3) "
+        "SET external_mutation_started_at = now() - make_interval(secs => $3), "
+        "settled_at = now() - make_interval(secs => $3) "
         "WHERE owner_kind='job' AND owner_id=$1 AND operation_kind='restore' "
         "AND runtime_incarnation=$2",
         w.job_id,
@@ -1009,6 +1011,11 @@ async def test_the_restore_start_deadline_is_read_from_the_reservation_in_databa
     assert await overdue(reservation_id=uuid4()) is False
     assert await overdue(owner_id=uuid4()) is False
     assert await overdue(owner_kind="thread") is False
+    # A reservation of the same owner that is not a restore's: not asked about.
+    await set_operation_kind(db, reservation["id"], "create")
+    assert await overdue() is False
+    await set_operation_kind(db, reservation["id"], "restore")
+    assert await overdue() is True
     # A reservation that never started its Kubernetes writes has no clock.
     await db.execute(
         "UPDATE managed_repository_workspace_creation_reservations "
@@ -1016,6 +1023,106 @@ async def test_the_restore_start_deadline_is_read_from_the_reservation_in_databa
         reservation["id"],
     )
     assert await overdue() is False
+
+
+async def set_operation_kind(db, reservation_id, kind):
+    assert (
+        await db.execute(
+            "UPDATE managed_repository_workspace_creation_reservations "
+            "SET operation_kind=$2 WHERE id=$1",
+            reservation_id,
+            kind,
+        )
+        == "UPDATE 1"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_pod_created_late_in_a_re_entered_reservation_has_its_whole_deadline(
+    db, monkeypatch
+):
+    # A restore reservation whose Pod the cluster refused stays open and is
+    # re-entered; its Kubernetes writes may have begun long before the Pod
+    # that is finally created. That Pod's deadline counts from the record of
+    # its creation (the reservation settled on it), not from the first try.
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "5")
+    monkeypatch.delenv("CONTAINER_RESTORE_START_DEADLINE_SECONDS", raising=False)
+    deadline = container_restore_start_deadline_seconds()
+    w = await released_job(db, monkeypatch)
+    pods_keep_their_finalizer(w)
+    refuse_pod_creations(w, times=1)
+    pods_start_as(w, "Pending")
+    short_ready_wait(w, monkeypatch)
+    extract = FakeExtract(db)
+    service = suspension_for(db, w, extract)
+
+    # The cluster refuses the first Pod: counted, the reservation stays open.
+    assert await service.restore_workspace(str(w.job_id)) is False
+    [reservation] = await restore_reservations(db, w)
+    assert reservation["settled_at"] is None
+    assert reservation["external_mutation_started_at"] is not None
+    # The refusals went on for a whole deadline.
+    await db.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET external_mutation_started_at = now() - make_interval(secs => $2) "
+        "WHERE id=$1",
+        reservation["id"],
+        deadline,
+    )
+
+    # The next pass re-enters the reservation and the cluster accepts a Pod,
+    # which is still Pending: it is waited for, nothing more is counted.
+    assert await service.restore_workspace(str(w.job_id)) is False
+
+    [pending] = w.restore.created
+    [settled] = await restore_reservations(db, w)
+    assert settled["id"] == reservation["id"]
+    assert settled["settled_at"] is not None
+    assert str(settled["runtime_incarnation"]) == pending
+    assert (
+        await db.restore_start_overdue(
+            str(w.job_id),
+            owner_kind="job",
+            reservation_id=str(settled["id"]),
+            deadline_seconds=deadline,
+        )
+        is False
+    )
+    restore = await restore_record(db, w)
+    assert (restore["attempts"], restore["last_error"]) == (1, NOT_CREATED)
+    assert w.restore.deleted == []
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace["_runtime_incarnation"]) == (
+        "creating",
+        pending,
+    )
+
+    # Once the Pod's own record is a deadline old, it is counted and put back
+    # to sleep.
+    await db.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET settled_at = now() - make_interval(secs => $2) WHERE id=$1",
+        settled["id"],
+        deadline,
+    )
+    assert (
+        await db.restore_start_overdue(
+            str(w.job_id),
+            owner_kind="job",
+            reservation_id=str(settled["id"]),
+            deadline_seconds=deadline,
+        )
+        is True
+    )
+    await step_past_the_restore_backoff(db, w)
+    assert await service.restore_workspace(str(w.job_id)) is False
+
+    restore = await restore_record(db, w)
+    assert (restore["attempts"], restore["last_error"]) == (2, START_TIMED_OUT)
+    assert w.restore.deleted == [pending]
+    workspace = (await context_of(db, w))["workspace_container"]
+    assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
+    assert extract.calls == []
 
 
 @pytest.mark.asyncio

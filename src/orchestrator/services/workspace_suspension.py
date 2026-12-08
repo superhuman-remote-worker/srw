@@ -949,13 +949,14 @@ class WorkspaceSuspensionService:
     def _restore_pod_overdue_retirable(
         pod: WorkspacePodObservation | None, runtime_incarnation: str
     ) -> bool:
-        """Restore Pod B, past its restore start deadline, can be put back to
-        sleep: the read observed B's own Pod object, in any phase.
+        """Restore Pod B, not attested by its restore start deadline, can be
+        put back to sleep: the read observed B's own Pod object, in any phase.
 
-        ``Pending``, ``Running`` but not Ready and ``Unknown`` alike: past the
-        deadline B is not waited for any longer. A read that observed no Pod
-        (the API could not answer it) or another Pod under B's name gives
-        nothing to retire.
+        ``Pending``, ``Running`` but not Ready, ``Unknown``, and ``Running``
+        and Ready but refused by the attestation (its SSH host key, network
+        tier or fingerprint) alike: past the deadline B is not waited for any
+        longer. A read that observed no Pod (the API could not answer it) or
+        another Pod under B's name gives nothing to retire.
         """
         return pod is not None and pod.runtime_incarnation == runtime_incarnation
 
@@ -1901,12 +1902,14 @@ class WorkspaceSuspensionService:
                             )
                         )
                     except WorkspaceRuntimeAuthorityError as exc:
-                        # B is not Running and Ready. A B that failed or is
-                        # gone is a failed attempt; one that may still start
-                        # is continued by a later wake until its restore
-                        # reservation's start deadline has passed. Only a B
-                        # this read observed is held to the deadline: a read
-                        # the API could not answer proves nothing about B.
+                        # B was not attested (not Running and Ready, or its
+                        # identity was refused). A B that failed or is gone
+                        # is a failed attempt; one that may still start or
+                        # still be attested is continued by a later wake
+                        # until its restore start deadline has passed, then
+                        # counted as not attested in time. Only a B this read
+                        # observed is held to the deadline: a read the API
+                        # could not answer proves nothing about B.
                         (
                             failed_to_start,
                             observed_pod,

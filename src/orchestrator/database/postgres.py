@@ -19908,11 +19908,17 @@ class PostgresDB:
     ) -> bool:
         """Whether a restore's new Pod has used up its restore start deadline.
 
-        The clock is the reservation's ``external_mutation_started_at``, set
-        once when its creation first wrote to Kubernetes, and the database's
-        ``now()``: True once ``deadline_seconds`` have passed since then.
-        False for a reservation this owner does not have and for one that
-        never started its external mutation. Reads only.
+        The clock is the restore reservation's own record, compared with the
+        database's ``now()``: the later of ``external_mutation_started_at``
+        (set once, when its creation first wrote to Kubernetes) and
+        ``settled_at`` (set when the reservation settled on the Pod it
+        created). A reservation whose Pod the cluster refused stays open and
+        is re-entered, so its first write can be much older than the Pod
+        finally created; that Pod gets its whole deadline from its own
+        record. True once ``deadline_seconds`` have passed since the clock.
+        False for a reservation this owner does not have, for one that is
+        not a restore's, and for one that never started its external
+        mutation. Reads only.
         """
 
         try:
@@ -19929,10 +19935,11 @@ class PostgresDB:
             return False
         async with self.acquire() as conn:
             overdue = await conn.fetchval(
-                "SELECT now() >= external_mutation_started_at + "
-                "make_interval(secs => $4) "
+                "SELECT now() >= GREATEST(external_mutation_started_at, "
+                "settled_at) + make_interval(secs => $4) "
                 "FROM managed_repository_workspace_creation_reservations "
                 "WHERE id = $1 AND owner_kind = $2 AND owner_id = $3 "
+                "AND operation_kind = 'restore' "
                 "AND external_mutation_started_at IS NOT NULL",
                 reservation_uuid,
                 owner_kind,
