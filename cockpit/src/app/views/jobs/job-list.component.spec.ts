@@ -16,7 +16,7 @@ import {UserService} from '../../core/services/user.service';
 import {ViewportService} from '../../core/services/viewport.service';
 import {AppToastService} from '../../ui/toast';
 import {JobSummary} from '../../core/models/audit.model';
-import {JobListComponent, jobCloudAction} from './job-list.component';
+import {JobListComponent, jobCloudAction, linkedJobId} from './job-list.component';
 
 // The real catalogue, so these specs double as proof the jobs.* keys the
 // template asks for actually exist — a key missing from BOTH locales passes
@@ -1781,6 +1781,66 @@ describe('JobListComponent — filters drive the URL', () => {
     expect(component.totalIsCapped()).toBe(true);
     expect(component.hasMore()).toBe(false);
     expect(component.jobs().map((row) => row.id)).toEqual(['b']);
+  });
+});
+
+describe('JobListComponent — a link opens one job\'s panel (?job=)', () => {
+  // The legion's job dots: /jobs?search=<id>&origin=all&job=<id>.
+  const id = '0f8fad5b-d9cb-469f-a165-70867728950e';
+  const link = {search: id, origin: 'all', job: id};
+
+  beforeAll(async () => {
+    await ɵresolveComponentResources(() => Promise.resolve(''));
+  });
+  afterEach(() => TestBed.resetTestingModule());
+
+  it('filters the list to that job and opens its panel', () => {
+    const params = new BehaviorSubject(paramMap(link));
+    const {fixture, component, api} = mountLogic({
+      params,
+      api: {getJobsPage: vi.fn().mockReturnValue(of(page([job(id)])))} as Partial<ApiService>,
+    });
+    fixture.detectChanges();
+
+    expect(component.filters().search).toBe(id);
+    expect(component.filters().origin).toEqual([]);
+    expect(component.selectedJobId()).toBe(id);
+    expect(component.expandedJobIds().has(id)).toBe(true);
+    expect(api.getJob).toHaveBeenCalledWith(id);
+    expect(component.displayRows().map((row) => [row.job.id, row.kind])).toEqual([[id, 'job'], [id, 'detail']]);
+  });
+
+  it('does not reopen a panel the reader closed when a later filter change keeps the parameter', () => {
+    const params = new BehaviorSubject(paramMap(link));
+    const {fixture, component, api} = mountLogic({params});
+    fixture.detectChanges();
+    component.toggleExpand(id);
+    expect(component.expandedJobIds().has(id)).toBe(false);
+
+    // writeUrl merges, so ?job= rides along with the next filter.
+    params.next(paramMap({...link, status: 'failed'}));
+
+    expect(component.expandedJobIds().has(id)).toBe(false);
+    expect(api.getJob).toHaveBeenCalledTimes(1);
+  });
+
+  it('ignores a value that is not a job id', () => {
+    const params = new BehaviorSubject(paramMap({job: '../../etc'}));
+    const {fixture, component, api} = mountLogic({params});
+    fixture.detectChanges();
+    expect(component.expandedJobIds().size).toBe(0);
+    expect(component.selectedJobId()).toBeNull();
+    expect(api.getJob).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [id, id],
+    [`  ${id.toUpperCase()} `, id],
+    ['0f8fad5b', null],
+    ['', null],
+    [null, null],
+  ])('linkedJobId(%j) → %j', (raw, expected) => {
+    expect(linkedJobId(raw)).toBe(expected);
   });
 });
 

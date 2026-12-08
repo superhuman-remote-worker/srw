@@ -93,6 +93,19 @@ function readParamMap(params: ParamMap): Record<string, string | string[]> {
   return out;
 }
 
+const JOB_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The job whose panel a link opens (`/jobs?search=<id>&origin=all&job=<id>`,
+ * the legion's job dots: legion_view_on_the_new_chat_landing.md § Click). Not
+ * a filter: `search` narrows the list to that job, this opens its row. A value
+ * that is not a job id is ignored, as the filters ignore what they cannot read.
+ */
+export function linkedJobId(raw: string | null): string | null {
+  const id = raw?.trim() ?? '';
+  return JOB_ID_PATTERN.test(id) ? id.toLowerCase() : null;
+}
+
 /** A row in the hierarchical job list. */
 interface JobRow {
   job: JobSummary;
@@ -1426,6 +1439,7 @@ export class JobListComponent implements OnInit, OnDestroy {
       this.searchDraft.set(next.search);
       this.load();
       this.loadFacets();
+      this.openLinkedJob(linkedJobId(params.get('job')));
     });
 
     this.api.getSnapshotStats().subscribe((stats) => {
@@ -1755,6 +1769,23 @@ export class JobListComponent implements OnInit, OnDestroy {
 
   selectJob(jobId: string): void {
     this.selectedJobId.set(jobId);
+  }
+
+  /** The `?job=` the panel was last opened for: a later filter change keeps
+   *  the parameter in the URL (`merge`), and must not reopen a panel the
+   *  reader has closed since. */
+  private linkedJobOpened: string | null = null;
+
+  /**
+   * Open the panel a link names (`?job=<id>`), once per id. The row is
+   * selected and marked expanded at once; its panel draws when the list
+   * brings the row, and its detail loads now.
+   */
+  private openLinkedJob(jobId: string | null): void {
+    if (jobId === null || jobId === this.linkedJobOpened) return;
+    this.linkedJobOpened = jobId;
+    this.selectJob(jobId);
+    if (!this.expandedJobIds().has(jobId)) this.toggleExpand(jobId);
   }
 
   /**
