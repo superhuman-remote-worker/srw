@@ -164,7 +164,9 @@ FAMILY_MAKER: dict[str, str] = {
 #: nothing, and the ``codex/`` transport prefix is not a Codex model.
 #: DeepSeek comes before Qwen and Meta so its distills of their models stay
 #: DeepSeek's; Qwen comes before Meta so an ``ollama/qwen...`` name is not
-#: read as Llama.
+#: read as Llama. The Llama pattern skips the "llama" inside "ollama", so a
+#: model Ollama serves (``ollama/glm-...``, ``ollama/grok-...``) keeps its own
+#: maker, while ``ollama/llama3.3`` is still Meta's.
 _NAME_MAKER: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"claude", re.IGNORECASE), MAKER_ANTHROPIC),
     (
@@ -178,7 +180,7 @@ _NAME_MAKER: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"gemini|gemma", re.IGNORECASE), MAKER_GOOGLE),
     (re.compile(r"minimax", re.IGNORECASE), MAKER_MINIMAX),
     (re.compile(r"qwen|qwq", re.IGNORECASE), MAKER_QWEN),
-    (re.compile(r"llama|muse", re.IGNORECASE), MAKER_META),
+    (re.compile(r"(?<!o)llama|muse", re.IGNORECASE), MAKER_META),
     (
         re.compile(
             r"mistral|codestral|magistral|ministral|devstral|pixtral|voxtral",

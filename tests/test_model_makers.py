@@ -137,6 +137,25 @@ def test_an_unmapped_family_falls_back_to_the_name():
     assert maker_of("eleven_multilingual_v2", "elevenlabs") is None
 
 
+@pytest.mark.parametrize(
+    ("model_id", "maker"),
+    [
+        ("ollama/glm-4.6", "zai"),
+        ("OLLAMA/glm-5.3", "zai"),
+        ("ollama/grok-4", "xai"),
+        ("ollama/mistral-small3.2", "mistral"),
+        ("ollama/some-house-model", None),
+        ("ollama/llama3.3", "meta"),
+        ("ollama/llama3.3:70b", "meta"),
+        ("llama-3.3-70b", "meta"),
+        ("meta-llama/Llama-4-Scout", "meta"),
+    ],
+)
+def test_the_ollama_transport_is_not_meta(model_id, maker):
+    # "ollama" holds "llama": the Meta pattern must not read the transport.
+    assert maker_of(model_id, "default") == maker
+
+
 def test_a_bare_o_digit_or_the_codex_prefix_is_not_openai():
     assert maker_of("neo1-chat", "default") is None
     assert maker_of("codex/gemini-3.8-flash", "default") == "google"
