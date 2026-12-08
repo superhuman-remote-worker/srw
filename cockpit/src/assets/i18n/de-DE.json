@@ -6016,6 +6016,36 @@
       "releasing": "Workspace wird schlafen gelegt",
       "held": "Workspace braucht Aufmerksamkeit"
     },
+    "page": {
+      "title": "Legion",
+      "failed": "Die Legion konnte gerade nicht gelesen werden. Die Seite versucht es jede Minute erneut.",
+      "oldServer": "Dieser Server bietet die Legion noch nicht an."
+    },
+    "counts": {
+      "projectOne": "1 Projekt",
+      "projects": "{{n}} Projekte",
+      "unitOne": "1 Einheit",
+      "units": "{{n}} Einheiten",
+      "officerOne": "1 Offizier",
+      "officers": "{{n}} Offiziere",
+      "waitingOne": "{{n}} wartet auf Sie",
+      "waiting": "{{n}} warten auf Sie",
+      "workingOne": "{{n}} arbeitet",
+      "working": "{{n}} arbeiten",
+      "standing_byOne": "{{n}} in Bereitschaft",
+      "standing_by": "{{n}} in Bereitschaft",
+      "pausedOne": "{{n}} pausiert",
+      "paused": "{{n}} pausiert"
+    },
+    "list": {
+      "toggle": "Liste",
+      "toggleLabel": "{{project}} als Liste",
+      "label": "Einheiten von {{project}}",
+      "loading": "Liste wird gelesen …",
+      "failed": "Die Liste konnte nicht gelesen werden.",
+      "empty": "In diesem Rahmen steht gerade niemand.",
+      "more": "und {{count}} weitere: Auftragsliste öffnen"
+    },
     "detail": {
       "job": {
         "processing": "arbeitet, gestartet {{ago}}",

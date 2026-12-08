@@ -6016,6 +6016,36 @@
       "releasing": "workspace being put to sleep",
       "held": "workspace needs attention"
     },
+    "page": {
+      "title": "Legion",
+      "failed": "The legion could not be read just now. The page tries again every minute.",
+      "oldServer": "This server does not offer the legion yet."
+    },
+    "counts": {
+      "projectOne": "1 project",
+      "projects": "{{n}} projects",
+      "unitOne": "1 unit",
+      "units": "{{n}} units",
+      "officerOne": "1 officer",
+      "officers": "{{n}} officers",
+      "waitingOne": "{{n}} waiting for you",
+      "waiting": "{{n}} waiting for you",
+      "workingOne": "{{n}} working",
+      "working": "{{n}} working",
+      "standing_byOne": "{{n}} standing by",
+      "standing_by": "{{n}} standing by",
+      "pausedOne": "{{n}} paused",
+      "paused": "{{n}} paused"
+    },
+    "list": {
+      "toggle": "List",
+      "toggleLabel": "{{project}} as a list",
+      "label": "Units of {{project}}",
+      "loading": "Reading the list…",
+      "failed": "The list could not be read.",
+      "empty": "Nothing stands in this frame right now.",
+      "more": "and {{count}} more: open the Jobs list"
+    },
     "detail": {
       "job": {
         "processing": "working, started {{ago}}",

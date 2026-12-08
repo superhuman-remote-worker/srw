@@ -148,6 +148,17 @@ export const routes: Routes = [
       import('./views/automations/automations-page.component').then(m => m.AutomationsPageComponent),
     canActivate: [authGuard],
   },
+  // The legion's full view (legion_view_on_the_new_chat_landing.md § Many
+  // units, many projects): every frame, the counts, a list per frame. Reached
+  // from the New chat screen's +N, its ninth frame and a tapped frame
+  // (`?project=<id|none>`); no rail entry. Lazy, so the initial bundle
+  // carries none of it.
+  {
+    path: 'legion',
+    loadComponent: () =>
+      import('./views/legion/legion-page.component').then((m) => m.LegionPageComponent),
+    canActivate: [authGuard],
+  },
   // Settings is one page per section, all rendered by SettingsComponent from
   // the route's `section` (navigation_fixed_rail.md §5). Loaded on demand,
   // keeping account and subscription controls out of the initial chat bundle

@@ -165,6 +165,19 @@ describe('app.routes — workspace templates (Slice A3)', () => {
   });
 });
 
+describe('app.routes — the legion full view', () => {
+  it('loads /legion on demand behind the auth guard, before the catch-all', async () => {
+    const route = routes.find((r) => r.path === 'legion');
+    expect(route?.canActivate).toEqual([authGuard]);
+    expect(route?.component).toBeUndefined();
+    expect(typeof route?.loadComponent).toBe('function');
+    const component = await route!.loadComponent!();
+    expect(component).toBe((await import('./views/legion/legion-page.component')).LegionPageComponent);
+    const paths = routes.map((r) => r.path);
+    expect(paths.indexOf('legion')).toBeLessThan(paths.indexOf('**'));
+  });
+});
+
 describe('app.routes — lazy pages', () => {
   // The landing page IS ChatPageComponent, so it is in the initial bundle
   // anyway; sessions/:threadId reuses it rather than adding an async hop.
