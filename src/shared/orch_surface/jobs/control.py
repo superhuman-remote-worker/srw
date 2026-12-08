@@ -167,7 +167,8 @@ async def resume_job_with_feedback(
 
     MUTATION — and with feedback, DESTRUCTIVE: the worker archives its
     in-flight todos and re-plans from scratch against the feedback; its
-    conversation is kept (compacted only when it is near the model's limit).
+    conversation is kept (compacted only when it is near the model's limit,
+    or when the job had stopped on a model error).
     Use it when the plan itself is wrong; for a mid-run course correction use
     send_message_to_job (non-destructive, lands in the worker's next LLM turn
     with urgent=true). Completed jobs and jobs terminalized as
