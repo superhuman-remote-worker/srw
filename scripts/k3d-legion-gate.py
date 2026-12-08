@@ -16,11 +16,12 @@ Proves the read and the screen against the running orchestrator and Cockpit:
             seconds); a ``pending_review`` job from a short ``review``-autonomy
             run; automations by SQL (an enabled cron with its next run a week
             away, one switched off, one with a live run held paused); one
-            session mid-turn on --model and two by SQL whose last turn ended
-            23 h and 25 h ago; one officer awake (commissioned on S, during his
-            first wake) and one held (commissioned on U's project, then held
-            through the public Hold route). The 1,000-queued case stays in the
-            real-PostgreSQL test, never on k3d;
+            session mid-turn on --model, a second with one short turn, and two
+            by SQL whose last turn ended 23 h and 25 h ago; one officer awake
+            (commissioned on S, during his first wake) and one held
+            (commissioned on U's project, then held through the public Hold
+            route). The 1,000-queued case stays in the real-PostgreSQL test,
+            never on k3d;
 * reads     ``GET /api/me/legion`` as U, as V, and as the admin on "All data"
             and with ``X-Admin-View-As: user``, compared with the per-kind
             oracle of the WP2 gate, restricted to the gate's projects (the
@@ -30,6 +31,10 @@ Proves the read and the screen against the running orchestrator and Cockpit:
             "All data" the automations by SQL; the Sessions list without
             ownerless rows and officer threads, by the 24-hour window rule. A
             non-JSON answer fails;
+* End       the second session, once its turn has ended, is ended through the
+            route the Cockpit's End button calls (``DELETE
+            /api/persistent/threads/<id>``, not permanent) and is gone from
+            U's very next read, while the 23 h session stays (D24);
 * browser   Python Playwright from .venv (``ignore_https_errors``,
             ``service_workers="block"``) as the admin in both view modes, both
             themes through ``localStorage['cockpit:theme']``, at 1440x900,
@@ -42,8 +47,10 @@ Proves the read and the screen against the running orchestrator and Cockpit:
 Without ``--run --confirm LOCAL-K3D-DISPOSABLE`` it prints this plan and
 touches nothing. Everything it makes is named with the gate id and removed at
 the end (``finally``): jobs cancelled and deleted, sessions deleted, officers
-decommissioned, automations and SQL rows deleted, the tokens revoked, the
-users suspended, the admin's membership and preferences put back. Run it
+decommissioned, the tokens revoked, the users suspended, automations and SQL
+rows deleted (each statement on its own, so one failure skips nothing else),
+the admin's membership removed and, when the gate read them, the admin's
+preferences put back. Run it
 alone, from the repository root, with the repository venv:
 
     .venv/bin/python scripts/k3d-legion-gate.py                 # the plan
@@ -120,6 +127,9 @@ SLOW_TASK = (
     "Do not use any tools. Then finish."
 )
 
+#: A short task: one turn that ends by itself, for the session to End.
+SHORT_TASK = "Reply with the single word READY. Do not use any tools."
+
 #: What the keyboard pass reads for a focused element inside the legion's
 #: grid that is no cell of it (a second tab stop would show as this).
 IN_GRID_NO_CELL = "<in the grid, on no cell>"
@@ -140,20 +150,27 @@ Legion gate (local k3d only). With --run --confirm {confirm} it will:
      PUT /api/jobs/<id>/pause, a created job with the operator hold (SQL), a
      pending_review job (review autonomy, U's project); automations by SQL in
      S (enabled cron a week away, one off, one with a held live run); a
-     session mid-turn (U, S) and two by SQL ended 23 h and 25 h ago; an
-     officer commissioned on S (awake during his first wake) and one on U's
-     project held through POST /api/projects/<id>/officer/hold;
+     session mid-turn (U, S), a second session (U, S) with one short turn,
+     and two by SQL ended 23 h and 25 h ago; an officer commissioned on S
+     (awake during his first wake) and one on U's project held through
+     POST /api/projects/<id>/officer/hold;
   3. watch U's legion for up to {observe} s until the processing job, the
      open turn and the awake officer show, then read GET /api/me/legion as U,
      V, the admin on "All data" and with X-Admin-View-As: user, and compare
      each kind with its oracle, restricted to the gate's projects;
-  4. drive the Cockpit as the admin with Python Playwright in both view modes
+  4. End (D24): once the second session's turn has ended and U's legion
+     shows it resting, end it as the Cockpit's End button does (DELETE
+     /api/persistent/threads/<id>, not permanent; ?force=true only if the
+     server answers 409), then read U's legion once: the session is gone,
+     the 23 h session is still there;
+  5. drive the Cockpit as the admin with Python Playwright in both view modes
      and both themes at 1440x900, 1280x700 and 390x844 (touch), a keyboard
      pass and reduced motion; screenshots into {shots};
-  5. cancel and delete the jobs, delete the sessions and automations,
-     decommission the officers, delete the SQL rows, revoke the tokens,
-     suspend the users, remove the admin's membership and restore the
-     admin's preferences.
+  6. clean up, each step on its own so one failure skips nothing (every
+     failure is reported): decommission the officers, delete the sessions,
+     cancel and delete the jobs, revoke the tokens, suspend the users,
+     delete the automations and SQL rows, remove the admin's membership,
+     and restore the admin's preferences if step 1 read them.
 """
 
 
@@ -240,7 +257,9 @@ class Gate:
         self.shared: str = ""
         self.admin: str = ""
         self.admin_id: str = ""
-        self.admin_prefs: dict[str, Any] = {}
+        #: The admin's preferences as setup() read them; None until then,
+        #: and cleanup restores nothing it never read.
+        self.admin_prefs: dict[str, Any] | None = None
         self.jobs: dict[str, str] = {}
         self.sql_jobs: list[str] = []
         self.automations: dict[str, str] = {}
@@ -405,6 +424,7 @@ class Gate:
             self.seed()
             self.observe()
             self.reads()
+            self.end_session()
             if not self.args.skip_browser:
                 self.browser()
         finally:
@@ -422,8 +442,10 @@ class Gate:
         self.admin_id = str(((me or {}).get("user") or me or {}).get("id") or "")
         if not self.admin_id:
             raise RuntimeError(f"cannot read the admin's id: {status} {me}")
-        _status, prefs = self.call(self.admin, "GET", "/api/settings/preferences")
-        prefs = prefs if isinstance(prefs, dict) else {}
+        status, prefs = self.call(self.admin, "GET", "/api/settings/preferences")
+        if status != 200 or not isinstance(prefs, dict):
+            # Not read, so not changed: cleanup could not put them back.
+            raise RuntimeError(f"cannot read the admin's preferences: {status} {prefs}")
         self.admin_prefs = {
             key: prefs.get(key) for key in ("admin_view_mode", "legion_view")
         }
@@ -513,44 +535,11 @@ class Gate:
         self.sql_jobs.append(run)
         self.jobs["automation-run"] = run
 
-        # Sessions: one real turn, two by SQL whose last turn ended 23 h and
-        # 25 h ago (triggers off: the read is under test, not the writers).
-        status, body = self.call(
-            U["token"],
-            "POST",
-            "/api/persistent/threads",
-            {
-                "title": f"{self.gate_id} mid-turn",
-                "project_ids": [self.shared],
-                "model": self.args.model,
-            },
-        )
-        thread = (
-            (body.get("thread_id") or body.get("id"))
-            if isinstance(body, dict)
-            else None
-        )
-        if not self.check(
-            "seed: U's session is created", bool(thread), f"{status} {body}"
-        ):
-            raise RuntimeError("no session")
-        self.sessions["mid-turn"] = str(thread)
-        deadline = time.time() + 300
-        while True:
-            status, body = self.call(
-                U["token"],
-                "POST",
-                f"/api/persistent/threads/{thread}/input",
-                {"content": SLOW_TASK},
-            )
-            if status in (200, 201, 202, 204) or time.time() > deadline:
-                break
-            time.sleep(5)
-        self.check(
-            "seed: the session takes its message",
-            status in (200, 201, 202, 204),
-            f"{status} {body}",
-        )
+        # Sessions: one long real turn, one short one (the session step 4
+        # ends), two by SQL whose last turn ended 23 h and 25 h ago (triggers
+        # off: the read is under test, not the writers).
+        self.start_session("mid-turn", SLOW_TASK)
+        self.start_session("to-end", SHORT_TASK)
         for label, hours in (("23h", 23), ("25h", 25)):
             thread = str(uuid.uuid4())
             age = f"interval '{hours} hours'"
@@ -596,6 +585,47 @@ class Gate:
             f"{status} {body}",
         )
         print(f"seeded: processing {processing}, review {review}", flush=True)
+
+    def start_session(self, label: str, content: str) -> str:
+        """U's real session in S, given one message."""
+        U = self.people["U"]
+        status, body = self.call(
+            U["token"],
+            "POST",
+            "/api/persistent/threads",
+            {
+                "title": f"{self.gate_id} {label}",
+                "project_ids": [self.shared],
+                "model": self.args.model,
+            },
+        )
+        thread = (
+            (body.get("thread_id") or body.get("id"))
+            if isinstance(body, dict)
+            else None
+        )
+        if not self.check(
+            f"seed: U's {label} session is created", bool(thread), f"{status} {body}"
+        ):
+            raise RuntimeError(f"no {label} session")
+        self.sessions[label] = str(thread)
+        deadline = time.time() + 300
+        while True:
+            status, body = self.call(
+                U["token"],
+                "POST",
+                f"/api/persistent/threads/{thread}/input",
+                {"content": content},
+            )
+            if status in (200, 201, 202, 204) or time.time() > deadline:
+                break
+            time.sleep(5)
+        self.check(
+            f"seed: the {label} session takes its message",
+            status in (200, 201, 202, 204),
+            f"{status} {body}",
+        )
+        return str(thread)
 
     def observe(self) -> None:
         """Watch U's legion until the units that exist only while a model
@@ -888,6 +918,55 @@ class Gate:
             not legion_units(all_read, self.projects())["session"],
         )
 
+    # -- End (D24) ------------------------------------------------------------
+    def end_session(self) -> None:
+        """The owner's End through the Cockpit's route: the ended session
+        leaves U's next read at once, not 24 hours later, while the 23 h
+        session (its last turn ended by itself) stays."""
+        U = self.people["U"]
+        thread = self.sessions["to-end"]
+        lane = self.psql(
+            f"SELECT COALESCE(execution_lane::text, '') FROM threads WHERE id = {sql_literal(thread)}"
+        )
+        self.check(
+            "end: the session to End is on the pinned lane", lane == "pinned", lane
+        )
+        # Its turn has ended and the legion shows it: resting.
+        look: tuple[Any, Any] = (None, None)
+        deadline = time.time() + OBSERVE_SECONDS
+        while time.time() < deadline:
+            _status, read = self.legion(U["token"])
+            unit = legion_units(read, {self.shared})["session"].get(thread) or {}
+            look = unit.get("state"), unit.get("detail")
+            if look == ("standing_by", "resting"):
+                break
+            time.sleep(3)
+        if not self.check(
+            "end: before End, U's legion shows the session resting",
+            look == ("standing_by", "resting"),
+            look,
+        ):
+            return
+        # The End button: not permanent; ?force=true is the Cockpit's answer,
+        # after the user confirms, to a 409 for a turn in flight.
+        path = f"/api/persistent/threads/{thread}"
+        status, body = self.call(U["token"], "DELETE", path)
+        if status == 409:
+            status, body = self.call(U["token"], "DELETE", path + "?force=true")
+        self.check("end: the End route answers 200", status == 200, f"{status} {body}")
+        _status, read = self.legion(U["token"])
+        sessions = legion_units(read, {self.shared})["session"]
+        self.check(
+            "end: U's next read no longer draws the ended session",
+            thread not in sessions,
+            sessions.get(thread),
+        )
+        self.check(
+            "end: the session ended 23 h ago by itself stays",
+            self.sessions["23h"] in sessions,
+            sorted(sessions),
+        )
+
     # -- the browser --------------------------------------------------------
     def set_admin_mode(self, mode: str) -> None:
         status, body = self.call(
@@ -1105,85 +1184,135 @@ class Gate:
     def cleanup(self) -> None:
         lit = sql_literal
         U = self.people.get("U")
+        failures: list[str] = []
 
         def quietly(what: str, step: Any) -> None:
             try:
                 step()
             except Exception as error:  # noqa: BLE001 - clean up the rest regardless
+                failures.append(what)
                 print(f"cleanup: {what}: {error}", file=sys.stderr)
+
+        def answered(token: str, method: str, path: str, body: Any = None) -> None:
+            # An API refusal is a failure too, reported like an exception.
+            status, answer = self.call(token, method, path, body)
+            if status >= 400:
+                raise RuntimeError(f"{status} {answer}")
 
         for project in self.officers.values():
             quietly(
                 f"decommission the officer of {project}",
-                lambda p=project: self.call(
+                lambda p=project: answered(
                     U["token"],
                     "POST",
                     f"/api/projects/{p}/officer/decommission",
                     {"force": True},
                 ),
             )
-        for label in ("mid-turn",):
+        for label in ("mid-turn", "to-end"):
             thread = self.sessions.get(label)
             if thread and U:
                 quietly(
                     f"delete session {thread}",
-                    lambda t=thread: self.call(
+                    lambda t=thread: answered(
                         U["token"],
                         "DELETE",
                         f"/api/persistent/threads/{t}?force=true&permanent=true",
                     ),
                 )
         for job in self.jobs.values():
+            # A job that has finished refuses its cancel; the delete that
+            # follows is the step that counts.
             quietly(
                 f"cancel job {job}",
                 lambda j=job: self.call(self.admin, "PUT", f"/api/jobs/{j}/cancel", {}),
             )
             quietly(
                 f"delete job {job}",
-                lambda j=job: self.call(self.admin, "DELETE", f"/api/jobs/{j}"),
+                lambda j=job: answered(self.admin, "DELETE", f"/api/jobs/{j}"),
             )
-        statements = []
+        # One psql call per statement: a failing DELETE skips nothing after
+        # it. The tokens and the users go first; the API calls above are the
+        # last to need U's token.
+        statements: list[tuple[str, str]] = [
+            (
+                "revoke the tokens",
+                f"UPDATE auth_tokens SET revoked_at = now() WHERE name LIKE {lit(self.gate_id + '-%')} AND revoked_at IS NULL;",
+            ),
+            (
+                "suspend the users",
+                f"UPDATE users SET is_approved = false WHERE email LIKE {lit(self.gate_id + '-%@example.invalid')};",
+            ),
+        ]
         if self.sql_jobs:
             statements.append(
-                "DELETE FROM jobs WHERE id IN ("
-                + ",".join(lit(j) for j in self.sql_jobs)
-                + ");"
+                (
+                    "delete the SQL jobs",
+                    "DELETE FROM jobs WHERE id IN ("
+                    + ",".join(lit(j) for j in self.sql_jobs)
+                    + ");",
+                )
             )
         if self.automations:
             statements.append(
-                "DELETE FROM automations WHERE id IN ("
-                + ",".join(lit(a) for a in self.automations.values())
-                + ");"
+                (
+                    "delete the automations",
+                    "DELETE FROM automations WHERE id IN ("
+                    + ",".join(lit(a) for a in self.automations.values())
+                    + ");",
+                )
             )
         if self.sql_threads:
             ids = ",".join(lit(t) for t in self.sql_threads)
-            statements.append(f"DELETE FROM thread_events WHERE thread_id IN ({ids});")
-            statements.append(f"DELETE FROM threads WHERE id IN ({ids});")
+            statements.append(
+                (
+                    "delete the SQL sessions' journal",
+                    f"DELETE FROM thread_events WHERE thread_id IN ({ids});",
+                )
+            )
+            statements.append(
+                ("delete the SQL sessions", f"DELETE FROM threads WHERE id IN ({ids});")
+            )
         if self.shared and self.admin_id:
             statements.append(
-                f"DELETE FROM project_members WHERE project_id = {lit(self.shared)} "
-                f"AND user_id = {lit(self.admin_id)};"
+                (
+                    "remove the admin's membership of S",
+                    f"DELETE FROM project_members WHERE project_id = {lit(self.shared)} "
+                    f"AND user_id = {lit(self.admin_id)};",
+                )
             )
-        statements += [
-            f"UPDATE auth_tokens SET revoked_at = now() WHERE name LIKE {lit(self.gate_id + '-%')} AND revoked_at IS NULL;",
-            f"UPDATE users SET is_approved = false WHERE email LIKE {lit(self.gate_id + '-%@example.invalid')};",
-        ]
-        quietly("SQL", lambda: self.psql("\n".join(statements) + "\n"))
-        # Absent means the defaults: the legion on, "All data".
-        restore = {k: v for k, v in self.admin_prefs.items() if v is not None}
-        restore.setdefault("legion_view", True)
-        restore.setdefault("admin_view_mode", "all")
-        quietly(
-            "the admin's preferences",
-            lambda: self.call(
-                self.admin, "PATCH", "/api/settings/preferences", restore
-            ),
-        )
+        for what, statement in statements:
+            quietly(what, lambda sql=statement: self.psql(sql + "\n"))
+        if self.admin_prefs is None:
+            print(
+                "cleanup: the admin's preferences were never read, so they are "
+                "left as they are",
+                file=sys.stderr,
+            )
+        else:
+            # Absent means the defaults: the legion on, "All data".
+            restore = {k: v for k, v in self.admin_prefs.items() if v is not None}
+            restore.setdefault("legion_view", True)
+            restore.setdefault("admin_view_mode", "all")
+
+            def put_back() -> None:
+                status, body = self.call(
+                    self.admin, "PATCH", "/api/settings/preferences", restore
+                )
+                if status != 200:
+                    raise RuntimeError(f"{status} {body}")
+
+            quietly("restore the admin's preferences", put_back)
         print(
             f"left on k3d: users {self.gate_id}-u/-v (suspended) with their personal "
             f"projects, the project {self.gate_id}-shared, and anything a refused "
             "delete kept"
         )
+        if failures:
+            print(
+                f"cleanup: {len(failures)} step(s) failed: " + "; ".join(failures),
+                file=sys.stderr,
+            )
 
 
 def main(argv: list[str] | None = None) -> int:
