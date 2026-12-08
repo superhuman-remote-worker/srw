@@ -16,7 +16,13 @@ from typing import Any
 from uuid import UUID
 
 from orchestrator.security.access import redact_config_override
-from orchestrator.services.cloud_mount_sidecar import PLAN_CONTEXT_KEY
+from orchestrator.services.cloud_mount_sidecar import (
+    PLAN_CONTEXT_KEY,
+    PLANLESS_CONTEXT_KEY,
+)
+from orchestrator.services.cloud_mount_status import (
+    STATUS_KEY as CLOUD_MOUNT_STATUS_KEY,
+)
 from orchestrator.services.container_provisioner import (
     WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
     WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
@@ -142,9 +148,10 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     md.pop(SESSION_PENDING_MEMORY_KEY, None)
     workspace = md.get("workspace_container")
     # The Pod's recorded cloud mount plan names internal remotes and the
-    # account they use; the owner reads cloud_mount_status instead. A pending
-    # upgrade's copy source carries the old workspace binding; the owner reads
-    # the projected ``workspace_upgrade`` instead. The count of refused
+    # account they use, and the record of a Pod created without one names
+    # the Pod by its UID; the owner reads cloud_mount_status instead. A
+    # pending upgrade's copy source carries the old workspace binding; the
+    # owner reads the projected ``workspace_upgrade`` instead. The count of refused
     # restore Pods carries the cluster's own words; it is for people reading
     # the database. A creation's record names the Pod a wake replaces, its
     # reservation and its claim; the owner reads ``container_lifecycle``. The
@@ -152,6 +159,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     # from its internal workspace route, which does not use this projection.
     internal_workspace_keys = (
         PLAN_CONTEXT_KEY,
+        PLANLESS_CONTEXT_KEY,
         SEED_FROM_KEY,
         WORKSPACE_RESTORE_REFUSALS_KEY,
         WORKSPACE_RUNTIME_CREATION_KEY,
@@ -166,6 +174,18 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
             key: value
             for key, value in workspace.items()
             if key not in internal_workspace_keys
+        }
+    # The cloud folders' record names the Pod (its UID) or the claim its
+    # states belong to, so a report of an earlier one never lands on its
+    # successor's; the agent's internal routes read it from the row. The
+    # owner reads the folders, their states and reasons, and what was left
+    # out.
+    mount_status = md.get(CLOUD_MOUNT_STATUS_KEY)
+    if isinstance(mount_status, dict) and "runtime_incarnation" in mount_status:
+        md[CLOUD_MOUNT_STATUS_KEY] = {
+            key: value
+            for key, value in mount_status.items()
+            if key != "runtime_incarnation"
         }
     # C2's VM upgrade seed marker carries the same old binding in its source,
     # and so does the copy a VM upgrade's abort restores (E4).

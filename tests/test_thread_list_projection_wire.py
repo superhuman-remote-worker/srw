@@ -16,9 +16,11 @@ from .test_stateless_idle_release_projection import (
     END_RECORD_CASES,
     END_RECORD_IDENTITIES,
     END_RECORD_KEYS,
+    POD_UID,
     WORKSPACE_IDENTITIES,
     WORKSPACE_IDENTITY_CASES,
     WORKSPACE_IDENTITY_KEYS,
+    _mounted_cloud_folders,
 )
 
 
@@ -93,6 +95,21 @@ def test_list_publishes_no_ide_record_claim_record_or_pod_address(monkeypatch) -
         )
         for thread in response.json()["threads"]
     ] == [(case.values[1], case.values[2]) for case in WORKSPACE_IDENTITY_CASES]
+
+
+def test_list_names_no_pod_uid_in_the_mount_records(monkeypatch) -> None:
+    row = _mounted_cloud_folders()
+
+    response = _client([row], monkeypatch).get("/api/persistent/threads")
+
+    assert response.status_code == 200
+    assert POD_UID not in response.text
+    # The Cockpit still reads each folder's state from the record.
+    (thread,) = response.json()["threads"]
+    assert (
+        thread["metadata"]["cloud_mount_status"]["mounts"]
+        == json.loads(row["metadata"])["cloud_mount_status"]["mounts"]
+    )
 
 
 def test_list_projects_settled_permanent_cleanup_without_failing_other_rows(

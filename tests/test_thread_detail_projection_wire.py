@@ -29,9 +29,11 @@ from .test_stateless_idle_release_projection import (
     END_RECORD_CASES,
     END_RECORD_IDENTITIES,
     END_RECORD_KEYS,
+    POD_UID,
     WORKSPACE_IDENTITIES,
     WORKSPACE_IDENTITY_CASES,
     WORKSPACE_IDENTITY_KEYS,
+    _mounted_cloud_folders,
 )
 
 THREAD_ID = "11111111-2222-4333-8444-555555555555"
@@ -225,6 +227,28 @@ def test_detail_route_publishes_no_ide_record_claim_record_or_pod_address(
         body["retirement_permanent"],
     ) == public
     assert body["container_lifecycle"] == lifecycle
+
+
+def test_detail_route_names_no_pod_uid_in_the_mount_records() -> None:
+    row = {
+        **_raw_row(),
+        "runtime_retirement_token": None,
+        "runtime_retirement_authorized_at": None,
+        "runtime_retirement_context": None,
+        "runtime_retirement_stage_receipt": None,
+        **_mounted_cloud_folders(),
+        "id": THREAD_ID,
+    }
+
+    response = _client(_Store(), row).get(f"/api/persistent/threads/{THREAD_ID}")
+
+    assert response.status_code == 200
+    assert POD_UID not in response.text
+    # The Cockpit still reads each folder's state from the record.
+    assert (
+        response.json()["metadata"]["cloud_mount_status"]["mounts"]
+        == json.loads(row["metadata"])["cloud_mount_status"]["mounts"]
+    )
 
 
 def test_detail_route_mints_a_missing_handle_and_projects_mounts() -> None:

@@ -4,10 +4,10 @@
 an End: a pending End is ``ending`` with End-retry and Delete controls, while
 a pending idle release is the Session's own ``suspended`` status. Public JSON
 never carries an End's or a release's record, a Pod UID or a host-key
-fingerprint of it, nor the IDE record, the claim records of the executors or
-the workspace Pod's address; the owner reads ``runtime_retirement_pending``,
-``retirement_disposition``, ``retirement_permanent`` and
-``container_lifecycle``.
+fingerprint of it, nor the IDE record, the claim records of the executors,
+the workspace Pod's address or its UID in the cloud mount records; the owner
+reads ``runtime_retirement_pending``, ``retirement_disposition``,
+``retirement_permanent`` and ``container_lifecycle``.
 """
 
 import copy
@@ -85,6 +85,19 @@ WORKSPACE_IDENTITIES = (
     SETTLED_POD_UID,
     IDE_LAST_ACTIVITY,
 )
+
+#: A cloud mount plan's fingerprint (``cloud_mount_sidecar.plan_fingerprint``).
+MOUNT_PLAN_FINGERPRINT = "7d" * 32
+#: One folder the Pod's sidecars mounted, as the agent's report left it.
+PROJECT_FOLDER_MOUNT = {
+    "mount_kind": "project",
+    "target_path": "/cloud/project",
+    "access": "read_write",
+    "state": "mounted",
+    "reason": None,
+    "reported_by": "agent",
+    "updated_at": "2026-12-08T08:39:12.000001+00:00",
+}
 
 
 def _session(*, disposition=None, with_records=True):
@@ -623,6 +636,76 @@ def test_the_public_workspace_record_keeps_its_status_port_and_service_name():
         "port": 30022,
         "host": f"ws-thread-{THREAD_ID[:12]}.{NAMESPACE}.svc.cluster.local",
     }
+
+
+def _cloud_mount_status():
+    """The cloud folders' record of the Pod (``cloud_mount_status``): its
+    plan's fingerprint, its UID, so an earlier Pod's report never lands on
+    its successor's record, and one mount the agent reported."""
+    return {
+        "version": 1,
+        "fingerprint": MOUNT_PLAN_FINGERPRINT,
+        "runtime_incarnation": POD_UID,
+        "updated_at": "2026-12-08T08:39:12.000001+00:00",
+        "notice": None,
+        "mounts": {"project": dict(PROJECT_FOLDER_MOUNT)},
+        "excluded": [],
+    }
+
+
+def _mounted_cloud_folders(*, as_text=True):
+    """A Session whose ready Pod carries both cloud mount records that name
+    its UID: the record of a Pod created without a plan
+    (``cloud_mount_planless``, ``planless_record``) and the folders' record.
+    One Pod records one or the other; the fixture carries both to check
+    both at once."""
+    metadata = {
+        "workspace_container": {
+            **_ready_workspace(),
+            "cloud_mount_planless": {
+                "runtime_incarnation": POD_UID,
+                "detail": "needs_new_pod",
+            },
+        },
+        "cloud_mount_status": _cloud_mount_status(),
+    }
+    return {
+        "id": THREAD_ID,
+        "status": "awaiting_user",
+        "execution_lane": "stateless",
+        "runtime_generation": GENERATION,
+        "metadata": json.dumps(metadata) if as_text else metadata,
+    }
+
+
+@pytest.mark.parametrize("as_text", [False, True], ids=["object", "text"])
+def test_the_public_session_names_no_pod_uid_in_its_mount_records(as_text):
+    thread = _mounted_cloud_folders(as_text=as_text)
+    stored = copy.deepcopy(thread)
+
+    result = redact_thread_metadata(thread)
+
+    # The row is not changed: the agent's workspace route and its mount
+    # status report read both records from it.
+    assert thread == stored
+    row = json.loads(thread["metadata"]) if as_text else thread["metadata"]
+    assert row["workspace_container"]["cloud_mount_planless"] == {
+        "runtime_incarnation": POD_UID,
+        "detail": "needs_new_pod",
+    }
+    assert row["cloud_mount_status"]["runtime_incarnation"] == POD_UID
+    metadata = result["metadata"]
+    assert "cloud_mount_planless" not in metadata["workspace_container"]
+    status = metadata["cloud_mount_status"]
+    assert "runtime_incarnation" not in status
+    assert status["fingerprint"] == MOUNT_PLAN_FINGERPRINT
+    assert status["mounts"] == {"project": PROJECT_FOLDER_MOUNT}
+    assert status == {
+        key: value
+        for key, value in _cloud_mount_status().items()
+        if key != "runtime_incarnation"
+    }
+    assert POD_UID not in json.dumps(result)
 
 
 def test_release_records_are_not_in_public_session_responses():
