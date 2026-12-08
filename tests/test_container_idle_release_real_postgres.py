@@ -136,7 +136,13 @@ class FakeSnapshots:
         self.manifest_error: BaseException | None = None
 
     async def get_manifest(
-        self, job_id, phase_number=None, entity_type="jobs", *, raise_unreachable=False
+        self,
+        job_id,
+        phase_number=None,
+        entity_type="jobs",
+        *,
+        raise_unreachable=False,
+        store_check=False,
     ):
         self.manifest_reads.append((job_id, entity_type, raise_unreachable))
         if self.manifest_error is not None:

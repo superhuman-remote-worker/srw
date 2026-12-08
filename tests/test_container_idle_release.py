@@ -150,7 +150,8 @@ class World:
         self.capture_writes: dict | None = dict(SNAPSHOT)
         self.capture_calls: list[dict] = []
         # The release's reads of the snapshot store, and the error they raise.
-        self.manifest_reads: list[tuple[str, str, bool]] = []
+        # (owner, entity type, raise_unreachable, store_check)
+        self.manifest_reads: list[tuple[str, str, bool, bool]] = []
         self.manifest_error: BaseException | None = None
         self.during_manifest_read = None
         self.verify_answer = (True, "ok")
@@ -268,10 +269,18 @@ class FakeSnapshots:
         return self.available
 
     async def get_manifest(
-        self, job_id, phase_number=None, entity_type="jobs", *, raise_unreachable=False
+        self,
+        job_id,
+        phase_number=None,
+        entity_type="jobs",
+        *,
+        raise_unreachable=False,
+        store_check=False,
     ):
         # Not in ``world.calls``: the order of the other steps stays as it is.
-        self.world.manifest_reads.append((job_id, entity_type, raise_unreachable))
+        self.world.manifest_reads.append(
+            (job_id, entity_type, raise_unreachable, store_check)
+        )
         if self.world.during_manifest_read is not None:
             self.world.during_manifest_read()
         if self.world.manifest_error is not None:
@@ -580,7 +589,7 @@ def test_a_job_is_not_quiesced_while_the_store_does_not_answer(world, caplog):
     assert outcome == ReleaseOutcome("abandoned", "store_unreachable")
     assert world.quiesce_calls == []
     assert "capture" not in world.calls
-    assert world.manifest_reads == [(JOB_ID, "jobs", True)]
+    assert world.manifest_reads == [(JOB_ID, "jobs", True, True)]
     # The store is asked before the authority: neither was read.
     assert world.authority_calls == []
     assert world.calls == AFTER_IDENTITY + ["abandon"]

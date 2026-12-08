@@ -1422,14 +1422,19 @@ class ContainerIdleReleaseService:
         it is asked the read only), and an outage is logged once
         (:meth:`_note_session_store`). A job's check reads only and logs
         every failure. ``is_available`` is a startup flag and does not notice
-        a later outage.
+        a later outage. The read and the write run on the store-check client,
+        which gives up after seconds: a time-out is a store that does not
+        answer.
         """
         owner_kind = {"threads": "Session", "jobs": "job"}[entity_type]
 
         async def answers() -> bool:
             try:
                 await self._snapshot_service.get_manifest(
-                    owner_id, entity_type=entity_type, raise_unreachable=True
+                    owner_id,
+                    entity_type=entity_type,
+                    raise_unreachable=True,
+                    store_check=True,
                 )
             except asyncio.CancelledError:
                 raise

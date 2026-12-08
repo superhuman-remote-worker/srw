@@ -98,6 +98,14 @@ SNAPSHOT_REPROBE_DELAYS_S = (5, 10, 20, 40, 60)
 # and deletes again. No sweep lists this prefix.
 STORE_WRITE_PROBE_KEY = "probes/idle-release-write-check"
 
+# The client of the idle release's store checks (the read check and the write
+# probe): a store that drops packets fails a check in seconds, not minutes.
+# Every other store call keeps the data client, whose large uploads and
+# copies may wait longer for an answer.
+STORE_CHECK_CONNECT_TIMEOUT_S = 5
+STORE_CHECK_READ_TIMEOUT_S = 10
+STORE_CHECK_TOTAL_ATTEMPTS = 2  # one retry
+
 DEFAULT_BLOB_READ_MAX_BYTES = 64 * 1024 * 1024
 MAX_SNAPSHOT_MANIFEST_BYTES = 16 * 1024 * 1024
 _BLOB_STREAM_CHUNK_BYTES = 1024 * 1024
@@ -700,6 +708,15 @@ def _store_refused_read(exc: BaseException) -> bool:
     return not _snapshot_object_missing(exc)
 
 
+def _refuse_a_store_check_that_may_not_raise(
+    store_check: bool, raise_unreachable: bool
+) -> None:
+    """A store check must hear that the store does not answer: one without
+    ``raise_unreachable`` would read a time-out as a missing object."""
+    if store_check and not raise_unreachable:
+        raise ValueError("store_check=True needs raise_unreachable=True")
+
+
 class SnapshotService:
     """S3-backed snapshot management for agent environments.
 
@@ -709,6 +726,8 @@ class SnapshotService:
 
     def __init__(self) -> None:
         self._s3: Any = None
+        # The idle release's store-check client (see _check_client).
+        self._s3_check: Any = None
         self._db: Any = None
         self._bucket: str = ""
         self._available: bool = False
@@ -772,6 +791,7 @@ class SnapshotService:
         }
         self._reprobe_failures = 0
         self._s3 = None
+        self._s3_check = None
         self._available = False
 
         try:
@@ -789,14 +809,18 @@ class SnapshotService:
             )
 
     async def _probe_store(self) -> None:
-        """Build the client, ensure the bucket, then publish both; raises."""
+        """Build the data client, ensure the bucket, build the store-check
+        client, then publish both; raises."""
         settings = self._store_settings or {}
+        store = {
+            "endpoint_url": settings["endpoint"],
+            "aws_access_key_id": settings["access_key"],
+            "aws_secret_access_key": settings["secret_key"],
+            "region_name": settings["region"],
+        }
         client = boto3.client(
             "s3",
-            endpoint_url=settings["endpoint"],
-            aws_access_key_id=settings["access_key"],
-            aws_secret_access_key=settings["secret_key"],
-            region_name=settings["region"],
+            **store,
             config=BotoConfig(
                 signature_version="s3v4",
                 retries={"max_attempts": 3, "mode": "standard"},
@@ -804,9 +828,29 @@ class SnapshotService:
         )
         # Ensure bucket exists (auto-create for dev)
         await _joined_blocking_call(self._ensure_bucket, client)
-        # The client first: a reader that sees is_available uses it at once.
+        # Building a client sends nothing to the store.
+        check_client = boto3.client(
+            "s3",
+            **store,
+            config=BotoConfig(
+                signature_version="s3v4",
+                connect_timeout=STORE_CHECK_CONNECT_TIMEOUT_S,
+                read_timeout=STORE_CHECK_READ_TIMEOUT_S,
+                retries={
+                    "total_max_attempts": STORE_CHECK_TOTAL_ATTEMPTS,
+                    "mode": "standard",
+                },
+            ),
+        )
+        # The clients first: a reader that sees is_available uses them at once.
+        self._s3_check = check_client
         self._s3 = client
         self._available = True
+
+    def _check_client(self) -> Any:
+        """The client of the idle release's store checks, which gives up
+        after seconds; the data client where none was built."""
+        return self._s3_check if self._s3_check is not None else self._s3
 
     async def reprobe(self) -> bool:
         """Probe a configured store that failed its probe; True once it answers.
@@ -1222,6 +1266,7 @@ class SnapshotService:
         *,
         max_bytes: int = DEFAULT_BLOB_READ_MAX_BYTES,
         raise_unreachable: bool = False,
+        store_check: bool = False,
     ) -> Optional[bytes]:
         """Fetch the raw bytes for a blob ``key``; ``None`` if missing/unavailable.
 
@@ -1232,12 +1277,19 @@ class SnapshotService:
         bucket, a 5xx, missing credentials) raises that error as it is,
         unlogged: the caller says what it was. A missing object is still
         ``None``.
+
+        With ``store_check`` the read runs on the store-check client
+        (:meth:`_check_client`), which gives up after seconds. It needs
+        ``raise_unreachable``, so that a time-out is never read as a missing
+        object; without it, ``ValueError``.
         """
+        _refuse_a_store_check_that_may_not_raise(store_check, raise_unreachable)
         if not self._available or not key:
             return None
+        client = self._check_client() if store_check else self._s3
         try:
             resp = await _joined_blocking_call(
-                self._s3.get_object, Bucket=self._bucket, Key=key
+                client.get_object, Bucket=self._bucket, Key=key
             )
             body = resp["Body"]
 
@@ -1358,24 +1410,27 @@ class SnapshotService:
 
     async def store_accepts_writes(self) -> bool:
         """Whether the store accepts a write: one small object is put at
-        :data:`STORE_WRITE_PROBE_KEY` and deleted again.
+        :data:`STORE_WRITE_PROBE_KEY` and deleted again, both on the
+        store-check client (:meth:`_check_client`), which gives up after
+        seconds.
 
         False when the store is not available, and on any error of either
         call (a store that answers reads but refuses writes, one that cannot
-        be reached); a cancellation is raised. Logs nothing: the caller says
-        what it means.
+        be reached or does not answer in time); a cancellation is raised.
+        Logs nothing: the caller says what it means.
         """
         if not self._available:
             return False
+        client = self._check_client()
         try:
             await _joined_blocking_call(
-                self._s3.put_object,
+                client.put_object,
                 Bucket=self._bucket,
                 Key=STORE_WRITE_PROBE_KEY,
                 Body=b"srw",
             )
             await _joined_blocking_call(
-                self._s3.delete_object, Bucket=self._bucket, Key=STORE_WRITE_PROBE_KEY
+                client.delete_object, Bucket=self._bucket, Key=STORE_WRITE_PROBE_KEY
             )
         except asyncio.CancelledError:
             raise
@@ -2092,6 +2147,7 @@ class SnapshotService:
         entity_type: str = "jobs",
         *,
         raise_unreachable: bool = False,
+        store_check: bool = False,
     ) -> Optional[dict[str, Any]]:
         """Retrieve the manifest for a snapshot.
 
@@ -2105,10 +2161,15 @@ class SnapshotService:
                 missing object) raises that error as it is, unlogged: a
                 refused read is not an answer (ruling W4-25). A missing
                 manifest is still None.
+            store_check: The idle release's store check: the read runs on
+                the store-check client, which gives up after seconds. Needs
+                ``raise_unreachable``; without it, ``ValueError``.
 
         Returns:
             Parsed manifest dict, or None if not found.
         """
+        # Before the try below, which reads a ValueError as a bad manifest.
+        _refuse_a_store_check_that_may_not_raise(store_check, raise_unreachable)
         if not self._available:
             return None
 
@@ -2122,6 +2183,7 @@ class SnapshotService:
                 key,
                 max_bytes=MAX_SNAPSHOT_MANIFEST_BYTES,
                 raise_unreachable=raise_unreachable,
+                store_check=store_check,
             )
             if body is None:
                 return None

@@ -1164,7 +1164,10 @@ class TestStoreReprobe:
         assert svc.is_available is True
         assert svc.needs_reprobe is False
         assert svc._s3 is client
-        assert built == ["http://garage:3900", "http://garage:3900"]
+        assert svc._s3_check is client
+        # One client on the failing probe; the data client and the check
+        # client on the re-probe.
+        assert built == ["http://garage:3900"] * 3
 
     @pytest.mark.asyncio
     async def test_a_permanent_403_keeps_failing_with_a_rate_limited_warning(
@@ -1182,11 +1185,71 @@ class TestStoreReprobe:
         assert results == [False] * 12
         assert svc.is_available is False
         assert svc._s3 is None
+        assert svc._s3_check is None
         warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
         assert [r.getMessage().split(" failed")[0] for r in warnings] == [
             "Snapshot service: S3 re-probe 1",
             "Snapshot service: S3 re-probe 11",
         ]
+
+    @pytest.mark.asyncio
+    async def test_the_check_client_has_short_timeouts(self, store, monkeypatch):
+        from orchestrator.services import snapshot_service as module
+
+        built = []
+
+        def build(service_name, **kwargs):
+            client = MagicMock(name=f"client-{len(built)}")
+            built.append((service_name, kwargs, client))
+            return client
+
+        monkeypatch.setattr(module, "boto3", MagicMock(client=build))
+        # Each client's configuration, as the client is given it.
+        monkeypatch.setattr(module, "BotoConfig", lambda **kwargs: kwargs)
+        monkeypatch.setenv("SNAPSHOT_S3_ACCESS_KEY_ID", "key-id")
+        monkeypatch.setenv("SNAPSHOT_S3_SECRET_ACCESS_KEY", "key-secret")
+        monkeypatch.setenv("S3_REGION", "eu-central-1")
+        svc = SnapshotService()
+
+        await svc.connect(db=None)
+
+        assert svc.is_available is True
+        (
+            (data_service, data_kwargs, data_client),
+            (
+                check_service,
+                check_kwargs,
+                check_client,
+            ),
+        ) = built
+        # The data client is as it was: three retries, botocore's own waits.
+        assert data_kwargs.pop("config") == {
+            "signature_version": "s3v4",
+            "retries": {"max_attempts": 3, "mode": "standard"},
+        }
+        assert check_kwargs.pop("config") == {
+            "signature_version": "s3v4",
+            "connect_timeout": 5,
+            "read_timeout": 10,
+            "retries": {"total_max_attempts": 2, "mode": "standard"},
+        }
+        # The same store, key and region.
+        assert data_service == check_service == "s3"
+        assert (
+            data_kwargs
+            == check_kwargs
+            == {
+                "endpoint_url": "http://garage:3900",
+                "aws_access_key_id": "key-id",
+                "aws_secret_access_key": "key-secret",
+                "region_name": "eu-central-1",
+            }
+        )
+        assert svc._s3 is data_client
+        assert svc._s3_check is check_client
+        # The bucket is ensured on the data client, as before.
+        data_client.head_bucket.assert_called_once_with(Bucket="srw-snapshots")
+        check_client.head_bucket.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_an_unconfigured_store_is_never_reprobed(self, monkeypatch):
@@ -1280,8 +1343,9 @@ class TestStoreUnreachable:
     _ARCHIVE = b"an archive"
 
     @staticmethod
-    def _answers(svc, **by_name):
-        """``get_object`` answers each object name with bytes or raises."""
+    def _answers(svc, *, client=None, **by_name):
+        """``get_object`` of ``client`` (the data client unless one is named)
+        answers each object name with bytes or raises."""
 
         reads = []
 
@@ -1296,7 +1360,7 @@ class TestStoreUnreachable:
             body.read.side_effect = lambda _size: chunks.pop(0)
             return {"Body": body}
 
-        svc._s3.get_object.side_effect = get_object
+        (client if client is not None else svc._s3).get_object.side_effect = get_object
         return reads
 
     def _manifest(self) -> bytes:
@@ -1413,6 +1477,76 @@ class TestStoreUnreachable:
         assert not [
             r for r in caplog.records if "the store's own words" in r.getMessage()
         ]
+
+    @pytest.mark.asyncio
+    async def test_a_store_check_read_uses_the_check_client(self, svc):
+        svc._s3_check = MagicMock()
+        checked = self._answers(
+            svc, client=svc._s3_check, **{"manifest.json": self._manifest()}
+        )
+        read = self._answers(svc, **{"manifest.json": self._manifest()})
+        manifest = json.loads(self._manifest())
+
+        assert (
+            await svc.get_manifest(
+                self._JOB_ID, raise_unreachable=True, store_check=True
+            )
+            == manifest
+        )
+        assert (checked, read) == (["manifest.json"], [])
+        # Every other read keeps the data client.
+        assert await svc.get_manifest(self._JOB_ID, raise_unreachable=True) == manifest
+        assert (checked, read) == (["manifest.json"], ["manifest.json"])
+        # The idle release's check reads on the check client for a job and a
+        # Session, and a Session's write probe writes on it too.
+        assert await self._store_check(svc, "jobs")() is True
+        assert await self._store_check(svc, "threads")() is True
+        assert checked == ["manifest.json"] * 3
+        assert read == ["manifest.json"]
+        svc._s3.put_object.assert_not_called()
+        svc._s3.delete_object.assert_not_called()
+        svc._s3_check.put_object.assert_called_once()
+        svc._s3_check.delete_object.assert_called_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ConnectTimeoutError(endpoint_url="http://garage:3900"),
+            ReadTimeoutError(endpoint_url="http://garage:3900"),
+        ],
+        ids=["connect_timeout", "read_timeout"],
+    )
+    async def test_a_store_check_read_that_times_out_is_unreachable_not_missing(
+        self, svc, error
+    ):
+        svc._s3_check = MagicMock()
+        self._answers(svc, client=svc._s3_check, **{"manifest.json": error})
+        # The data client would say the manifest is missing; it is not asked.
+        read = self._answers(svc, **{"manifest.json": self._refused("NoSuchKey")})
+
+        with pytest.raises(SnapshotStoreUnreachable) as raised:
+            await svc.get_manifest(
+                self._JOB_ID, raise_unreachable=True, store_check=True
+            )
+        assert raised.value.__cause__ is error
+        assert await self._store_check(svc, "jobs")() is False
+        assert await self._store_check(svc, "threads")() is False
+        assert read == []
+        svc._s3_check.put_object.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_store_check_without_raise_unreachable_is_refused(self, svc):
+        # A store check that may not raise would read a time-out as a
+        # missing object.
+        svc._s3_check = MagicMock()
+
+        with pytest.raises(ValueError, match="raise_unreachable"):
+            await svc.get_manifest(self._JOB_ID, store_check=True)
+        with pytest.raises(ValueError, match="raise_unreachable"):
+            await svc.get_blob(f"jobs/{self._JOB_ID}/manifest.json", store_check=True)
+        svc._s3.get_object.assert_not_called()
+        svc._s3_check.get_object.assert_not_called()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
