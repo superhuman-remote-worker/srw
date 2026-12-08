@@ -3,8 +3,10 @@
  *
  * Serves the real production build from `dist/cockpit/browser` (override with
  * LEGION_E2E_DIST) and mocks every call the New chat screen, the full view
- * `/legion` and the pages a legion dot opens make on load. Nothing here can
- * reach a real orchestrator.
+ * `/legion` and the pages a legion dot opens make on load, among them one live
+ * session ("Plan the week", stateless, connected through its event stream
+ * alone) for the header's check, with the settings pane its chips open.
+ * Nothing here can reach a real orchestrator.
  *
  * The legion read (`GET /api/me/legion`) answers from the committed wire
  * fixture `src/app/core/models/fixtures/legion.json` (the contract the
@@ -34,6 +36,7 @@ const FIXTURES = resolve(COCKPIT_ROOT, 'src/app/core/models/fixtures');
 const FIXTURE = JSON.parse(readFileSync(resolve(FIXTURES, 'legion.json'), 'utf8'));
 /** A Jobs-list row in the shape the job-list wire test pins; a job dot's row is built on it. */
 const JOB_TEMPLATE = JSON.parse(readFileSync(resolve(FIXTURES, 'job-list-page.json'), 'utf8')).jobs[0];
+const DRIVERS = JSON.parse(readFileSync(resolve(FIXTURES, 'connector-drivers.json'), 'utf8'));
 
 // Mirrored in harness.ts (Playwright loads specs as CJS and cannot import this ESM module).
 const USER_ID = '55555555-5555-4555-8555-555555555555';
@@ -290,6 +293,9 @@ async function answerApi(req, res, method, pathname, query) {
     return json(res, 200, [EXPERT]);
   }
   if (pathname === '/api/datasources/eligible' && method === 'GET') return json(res, 200, []);
+  // The committed driver matrix (its own wire test pins it); the live
+  // session's settings pane reads it.
+  if (pathname === '/api/datasources/drivers' && method === 'GET') return json(res, 200, DRIVERS);
   if (pathname === '/api/datasources' && method === 'GET') return json(res, 200, []);
 
   // ---- a job dot: /jobs?job=<id> ----
@@ -360,6 +366,135 @@ async function answerApi(req, res, method, pathname, query) {
   }
   if (/^\/api\/projects\/[0-9a-f-]{36}\/workspace-defaults$/.test(pathname) && method === 'GET') {
     return json(res, 404, {detail: 'No workspace defaults'});
+  }
+
+  // ---- a live session: /sessions/<LIVE_THREAD_ID> ----
+  const livePath = /^\/api\/(persistent\/threads|sessions)\/([0-9a-f-]{36})(\/.*)?$/.exec(pathname);
+  if (livePath && livePath[2] === LIVE_THREAD_ID) {
+    return answerLiveSession(req, res, method, livePath[1], livePath[3] ?? '', query);
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// A live session, for the header's check (§ The header and the input): the
+// fixture's "Plan the week" session, active on the stateless lane, so the
+// chat attaches through its event stream alone and opens no WebSocket. The
+// stream is the generic `/events` answer above: it opens and stays open,
+// which is what marks the chat connected.
+// ---------------------------------------------------------------------------
+
+const LIVE_THREAD_ID = '00000005-0000-4000-8000-000000000008';
+const LIVE_MODEL = 'claude-opus-5-5';
+const LIVE_RUNTIME_GENERATION = '99999999-9999-4999-8999-999999999999';
+/** Two finished turns, so the session shows a conversation, not the landing. */
+const LIVE_MESSAGES = [
+  ['human', 'Plan my week: three deep-work blocks and the two reviews.', 1, '07:31'],
+  ['ai', 'Here is a plan: deep work Monday, Wednesday and Friday mornings; reviews Tuesday and Thursday at 14:00.', 1, '07:32'],
+  ['human', 'Move Thursday’s review to Friday afternoon.', 2, '07:58'],
+  ['ai', 'Done: the second review is now Friday at 15:00, after the deep-work block.', 2, '07:59'],
+].map(([role, content, turn, time], i) => ({
+  id: `88888888-0000-4000-8000-00000000000${i + 1}`,
+  role,
+  content,
+  tool_calls: null,
+  turn_number: turn,
+  created_at: `2026-12-03T${time}:00Z`,
+}));
+
+async function answerLiveSession(req, res, method, base, rest, query) {
+  if (base === 'sessions' && rest === '/connection' && method === 'GET') {
+    return json(res, 200, {
+      state: 'ready',
+      control_socket: 'none',
+      ws_url: null,
+      token: null,
+      expires_at: null,
+      pinned_runtime_generation_contract: 1,
+      session_runtime_generation: LIVE_RUNTIME_GENERATION,
+      controls: {
+        'config.update': 'rest',
+        'workspace.undo': 'rest',
+        'mode.set': 'rest',
+        'narration.set': 'rest',
+      },
+    });
+  }
+  if (base !== 'persistent/threads') return false;
+  if (rest === '' && method === 'GET') {
+    return json(res, 200, {
+      id: LIVE_THREAD_ID,
+      thread_id: LIVE_THREAD_ID,
+      title: 'Plan the week',
+      status: 'active',
+      execution_lane: 'stateless',
+      user_id: USER_ID,
+      project_id: DEFAULT_PROJECT_ID,
+      project_ids: [DEFAULT_PROJECT_ID],
+      total_turns: 2,
+      config_name: 'session_base',
+      session_runtime_generation: LIVE_RUNTIME_GENERATION,
+      metadata: {config_override: {llm: {model: LIVE_MODEL}}},
+      created_at: '2026-12-03T07:30:00Z',
+      last_activity: '2026-12-03T07:59:00Z',
+    });
+  }
+  if (rest === '/state' && method === 'GET') {
+    return json(res, 200, {
+      thread_id: LIVE_THREAD_ID,
+      permission_mode: 'read_only',
+      narration_mode: 'auto',
+      turn_count: 2,
+      turn_in_flight: false,
+      message_count: LIVE_MESSAGES.length,
+      model: LIVE_MODEL,
+      temperature: null,
+      running_tool: null,
+      pending_permissions: [],
+      event_cursor: {epoch: 0, seq: 0},
+      replay_cursor: {epoch: 0, seq: 0},
+      snapshot_source: 'durable_journal',
+    });
+  }
+  if (rest === '/messages' && method === 'GET') {
+    return json(res, 200, {messages: LIVE_MESSAGES, total: LIVE_MESSAGES.length, citations: []});
+  }
+  if (rest === '/citations' && method === 'GET') return json(res, 200, {citations: []});
+  // A virtual workspace: no IDE to offer.
+  if (rest === '/ide' && method === 'GET') return json(res, 200, {status: 'unavailable'});
+  // The settings pane a chip opens: the frozen config names the model; the
+  // resolved toolset is not known (an older orchestrator's 404), so the pane
+  // shows its static list.
+  if (rest === '/resolved-config' && method === 'GET') {
+    return json(res, 200, {config: {agent: {llm: {model: LIVE_MODEL}}}});
+  }
+  if (rest === '/tool-groups' && method === 'GET') {
+    return json(res, 404, {detail: 'No resolved toolset'});
+  }
+  // No canvas yet (204, as the canvas lane's "not opened").
+  if (rest === '/canvases/main' && method === 'GET') {
+    res.writeHead(204, {'Cache-Control': 'private, no-store'});
+    return res.end();
+  }
+  // The shared browser on: the chat page then projects its browser and
+  // Canvas toggles into the header, the crowd the Settings button joins.
+  if (rest === '/browser/capability' && method === 'GET') {
+    return json(res, 200, {
+      feature_enabled: true,
+      can_open_browser: true,
+      workspace_ready: true,
+      reason: null,
+    });
+  }
+  // The session's own event stream: open, and quiet.
+  if (rest === '/stream' && method === 'GET') {
+    res.writeHead(200, {
+      'Cache-Control': 'no-cache, no-transform',
+      'Content-Type': 'text/event-stream',
+      Connection: 'keep-alive',
+    });
+    res.write(': fixture\n\n');
+    return true;
   }
   return false;
 }

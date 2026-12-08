@@ -21,6 +21,14 @@ const SIZES = [
   {name: 'desktop-1440', viewport: {width: 1440, height: 900}},
 ] as const;
 
+/** Sizes a live session's header is checked at. */
+const LIVE_SIZES = [
+  {name: 'desktop-1440', viewport: {width: 1440, height: 900}},
+  {name: 'desktop-1440-de', viewport: {width: 1440, height: 900}, locale: 'de-DE'},
+  {name: 'phone-375', viewport: {width: 375, height: 667}, touch: true},
+  {name: 'phone-375-de', viewport: {width: 375, height: 667}, touch: true, locale: 'de-DE'},
+] as const;
+
 /**
  * Browser gate for the legion view: the real production build against a
  * mocked API (fixture-server.mjs). Chromium only; it gates the landing, the
@@ -65,6 +73,20 @@ export default defineConfig({
     ...SIZES.map((size) => ({
       name: `layout-${size.name}`,
       testMatch: ['legion-layout.spec.ts'],
+      use: {
+        ...devices['Desktop Chrome'],
+        viewport: size.viewport,
+        hasTouch: 'touch' in size,
+        isMobile: 'touch' in size,
+        locale: 'locale' in size ? size.locale : 'en-US',
+      },
+    })),
+    // A live session's header (WP5): the Settings button beside the
+    // projected Canvas and browser toggles, ⋮ and Disconnect, at the widest
+    // and the narrowest size, in English and in German.
+    ...LIVE_SIZES.map((size) => ({
+      name: `live-${size.name}`,
+      testMatch: ['legion-live-header.spec.ts'],
       use: {
         ...devices['Desktop Chrome'],
         viewport: size.viewport,
