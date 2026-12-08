@@ -20,7 +20,10 @@ LEASE_TABLE_MIGRATIONS = ("0346_", "0347_", "0430_")
 # set from ``model_access`` (0581, validated by 0582): one column with a
 # constant default on ``models`` and one new table whose foreign keys point at
 # ``models``, ``users`` and ``projects`` (all present since cutover).
-CATALOG_COLUMN_MIGRATIONS = ("0552_", "0581_", "0582_")
+#
+# And they select ``models.color`` (0596): one nullable column without a
+# default on ``models`` and nothing else.
+CATALOG_COLUMN_MIGRATIONS = ("0552_", "0581_", "0582_", "0596_")
 
 # Today's ``get_job`` selects ``jobs.harness_image`` (0559): every fixture
 # that reads a job back goes through it. 0559 adds one nullable column each to

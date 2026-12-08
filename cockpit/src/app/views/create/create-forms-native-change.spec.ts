@@ -8,6 +8,7 @@ import {TranslocoPipe, TranslocoTestingModule} from '@jsverse/transloco';
 import {of} from 'rxjs';
 import {afterEach, describe, expect, it, vi} from 'vitest';
 import en from '../../../assets/i18n/en.json';
+import {ProjectNamePipe} from '../../core/pipes/project-name.pipe';
 import {ApiService} from '../../core/services/api.service';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {ErrorMessageService} from '../../core/services/error-message.service';
@@ -57,8 +58,11 @@ class TextareaStub {}
 @Component({selector: 'app-input', standalone: true, template: '<input type="text">'})
 class InputStub {}
 
+// `set` replaces the component's own imports, so every pipe its template uses
+// goes here too: the real ProjectNamePipe, whose UserService stub has no user,
+// so it shows each project's stored name.
 const STUBS = {
-  imports: [TranslocoPipe, AgentSettingsStub, TextareaStub, InputStub],
+  imports: [TranslocoPipe, ProjectNamePipe, AgentSettingsStub, TextareaStub, InputStub],
   schemas: [NO_ERRORS_SCHEMA],
 };
 
