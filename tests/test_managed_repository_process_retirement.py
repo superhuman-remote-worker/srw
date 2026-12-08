@@ -406,6 +406,10 @@ def test_the_strip_command_removes_both_token_forms(tmp_path):
     assert stripped.stdout == ""
     assert "remote.origin.url https://git.example/a.git" in _remotes(home, "x")
     assert "remote.origin.url https://git.example/b.git" in _remotes(home, "y")
+    for name, token in (("x", "tok1"), ("y", "ghs_tok2")):
+        assert not [line for line in _remotes(home, name) if token in line]
+        config = home / "workspace" / "repos" / name / ".git" / "config"
+        assert token not in config.read_text()
 
 
 @pytest.mark.asyncio
