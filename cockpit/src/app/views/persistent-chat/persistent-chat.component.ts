@@ -391,7 +391,9 @@ export function reconnectRetryingKey(maxAttempts: number): string {
 }
 
 /** Queued-turn bubble escalation: NN/g's 10 s attention limit, then an
- *  elapsed counter from 60 s. Time-based only — never a queue position. */
+ *  elapsed counter from 60 s. Time-based only — never a queue position. The
+ *  elapsed counter counts from the send; the notice too, except after a wake,
+ *  when it counts from the workspace's return (awaitingNoticeElapsedMs). */
 export const QUEUE_BUSY_AFTER_MS = 10_000;
 export const QUEUE_ELAPSED_AFTER_MS = 60_000;
 export type QueueWaitTier = 'fresh' | 'busy' | 'long';
@@ -2202,7 +2204,8 @@ export function draftDefaultsRetryShown(isDraftSession: boolean, defaultsError: 
              turn's cloud push still flushing). Shown standalone because no
              turn object exists until turn.started, and deliberately NOT the
              thinking dots: queued is not working. Escalates after 10 s /
-             60 s; never shows a queue position. -->
+             60 s from the send; after a wake the 10 s notice counts from the
+             workspace's return. Never shows a queue position. -->
         @if (chat.isAwaitingTurn()) {
           <div class="message message-assistant turn-bubble queued-turn" role="status" aria-live="polite">
             <div class="avatar">
@@ -3022,12 +3025,15 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
     /** 1s tick driving the elapsed timer; interval runs only mid-compaction. */
     /** Escalation tier + m:ss label for the queued-turn bubble. */
     readonly queuedTier = computed(() => queueWaitTier(this.chat.awaitingElapsedMs()));
+    /** The notice's tier: from the workspace's return after a wake, else
+     *  from the send as queuedTier. */
+    readonly queuedNoticeTier = computed(() => queueWaitTier(this.chat.awaitingNoticeElapsedMs()));
     readonly queuedNoticeKind = computed(() => {
         const poolStalled = this.chat.queueState()?.pool_stalled === true;
         // Held: the message waits for the release, not for an agent, and the
         // status line says why; "busy" would be false. A stalled pool still says so.
         if (this.containerHeld() && !poolStalled) return null;
-        return queuedNotice(this.queuedTier(), poolStalled, this.containerWaking());
+        return queuedNotice(this.queuedNoticeTier(), poolStalled, this.containerWaking());
     });
     readonly queuedWaitLabel = computed(() => formatQueueWait(this.chat.awaitingElapsedMs()));
     /** Reason line under the parked bubble, keyed by run_queue.park_reason. */

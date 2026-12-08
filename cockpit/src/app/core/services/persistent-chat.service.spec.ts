@@ -4281,6 +4281,165 @@ describe('PersistentChatService — REST sends', () => {
     }
   });
 
+  // The chat component's QUEUE_BUSY_AFTER_MS: the queued bubble's "busier
+  // than usual" notice comes at this awaitingNoticeElapsedMs.
+  const BUSY_NOTICE_AFTER_MS = 10_000;
+
+  /** One Session read as the follower and the watchdog make it. */
+  const readSessionOnce = (service: PersistentChatService, threadId: string) =>
+    (service as any).loadThreadMeta(threadId, (service as any).connectGeneration, {
+      fresh: true,
+      lifecycleOnly: true,
+    });
+
+  it('counts the busy notice from the read that shows the woken workspace back, and the elapsed counter from the send', async () => {
+    // A wake of tens of seconds is not a busy system: once the workspace is
+    // back the notice gets its own 10 s, while "Waiting for m:ss" keeps the
+    // person's whole wait. Timer order moves the read by a tick, so the
+    // assertions hold around the 10 s mark, not on exact values.
+    vi.useFakeTimers();
+    try {
+      let answer: Record<string, unknown> = {
+        status: 'suspended',
+        container_lifecycle: lifecycleView('waking'),
+      };
+      const ctx = await acceptedSendToAsleepSession('thread-woken', () => answer);
+      TestBed.tick();
+      expect(ctx.service.isAwaitingTurn()).toBe(true);
+      expect(ctx.service.containerLifecycle()?.state).toBe('waking');
+
+      // While it wakes, the notice (the waking hint) counts from the send.
+      await vi.advanceTimersByTimeAsync(BUSY_NOTICE_AFTER_MS);
+      TestBed.tick();
+      expect(ctx.service.containerLifecycle()?.state).toBe('waking');
+      expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBeGreaterThanOrEqual(BUSY_NOTICE_AFTER_MS);
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(ctx.service.awaitingElapsedMs());
+
+      // The follower's next read shows it back.
+      answer = { status: 'created', container_lifecycle: null };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      TestBed.tick();
+      expect(ctx.service.threadStatus()).toBe('created');
+      expect(ctx.service.containerLifecycle()).toBeNull();
+      expect(ctx.service.isAwaitingTurn()).toBe(true);
+      expect(ctx.service.awaitingWorkspaceBackAt()).not.toBeNull();
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBeLessThan(BUSY_NOTICE_AFTER_MS);
+      expect(ctx.service.awaitingElapsedMs()).toBeGreaterThanOrEqual(
+        BUSY_NOTICE_AFTER_MS + WATCHDOG_INTERVAL_MS,
+      );
+
+      await vi.advanceTimersByTimeAsync(BUSY_NOTICE_AFTER_MS);
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBeGreaterThanOrEqual(BUSY_NOTICE_AFTER_MS);
+      expect(ctx.service.awaitingElapsedMs()).toBeGreaterThanOrEqual(
+        2 * BUSY_NOTICE_AFTER_MS + WATCHDOG_INTERVAL_MS,
+      );
+
+      // A view that comes back drops the stamp: the notice counts from the
+      // send again until the next return.
+      answer = { status: 'suspended', container_lifecycle: lifecycleView('waking') };
+      await readSessionOnce(ctx.service, 'thread-woken');
+      TestBed.tick();
+      expect(ctx.service.containerLifecycle()?.state).toBe('waking');
+      expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(ctx.service.awaitingElapsedMs());
+
+      // The stretch's end drops it as well.
+      answer = { status: 'created', container_lifecycle: null };
+      await vi.advanceTimersByTimeAsync(WATCHDOG_INTERVAL_MS);
+      TestBed.tick();
+      expect(ctx.service.awaitingWorkspaceBackAt()).not.toBeNull();
+      ctx.service.pendingTurnCount.set(0);
+      TestBed.tick();
+      expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('a VM lifecycle or a missing container_lifecycle never restarts the notice count', async () => {
+    // No container view in the stretch, no restart: the notice counts from
+    // the send as before. A VM Session reports its own lifecycle (a container
+    // view beside it is not one), a pinned Session gets no container view,
+    // and an older orchestrator sends no container_lifecycle at all.
+    vi.useFakeTimers();
+    try {
+      const variants: {
+        name: string;
+        lane: 'stateless' | 'pinned';
+        asleep: Record<string, unknown>;
+        back: Record<string, unknown>;
+      }[] = [
+        {
+          name: 'vm',
+          lane: 'pinned',
+          asleep: {
+            status: 'suspended',
+            container_lifecycle: null,
+            workspace_lifecycle: lifecycleView('waking'),
+          },
+          back: {
+            status: 'created',
+            container_lifecycle: null,
+            workspace_lifecycle: lifecycleView('ready'),
+          },
+        },
+        {
+          name: 'vm-beside-container-view',
+          lane: 'pinned',
+          asleep: {
+            status: 'suspended',
+            container_lifecycle: lifecycleView('waking'),
+            workspace_lifecycle: lifecycleView('waking'),
+          },
+          back: {
+            status: 'created',
+            container_lifecycle: null,
+            workspace_lifecycle: lifecycleView('ready'),
+          },
+        },
+        {
+          name: 'pinned',
+          lane: 'pinned',
+          asleep: { status: 'suspended', container_lifecycle: null },
+          back: { status: 'created', container_lifecycle: null },
+        },
+        {
+          name: 'older-orchestrator',
+          lane: 'stateless',
+          asleep: { status: 'suspended' },
+          back: { status: 'created' },
+        },
+      ];
+      for (const variant of variants) {
+        const threadId = `thread-no-view-${variant.name}`;
+        let answer = variant.asleep;
+        const ctx = await acceptedSendToAsleepSession(threadId, () => answer, {
+          lane: variant.lane,
+        });
+        TestBed.tick();
+        expect(ctx.service.isAwaitingTurn(), variant.name).toBe(true);
+        await vi.advanceTimersByTimeAsync(BUSY_NOTICE_AFTER_MS);
+
+        answer = variant.back;
+        await readSessionOnce(ctx.service, threadId);
+        TestBed.tick();
+        await vi.advanceTimersByTimeAsync(1_000);
+        TestBed.tick();
+        const notice = ctx.service.awaitingNoticeElapsedMs();
+        expect(ctx.service.threadStatus(), variant.name).toBe('created');
+        expect(ctx.service.containerLifecycle(), variant.name).toBeNull();
+        expect(ctx.service.awaitingWorkspaceBackAt(), variant.name).toBeNull();
+        expect(notice, variant.name).toBeGreaterThanOrEqual(BUSY_NOTICE_AFTER_MS);
+        expect(notice, variant.name).toBe(ctx.service.awaitingElapsedMs());
+        ctx.service.disconnect();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('a send whose first read fails reads again until a read answers', async () => {
     // Only a read that answers says whether the wake is under way; a failed
     // one leaves the view as it was before the send.
@@ -12794,7 +12953,9 @@ describe('PersistentChatService — awaiting-turn state (queued input visibility
   // The queued bubble escalates on time alone ("busier than usual" at 10 s,
   // elapsed counter at 60 s) — never on a queue position. The clock lives in
   // the service, keyed off isAwaitingTurn, so every pendingTurnCount reset
-  // ends it without each site knowing.
+  // ends it without each site knowing. Both count from the send; only a
+  // stretch that saw a container workspace come back counts the notice from
+  // that return (the asleep-Session cases above).
   it('stamps awaitingSince and advances awaitingElapsedMs once a second while queued', async () => {
     const ctx = await readySession();
     vi.useFakeTimers();
@@ -12804,11 +12965,18 @@ describe('PersistentChatService — awaiting-turn state (queued input visibility
       TestBed.tick();
       expect(ctx.service.awaitingSince()).not.toBeNull();
       expect(ctx.service.awaitingElapsedMs()).toBe(0);
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(0);
 
       vi.advanceTimersByTime(10_000);
       expect(ctx.service.awaitingElapsedMs()).toBe(10_000);
       vi.advanceTimersByTime(55_000);
       expect(ctx.service.awaitingElapsedMs()).toBe(65_000);
+      // An awake Session read without container_lifecycle: the notice counts
+      // from the send, as the elapsed counter does.
+      TestBed.tick();
+      expect(ctx.service.containerLifecycle()).toBeNull();
+      expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(65_000);
     } finally {
       vi.useRealTimers();
     }
@@ -12828,8 +12996,11 @@ describe('PersistentChatService — awaiting-turn state (queued input visibility
       TestBed.tick();
       expect(ctx.service.awaitingSince()).toBeNull();
       expect(ctx.service.awaitingElapsedMs()).toBe(0);
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(0);
+      expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
       vi.advanceTimersByTime(5_000);
       expect(ctx.service.awaitingElapsedMs()).toBe(0);
+      expect(ctx.service.awaitingNoticeElapsedMs()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
@@ -12847,6 +13018,8 @@ describe('PersistentChatService — awaiting-turn state (queued input visibility
     expect(ctx.service.pendingTurnCount()).toBe(0);
     expect(ctx.service.awaitingSince()).toBeNull();
     expect(ctx.service.awaitingElapsedMs()).toBe(0);
+    expect(ctx.service.awaitingNoticeElapsedMs()).toBe(0);
+    expect(ctx.service.awaitingWorkspaceBackAt()).toBeNull();
   });
 
   it('an unstarted turn can never decrement below zero', async () => {

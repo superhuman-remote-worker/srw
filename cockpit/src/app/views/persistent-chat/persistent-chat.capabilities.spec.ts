@@ -25,7 +25,10 @@ import {VoiceRecordingService} from '../../core/services/voice-recording.service
 import {AppMenuComponent} from '../../ui/menu/menu.component';
 import {AppMenuItemComponent} from '../../ui/menu/menu-item.component';
 import {AppToastService} from '../../ui/toast';
-import {LANDING_DRAFT_ID, loadDraft, moveLandingDraft, PersistentChatComponent, saveDraft} from './persistent-chat.component';
+import {
+  LANDING_DRAFT_ID, loadDraft, moveLandingDraft, PersistentChatComponent, QUEUE_BUSY_AFTER_MS,
+  saveDraft,
+} from './persistent-chat.component';
 
 @Pipe({name: 'transloco', standalone: true})
 class TestTranslocoPipe { transform(key: string): string { return key; } }
@@ -56,7 +59,8 @@ function sessionState() {
     questionUi: signal({}),
     workspaceUpgradeFailureText: () => '',
     startupPhase: signal('ready'), controlTransport: signal('websocket'), citationsByCid: signal(new Map()), citationFocus: signal(null),
-    awaitingElapsedMs: signal(0), reconnectAttempt: signal(0), agentSilenceSeconds: signal(0), cloudChangesCount: signal(0),
+    awaitingElapsedMs: signal(0), awaitingNoticeElapsedMs: signal(0),
+    reconnectAttempt: signal(0), agentSilenceSeconds: signal(0), cloudChangesCount: signal(0),
     sshHandle: signal('test-thread'), resetWindow: vi.fn(), refreshPendingRewindReceipt: vi.fn(),
     // The real service answers per command from /connection; here only
     // /rewind is session-dependent, through the same signal the tests flip.
@@ -974,7 +978,9 @@ describe('container session workspace state', () => {
   it('says the workspace is being brought back in the queued bubble while it wakes', async () => {
     const chat = sessionState() as any;
     chat.isAwaitingTurn.set(true);
+    // While it wakes the service counts the notice from the send.
     chat.awaitingElapsedMs.set(15_000);
+    chat.awaitingNoticeElapsedMs.set(15_000);
     chat.containerLifecycle.set(view({state: 'suspended'}));
     const fixture = await mountChat(chat, api, false);
     const host = fixture.nativeElement as HTMLElement;
@@ -983,7 +989,14 @@ describe('container session workspace state', () => {
       expect(text('.queued-line')).toBe('chat.queue.waking');
       expect(text('.queued-busy')).toBe('chat.queue.wakingHint');
 
+      // Back: the service counts the notice from the return.
       chat.containerLifecycle.set(null);
+      chat.awaitingNoticeElapsedMs.set(3_000);
+      fixture.detectChanges();
+      expect(text('.queued-line')).toBe('chat.queue.waiting');
+      expect(host.querySelector('.queued-busy')).toBeNull();
+
+      chat.awaitingNoticeElapsedMs.set(QUEUE_BUSY_AFTER_MS);
       fixture.detectChanges();
       expect(text('.queued-line')).toBe('chat.queue.waiting');
       expect(text('.queued-busy')).toBe('chat.queue.busy');
@@ -1006,7 +1019,9 @@ describe('container session workspace state', () => {
     const chat = sessionState() as any;
     chat.threadStatus.set('suspended');
     chat.isAwaitingTurn.set(true);
+    // Past the notice's 10 s on both clocks, so "no busy" is the hold's doing.
     chat.awaitingElapsedMs.set(15_000);
+    chat.awaitingNoticeElapsedMs.set(15_000);
     chat.containerLifecycle.set(view({
       state: 'release_held', reason_code: 'store_unreachable', since: '2026-12-06T10:12:00+00:00',
     }));
@@ -1026,6 +1041,36 @@ describe('container session workspace state', () => {
       fixture.detectChanges();
       expect(host.querySelector('[data-testid="queued-unavailable"]')).not.toBeNull();
       expect(text('.queued-busy')).toBe('chat.queue.unavailable');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it("counts the queued bubble's elapsed line from the send and its busy notice from the workspace's return", async () => {
+    // A 70 s wait whose workspace came back 3 s ago: the person's whole wait
+    // shows, and "busier than usual" waits for its own 10 s.
+    const chat = sessionState() as any;
+    chat.isAwaitingTurn.set(true);
+    chat.awaitingElapsedMs.set(70_000);
+    chat.awaitingNoticeElapsedMs.set(3_000);
+    const fixture = await mountChat(chat, api, false);
+    const host = fixture.nativeElement as HTMLElement;
+    const text = (selector: string) => host.querySelector(selector)?.textContent?.trim();
+    try {
+      expect(text('.queued-line')).toBe('chat.queue.waiting');
+      expect(text('.queued-elapsed')).toBe('chat.queue.elapsed');
+      expect(fixture.componentInstance.queuedWaitLabel()).toBe('1:10');
+      expect(host.querySelector('.queued-busy')).toBeNull();
+
+      chat.awaitingNoticeElapsedMs.set(QUEUE_BUSY_AFTER_MS - 1);
+      fixture.detectChanges();
+      expect(host.querySelector('.queued-busy')).toBeNull();
+
+      chat.awaitingNoticeElapsedMs.set(QUEUE_BUSY_AFTER_MS);
+      fixture.detectChanges();
+      expect(text('.queued-busy')).toBe('chat.queue.busy');
+      expect(text('.queued-elapsed')).toBe('chat.queue.elapsed');
     } finally {
       fixture.destroy();
       TestBed.resetTestingModule();

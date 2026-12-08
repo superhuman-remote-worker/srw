@@ -1118,6 +1118,26 @@ export class PersistentChatService {
     });
     this.destroyRef.onDestroy(() => this._stopAwaitingClock());
 
+    // Stamp the first Session read in the awaiting stretch that shows no
+    // container view after one that did: the woken workspace is back, and the
+    // queued bubble's "busier than usual" notice counts from here. A view
+    // that comes back, or the stretch's end, drops the stamp.
+    effect(() => {
+      const awaiting = this.isAwaitingTurn();
+      const containerView =
+        this.workspaceLifecycle() === null && this.containerLifecycle() !== null;
+      untracked(() => {
+        if (!awaiting || containerView) {
+          this.awaitingSawContainerView = awaiting;
+          if (this.awaitingWorkspaceBackAt() !== null) this.awaitingWorkspaceBackAt.set(null);
+          return;
+        }
+        if (this.awaitingSawContainerView && this.awaitingWorkspaceBackAt() === null) {
+          this.awaitingWorkspaceBackAt.set(Date.now());
+        }
+      });
+    });
+
     // While a send awaits a claim, poll the durable queue block so a unit
     // that gets parked (or a reload that lost the accept) is rendered from
     // the server's truth rather than process-local state. A parked verdict
@@ -1664,10 +1684,20 @@ export class PersistentChatService {
    * awaiting. Derived from isAwaitingTurn by a constructor effect, so every
    * pendingTurnCount reset (turn.started, terminal frames, teardown, thread
    * switch) ends the stretch without each site knowing. Feeds the queued
-   * bubble's "busier than usual" escalation and elapsed counter — never a
-   * queue position (deliberate: depth is not user-facing information).
+   * bubble's elapsed counter, and its "busier than usual" escalation unless
+   * the stretch saw its container workspace come back
+   * (awaitingWorkspaceBackAt) — never a queue position (deliberate: depth is
+   * not user-facing information).
    */
   readonly awaitingSince = signal<number | null>(null);
+  /** When the current awaiting stretch saw its container workspace come back
+   *  (ms epoch): the first Session read without a container view after one
+   *  with a view (asleep, waking or a held release). Null while not awaiting,
+   *  while the view lasts, and for a stretch that never had one (an awake
+   *  Session, a VM Session, a pinned Session, an orchestrator without
+   *  container_lifecycle): those count from the send, as before. */
+  readonly awaitingWorkspaceBackAt = signal<number | null>(null);
+  private awaitingSawContainerView = false;
   private readonly awaitingNow = signal(Date.now());
   private awaitingTicker: ReturnType<typeof setInterval> | null = null;
   private queuePollTimer: ReturnType<typeof setInterval> | null = null;
@@ -1676,6 +1706,15 @@ export class PersistentChatService {
   readonly awaitingElapsedMs = computed(() => {
     const since = this.awaitingSince();
     return since === null ? 0 : Math.max(0, this.awaitingNow() - since);
+  });
+  /** What the queued bubble's "busier than usual" notice counts: from
+   *  awaitingWorkspaceBackAt once the woken workspace is back, else from
+   *  awaitingSince. 0 when not awaiting. The elapsed counter keeps
+   *  awaitingElapsedMs. */
+  readonly awaitingNoticeElapsedMs = computed(() => {
+    const since = this.awaitingSince();
+    if (since === null) return 0;
+    return Math.max(0, this.awaitingNow() - (this.awaitingWorkspaceBackAt() ?? since));
   });
 
   private _stopAwaitingClock(): void {
