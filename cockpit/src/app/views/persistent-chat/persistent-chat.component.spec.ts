@@ -1434,3 +1434,58 @@ describe('countTurnsAfter', () => {
         expect(countTurnsAfter([user('u1')], 'nope')).toBe(-1);
     });
 });
+
+describe('focusComposerOnLanding', () => {
+    // The landing's decision is pure (chat-empty-state/landing.ts); this pins
+    // the wiring: the media query, the active element, the composer.
+    function host() {
+        const textarea = document.createElement('textarea');
+        document.body.appendChild(textarea);
+        return {textarea, ctx: {inputEl: {nativeElement: textarea}}};
+    }
+
+    function pointer(fine: boolean): void {
+        vi.stubGlobal('matchMedia', (query: string) => ({matches: query === '(pointer: fine)' ? fine : false}));
+    }
+
+    beforeEach(() => {
+        vi.unstubAllGlobals();
+        (document.activeElement as HTMLElement | null)?.blur?.();
+        document.body.replaceChildren();
+    });
+
+    it('gives the composer the focus on a fine pointer when nothing holds it', () => {
+        pointer(true);
+        const {textarea, ctx} = host();
+        PersistentChatComponent.prototype.focusComposerOnLanding.call(ctx);
+        expect(document.activeElement).toBe(textarea);
+    });
+
+    it('leaves the focus alone on a phone, whose keyboard would fold the legion away', () => {
+        pointer(false);
+        const {ctx} = host();
+        PersistentChatComponent.prototype.focusComposerOnLanding.call(ctx);
+        expect(document.activeElement).toBe(document.body);
+    });
+
+    it('takes it from the rail link that opened the landing', () => {
+        pointer(true);
+        const {textarea, ctx} = host();
+        const newChat = document.createElement('a');
+        newChat.href = '/';
+        document.body.appendChild(newChat);
+        newChat.focus();
+        PersistentChatComponent.prototype.focusComposerOnLanding.call(ctx);
+        expect(document.activeElement).toBe(textarea);
+    });
+
+    it('does not take the focus from a field someone is typing in', () => {
+        pointer(true);
+        const {ctx} = host();
+        const filter = document.createElement('input');
+        document.body.appendChild(filter);
+        filter.focus();
+        PersistentChatComponent.prototype.focusComposerOnLanding.call(ctx);
+        expect(document.activeElement).toBe(filter);
+    });
+});

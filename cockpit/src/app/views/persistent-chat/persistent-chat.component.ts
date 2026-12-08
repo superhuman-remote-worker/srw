@@ -95,6 +95,7 @@ import {CloudFoldersNoticeComponent} from './cloud-folders-notice/cloud-folders-
 import {McpQuestionCardComponent} from './mcp-question-card/mcp-question-card.component';
 import {SshConnectPanelComponent} from './ssh-connect-panel/ssh-connect-panel.component';
 import {ChatEmptyStateComponent, type DisplayedSuggestion} from './chat-empty-state/chat-empty-state.component';
+import {shouldFocusComposerOnOpen} from './chat-empty-state/landing';
 import {CapabilitiesService} from '../../core/services/capabilities.service';
 import {AppIconComponent} from '../../ui/icon';
 import {AppDialogComponent} from '../../ui/dialog';
@@ -1485,8 +1486,12 @@ export function clearDraft(threadId: string | null): void {
       }
 
       <!-- Messages -->
+      <!-- messages--landing: the legion's legend sits at the landing's top
+           right, positioned against this scroller (chat-empty-state). Only
+           while there are no turns, so nothing in a conversation changes. -->
       <div class="messages"
            #messagesContainer
+           [class.messages--landing]="turnViews().length === 0"
            (scroll)="onMessagesScroll()"
            [attr.data-testid]="chat.isStartingSession() ? 'chat-startup' : null">
         <!-- Centered reading column: caps prose line length while the scrollbar
@@ -1919,12 +1924,16 @@ export function clearDraft(threadId: string | null): void {
                   variant="ready"
                   [workspaceCreation]="chat.workspaceCreation()"
                   [suggestions]="displayedSuggestions()"
+                  [scroller]="messagesContainer"
                   (suggestionPicked)="pickSuggestion($event)"
+                  (landingOpened)="focusComposerOnLanding()"
                 />
               } @else if (chat.isDraftSession()) {
                 <app-chat-empty-state
                   variant="draft"
                   [suggestions]="displayedSuggestions()"
+                  [scroller]="messagesContainer"
+                  (landingOpened)="focusComposerOnLanding()"
                   [connectorsLoading]="chat.draftDefaultsLoading()"
                   [connectorsError]="chat.draftDefaultsError()"
                   [connectorsEnabled]="chat.draftConnectorsEnabled()"
@@ -4260,6 +4269,18 @@ export class PersistentChatComponent implements OnInit, AfterViewChecked, OnDest
         this.inputText = cmd.command + ' ';
         this.showSlashMenu.set(false);
         this.inputEl?.nativeElement?.focus();
+    }
+
+    /**
+     * The landing opened (`draft` or `ready` drew): on a fine pointer the
+     * composer takes the focus, unless someone is typing in another field
+     * (chat-empty-state/landing.ts). Not on a phone: its keyboard would
+     * shrink the room and fold the legion away.
+     */
+    focusComposerOnLanding(): void {
+        const fine = typeof matchMedia === 'function' && matchMedia('(pointer: fine)').matches;
+        if (!shouldFocusComposerOnOpen(fine, document.activeElement)) return;
+        this.inputEl?.nativeElement?.focus({preventScroll: true});
     }
 
     pickSuggestion(s: DisplayedSuggestion): void {

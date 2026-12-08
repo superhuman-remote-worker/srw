@@ -288,6 +288,9 @@
         // scrollbar-width and scrollbar-color inherit, so no local override here.
       }
 
+      // The legion's legend corner (chat-empty-state); no turns to disturb.
+      .messages--landing { position: relative; }
+
       /* Centered reading column. .messages stays full-width (padding + scroll at
          the pane edge); this wrapper caps prose line length and carries the
          inter-message gap. flex:1 lets the empty-state center vertically.

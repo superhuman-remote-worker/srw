@@ -49,6 +49,29 @@
   line-height: 1.15;
 }
 
+/* Board J's geometry while the legion is on screen
+   (legion_view_on_the_new_chat_landing.md § The screen; landing.ts decides
+   when). The title needs 645 px on one line at 32 px; the default 700 px
+   reading column less 2 × 20 px gives it 660, where 2 × 48 px left 604 and
+   it wrapped. On a phone 5vw stays below 20 px, so the phone keeps its
+   padding and its two-line title. At 1280×800 the mark gives back 32 px
+   (100 + 20 → 72 + 16) and the one-line title 37 px. */
+.empty-inner--legion {
+  padding-inline: clamp(16px, 5vw, 20px);
+
+  .empty-mark {
+    width: 72px;
+    height: 72px;
+    margin-bottom: 16px;
+  }
+}
+
+/* The legion takes the place of the starter prompts, with the same space
+   after the connectors control. */
+.draft-connectors + .landing-legion {
+  margin-top: clamp(12px, 2vh, 20px);
+}
+
 .empty-subtitle {
   font-size: 17px;
   line-height: 1.55;
@@ -182,6 +205,14 @@
 }
 
 .draft-retry { margin-top: 16px; }
+
+/* Board J on a phone: a 64 px mark. */
+@media (width <= 768px) {
+  .empty-inner--legion .empty-mark {
+    width: 64px;
+    height: 64px;
+  }
+}
 
 /* Below ~480px the two-column grid leaves ~90px per label and the longest
    chip wraps to five lines; one column of single-line chips is shorter. */
