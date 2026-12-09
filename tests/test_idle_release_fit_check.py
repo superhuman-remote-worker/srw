@@ -305,6 +305,7 @@ async def test_the_capture_runs_on_the_same_channel():
     verify.returncode = 0
     create = AsyncMock(side_effect=[scan, capture, verify])
     service = _service()
+    service._db = AsyncMock(get_thread=AsyncMock(return_value=None))
     service.upload_snapshot = AsyncMock(return_value=True)
 
     with (

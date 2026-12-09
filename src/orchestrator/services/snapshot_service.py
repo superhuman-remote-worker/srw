@@ -58,6 +58,17 @@ SnapshotCaptureAuthority = Callable[[], Awaitable[bool]]
 CAPTURE_STOPPED_ERROR = (
     "The snapshot was not finished: another action took over the workspace."
 )
+# The error of a capture or upload that timed out: the timeout itself carries
+# no text.
+CAPTURE_TIMED_OUT_ERROR = "The snapshot did not finish in time."
+
+
+def _failure_text(exc: BaseException) -> str:
+    """The text a failed capture's record keeps for ``exc``."""
+    text = str(exc)
+    if not text and isinstance(exc, TimeoutError):
+        return CAPTURE_TIMED_OUT_ERROR
+    return text
 
 
 async def _may_record_failure(
@@ -84,8 +95,7 @@ async def _may_record_failure(
         still_authority = bool(await authority())
     except Exception:
         logger.warning(
-            "Snapshot failure of %s %s is recorded as stopped: its capture's "
-            "authority could not be asked",
+            "Snapshot failure of %s %s: its capture's authority could not be asked",
             entity_type.rstrip("s"),
             entity_id,
             exc_info=True,
@@ -93,8 +103,7 @@ async def _may_record_failure(
         return False
     if not still_authority:
         logger.info(
-            "Snapshot failure of %s %s is recorded as stopped: the capture is "
-            "no longer the authority",
+            "Snapshot failure of %s %s: the capture is no longer the authority",
             entity_type.rstrip("s"),
             entity_id,
         )
@@ -1196,7 +1205,7 @@ class SnapshotService:
             ):
                 logger.info(
                     "Snapshot of %s %s uploaded but not reported: its record "
-                    "is no longer this capture's",
+                    "could not be written as this capture's",
                     entity_type.rstrip("s"),
                     job_id,
                 )
@@ -1218,7 +1227,7 @@ class SnapshotService:
                 job_id,
                 e,
             )
-            return await record_failure(str(e))
+            return await record_failure(_failure_text(e))
 
     # =========================================================================
     # Content-addressed blobs (Phase 3, D7 — cited cloud-document snapshots)
@@ -1607,9 +1616,12 @@ class SnapshotService:
         # failure while the capture holds its authority, CAPTURE_STOPPED_ERROR
         # once it does not (_may_record_failure). The start is for people
         # reading the database. A capture that crashes or is cancelled writes
-        # nothing and leaves "capturing" until the next capture.
+        # nothing and leaves "capturing" until the next capture. A begin that
+        # did not land stops the capture before the SSH read: its outcome
+        # could not be written, and the store must not change under a record
+        # that still names the earlier archive.
         capture_token = uuid.uuid4().hex
-        await self._set_snapshot_context(
+        if not await self._set_snapshot_context(
             job_id,
             {
                 "status": "capturing",
@@ -1617,7 +1629,14 @@ class SnapshotService:
                 "capture_started_at": datetime.now(timezone.utc).isoformat(),
             },
             entity_type=entity_type,
-        )
+        ):
+            logger.warning(
+                "Snapshot of %s %s not started: its record could not be marked "
+                "as capturing",
+                entity_type.rstrip("s"),
+                job_id,
+            )
+            return False
 
         tar_path = None
         known_hosts_path = None
@@ -2017,7 +2036,7 @@ class SnapshotService:
             )
             await self._record_capture_failure(
                 job_id,
-                CAPTURE_STOPPED_ERROR if stopped else str(e),
+                CAPTURE_STOPPED_ERROR if stopped else _failure_text(e),
                 entity_type=entity_type,
                 previously_available=had_available_snapshot,
                 capture_token=capture_token,
@@ -3213,22 +3232,31 @@ class SnapshotService:
 
     async def _set_snapshot_context(
         self, entity_id: str, updates: dict, entity_type: str = "jobs"
-    ) -> None:
-        """Atomically merge updates into the entity's snapshot context key."""
+    ) -> bool:
+        """Atomically merge updates into the entity's snapshot context key.
+
+        Returns whether the merge landed: False without a database, when the
+        row is not there, and (with a log line) when the database could not
+        be written.
+        """
         if not self._db:
-            return
+            return False
 
         try:
             if entity_type == "threads":
-                await self._db.merge_thread_snapshot_context(entity_id, updates)
+                merged = await self._db.merge_thread_snapshot_context(
+                    entity_id, updates
+                )
             else:
-                await self._db.merge_snapshot_context(entity_id, updates)
+                merged = await self._db.merge_snapshot_context(entity_id, updates)
         except Exception:
             logger.exception(
                 "Failed to update snapshot context for %s %s",
                 entity_type.rstrip("s"),
                 entity_id,
             )
+            return False
+        return bool(merged)
 
     @staticmethod
     def _compute_sha256(file_path: str) -> str:
