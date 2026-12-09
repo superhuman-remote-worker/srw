@@ -2716,10 +2716,11 @@ class TestHeldRestoreGivesItsPodBack:
         ids=["gone", "another-pod", "api-error", "time-out"],
     )
     async def test_a_held_restore_keeps_a_b_it_cannot_observe(
-        self, restore_record, pod
+        self, restore_record, pod, caplog
     ):
         # A cleanup settles only on B's process-zero receipt, which a vanished
         # object never gives; a read the API could not answer proves nothing.
+        caplog.set_level(logging.INFO, logger=suspension_module.__name__)
         svc = make_service()
         configure_job_restore(svc)
         provisioner = svc._container_provisioner
@@ -2735,6 +2736,51 @@ class TestHeldRestoreGivesItsPodBack:
         restore_record.attempt.assert_awaited_once()
         provisioner.release_workspace_restore_work.assert_awaited_once()
         provisioner.prepare_workspace_cleanup_intent.assert_not_awaited()
+        # A read the API could not answer says so in one INFO line.
+        unread = [
+            record
+            for record in caplog.records
+            if "could not be read and is kept" in record.getMessage()
+        ]
+        if isinstance(pod, Exception):
+            [line] = unread
+            assert line.levelno == logging.INFO
+            assert line.getMessage() == (
+                f"The Pod {SUCCESSOR_RUNTIME} of job some-job-id, whose restore "
+                "is held, could not be read and is kept; the next wake or "
+                "clean-up pass decides."
+            )
+        else:
+            assert unread == []
+
+    @pytest.mark.asyncio
+    async def test_a_hold_at_a_restore_exception_before_the_claim_gives_b_back(
+        self, restore_record
+    ):
+        # B is settled, but this call claimed no work: the read of the
+        # restore's source raised. Deliberate: the record is held, so B goes
+        # at once; a concurrent restore's lease is fenced before the cleanup
+        # is exposed.
+        svc = make_service()
+        configure_job_restore(svc)
+        provisioner = svc._container_provisioner
+        svc._released_restore_source = AsyncMock(
+            side_effect=RuntimeError("the read failed")
+        )
+        restore_record.attempt.return_value = dict(HELD_RECORD)
+        order = recorded_order(provisioner)
+
+        assert await svc.restore_workspace("some-job-id") is False
+
+        restore_record.attempt.assert_awaited_once_with(
+            svc._db, job_id="some-job-id", error="restore exception", max_attempts=ANY
+        )
+        provisioner.claim_workspace_restore_work.assert_not_awaited()
+        provisioner.read_workspace_pod.assert_awaited_once_with(
+            WorkspaceOwner.job("some-job-id")
+        )
+        assert order == ["cleanup intent prepared"]
+        assert_b_given_back(provisioner)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

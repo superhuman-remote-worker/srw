@@ -947,6 +947,9 @@ async def test_a_custom_image_that_cannot_be_pulled_is_counted_on_each_pass(
     workspace = row["context"]["workspace_container"]
     assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
     assert workspace["_runtime_incarnation"] == created
+    # The give-back moves the record to `suspended` and leaves the pull
+    # failure's message on it.
+    assert workspace["error"] == message
 
 
 @pytest.mark.asyncio
@@ -995,6 +998,9 @@ async def test_a_held_pull_failure_gives_its_pod_back(db, monkeypatch, caplog):
     workspace = (await context_of(db, w))["workspace_container"]
     assert (workspace["status"], workspace[MARKER]) == ("suspended", True)
     assert workspace["_runtime_incarnation"] == pulling
+    # The record keeps the pull failure's message; the job's view of the
+    # hold says why from the restore record's `last_error`.
+    assert workspace["error"] == "ErrImagePull (manifest unknown)"
     [retirement] = await cleanup_intents_of(db, w, pulling)
     assert (retirement["target_disposition"], retirement["result_kind"]) == (
         "suspended",
@@ -1023,6 +1029,8 @@ async def test_a_held_pull_failure_gives_its_pod_back(db, monkeypatch, caplog):
     [_, restored] = w.restore.created
     workspace = (await context_of(db, w))["workspace_container"]
     assert (workspace["status"], workspace[MARKER]) == ("ready", False)
+    # The new Pod's Ready write clears it.
+    assert workspace["error"] is None
     assert workspace["_runtime_incarnation"] == restored != pulling
     [call] = extract.calls
     assert call["expected_checksum_sha256"] is None

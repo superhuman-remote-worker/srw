@@ -511,6 +511,9 @@ async def test_a_background_restore_cut_off_by_its_bound_is_counted_and_holds(
 ):
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
     w = await released_job(db, monkeypatch)
+    # The hold gives the restore's Pod back; the cluster deletes it as a real
+    # one does, so its cleanup settles.
+    terminates_when_deleted(w)
     entered = asyncio.Event()
 
     class UnendingExtract(FakeExtract):
@@ -542,6 +545,8 @@ async def test_a_background_restore_cut_off_by_its_bound_is_counted_and_holds(
     assert reservation["restore_work_claimed_by"] is None
     assert reservation["restore_work_completed_at"] is None
     assert context["workspace_container"][MARKER] is True
+    # The count held: the restore's Pod was given back.
+    await assert_its_pod_was_given_back(db, w)
 
     # At the limit the next wake answers HELD with that reason and starts
     # nothing.
@@ -829,6 +834,9 @@ async def test_a_dispatcher_pass_after_a_failed_extract_claims_nothing_and_count
 ):
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "2")
     w = await released_job(db, monkeypatch)
+    # The hold gives the restore's Pod back; the cluster deletes it as a real
+    # one does, so its cleanup settles.
+    terminates_when_deleted(w)
     # Queued for its next turn, as Resume leaves a job whose workspace is asleep.
     await set_status(db, w.job_id, "paused")
     extract = FakeExtract(db, answers=[False] * 5)
@@ -866,6 +874,8 @@ async def test_a_dispatcher_pass_after_a_failed_extract_claims_nothing_and_count
         restore = await assert_queued_and_not_restored()
         assert len(extract.calls) == 2
         assert (restore["attempts"], restore["held"]) == (2, True)
+        # The count held: the restore's Pod was given back.
+        await assert_its_pod_was_given_back(db, w)
 
         # Held: a further pass restores nothing.
         await step_past_the_restore_backoff(db, w)

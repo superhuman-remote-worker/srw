@@ -518,8 +518,13 @@ async def _run_restore(
             # Held: no restore goes on in its Pod; it is given back.
             try:
                 await suspension.retire_held_restore_pod(job_id)
-            except Exception:
-                logger.exception("Restore of the workspace of job %s failed", job_id)
+            except Exception as exc:
+                logger.warning(
+                    "The Pod of job %s, whose restore is held, could not be "
+                    "given back: %s",
+                    job_id,
+                    exc,
+                )
         return False
     except Exception:
         logger.exception("Restore of the workspace of job %s failed", job_id)

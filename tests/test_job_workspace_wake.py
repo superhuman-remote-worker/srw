@@ -1180,6 +1180,38 @@ async def test_a_background_restore_is_bounded(writes, caplog, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_a_give_back_that_fails_at_a_held_bounded_restore_says_so(
+    writes, caplog, monkeypatch
+):
+    caplog.set_level(logging.INFO, logger=wake_module.__name__)
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+    store = FakeStore(job(ws=workspace("ready", marker=True)))
+    writes.attempt.return_value = {"attempts": 1, "held": True, "held_at": "t"}
+    restorer = suspension(AsyncMock(side_effect=unending_restore([])))
+    restorer.retire_held_restore_pod = AsyncMock(
+        side_effect=RuntimeError("the database could not be read")
+    )
+    deps = WakeDependencies(
+        store=store, workspace_suspension=restorer, preflight_timeout_seconds=0.05
+    )
+
+    assert await wake_job_workspace(JOB_ID, dependencies=deps) == WakeResult(
+        WakeState.WAKING
+    )
+    [task] = wake_module._restore_tasks.values()
+    assert await asyncio.wait_for(task, 5) is False
+
+    restorer.retire_held_restore_pod.assert_awaited_once_with(JOB_ID)
+    bounded, give_back = [r for r in caplog.records if r.name == wake_module.__name__]
+    assert "did not end within" in bounded.getMessage()
+    assert give_back.levelno == logging.WARNING
+    assert give_back.getMessage() == (
+        f"The Pod of job {JOB_ID}, whose restore is held, could not be given "
+        "back: the database could not be read"
+    )
+
+
+@pytest.mark.asyncio
 async def test_a_timed_out_restore_whose_count_fails_is_logged_only(writes, caplog):
     caplog.set_level(logging.WARNING, logger=wake_module.__name__)
     store = FakeStore(job(ws=workspace("ready", marker=True)))

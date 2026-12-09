@@ -976,12 +976,18 @@ class WorkspaceSuspensionService:
         phase (:meth:`_restore_pod_overdue_retirable`): a held restore gives
         back only a B that is still there.
 
-        A read the API could not answer observes nothing, and B is kept; any
-        other error of the read propagates.
+        A read the API could not answer observes nothing, and B is kept (one
+        INFO line says so); any other error of the read propagates.
         """
         try:
             pod = await self._container_provisioner.read_workspace_pod(owner)
         except _POD_READ_ERRORS:
+            logger.info(
+                "The Pod %s of job %s, whose restore is held, could not be read "
+                "and is kept; the next wake or clean-up pass decides.",
+                runtime_incarnation,
+                owner.id,
+            )
             return False
         return self._restore_pod_overdue_retirable(pod, runtime_incarnation)
 
@@ -1747,6 +1753,10 @@ class WorkspaceSuspensionService:
             if restore_work is not None:
                 retire_runtime = held_pod
             else:
+                # Deliberate also when this call claimed no work (the source
+                # read or the claim raised): the record is held, so B goes; a
+                # concurrent restore's lease is fenced before the cleanup is
+                # exposed.
                 await self._retire_unrestored_restore_pod(
                     job_owner, runtime_incarnation=held_pod
                 )
