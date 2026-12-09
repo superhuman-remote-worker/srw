@@ -1171,7 +1171,8 @@
         "startFailed": "The workspace could not be started. Continue the job to try again.",
         "clusterRefused": "The cluster did not accept the workspace; SRW tries again by itself.",
         "releaseFailed": "Saving the workspace failed several times. An administrator may have to look at it; messages you send wait until it works.",
-        "storeUnreachable": "The workspace could not be saved because the snapshot store cannot be reached. Please contact your administrator. Messages you send wait until the store is back."
+        "storeUnreachable": "The workspace could not be saved because the snapshot store cannot be reached. Please contact your administrator. Messages you send wait until the store is back.",
+        "startTimedOut": "The workspace did not start in time; SRW tries again by itself."
       },
       "idleAt": "May pause at",
       "nextRetry": "Next retry",

@@ -1274,6 +1274,11 @@ Resume, once the cluster accepts its Pod again. A Session resumed while the
 cluster still refuses its Pod can be neither ended nor deleted until the
 cluster accepts the Pod.
 
+**When a workspace's new Pod does not start.** A Pod that is not ready within
+`restoreStartDeadlineSeconds` is deleted and a new one is asked for. A Job's
+restore counts that as one failed attempt and is held after five; a held Job
+keeps no Pod. A Session is shown as starting until a Pod comes up.
+
 **When a Session's release keeps failing** after its processes were stopped,
 it is held after `maxFailuresPastMark` passes: SRW tries it once per wait
 period instead of every minute, logs one WARNING, and shows the Session as

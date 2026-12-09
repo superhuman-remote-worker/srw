@@ -644,10 +644,11 @@ failure:
 
 **Fix.** Remove the cause, then press **Resume**: it tries again. For
 `snapshot_store_unavailable`, check that the store answers from the
-orchestrator. For `workspace_start_failed`, look at the workspace pod and the
-namespace's events (`kubectl -n srw get events --sort-by=.lastTimestamp`): a
-full node, a quota, or an image that cannot be pulled. The Job can be
-cancelled while it is held.
+orchestrator. For `workspace_start_failed`, after the attempt limit the Job's
+pod is gone, so look at the namespace's events, not at the pod:
+`kubectl -n srw get events --sort-by=.lastTimestamp` shows a full node, a
+quota, or an image that cannot be pulled. The Job can be cancelled while it is
+held.
 
 ## The IDE says it opened from the Git repository
 

@@ -13,6 +13,7 @@ export function workspaceLifecycleReasonKey(reason: string): string {
   if (reason === 'cluster_refused') return 'jobs.lifecycle.reason.clusterRefused';
   if (reason === 'release_failed') return 'jobs.lifecycle.reason.releaseFailed';
   if (reason === 'store_unreachable') return 'jobs.lifecycle.reason.storeUnreachable';
+  if (reason === 'start_timed_out') return 'jobs.lifecycle.reason.startTimedOut';
   return 'jobs.lifecycle.reason.attention';
 }
 

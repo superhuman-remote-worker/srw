@@ -190,9 +190,10 @@ message or an SSH connection wakes it), `waking` (the files are being brought
 back into a new pod) or `release_held` (putting the workspace to sleep failed
 several times). `since` is a UTC time or `null`; `reason_code` is
 `cluster_refused`, `release_failed`, `store_unreachable` (the release is held
-because the snapshot store cannot be reached) or `null`; `idle_expires_at` and
-`next_retry_at` are always `null`. It is `null` for every other session; a VM
-session reports `workspace_lifecycle` instead.
+because the snapshot store cannot be reached), `start_timed_out` (the
+workspace's new pod did not become ready in time and is being replaced) or
+`null`; `idle_expires_at` and `next_retry_at` are always `null`. It is `null`
+for every other session; a VM session reports `workspace_lifecycle` instead.
 
 SRW does not send webhooks yet. To act when a job finishes, poll
 `GET /api/jobs/{id}` until its status is one of the end states above.

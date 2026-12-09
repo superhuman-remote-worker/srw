@@ -12,6 +12,7 @@ describe('workspaceLifecycleReasonKey', () => {
     expect(workspaceLifecycleReasonKey('cluster_refused')).toBe('jobs.lifecycle.reason.clusterRefused');
     expect(workspaceLifecycleReasonKey('release_failed')).toBe('jobs.lifecycle.reason.releaseFailed');
     expect(workspaceLifecycleReasonKey('store_unreachable')).toBe('jobs.lifecycle.reason.storeUnreachable');
+    expect(workspaceLifecycleReasonKey('start_timed_out')).toBe('jobs.lifecycle.reason.startTimedOut');
   });
 
   it('keeps the VM reasons', () => {

@@ -1171,7 +1171,8 @@
         "startFailed": "Der Arbeitsbereich konnte nicht gestartet werden. Setzen Sie den Job fort, um es erneut zu versuchen.",
         "clusterRefused": "Der Cluster hat den Arbeitsbereich nicht angenommen; SRW versucht es selbst erneut.",
         "releaseFailed": "Das Speichern des Arbeitsbereichs ist mehrmals fehlgeschlagen. Möglicherweise muss ein Administrator es prüfen; Ihre Nachrichten warten, bis es gelingt.",
-        "storeUnreachable": "Der Arbeitsbereich konnte nicht gespeichert werden, weil der Snapshot-Speicher nicht erreichbar ist. Bitte wenden Sie sich an Ihre Systemadministration. Ihre Nachrichten warten, bis der Speicher wieder erreichbar ist."
+        "storeUnreachable": "Der Arbeitsbereich konnte nicht gespeichert werden, weil der Snapshot-Speicher nicht erreichbar ist. Bitte wenden Sie sich an Ihre Systemadministration. Ihre Nachrichten warten, bis der Speicher wieder erreichbar ist.",
+        "startTimedOut": "Der Workspace ist nicht rechtzeitig gestartet; SRW versucht es von selbst erneut."
       },
       "idleAt": "Kann pausieren um",
       "nextRetry": "Nächster Versuch",
