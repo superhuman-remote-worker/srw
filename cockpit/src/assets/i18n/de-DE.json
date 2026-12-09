@@ -1172,7 +1172,7 @@
         "clusterRefused": "Der Cluster hat den Arbeitsbereich nicht angenommen; SRW versucht es selbst erneut.",
         "releaseFailed": "Das Speichern des Arbeitsbereichs ist mehrmals fehlgeschlagen. Möglicherweise muss ein Administrator es prüfen; Ihre Nachrichten warten, bis es gelingt.",
         "storeUnreachable": "Der Arbeitsbereich konnte nicht gespeichert werden, weil der Snapshot-Speicher nicht erreichbar ist. Bitte wenden Sie sich an Ihre Systemadministration. Ihre Nachrichten warten, bis der Speicher wieder erreichbar ist.",
-        "startTimedOut": "Der Workspace ist nicht rechtzeitig gestartet; SRW versucht es von selbst erneut."
+        "startTimedOut": "Der Arbeitsbereich ist nicht rechtzeitig gestartet; SRW versucht es selbst erneut."
       },
       "idleAt": "Kann pausieren um",
       "nextRetry": "Nächster Versuch",
