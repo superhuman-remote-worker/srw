@@ -27,6 +27,9 @@ from shared.session_retirement import (
 
 #: A wake whose restore Pod the cluster refused waits for its next try.
 REASON_CLUSTER_REFUSED = "cluster_refused"
+#: A wake whose restore Pod did not start in time (or stopped before it was
+#: ready) was given back and waits for its new Pod.
+REASON_START_TIMED_OUT = "start_timed_out"
 #: An idle release held after failing past its point of no return.
 REASON_RELEASE_FAILED = "release_failed"
 #: The same, when its last failure was the snapshot store's.
@@ -40,6 +43,11 @@ _IDLE_RELEASE_KEY = "idle_release"
 #: (``PostgresDB.give_back_refused_stateless_restore_creation``;
 #: ``container_provisioner.WORKSPACE_RESTORE_REFUSALS_KEY``).
 _RESTORE_REFUSALS_KEY = "restore_refusals"
+#: The count of restore creations given back after their new Pod did not
+#: start in time, for one released Pod
+#: (``PostgresDB.give_back_unstarted_stateless_restore_creation``;
+#: ``container_provisioner.WORKSPACE_RESTORE_START_TIMEOUTS_KEY``).
+_RESTORE_START_TIMEOUTS_KEY = "restore_start_timeouts"
 #: ``container_provisioner.WORKSPACE_RUNTIME_CREATION_KEY``.
 _RUNTIME_CREATION_KEY = "_runtime_creation"
 #: The thread statuses of a Session that is not asleep, ended or releasing.
@@ -96,9 +104,12 @@ def session_container_lifecycle(thread: Mapping[str, Any]) -> dict[str, Any] | N
        (:func:`~orchestrator.services.ssh_gateway_targets.workspace_restore_on_its_way`):
        ``waking``, with the reason ``cluster_refused`` while the cluster's
        refusal of a Pod for the same released Pod is counted and no retry's
-       Pod has been accepted yet (the record is not ``created``); an awake Session
-       whose record is still asleep (woken, its restore not armed yet):
-       ``waking``.
+       Pod has been accepted yet (the record is not ``created``), or
+       ``start_timed_out`` while a restore Pod given back for the same
+       released Pod (it did not start in time) is counted and its successor
+       has not been accepted yet; when both are counted, the later one; an
+       awake Session whose record is still asleep (woken, its restore not
+       armed yet): ``waking``.
     5. None for everything else: a ``ready`` record (also with a leftover
        restore marker), a ``deleted`` one without a restore, ``failed``, a
        first creation.
@@ -157,12 +168,7 @@ def session_container_lifecycle(thread: Mapping[str, Any]) -> dict[str, Any] | N
         return None
     if status in _AWAKE_STATUSES:
         if workspace_restore_on_its_way(workspace):
-            return _view(
-                "waking",
-                reason_code=(
-                    REASON_CLUSTER_REFUSED if _restore_refused(workspace) else None
-                ),
-            )
+            return _view("waking", reason_code=_waking_reason(workspace))
         if asleep:
             return _view("waking")
     return None
@@ -185,32 +191,62 @@ def _held_release(record: Any) -> dict[str, Any] | None:
     )
 
 
-def _restore_refused(workspace: Mapping[str, Any]) -> bool:
-    """The cluster refused a Pod for the restore that is armed now.
+def _waking_reason(workspace: Mapping[str, Any]) -> str | None:
+    """Why a restore that is on its way waits: the later of a counted
+    refusal (``cluster_refused``) and a counted give-back of a restore Pod
+    that did not start in time (``start_timed_out``), or None.
+
+    A record without an ordered time for both keeps the refusal first.
+    """
+    refused = _restore_count(workspace, _RESTORE_REFUSALS_KEY)
+    timed_out = _restore_count(workspace, _RESTORE_START_TIMEOUTS_KEY)
+    if refused is not None and timed_out is not None:
+        refused_at = _utc_text(refused.get("last_at"))
+        timed_out_at = _utc_text(timed_out.get("last_at"))
+        if (
+            refused_at is not None
+            and timed_out_at is not None
+            and datetime.fromisoformat(timed_out_at)
+            > datetime.fromisoformat(refused_at)
+        ):
+            return REASON_START_TIMED_OUT
+        return REASON_CLUSTER_REFUSED
+    if refused is not None:
+        return REASON_CLUSTER_REFUSED
+    if timed_out is not None:
+        return REASON_START_TIMED_OUT
+    return None
+
+
+def _restore_count(workspace: Mapping[str, Any], key: str) -> Mapping[str, Any] | None:
+    """The record under ``key`` when it counts a try of the restore that is
+    armed now, else None.
 
     Counted for the released Pod this creation replaces; a count left from
     the wake of an earlier released Pod is not this restore's. Once the record
-    is ``created`` the cluster has accepted a retry's Pod (``created`` is
-    written only then), so the refusal no longer holds, although the count
-    stays on the record. ``attempted`` is no test: a refused
-    creation stays attempted through its pause.
+    is ``created`` the cluster has accepted a new Pod (``created`` is written
+    only then), so the count no longer says why the restore waits, although it
+    stays on the record. ``attempted`` is no test: a refused creation stays
+    attempted through its pause.
     """
     if workspace.get("status") == "created":
-        return False
-    refusals = workspace.get(_RESTORE_REFUSALS_KEY)
+        return None
+    record = workspace.get(key)
     creation = workspace.get(_RUNTIME_CREATION_KEY)
-    if not isinstance(refusals, Mapping) or not isinstance(creation, Mapping):
-        return False
-    count = refusals.get("count")
+    if not isinstance(record, Mapping) or not isinstance(creation, Mapping):
+        return None
+    count = record.get("count")
     replaces_uid = creation.get("replaces_uid")
-    return (
+    if (
         isinstance(count, int)
         and not isinstance(count, bool)
         and count >= 1
         and isinstance(replaces_uid, str)
         and bool(replaces_uid)
-        and refusals.get("replaces_uid") == replaces_uid
-    )
+        and record.get("replaces_uid") == replaces_uid
+    ):
+        return record
+    return None
 
 
 def _utc_text(value: Any) -> str | None:
@@ -241,6 +277,7 @@ def _view(
 __all__ = [
     "REASON_CLUSTER_REFUSED",
     "REASON_RELEASE_FAILED",
+    "REASON_START_TIMED_OUT",
     "REASON_STORE_UNREACHABLE",
     "projected_idle_release",
     "session_container_lifecycle",

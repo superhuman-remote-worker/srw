@@ -115,6 +115,9 @@ from orchestrator.database.job_end_snapshot_hold import (
     job_end_snapshot_hold_sql,
 )
 
+from orchestrator.services.container_idle_settings import (
+    container_restore_start_deadline_seconds,
+)
 from orchestrator.services.datasource_policy_errors import (
     DatasourcePolicyError as DatasourcePolicyError,
     DatasourcePolicyValidationError as DatasourcePolicyValidationError,
@@ -459,6 +462,74 @@ def restore_refusal_pause_seconds(given_back: int) -> int:
     return min(
         RESTORE_REFUSAL_FIRST_PAUSE_SECONDS * 2**doublings,
         RESTORE_REFUSAL_MAX_PAUSE_SECONDS,
+    )
+
+
+# How often a Session's restore creation was given back because its new Pod
+# did not become ready within the restore start deadline, or stopped before
+# it was ready, for one released Pod (``replaces_uid``).
+_RESTORE_START_TIMEOUTS_KEY = "restore_start_timeouts"
+
+# A cleanup record ``i`` that is the settled, source-keeping deletion of a
+# restore Pod given back before its restore ran: the restore of generation $2
+# created the Pod, the give-back cancelled that creation (``aborted``,
+# deleted, storage kept, the restore still required) and handed it to this
+# record, whose lineage names the creation; the Pod reached process zero and
+# its restore work never completed ``ready``. $1 is the owner (a thread).
+_GIVEN_BACK_RESTORE_POD_DELETION_SQL = """(
+    i.target_disposition = 'deleted'
+    AND i.resource_policy = 'preserve'
+    AND i.reclaim_shared_resources IS FALSE
+    AND i.result_kind = 'settled'
+    AND i.settled_at IS NOT NULL
+    AND i.cleanup_completed_at IS NOT NULL
+    AND i.snapshot_restore_required IS TRUE
+    AND i.thread_runtime_generation = $2::uuid
+    AND i.runtime_incarnation IS NOT NULL
+    AND i.pod_uid = i.runtime_incarnation
+    AND EXISTS (
+        SELECT 1 FROM managed_repository_workspace_creation_reservations r
+         WHERE r.owner_kind = 'thread' AND r.owner_id = $1
+           AND r.scope = 'workspace_container'
+           AND r.reservation_generation::text
+               = i.lifecycle_fingerprint ->> 'cancelled_creation_generation'
+           AND r.operation_kind = 'restore'
+           AND r.thread_runtime_generation = $2::uuid
+           AND r.runtime_incarnation = i.runtime_incarnation
+           AND r.pod_uid = i.runtime_incarnation
+           AND r.phase = 'aborted' AND r.result_kind = 'aborted'
+           AND r.cancel_target_disposition = 'deleted'
+           AND r.cancel_resource_policy = 'preserve'
+           AND r.cancel_snapshot_restore_required IS TRUE
+           AND r.restore_work_result_kind IS DISTINCT FROM 'ready')
+    AND EXISTS (
+        SELECT 1 FROM managed_repository_process_zero_receipts z
+         WHERE z.owner_kind = 'thread' AND z.owner_id = $1
+           AND z.scope = 'workspace_container' AND z.provisioner = 'k8s'
+           AND z.runtime_incarnation = i.runtime_incarnation::text)
+)"""
+
+
+def restore_start_clock_sql(alias: str = "") -> str:
+    """The restore start deadline's clock on one creation reservation, as SQL.
+
+    The latest, in database time, of three times on the reservation's own
+    record: its first Kubernetes write (``external_mutation_started_at``),
+    the issue of its Pod's creation (``external_effects.pod.issued_at``,
+    written by the database's ``now()`` just before the create call) and its
+    settlement (``settled_at``). A NULL or absent one is skipped. A job's
+    restore reservation settles on its Pod after that Pod's issue, so its
+    clock is its settlement. A Session's stays open while its Pod is not
+    Ready, so its clock is the issue of this Pod's creation: a Pod created
+    late in a reservation re-entered after a cut has its whole deadline. The
+    one expression of the clock: :meth:`PostgresDB.restore_start_overdue` and
+    the attention sweeper's list of overdue Session restores both use it.
+    ``alias`` names the reservation's table in the caller's statement.
+    """
+    column = f"{alias}." if alias else ""
+    return (
+        f"GREATEST({column}external_mutation_started_at, {column}settled_at, "
+        f"({column}external_effects #>> '{{pod,issued_at}}')::timestamptz)"
     )
 
 
@@ -19949,15 +20020,17 @@ class PostgresDB:
         """Whether a restore's new Pod has used up its restore start deadline.
 
         The clock is the restore reservation's own record, compared with the
-        database's ``now()``: the later of ``external_mutation_started_at``
-        (set once, when its creation first wrote to Kubernetes) and
-        ``settled_at`` (set when the reservation settled on the Pod it
-        created). A reservation whose Pod the cluster refused stays open and
-        is re-entered, so its first write can be much older than the Pod
-        finally created; that Pod gets its whole deadline from its own
-        record. True once ``deadline_seconds`` have passed since the clock.
-        False for a reservation this owner does not have, for one that is
-        not a restore's, and for one that never started its external
+        database's ``now()`` (:func:`restore_start_clock_sql`): the latest of
+        ``external_mutation_started_at`` (set once, when its creation first
+        wrote to Kubernetes), the issue of its Pod's creation
+        (``external_effects.pod.issued_at``) and ``settled_at`` (set when the
+        reservation settled on the Pod it created). A reservation whose Pod
+        the cluster refused, or whose pass was cut before its Pod create,
+        stays open and is re-entered, so its first write can be much older
+        than the Pod finally created; that Pod gets its whole deadline from
+        its own record. True once ``deadline_seconds`` have passed since the
+        clock. False for a reservation this owner does not have, for one that
+        is not a restore's, and for one that never started its external
         mutation. Reads only.
         """
 
@@ -19975,8 +20048,9 @@ class PostgresDB:
             return False
         async with self.acquire() as conn:
             overdue = await conn.fetchval(
-                "SELECT now() >= GREATEST(external_mutation_started_at, "
-                "settled_at) + make_interval(secs => $4) "
+                "SELECT now() >= "
+                + restore_start_clock_sql()
+                + " + make_interval(secs => $4) "
                 "FROM managed_repository_workspace_creation_reservations "
                 "WHERE id = $1 AND owner_kind = $2 AND owner_id = $3 "
                 "AND operation_kind = 'restore' "
@@ -22536,6 +22610,7 @@ class PostgresDB:
         claim_token: int,
         runtime_incarnation: str,
         allow_existing_terminal_intent: bool = False,
+        resource_location: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         """Atomically hand one cancelled, exact runtime to cleanup authority.
 
@@ -22555,6 +22630,14 @@ class PostgresDB:
         projection for a cancelled stateless Job whose accepted CREATE reply
         was lost before UID publication. SQL verifies the complete old/new
         projection and current claim; ordinary creation authority stays revoked.
+
+        ``resource_location`` (a Session's ``workspace_container`` only: the
+        exact names ``ContainerProvisioner.workspace_cleanup_location`` gives)
+        is written into the new cleanup record as it is created, as a record
+        prepared directly for that Pod captures it, and only when the owner's
+        workspace record names the same namespace and no other Pod. Only the
+        give-back of a Session's restore Pod that did not start passes it;
+        without it the record is written exactly as before (no location).
         """
 
         if type(allow_existing_terminal_intent) is not bool:
@@ -22563,6 +22646,18 @@ class PostgresDB:
             "workspace_container",
             "ide",
         }:
+            return None
+        if resource_location is not None and (
+            owner_kind != "thread"
+            or scope != "workspace_container"
+            or not isinstance(resource_location, dict)
+            or set(resource_location)
+            != {"namespace", "pod", "seedConfigMap", "pvc", "service"}
+            or any(
+                not isinstance(value, str) or not value
+                for value in resource_location.values()
+            )
+        ):
             return None
         try:
             owner_uuid = UUID(str(owner_id))
@@ -22821,6 +22916,12 @@ class PostgresDB:
                         raise RuntimeError("cancelled creation handoff was lost")
                     return dict(pending)
 
+                if resource_location is not None and (
+                    raw_runtime.get("namespace") != resource_location["namespace"]
+                    or raw_runtime.get("pod_name")
+                    not in {None, resource_location["pod"]}
+                ):
+                    return None
                 # Publish the exact A fence while the matching reservation and
                 # fresh token are still live.  The trigger verifies both.
                 raw_runtime.update(
@@ -22862,6 +22963,18 @@ class PostgresDB:
                 if updated != "UPDATE 1":
                     raise RuntimeError("cancelled creation runtime bind was lost")
 
+                # The location goes in with the record: a completed capture
+                # never acquires one later (trigger
+                # ``protect_workspace_cleanup_capture_location``).
+                location_column = (
+                    ", resource_location" if resource_location is not None else ""
+                )
+                location_value = ", $16::jsonb" if resource_location is not None else ""
+                location_argument = (
+                    (json.dumps(resource_location),)
+                    if resource_location is not None
+                    else ()
+                )
                 inserted = await conn.fetchrow(
                     "INSERT INTO managed_repository_workspace_cleanup_intents ("
                     "owner_kind, owner_id, thread_runtime_generation, scope, "
@@ -22871,10 +22984,10 @@ class PostgresDB:
                     "terminal_queue_token, "
                     "seed_configmap_uid, pvc_uid, service_uid, capture_complete, "
                     "resources_captured_at, suspended_at, "
-                    "snapshot_restore_required, phase) VALUES ("
+                    "snapshot_restore_required, phase" + location_column + ") VALUES ("
                     "$1, $2, $15, $3, $4::uuid, 'current', $5, $6, $7, $8::jsonb, "
                     "$4::uuid, $9, $10, $11, $12, TRUE, now(), $13, $14, "
-                    "'captured') "
+                    "'captured'" + location_value + ") "
                     "RETURNING *",
                     owner_kind,
                     owner_uuid,
@@ -22897,6 +23010,7 @@ class PostgresDB:
                     reservation.get("cancel_suspended_at"),
                     bool(reservation.get("cancel_snapshot_restore_required")),
                     reservation.get("thread_runtime_generation"),
+                    *location_argument,
                 )
                 closed = await conn.execute(
                     "UPDATE managed_repository_workspace_creation_reservations "
@@ -25260,6 +25374,9 @@ class PostgresDB:
         The creation marker's ``attempted`` must equal ``attempted``: a wake
         or Resume arms the restore unattempted; End reads the predecessor of a
         restore whose one create the cluster refused with ``attempted=True``.
+        The settled deletions of this restore's own Pods given back before
+        they were ready are no part of the lineage and are looked past
+        (:meth:`_latest_restore_lineage_cleanup_intent_on_conn`).
         """
         try:
             metadata, workspace, runtime, marker = _stateless_runtime_creation_context(
@@ -25301,6 +25418,7 @@ class PostgresDB:
                 thread_uuid,
                 metadata,
                 workspace,
+                generation=generation,
                 expected_runtime=expected_runtime,
             )
         if (runtime, workspace.get("status")) not in {
@@ -25308,7 +25426,9 @@ class PostgresDB:
             (None, "deleted"),
         }:
             return None
-        latest = await self._latest_workspace_cleanup_intent_on_conn(conn, thread_uuid)
+        latest = await self._latest_restore_lineage_cleanup_intent_on_conn(
+            conn, thread_uuid, generation=generation
+        )
         if latest is None:
             return None
         derived = dict(latest) if runtime is None else None
@@ -25377,15 +25497,55 @@ class PostgresDB:
         return {**dict(source), "resource_location": location}, derived
 
     @staticmethod
-    async def _latest_workspace_cleanup_intent_on_conn(conn, thread_uuid: UUID):
-        """Lock and read the owner's latest workspace-container cleanup record."""
+    async def _latest_restore_lineage_cleanup_intent_on_conn(
+        conn, thread_uuid: UUID, *, generation: str
+    ):
+        """Lock and read the owner's latest workspace-container cleanup record
+        of a restore's lineage, looking past the restore Pods given back.
 
-        return await conn.fetchrow(
-            "SELECT * FROM managed_repository_workspace_cleanup_intents "
-            "WHERE owner_kind='thread' AND owner_id=$1 AND scope='workspace_container' "
-            "ORDER BY intent_generation DESC LIMIT 1 FOR UPDATE",
+        A restore Pod that did not become ready within the restore start
+        deadline, or stopped before it was ready, is retired as a settled,
+        source-keeping deletion (:data:`_GIVEN_BACK_RESTORE_POD_DELETION_SQL`)
+        and the restore asks for a new Pod from the same source. That deletion
+        is the owner's newest cleanup record but no part of the lineage: the
+        newest record that is not one is the latest. Every record looked past
+        must belong to this restore: its reservation was made after the
+        latest record settled (the cancellation that handed the reservation
+        off replaced its claimant, so the source it was claimed for is no
+        longer on it). None when there is no record, or when one looked past
+        is older than that.
+        """
+
+        try:
+            generation_uuid = UUID(str(generation))
+        except (TypeError, ValueError):
+            return None
+        latest = await conn.fetchrow(
+            "SELECT i.* FROM managed_repository_workspace_cleanup_intents i "
+            "WHERE i.owner_kind='thread' AND i.owner_id=$1 "
+            "AND i.scope='workspace_container' AND NOT "
+            + _GIVEN_BACK_RESTORE_POD_DELETION_SQL
+            + " ORDER BY i.intent_generation DESC LIMIT 1 FOR UPDATE",
             thread_uuid,
+            generation_uuid,
         )
+        if latest is None:
+            return None
+        if latest["settled_at"] is not None and await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents i "
+            "JOIN managed_repository_workspace_creation_reservations r "
+            "ON r.owner_kind='thread' AND r.owner_id=i.owner_id "
+            "AND r.scope='workspace_container' AND r.reservation_generation::text "
+            "= i.lifecycle_fingerprint ->> 'cancelled_creation_generation' "
+            "WHERE i.owner_kind='thread' AND i.owner_id=$1 "
+            "AND i.scope='workspace_container' AND i.intent_generation > $2 "
+            "AND r.created_at <= $3)",
+            thread_uuid,
+            latest["intent_generation"],
+            latest["settled_at"],
+        ):
+            return None
+        return latest
 
     @staticmethod
     async def _restore_owner_proofs_on_conn(
@@ -25417,6 +25577,7 @@ class PostgresDB:
         metadata: dict[str, Any],
         workspace: dict[str, Any],
         *,
+        generation: str,
         expected_runtime: str,
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         """Resolve the settled deletion a soft End left for the Pod it retired.
@@ -25428,15 +25589,21 @@ class PostgresDB:
         woken Session whose restore Pod the cluster refused writes no deletion:
         the clear the wake wrote for the released Pod stays its last record,
         and serves the same way. Anything that does not prove that exact Pod
-        gone answers None: a newer or unsettled intent, a reclaim, a volume, a
-        missing process-zero receipt, or a binding that names another backing.
+        gone answers None: a newer or unsettled intent (other than the
+        deletion of a restore Pod of ``generation`` given back before it was
+        ready), a reclaim, a volume, a missing process-zero receipt, or a
+        binding that names another backing.
         """
         if workspace.get("status") != "deleted":
             return None
         # The owner's latest record must itself be End's deletion of this Pod,
         # or the wake's clear of it that an End through the refusal left: End
-        # leaves no newer record, and its Pod had no volume.
-        latest = await self._latest_workspace_cleanup_intent_on_conn(conn, thread_uuid)
+        # leaves no newer record, and its Pod had no volume. The deletions of
+        # this restore's own Pods given back before they were ready are
+        # looked past.
+        latest = await self._latest_restore_lineage_cleanup_intent_on_conn(
+            conn, thread_uuid, generation=generation
+        )
         if (
             latest is None
             or latest["pvc_uid"] is not None
@@ -25708,6 +25875,324 @@ class PostgresDB:
                     "status": refused["status"],
                     "reason": refused["reason"],
                 }
+
+    async def _unstarted_stateless_restore_on_conn(
+        self,
+        conn,
+        thread_uuid: UUID,
+        *,
+        generation: str,
+    ) -> dict[str, Any] | None:
+        """The restore creation of ``generation`` whose new Pod B a give-back
+        may take back, and how far that give-back went.
+
+        Takes the thread row lock. The workspace record carries the restore
+        creation of ``generation`` and the owner's latest reservation is that
+        restore, bound to B, whose restore work never completed ``ready``.
+        ``stage`` says where B is:
+
+        - ``published``: the reservation is open and the record names B;
+        - ``retiring``: the give-back cancelled the reservation (``aborted``,
+          deleted, storage kept, the restore still required) and handed B to a
+          cleanup that has not settled: the record still names B;
+        - ``retired``: that cleanup settled: the record is ``deleted`` without
+          a Pod and still names the handed-off reservation.
+
+        In ``published`` and ``retired`` the creation is still B's (attempted,
+        or naming B as the Pod it replaces: a row an older version re-armed for
+        a stopped B), and the released Pod A and the restore's source are read
+        from the lineage, never from the marker: the record the give-back
+        writes must lead the next restore to that source
+        (:meth:`_stateless_restore_predecessor_on_conn`, A's suspension for a
+        wake). An open reservation still claimed by its restore must be
+        claimed for that source; every reservation must have been made after
+        the lineage's latest record settled. Returns the answer, the thread
+        metadata, its workspace record and the parsed creation marker; else
+        None.
+        """
+
+        row = await conn.fetchrow(
+            "SELECT status::text AS status, execution_lane, runtime_generation, "
+            "metadata FROM threads WHERE id=$1 FOR UPDATE",
+            thread_uuid,
+        )
+        if row is None:
+            return None
+        try:
+            metadata, workspace, runtime, marker = _stateless_runtime_creation_context(
+                row
+            )
+        except RuntimeError:
+            return None
+        if (
+            marker is None
+            or marker["mode"] != "restore"
+            or marker["generation"] != generation
+            or workspace.get("_snapshot_restore_required") is not True
+        ):
+            return None
+        reservation = await conn.fetchrow(
+            "SELECT r.*, now() AS database_now "
+            "FROM managed_repository_workspace_creation_reservations r "
+            "WHERE r.owner_kind='thread' AND r.owner_id=$1 "
+            "AND r.scope='workspace_container' "
+            "ORDER BY r.reservation_generation DESC LIMIT 1",
+            thread_uuid,
+        )
+        if (
+            reservation is None
+            or reservation["operation_kind"] != "restore"
+            or str(reservation["thread_runtime_generation"]) != generation
+            or reservation["runtime_incarnation"] is None
+            or reservation["pod_uid"] != reservation["runtime_incarnation"]
+            or reservation["restore_work_result_kind"] == "ready"
+        ):
+            return None
+        restore_pod = str(reservation["runtime_incarnation"])
+        if reservation["settled_at"] is None:
+            if reservation["phase"] != "runtime_bound" or runtime != restore_pod:
+                return None
+            stage = "published"
+        else:
+            if (
+                reservation["phase"] != "aborted"
+                or reservation["result_kind"] != "aborted"
+                or reservation["cancel_target_disposition"] != "deleted"
+                or reservation["cancel_resource_policy"] != "preserve"
+                or reservation["cancel_snapshot_restore_required"] is not True
+            ):
+                return None
+            if runtime == restore_pod:
+                stage = "retiring"
+            elif runtime is None and workspace.get("status") == "deleted":
+                stage = "retired"
+            else:
+                return None
+        if workspace.get("_creation_reservation_id") != str(reservation["id"]):
+            return None
+        answer: dict[str, Any] = {
+            "reservation_id": str(reservation["id"]),
+            "runtime_incarnation": restore_pod,
+            "stage": stage,
+            "cancel_requested": reservation["cancel_requested_at"] is not None,
+            "replaces_uid": None,
+            "source_id": None,
+            "database_now": reservation["database_now"],
+        }
+        if stage == "retiring":
+            return {
+                "answer": answer,
+                "metadata": metadata,
+                "workspace": workspace,
+                "marker": marker,
+            }
+        if marker["attempted"] is not True and marker["replaces_uid"] != restore_pod:
+            # Already given back: the creation names the released Pod again.
+            return None
+        latest = await self._latest_restore_lineage_cleanup_intent_on_conn(
+            conn, thread_uuid, generation=generation
+        )
+        if (
+            latest is None
+            or latest["runtime_incarnation"] is None
+            or latest["settled_at"] is None
+            or reservation["created_at"] <= latest["settled_at"]
+        ):
+            return None
+        released = str(latest["runtime_incarnation"])
+        if released == restore_pod:
+            return None
+        reset = dict(workspace)
+        reset.update(
+            {
+                "status": "deleted",
+                _STATELESS_RUNTIME_INCARNATION_KEY: None,
+                "pod_name": None,
+                "pod_ip": None,
+                _STATELESS_RUNTIME_CREATION_KEY: {
+                    "generation": generation,
+                    "mode": "restore",
+                    "attempted": False,
+                    "replaces_uid": released,
+                },
+            }
+        )
+        proof = await self._stateless_restore_predecessor_on_conn(
+            conn,
+            thread_uuid,
+            {
+                **dict(row),
+                "metadata": json.dumps({**metadata, "workspace_container": reset}),
+            },
+            generation=generation,
+            expected_runtime=released,
+        )
+        if proof is None or proof[1] is None:
+            return None
+        source_id = str(proof[0]["id"])
+        if (
+            stage == "published"
+            and reservation["cancel_requested_at"] is None
+            and reservation["claimed_by"] != f"container-restore:{source_id}"
+        ):
+            return None
+        answer.update({"replaces_uid": released, "source_id": source_id})
+        return {
+            "answer": answer,
+            "metadata": metadata,
+            "workspace": reset,
+            "marker": marker,
+        }
+
+    async def get_unstarted_stateless_restore_creation(
+        self,
+        thread_id: str,
+        *,
+        generation: str,
+    ) -> dict[str, Any] | None:
+        """The Session's restore creation of ``generation`` whose new Pod a
+        give-back may take back (:meth:`_unstarted_stateless_restore_on_conn`).
+
+        ``{"reservation_id", "runtime_incarnation", "stage", "cancel_requested",
+        "replaces_uid", "source_id", "database_now"}``: ``runtime_incarnation``
+        is the restore's Pod B, ``replaces_uid`` the released Pod A and
+        ``source_id`` the restore's source, both read from the lineage (None
+        while B's retirement is in flight). Writes nothing.
+        """
+
+        try:
+            thread_uuid = UUID(str(thread_id))
+            generation = str(UUID(str(generation)))
+        except (TypeError, ValueError):
+            return None
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                found = await self._unstarted_stateless_restore_on_conn(
+                    conn, thread_uuid, generation=generation
+                )
+        return None if found is None else found["answer"]
+
+    async def give_back_unstarted_stateless_restore_creation(
+        self,
+        thread_id: str,
+        *,
+        generation: str,
+        reservation_id: str,
+        runtime_incarnation: str,
+    ) -> bool:
+        """Give a restore creation back once its Pod B was retired, so that
+        it asks for a new Pod.
+
+        Under the thread's row lock, only for the creation
+        :meth:`get_unstarted_stateless_restore_creation` names in stage
+        ``retired`` with this reservation and Pod: B's cleanup settled as a
+        deletion that kept the restore source, with B's process-zero receipt
+        (:data:`_GIVEN_BACK_RESTORE_POD_DELETION_SQL`); the reservation
+        cancelled with B and its restore work never completed ``ready``;
+        nothing of the owner open. In one UPDATE the record becomes
+        ``deleted`` with no runtime, address or Pod name, the creation is
+        reset (``attempted`` false) for the released Pod A taken from the
+        lineage, and ``restore_start_timeouts`` counts the give-back for A::
+
+            {"replaces_uid": A, "count": n, "last_runtime": B,
+             "last_reason": "start_deadline" | "stopped", "last_at": <now>}
+
+        ``last_reason`` is ``start_deadline`` when the give-back was asked for
+        (the reservation's cancellation) once B's restore start deadline had
+        passed by the reservation's clock as it stood while open, else
+        ``stopped`` (B stopped before it was ready). True when written; else
+        False, and nothing changed.
+        """
+
+        try:
+            thread_uuid = UUID(str(thread_id))
+            generation = str(UUID(str(generation)))
+            reservation_id = str(UUID(str(reservation_id)))
+            restore_pod = _canonical_uuid_text(
+                runtime_incarnation, label="restore runtime incarnation"
+            )
+        except (TypeError, ValueError, RuntimeError):
+            return False
+        async with self.acquire() as conn:
+            async with conn.transaction():
+                found = await self._unstarted_stateless_restore_on_conn(
+                    conn, thread_uuid, generation=generation
+                )
+                if found is None:
+                    return False
+                answer = found["answer"]
+                if (
+                    answer["stage"] != "retired"
+                    or answer["reservation_id"] != reservation_id
+                    or answer["runtime_incarnation"] != restore_pod
+                    or answer["replaces_uid"] is None
+                ):
+                    return False
+                if await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM "
+                    "managed_repository_workspace_creation_reservations "
+                    "WHERE owner_kind='thread' AND owner_id=$1 "
+                    "AND scope='workspace_container' AND settled_at IS NULL) "
+                    "OR EXISTS (SELECT 1 FROM "
+                    "managed_repository_workspace_cleanup_intents "
+                    "WHERE owner_kind='thread' AND owner_id=$1 "
+                    "AND scope='workspace_container' AND settled_at IS NULL)",
+                    thread_uuid,
+                ):
+                    return False
+                retired = await conn.fetchval(
+                    "SELECT "
+                    + _GIVEN_BACK_RESTORE_POD_DELETION_SQL
+                    + " FROM managed_repository_workspace_cleanup_intents i "
+                    "WHERE i.owner_kind='thread' AND i.owner_id=$1 "
+                    "AND i.scope='workspace_container' "
+                    "AND i.runtime_incarnation=$3::uuid "
+                    "ORDER BY i.intent_generation DESC LIMIT 1",
+                    thread_uuid,
+                    UUID(generation),
+                    restore_pod,
+                )
+                if retired is not True:
+                    return False
+                # The reservation's clock as it stood while it was open (a
+                # Session's restore reservation settles only on a Ready Pod
+                # or at its cancellation).
+                past_deadline = await conn.fetchval(
+                    "SELECT c.cancel_requested_at >= "
+                    + restore_start_clock_sql("c")
+                    + " + make_interval(secs => $2) FROM (SELECT "
+                    "external_mutation_started_at, NULL::timestamptz AS settled_at, "
+                    "external_effects, cancel_requested_at FROM "
+                    "managed_repository_workspace_creation_reservations "
+                    "WHERE id = $1) c",
+                    UUID(reservation_id),
+                    container_restore_start_deadline_seconds(),
+                )
+                released = answer["replaces_uid"]
+                metadata, workspace = found["metadata"], found["workspace"]
+                count = 1
+                record = workspace.get(_RESTORE_START_TIMEOUTS_KEY)
+                if isinstance(record, dict) and record.get("replaces_uid") == released:
+                    previous = record.get("count")
+                    if type(previous) is int and previous >= 0:
+                        count = previous + 1
+                workspace[_RESTORE_START_TIMEOUTS_KEY] = {
+                    "replaces_uid": released,
+                    "count": count,
+                    "last_runtime": restore_pod,
+                    "last_reason": (
+                        "start_deadline" if past_deadline is True else "stopped"
+                    ),
+                    "last_at": answer["database_now"].isoformat(),
+                }
+                metadata["workspace_container"] = workspace
+                result = await conn.execute(
+                    "UPDATE threads SET metadata = $2::jsonb, "
+                    "last_activity = CURRENT_TIMESTAMP WHERE id = $1",
+                    thread_uuid,
+                    json.dumps(metadata),
+                )
+                return result == "UPDATE 1"
 
     async def clear_stateless_thread_workspace_runtime_for_recreation(
         self,
@@ -49683,9 +50168,11 @@ class PostgresDB:
         if restored is not None:
             # S is a settled suspension of A (an idle release's, or any
             # other), not D; the clear the wake wrote for A is still the
-            # owner's latest cleanup, and no cleanup of the owner is open.
-            latest = await self._latest_workspace_cleanup_intent_on_conn(
-                conn, thread["id"]
+            # owner's latest cleanup (looking past the deletions of this
+            # restore's Pods given back before they were ready), and no
+            # cleanup of the owner is open.
+            latest = await self._latest_restore_lineage_cleanup_intent_on_conn(
+                conn, thread["id"], generation=unpublished["generation"]
             )
             if (
                 restored["suspension_intent_id"] == restored["clear_intent_id"]
@@ -52606,6 +53093,10 @@ class PostgresDB:
                             # The refusals counted for A were the wake's; this
                             # restore of A starts its pause again.
                             next_workspace.pop(_RESTORE_REFUSALS_KEY, None)
+                        # The restore Pods given back after their start
+                        # deadline were an earlier restore's; this one counts
+                        # its own.
+                        next_workspace.pop(_RESTORE_START_TIMEOUTS_KEY, None)
                         resume_creation_mode = (
                             "restore" if restore_required else "create"
                         )

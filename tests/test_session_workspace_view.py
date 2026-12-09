@@ -14,6 +14,7 @@ import sys
 import pytest
 
 from orchestrator.services.session_workspace_view import (
+    REASON_START_TIMED_OUT,
     projected_idle_release,
     session_container_lifecycle,
 )
@@ -508,3 +509,65 @@ def test_a_refused_wake_is_waking_with_the_reason():
 )
 def test_a_refusal_of_an_earlier_wake_is_not_shown(refusals):
     assert session_container_lifecycle(_refused(**refusals)) == _view("waking")
+
+
+# Task 5: a wake whose restore Pod did not start in time asks for a new one.
+
+
+def _timed_out(*, record="deleted", refusals=None, **timeouts):
+    workspace = {
+        **ASLEEP,
+        "status": record,
+        "_runtime_creation": _restore_creation(),
+        "restore_start_timeouts": {
+            "replaces_uid": POD_A,
+            "count": 1,
+            "last_runtime": POD_B,
+            "last_reason": "start_deadline",
+            "last_at": T1,
+        }
+        | timeouts,
+    }
+    if refusals is not None:
+        workspace["restore_refusals"] = {
+            "replaces_uid": POD_A,
+            "count": 1,
+            "last_status": 403,
+            "last_reason": "exceeded quota",
+            "last_at": T1,
+        } | refusals
+    return _row("active", workspace)
+
+
+def test_a_wake_whose_restore_pod_did_not_start_in_time_is_waking_with_the_reason():
+    assert REASON_START_TIMED_OUT == "start_timed_out"
+    assert session_container_lifecycle(_timed_out()) == _view(
+        "waking", reason_code="start_timed_out"
+    )
+    assert session_container_lifecycle(_timed_out(last_reason="stopped")) == _view(
+        "waking", reason_code="start_timed_out"
+    )
+    # The cluster accepted the next Pod (the record is ``created`` only
+    # then): it is that Pod's start that is awaited now.
+    assert session_container_lifecycle(_timed_out(record="created")) == _view("waking")
+
+
+@pytest.mark.parametrize(
+    "timeouts",
+    [{"replaces_uid": POD_B}, {"count": 0}, {"count": True}],
+    ids=["another_released_pod", "no_give_back", "count_a_bool"],
+)
+def test_a_start_timeout_of_an_earlier_wake_is_not_shown(timeouts):
+    assert session_container_lifecycle(_timed_out(**timeouts)) == _view("waking")
+
+
+def test_the_later_of_a_refusal_and_a_start_timeout_is_the_reason():
+    refused_last = _timed_out(refusals={"last_at": T2})
+    timed_out_last = _timed_out(last_at=T2, refusals={"last_at": T1})
+
+    assert session_container_lifecycle(refused_last) == _view(
+        "waking", reason_code="cluster_refused"
+    )
+    assert session_container_lifecycle(timed_out_last) == _view(
+        "waking", reason_code="start_timed_out"
+    )

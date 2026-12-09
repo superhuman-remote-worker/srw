@@ -27,6 +27,7 @@ from orchestrator.services.container_provisioner import (
     WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,
     WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
     WORKSPACE_RESTORE_REFUSALS_KEY,
+    WORKSPACE_RESTORE_START_TIMEOUTS_KEY,
     WORKSPACE_RUNTIME_CREATION_KEY,
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
@@ -155,8 +156,9 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
     # the Pod by its UID; the owner reads cloud_mount_status instead. A
     # pending upgrade's copy source carries the old workspace binding; the
     # owner reads the projected ``workspace_upgrade`` instead. The count of refused
-    # restore Pods carries the cluster's own words; it is for people reading
-    # the database. A creation's record names the Pod a wake replaces, its
+    # restore Pods carries the cluster's own words, and the count of restore
+    # Pods given back after their start deadline names those Pods; both are
+    # for people reading the database. A creation's record names the Pod a wake replaces, its
     # reservation and its claim; the owner reads ``container_lifecycle``. The
     # Pod's address is for the server's own connections: the agent reads it
     # from its internal workspace route, which does not use this projection.
@@ -165,6 +167,7 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         PLANLESS_CONTEXT_KEY,
         SEED_FROM_KEY,
         WORKSPACE_RESTORE_REFUSALS_KEY,
+        WORKSPACE_RESTORE_START_TIMEOUTS_KEY,
         WORKSPACE_RUNTIME_CREATION_KEY,
         WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY,
         WORKSPACE_CREATION_CLAIM_TOKEN_CONTEXT_KEY,

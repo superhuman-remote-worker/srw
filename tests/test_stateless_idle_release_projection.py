@@ -876,3 +876,49 @@ def test_the_creation_records_are_not_in_public_session_responses():
         "_snapshot_restore_required": True,
     }
     assert result["container_lifecycle"]["state"] == "waking"
+
+
+def test_restore_start_timeouts_are_not_in_public_session_responses():
+    """The count of restore Pods given back after their start deadline names
+    those Pods; it is for people reading the database. The owner reads the
+    reason in ``container_lifecycle``, computed from the row before the record
+    is dropped, and the row itself is not changed."""
+    given_back_pod = "5b8f0d3e-2c4a-4f6b-8d9e-0a1b2c3d4e5f"
+    thread = {
+        "id": THREAD_ID,
+        "status": "active",
+        "execution_lane": "stateless",
+        "runtime_generation": GENERATION,
+        "metadata": json.dumps(
+            {
+                "workspace_container": {
+                    "status": "deleted",
+                    "provisioner": "k8s",
+                    "_snapshot_restore_required": True,
+                    "_runtime_creation": {
+                        "generation": GENERATION,
+                        "mode": "restore",
+                        "attempted": False,
+                        "replaces_uid": POD_UID,
+                    },
+                    "restore_start_timeouts": {
+                        "replaces_uid": POD_UID,
+                        "count": 1,
+                        "last_runtime": given_back_pod,
+                        "last_reason": "start_deadline",
+                        "last_at": "2026-12-09T04:00:00+00:00",
+                    },
+                }
+            }
+        ),
+    }
+    stored = json.loads(thread["metadata"])
+
+    result = redact_thread_metadata(thread)
+
+    workspace = result["metadata"]["workspace_container"]
+    assert "restore_start_timeouts" not in workspace
+    assert given_back_pod not in json.dumps(result)
+    assert result["container_lifecycle"]["state"] == "waking"
+    assert result["container_lifecycle"]["reason_code"] == "start_timed_out"
+    assert json.loads(thread["metadata"]) == stored

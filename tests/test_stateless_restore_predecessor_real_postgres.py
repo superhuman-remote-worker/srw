@@ -1,5 +1,6 @@
 """Restore clears only a proven suspended predecessor, preserving its volume."""
 
+import json
 import logging
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -718,3 +719,124 @@ async def test_fresh_create_still_publishes_ready_without_restore_debt(
     assert (await continuation.reservation(database, case.thread_id))[
         "result_kind"
     ] == "settled"
+
+
+# A restore Pod given back after its start deadline (Task 5): its settled
+# deletion is the owner's newest clean-up, and the reads look past it.
+
+
+async def given_back(database, actor, monkeypatch):
+    """A woken Session whose restore Pod B was given back after its start
+    deadline: B deleted, the creation reset for the released Pod A."""
+    from tests import (
+        test_stateless_unstarted_restore_give_back_real_postgres as unstarted,
+    )
+    from orchestrator.services.workspace_lifecycle import WorkspaceOwner
+
+    case = await unstarted.restore_pod_published(database, actor, monkeypatch)
+    suspension, clear = await unstarted.released_lineage(database, case)
+    await unstarted.past_the_restore_start_deadline(database, case)
+    case.generation = await unstarted.generation_of(database, case)
+    assert (
+        await case.provisioner.give_back_unstarted_stateless_restore(
+            WorkspaceOwner.session(case.thread_id),
+            generation=case.generation,
+            runtime_incarnation=case.restore_pod_uid,
+        )
+        == "given_back"
+    )
+    case.suspension_intent, case.clear_intent = suspension, clear
+    unstarted.assert_reset_for_the_released_pod(
+        await unstarted.workspace_of(database, case), case, case.generation
+    )
+    *_, retired = await cleanup_rows(database, case.thread_id)
+    assert str(retired["runtime_incarnation"]) == case.restore_pod_uid
+    case.retired_intent = retired
+    return case
+
+
+@pytest.mark.asyncio
+async def test_the_predecessor_is_still_the_released_pod_after_a_give_back(
+    database, actor, monkeypatch
+):
+    case = await given_back(database, actor, monkeypatch)
+
+    predecessor = await database.get_stateless_thread_workspace_restore_predecessor(
+        case.thread_id, generation=case.generation
+    )
+
+    assert predecessor["id"] == case.suspension_intent["id"]
+    assert str(predecessor["runtime_incarnation"]) == case.pod_uid
+
+
+@pytest.mark.asyncio
+async def test_the_predecessor_does_not_look_past_a_deletion_that_keeps_no_source(
+    database, actor, monkeypatch
+):
+    case = await given_back(database, actor, monkeypatch)
+    await database.execute(
+        "UPDATE managed_repository_workspace_cleanup_intents "
+        "SET snapshot_restore_required = false WHERE id=$1",
+        case.retired_intent["id"],
+    )
+
+    assert (
+        await database.get_stateless_thread_workspace_restore_predecessor(
+            case.thread_id, generation=case.generation
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_given_back_deletion_whose_reservation_predates_the_lineage_is_not_looked_past(
+    database, actor, monkeypatch
+):
+    # The cancellation replaced the reservation's claimant, so the source it
+    # was claimed for is read from the order of the records: a reservation
+    # made before the lineage's latest record (the wake's clear D) settled
+    # was not made for this restore. Same owner, generation, Pod and shape
+    # otherwise: a comparison of those alone would look past it.
+    case = await given_back(database, actor, monkeypatch)
+    reservation_generation = json.loads(case.retired_intent["lifecycle_fingerprint"])[
+        "cancelled_creation_generation"
+    ]
+    moved = await database.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET created_at = $3::timestamptz - interval '1 second' "
+        "WHERE owner_kind='thread' AND owner_id=$1::uuid "
+        "AND reservation_generation=$2",
+        case.thread_id,
+        reservation_generation,
+        case.clear_intent["settled_at"],
+    )
+    assert moved == "UPDATE 1"
+
+    assert (
+        await database.get_stateless_thread_workspace_restore_predecessor(
+            case.thread_id, generation=case.generation
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_only_the_deletions_of_the_restores_own_generation_are_looked_past(
+    database, actor, monkeypatch
+):
+    # A lifecycle generation is immutable on both records, so the clause is
+    # read through the shared helper with another generation. (A completed
+    # restore needs no case: the schema lets only a settled reservation carry
+    # restore work, so an aborted one never completed it `ready`.)
+    case = await given_back(database, actor, monkeypatch)
+    async with database.acquire() as conn:
+        async with conn.transaction():
+            own = await database._latest_restore_lineage_cleanup_intent_on_conn(
+                conn, UUID(case.thread_id), generation=case.generation
+            )
+            other = await database._latest_restore_lineage_cleanup_intent_on_conn(
+                conn, UUID(case.thread_id), generation=str(uuid4())
+            )
+
+    assert own["id"] == case.clear_intent["id"]
+    assert other["id"] == case.retired_intent["id"]

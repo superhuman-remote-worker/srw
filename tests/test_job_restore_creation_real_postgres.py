@@ -308,12 +308,14 @@ async def cleanup_intents_of(db, w, runtime):
 
 async def past_the_restore_start_deadline(db, w, runtime):
     """The restore reservation that bound Pod ``runtime`` began its Kubernetes
-    writes, and was settled on that Pod, one restore start deadline ago, in
-    the database's time."""
+    writes, issued that Pod's creation and was settled on that Pod, one
+    restore start deadline ago, in the database's time."""
     aged = await db.execute(
         "UPDATE managed_repository_workspace_creation_reservations "
         "SET external_mutation_started_at = now() - make_interval(secs => $3), "
-        "settled_at = now() - make_interval(secs => $3) "
+        "settled_at = now() - make_interval(secs => $3), "
+        "external_effects = jsonb_set(external_effects, '{pod,issued_at}', "
+        "to_jsonb(now() - make_interval(secs => $3))) "
         "WHERE owner_kind='job' AND owner_id=$1 AND operation_kind='restore' "
         "AND runtime_incarnation=$2",
         w.job_id,
@@ -1200,12 +1202,7 @@ async def test_a_pod_created_late_in_a_re_entered_reservation_has_its_whole_dead
 
     # Once the Pod's own record is a deadline old, it is counted and put back
     # to sleep.
-    await db.execute(
-        "UPDATE managed_repository_workspace_creation_reservations "
-        "SET settled_at = now() - make_interval(secs => $2) WHERE id=$1",
-        settled["id"],
-        deadline,
-    )
+    await past_the_restore_start_deadline(db, w, pending)
     assert (
         await db.restore_start_overdue(
             str(w.job_id),

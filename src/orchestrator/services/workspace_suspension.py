@@ -1662,8 +1662,9 @@ class WorkspaceSuspensionService:
         the Pod right now (nothing counted). A creation a restart cut off is
         continued in its own reservation. A new Pod that may still start
         (``Pending``) counts nothing until its restore start deadline
-        (:func:`container_restore_start_deadline_seconds`, from its
-        reservation's first Kubernetes write, in the database's time) has
+        (:func:`container_restore_start_deadline_seconds`, from the latest
+        of its reservation's first write, the issue of its Pod's creation and
+        its settlement, in the database's time) has
         passed; then, when the read observed it, it counts ("workspace pod
         did not start in time"). A Pod the read could not observe (the API
         did not answer) counts nothing, before or after the deadline. One

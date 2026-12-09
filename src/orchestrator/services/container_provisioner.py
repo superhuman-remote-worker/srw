@@ -72,6 +72,9 @@ from orchestrator.services import (
     workspace_metering,
 )
 from orchestrator.services.blocking_effect import joined_blocking_call
+from orchestrator.services.container_idle_settings import (
+    container_restore_start_deadline_seconds,
+)
 from orchestrator.services.pod_image_observations import pod_image_observations
 from orchestrator.services.ssh_helpers import (
     SSHPrivateKeyError,
@@ -180,6 +183,14 @@ WORKSPACE_RUNTIME_CREATION_KEY = "_runtime_creation"
 # The count of restore creations given back after the cluster refused their
 # Pod, for one released Pod (written by the database's give-back).
 WORKSPACE_RESTORE_REFUSALS_KEY = "restore_refusals"
+# The count of restore creations given back after their new Pod did not
+# become ready within the restore start deadline or stopped before it was
+# ready, for one released Pod (written by the database's give-back).
+WORKSPACE_RESTORE_START_TIMEOUTS_KEY = "restore_start_timeouts"
+# How long a give-back of a Session's unstarted restore Pod waits for that
+# Pod's retirement within one ensure pass; a retirement still waiting for the
+# Pod's process zero then continues on a later pass or in the cleanup sweep.
+UNSTARTED_RESTORE_RETIREMENT_TIMEOUT_SECONDS = 20
 WORKSPACE_RUNTIME_CREATION_ANNOTATION = "srw.io/runtime-creation-generation"
 WORKSPACE_CREATION_RESERVATION_ANNOTATION = "srw.io/workspace-creation-reservation"
 WORKSPACE_CREATION_RESERVATION_CONTEXT_KEY = "_creation_reservation_id"
@@ -8586,12 +8597,20 @@ class ContainerProvisioner:
         require_idle_owner: bool = False,
         expected_idle_release: tuple[str, int] | None = None,
         _mutation_guard_held: bool = False,
+        _cancelled_creation_location: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         """Capture and persist exact cleanup authority before Kubernetes I/O.
 
         ``expected_idle_release`` (the settle of a job's idle release) is
         checked by the database under the owner row lock; with it, nothing
         is answered or cancelled here before that check.
+
+        ``_cancelled_creation_location`` (only the give-back of a Session's
+        restore Pod that did not start passes it, as
+        :meth:`workspace_cleanup_location`) is written into the cleanup
+        record an open creation is handed to, as it is created; this
+        prepare's own capture writes the same value into a record it
+        prepares directly.
         """
 
         if self._db is None or not self._k8s_available:
@@ -8657,6 +8676,11 @@ class ContainerProvisioner:
                 reclaim_shared_resources=reclaim_shared_resources,
                 suspended_at=suspended_at,
                 snapshot_restore_required=snapshot_restore_required,
+                **(
+                    {"cancelled_creation_location": _cancelled_creation_location}
+                    if _cancelled_creation_location is not None
+                    else {}
+                ),
             )
             if isinstance(cancellation, dict):
                 outcome = str(cancellation.get("reconciliation_outcome") or "")
@@ -9297,6 +9321,7 @@ class ContainerProvisioner:
         reclaim_shared_resources: bool,
         suspended_at: str | None = None,
         snapshot_restore_required: bool = False,
+        cancelled_creation_location: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         """Fence a pre-Pod generation for same-generation reconciliation."""
 
@@ -9313,6 +9338,11 @@ class ContainerProvisioner:
                 reclaim_shared_resources=reclaim_shared_resources,
                 suspended_at=suspended_at,
                 snapshot_restore_required=snapshot_restore_required,
+                **(
+                    {"cancelled_creation_location": cancelled_creation_location}
+                    if cancelled_creation_location is not None
+                    else {}
+                ),
             )
 
     async def give_back_refused_stateless_restore(
@@ -9393,6 +9423,186 @@ class ContainerProvisioner:
             )
         return "given_back"
 
+    async def give_back_unstarted_stateless_restore(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        generation: str,
+        runtime_incarnation: str | None,
+    ) -> Literal["given_back", "waiting", "none"]:
+        """Give a Session's restore Pod back when it does not start in time.
+
+        Asked by an ensure pass whose restore creation of ``generation``
+        created and published its new Pod B (``runtime_incarnation``; None
+        lets the database name B once B's record no longer does, after its
+        retirement settled). The owner's latest reservation must be that
+        restore, bound to B (:meth:`PostgresDB.get_unstarted_stateless_restore_creation`).
+
+        ``"none"``: B is live and its restore start deadline has not passed,
+        the Kubernetes API could not be asked about B (nothing is decided or
+        written on that pass), or the shape differs. ``"waiting"``: B's
+        retirement is in flight (it waits for B's process zero). ``"given_back"``:
+        B stopped for good (at once, without the deadline) or is live, or in
+        phase ``Unknown``, past its deadline (counted from its reservation's
+        record in database time, :meth:`PostgresDB.restore_start_overdue`);
+        under the workspace mutation guard B was retired as a deletion that
+        keeps the restore source, within
+        :data:`UNSTARTED_RESTORE_RETIREMENT_TIMEOUT_SECONDS`, and the creation
+        was reset for the released Pod, so the same pass asks for a new Pod.
+
+        The caller holds the Session's ensure lock and no lock of the thread
+        row; each read and write locks the row in its own transaction.
+        """
+
+        if owner.kind != "session" or self._db is None or not self._k8s_available:
+            return "none"
+        read = getattr(type(self._db), "get_unstarted_stateless_restore_creation", None)
+        give_back = getattr(
+            type(self._db), "give_back_unstarted_stateless_restore_creation", None
+        )
+        if not callable(read) or not callable(give_back):
+            return "none"
+        found = await read(self._db, owner.id, generation=generation)
+        if not isinstance(found, dict):
+            return "none"
+        restore_pod = str(found["runtime_incarnation"])
+        if runtime_incarnation is not None and str(runtime_incarnation) != restore_pod:
+            return "none"
+        if (
+            found["stage"] == "published"
+            and not found["cancel_requested"]
+            and not await self._unstarted_restore_pod_is_given_back(
+                owner,
+                runtime_incarnation=restore_pod,
+                reservation_id=str(found["reservation_id"]),
+            )
+        ):
+            return "none"
+        async with self._workspace_mutation_guard(
+            owner, scope="workspace_container"
+        ) as mutation_owned:
+            if not mutation_owned:
+                return "waiting"
+            if found["stage"] != "retired":
+                retired = await self._retire_unstarted_restore_pod(
+                    owner, runtime_incarnation=restore_pod
+                )
+                if not retired:
+                    return "waiting"
+            if not await give_back(
+                self._db,
+                owner.id,
+                generation=generation,
+                reservation_id=str(found["reservation_id"]),
+                runtime_incarnation=restore_pod,
+            ):
+                return "waiting"
+        thread = await self._db.get_thread(owner.id)
+        workspace = thread_metadata_object(thread).get("workspace_container")
+        record = (
+            workspace.get(WORKSPACE_RESTORE_START_TIMEOUTS_KEY)
+            if isinstance(workspace, Mapping)
+            else None
+        )
+        record = record if isinstance(record, Mapping) else {}
+        logger.log(
+            logging.WARNING if record.get("count") == 1 else logging.INFO,
+            "The restore Pod %s of Session %s did not become ready within %d "
+            "seconds (%s); it is deleted and a new Pod is asked for.",
+            restore_pod,
+            owner.id,
+            container_restore_start_deadline_seconds(),
+            record.get("last_reason"),
+        )
+        return "given_back"
+
+    async def _unstarted_restore_pod_is_given_back(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        runtime_incarnation: str,
+        reservation_id: str,
+    ) -> bool:
+        """Whether a Session's published restore Pod B is to be given back:
+        B stopped for good (its process zero is proven), or B is live or in
+        phase ``Unknown`` and its restore start deadline has passed. A Pod the
+        Kubernetes API could not be asked about, one that is gone or being
+        deleted without its proof, or another Pod: False."""
+
+        authority = await self.workspace_pod_authority(
+            owner, expected_runtime_incarnation=runtime_incarnation
+        )
+        if authority == "exact_terminal":
+            return True
+        if authority == "unknown":
+            # The authority read answers "unknown" for an API error too; only
+            # B's own object in phase Unknown (a lost node) is counted.
+            try:
+                observed = await self.read_workspace_pod(owner)
+            except Exception:
+                return False
+            if (
+                observed is None
+                or observed.runtime_incarnation != runtime_incarnation
+                or observed.terminating
+                or observed.phase != "Unknown"
+            ):
+                return False
+        elif authority != "exact_live":
+            return False
+        return (
+            await self._db.restore_start_overdue(
+                owner.id,
+                owner_kind="thread",
+                reservation_id=reservation_id,
+                deadline_seconds=container_restore_start_deadline_seconds(),
+            )
+            is True
+        )
+
+    async def _retire_unstarted_restore_pod(
+        self,
+        owner: WorkspaceOwner,
+        *,
+        runtime_incarnation: str,
+    ) -> bool:
+        """Retire a Session's restore Pod B as a deletion that keeps the
+        restore source, with the workspace mutation guard held.
+
+        Its open restore creation is cancelled and handed to the cleanup
+        (or the cleanup it was handed to is taken up again), which deletes B
+        by its UID, proves its process zero and settles. True once settled;
+        False while it waits (for B's process zero, beyond
+        :data:`UNSTARTED_RESTORE_RETIREMENT_TIMEOUT_SECONDS`) or was refused:
+        a later pass or the cleanup sweep finishes it.
+        """
+
+        prepared = await self.prepare_workspace_cleanup_intent(
+            owner,
+            expected_runtime_incarnation=runtime_incarnation,
+            target_disposition="deleted",
+            reclaim_shared_resources=False,
+            snapshot_restore_required=True,
+            admission_source="explicit",
+            _mutation_guard_held=True,
+            # B is not the Session's last runtime: a permanent Delete later
+            # proves its names absent by this location
+            # (reclaim_stateless_workspace_history).
+            _cancelled_creation_location=self.workspace_cleanup_location(owner),
+        )
+        if not isinstance(prepared, dict):
+            return False
+        try:
+            async with asyncio.timeout(UNSTARTED_RESTORE_RETIREMENT_TIMEOUT_SECONDS):
+                cleanup = await self._reconcile_workspace_cleanup_intent_guarded(
+                    owner,
+                    expected_runtime_incarnation=runtime_incarnation,
+                    intent_generation=int(prepared["intent_generation"]),
+                )
+        except TimeoutError:
+            return False
+        return bool(cleanup.settled)
+
     async def cancel_ide_restore_attempt(
         self,
         job_id: str,
@@ -9433,8 +9643,14 @@ class ContainerProvisioner:
         reclaim_shared_resources: bool,
         suspended_at: str | None = None,
         snapshot_restore_required: bool = False,
+        cancelled_creation_location: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
-        """Cancel while the physical owner/scope mutation guard is held."""
+        """Cancel while the physical owner/scope mutation guard is held.
+
+        ``cancelled_creation_location``: see
+        :meth:`prepare_workspace_cleanup_intent`'s
+        ``_cancelled_creation_location``.
+        """
 
         cancel = getattr(
             type(self._db),
@@ -9460,7 +9676,13 @@ class ContainerProvisioner:
         if reservation.get("settled_at") is not None:
             return {**reservation, "reconciliation_outcome": "aborted"}
         outcome = await self._reconcile_claimed_workspace_creation_reservation(
-            reservation, _mutation_guard_held=True
+            reservation,
+            _mutation_guard_held=True,
+            **(
+                {"resource_location": cancelled_creation_location}
+                if cancelled_creation_location is not None
+                else {}
+            ),
         )
         return {**reservation, "reconciliation_outcome": outcome}
 
@@ -10641,8 +10863,13 @@ class ContainerProvisioner:
         reservation: dict[str, Any],
         *,
         _mutation_guard_held: bool = False,
+        resource_location: dict[str, str] | None = None,
     ) -> Literal["handed_off", "aborted", "retryable"]:
-        """Reconcile one freshly claimed cancellation, independent of sweeps."""
+        """Reconcile one freshly claimed cancellation, independent of sweeps.
+
+        ``resource_location`` goes into the cleanup record the creation is
+        handed to (:meth:`PostgresDB.convert_cancelled_workspace_creation_to_cleanup_intent`).
+        """
 
         if self._db is None:
             return "retryable"
@@ -10659,7 +10886,13 @@ class ContainerProvisioner:
                 if not owned:
                     return "retryable"
                 return await self._reconcile_claimed_workspace_creation_reservation(
-                    reservation, _mutation_guard_held=True
+                    reservation,
+                    _mutation_guard_held=True,
+                    **(
+                        {"resource_location": resource_location}
+                        if resource_location is not None
+                        else {}
+                    ),
                 )
         quiescent = getattr(
             type(self._db),
@@ -10763,6 +10996,11 @@ class ContainerProvisioner:
                 await self._cancelled_creation_may_reuse_terminal_intent(
                     owner, reservation, pod=pod
                 )
+            ),
+            **(
+                {"resource_location": resource_location}
+                if resource_location is not None
+                else {}
             ),
         )
         return "handed_off" if isinstance(intent, dict) else "retryable"

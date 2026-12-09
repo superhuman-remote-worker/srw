@@ -66,7 +66,8 @@ def container_idle_release_max_failures() -> int:
 
 def container_restore_start_deadline_seconds() -> int:
     """How long a restored workspace's new Pod may take to become ready,
-    counted from its restore reservation's first Kubernetes write.
+    counted from the latest of its restore reservation's first write, the
+    issue of its Pod's creation and its settlement, in the database's time.
 
     ``CONTAINER_RESTORE_START_DEADLINE_SECONDS``: 900 when unset; a value
     below 180 (the creation's own 120-second wait for a Ready Pod and its
