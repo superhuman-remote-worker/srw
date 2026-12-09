@@ -442,6 +442,65 @@ def test_the_public_job_carries_no_workspace_binding(as_text):
     assert RELEASED_HOST_KEY not in text
 
 
+CAPTURE_TOKEN = "c" * 32
+CAPTURE_STARTED_AT = "2026-12-09T08:00:00+00:00"
+
+
+def capturing_snapshot():
+    """A snapshot record while a capture runs: the earlier snapshot's fields,
+    and the capture's own token and start."""
+    return {
+        **released_job()["context"]["snapshot"],
+        "status": "capturing",
+        "capture_token": CAPTURE_TOKEN,
+        "capture_started_at": CAPTURE_STARTED_AT,
+    }
+
+
+def public_snapshot():
+    snapshot = capturing_snapshot()
+    del snapshot["capture_token"], snapshot["capture_started_at"]
+    return snapshot
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_public_job_snapshot_carries_no_capture_token(as_text):
+    # The token and the start are for the capture's own writes and for people
+    # reading the database; the job's row keeps them.
+    source = released_job(as_text=as_text, snapshot=capturing_snapshot())
+    stored = deepcopy(source)
+
+    result = redact(source)
+
+    assert source == stored
+    public = json.loads(result["context"]) if as_text else result["context"]
+    assert public["snapshot"] == public_snapshot()
+    text = json.dumps(result, default=str)
+    assert CAPTURE_TOKEN not in text
+    assert CAPTURE_STARTED_AT not in text
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_the_public_session_snapshot_carries_no_capture_token(as_text):
+    from orchestrator.services.thread_projection import redact_thread_metadata
+
+    metadata = {"snapshot": capturing_snapshot(), "ordinary": "kept"}
+    thread = {
+        "id": "4b3a2918-0f7e-4d6c-9b5a-4e3d2c1b0a9f",
+        "status": "active",
+        "metadata": json.dumps(metadata) if as_text else metadata,
+    }
+    stored = deepcopy(thread)
+
+    result = redact_thread_metadata(thread)
+
+    assert thread == stored
+    assert result["metadata"] == {"snapshot": public_snapshot(), "ordinary": "kept"}
+    text = json.dumps(result, default=str)
+    assert CAPTURE_TOKEN not in text
+    assert CAPTURE_STARTED_AT not in text
+
+
 @pytest.mark.parametrize("as_text", [False, True])
 def test_the_public_job_carries_no_ide_session_record(as_text):
     # The Cockpit, the CLI and the MCP server read the IDE's state from

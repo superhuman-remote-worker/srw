@@ -301,8 +301,9 @@ async def wake_job_workspace(
     ):
         # Start or continue the restore; a restore's new Pod that is not Ready
         # yet is continued the same way. The snapshot record's status is not
-        # consulted: a stopped capture can leave it at `capturing` or
-        # `capture_failed` while the released archive is whole.
+        # consulted: a capture that crashed or was cancelled leaves it at
+        # `capturing`, and one that failed or stopped can leave
+        # `capture_failed`, while the released archive is whole.
         return await _restore(job_id, dependencies, inline=inline)
     if status in _CREATING_STATUSES:
         return WakeResult(WakeState.WAKING)

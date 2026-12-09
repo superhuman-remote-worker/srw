@@ -52,6 +52,13 @@ logger = logging.getLogger(__name__)
 
 SnapshotCaptureAuthority = Callable[[], Awaitable[bool]]
 
+# The error a capture's record keeps when the capture stopped because its
+# authority said no: another action took over the workspace. Shown by
+# GET /api/jobs/{id}/snapshot.
+CAPTURE_STOPPED_ERROR = (
+    "The snapshot was not finished: another action took over the workspace."
+)
+
 
 async def _may_record_failure(
     authority: SnapshotCaptureAuthority | None,
@@ -59,13 +66,17 @@ async def _may_record_failure(
     entity_type: str,
     entity_id: str,
 ) -> bool:
-    """Whether a capture or upload may still write its failure.
+    """Whether a capture or upload may still write its own failure.
 
-    A capture that lost its authority (a cancel's teardown took over, for
-    example) must not write its failure over the record of the one that took
-    over. Without an authority the answer is True. An authority that answers
-    False answers False (one INFO line); one that raises answers False too
-    (one WARNING with the exception); a cancellation propagates.
+    It chooses the text, not whether to write: a capture that lost its
+    authority (a cancel's teardown took over, for example) hands its record
+    back with ``CAPTURE_STOPPED_ERROR`` instead of its own failure. That
+    write carries the capture's token, so it never lands on the record of
+    the one that took over (``SnapshotService._finish_capture``). An upload
+    without a token writes nothing when this answers False. Without an
+    authority the answer is True. An authority that answers False answers
+    False (one INFO line); one that raises answers False too (one WARNING
+    with the exception); a cancellation propagates.
     """
     if authority is None:
         return True
@@ -73,8 +84,8 @@ async def _may_record_failure(
         still_authority = bool(await authority())
     except Exception:
         logger.warning(
-            "Snapshot failure for %s %s not recorded: its capture's authority "
-            "could not be asked",
+            "Snapshot failure of %s %s is recorded as stopped: its capture's "
+            "authority could not be asked",
             entity_type.rstrip("s"),
             entity_id,
             exc_info=True,
@@ -82,8 +93,8 @@ async def _may_record_failure(
         return False
     if not still_authority:
         logger.info(
-            "Snapshot failure of %s %s not recorded: the capture is no longer "
-            "the authority",
+            "Snapshot failure of %s %s is recorded as stopped: the capture is "
+            "no longer the authority",
             entity_type.rstrip("s"),
             entity_id,
         )
@@ -912,6 +923,8 @@ class SnapshotService:
         entity_type: str = "jobs",
         terminal_generation: Optional[str] = None,
         publication_authority: Optional[SnapshotCaptureAuthority] = None,
+        capture_token: Optional[str] = None,
+        previously_available: bool = False,
     ) -> bool:
         """Upload a snapshot tarball + manifest to S3.
 
@@ -925,6 +938,16 @@ class SnapshotService:
         archive in place — see
         knowledge-base/knowledge/features/workspace_durability_tiering.md §C3.
 
+        With ``capture_token`` (the capture that wrote ``capturing``), every
+        outcome is written under that token (``_finish_capture``): the
+        success drops the errors of an earlier try, a failure is a keyed
+        ``_record_capture_failure``, and so is every exit where the
+        publication authority says no (``CAPTURE_STOPPED_ERROR``). A success
+        whose keyed write is refused returns False: the record is no longer
+        this capture's. ``previously_available`` is what the capture saw
+        before its ``capturing``; the earlier snapshot is handed back only
+        while the canonical archive has not been replaced.
+
         Args:
             job_id: Job or thread UUID.
             tar_path: Local path to the env.tar.zst file.
@@ -935,10 +958,34 @@ class SnapshotService:
         Returns:
             True if upload succeeded.
         """
+        # Set immediately before the canonical archive is overwritten: from
+        # then on the earlier snapshot's record no longer names it.
+        canonical_replaced = False
+
+        async def record_failure(error: Optional[str]) -> bool:
+            """End the upload as failed: ``error`` while the upload still
+            holds its authority, ``CAPTURE_STOPPED_ERROR`` once it does not
+            (``None``: the authority just said no). Without a token a lost
+            authority writes nothing, as before."""
+            if error is not None and not await _may_record_failure(
+                publication_authority, entity_type=entity_type, entity_id=job_id
+            ):
+                error = None
+            if error is not None or capture_token is not None:
+                await self._record_capture_failure(
+                    job_id,
+                    CAPTURE_STOPPED_ERROR if error is None else error,
+                    entity_type=entity_type,
+                    previously_available=previously_available
+                    and not canonical_replaced,
+                    capture_token=capture_token,
+                )
+            return False
+
         if not self._available:
-            return False
+            return await record_failure(None)
         if publication_authority is not None and not await publication_authority():
-            return False
+            return await record_failure(None)
 
         prefix = f"{entity_type}/{job_id}"
         phase_prefix = (
@@ -960,7 +1007,7 @@ class SnapshotService:
                     publication_authority is not None
                     and not await publication_authority()
                 ):
-                    return False
+                    return await record_failure(None)
                 await _joined_blocking_call(
                     self._s3.upload_file,
                     tar_path,
@@ -1021,27 +1068,13 @@ class SnapshotService:
                             actual_size,
                             expected_size,
                         )
-                        if await _may_record_failure(
-                            publication_authority,
-                            entity_type=entity_type,
-                            entity_id=job_id,
-                        ):
-                            await self._set_snapshot_context(
-                                job_id,
-                                {
-                                    "status": "capture_failed",
-                                    "error": (
-                                        "post-upload size mismatch "
-                                        f"(s3={actual_size} "
-                                        f"manifest={expected_size})"
-                                    ),
-                                },
-                                entity_type=entity_type,
-                            )
                         # Canonical is untouched — nothing above this
                         # point ever wrote to it. `finally` below deletes
                         # the bad staging object.
-                        return False
+                        return await record_failure(
+                            "post-upload size mismatch "
+                            f"(s3={actual_size} manifest={expected_size})"
+                        )
 
                 # The SSH read and staging upload are external awaits. Re-prove
                 # the exact runtime immediately before the first durable
@@ -1050,7 +1083,7 @@ class SnapshotService:
                     publication_authority is not None
                     and not await publication_authority()
                 ):
-                    return False
+                    return await record_failure(None)
 
                 # Promote (size-safe copy). Use the MANAGED `s3.copy` —
                 # never `copy_object`: that's a single-part CopyObject API
@@ -1100,6 +1133,7 @@ class SnapshotService:
                     Body=manifest_bytes,
                     ContentType="application/json",
                 )
+                canonical_replaced = True
                 await _joined_blocking_call(
                     self._s3.copy, copy_source, self._bucket, canonical_key
                 )
@@ -1136,23 +1170,37 @@ class SnapshotService:
             # Never project success onto the owner after its exact runtime
             # authority changed during S3 settlement.
             if publication_authority is not None and not await publication_authority():
-                return False
+                return await record_failure(None)
 
             # Update entity context
-            await self._set_snapshot_context(
+            outcome = {
+                "status": "available",
+                "source_type": manifest.get("source_type", "vm"),
+                "created_at": manifest.get(
+                    "created_at", datetime.now(timezone.utc).isoformat()
+                ),
+                "size_compressed_bytes": manifest.get("size_compressed_bytes", 0),
+                "phase_number": phase_number,
+                "checksum_sha256": sha256,
+            }
+            if capture_token is None:
+                await self._set_snapshot_context(
+                    job_id, outcome, entity_type=entity_type
+                )
+            elif not await self._finish_capture(
                 job_id,
-                {
-                    "status": "available",
-                    "source_type": manifest.get("source_type", "vm"),
-                    "created_at": manifest.get(
-                        "created_at", datetime.now(timezone.utc).isoformat()
-                    ),
-                    "size_compressed_bytes": manifest.get("size_compressed_bytes", 0),
-                    "phase_number": phase_number,
-                    "checksum_sha256": sha256,
-                },
+                outcome,
                 entity_type=entity_type,
-            )
+                capture_token=capture_token,
+                drop_keys=("error", "last_capture_error", "last_capture_failed_at"),
+            ):
+                logger.info(
+                    "Snapshot of %s %s uploaded but not reported: its record "
+                    "is no longer this capture's",
+                    entity_type.rstrip("s"),
+                    job_id,
+                )
+                return False
 
             logger.info(
                 "Snapshot uploaded: %s=%s phase=%s size=%s",
@@ -1170,18 +1218,7 @@ class SnapshotService:
                 job_id,
                 e,
             )
-            if await _may_record_failure(
-                publication_authority, entity_type=entity_type, entity_id=job_id
-            ):
-                await self._set_snapshot_context(
-                    job_id,
-                    {
-                        "status": "capture_failed",
-                        "error": str(e),
-                    },
-                    entity_type=entity_type,
-                )
-            return False
+            return await record_failure(str(e))
 
     # =========================================================================
     # Content-addressed blobs (Phase 3, D7 — cited cloud-document snapshots)
@@ -1555,17 +1592,31 @@ class SnapshotService:
             )
             return False
 
-        # Remembered before "capturing" overwrites it: a re-capture whose
-        # tar/zstd fails hands an existing snapshot back rather than bury it
-        # under an error (the size limit and any other error write
-        # capture_failed over it). A capture that lost its authority writes
-        # nothing: the record keeps this capture's "capturing", or what the
-        # one that took over wrote (see _may_record_failure).
+        # Remembered before "capturing" overwrites it: a re-capture that
+        # fails or stops hands an existing snapshot back rather than bury it
+        # under an error or under a "capturing" nobody finishes.
         had_available_snapshot = await self._snapshot_is_available(job_id, entity_type)
         if capture_authority is not None and not await capture_authority():
             return False
+        # Every outcome below is written under this capture's own token
+        # (_finish_capture): only over its own "capturing", so a capture
+        # that lost its authority hands its record back without writing over
+        # the one that took over (a later capture replaces the token, a
+        # delete or the retention sweep the status). Each exit that reports a
+        # failure ends with a keyed _record_capture_failure; its text is the
+        # failure while the capture holds its authority, CAPTURE_STOPPED_ERROR
+        # once it does not (_may_record_failure). The start is for people
+        # reading the database. A capture that crashes or is cancelled writes
+        # nothing and leaves "capturing" until the next capture.
+        capture_token = uuid.uuid4().hex
         await self._set_snapshot_context(
-            job_id, {"status": "capturing"}, entity_type=entity_type
+            job_id,
+            {
+                "status": "capturing",
+                "capture_token": capture_token,
+                "capture_started_at": datetime.now(timezone.utc).isoformat(),
+            },
+            entity_type=entity_type,
         )
 
         tar_path = None
@@ -1711,6 +1762,13 @@ class SnapshotService:
             # Run SSH tar → local file
             max_size = _snapshot_archive_max_bytes()
             if capture_authority is not None and not await capture_authority():
+                await self._record_capture_failure(
+                    job_id,
+                    CAPTURE_STOPPED_ERROR,
+                    entity_type=entity_type,
+                    previously_available=had_available_snapshot,
+                    capture_token=capture_token,
+                )
                 return False
             process = await create_owned_subprocess_exec(
                 *ssh_cmd,
@@ -1755,19 +1813,20 @@ class SnapshotService:
                             job_id,
                             os.environ.get("SNAPSHOT_MAX_SIZE_GB", "10"),
                         )
-                        if await _may_record_failure(
+                        stopped = not await _may_record_failure(
                             capture_authority,
                             entity_type=entity_type,
                             entity_id=job_id,
-                        ):
-                            await self._set_snapshot_context(
-                                job_id,
-                                {
-                                    "status": "capture_failed",
-                                    "error": "Snapshot exceeds size limit",
-                                },
-                                entity_type=entity_type,
-                            )
+                        )
+                        await self._record_capture_failure(
+                            job_id,
+                            CAPTURE_STOPPED_ERROR
+                            if stopped
+                            else "Snapshot exceeds size limit",
+                            entity_type=entity_type,
+                            previously_available=had_available_snapshot,
+                            capture_token=capture_token,
+                        )
                         return False
                     # In a worker thread: a write to a busy disk can block for
                     # seconds, and on the event loop that would stop every
@@ -1824,15 +1883,16 @@ class SnapshotService:
                 tool_text = _tool_error_lines(stderr_tail) if strict_terminal else ""
                 if tool_text:
                     failure = f"{failure}: {tool_text}"
-                if await _may_record_failure(
+                stopped = not await _may_record_failure(
                     capture_authority, entity_type=entity_type, entity_id=job_id
-                ):
-                    await self._record_capture_failure(
-                        job_id,
-                        failure,
-                        entity_type=entity_type,
-                        previously_available=had_available_snapshot,
-                    )
+                )
+                await self._record_capture_failure(
+                    job_id,
+                    CAPTURE_STOPPED_ERROR if stopped else failure,
+                    entity_type=entity_type,
+                    previously_available=had_available_snapshot,
+                    capture_token=capture_token,
+                )
                 return False
             if strict_terminal:
                 if total_bytes == 0:
@@ -1926,6 +1986,8 @@ class SnapshotService:
                 entity_type=entity_type,
                 terminal_generation=terminal_generation,
                 publication_authority=capture_authority,
+                capture_token=capture_token,
+                previously_available=had_available_snapshot,
             )
             # Record the work-marker (turn count at capture) into the workspace
             # context so the lifecycle reaper's is_dirty can tell whether new
@@ -1950,17 +2012,16 @@ class SnapshotService:
                 e,
                 exc_info=True,
             )
-            if await _may_record_failure(
+            stopped = not await _may_record_failure(
                 capture_authority, entity_type=entity_type, entity_id=job_id
-            ):
-                await self._set_snapshot_context(
-                    job_id,
-                    {
-                        "status": "capture_failed",
-                        "error": str(e),
-                    },
-                    entity_type=entity_type,
-                )
+            )
+            await self._record_capture_failure(
+                job_id,
+                CAPTURE_STOPPED_ERROR if stopped else str(e),
+                entity_type=entity_type,
+                previously_available=had_available_snapshot,
+                capture_token=capture_token,
+            )
             return False
         finally:
 
@@ -3056,7 +3117,8 @@ class SnapshotService:
         *,
         entity_type: str = "jobs",
         previously_available: bool = False,
-    ) -> None:
+        capture_token: str | None = None,
+    ) -> bool:
         """Stamp a capture failure without downgrading a snapshot that exists.
 
         A retried terminal teardown re-captures against a VM that is already
@@ -3064,15 +3126,40 @@ class SnapshotService:
         so a later failure must not flip it to ``capture_failed`` — that would
         hide a good snapshot behind an error while keeping its checksum.
         ``previously_available`` is the state observed before this capture
-        wrote ``capturing`` over it; the manifest fields survive the merge, so
+        wrote ``capturing`` over it (and only while the canonical archive is
+        still that snapshot's); the manifest fields survive the write, so
         restoring ``available`` hands the earlier snapshot back intact.
 
-        A capture that lost its authority does not call this: nothing is
-        written, and the record keeps this capture's ``capturing`` or what the
-        one that took over wrote. Writing ``available`` over the record of
-        whoever took over could claim an archive that a delete removed.
+        With ``capture_token`` the write lands only over this capture's own
+        ``capturing`` (``_finish_capture``): a capture that lost its
+        authority hands its record back, and never writes ``available`` over
+        the record of whoever took over (a delete, for example). Without a
+        token it is the merge, as before.
+
+        Returns whether the record was written: True without a token (the
+        merge logs its own errors), the keyed write's answer with one.
         """
         if previously_available:
+            updates = {
+                "status": "available",
+                "last_capture_error": error,
+                "last_capture_failed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        else:
+            updates = {"status": "capture_failed", "error": error}
+        if capture_token is None:
+            await self._set_snapshot_context(
+                entity_id, updates, entity_type=entity_type
+            )
+            written = True
+        else:
+            written = await self._finish_capture(
+                entity_id,
+                updates,
+                entity_type=entity_type,
+                capture_token=capture_token,
+            )
+        if written and previously_available:
             logger.warning(
                 "Snapshot re-capture failed for %s %s but an earlier snapshot "
                 "is available; keeping it: %s",
@@ -3080,21 +3167,49 @@ class SnapshotService:
                 entity_id,
                 error,
             )
-            await self._set_snapshot_context(
+        return written
+
+    async def _finish_capture(
+        self,
+        entity_id: str,
+        updates: dict,
+        *,
+        entity_type: str,
+        capture_token: str,
+        drop_keys: tuple[str, ...] = (),
+    ) -> bool:
+        """Write a capture's outcome over its own ``capturing`` record only.
+
+        It lands only while the record still reads ``capturing`` under
+        ``capture_token``; the token, the capture's start and ``drop_keys``
+        go. False when the record is no longer this capture's, and (with a
+        log line) when the database could not be written.
+        """
+        if not self._db:
+            return False
+        try:
+            if entity_type == "threads":
+                finished = await self._db.finish_thread_snapshot_capture(
+                    entity_id,
+                    capture_token=capture_token,
+                    updates=updates,
+                    drop_keys=drop_keys,
+                )
+            else:
+                finished = await self._db.finish_snapshot_capture(
+                    entity_id,
+                    capture_token=capture_token,
+                    updates=updates,
+                    drop_keys=drop_keys,
+                )
+        except Exception:
+            logger.exception(
+                "Failed to write the capture outcome to the snapshot record of %s %s",
+                entity_type.rstrip("s"),
                 entity_id,
-                {
-                    "status": "available",
-                    "last_capture_error": error,
-                    "last_capture_failed_at": datetime.now(timezone.utc).isoformat(),
-                },
-                entity_type=entity_type,
             )
-            return
-        await self._set_snapshot_context(
-            entity_id,
-            {"status": "capture_failed", "error": error},
-            entity_type=entity_type,
-        )
+            return False
+        return finished is True
 
     async def _set_snapshot_context(
         self, entity_id: str, updates: dict, entity_type: str = "jobs"

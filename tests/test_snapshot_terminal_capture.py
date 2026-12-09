@@ -9,12 +9,15 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from orchestrator.services.snapshot_service import (
+    CAPTURE_STOPPED_ERROR,
     CHECKOUT_TOKEN_STRIP_FAILED_STATUS,
     CREDENTIAL_EXCLUDE_PATTERNS,
     SnapshotService,
@@ -51,12 +54,178 @@ def _host_key_scan_process() -> tuple[MagicMock, str]:
     return process, fingerprint
 
 
+def _blocked_process() -> MagicMock:
+    """An SSH child that never sends a byte."""
+
+    async def _blocked_read(_size):
+        await asyncio.sleep(3600)
+
+    process = MagicMock()
+    process.returncode = None
+    process.stdout.read = AsyncMock(side_effect=_blocked_read)
+    process.stderr.read = AsyncMock(side_effect=[b""])
+    process.wait = AsyncMock(return_value=0)
+    process.terminate = MagicMock()
+    process.kill = MagicMock()
+    return process
+
+
+# An earlier capture's record, as its success write left it.
+EARLIER_SNAPSHOT = {
+    "status": "available",
+    "source_type": "pod",
+    "created_at": "2026-12-01T10:00:00+00:00",
+    "size_compressed_bytes": 4096,
+    "phase_number": None,
+    "checksum_sha256": "a" * 64,
+}
+
+
+class _SnapshotRecord:
+    """One job's or Session's snapshot record, written the way PostgresDB
+    writes it: the begin, and every write without a token, merges; a keyed
+    write lands only over ``capturing`` under its own token, and drops the
+    token, the start and its ``drop_keys`` before it merges. The statements
+    themselves are proven on PostgreSQL in
+    ``tests/test_snapshot_capture_token_real_postgres.py``."""
+
+    def __init__(self, record: dict | None = None) -> None:
+        self.record = dict(record or {})
+        # Every write in order: kind ("merge" or "finish"), table, token,
+        # the updates and whether it landed.
+        self.writes: list[SimpleNamespace] = []
+
+    async def get_job(self, job_id):
+        return {"id": job_id, "context": {"snapshot": dict(self.record)}}
+
+    async def get_thread(self, thread_id):
+        return {"id": thread_id, "metadata": {"snapshot": dict(self.record)}}
+
+    def _merge(self, table: str, updates: dict) -> bool:
+        self.writes.append(
+            SimpleNamespace(
+                kind="merge",
+                table=table,
+                token=None,
+                updates=dict(updates),
+                landed=True,
+            )
+        )
+        self.record.update(updates)
+        return True
+
+    def _finish(
+        self, table: str, capture_token: str, updates: dict, drop_keys: tuple
+    ) -> bool:
+        landed = (
+            self.record.get("status") == "capturing"
+            and self.record.get("capture_token") == capture_token
+        )
+        self.writes.append(
+            SimpleNamespace(
+                kind="finish",
+                table=table,
+                token=capture_token,
+                updates=dict(updates),
+                landed=landed,
+            )
+        )
+        if landed:
+            for key in ("capture_token", "capture_started_at", *drop_keys):
+                self.record.pop(key, None)
+            self.record.update(updates)
+        return landed
+
+    async def merge_snapshot_context(self, job_id, updates):
+        return self._merge("jobs", updates)
+
+    async def merge_thread_snapshot_context(self, thread_id, updates):
+        return self._merge("threads", updates)
+
+    async def finish_snapshot_capture(
+        self, job_id, *, capture_token, updates, drop_keys=()
+    ):
+        return self._finish("jobs", capture_token, updates, drop_keys)
+
+    async def finish_thread_snapshot_capture(
+        self, thread_id, *, capture_token, updates, drop_keys=()
+    ):
+        return self._finish("threads", capture_token, updates, drop_keys)
+
+    def begin(self) -> dict:
+        """The capture's begin: its first write, a merge."""
+        first = self.writes[0]
+        assert first.kind == "merge"
+        return first.updates
+
+
+def _token_of(begin: dict) -> str:
+    """The begin's shape; answers the capture's token."""
+    assert set(begin) == {"status", "capture_token", "capture_started_at"}
+    assert begin["status"] == "capturing"
+    token = begin["capture_token"]
+    assert isinstance(token, str) and len(token) == 32
+    int(token, 16)
+    started = datetime.fromisoformat(begin["capture_started_at"])
+    assert started.utcoffset() == timedelta(0)
+    return token
+
+
+def _handed_back(record: dict) -> dict:
+    """The record without its failure time, which must be a UTC time."""
+    record = dict(record)
+    failed_at = datetime.fromisoformat(record.pop("last_capture_failed_at"))
+    assert failed_at.utcoffset() == timedelta(0)
+    return record
+
+
+def _store() -> MagicMock:
+    """An S3 client whose staged upload has the size of ``b"archive"``."""
+    s3 = MagicMock()
+    s3.head_object.return_value = {"ContentLength": len(b"archive")}
+    return s3
+
+
+async def _capture_into(
+    record: _SnapshotRecord, *, process=None, authority=None, s3=None
+) -> tuple[bool, SnapshotService]:
+    """One non-strict Pod capture of job ``job-token`` with the real upload:
+    the SSH child ``process`` (one that sends ``b"archive"`` by default), the
+    store ``s3`` and the snapshot record ``record``."""
+    service = SnapshotService()
+    service._available = True
+    service._bucket = "snapshots"
+    service._s3 = s3 if s3 is not None else _store()
+    service._db = record
+    service._prune_history = AsyncMock()
+    if process is None:
+        process = _capture_process(stdout=[b"archive"], returncode=0)
+    with (
+        patch.object(
+            SnapshotService, "_collect_environment_info", AsyncMock(return_value={})
+        ),
+        patch(
+            "orchestrator.services.snapshot_service.asyncio.create_subprocess_exec",
+            new=AsyncMock(return_value=process),
+        ),
+    ):
+        captured = await service.capture_vm_snapshot(
+            "job-token",
+            "10.0.0.5",
+            22,
+            source_type="pod",
+            capture_authority=authority,
+        )
+    return captured, service
+
+
 @pytest.mark.asyncio
 async def test_capture_revalidates_authority_before_context_and_ssh() -> None:
     service = SnapshotService()
     service._available = True
     service._snapshot_is_available = AsyncMock(return_value=False)
     service._set_snapshot_context = AsyncMock()
+    service._record_capture_failure = AsyncMock(return_value=True)
     service.upload_snapshot = AsyncMock(return_value=True)
     authority = AsyncMock(side_effect=[True, True, False])
     create = AsyncMock(side_effect=AssertionError("lost authority must precede SSH"))
@@ -74,23 +243,38 @@ async def test_capture_revalidates_authority_before_context_and_ssh() -> None:
 
     assert captured is False
     assert authority.await_count == 3
-    service._set_snapshot_context.assert_awaited_once_with(
-        "job-authority", {"status": "capturing"}, entity_type="jobs"
+    service._set_snapshot_context.assert_awaited_once()
+    (entity_id, begin), kwargs = service._set_snapshot_context.await_args
+    assert (entity_id, kwargs) == ("job-authority", {"entity_type": "jobs"})
+    token = _token_of(begin)
+    # The authority said no before the SSH read: the capture hands its record
+    # back under its own token, without asking the authority again.
+    service._record_capture_failure.assert_awaited_once_with(
+        "job-authority",
+        CAPTURE_STOPPED_ERROR,
+        entity_type="jobs",
+        previously_available=False,
+        capture_token=token,
     )
     create.assert_not_awaited()
     service.upload_snapshot.assert_not_awaited()
 
 
 async def _capture_ending_with_status_2(
-    capture_authority, *, previously_available: bool = False
+    capture_authority,
+    *,
+    previously_available: bool = False,
+    record: _SnapshotRecord | None = None,
 ) -> tuple[bool, SnapshotService]:
     """A non-strict capture whose SSH child sends a partial archive and ends
-    with status 2; ``_record_capture_failure`` is the real method under a
-    mock that records its awaits."""
+    with status 2, on the snapshot record ``record`` (an earlier snapshot's
+    when ``previously_available``); ``_record_capture_failure`` is the real
+    method under a mock that records its awaits."""
     service = SnapshotService()
     service._available = True
-    service._snapshot_is_available = AsyncMock(return_value=previously_available)
-    service._set_snapshot_context = AsyncMock()
+    if record is None:
+        record = _SnapshotRecord(EARLIER_SNAPSHOT if previously_available else None)
+    service._db = record
     service._record_capture_failure = AsyncMock(wraps=service._record_capture_failure)
     service.upload_snapshot = AsyncMock(return_value=True)
     failed = _capture_process(stdout=[b"partial"], returncode=2)
@@ -108,7 +292,9 @@ async def _capture_ending_with_status_2(
 
 
 @pytest.mark.asyncio
-async def test_a_capture_that_lost_its_authority_records_no_failure(caplog) -> None:
+async def test_a_capture_that_lost_its_authority_without_an_earlier_snapshot_reads_capture_failed(
+    caplog,
+) -> None:
     from orchestrator.services import snapshot_service
 
     # Three asks before the spawn (the start, before "capturing", before the
@@ -119,21 +305,31 @@ async def test_a_capture_that_lost_its_authority_records_no_failure(caplog) -> N
         captured, service = await _capture_ending_with_status_2(authority)
 
     assert captured is False
-    service._set_snapshot_context.assert_awaited_once_with(
-        "job-status-2", {"status": "capturing"}, entity_type="jobs"
+    token = _token_of(service._db.begin())
+    # The authority chose the text, not whether to write: the capture hands
+    # its record back instead of leaving "capturing".
+    service._record_capture_failure.assert_awaited_once_with(
+        "job-status-2",
+        CAPTURE_STOPPED_ERROR,
+        entity_type="jobs",
+        previously_available=False,
+        capture_token=token,
     )
-    service._record_capture_failure.assert_not_awaited()
+    assert service._db.record == {
+        "status": "capture_failed",
+        "error": CAPTURE_STOPPED_ERROR,
+    }
     assert authority.await_count == 4
-    not_recorded = [
+    stopped = [
         record
         for record in caplog.records
-        if "not recorded: the capture is no longer the authority" in record.getMessage()
+        if "the capture is no longer the authority" in record.getMessage()
     ]
-    assert [(r.levelname, r.getMessage()) for r in not_recorded] == [
+    assert [(r.levelname, r.getMessage()) for r in stopped] == [
         (
             "INFO",
-            "Snapshot failure of job job-status-2 not recorded: the capture "
-            "is no longer the authority",
+            "Snapshot failure of job job-status-2 is recorded as stopped: the "
+            "capture is no longer the authority",
         )
     ]
 
@@ -150,7 +346,12 @@ async def test_a_capture_that_keeps_its_authority_records_its_failure() -> None:
         "SSH tar/zstd failed (rc=2)",
         entity_type="jobs",
         previously_available=False,
+        capture_token=_token_of(service._db.begin()),
     )
+    assert service._db.record == {
+        "status": "capture_failed",
+        "error": "SSH tar/zstd failed (rc=2)",
+    }
     assert authority.await_count == 4
 
 
@@ -164,15 +365,20 @@ async def test_a_capture_without_an_authority_records_its_failure_as_before() ->
         "SSH tar/zstd failed (rc=2)",
         entity_type="jobs",
         previously_available=False,
+        capture_token=_token_of(service._db.begin()),
     )
+    assert service._db.record == {
+        "status": "capture_failed",
+        "error": "SSH tar/zstd failed (rc=2)",
+    }
 
 
 @pytest.mark.asyncio
-async def test_a_capture_that_lost_its_authority_deliberately_does_not_hand_an_earlier_snapshot_back() -> (
+async def test_a_capture_that_lost_its_authority_hands_an_earlier_snapshot_back() -> (
     None
 ):
-    # Deliberate: writing `available` over the record of whoever took over
-    # could claim an archive that a delete removed.
+    # Nobody took the record over: the earlier snapshot is available again,
+    # rather than hidden behind a "capturing" that no capture will finish.
     authority = AsyncMock(side_effect=[True, True, True, False])
 
     captured, service = await _capture_ending_with_status_2(
@@ -180,15 +386,66 @@ async def test_a_capture_that_lost_its_authority_deliberately_does_not_hand_an_e
     )
 
     assert captured is False
-    service._record_capture_failure.assert_not_awaited()
-    service._set_snapshot_context.assert_awaited_once_with(
-        "job-status-2", {"status": "capturing"}, entity_type="jobs"
+    service._record_capture_failure.assert_awaited_once_with(
+        "job-status-2",
+        CAPTURE_STOPPED_ERROR,
+        entity_type="jobs",
+        previously_available=True,
+        capture_token=_token_of(service._db.begin()),
     )
+    assert _handed_back(service._db.record) == {
+        **EARLIER_SNAPSHOT,
+        "last_capture_error": CAPTURE_STOPPED_ERROR,
+    }
     assert authority.await_count == 4
 
 
 @pytest.mark.asyncio
-async def test_a_capture_whose_authority_cannot_be_asked_warns_and_records_no_failure(
+@pytest.mark.parametrize(
+    "took_over",
+    [
+        # Another capture's begin: a new token.
+        {
+            "status": "capturing",
+            "capture_token": "f" * 32,
+            "capture_started_at": "2026-12-09T08:00:00+00:00",
+        },
+        # A delete's merge: it leaves this capture's token in place.
+        {"status": "deleted"},
+    ],
+    ids=["another_capture", "delete"],
+)
+async def test_a_capture_that_lost_its_authority_leaves_the_record_of_the_action_that_took_over(
+    took_over,
+) -> None:
+    record = _SnapshotRecord(EARLIER_SNAPSHOT)
+    taken_over: dict = {}
+    asks = 0
+
+    async def authority() -> bool:
+        nonlocal asks
+        asks += 1
+        if asks < 4:
+            return True
+        # The fourth ask is the failure write's: the action that took over
+        # wrote its record first.
+        await record.merge_snapshot_context("job-status-2", took_over)
+        taken_over.update(record.record)
+        return False
+
+    captured, service = await _capture_ending_with_status_2(authority, record=record)
+
+    assert captured is False
+    service._record_capture_failure.assert_awaited_once()
+    assert [w.landed for w in record.writes if w.kind == "finish"] == [False]
+    # Not "available" over a delete, nor a failure over the other capture.
+    assert record.record == taken_over
+    assert "last_capture_error" not in record.record
+    assert "error" not in record.record
+
+
+@pytest.mark.asyncio
+async def test_a_capture_whose_authority_cannot_be_asked_warns_and_hands_the_record_back(
     caplog,
 ) -> None:
     from orchestrator.services import snapshot_service
@@ -200,16 +457,23 @@ async def test_a_capture_whose_authority_cannot_be_asked_warns_and_records_no_fa
         captured, service = await _capture_ending_with_status_2(authority)
 
     assert captured is False
-    service._record_capture_failure.assert_not_awaited()
-    service._set_snapshot_context.assert_awaited_once_with(
-        "job-status-2", {"status": "capturing"}, entity_type="jobs"
+    service._record_capture_failure.assert_awaited_once_with(
+        "job-status-2",
+        CAPTURE_STOPPED_ERROR,
+        entity_type="jobs",
+        previously_available=False,
+        capture_token=_token_of(service._db.begin()),
     )
+    assert service._db.record == {
+        "status": "capture_failed",
+        "error": CAPTURE_STOPPED_ERROR,
+    }
     not_asked = [r for r in caplog.records if "could not be asked" in r.getMessage()]
     assert [(r.levelname, r.getMessage()) for r in not_asked] == [
         (
             "WARNING",
-            "Snapshot failure for job job-status-2 not recorded: its capture's "
-            "authority could not be asked",
+            "Snapshot failure of job job-status-2 is recorded as stopped: its "
+            "capture's authority could not be asked",
         )
     ]
     assert not_asked[0].exc_info is not None
@@ -348,7 +612,7 @@ async def test_strict_capture_rejects_partial_archive_from_failed_tar() -> None:
 async def test_strict_archive_validation_preserves_validator_stderr() -> None:
     service = SnapshotService()
     service._available = True
-    service._set_snapshot_context = AsyncMock()
+    service._db = _SnapshotRecord()
     service.upload_snapshot = AsyncMock(return_value=True)
     capture = _capture_process(stdout=[b"complete-archive"], returncode=0)
     verify = MagicMock()
@@ -379,17 +643,18 @@ async def test_strict_archive_validation_preserves_validator_stderr() -> None:
     validator_command = create.await_args_list[2].args[-1]
     assert "zstd -t --" in validator_command
     assert ">/dev/null 2>&1" not in validator_command
-    service._set_snapshot_context.assert_any_await(
-        "terminal-thread",
-        {
-            "status": "capture_failed",
-            "error": (
-                "terminal snapshot archive validation failed: "
-                "bash: line 1: zstd: command not found\n"
-            ),
-        },
-        entity_type="threads",
-    )
+    # The Session's record, written under the capture's token.
+    assert service._db.record == {
+        "status": "capture_failed",
+        "error": (
+            "terminal snapshot archive validation failed: "
+            "bash: line 1: zstd: command not found\n"
+        ),
+    }
+    assert [(w.kind, w.table, w.landed) for w in service._db.writes] == [
+        ("merge", "threads", True),
+        ("finish", "threads", True),
+    ]
 
 
 @pytest.mark.asyncio
@@ -1087,14 +1352,7 @@ async def test_failed_recapture_keeps_an_available_snapshot() -> None:
     uploaded — the artifact is still in S3 and restorable."""
     service = SnapshotService()
     service._available = True
-    service._db = AsyncMock()
-    service._db.get_job = AsyncMock(
-        return_value={
-            "id": "job-recapture",
-            "context": {"snapshot": {"status": "available", "checksum_sha256": "abc"}},
-        }
-    )
-    service._set_snapshot_context = AsyncMock()
+    service._db = _SnapshotRecord({"status": "available", "checksum_sha256": "abc"})
     service.upload_snapshot = AsyncMock(return_value=True)
     failed = _capture_process(stdout=[], returncode=255)
 
@@ -1111,13 +1369,209 @@ async def test_failed_recapture_keeps_an_available_snapshot() -> None:
 
     assert captured is False
     service.upload_snapshot.assert_not_awaited()
-    for call in service._set_snapshot_context.await_args_list:
-        assert call.args[1].get("status") != "capture_failed"
+    for write in service._db.writes:
+        assert write.updates.get("status") != "capture_failed"
     # "capturing" is written before the SSH step; the failure must hand the
     # earlier snapshot back by restoring "available", not leave "capturing".
-    last = service._set_snapshot_context.await_args_list[-1].args[1]
-    assert last["status"] == "available"
-    assert "rc=255" in last["last_capture_error"]
+    assert _handed_back(service._db.record) == {
+        "status": "available",
+        "checksum_sha256": "abc",
+        "last_capture_error": "SSH tar/zstd failed (rc=255)",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_capture_over_the_size_limit_keeps_an_available_snapshot(
+    monkeypatch,
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    monkeypatch.setattr(snapshot_service, "_snapshot_archive_max_bytes", lambda: 4)
+    record = _SnapshotRecord(EARLIER_SNAPSHOT)
+
+    captured, _ = await _capture_into(record)
+
+    assert captured is False
+    assert _handed_back(record.record) == {
+        **EARLIER_SNAPSHOT,
+        "last_capture_error": "Snapshot exceeds size limit",
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_capture_that_times_out_keeps_an_available_snapshot(
+    monkeypatch,
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_CAPTURE_TIMEOUT_S", "0.01")
+    record = _SnapshotRecord(EARLIER_SNAPSHOT)
+
+    captured, _ = await _capture_into(record, process=_blocked_process())
+
+    assert captured is False
+    handed_back = _handed_back(record.record)
+    # The timeout carries no text of its own.
+    assert handed_back.pop("last_capture_error") == ""
+    assert handed_back == EARLIER_SNAPSHOT
+
+
+@pytest.mark.asyncio
+async def test_an_upload_failure_keeps_an_available_snapshot() -> None:
+    record = _SnapshotRecord(EARLIER_SNAPSHOT)
+    s3 = _store()
+    s3.upload_file.side_effect = OSError("staging upload broke")
+
+    captured, _ = await _capture_into(record, s3=s3)
+
+    assert captured is False
+    # The store's canonical archive was never touched.
+    s3.copy.assert_not_called()
+    assert _handed_back(record.record) == {
+        **EARLIER_SNAPSHOT,
+        "last_capture_error": "staging upload broke",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("asks", "canonical_replaced"),
+    [(4, False), (5, False), (6, True)],
+    ids=["before_the_staging_upload", "before_the_promotion", "before_the_record"],
+)
+async def test_an_upload_whose_publication_authority_says_no_hands_the_record_back(
+    asks, canonical_replaced
+) -> None:
+    # Three asks in the capture before its SSH read; the upload asks at its
+    # start, before it promotes the staged archive and before the record.
+    record = _SnapshotRecord(EARLIER_SNAPSHOT)
+    authority = AsyncMock(side_effect=[True] * (asks - 1) + [False])
+    s3 = _store()
+
+    captured, _ = await _capture_into(record, authority=authority, s3=s3)
+
+    assert captured is False
+    assert authority.await_count == asks
+    if canonical_replaced:
+        assert "jobs/job-token/env.tar.zst" in [
+            call.args[2] for call in s3.copy.call_args_list
+        ]
+        # The store's canonical archive is this capture's now: the earlier
+        # snapshot's checksum no longer names it, so it is not handed back.
+        assert record.record == {
+            **EARLIER_SNAPSHOT,
+            "status": "capture_failed",
+            "error": CAPTURE_STOPPED_ERROR,
+        }
+    else:
+        s3.copy.assert_not_called()
+        assert _handed_back(record.record) == {
+            **EARLIER_SNAPSHOT,
+            "last_capture_error": CAPTURE_STOPPED_ERROR,
+        }
+
+
+@pytest.mark.asyncio
+async def test_a_success_clears_the_errors_of_an_earlier_try() -> None:
+    record = _SnapshotRecord(
+        {
+            **EARLIER_SNAPSHOT,
+            "error": "SSH tar/zstd failed (rc=2)",
+            "last_capture_error": "Snapshot exceeds size limit",
+            "last_capture_failed_at": "2026-12-01T11:00:00+00:00",
+        }
+    )
+
+    captured, _ = await _capture_into(record)
+
+    assert captured is True
+    created_at = datetime.fromisoformat(record.record.pop("created_at"))
+    assert created_at.utcoffset() == timedelta(0)
+    assert record.record == {
+        "status": "available",
+        "source_type": "pod",
+        "size_compressed_bytes": len(b"archive"),
+        "phase_number": None,
+        "checksum_sha256": hashlib.sha256(b"archive").hexdigest(),
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_success_whose_record_another_capture_took_over_reports_no_snapshot() -> (
+    None
+):
+    record = _SnapshotRecord(EARLIER_SNAPSHOT)
+    other = {
+        "status": "capturing",
+        "capture_token": "f" * 32,
+        "capture_started_at": "2026-12-09T08:00:00+00:00",
+    }
+    s3 = _store()
+
+    def staged_while_another_capture_began(*_args, **_kwargs):
+        record.record.update(other)
+
+    s3.upload_file.side_effect = staged_while_another_capture_began
+
+    captured, _ = await _capture_into(record, s3=s3)
+
+    # The upload went through, but the record is the other capture's: this
+    # capture reports no snapshot and leaves the record as it is.
+    assert captured is False
+    assert [(w.kind, w.landed) for w in record.writes] == [
+        ("merge", True),
+        ("finish", False),
+    ]
+    assert record.record == {**EARLIER_SNAPSHOT, **other}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "uploaded",
+        "archive_failed",
+        "too_large",
+        "timed_out",
+        "upload_failed",
+        "stopped_before_the_read",
+        "stopped_at_the_upload",
+    ],
+)
+async def test_every_outcome_write_names_the_capture_token(
+    outcome, monkeypatch
+) -> None:
+    from orchestrator.services import snapshot_service
+
+    record = _SnapshotRecord(EARLIER_SNAPSHOT)
+    process = None
+    authority = None
+    s3 = _store()
+    if outcome == "archive_failed":
+        process = _capture_process(stdout=[b"partial"], returncode=2)
+    elif outcome == "too_large":
+        monkeypatch.setattr(snapshot_service, "_snapshot_archive_max_bytes", lambda: 4)
+    elif outcome == "timed_out":
+        monkeypatch.setenv("SNAPSHOT_CAPTURE_TIMEOUT_S", "0.01")
+        process = _blocked_process()
+    elif outcome == "upload_failed":
+        s3.upload_file.side_effect = OSError("staging upload broke")
+    elif outcome == "stopped_before_the_read":
+        authority = AsyncMock(side_effect=[True, True, False])
+    elif outcome == "stopped_at_the_upload":
+        authority = AsyncMock(side_effect=[True, True, True, False])
+
+    captured, _ = await _capture_into(
+        record, process=process, authority=authority, s3=s3
+    )
+
+    assert captured is (outcome == "uploaded")
+    begin, *outcomes = record.writes
+    token = _token_of(begin.updates)
+    # One outcome, written under the begin's token, and it landed: the
+    # record is this capture's no longer.
+    assert [(w.kind, w.token, w.landed) for w in outcomes] == [("finish", token, True)]
+    assert "capture_token" not in record.record
+    assert "capture_started_at" not in record.record
+    assert record.record["status"] == "available"
 
 
 @pytest.mark.parametrize("auth_type", ["basic", "keycloak_client_credentials"])
@@ -1263,10 +1717,10 @@ def test_tool_error_lines_edge_cases() -> None:
 
 
 async def _failed_capture(*, strict: bool, stderr: bytes) -> dict:
+    """The snapshot record a failed capture leaves."""
     service = SnapshotService()
     service._available = True
-    service._snapshot_is_available = AsyncMock(return_value=False)
-    service._set_snapshot_context = AsyncMock()
+    service._db = _SnapshotRecord()
     failed = _capture_process(stdout=[b"partial"], returncode=2)
     failed.stderr.read = AsyncMock(side_effect=[stderr, b""])
     scan, fingerprint = _host_key_scan_process()
@@ -1288,7 +1742,7 @@ async def _failed_capture(*, strict: bool, stderr: bytes) -> dict:
             job_id="terminal-thread", ssh_host="10.0.0.5", ssh_port=22, **kwargs
         )
     assert captured is False
-    return service._set_snapshot_context.await_args_list[-1].args[1]
+    return service._db.record
 
 
 _MIXED_STDERR = (
@@ -1327,8 +1781,7 @@ async def test_a_failed_strip_fails_the_strict_capture_before_any_upload(
 
     service = SnapshotService()
     service._available = True
-    service._snapshot_is_available = AsyncMock(return_value=False)
-    service._set_snapshot_context = AsyncMock()
+    service._db = _SnapshotRecord()
     service.upload_snapshot = AsyncMock(return_value=True)
     scan, fingerprint = _host_key_scan_process()
     remote: list[subprocess.CompletedProcess] = []
@@ -1374,7 +1827,9 @@ async def test_a_failed_strip_fails_the_strict_capture_before_any_upload(
     ]
     assert captured is False
     service.upload_snapshot.assert_not_awaited()
-    stored = service._set_snapshot_context.await_args_list[-1].args[1]
+    # Through the keyed failure write, with the strip's own text.
+    assert service._db.writes[-1].kind == "finish"
+    stored = service._db.record
     assert stored == {
         "status": "capture_failed",
         "error": (
@@ -1522,11 +1977,16 @@ def _watched_open(on_write, opened: list):
     return opener
 
 
-def _capture_service() -> SnapshotService:
+def _capture_service(record: _SnapshotRecord | None = None) -> SnapshotService:
+    """A capture whose upload is a mock; with ``record``, the capture writes
+    that snapshot record, without one its writes are mocks."""
     service = SnapshotService()
     service._available = True
-    service._snapshot_is_available = AsyncMock(return_value=False)
-    service._set_snapshot_context = AsyncMock()
+    if record is None:
+        service._snapshot_is_available = AsyncMock(return_value=False)
+        service._set_snapshot_context = AsyncMock()
+    else:
+        service._db = record
     service.upload_snapshot = AsyncMock(return_value=True)
     return service
 
@@ -1611,13 +2071,13 @@ async def test_a_capture_over_the_size_limit_closes_its_archive_off_the_loop(
 
 
 @pytest.mark.asyncio
-async def test_a_capture_over_the_size_limit_that_lost_its_authority_records_no_failure(
+async def test_a_capture_over_the_size_limit_that_lost_its_authority_hands_the_record_back(
     monkeypatch,
 ) -> None:
     from orchestrator.services import snapshot_service
 
     opened: list = []
-    service = _capture_service()
+    service = _capture_service(_SnapshotRecord())
     monkeypatch.setattr(snapshot_service, "_snapshot_archive_max_bytes", lambda: 4)
     # Three asks before the spawn; the fourth is the size limit's failure write.
     authority = AsyncMock(side_effect=[True, True, True, False])
@@ -1643,9 +2103,11 @@ async def test_a_capture_over_the_size_limit_that_lost_its_authority_records_no_
         )
 
     assert captured is False
-    service._set_snapshot_context.assert_awaited_once_with(
-        "job-too-large", {"status": "capturing"}, entity_type="jobs"
-    )
+    _token_of(service._db.begin())
+    assert service._db.record == {
+        "status": "capture_failed",
+        "error": CAPTURE_STOPPED_ERROR,
+    }
     assert authority.await_count == 4
     path, archive = opened[0]
     assert archive.closed_by

@@ -661,16 +661,20 @@ class TestCaptureVmSnapshotAcceptGate:
         svc = SnapshotService()
         svc._available = True
         svc._set_snapshot_context = AsyncMock()
+        svc._finish_capture = AsyncMock(return_value=True)
         svc._collect_environment_info = AsyncMock(return_value={})
         svc.upload_snapshot = AsyncMock(return_value=True)
         return svc
 
     @staticmethod
-    def _statuses(mock_set_snapshot_context):
-        """Every ``status`` value passed to the mocked ``_set_snapshot_context``."""
+    def _statuses(service):
+        """Every ``status`` value the capture wrote: the begin through the
+        mocked ``_set_snapshot_context``, an outcome through the mocked
+        ``_finish_capture`` (the write keyed on the capture's token)."""
         return [
             call.args[1].get("status")
-            for call in mock_set_snapshot_context.call_args_list
+            for mock in (service._set_snapshot_context, service._finish_capture)
+            for call in mock.call_args_list
         ]
 
     @pytest.mark.asyncio
@@ -712,7 +716,7 @@ class TestCaptureVmSnapshotAcceptGate:
             result = await service.capture_vm_snapshot("job-rc2", "192.0.2.10", 2222)
 
         assert result is False
-        assert "capture_failed" in self._statuses(service._set_snapshot_context)
+        assert "capture_failed" in self._statuses(service)
         service.upload_snapshot.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -726,7 +730,7 @@ class TestCaptureVmSnapshotAcceptGate:
 
         assert result is True
         service.upload_snapshot.assert_awaited_once()
-        assert "capture_failed" not in self._statuses(service._set_snapshot_context)
+        assert "capture_failed" not in self._statuses(service)
         assert any(
             "rc=1" in record.getMessage() or "files changed" in record.getMessage()
             for record in caplog.records
@@ -740,7 +744,7 @@ class TestCaptureVmSnapshotAcceptGate:
 
         assert result is True
         service.upload_snapshot.assert_awaited_once()
-        assert "capture_failed" not in self._statuses(service._set_snapshot_context)
+        assert "capture_failed" not in self._statuses(service)
 
     @pytest.mark.asyncio
     async def test_empty_stream_is_rejected_even_with_rc_0(self, service):
@@ -749,7 +753,7 @@ class TestCaptureVmSnapshotAcceptGate:
             result = await service.capture_vm_snapshot("job-empty", "192.0.2.10", 2222)
 
         assert result is False
-        assert "capture_failed" in self._statuses(service._set_snapshot_context)
+        assert "capture_failed" in self._statuses(service)
         service.upload_snapshot.assert_not_awaited()
 
     @pytest.mark.asyncio

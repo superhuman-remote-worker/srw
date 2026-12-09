@@ -14856,6 +14856,46 @@ class PostgresDB:
 
         return result == "UPDATE 1"
 
+    async def finish_snapshot_capture(
+        self,
+        job_id: str,
+        *,
+        capture_token: str,
+        updates: Dict[str, Any],
+        drop_keys: tuple[str, ...] = (),
+    ) -> bool:
+        """Write a capture's outcome into context.snapshot, over its own capture only.
+
+        One statement: it writes only where the snapshot record is an object
+        that still reads ``capturing`` under ``capture_token``. A later
+        capture's begin replaced the token; a delete and the retention sweep
+        changed the status (their merges leave the old token in place, hence
+        the status term). The token, the capture's start and ``drop_keys``
+        are removed before ``updates`` is merged.
+
+        Returns:
+            True if this capture's record was written, False otherwise.
+        """
+        try:
+            uuid_val = UUID(str(job_id))
+        except ValueError:
+            return False
+        async with self.acquire() as conn:
+            written = await conn.fetchval(
+                "UPDATE jobs SET context = jsonb_set(context, '{snapshot}', "
+                "((context->'snapshot') - $4::text[]) || $3::jsonb), "
+                "updated_at = CURRENT_TIMESTAMP "
+                "WHERE id = $1 AND jsonb_typeof(context->'snapshot') = 'object' "
+                "AND context->'snapshot'->>'status' = 'capturing' "
+                "AND context->'snapshot'->>'capture_token' = $2 "
+                "RETURNING id",
+                uuid_val,
+                capture_token,
+                json.dumps(updates),
+                ["capture_token", "capture_started_at", *drop_keys],
+            )
+        return written is not None
+
     async def merge_ide_session_context(
         self,
         job_id: str,
@@ -23193,13 +23233,14 @@ class PostgresDB:
                     ):
                         return None
                     # The verified snapshot is still the job's current one.
-                    # SnapshotService merges every capture outcome into
-                    # context.snapshot and keeps the last checksum when a
-                    # later capture fails, hence the status as well, unless
-                    # that capture lost its authority: then nothing is
-                    # written, and the status keeps that capture's
-                    # "capturing" (this settle is refused) or what the one
-                    # that took over wrote.
+                    # SnapshotService writes every capture outcome into
+                    # context.snapshot under the capture's own token and
+                    # keeps the last checksum when a later capture fails or
+                    # stops, hence the status as well: a capture still
+                    # running (or one that crashed) reads "capturing" and
+                    # this settle is refused; a later capture that failed or
+                    # stopped hands back "available" only while the store's
+                    # archive is still the earlier one.
                     verified_checksum = idle_release_snapshot(state).get(
                         "checksum_sha256"
                     )
@@ -29157,6 +29198,40 @@ class PostgresDB:
             )
 
         return result == "UPDATE 1"
+
+    async def finish_thread_snapshot_capture(
+        self,
+        thread_id: str,
+        *,
+        capture_token: str,
+        updates: Dict[str, Any],
+        drop_keys: tuple[str, ...] = (),
+    ) -> bool:
+        """The Session twin of :meth:`finish_snapshot_capture`, on
+        threads.metadata.snapshot; it bumps ``last_activity`` like the merge.
+
+        Returns:
+            True if this capture's record was written, False otherwise.
+        """
+        try:
+            uuid_val = UUID(str(thread_id))
+        except ValueError:
+            return False
+        async with self.acquire() as conn:
+            written = await conn.fetchval(
+                "UPDATE threads SET metadata = jsonb_set(metadata, '{snapshot}', "
+                "((metadata->'snapshot') - $4::text[]) || $3::jsonb), "
+                "last_activity = CURRENT_TIMESTAMP "
+                "WHERE id = $1 AND jsonb_typeof(metadata->'snapshot') = 'object' "
+                "AND metadata->'snapshot'->>'status' = 'capturing' "
+                "AND metadata->'snapshot'->>'capture_token' = $2 "
+                "RETURNING id",
+                uuid_val,
+                capture_token,
+                json.dumps(updates),
+                ["capture_token", "capture_started_at", *drop_keys],
+            )
+        return written is not None
 
     async def merge_thread_config_override(
         self, thread_id: str, config_updates: Dict[str, Any]

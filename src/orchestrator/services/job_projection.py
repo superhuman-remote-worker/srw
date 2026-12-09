@@ -35,6 +35,26 @@ from shared.workspace_contract import (
 )
 
 
+# A capture's token and its start (SnapshotService.capture_vm_snapshot) are
+# for the capture's own writes and for people reading the database; the public
+# job and Session answers drop them from a copy of the snapshot record.
+SNAPSHOT_CAPTURE_KEYS = ("capture_token", "capture_started_at")
+
+
+def public_snapshot_record(snapshot: Any) -> Any:
+    """The snapshot record without the capture's own keys: a new dict when
+    one is there, the value itself otherwise (the row is never changed)."""
+    if not isinstance(snapshot, dict) or not any(
+        key in snapshot for key in SNAPSHOT_CAPTURE_KEYS
+    ):
+        return snapshot
+    return {
+        key: value
+        for key, value in snapshot.items()
+        if key not in SNAPSHOT_CAPTURE_KEYS
+    }
+
+
 class JobCloudBackend(Protocol):
     @property
     def backend_id(self) -> str: ...
@@ -296,6 +316,10 @@ def redact_job_config_override(
             IDE_RESTORE_KEY,
         ):
             public_context.pop(key, None)
+        if "snapshot" in public_context:
+            public_context["snapshot"] = public_snapshot_record(
+                public_context["snapshot"]
+            )
         job["context"] = (
             json.dumps(public_context) if context_was_str else public_context
         )

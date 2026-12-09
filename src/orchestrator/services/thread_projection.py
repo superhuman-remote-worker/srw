@@ -30,7 +30,10 @@ from orchestrator.services.container_provisioner import (
     WORKSPACE_RUNTIME_CREATION_KEY,
     WORKSPACE_RUNTIME_INCARNATION_KEY,
 )
-from orchestrator.services.job_projection import redact_nested_workspace_state
+from orchestrator.services.job_projection import (
+    public_snapshot_record,
+    redact_nested_workspace_state,
+)
 from orchestrator.services.session_workspace_view import (
     projected_idle_release,
     session_container_lifecycle,
@@ -243,6 +246,10 @@ def redact_thread_metadata(thread: dict[str, Any]) -> dict[str, Any]:
         md.pop(internal_key, None)
     md.pop("idle_release", None)
     md.pop("last_idle_release", None)
+    # A capture's token and its start are for the capture's own writes and
+    # for people reading the database.
+    if "snapshot" in md:
+        md["snapshot"] = public_snapshot_record(md["snapshot"])
     thread["metadata"] = md
     # These are internal capabilities or immutable physical cleanup evidence,
     # not owner API fields.  Never let a broad SELECT * list/detail response

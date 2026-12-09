@@ -1697,8 +1697,9 @@ class WorkspaceInstanceManager:
         unfinished = not self._is_terminal(inst)
         # The Pod of a restore was never worked in: what a restore needs is
         # the archive its marker stands for, whatever the snapshot record
-        # says (a stopped capture leaves it `capturing`). It goes back to
-        # sleep with the marker; `deleted` with the marker could not be woken.
+        # says (a capture that crashed or was cancelled leaves it
+        # `capturing`). It goes back to sleep with the marker; `deleted` with
+        # the marker could not be woken.
         target_disposition = (
             "suspended"
             if unfinished
