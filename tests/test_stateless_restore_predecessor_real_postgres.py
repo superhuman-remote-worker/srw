@@ -821,22 +821,55 @@ async def test_a_given_back_deletion_whose_reservation_predates_the_lineage_is_n
 
 
 @pytest.mark.asyncio
-async def test_only_the_deletions_of_the_restores_own_generation_are_looked_past(
-    database, actor, monkeypatch
+@pytest.mark.parametrize("reservation", ["after_the_lineage", "before_the_lineage"])
+async def test_a_given_back_deletion_of_an_earlier_generation_is_looked_past_after_end_and_resume(
+    database, actor, monkeypatch, reservation
 ):
-    # A lifecycle generation is immutable on both records, so the clause is
-    # read through the shared helper with another generation. (A completed
-    # restore needs no case: the schema lets only a settled reservation carry
-    # restore work, so an aborted one never completed it `ready`.)
-    case = await given_back(database, actor, monkeypatch)
-    async with database.acquire() as conn:
-        async with conn.transaction():
-            own = await database._latest_restore_lineage_cleanup_intent_on_conn(
-                conn, UUID(case.thread_id), generation=case.generation
-            )
-            other = await database._latest_restore_lineage_cleanup_intent_on_conn(
-                conn, UUID(case.thread_id), generation=str(uuid4())
-            )
+    # Ruling P2-R19: B was given back in the wake's generation G, the retry
+    # was refused, the person Ended through the refusal and Resumed, which
+    # asks for a new generation over the same source. B held no state of the
+    # Session: its deletion is looked past in the Resume's generation too, as
+    # long as its reservation was made after the lineage's latest record (D)
+    # settled. (A completed restore needs no case: the schema lets only a
+    # settled reservation carry restore work, so an aborted one never
+    # completed it `ready`.)
+    from tests import (
+        test_stateless_idle_release_refused_restore_real_postgres as refused_restore,
+    )
+    from tests import (
+        test_stateless_unstarted_restore_give_back_real_postgres as unstarted,
+    )
 
-    assert own["id"] == case.clear_intent["id"]
-    assert other["id"] == case.retired_intent["id"]
+    case = await unstarted.ended_through_a_refused_retry_after_a_give_back(
+        database, actor, monkeypatch
+    )
+    retired = await unstarted.cleanup_of(database, case, case.restore_pod_uid)
+    assert retired["thread_runtime_generation"] == UUID(case.given_back_generation)
+    if reservation == "before_the_lineage":
+        # The same deletion, its reservation made before D settled. (Moved
+        # before the Resume: a reservation of an earlier generation cannot
+        # be written once the generation moved on.)
+        moved = await database.execute(
+            "UPDATE managed_repository_workspace_creation_reservations "
+            "SET created_at = $3::timestamptz - interval '1 second' "
+            "WHERE owner_kind='thread' AND owner_id=$1::uuid "
+            "AND reservation_generation=$2",
+            case.thread_id,
+            json.loads(retired["lifecycle_fingerprint"])[
+                "cancelled_creation_generation"
+            ],
+            case.clear_intent["settled_at"],
+        )
+        assert moved == "UPDATE 1"
+
+    await refused_restore.resume(database, case, actor)
+
+    generation = await unstarted.generation_of(database, case)
+    assert generation != case.given_back_generation
+    predecessor = await database.get_stateless_thread_workspace_restore_predecessor(
+        case.thread_id, generation=generation
+    )
+    if reservation == "after_the_lineage":
+        assert predecessor["id"] == case.clear_intent["id"]
+    else:
+        assert predecessor is None

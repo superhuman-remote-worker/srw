@@ -799,6 +799,25 @@ def _pod_stopped_by_its_network_gate(pod: Any) -> bool:
     return True
 
 
+def _is_given_back_restore_creation(reservation: Mapping[str, Any]) -> bool:
+    """A Session's restore creation cancelled as a deletion that keeps the
+    storage, with the restore still required, and bound to a Pod: the shape
+    only the give-back of a restore Pod that did not start writes
+    (``give_back_unstarted_stateless_restore``). Its cleanup record is
+    written with the Pod's location, as a record prepared directly for that
+    Pod captures it."""
+
+    return (
+        reservation.get("owner_kind") == "thread"
+        and reservation.get("operation_kind") == "restore"
+        and reservation.get("scope") == "workspace_container"
+        and reservation.get("cancel_target_disposition") == "deleted"
+        and reservation.get("cancel_resource_policy") == "preserve"
+        and reservation.get("cancel_snapshot_restore_required") is True
+        and reservation.get("runtime_incarnation") is not None
+    )
+
+
 def _pod_has_exact_process_zero(pod: Any) -> bool:
     return (
         _all_pod_container_statuses_terminated(pod)
@@ -8597,20 +8616,12 @@ class ContainerProvisioner:
         require_idle_owner: bool = False,
         expected_idle_release: tuple[str, int] | None = None,
         _mutation_guard_held: bool = False,
-        _cancelled_creation_location: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         """Capture and persist exact cleanup authority before Kubernetes I/O.
 
         ``expected_idle_release`` (the settle of a job's idle release) is
         checked by the database under the owner row lock; with it, nothing
         is answered or cancelled here before that check.
-
-        ``_cancelled_creation_location`` (only the give-back of a Session's
-        restore Pod that did not start passes it, as
-        :meth:`workspace_cleanup_location`) is written into the cleanup
-        record an open creation is handed to, as it is created; this
-        prepare's own capture writes the same value into a record it
-        prepares directly.
         """
 
         if self._db is None or not self._k8s_available:
@@ -8676,11 +8687,6 @@ class ContainerProvisioner:
                 reclaim_shared_resources=reclaim_shared_resources,
                 suspended_at=suspended_at,
                 snapshot_restore_required=snapshot_restore_required,
-                **(
-                    {"cancelled_creation_location": _cancelled_creation_location}
-                    if _cancelled_creation_location is not None
-                    else {}
-                ),
             )
             if isinstance(cancellation, dict):
                 outcome = str(cancellation.get("reconciliation_outcome") or "")
@@ -9321,7 +9327,6 @@ class ContainerProvisioner:
         reclaim_shared_resources: bool,
         suspended_at: str | None = None,
         snapshot_restore_required: bool = False,
-        cancelled_creation_location: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
         """Fence a pre-Pod generation for same-generation reconciliation."""
 
@@ -9338,11 +9343,6 @@ class ContainerProvisioner:
                 reclaim_shared_resources=reclaim_shared_resources,
                 suspended_at=suspended_at,
                 snapshot_restore_required=snapshot_restore_required,
-                **(
-                    {"cancelled_creation_location": cancelled_creation_location}
-                    if cancelled_creation_location is not None
-                    else {}
-                ),
             )
 
     async def give_back_refused_stateless_restore(
@@ -9524,10 +9524,12 @@ class ContainerProvisioner:
         reservation_id: str,
     ) -> bool:
         """Whether a Session's published restore Pod B is to be given back:
-        B stopped for good (its process zero is proven), or B is live or in
-        phase ``Unknown`` and its restore start deadline has passed. A Pod the
-        Kubernetes API could not be asked about, one that is gone or being
-        deleted without its proof, or another Pod: False."""
+        B stopped for good (its process zero is proven), or B is live and not
+        Ready, or in phase ``Unknown``, and its restore start deadline has
+        passed. A Pod the Kubernetes API could not be asked about, one that is
+        gone or being deleted without its proof, another Pod, or a live Pod
+        that is Ready at this read, however old its clock: False (the pass
+        goes on and the ensure takes the Ready Pod as before)."""
 
         authority = await self.workspace_pod_authority(
             owner, expected_runtime_incarnation=runtime_incarnation
@@ -9550,6 +9552,24 @@ class ContainerProvisioner:
                 return False
         elif authority != "exact_live":
             return False
+        else:
+            # Ready (ruling P2-R20): the Kubernetes readiness the ensure's
+            # ready wait checks before its SSH proof (``Running``, a Pod IP,
+            # every container ready), read once without waiting; the SSH
+            # proof itself cannot be had in one read. A read that fails, or
+            # one of another Pod, gives nothing back.
+            status = await self.get_workspace_status(owner)
+            if (
+                not isinstance(status, Mapping)
+                or status.get("runtime_incarnation") != runtime_incarnation
+            ):
+                return False
+            if (
+                status.get("phase") == "Running"
+                and bool(status.get("pod_ip"))
+                and status.get("ready") is True
+            ):
+                return False
         return (
             await self._db.restore_start_overdue(
                 owner.id,
@@ -9585,10 +9605,6 @@ class ContainerProvisioner:
             snapshot_restore_required=True,
             admission_source="explicit",
             _mutation_guard_held=True,
-            # B is not the Session's last runtime: a permanent Delete later
-            # proves its names absent by this location
-            # (reclaim_stateless_workspace_history).
-            _cancelled_creation_location=self.workspace_cleanup_location(owner),
         )
         if not isinstance(prepared, dict):
             return False
@@ -9643,14 +9659,8 @@ class ContainerProvisioner:
         reclaim_shared_resources: bool,
         suspended_at: str | None = None,
         snapshot_restore_required: bool = False,
-        cancelled_creation_location: dict[str, str] | None = None,
     ) -> dict[str, Any] | None:
-        """Cancel while the physical owner/scope mutation guard is held.
-
-        ``cancelled_creation_location``: see
-        :meth:`prepare_workspace_cleanup_intent`'s
-        ``_cancelled_creation_location``.
-        """
+        """Cancel while the physical owner/scope mutation guard is held."""
 
         cancel = getattr(
             type(self._db),
@@ -9676,13 +9686,7 @@ class ContainerProvisioner:
         if reservation.get("settled_at") is not None:
             return {**reservation, "reconciliation_outcome": "aborted"}
         outcome = await self._reconcile_claimed_workspace_creation_reservation(
-            reservation,
-            _mutation_guard_held=True,
-            **(
-                {"resource_location": cancelled_creation_location}
-                if cancelled_creation_location is not None
-                else {}
-            ),
+            reservation, _mutation_guard_held=True
         )
         return {**reservation, "reconciliation_outcome": outcome}
 
@@ -10863,12 +10867,12 @@ class ContainerProvisioner:
         reservation: dict[str, Any],
         *,
         _mutation_guard_held: bool = False,
-        resource_location: dict[str, str] | None = None,
     ) -> Literal["handed_off", "aborted", "retryable"]:
         """Reconcile one freshly claimed cancellation, independent of sweeps.
 
-        ``resource_location`` goes into the cleanup record the creation is
-        handed to (:meth:`PostgresDB.convert_cancelled_workspace_creation_to_cleanup_intent`).
+        The cleanup record a Session's given-back restore creation is handed
+        to carries the Pod's names from its creation, whichever path converts
+        it (:func:`_is_given_back_restore_creation`, ruling P2-R21).
         """
 
         if self._db is None:
@@ -10886,13 +10890,7 @@ class ContainerProvisioner:
                 if not owned:
                     return "retryable"
                 return await self._reconcile_claimed_workspace_creation_reservation(
-                    reservation,
-                    _mutation_guard_held=True,
-                    **(
-                        {"resource_location": resource_location}
-                        if resource_location is not None
-                        else {}
-                    ),
+                    reservation, _mutation_guard_held=True
                 )
         quiescent = getattr(
             type(self._db),
@@ -10983,6 +10981,13 @@ class ContainerProvisioner:
         )
         if not callable(convert):
             return "retryable"
+        # B is not the Session's last runtime: a permanent Delete later proves
+        # its names absent by this location (reclaim_stateless_workspace_history).
+        resource_location = (
+            self.workspace_cleanup_location(owner)
+            if _is_given_back_restore_creation(reservation)
+            else None
+        )
         intent = await convert(
             self._db,
             owner.id,

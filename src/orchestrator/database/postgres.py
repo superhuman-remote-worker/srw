@@ -471,11 +471,14 @@ def restore_refusal_pause_seconds(given_back: int) -> int:
 _RESTORE_START_TIMEOUTS_KEY = "restore_start_timeouts"
 
 # A cleanup record ``i`` that is the settled, source-keeping deletion of a
-# restore Pod given back before its restore ran: the restore of generation $2
-# created the Pod, the give-back cancelled that creation (``aborted``,
-# deleted, storage kept, the restore still required) and handed it to this
-# record, whose lineage names the creation; the Pod reached process zero and
-# its restore work never completed ``ready``. $1 is the owner (a thread).
+# restore Pod given back before its restore ran: a restore created the Pod,
+# the give-back cancelled that creation (``aborted``, deleted, storage kept,
+# the restore still required) and handed it to this record, whose lineage
+# names the creation and whose generation is the creation's own; the Pod
+# reached process zero and its restore work never completed ``ready``. Of
+# any generation of the owner (ruling P2-R19): such a Pod held no state of
+# the Session, and End then Resume asks for a new generation over the same
+# source. $1 is the owner (a thread).
 _GIVEN_BACK_RESTORE_POD_DELETION_SQL = """(
     i.target_disposition = 'deleted'
     AND i.resource_policy = 'preserve'
@@ -484,7 +487,7 @@ _GIVEN_BACK_RESTORE_POD_DELETION_SQL = """(
     AND i.settled_at IS NOT NULL
     AND i.cleanup_completed_at IS NOT NULL
     AND i.snapshot_restore_required IS TRUE
-    AND i.thread_runtime_generation = $2::uuid
+    AND i.thread_runtime_generation IS NOT NULL
     AND i.runtime_incarnation IS NOT NULL
     AND i.pod_uid = i.runtime_incarnation
     AND EXISTS (
@@ -494,7 +497,7 @@ _GIVEN_BACK_RESTORE_POD_DELETION_SQL = """(
            AND r.reservation_generation::text
                = i.lifecycle_fingerprint ->> 'cancelled_creation_generation'
            AND r.operation_kind = 'restore'
-           AND r.thread_runtime_generation = $2::uuid
+           AND r.thread_runtime_generation = i.thread_runtime_generation
            AND r.runtime_incarnation = i.runtime_incarnation
            AND r.pod_uid = i.runtime_incarnation
            AND r.phase = 'aborted' AND r.result_kind = 'aborted'
@@ -25374,9 +25377,9 @@ class PostgresDB:
         The creation marker's ``attempted`` must equal ``attempted``: a wake
         or Resume arms the restore unattempted; End reads the predecessor of a
         restore whose one create the cluster refused with ``attempted=True``.
-        The settled deletions of this restore's own Pods given back before
-        they were ready are no part of the lineage and are looked past
-        (:meth:`_latest_restore_lineage_cleanup_intent_on_conn`).
+        The settled deletions of restore Pods given back before they were
+        ready are no part of the lineage and are looked past, of any
+        generation (:meth:`_latest_restore_lineage_cleanup_intent_on_conn`).
         """
         try:
             metadata, workspace, runtime, marker = _stateless_runtime_creation_context(
@@ -25418,7 +25421,6 @@ class PostgresDB:
                 thread_uuid,
                 metadata,
                 workspace,
-                generation=generation,
                 expected_runtime=expected_runtime,
             )
         if (runtime, workspace.get("status")) not in {
@@ -25427,7 +25429,7 @@ class PostgresDB:
         }:
             return None
         latest = await self._latest_restore_lineage_cleanup_intent_on_conn(
-            conn, thread_uuid, generation=generation
+            conn, thread_uuid
         )
         if latest is None:
             return None
@@ -25497,9 +25499,7 @@ class PostgresDB:
         return {**dict(source), "resource_location": location}, derived
 
     @staticmethod
-    async def _latest_restore_lineage_cleanup_intent_on_conn(
-        conn, thread_uuid: UUID, *, generation: str
-    ):
+    async def _latest_restore_lineage_cleanup_intent_on_conn(conn, thread_uuid: UUID):
         """Lock and read the owner's latest workspace-container cleanup record
         of a restore's lineage, looking past the restore Pods given back.
 
@@ -25508,18 +25508,16 @@ class PostgresDB:
         source-keeping deletion (:data:`_GIVEN_BACK_RESTORE_POD_DELETION_SQL`)
         and the restore asks for a new Pod from the same source. That deletion
         is the owner's newest cleanup record but no part of the lineage: the
-        newest record that is not one is the latest. Every record looked past
-        must belong to this restore: its reservation was made after the
+        newest record that is not one is the latest, whatever generation asked
+        for the Pod given back (a Resume after an End through a refused retry
+        restores the same source in a new generation). Every record looked
+        past must belong to the lineage: its reservation was made after the
         latest record settled (the cancellation that handed the reservation
         off replaced its claimant, so the source it was claimed for is no
         longer on it). None when there is no record, or when one looked past
         is older than that.
         """
 
-        try:
-            generation_uuid = UUID(str(generation))
-        except (TypeError, ValueError):
-            return None
         latest = await conn.fetchrow(
             "SELECT i.* FROM managed_repository_workspace_cleanup_intents i "
             "WHERE i.owner_kind='thread' AND i.owner_id=$1 "
@@ -25527,7 +25525,6 @@ class PostgresDB:
             + _GIVEN_BACK_RESTORE_POD_DELETION_SQL
             + " ORDER BY i.intent_generation DESC LIMIT 1 FOR UPDATE",
             thread_uuid,
-            generation_uuid,
         )
         if latest is None:
             return None
@@ -25577,7 +25574,6 @@ class PostgresDB:
         metadata: dict[str, Any],
         workspace: dict[str, Any],
         *,
-        generation: str,
         expected_runtime: str,
     ) -> tuple[dict[str, Any], dict[str, Any]] | None:
         """Resolve the settled deletion a soft End left for the Pod it retired.
@@ -25590,19 +25586,20 @@ class PostgresDB:
         the clear the wake wrote for the released Pod stays its last record,
         and serves the same way. Anything that does not prove that exact Pod
         gone answers None: a newer or unsettled intent (other than the
-        deletion of a restore Pod of ``generation`` given back before it was
-        ready), a reclaim, a volume, a missing process-zero receipt, or a
-        binding that names another backing.
+        deletion of a restore Pod given back before it was ready, of any
+        generation), a reclaim, a volume, a missing process-zero receipt, or
+        a binding that names another backing.
         """
         if workspace.get("status") != "deleted":
             return None
         # The owner's latest record must itself be End's deletion of this Pod,
         # or the wake's clear of it that an End through the refusal left: End
         # leaves no newer record, and its Pod had no volume. The deletions of
-        # this restore's own Pods given back before they were ready are
-        # looked past.
+        # restore Pods given back before they were ready are looked past, also
+        # those an earlier generation asked for (Resume after an End through
+        # a refused retry).
         latest = await self._latest_restore_lineage_cleanup_intent_on_conn(
-            conn, thread_uuid, generation=generation
+            conn, thread_uuid
         )
         if (
             latest is None
@@ -25990,7 +25987,7 @@ class PostgresDB:
             # Already given back: the creation names the released Pod again.
             return None
         latest = await self._latest_restore_lineage_cleanup_intent_on_conn(
-            conn, thread_uuid, generation=generation
+            conn, thread_uuid
         )
         if (
             latest is None
@@ -26140,10 +26137,13 @@ class PostgresDB:
                     thread_uuid,
                 ):
                     return False
+                # B's deletion, of the writer's own generation (the shape
+                # itself takes any generation, ruling P2-R19).
                 retired = await conn.fetchval(
-                    "SELECT "
+                    "SELECT ("
                     + _GIVEN_BACK_RESTORE_POD_DELETION_SQL
-                    + " FROM managed_repository_workspace_cleanup_intents i "
+                    + " AND i.thread_runtime_generation = $2::uuid)"
+                    " FROM managed_repository_workspace_cleanup_intents i "
                     "WHERE i.owner_kind='thread' AND i.owner_id=$1 "
                     "AND i.scope='workspace_container' "
                     "AND i.runtime_incarnation=$3::uuid "
@@ -50168,11 +50168,11 @@ class PostgresDB:
         if restored is not None:
             # S is a settled suspension of A (an idle release's, or any
             # other), not D; the clear the wake wrote for A is still the
-            # owner's latest cleanup (looking past the deletions of this
-            # restore's Pods given back before they were ready), and no
-            # cleanup of the owner is open.
+            # owner's latest cleanup (looking past the deletions of restore
+            # Pods given back before they were ready), and no cleanup of the
+            # owner is open.
             latest = await self._latest_restore_lineage_cleanup_intent_on_conn(
-                conn, thread["id"], generation=unpublished["generation"]
+                conn, thread["id"]
             )
             if (
                 restored["suspension_intent_id"] == restored["clear_intent_id"]

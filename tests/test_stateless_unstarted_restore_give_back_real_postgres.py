@@ -32,7 +32,13 @@ from tests import test_stateless_failed_start_end_real_postgres as initial
 from tests import test_stateless_idle_release_protocol_real_postgres as idle_protocol
 from tests import test_stateless_idle_release_real_postgres as idle
 from tests import test_stateless_refused_creation_end_real_postgres as refused
-from tests.test_stateless_idle_release_refused_restore_real_postgres import NOT_READY
+from tests import (
+    test_stateless_idle_release_refused_restore_real_postgres as refused_restore,
+)
+from tests.test_stateless_idle_release_refused_restore_real_postgres import (
+    ENDED_DURING_A_REFUSAL,
+    NOT_READY,
+)
 
 actor = idle.actor
 database = idle.database
@@ -365,13 +371,19 @@ async def test_a_pod_created_late_in_a_re_entered_restore_reservation_has_its_wh
     assert cut["external_mutation_started_at"] is not None
     assert cut["runtime_incarnation"] is None
     assert case.cluster.pod_create_calls == creates
-    # The next pass comes a whole deadline later (the next message).
+    # The cut pass had issued B's creation (``begin('pod')``) before the cut.
+    assert json.loads(cut["external_effects"])["pod"]["issued_at"] is not None
+    # The next pass comes a whole deadline later (the next message): the
+    # first write and the cut pass's issue are both a deadline old.
     await age_the_first_write(database, cut["id"], deadline + 60)
+    await age_the_pod_issue(database, cut["id"], deadline + 60)
+    assert await overdue(database, case, cut["id"]) is True
 
     await end_resume.ensure_passes(case, database, limit=1)
 
     # B is created now, in the same reservation, which keeps its first write
-    # and stays open while B is not Ready: B has its whole deadline.
+    # and stays open while B is not Ready; the pass issued B's creation again
+    # before its create, so B has its whole deadline.
     assert case.cluster.pod_create_calls == creates + 1
     (reentered,) = await restore_reservations(database, case.thread_id)
     assert reentered["id"] == cut["id"]
@@ -845,6 +857,354 @@ async def test_a_permanent_delete_before_the_new_pod_is_ready_waits_as_for_any_r
     passes = await end_resume.ensure_passes(case, database, limit=5)
     assert passes[-1].outcome == EnsureOutcome.READY
     await end_then_delete(database, case, soft_end_first=False)
+
+
+def refuse_every_create(case, monkeypatch):
+    """The cluster refuses every Pod create (a quota), until accepted again."""
+
+    def refuse(*, body, **_):
+        case.cluster.pod_create_calls += 1
+        raise refused._refusal()
+
+    monkeypatch.setattr(case.cluster, "create_namespaced_pod", refuse)
+
+
+async def ended_through_a_refused_retry_after_a_give_back(database, actor, monkeypatch):
+    """A wake's B given back after its deadline (generation G), the retry's
+    Pod refused by the cluster, then a soft End through the refusal: S, D and
+    B's deletion stay. Sets ``case.suspension_intent``, ``case.clear_intent``
+    and ``case.given_back_generation`` (G)."""
+    case = await restore_pod_published(database, actor, monkeypatch)
+    idle_protocol.with_deletable_snapshots(case)
+    case.suspension_intent, case.clear_intent = await released_lineage(database, case)
+    await past_the_restore_start_deadline(database, case)
+    refuse_every_create(case, monkeypatch)
+    await end_resume.ensure_passes(case, database, limit=1)
+    assert (await workspace_of(database, case))["restore_start_timeouts"]["count"] == 1
+    case.given_back_generation = await generation_of(database, case)
+    assert await idle.end_or_delete(database, case, permanent=False, force=True) == {
+        "status": "ended"
+    }
+    return case
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_through_a_refused_retry_after_a_give_back_is_resumed_and_deleted(
+    database, actor, monkeypatch
+):
+    case = await ended_through_a_refused_retry_after_a_give_back(
+        database, actor, monkeypatch
+    )
+    refused_restore.accept_again(case, monkeypatch)
+    case.start()
+
+    await refused_restore.resume(database, case, actor)
+
+    # A new generation over the same source: the clear D the wake wrote for
+    # A, past the deletion of the Pod given back in G.
+    generation = await generation_of(database, case)
+    assert generation != case.given_back_generation
+    predecessor = await database.get_stateless_thread_workspace_restore_predecessor(
+        case.thread_id, generation=generation
+    )
+    assert predecessor["id"] == case.clear_intent["id"]
+    creates = case.cluster.pod_create_calls
+    passes = await end_resume.ensure_passes(case, database, limit=5)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    assert case.cluster.pod_create_calls == creates + 1
+    case.suspension._extract_snapshot.assert_awaited_once()
+
+    await end_then_delete(database, case, soft_end_first=False)
+
+
+@pytest.mark.asyncio
+async def test_a_resumed_session_whose_new_restore_pod_is_given_back_again_is_restored(
+    database, actor, monkeypatch
+):
+    # A second give-back, in the Resume's generation: both given-back Pods'
+    # deletions are looked past.
+    case = await ended_through_a_refused_retry_after_a_give_back(
+        database, actor, monkeypatch
+    )
+    refused_restore.accept_again(case, monkeypatch)
+    await refused_restore.resume(database, case, actor)
+    generation = await generation_of(database, case)
+    passes = await end_resume.ensure_passes(case, database, limit=1)
+    assert passes[-1].outcome == EnsureOutcome.PENDING
+    resumed_pod = case.cluster.objects["pod"].metadata.uid
+    (*_, reservation) = await restore_reservations(database, case.thread_id)
+    assert str(reservation["runtime_incarnation"]) == resumed_pod
+    deadline = container_restore_start_deadline_seconds()
+    await age_the_first_write(database, reservation["id"], deadline)
+    await age_the_pod_issue(database, reservation["id"], deadline)
+
+    passes = await end_resume.ensure_passes(case, database, limit=1)
+
+    assert case.cluster.objects["pod"].metadata.uid != resumed_pod
+    workspace = await workspace_of(database, case)
+    assert workspace["restore_start_timeouts"]["count"] == 1
+    assert workspace["restore_start_timeouts"]["last_runtime"] == resumed_pod
+    assert (await cleanup_of(database, case, resumed_pod))[
+        "thread_runtime_generation"
+    ] == UUID(generation)
+    case.start()
+    passes = await end_resume.ensure_passes(case, database, limit=5)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    case.suspension._extract_snapshot.assert_awaited_once()
+    await end_then_delete(database, case, soft_end_first=True)
+
+
+@pytest.mark.asyncio
+async def test_a_session_ended_through_a_refused_retry_after_a_give_back_answers_a_delete_as_wave_3(
+    database, actor, monkeypatch
+):
+    # Before a Resume, a permanent Delete keeps wave 3's answer to a Session
+    # ended through a refused restore, and writes nothing.
+    case = await ended_through_a_refused_retry_after_a_give_back(
+        database, actor, monkeypatch
+    )
+    before = await database.get_thread(case.thread_id)
+
+    for force in (False, True):
+        with pytest.raises(HTTPException) as refused_delete:
+            await idle.end_or_delete(database, case, permanent=True, force=force)
+
+        assert (refused_delete.value.status_code, refused_delete.value.detail) == (
+            409,
+            ENDED_DURING_A_REFUSAL,
+        )
+        thread = await database.get_thread(case.thread_id)
+        assert thread["status"] == "ended"
+        assert metadata(thread) == metadata(before)
+    case.dependencies.snapshot_service.delete_snapshot.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_an_overdue_restore_pod_that_is_ready_is_not_given_back(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_published(database, actor, monkeypatch)
+    await past_the_restore_start_deadline(database, case)
+    # B became Ready after the last pass gave up waiting.
+    case.cluster.become_ready()
+    owner = WorkspaceOwner.session(case.thread_id)
+    deletes = idle.watch_pod_deletes(case, monkeypatch)
+
+    assert (
+        await case.provisioner.give_back_unstarted_stateless_restore(
+            owner,
+            generation=await generation_of(database, case),
+            runtime_incarnation=case.restore_pod_uid,
+        )
+        == "none"
+    )
+    assert deletes == []
+
+    # The pass the sweeper schedules takes B as it is.
+    case.start()
+    creates = case.cluster.pod_create_calls
+    passes = await end_resume.ensure_passes(case, database, limit=5)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    assert case.cluster.pod_create_calls == creates
+    assert deletes == []
+    workspace = await workspace_of(database, case)
+    assert workspace["_runtime_incarnation"] == case.restore_pod_uid
+    assert "restore_start_timeouts" not in workspace
+    (reservation,) = await restore_reservations(database, case.thread_id)
+    assert reservation["result_kind"] == "settled"
+
+
+@pytest.mark.asyncio
+async def test_an_overdue_restore_pod_running_but_not_ready_is_given_back(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_published(database, actor, monkeypatch)
+    await past_the_restore_start_deadline(database, case)
+    pod = case.cluster.objects["pod"]
+    pod.status.phase = "Running"
+    assert pod.status.pod_ip
+    assert not any(status.ready for status in pod.status.container_statuses)
+
+    assert (
+        await case.provisioner.give_back_unstarted_stateless_restore(
+            WorkspaceOwner.session(case.thread_id),
+            generation=await generation_of(database, case),
+            runtime_incarnation=case.restore_pod_uid,
+        )
+        == "given_back"
+    )
+    assert "pod" not in case.cluster.objects
+
+
+@pytest.mark.asyncio
+async def test_a_given_back_pod_the_reconciler_sweep_hands_off_keeps_its_location(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_published(database, actor, monkeypatch)
+    await past_the_restore_start_deadline(database, case)
+    quiescent = type(
+        database
+    ).managed_repository_workspace_creation_effects_are_quiescent
+    calls = []
+
+    async def not_quiescent_once(store, *args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            return False
+        return await quiescent(store, *args, **kwargs)
+
+    monkeypatch.setattr(
+        type(database),
+        "managed_repository_workspace_creation_effects_are_quiescent",
+        not_quiescent_once,
+    )
+    creates = case.cluster.pod_create_calls
+
+    # The give-back's own hand-off answers "retryable": the creation stays
+    # cancelled, B is still there, nothing is given back yet.
+    passes = await end_resume.ensure_passes(case, database, limit=1)
+    assert passes[-1].outcome != EnsureOutcome.READY
+    assert case.cluster.pod_create_calls == creates
+    assert case.cluster.objects["pod"].metadata.uid == case.restore_pod_uid
+    (reservation,) = await restore_reservations(database, case.thread_id)
+    assert reservation["cancel_requested_at"] is not None
+    assert reservation["settled_at"] is None
+    assert "restore_start_timeouts" not in await workspace_of(database, case)
+
+    # Its lease lapses and the reconciler sweep converts the creation, as it
+    # would for the give-back's own hand-off.
+    # (An expiry stays after the reservation's creation, a schema check.)
+    await database.execute(
+        "UPDATE managed_repository_workspace_creation_reservations "
+        "SET expires_at = created_at + interval '1 millisecond' WHERE id = $1",
+        reservation["id"],
+    )
+    # (The background sweep: the creation reservations first, then the
+    # cleanup records, which deletes B and settles its record.)
+    counts = await case.provisioner.reconcile_pending_workspace_cleanup_intents()
+    assert counts["settled"] == 1
+    handed_off = await cleanup_of(database, case, case.restore_pod_uid)
+    assert handed_off["settled_at"] is not None
+    assert location_of(handed_off) == case.provisioner.workspace_cleanup_location(
+        WorkspaceOwner.session(case.thread_id)
+    )
+    assert "pod" not in case.cluster.objects
+    assert (await workspace_of(database, case))["_runtime_incarnation"] is None
+
+    # A later pass finishes the give-back and asks for the new Pod.
+    passes = await end_resume.ensure_passes(case, database, limit=1)
+    assert case.cluster.pod_create_calls == creates + 1
+    assert case.cluster.objects["pod"].metadata.uid != case.restore_pod_uid
+    workspace = await workspace_of(database, case)
+    assert workspace["restore_start_timeouts"]["count"] == 1
+    assert workspace["restore_start_timeouts"]["last_runtime"] == case.restore_pod_uid
+    case.start()
+    passes = await end_resume.ensure_passes(case, database, limit=5)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    await end_then_delete(database, case, soft_end_first=False)
+
+
+@pytest.mark.asyncio
+async def test_a_restore_pod_in_phase_unknown_is_given_back_once_its_deadline_passed(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_published(database, actor, monkeypatch)
+    owner = WorkspaceOwner.session(case.thread_id)
+    generation = await generation_of(database, case)
+    # Its node was lost: Kubernetes shows B in phase Unknown.
+    case.cluster.objects["pod"].status.phase = "Unknown"
+
+    assert (
+        await case.provisioner.give_back_unstarted_stateless_restore(
+            owner, generation=generation, runtime_incarnation=case.restore_pod_uid
+        )
+        == "none"
+    )
+    assert case.cluster.objects["pod"].metadata.uid == case.restore_pod_uid
+
+    await past_the_restore_start_deadline(database, case)
+
+    assert (
+        await case.provisioner.give_back_unstarted_stateless_restore(
+            owner, generation=generation, runtime_incarnation=case.restore_pod_uid
+        )
+        == "given_back"
+    )
+    workspace = await workspace_of(database, case)
+    assert workspace["restore_start_timeouts"]["last_reason"] == "start_deadline"
+
+
+@pytest.mark.asyncio
+async def test_a_pass_cut_between_the_retirement_and_the_reset_is_finished_by_the_next(
+    database, actor, monkeypatch
+):
+    case = await restore_pod_published(database, actor, monkeypatch)
+    await past_the_restore_start_deadline(database, case)
+    owner = WorkspaceOwner.session(case.thread_id)
+    # The give-back's retirement settled, then the process stopped before its
+    # writer: the record names no Pod and still B's attempted creation.
+    assert await case.provisioner._retire_unstarted_restore_pod(
+        owner, runtime_incarnation=case.restore_pod_uid
+    )
+    workspace = await workspace_of(database, case)
+    assert (workspace["status"], workspace["_runtime_incarnation"]) == ("deleted", None)
+    assert workspace["_runtime_creation"]["attempted"] is True
+    assert "restore_start_timeouts" not in workspace
+    creates = case.cluster.pod_create_calls
+    case.start()
+
+    passes = await end_resume.ensure_passes(case, database, limit=5)
+
+    assert passes[-1].outcome == EnsureOutcome.READY
+    assert case.cluster.pod_create_calls == creates + 1
+    workspace = await workspace_of(database, case)
+    assert workspace["restore_start_timeouts"]["count"] == 1
+    assert workspace["restore_start_timeouts"]["last_runtime"] == case.restore_pod_uid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "in_flight",
+    [
+        "first_restore_pod_pending",
+        "given_back_no_new_pod",
+        "given_back_new_pod_pending",
+    ],
+)
+async def test_a_soft_end_before_the_new_pod_is_ready_waits_as_for_any_restore(
+    database, actor, monkeypatch, in_flight
+):
+    # As for the permanent Delete: the first state is a restore without a
+    # give-back (as before this change).
+    case = await restore_pod_published(database, actor, monkeypatch)
+    if in_flight != "first_restore_pod_pending":
+        await past_the_restore_start_deadline(database, case)
+    if in_flight == "given_back_no_new_pod":
+        assert (
+            await case.provisioner.give_back_unstarted_stateless_restore(
+                WorkspaceOwner.session(case.thread_id),
+                generation=await generation_of(database, case),
+                runtime_incarnation=case.restore_pod_uid,
+            )
+            == "given_back"
+        )
+    elif in_flight == "given_back_new_pod_pending":
+        await end_resume.ensure_passes(case, database, limit=1)
+        assert case.cluster.objects["pod"].metadata.uid != case.restore_pod_uid
+    idle.with_ends_snapshot_service(case)
+
+    with pytest.raises(HTTPException) as waiting:
+        await idle.end_or_delete(database, case, permanent=False, force=True)
+
+    assert (waiting.value.status_code, waiting.value.detail) == (503, NOT_READY)
+    assert (await database.get_thread(case.thread_id))["status"] != "ended"
+
+    case.start()
+    passes = await end_resume.ensure_passes(case, database, limit=5)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    assert await idle.end_or_delete(database, case, permanent=False, force=True) == {
+        "status": "ended"
+    }
 
 
 @pytest.mark.asyncio
