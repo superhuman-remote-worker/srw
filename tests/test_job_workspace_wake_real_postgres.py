@@ -1766,9 +1766,12 @@ async def test_resume_of_a_job_cancelled_while_its_restore_was_held(
     db, monkeypatch, tmp_path, no_dispatcher_error
 ):
     """The hold makes the predicate true whatever the workspace record says,
-    so Resume takes the wake's queue path and resets the hold first. Without
-    the hold the `deleted` record counts for nothing: the next dispatcher
-    pass makes a new workspace and hands the job to its agent."""
+    but nothing is restored from a `deleted` record: once the cleanup sweep
+    has settled the end of its last Pod, Resume asks for a new workspace, as
+    for a job asleep, and resets the hold. Without the hold the `deleted`
+    record counts for nothing: the next dispatcher pass makes a new
+    workspace and hands the job to its agent. A Resume before the sweep:
+    ``test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep``."""
     monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
     w = await released_job(db, monkeypatch)
     terminates_when_deleted(w)
@@ -1805,7 +1808,11 @@ async def test_resume_of_a_job_cancelled_while_its_restore_was_held(
 
     result = await resume_for_a_new_workspace(db, tmp_path, w)
 
-    assert result == {"status": "queued", "message": RETRYING, "job_id": str(w.job_id)}
+    assert result == {
+        "status": "queued",
+        "message": REPROVISIONING,
+        "job_id": str(w.job_id),
+    }
     row = await job_row(db, w.job_id)
     assert row["status"] == "paused"
     assert row["assigned_agent_id"] is None
@@ -1825,6 +1832,152 @@ async def test_resume_of_a_job_cancelled_while_its_restore_was_held(
     assert row["status"] == "processing"
     assert str(row["assigned_agent_id"]) == agent
     assert len(extract.calls) == 1
+
+
+async def resume_refused(db, tmp_path, w):
+    """The real Resume, which refuses: its answer."""
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as refused:
+        await resume_for_a_new_workspace(db, tmp_path, w)
+    return refused.value.status_code, refused.value.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pinned", "stateless"])
+@pytest.mark.parametrize(
+    "state", ["asleep", "asleep-at-the-hold", "held-pod-given-back"]
+)
+async def test_resume_of_a_held_job_cancelled_waits_for_the_cleanup_sweep(
+    db, monkeypatch, tmp_path, no_dispatcher_error, state, lane
+):
+    """Cancel, then Resume before the cleanup sweep has settled the terminal
+    reclaim of the last Pod: a held job gets the answer a job asleep gets,
+    and the refused Resume changes nothing. After the sweep, Resume resets
+    the hold and arms the Git rebuild notice as for the job asleep, and the
+    dispatcher gives the job a new workspace."""
+    monkeypatch.setenv("CONTAINER_RESTORE_MAX_ATTEMPTS", "1")
+    w = await released_job(db, monkeypatch)
+    terminates_when_deleted(w)
+    await db.execute("UPDATE jobs SET execution_lane=$2 WHERE id=$1", w.job_id, lane)
+    monkeypatch.setattr(w.provisioner, "_snapshot_service", w.snapshots)
+    extract = FakeExtract(db, answers=[False])
+    service = suspension_for(db, w, extract)
+    last_pod = w.runtime
+    if state == "held-pod-given-back":
+        assert await wake(db, w, service, inline=True) == WakeResult(
+            WakeState.HELD, EXTRACT_FAILED
+        )
+        await assert_its_pod_was_given_back(db, w)
+        [last_pod] = w.restore.created
+    elif state == "asleep-at-the-hold":
+        # An older hold (a lost or overdue restore Pod) left the job asleep,
+        # its record naming its released Pod.
+        await a_ready_pod_without_the_marker_and_a_held_restore(db, w.job_id)
+    controls = await job_controls_for(
+        db,
+        w,
+        SimpleNamespace(
+            is_available=True, delete_snapshot=AsyncMock(), delete_blob=AsyncMock()
+        ),
+    )
+    assert await controls.cancel(
+        str(w.job_id), job=await db.get_job(str(w.job_id))
+    ) == {"status": "cancelled"}
+    # The job's repository, and the `emptyDir` home of its last Pod: the new
+    # Pod starts empty and the agent is told it clones the repository again.
+    await db.execute("UPDATE jobs SET repo_name='repo' WHERE id=$1", w.job_id)
+    await write_past_the_guards(
+        db,
+        "UPDATE jobs SET context=jsonb_set(context,"
+        "'{_workspace_binding,backing_id}',to_jsonb($2::text)) WHERE id=$1",
+        w.job_id,
+        f"k8s-pod:srw:{last_pod}",
+    )
+    cancelled = await job_row(db, w.job_id)
+    gone = cancelled["context"]["workspace_container"]
+    assert (gone["status"], gone["_runtime_incarnation"]) == ("deleted", last_pod)
+    hold = cancelled["context"].get("workspace_restore")
+    if state == "asleep":
+        assert hold is None
+    else:
+        assert (hold["held"], hold["attempts"]) == (True, 1)
+        assert job_workspace_needs_wake(cancelled) is True
+
+    # Before the sweep: refused as for a job asleep, and nothing is written.
+    assert await resume_refused(db, tmp_path, w) == (
+        409,
+        {
+            "code": "job_state_conflict",
+            "message": (
+                "The Job's workspace changed while this request ran. Reload the "
+                "Job and try again."
+            ),
+        },
+    )
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "cancelled"
+    assert row["assigned_agent_id"] is None
+    assert row["context"] == cancelled["context"]
+    assert w.restore.created == ([] if state != "held-pod-given-back" else [last_pod])
+    if lane == "stateless":
+        assert await worker_unit(db, w) is None
+
+    await w.provisioner.reconcile_pending_workspace_cleanup_intents()
+
+    result = await resume_for_a_new_workspace(db, tmp_path, w)
+
+    assert result == {
+        "status": "queued",
+        "message": REPROVISIONING,
+        "job_id": str(w.job_id),
+    }
+    row = await job_row(db, w.job_id)
+    assert row["status"] == "paused"
+    assert row["assigned_agent_id"] is None
+    assert row["context"]["workspace_container"] == gone
+    # The hold is reset, and the Git rebuild notice is armed as for the job
+    # asleep.
+    restore = row["context"]["workspace_restore"]
+    assert (restore["held"], restore["held_at"], restore["attempts"]) == (
+        False,
+        None,
+        0,
+    )
+    assert (restore["source"], restore["notice_pending"]) == ("git", True)
+    assert job_workspace_needs_wake(row) is False
+    # The repository has no managed repository authority here, which the
+    # dispatcher's claim asks for.
+    await db.execute("UPDATE jobs SET repo_name=NULL WHERE id=$1", w.job_id)
+
+    monkeypatch.delenv("CONTAINER_STARTUP_STAGE_AUTHORITY_ENABLED", raising=False)
+    if lane == "stateless":
+        # The worker batch stays closed until the dispatcher has given the
+        # job its new workspace and admitted it.
+        assert (await worker_unit(db, w))["state"] == "done"
+        w.provisioner._core_api.patch_namespaced_pod.side_effect = None
+        w.restore = restorable(w, monkeypatch)
+        before = await creation_reservations(db, w)
+        row = await admit_and_claim_the_stateless_job(db, w, service, monkeypatch)
+        made = [
+            (kind, runtime)
+            for _id, kind, runtime in await creation_reservations(db, w)
+            if (_id, kind, runtime) not in before
+        ]
+        created = w.restore.created
+    else:
+        made, created, agent = await one_dispatcher_pass(db, w, service, monkeypatch)
+
+    [fresh] = created
+    assert made == [("create", fresh)]
+    row = await job_row(db, w.job_id)
+    workspace = row["context"]["workspace_container"]
+    assert (workspace["status"], workspace["_runtime_incarnation"]) == ("ready", fresh)
+    assert MARKER not in workspace
+    assert row["status"] == "processing"
+    if lane == "pinned":
+        assert str(row["assigned_agent_id"]) == agent
+    assert len(extract.calls) == (1 if state == "held-pod-given-back" else 0)
 
 
 @pytest.mark.asyncio
