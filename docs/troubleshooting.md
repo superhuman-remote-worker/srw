@@ -70,6 +70,57 @@ kubectl -n srw delete pvc srw-workspace
 
 With `ReadWriteOnce`, workspace pods run on one node at a time.
 
+## Volumes stay Released after their claims are deleted
+
+**Symptom.** On K3s, `kubectl get pv` lists `local-path` volumes as `Released`
+that no claim uses any more; with `workspace.pvcEnabled: true`, one for every
+finished job. Their folders stay on the disk. `kube-system` shows
+`helper-pod-delete-pvc-…` pods in `Error`, and the provisioner's log repeats
+`create process timeout after 120 seconds`:
+
+```bash
+kubectl get pv | grep -c Released
+kubectl -n kube-system logs deploy/local-path-provisioner | grep -c 'timeout after'
+```
+
+**Cause.** SELinux. A pod that mounts a volume leaves its own SELinux
+categories on the volume's folder. On an SELinux host, K3s releases without
+the fix (in the 1.36 line, those before `v1.36.6+k3s1`) start the
+provisioner's delete helper without the level that lets it open such a
+folder, so the delete fails without a message and is retried for good. SRW
+has deleted the claims; the volumes and their files stay.
+
+**Fix.** Upgrade K3s to a release with the fix
+([Prepare a shared Linux host for SRW on K3s](k3s-host-preparation.md#configure-k3s-before-its-first-start)
+names the minimum). Run the K3s installer again with the new version and the
+same arguments as at the first installation: `systemctl cat k3s` shows them
+after `server` in `ExecStart`, and the installer writes the service anew from
+them. With the default SQLite datastore, copy the database while K3s is
+stopped; with it and the old binary you can go back:
+
+```bash
+curl -fsSL https://get.k3s.io -o k3s-install.sh
+sudo cp -a /usr/local/bin/k3s ~/k3s-before-upgrade
+sudo env INSTALL_K3S_VERSION=v1.36.7+k3s1 INSTALL_K3S_SKIP_START=true \
+  sh k3s-install.sh server --write-kubeconfig-mode 600   # your arguments
+sudo systemctl stop k3s
+sudo cp -a /var/lib/rancher/k3s/server/db ~/k3s-db-before-upgrade
+sudo systemctl start k3s
+kubectl get nodes
+```
+
+Pods keep running while K3s restarts. At its start K3s writes its fixed
+`local-path` manifest; this shows `level: s0-s0:c0.c1023`:
+
+```bash
+kubectl -n kube-system get configmap local-path-config -o jsonpath='{.data.helperPod\.yaml}'
+```
+
+The provisioner then deletes the leftover volumes and their files by itself.
+Their data is gone, as the deleted claims asked for. Watch the count of
+`Released` volumes fall. Editing `local-path-config` by hand does not last:
+K3s writes its own manifest again at every start.
+
 ## Jobs stay in `created` and nothing is dispatched
 
 **Symptom.** New jobs stay in `created` although agents and workspaces are

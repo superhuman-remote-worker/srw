@@ -120,13 +120,18 @@ Check for conflicts with the default pod/service ranges `10.42.0.0/16` and
 necessary; use those ranges in every firewall/routing check below. See the
 [K3s server options](https://docs.k3s.io/cli/server) for these settings.
 
-Download the installer and select an explicit version. The following versions
-were used in SRW's September 2026 installation validation; select a supported
-version for a later deployment instead of silently following the stable channel:
+Download the installer and select an explicit version instead of silently
+following the stable channel. On an SELinux host, use `v1.36.6+k3s1` or a later
+1.36 release: earlier ones cannot delete a `local-path` volume that a pod has
+mounted, so every deleted claim leaves its volume and its files on the disk
+([K3s issue 14508](https://github.com/k3s-io/k3s/issues/14508)). In another
+release line, its release notes must list "Fix local-path PV deletion with
+SELinux enforcing". The check in [Start and verify the host](#start-and-verify-the-host)
+shows whether deletes work.
 
 ```bash
 curl -fsSL https://get.k3s.io -o k3s-install.sh
-sudo env INSTALL_K3S_VERSION="${K3S_VERSION:-v1.36.4+k3s1}" \
+sudo env INSTALL_K3S_VERSION="${K3S_VERSION:-v1.36.7+k3s1}" \
   INSTALL_K3S_SKIP_START=true sh k3s-install.sh server
 ```
 
@@ -253,6 +258,52 @@ Check the resulting PV's `spec.local.path` (or `spec.hostPath.path`) lies under
 disk-backed `emptyDir` write and inspect its kubelet path too. Delete only the
 disposable test resources after inspection. A PVC with WaitForFirstConsumer
 will remain Pending until a pod consumes it.
+
+Then check that a deleted claim takes its volume with it. Run a pod that writes
+into a disposable claim, delete both, and look again a minute later:
+
+```bash
+kubectl create namespace srw-volume-check
+kubectl -n srw-volume-check apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: check
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Mi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: check
+spec:
+  restartPolicy: Never
+  containers:
+    - name: check
+      image: rancher/mirrored-library-busybox:1.38.0
+      command: [sh, -c, "echo ok > /data/check"]
+      volumeMounts:
+        - name: data
+          mountPath: /data
+  volumes:
+    - name: data
+      persistentVolumeClaim:
+        claimName: check
+EOF
+kubectl -n srw-volume-check wait --for=jsonpath='{.status.phase}'=Succeeded pod/check --timeout=120s
+PV=$(kubectl -n srw-volume-check get pvc check -o jsonpath='{.spec.volumeName}')
+kubectl delete namespace srw-volume-check
+sleep 60
+kubectl get pv "$PV"                 # expected: NotFound
+sudo ls -d /data/srw/volumes/"$PV"_* # expected: No such file or directory
+```
+
+If the volume is still listed as `Released`, K3s cannot delete it: see
+[Volumes stay Released after their claims are deleted](troubleshooting.md#volumes-stay-released-after-their-claims-are-deleted).
 
 ### Multiple interfaces and policy routing
 
