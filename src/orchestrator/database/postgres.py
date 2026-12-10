@@ -470,16 +470,36 @@ def restore_refusal_pause_seconds(given_back: int) -> int:
 # it was ready, for one released Pod (``replaces_uid``).
 _RESTORE_START_TIMEOUTS_KEY = "restore_start_timeouts"
 
-# A cleanup record ``i`` that is the settled, source-keeping deletion of a
-# restore Pod given back before its restore ran: a restore created the Pod,
-# the give-back cancelled that creation (``aborted``, deleted, storage kept,
-# the restore still required) and handed it to this record, whose lineage
-# names the creation and whose generation is the creation's own; the Pod
-# reached process zero and its restore work never completed ``ready``. Of
-# any generation of the owner (ruling P2-R19): such a Pod held no state of
-# the Session, and End then Resume asks for a new generation over the same
-# source. $1 is the owner (a thread).
-_GIVEN_BACK_RESTORE_POD_DELETION_SQL = """(
+# The creation reservation a cleanup record ``i`` was handed off from, by its
+# number: ``lifecycle_fingerprint.cancelled_creation_generation``, written
+# only by ``convert_cancelled_workspace_creation_to_cleanup_intent`` (the
+# reservation's ``reservation_generation``, a JSON number). A bigint, so that
+# a comparison with ``reservation_generation`` uses the reservations' unique
+# index on that column (ruling P2-R24). A value that is absent, or not a
+# positive whole number of at most 18 digits (always within bigint), gives
+# NULL: no match, never an error.
+_CANCELLED_CREATION_GENERATION_SQL = (
+    "CASE WHEN (i.lifecycle_fingerprint ->> 'cancelled_creation_generation') "
+    "~ '^[1-9][0-9]{0,17}$' "
+    "THEN (i.lifecycle_fingerprint ->> 'cancelled_creation_generation')::bigint "
+    "END"
+)
+
+
+def given_back_restore_pod_deletion_sql(owner: str = "$1") -> str:
+    """Whether a cleanup record ``i`` is the settled, source-keeping deletion
+    of a restore Pod given back before its restore ran, as SQL.
+
+    A restore created the Pod, the give-back cancelled that creation
+    (``aborted``, deleted, storage kept, the restore still required) and
+    handed it to this record, whose lineage names the creation and whose
+    generation is the creation's own; the Pod reached process zero and its
+    restore work never completed ``ready``. Of any generation of the owner
+    (ruling P2-R19): such a Pod held no state of the Session, and End then
+    Resume asks for a new generation over the same source. ``owner`` is the
+    SQL that names the owner (a thread): ``$1`` by default.
+    """
+    return f"""(
     i.target_disposition = 'deleted'
     AND i.resource_policy = 'preserve'
     AND i.reclaim_shared_resources IS FALSE
@@ -492,10 +512,9 @@ _GIVEN_BACK_RESTORE_POD_DELETION_SQL = """(
     AND i.pod_uid = i.runtime_incarnation
     AND EXISTS (
         SELECT 1 FROM managed_repository_workspace_creation_reservations r
-         WHERE r.owner_kind = 'thread' AND r.owner_id = $1
+         WHERE r.owner_kind = 'thread' AND r.owner_id = {owner}
            AND r.scope = 'workspace_container'
-           AND r.reservation_generation::text
-               = i.lifecycle_fingerprint ->> 'cancelled_creation_generation'
+           AND r.reservation_generation = {_CANCELLED_CREATION_GENERATION_SQL}
            AND r.operation_kind = 'restore'
            AND r.thread_runtime_generation = i.thread_runtime_generation
            AND r.runtime_incarnation = i.runtime_incarnation
@@ -507,10 +526,14 @@ _GIVEN_BACK_RESTORE_POD_DELETION_SQL = """(
            AND r.restore_work_result_kind IS DISTINCT FROM 'ready')
     AND EXISTS (
         SELECT 1 FROM managed_repository_process_zero_receipts z
-         WHERE z.owner_kind = 'thread' AND z.owner_id = $1
+         WHERE z.owner_kind = 'thread' AND z.owner_id = {owner}
            AND z.scope = 'workspace_container' AND z.provisioner = 'k8s'
            AND z.runtime_incarnation = i.runtime_incarnation::text)
 )"""
+
+
+# The given-back shape with the owner as $1.
+_GIVEN_BACK_RESTORE_POD_DELETION_SQL = given_back_restore_pod_deletion_sql()
 
 
 def restore_start_clock_sql(alias: str = "") -> str:
@@ -25532,9 +25555,9 @@ class PostgresDB:
             "SELECT EXISTS (SELECT 1 FROM managed_repository_workspace_cleanup_intents i "
             "JOIN managed_repository_workspace_creation_reservations r "
             "ON r.owner_kind='thread' AND r.owner_id=i.owner_id "
-            "AND r.scope='workspace_container' AND r.reservation_generation::text "
-            "= i.lifecycle_fingerprint ->> 'cancelled_creation_generation' "
-            "WHERE i.owner_kind='thread' AND i.owner_id=$1 "
+            "AND r.scope='workspace_container' AND r.reservation_generation = "
+            + _CANCELLED_CREATION_GENERATION_SQL
+            + " WHERE i.owner_kind='thread' AND i.owner_id=$1 "
             "AND i.scope='workspace_container' AND i.intent_generation > $2 "
             "AND r.created_at <= $3)",
             thread_uuid,

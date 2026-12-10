@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import io
+import logging
 import os
 import shutil
 import subprocess
@@ -1383,6 +1384,53 @@ async def test_failed_recapture_keeps_an_available_snapshot() -> None:
         "checksum_sha256": "abc",
         "last_capture_error": "SSH tar/zstd failed (rc=255)",
     }
+
+
+class _GoneRecord(_SnapshotRecord):
+    """A record whose row is gone: no merge lands (``PostgresDB`` answers
+    False)."""
+
+    def _merge(self, table: str, updates: dict) -> bool:
+        self.writes.append(
+            SimpleNamespace(
+                kind="merge",
+                table=table,
+                token=None,
+                updates=dict(updates),
+                landed=False,
+            )
+        )
+        return False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previously_available", [False, True])
+async def test_a_failure_write_without_a_token_reports_what_it_wrote(
+    previously_available, caplog
+) -> None:
+    caplog.set_level(logging.WARNING)
+    gone = SnapshotService()
+    gone._db = _GoneRecord()
+
+    assert (
+        await gone._record_capture_failure(
+            "job-gone", "boom", previously_available=previously_available
+        )
+        is False
+    )
+    assert [write.landed for write in gone._db.writes] == [False]
+    # Nothing was written, so nothing says an earlier snapshot was kept.
+    assert "keeping it" not in caplog.text
+
+    landed = SnapshotService()
+    landed._db = _SnapshotRecord()
+    assert (
+        await landed._record_capture_failure(
+            "job-here", "boom", previously_available=previously_available
+        )
+        is True
+    )
+    assert [write.landed for write in landed._db.writes] == [True]
 
 
 @pytest.mark.asyncio

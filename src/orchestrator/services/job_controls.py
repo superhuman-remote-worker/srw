@@ -1743,7 +1743,8 @@ class JobControlOperations:
                 if reset_held_restore:
                     # A dispatcher pass that finds the job queued before this
                     # reset answers HELD and leaves it queued; the kick below
-                    # starts the pass that gives it its new workspace.
+                    # only signals the dispatcher, whose next pass picks the
+                    # job up and gives it its new workspace.
                     await reset_restore_hold(self.dependencies.store, job_id=job_id)
                 self.dependencies.logger.info(
                     f"Queued job {job_id} for auto-dispatch (previous status: "

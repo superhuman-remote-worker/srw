@@ -15,8 +15,11 @@ Kubernetes, the snapshot store and the SSH-bearing stages are fakes, as in
 """
 
 import json
+from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 import logging
+from unittest.mock import MagicMock
 from uuid import UUID
 
 import pytest
@@ -35,6 +38,10 @@ from tests import test_stateless_refused_creation_end_real_postgres as refused
 from tests import (
     test_stateless_idle_release_refused_restore_real_postgres as refused_restore,
 )
+from tests import (
+    test_stateless_refused_restore_background_drive_real_postgres as background_drive,
+)
+from tests import test_stateless_refused_restore_give_back_real_postgres as refusals
 from tests.test_stateless_idle_release_refused_restore_real_postgres import (
     ENDED_DURING_A_REFUSAL,
     NOT_READY,
@@ -1270,3 +1277,366 @@ async def test_overdue_restore_sessions_are_listed_once_their_deadline_passed(
         == "given_back"
     )
     assert await listed() == []
+
+
+# The attention sweeper's list of overdue restores: the newest first (ruling
+# P2-R22), the retired stage of a give-back (ruling P2-R23), and the per-pass
+# limit it shares with the refused restores' drive.
+
+
+async def overdue_ids(database, *, limit=10):
+    """The sweeper's list of Sessions whose restore Pod did not start in time."""
+    async with database.acquire() as conn:
+        return await session_attention.overdue_stateless_restore_session_ids(
+            conn,
+            limit=limit,
+            deadline_seconds=container_restore_start_deadline_seconds(),
+        )
+
+
+async def overdue_by(database, case, seconds):
+    """B's open restore reservation began its writes and issued B's creation
+    one deadline and ``seconds`` ago: B has been overdue for ``seconds``."""
+    (*_, reservation) = await restore_reservations(database, case.thread_id)
+    assert str(reservation["runtime_incarnation"]) == case.restore_pod_uid
+    assert reservation["settled_at"] is None
+    deadline = container_restore_start_deadline_seconds()
+    await age_the_first_write(database, reservation["id"], deadline + seconds)
+    await age_the_pod_issue(database, reservation["id"], deadline + seconds)
+
+
+async def one_sweeper_pass(database, monkeypatch, schedule, *, limit=None):
+    """One pass of the attention sweeper, with the idle release switched off
+    (both restore drives run whatever it says) and the per-pass limit
+    ``limit`` (the default, 3, when None)."""
+    monkeypatch.setenv("CONTAINER_IDLE_RELEASE_ENABLED", "false")
+    if limit is None:
+        monkeypatch.delenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", raising=False)
+    else:
+        monkeypatch.setenv("CONTAINER_IDLE_RELEASE_MAX_PER_TICK", str(limit))
+    await background_drive.one_sweeper_pass(
+        background_drive.attention(database, schedule, release=MagicMock())
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_session_overdue_later_is_driven_before_older_ones_that_stay_overdue(
+    database, actor, monkeypatch
+):
+    # Three Sessions overdue for most of an hour whose drives did not take
+    # their Pods away: a Pod Kubernetes shows Ready that the ensure then
+    # refuses (SSH, attestation) is never given back, and its reservation
+    # stays open and bound with the same clock. One more became overdue a
+    # minute ago.
+    stuck = [
+        await restore_pod_published(database, actor, monkeypatch) for _ in range(3)
+    ]
+    for case, seconds in zip(stuck, (3600, 3000, 2400)):
+        await overdue_by(database, case, seconds)
+    later = await restore_pod_published(database, actor, monkeypatch)
+    await overdue_by(database, later, 60)
+    oldest, middle, newest = (case.thread_id for case in stuck)
+
+    # The newest clock first.
+    assert await overdue_ids(database) == [later.thread_id, newest, middle, oldest]
+    assert await overdue_ids(database, limit=3) == [later.thread_id, newest, middle]
+
+    # A pass with the default per-pass limit (3) drives the later one.
+    scheduled = []
+    await one_sweeper_pass(database, monkeypatch, scheduled.append)
+    assert scheduled == [later.thread_id, newest, middle]
+
+
+@pytest.mark.asyncio
+async def test_the_refused_and_the_overdue_drives_share_the_per_pass_limit(
+    database, actor, monkeypatch
+):
+    refused_cases = [
+        await refused_restore.restore_pod_refused(database, actor, monkeypatch)
+        for _ in range(2)
+    ]
+    for case, seconds in zip(refused_cases, (100, 40)):
+        await refusals.age_refusal(database, case.thread_id, seconds)
+    overdue_cases = [
+        await restore_pod_published(database, actor, monkeypatch) for _ in range(2)
+    ]
+    for case, seconds in zip(overdue_cases, (600, 60)):
+        await overdue_by(database, case, seconds)
+    first_refused, second_refused = (case.thread_id for case in refused_cases)
+    older_overdue, newer_overdue = (case.thread_id for case in overdue_cases)
+
+    async def one_pass(limit):
+        scheduled = []
+        await one_sweeper_pass(database, monkeypatch, scheduled.append, limit=limit)
+        return scheduled
+
+    # The refused restores' drive goes first, the oldest refusal first; the
+    # overdue drive takes what is left of the limit, the newest clock first.
+    # Together they never schedule more than the limit.
+    assert await one_pass(3) == [first_refused, second_refused, newer_overdue]
+    assert await one_pass(2) == [first_refused, second_refused]
+    assert await one_pass(1) == [first_refused]
+    assert await one_pass(5) == [
+        first_refused,
+        second_refused,
+        newer_overdue,
+        older_overdue,
+    ]
+
+
+def pod_deletes_wait_for_their_node(case, monkeypatch):
+    """B runs, not Ready (its container started), so its process zero is
+    proven only once it is gone; Kubernetes accepts its delete but the node
+    does not confirm it: B stays, terminating, until ``confirm()`` is
+    called. The retirement's wait for B's absence is short."""
+    pod = case.cluster.objects["pod"]
+    assert pod.metadata.uid == case.restore_pod_uid
+    pod.status.phase = "Running"
+    for status in pod.status.container_statuses:
+        status.ready = False
+        status.started = True
+        status.state = SimpleNamespace(
+            waiting=None, running=SimpleNamespace(), terminated=None
+        )
+    delete = case.cluster.delete_namespaced_pod
+    switch = {"confirmed": False}
+
+    def accepted_but_not_confirmed(*, name, body=None, **kwargs):
+        if switch["confirmed"]:
+            return delete(name=name, body=body, **kwargs)
+        pod = case.cluster._read("pod", name)
+        pod.metadata.deletion_timestamp = datetime.now(timezone.utc)
+
+    monkeypatch.setattr(
+        case.cluster, "delete_namespaced_pod", accepted_but_not_confirmed
+    )
+    monkeypatch.setattr(
+        case.provisioner,
+        "delete_workspace_with_outcome",
+        partial(
+            case.provisioner.delete_workspace_with_outcome,
+            exact_absence_timeout_seconds=1.0,
+        ),
+    )
+
+    def confirm():
+        switch["confirmed"] = True
+
+    return confirm
+
+
+def hand_off_retryable_once(database, monkeypatch):
+    """The give-back's hand-off of B answers "retryable" once: the first
+    quiescence check of the cancelled creation answers False."""
+    quiescent = type(
+        database
+    ).managed_repository_workspace_creation_effects_are_quiescent
+    calls = []
+
+    async def not_quiescent_once(store, *args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            return False
+        return await quiescent(store, *args, **kwargs)
+
+    monkeypatch.setattr(
+        type(database),
+        "managed_repository_workspace_creation_effects_are_quiescent",
+        not_quiescent_once,
+    )
+
+
+def assert_in_the_retired_stage(workspace, case):
+    """B's retirement settled, nothing finished the give-back: the record
+    names no Pod and still B's attempted creation, with no count."""
+    assert (workspace["status"], workspace["_runtime_incarnation"]) == ("deleted", None)
+    assert workspace["_runtime_creation"]["attempted"] is True
+    assert workspace["_runtime_creation"]["replaces_uid"] == case.pod_uid
+    assert "restore_start_timeouts" not in workspace
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "left_in_flight",
+    ["retirement_outlasts_the_pass", "hand_off_retryable"],
+)
+async def test_a_give_back_the_clean_up_sweep_settled_is_finished_by_the_sweeper(
+    database, actor, monkeypatch, caplog, left_in_flight
+):
+    caplog.set_level(logging.INFO)
+    case = await restore_pod_published(database, actor, monkeypatch)
+    await past_the_restore_start_deadline(database, case)
+    creates = case.cluster.pod_create_calls
+    if left_in_flight == "retirement_outlasts_the_pass":
+        confirm = pod_deletes_wait_for_their_node(case, monkeypatch)
+        passes = await end_resume.ensure_passes(case, database, limit=1)
+        assert passes[-1].outcome == EnsureOutcome.PENDING
+        # The retiring stage: B's creation handed to a deletion that has not
+        # settled, the record still naming B. Not named: an ensure there
+        # answers workspace_status_unavailable.
+        workspace = await workspace_of(database, case)
+        assert workspace["status"] == "retiring_process_zero"
+        assert workspace["_runtime_incarnation"] == case.restore_pod_uid
+        assert (await cleanup_of(database, case, case.restore_pod_uid))[
+            "settled_at"
+        ] is None
+        assert case.cluster.objects["pod"].metadata.deletion_timestamp is not None
+        assert await overdue_ids(database) == []
+        confirm()
+    else:
+        hand_off_retryable_once(database, monkeypatch)
+        passes = await end_resume.ensure_passes(case, database, limit=1)
+        assert passes[-1].outcome != EnsureOutcome.READY
+        (reservation,) = await restore_reservations(database, case.thread_id)
+        assert reservation["cancel_requested_at"] is not None
+        assert reservation["settled_at"] is None
+        # Its lease lapses (an expiry stays after the reservation's creation,
+        # a schema check).
+        await database.execute(
+            "UPDATE managed_repository_workspace_creation_reservations "
+            "SET expires_at = created_at + interval '1 millisecond' WHERE id = $1",
+            reservation["id"],
+        )
+    assert case.cluster.pod_create_calls == creates
+
+    # The clean-up sweep (every tick, no switch) settles B's deletion.
+    counts = await case.provisioner.reconcile_pending_workspace_cleanup_intents()
+    assert counts["settled"] == 1
+    assert "pod" not in case.cluster.objects
+    assert_in_the_retired_stage(await workspace_of(database, case), case)
+
+    # The retired stage is named, and one sweeper pass schedules its ensure.
+    assert await overdue_ids(database) == [case.thread_id]
+    background = background_drive.Background(database, case)
+    await one_sweeper_pass(database, monkeypatch, background.schedule)
+    assert background.scheduled == [case.thread_id]
+    await background.finished()
+
+    # That ensure finished the give-back and asked for the new Pod.
+    assert case.cluster.pod_create_calls == creates + 1
+    new_pod = case.cluster.objects["pod"].metadata.uid
+    assert new_pod != case.restore_pod_uid
+    workspace = await workspace_of(database, case)
+    assert workspace["_runtime_incarnation"] == new_pod
+    timeouts = workspace["restore_start_timeouts"]
+    assert (
+        timeouts["replaces_uid"],
+        timeouts["count"],
+        timeouts["last_runtime"],
+        timeouts["last_reason"],
+    ) == (case.pod_uid, 1, case.restore_pod_uid, "start_deadline")
+    assert given_back_lines(caplog) == [
+        (logging.WARNING, case.restore_pod_uid, "start_deadline")
+    ]
+    # Completed: not named any more.
+    assert await overdue_ids(database) == []
+    case.start()
+    passes = await end_resume.ensure_passes(case, database, limit=5)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    case.suspension._extract_snapshot.assert_awaited_once()
+
+
+async def in_the_retired_stage(database, actor, monkeypatch):
+    """B overdue; its retirement settled (by the give-back's pass or the
+    clean-up sweep), then nothing finished the give-back."""
+    case = await restore_pod_published(database, actor, monkeypatch)
+    await past_the_restore_start_deadline(database, case)
+    assert await case.provisioner._retire_unstarted_restore_pod(
+        WorkspaceOwner.session(case.thread_id), runtime_incarnation=case.restore_pod_uid
+    )
+    assert_in_the_retired_stage(await workspace_of(database, case), case)
+    return case
+
+
+@pytest.mark.asyncio
+async def test_a_completed_give_back_is_not_named_by_the_sweeper(
+    database, actor, monkeypatch
+):
+    case = await in_the_retired_stage(database, actor, monkeypatch)
+    assert await overdue_ids(database) == [case.thread_id]
+
+    # The give-back completes without a new Pod yet (the creation is reset
+    # for A, not attempted): not named.
+    assert (
+        await case.provisioner.give_back_unstarted_stateless_restore(
+            WorkspaceOwner.session(case.thread_id),
+            generation=await generation_of(database, case),
+            runtime_incarnation=None,
+        )
+        == "given_back"
+    )
+    assert_reset_for_the_released_pod(
+        await workspace_of(database, case), case, await generation_of(database, case)
+    )
+    assert await overdue_ids(database) == []
+
+    # The new Pod asked for and not Ready yet (a new reservation, open, within
+    # its deadline): not named.
+    passes = await end_resume.ensure_passes(case, database, limit=1)
+    assert passes[-1].outcome == EnsureOutcome.PENDING
+    assert case.cluster.objects["pod"].metadata.uid != case.restore_pod_uid
+    assert await overdue_ids(database) == []
+
+
+@pytest.mark.asyncio
+async def test_no_session_is_named_by_both_restore_drives(database, actor, monkeypatch):
+    published = await restore_pod_published(database, actor, monkeypatch)
+    await past_the_restore_start_deadline(database, published)
+    retired = await in_the_retired_stage(database, actor, monkeypatch)
+    # B given back, then the retry's Pod refused by the cluster, long ago.
+    refused_retry = await restore_pod_published(database, actor, monkeypatch)
+    await past_the_restore_start_deadline(database, refused_retry)
+    refuse_every_create(refused_retry, monkeypatch)
+    await end_resume.ensure_passes(refused_retry, database, limit=1)
+    workspace = await workspace_of(database, refused_retry)
+    assert workspace["restore_start_timeouts"]["count"] == 1
+    assert workspace["_runtime_creation"]["attempted"] is True
+    await refusals.age_refusal(database, refused_retry.thread_id, 600)
+
+    overdue = await overdue_ids(database)
+    refused_list = await background_drive.refused_ids(database)
+
+    assert sorted(overdue) == sorted([published.thread_id, retired.thread_id])
+    assert refused_list == [refused_retry.thread_id]
+    assert set(overdue).isdisjoint(refused_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("permanent", "force"),
+    [(False, True), (True, False), (True, True)],
+    ids=["soft_end", "delete", "forced_delete"],
+)
+async def test_an_end_or_delete_in_the_retired_stage_waits_as_for_any_restore(
+    database, actor, monkeypatch, permanent, force
+):
+    # End and permanent Delete run an ensure first: it finishes the give-back
+    # and asks for the new Pod, and the request then answers as for any
+    # restore in flight. Nothing strands the Session: once the new Pod is
+    # Ready it is ended and deleted.
+    case = await in_the_retired_stage(database, actor, monkeypatch)
+    creates = case.cluster.pod_create_calls
+    idle.with_ends_snapshot_service(case)
+    idle_protocol.with_deletable_snapshots(case)
+
+    with pytest.raises(HTTPException) as waiting:
+        await idle.end_or_delete(database, case, permanent=permanent, force=force)
+
+    assert (waiting.value.status_code, waiting.value.detail) == (503, NOT_READY)
+    thread = await database.get_thread(case.thread_id)
+    assert thread["status"] == "created"
+    workspace = metadata(thread)["workspace_container"]
+    assert case.cluster.pod_create_calls == creates + 1
+    new_pod = case.cluster.objects["pod"].metadata.uid
+    assert workspace["_runtime_incarnation"] == new_pod != case.restore_pod_uid
+    assert (
+        workspace["restore_start_timeouts"]["count"],
+        workspace["restore_start_timeouts"]["last_runtime"],
+    ) == (1, case.restore_pod_uid)
+    case.dependencies.snapshot_service.delete_snapshot.assert_not_awaited()
+
+    case.start()
+    passes = await end_resume.ensure_passes(case, database, limit=5)
+    assert passes[-1].outcome == EnsureOutcome.READY
+    assert case.cluster.pod_create_calls == creates + 1
+    await end_then_delete(database, case, soft_end_first=not permanent)

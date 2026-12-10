@@ -873,3 +873,96 @@ async def test_a_given_back_deletion_of_an_earlier_generation_is_looked_past_aft
         assert predecessor["id"] == case.clear_intent["id"]
     else:
         assert predecessor is None
+
+
+@pytest.mark.asyncio
+async def test_the_given_back_shape_compares_its_creation_as_a_number_and_never_raises(
+    database, actor, monkeypatch
+):
+    # Ruling P2-R24: the given-back shape names the creation reservation it
+    # was handed off from by number, so the reservations' unique index on
+    # that number serves the join; a value that is not a whole number within
+    # bigint is no match, never an error under the reads' FOR UPDATE.
+    from orchestrator.database.postgres import _GIVEN_BACK_RESTORE_POD_DELETION_SQL
+
+    case = await given_back(database, actor, monkeypatch)
+    record = case.retired_intent
+    fingerprint = json.loads(record["lifecycle_fingerprint"])
+    generation = fingerprint["cancelled_creation_generation"]
+    assert type(generation) is int
+
+    async def is_given_back(changed):
+        # The production shape on B's deletion with its fingerprint changed:
+        # a row of the table's type, nothing written.
+        return await database.fetchval(
+            "SELECT "
+            + _GIVEN_BACK_RESTORE_POD_DELETION_SQL
+            + " FROM jsonb_populate_record("
+            "NULL::managed_repository_workspace_cleanup_intents, "
+            "(SELECT to_jsonb(x) FROM managed_repository_workspace_cleanup_intents x "
+            "WHERE x.id = $2) || jsonb_build_object('lifecycle_fingerprint', $3::jsonb)"
+            ") i",
+            UUID(case.thread_id),
+            record["id"],
+            json.dumps(changed),
+        )
+
+    assert await is_given_back(fingerprint) is True
+    assert (
+        await is_given_back(
+            {**fingerprint, "cancelled_creation_generation": str(generation)}
+        )
+        is True
+    )
+    for value in (
+        None,
+        "",
+        "abc",
+        "1e3",
+        "-1",
+        f"0{generation}",
+        generation + 0.5,
+        "9" * 19,
+        "9" * 40,
+        int("9" * 40),
+        True,
+        [generation],
+        {"generation": generation},
+    ):
+        assert (
+            await is_given_back({**fingerprint, "cancelled_creation_generation": value})
+            is False
+        ), value
+    without = {
+        key: value
+        for key, value in fingerprint.items()
+        if key != "cancelled_creation_generation"
+    }
+    assert await is_given_back(without) is False
+    assert await is_given_back([generation]) is False
+
+    # The reads themselves: B's deletion carrying a value that is no number
+    # is not looked past, so the predecessor read refuses, and nothing raises.
+    for value in ("abc", int("9" * 40)):
+        await database.execute(
+            "UPDATE managed_repository_workspace_cleanup_intents "
+            "SET lifecycle_fingerprint = $2::jsonb WHERE id = $1",
+            record["id"],
+            json.dumps({**fingerprint, "cancelled_creation_generation": value}),
+        )
+        assert (
+            await database.get_stateless_thread_workspace_restore_predecessor(
+                case.thread_id, generation=case.generation
+            )
+            is None
+        )
+    await database.execute(
+        "UPDATE managed_repository_workspace_cleanup_intents "
+        "SET lifecycle_fingerprint = $2::jsonb WHERE id = $1",
+        record["id"],
+        json.dumps(fingerprint),
+    )
+    predecessor = await database.get_stateless_thread_workspace_restore_predecessor(
+        case.thread_id, generation=case.generation
+    )
+    assert predecessor["id"] == case.suspension_intent["id"]

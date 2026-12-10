@@ -3155,8 +3155,9 @@ class SnapshotService:
         the record of whoever took over (a delete, for example). Without a
         token it is the merge, as before.
 
-        Returns whether the record was written: True without a token (the
-        merge logs its own errors), the keyed write's answer with one.
+        Returns whether the record was written: the merge's answer without a
+        token (``_set_snapshot_context``, which logs its own errors), the
+        keyed write's answer with one.
         """
         if previously_available:
             updates = {
@@ -3167,10 +3168,9 @@ class SnapshotService:
         else:
             updates = {"status": "capture_failed", "error": error}
         if capture_token is None:
-            await self._set_snapshot_context(
+            written = await self._set_snapshot_context(
                 entity_id, updates, entity_type=entity_type
             )
-            written = True
         else:
             written = await self._finish_capture(
                 entity_id,
